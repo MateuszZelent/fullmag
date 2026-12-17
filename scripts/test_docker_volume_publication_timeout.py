@@ -74,6 +74,63 @@ class PublicationTimeoutTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             timeout.validate_frontend(dict(frontend, RestartCount=1), 'headless')
 
+    def test_initial_nvml_failure_requires_two_unstarted_services_and_matching_error(self):
+        zero = timeout.NEVER_STARTED
+        message = ("failed to create task for container: failed to create shim task: OCI runtime create failed: "
+                   "runc create failed: unable to start container process: error during container init: "
+                   "error running prestart hook #0: exit status 1, stdout: , stderr: Auto-detected mode as 'legacy'\n"
+                   "nvidia-container-cli: initialization error: nvml error: driver not loaded")
+        state = dict(self.exit, Status='created', ExitCode=128, StartedAt=zero, FinishedAt=zero,
+                     Dead=False, Error=message)
+        inputs = dict(self.receipt['inputs'], gpu_access_requested='required', device_access='gpu')
+        receipt = dict(self.receipt, ui_mode='headless', backend_started_at=zero, frontend_started_at=zero,
+                       inputs=inputs, ledger_profile='group-ledger-v1',
+                       error=f'Container project-backend-1 Starting \n Container project-backend-1 '
+                             f'Error response from daemon: {message} \nError response from daemon: {message}')
+        def validate(**change):
+            timeout.validate_receipt({**receipt, **change}, self.document, self.control,
+                                     self.identity, self.attempt, nvml_prestart=True)
+        validate()
+        with self.assertRaises(BuildControlError):
+            self.validate(**receipt)
+        for change in (dict(backend_started_at='boot'), dict(frontend_started_at='boot'),
+                       dict(ui_mode='gui'), dict(error='driver not loaded'), dict(error=timeout.ERROR),
+                       dict(error=receipt['error'].replace('project-backend-1', 'other-backend-1')),
+                       dict(inputs=dict(inputs, device_access='cpu')), dict(backend_build_receipt={})):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                validate(**change)
+        timeout.validate_nvml_prestart(dict(State=state, RestartCount=0))
+        for key, value in (('Status', 'running'), ('Pid', 42), ('Running', True), ('Paused', True),
+                           ('StartedAt', 'boot'), ('FinishedAt', 'end'), ('ExitCode', 0), ('Dead', True),
+                           ('Restarting', True), ('OOMKilled', True), ('Error', message + ' other')):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                timeout.validate_nvml_prestart(dict(State={**state, key: value}, RestartCount=0))
+        with self.assertRaises(BuildControlError):
+            timeout.validate_nvml_prestart(dict(State=state, RestartCount=1))
+
+    def test_nvml_recovery_requires_live_wsl_alias_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            alias = base / "Ubuntu" / ("a" * 64)
+            alias.parent.mkdir()
+            source = base / "file"
+            source.touch()
+            daemon = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/" + alias.name
+            service = {"volumes": [{"source": str(source), "type": "bind", "target": "/source"}]}
+            record = {"Mounts": [{"Source": daemon, "Type": "bind", "Destination": "/source"}]}
+            for mode in ("missing", "foreign", "symlink"):
+                if mode == "foreign":
+                    alias.touch()
+                if mode == "symlink":
+                    alias.unlink()
+                    alias.symlink_to(source)
+                with self.subTest(mode=mode), self.assertRaises(BuildControlError):
+                    timeout.prestart_aliases(service, record, alias_root=base)
+            alias.unlink()
+            os.link(source, alias)
+            self.assertEqual(timeout.prestart_aliases(service, record, alias_root=base), {"/source": daemon})
+            self.assertNotIn("x-fullmag-daemon-binds", service)
+
     def test_gui_health_and_headless_creation_are_not_interchangeable(self):
         healthy = {'State': {'Running': True, 'Health': {'Status': 'healthy'}}}
         timeout.validate_frontend(healthy, 'gui')
@@ -177,7 +234,7 @@ class PublicationTimeoutTests(unittest.TestCase):
         args = SimpleNamespace(
             source_root='/repo', attempt=self.attempt, receipt_sha256=digest(original),
             compose_sha256='5' * 64, engine_id='engine', expected_plan_sha256=None, apply=False)
-        plan = dict(backend_log_sha256='4' * 64, service_fingerprints={'backend': 'pinned'},
+        plan = dict(schema=timeout.SCHEMA, backend_log_sha256='4' * 64, service_fingerprints={'backend': 'pinned'},
                     config_sha256='3' * 64, package_commit='5' * 40)
         with patch.object(journal, '_identity_and_control', return_value=('/repo', self.identity, self.control)), \
                 patch.object(timeout, 'observe', return_value=(original, plan)) as observe, \

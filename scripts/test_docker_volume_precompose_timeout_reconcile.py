@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import json
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,10 +119,12 @@ class PrecomposeTimeoutReconcileTests(unittest.TestCase):
                     identity=IDENTITY,
                 )
 
-    def _run_reconcile(self, files: dict[str, bytes], *, apply: bool, extra_containers=None):
+    def _run_reconcile(self, files: dict[str, bytes], *, apply: bool, extra_containers=None, image_pin=None):
         control = FakeControl(files)
-        receipt_sha = digest(files[f"development/attempts/{ATTEMPT}/receipt.json"])
+        phase = "image-backend" if image_pin is not None else "development"
+        receipt_sha = digest(files[f"{phase}/attempts/{ATTEMPT}/receipt.json"])
         args = argparse_ns(apply=apply, receipt_sha256=receipt_sha)
+        args.image_backend_compose_sha256 = image_pin
         helper_id = "a" * 64
         containers = [helper_doc()]
         if extra_containers:
@@ -150,7 +154,11 @@ class PrecomposeTimeoutReconcileTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=f"{ATTEMPT}\td\n".encode(), stderr=b"")
             # Apply CAS transaction
             encoded_lines = [line for line in data.decode("utf-8").splitlines() if line]
-            root = f"development/attempts/{ATTEMPT}"
+            root = f"{phase}/attempts/{ATTEMPT}"
+            if image_pin:
+                self.assertGreaterEqual(script.count(image_pin), 2)
+                self.assertGreaterEqual(script.count("/build.log"), 2)
+                self.assertGreaterEqual(script.count("test ! -e '/control/development'"), 2)
             # Keep deterministic order matching _cas_script publication_documents:
             # archive, proof, result, prepared
             payloads = [base64.b64decode(line.encode("ascii")) for line in encoded_lines]
@@ -160,7 +168,7 @@ class PrecomposeTimeoutReconcileTests(unittest.TestCase):
             control.files[root + "/reconciliation/result.json"] = payloads[2]
             control.files[root + "/reconciliation/prepared.json"] = payloads[3]
             control.files[root + "/receipt.json"] = payloads[2]
-            control.files["development/current.json"] = payloads[2]
+            control.files[phase + "/current.json"] = payloads[2]
             control.files[root + "/terminal.json"] = payloads[2]
             control.files.pop("active", None)
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
@@ -202,6 +210,96 @@ class PrecomposeTimeoutReconcileTests(unittest.TestCase):
         self.assertEqual(result["state"], "failed-confirmed")
         self.assertEqual(result["build_data_qualification"], "NOT VERIFIED")
         self.assertEqual(result["reconciliation"]["schema"], reconcile.SCHEMA)
+
+    def test_initial_image_space_timeout_has_separate_pins_and_publications(self):
+        manifest = {"parent_image_id": "sha256:" + "d" * 64,
+                    "files": [{"path": "docker/all-in-one/Dockerfile.backend", "sha256": "a" * 64}]}
+        image_digest = digest(canonical(manifest))
+        compose = canonical({"name": PROJECT, "services": {"image-backend": {
+            "image": f"fullmag/{PROJECT}-development-backend:inputs-{image_digest[:24]}",
+            "build": {"context": IDENTITY["source_root"], "dockerfile": "docker/all-in-one/Dockerfile.backend",
+                      "args": {"FULLMAG_DOCKER_HELPERS": "docker/all-in-one/",
+                               "DEV_BASE": "fullmag/" + PROJECT + "-base:sha-" + "d" * 64},
+                      "labels": {"org.fullmag.compose.project": PROJECT,
+                                 "org.fullmag.build.input-digest": image_digest}},
+        }}}) + b"\n"
+        error = "Docker observation exceeded its time/output budget during space (timeout=60s); daemon resources retained"
+        receipt = base_receipt(phase="image-backend", inputs=manifest, cache_hit=False, error=error)
+        root = f"image-backend/attempts/{ATTEMPT}/"
+        key = root + "receipt.json"
+        files = {key: canonical(receipt), "active": (ATTEMPT + "\n").encode(),
+                 root + "compose.json": compose, root + "build.log": b""}
+        for apply in (False, True):
+            summary, ctrl = self._run_reconcile(files, apply=apply, image_pin=digest(compose))
+            self.assertEqual(summary["state"], "failed-confirmed" if apply else "validated-only")
+            self.assertNotIn("development/current.json", ctrl.files)
+            self.assertNotIn("image-backend/verified.json", ctrl.files)
+        self.assertEqual(ctrl.files[root + "terminal.json"], ctrl.files["image-backend/current.json"])
+        self.assertEqual(ctrl.files[root + "unknown-receipt.json"], files[key])
+        self.assertIn(digest(compose).encode(), ctrl.files[root + "reconciliation/precompose-timeout-proof.json"])
+        for change in ({"filesystem_before_build": {}}, {"cache_hit": True}, {"image_id": "done"},
+                       {"inputs": {**manifest, "files": []}}, {"phase": "development"},
+                       {"error": error.replace("60s", "90s")}, {"state": "succeeded"}):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                self._run_reconcile({**files, key: canonical({**receipt, **change})},
+                                    apply=True, image_pin=digest(compose))
+        for name in (root + "build.log", root + "group-ledger.json", root + "terminal.json",
+                     "image-backend/current.json", "image-backend/verified.json", "backend/runtime-provenance.json"):
+            with self.subTest(name=name), self.assertRaises(BuildControlError):
+                self._run_reconcile({**files, name: b"started"}, apply=True, image_pin=digest(compose))
+        for pin in ("b" * 64, "", digest(compose.replace(IDENTITY["source_root"].encode(), b"/other"))):
+            with self.subTest(pin=pin), self.assertRaises(BuildControlError):
+                self._run_reconcile(files, apply=True, image_pin=pin)
+        invalid = compose.replace(IDENTITY["source_root"].encode(), b"/other")
+        with self.assertRaises(BuildControlError):
+            self._run_reconcile({**files, root + "compose.json": invalid}, apply=True, image_pin=digest(invalid))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux advisory locks")
+    def test_image_transaction_rechecks_build_boundary_before_publishing_failure(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "image-backend" / "attempts" / ATTEMPT
+            root.mkdir(parents=True)
+            control = SimpleNamespace(path=lambda path: str(base / path))
+            (base / "active").write_text(ATTEMPT + "\n")
+            (root / "receipt.json").write_bytes(b"original")
+            (root / "compose.json").write_bytes(b"recipe")
+            (root / "build.log").touch()
+            docs = {
+                str(root / "unknown-receipt.json"): b"original",
+                str(root / "reconciliation/precompose-timeout-proof.json"): b"proof",
+                str(root / "reconciliation/result.json"): b"failed",
+                str(root / "reconciliation/prepared.json"): b"prepared",
+            }
+            script = reconcile._cas_script(control, ATTEMPT, *(digest(v) for v in docs.values()),
+                                            docs, image_pin=digest(b"recipe"))
+
+            def publish():
+                return subprocess.run(["bash", "-euo", "pipefail", "-c", script],
+                                      input=reconcile._prepared_input(docs), capture_output=True, timeout=30)
+
+            with (base / "operation.lock").open("xb") as owner:
+                self.assertNotEqual(publish().returncode, 0)
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                for name in ("build.log", "compose.json"):
+                    file = root / name
+                    original = file.read_bytes()
+                    file.write_bytes(b"changed")
+                    self.assertNotEqual(publish().returncode, 0)
+                    self.assertFalse((root / "unknown-receipt.json").exists())
+                    file.write_bytes(original)
+                (base / "development").mkdir()
+                self.assertNotEqual(publish().returncode, 0)
+                (base / "development").rmdir()
+                done = publish()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((root / "terminal.json").read_bytes(), b"failed")
+                self.assertEqual((root / "unknown-receipt.json").read_bytes(), b"original")
+                self.assertEqual((base / "active").read_text(), ATTEMPT + "\n")
+                self.assertFalse((base / "development").exists())
+                self.assertFalse((base / "image-backend" / "verified.json").exists())
 
     def test_group_ledger_probe_timeout_allows_only_a_precompose_failure(self):
         error = reconcile.EXPECTED_ERROR.replace("30s", "120s")
