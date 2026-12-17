@@ -263,6 +263,14 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
 
             self.assertNotIn("FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1", exec_args)
             single_rank = dict(backend_container_id="a" * 64, np=1, container_script=container_script)
+            self.assertNotIn("FULLMAG_DISABLE_PREVIEW_3D=1", exec_args)
+            no_preview = module.build_docker_exec_mpi_args(
+                **single_rank, output_group="loop", disable_preview_3d=True,
+            )
+            flag = no_preview.index("FULLMAG_DISABLE_PREVIEW_3D=1")
+            self.assertEqual(no_preview[flag - 1], "--env")
+            self.assertLess(flag, no_preview.index("mpirun"))
+            self.assertEqual(no_preview[no_preview.index("--output-dir") + 1], "/user-data/loop/demo_mpi.zarr")
             traced = module.build_docker_exec_mpi_args(
                 **single_rank, output_group="gpu.2a-01", nonlinear_cuda_trace=True,
             )
