@@ -121,6 +121,24 @@ describe("desktop window frame", () => {
     expect(focusEvent.has("resize")).toBe(false);
   });
 
+  it("retires custom controls only when the host confirms the system frame was restored", async () => {
+    await mount();
+    invoke.mockRejectedValueOnce(new Error("transient failure"));
+    await act(async () => focusEvent.get("focus")?.());
+    expect(names()).toHaveLength(3);
+    expect(container.textContent).toContain("Window action unavailable");
+    await act(async () => focusEvent.get("focus")?.());
+    expect(container.textContent).not.toContain("Window action unavailable");
+
+    invoke.mockRejectedValueOnce({ code: "system-frame-restored" });
+    await act(async () => focusEvent.get("focus")?.());
+    expect(names()).toEqual([]);
+    expect(container.querySelector("[data-desktop-window-drag]")).toBeNull();
+    expect(container.textContent).toBe("Original actions");
+    expect(focusEvent.has("focus")).toBe(false);
+    expect(focusEvent.has("resize")).toBe(false);
+  });
+
   it("reverses horizontal navigation in an RTL window", async () => {
     await mount();
     const style = vi.spyOn(window, "getComputedStyle").mockReturnValue({ direction: "rtl" } as CSSStyleDeclaration);

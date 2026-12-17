@@ -34,9 +34,15 @@ export function useDesktopWindow(): DesktopWindow | null {
           window.addEventListener("focus", sync);
           window.addEventListener("resize", resize);
         }
-      } catch {
+      } catch (error) {
         // Older hosts and externally served pages keep their system title bar.
-        if (disposed || current !== sequence || action === "attach") return;
+        if (disposed || action === "attach") return;
+        if (error && typeof error === "object" && "code" in error && error.code === "system-frame-restored") {
+          detach();
+          setDesktop(null);
+          return;
+        }
+        if (current !== sequence) return;
         setDesktop((before) => before && { ...before, error: true });
       }
     };
@@ -45,13 +51,14 @@ export function useDesktopWindow(): DesktopWindow | null {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(sync, 100);
     };
-    void run("attach");
-    return () => {
+    const detach = () => {
       disposed = true;
       window.clearTimeout(resizeTimer);
       window.removeEventListener("focus", sync);
       window.removeEventListener("resize", resize);
     };
+    void run("attach");
+    return detach;
   }, []);
   return desktop;
 }

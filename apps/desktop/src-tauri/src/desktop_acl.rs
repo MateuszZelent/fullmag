@@ -67,8 +67,14 @@ pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Inv
                 });
         if !live {
             // Recover a usable system close button if the sidecar exits unexpectedly.
-            if view.label() == "main" && invoke.message.command() == "desktop_window" {
-                let _ = view.window().set_decorations(true);
+            if view.label() == "main"
+                && invoke.message.command() == "desktop_window"
+                && view.window().set_decorations(true).is_ok()
+            {
+                invoke
+                    .resolver
+                    .reject(serde_json::json!({"code": "system-frame-restored"}));
+                return true;
             }
             invoke
                 .resolver
