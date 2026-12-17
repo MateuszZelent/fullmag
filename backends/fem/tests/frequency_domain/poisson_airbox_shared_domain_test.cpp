@@ -4765,6 +4765,64 @@ int main()
         cofeb_k_minus_result.floquet_positive_tangent_mass,
         "CoFeB tangent mass must retain conjugate signed-k phase reduction");
 
+    // A BDMM path may reuse only the unphased magnetic Hessian. The phase
+    // projection must still be rebuilt for each signed wavevector.
+    fd::PoissonAirboxSharedDomainAssemblyResult baseline_plus{}, baseline_minus{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_field_only_payload, &baseline_plus, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          baseline_plus.error_message);
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_field_only_payload, &baseline_minus, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_minus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          baseline_minus.error_message);
+    fd::begin_bdmm_assembly_cache();
+    fd::PoissonAirboxSharedDomainAssemblyResult cached_plus{}, cached_minus{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              cofeb_field_only_payload, &cached_plus, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          cached_plus.error_message);
+    check(fd::bdmm_assembly_cache_hits() == 0u, "BDMM cache starts empty");
+    // Equal values at a different address must hit. Mutating this same view
+    // below must invalidate the entry.
+    FullmagFemModalExchangeMaterialView copied_material = cofeb_material;
+    FullmagFemModalSharedDomainPayload copied_payload = cofeb_field_only_payload;
+    copied_payload.exchange_material_view = &copied_material;
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              copied_payload, &cached_minus, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_minus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          cached_minus.error_message);
+    check(fd::bdmm_assembly_cache_hits() == 1u,
+          "BDMM reuses the unphased Hessian for another q");
+    check(max_matrix_difference(cached_plus.floquet_full_a_qq,
+                                baseline_plus.floquet_full_a_qq) == 0.0 &&
+              max_matrix_difference(cached_minus.floquet_full_a_qq,
+                                    baseline_minus.floquet_full_a_qq) == 0.0 &&
+              cached_minus.floquet_a_qq.row_offsets == baseline_minus.floquet_a_qq.row_offsets &&
+              cached_minus.floquet_a_qq.column_indices == baseline_minus.floquet_a_qq.column_indices &&
+              cached_minus.floquet_a_qq.values == baseline_minus.floquet_a_qq.values,
+          "cached Hessian and signed phase projection match ordinary assembly");
+    copied_material.exchange_stiffness_j_per_m *= 1.1;
+    FullmagFemModalSharedDomainPayload changed_payload = copied_payload;
+    fd::PoissonAirboxSharedDomainAssemblyResult changed_cached{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              changed_payload, &changed_cached, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          changed_cached.error_message);
+    check(fd::bdmm_assembly_cache_hits() == 1u &&
+              max_matrix_difference(changed_cached.floquet_full_a_qq,
+                                    baseline_plus.floquet_full_a_qq) > 0.0,
+          "changing exchange material invalidates the BDMM cache");
+    fd::end_bdmm_assembly_cache();
+    fd::PoissonAirboxSharedDomainAssemblyResult changed_baseline{};
+    check(fd::assemble_poisson_airbox_shared_domain_payload(
+              changed_payload, &changed_baseline, floquet_reciprocity_pairs, 3u,
+              &cofeb_k_plus, nullptr, false) == fd::FrequencyDomainStatus::ok,
+          changed_baseline.error_message);
+    check(max_matrix_difference(changed_cached.floquet_full_a_qq,
+                                changed_baseline.floquet_full_a_qq) == 0.0,
+          "invalidated BDMM cache matches ordinary assembly");
+
     // A pure-Neumann Floquet block has no k=0 mean-zero gauge unless the
     // assembled scalar operator actually retains that nullspace. Do not
     // reject nonzero k using a geometry-independent |k|*L proxy; the actual

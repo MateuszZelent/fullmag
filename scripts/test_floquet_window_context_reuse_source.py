@@ -2,7 +2,7 @@
 """Interpreted checks for the one-window Floquet PETSc reuse contract.
 
 This file deliberately does not compile PETSc/SLEPc or execute a native
-solver.  It checks source wiring and exercises the normalization recurrence
+solver.  It checks source wiring and exercises normalization from the raw pencil
 with a small algebraic model so a second shift cannot silently apply an
 absolute scale twice.  Native residuals and performance remain unverified.
 """
@@ -58,7 +58,6 @@ def check_three_shift_normalization() -> None:
     # used by normalize_native_floquet_pencil.  The raw references intentionally
     # change across shifts, as the target term changes.
     shifts = ((4.0, 1.5, 0.5), (2.0, 3.0, 1.0), (8.0, 0.75, 4.0))
-    reused_absolute = 1.0
     operator = ((3.0, -1.0), (0.5, 2.0))
     mass = ((1.0, 0.0), (0.0, 2.0))
     vector = (0.25, -0.75)
@@ -66,22 +65,7 @@ def check_three_shift_normalization() -> None:
     fresh_residual = scaled_residual(1.0, operator, mass, vector, eigenvalue)
     for magnetic_norm, gyrotropic_norm, target in shifts:
         raw_reference = max(magnetic_norm, gyrotropic_norm, target * gyrotropic_norm)
-        observed_reference = raw_reference * reused_absolute
-        ratio = 1.0 / observed_reference
-        reused_absolute *= ratio
-        fresh_absolute = 1.0 / raw_reference
-        if not math.isclose(reused_absolute, fresh_absolute, rel_tol=1.0e-12):
-            raise AssertionError("reuse normalization diverged from fresh scaling")
-        reused_residual = scaled_residual(
-            reused_absolute, operator, mass, vector, eigenvalue
-        )
-        fresh_residual_for_shift = scaled_residual(
-            fresh_absolute, operator, mass, vector, eigenvalue
-        )
-        if not math.isclose(
-            reused_residual, fresh_residual_for_shift, rel_tol=1.0e-12
-        ):
-            raise AssertionError("reuse changed the normalized residual")
+        reused_residual = scaled_residual(1.0 / raw_reference, operator, mass, vector, eigenvalue)
         if not math.isclose(reused_residual, fresh_residual, rel_tol=1.0e-12):
             raise AssertionError("scalar normalization changed the physical residual")
 
@@ -206,10 +190,8 @@ def main() -> None:
     for needle, label in (
         ("ReusableFloquetWindowState", "per-window state"),
         ("std::nothrow", "allocation failure handling"),
-        ("scale_ratio = 1.0 / scale_reference", "relative normalization update"),
-        ("MatScale(context->a_qq, static_cast<PetscScalar>(scale_ratio))", "relative matrix rescale"),
-        ("previous_normalization_scale", "previous scale input"),
-        ("destroy_reusable_floquet_window_state(state)", "cache invalidation and cleanup"),
+        ("const double scale = 1.0 / scale_reference", "normalization from raw pencil"),
+        ("destroy_reusable_floquet_window_state_locked(state)", "locked cache cleanup"),
         ("state->demag_probe_completed = true", "one-time demag probe cache"),
         ("state->k_rad_per_m != operator_view.k_rad_per_m", "k-parameter guard"),
         ("context.error_message[0] = '\\0'", "per-attempt error reset"),
@@ -220,7 +202,8 @@ def main() -> None:
         ("if (state->invalidated)", "invalidated-state admission guard"),
         ("state->eps_lifetime_unsafe = true;", "hard-error lifetime quarantine"),
         ("Do not query or mutate EPS", "post-error mutation barrier"),
-        ("if (state->eps_lifetime_unsafe)", "unsafe-state destruction guard"),
+        ("if (state->eps_lifetime_unsafe ||", "unsafe-state destruction guard"),
+        ("fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()", "process safety guard"),
         ("struct ReusableFloquetWindowStateDeleter", "heap-state deleter"),
         ("using ReusableFloquetWindowStateOwner", "heap-state owner"),
         ("new (std::nothrow) ReusableFloquetWindowState{}", "nonreuse heap allocation"),
@@ -328,7 +311,22 @@ def main() -> None:
         raise AssertionError("linear iteration policy must precede fresh-state setup")
     require(floquet[position:fresh_setup], "spectral_request.max_linear_iterations",
             "request-derived shared linear iteration budget")
-    require(floquet[position:fresh_setup], "PETSC_DEFAULT", "default iteration policy")
+    require(floquet[position:fresh_setup], ": kFloquetDefaultMaxLinearIterations;", "bounded default")
+    require(floquet, "kFloquetDefaultMaxLinearIterations = 1000;", "linear iteration bound")
+    normalizer = floquet.split("bool normalize_native_floquet_pencil(", 1)[1].split("\n}", 1)[0]
+    for name in ("a_qq", "rotated_a_qq", "a_qphi", "gyrotropic"):
+        target = name if name == "gyrotropic" else "context->" + name
+        restore = normalizer.index(f"MatCopy(raw_{name}, {target}, SAME_NONZERO_PATTERN)")
+        scale = normalizer.index(f"MatScale({target}, static_cast<PetscScalar>(scale))")
+        if restore >= scale:
+            raise AssertionError(f"{name} must be restored from its raw operator before scaling")
+
+    continuation = (FLOQUET_CPP.parent / "bdmm_continuation.cpp").read_text(encoding="utf-8")
+    require(continuation, "/*allow_jitter=*/false", "BDMM uses exact endpoints as inverse poles")
+    require(continuation, "!probe(lo, low)", "lower endpoint guard")
+    require(continuation, "!probe(hi, high)", "upper endpoint guard")
+    require(continuation, "if (!certify_bdmm_ritz_mode(", "full descriptor gate")
+    require(production, "!floquet_inertia_used && !continuation.used", "fallback to a full solve")
 
     check_three_shift_normalization()
     check_hard_failure_stops_window_model()

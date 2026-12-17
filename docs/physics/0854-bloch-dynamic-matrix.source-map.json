@@ -166,6 +166,26 @@
         "fem-projection",
         "fem-reader"
       ]
+    },
+    {
+      "id": "bdmm-fem-ritz",
+      "symbols": [
+        "ritz-pencil",
+        "ritz-pole",
+        "ritz-basis",
+        "ritz-column",
+        "omega",
+        "basis",
+        "fem-pencil"
+      ],
+      "sources": [
+        "fem-ritz",
+        "fem-ritz-factor",
+        "fem-ritz-cert",
+        "fem-ritz-cache",
+        "fem-ritz-compare",
+        "fem-ritz-pencil"
+      ]
     }
   ],
   "symbols": [
@@ -342,6 +362,30 @@
       "latex": "A,B,\\lambda",
       "meaning": "Para operatorów i wartość własna w konwencji noty 0831",
       "si_unit": "zgodnie z równaniem modalnym 0831"
+    },
+    {
+      "id": "ritz-pencil",
+      "latex": "H,G",
+      "meaning": "Sztywność po eliminacji potencjału i hermitowska macierz żyroskopowa",
+      "si_unit": "J, J s"
+    },
+    {
+      "id": "ritz-pole",
+      "latex": "\\sigma",
+      "meaning": "Przesunięcie częstości kołowej",
+      "si_unit": "rad/s"
+    },
+    {
+      "id": "ritz-basis",
+      "latex": "V,c,v_{\\rm Ritz}",
+      "meaning": "Baza próbna, współrzędne i odtworzony wektor",
+      "si_unit": "1"
+    },
+    {
+      "id": "ritz-column",
+      "latex": "w",
+      "meaning": "Wynik działania przesuniętej odwrotności na $Gv$ przed normalizacją",
+      "si_unit": "s"
     }
   ],
   "sources": [
@@ -566,6 +610,42 @@
       "path": "examples/validation/check_bdmm_fem.py",
       "symbol": "check_antidot",
       "responsibility": "Mody i diagnostyka operatora dipolowego w pasku z otworem"
+    },
+    {
+      "id": "fem-ritz",
+      "path": "backends/fem/cpu/frequency_domain/modal/bdmm_continuation.cpp",
+      "symbol": "try_bdmm_continuation",
+      "responsibility": "Zliczanie modów i rzut Rayleigha–Ritza na ścieżce FEM"
+    },
+    {
+      "id": "fem-ritz-factor",
+      "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
+      "symbol": "apply_bdmm_shift",
+      "responsibility": "Działanie przesuniętej odwrotności z odzyskaniem potencjału"
+    },
+    {
+      "id": "fem-ritz-cert",
+      "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
+      "symbol": "certify_bdmm_ritz_mode",
+      "responsibility": "Sprawdzenie obu równań i warunków na granicach periodycznych"
+    },
+    {
+      "id": "fem-ritz-cache",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "class BdmmAssemblyCacheKey",
+      "responsibility": "Warunki ponownego użycia części magnetycznej przed nałożeniem faz"
+    },
+    {
+      "id": "fem-ritz-compare",
+      "path": "examples/validation/compare_bdmm_fem.py",
+      "symbol": "compare",
+      "responsibility": "Porównanie częstotliwości, wag i podprzestrzeni na tej samej siatce"
+    },
+    {
+      "id": "fem-ritz-pencil",
+      "path": "backends/fem/cpu/frequency_domain/modal/bdmm_ritz.hpp",
+      "symbol": "solve_bdmm_ritz_pencil",
+      "responsibility": "Dodatnie częstości z hermitowskiej pary macierzy w bazie próbnej"
     }
   ],
   "public_api": {

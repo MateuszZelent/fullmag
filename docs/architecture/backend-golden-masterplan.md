@@ -527,6 +527,14 @@ harmonicznych na magnetycznych czworościanach P1. Plan wyznacza osobno
 silnik Poissona i wariant bez potencjału. Oba zachowują intencję BDMM
 w etapie Eigenmodes i korzystają ze wspólnych artefaktów modalnych.
 
+W szeregowym przebiegu FEM CPU z polem dipolowym można zachować w obrębie
+jednej ścieżki część magnetyczną przed nałożeniem faz oraz wektory modów.
+Kolejny punkt wymaga własnego operatora z fazami Blocha, kontroli liczby
+modów oraz sprawdzenia obu równań i szwów na pełnej siatce. Jeśli któryś
+test zawiedzie, solver rozwiązuje ten punkt w pełnej przestrzeni. Przy
+zerowej fazie nadal obowiązuje osobna ścieżka. Wyniki używają tego samego
+formatu bez względu na sposób rozwiązania.
+
 Nie wolno stosować jednocześnie ograniczeń fazowych i przesuniętego gradientu,
 ani kierować żądania nonzero-k do operatora K0. Obie reprezentacje współdzielą
 modalny pencil, proweniencję i artefakty, ale mają osobne warunki topologii,

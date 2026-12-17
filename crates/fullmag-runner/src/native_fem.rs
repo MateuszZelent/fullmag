@@ -216,6 +216,33 @@ mod mesh_preparation;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use mesh_preparation::prepare_fem_mesh_space;
 
+/// The native cache owns only this thread's synchronous, fixed-equilibrium path.
+#[cfg(feature = "fem-native")]
+pub(crate) struct BdmmContinuation(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(feature = "fem-native")]
+impl BdmmContinuation {
+    pub(crate) fn begin() -> Result<Option<Self>, RunError> {
+        // SAFETY: this guard is !Send and !Sync. A failed nested begin does
+        // not create a second guard or destroy the original owner's cache.
+        match unsafe { ffi::fullmag_fem_bdmm_path_begin_v1() } {
+            ffi::FULLMAG_FEM_OK => Ok(Some(Self(std::marker::PhantomData))),
+            ffi::FULLMAG_FEM_ERR_UNAVAILABLE => Ok(None),
+            status => Err(RunError {
+                message: format!("cannot start native BDMM continuation ({status})"),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "fem-native")]
+impl Drop for BdmmContinuation {
+    fn drop(&mut self) {
+        // SAFETY: begin succeeded on this thread and the scope ends exactly once.
+        unsafe { ffi::fullmag_fem_bdmm_path_end_v1() }
+    }
+}
+
 /// Own the native cuDSS cache for the synchronous k-point loop on this thread.
 #[cfg(feature = "fem-gpu")]
 pub(crate) struct ModalGpuPathCache(std::marker::PhantomData<std::rc::Rc<()>>);
