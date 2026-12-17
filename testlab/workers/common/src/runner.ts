@@ -817,7 +817,10 @@ export class WorkerRunnerLoop {
 
         abortController.signal.throwIfAborted();
         const targetCommit = options.targetCommit ?? assignment.requested_commit_sha ?? null;
-        const job = await this.options.client.requestProvision(assignment.attempt_id, {
+        const managedBuild = !checkoutBudgetUsed && needsProvisionBudget &&
+          assignment.mode === "solver_headless" && options.needsFrontend === false &&
+          targetCommit === assignment.requested_commit_sha && /^[a-f0-9]{40}$/.test(targetCommit ?? "");
+        const input = {
           worker_id: this.options.workerId,
           node_id: options.nodeId ?? assignment.requested_node_id ?? this.effectiveNodeId,
           checkout_id: options.checkoutId,
@@ -825,12 +828,30 @@ export class WorkerRunnerLoop {
           needs_frontend: options.needsFrontend !== false,
           mode: options.mode ?? "reuse_or_build",
           gpu_access: options.gpuAccess ?? "auto",
-        });
-
-        abortController.signal.throwIfAborted();
-        const managedBuild = !checkoutBudgetUsed && needsProvisionBudget &&
-          assignment.mode === "solver_headless" && options.needsFrontend === false &&
-          targetCommit === assignment.requested_commit_sha && /^[a-f0-9]{40}$/.test(targetCommit ?? "");
+        } as const;
+        const { signal } = abortController;
+        const deadline = performance.now() + Math.min(60_000, (leaseTtlS * 1000) / 2);
+        let job;
+        for (let retries = 0; ; retries++) {
+          signal.throwIfAborted();
+          try {
+            job = await this.options.client.requestProvision(assignment.attempt_id, input, signal);
+            break;
+          } catch (error) {
+            // Only this Hub rejection precedes job creation. A dropped response,
+            // generic 503 or lease conflict may hide an accepted request.
+            signal.throwIfAborted();
+            const offline = error instanceof Error && "status" in error && error.status === 503 &&
+              "body" in error && typeof error.body === "object" && error.body !== null &&
+              "code" in error.body && error.body.code === "PROVISIONER_OFFLINE";
+            if (!managedBuild || !offline || retries >= 12 || performance.now() + 5000 > deadline) throw error;
+            if (retries === 0) {
+              appendLog(stageKey, "Provisioner chwilowo niedostępny. Ponawianie zgłoszenia co 5 s.", "system");
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+          }
+        }
+        signal.throwIfAborted();
         if (managedBuild) {
           checkoutBudgetUsed = true;
           clearTimeout(timeoutTimer);
