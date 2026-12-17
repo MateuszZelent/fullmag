@@ -24,5 +24,27 @@
   },
   "independent_discrete_max_relative_frequency_error": 4.729550084903167e-14,
   "scope": "CPU FP64, magnetization P1, scalar potential P2, x periodic, Dirichlet air box with 16 nm padding in y and z. Frequencies are not a mesh convergence test.",
-  "tutorial_model_note": "The tutorial adds cell comments and enables wait_for_solve so the study can be inspected before Compute. The reference timings come from the original input."
+  "tutorial_model_note": "The tutorial adds cell comments and enables wait_for_solve so the study can be inspected before Compute. The reference timings come from the original input.",
+  "measurement": {
+    "host_cpu": "AMD Ryzen Threadripper 3960X",
+    "resolved_cpu_threads": 12,
+    "runs_per_version": 1,
+    "reference_relax_to_eigen_end_seconds": 1340.375141,
+    "optimized": {
+      "source_commit": "ad426f8c38a1d7556063e0134a6aec70527516e1",
+      "artifact_generation": "sha256:c1946bb8a8467cad1b1f7c11880aed497379760d8b8643d511a7767ab707b60b",
+      "relaxation_seconds": 1401.149073,
+      "eigen_stage_seconds": 77.380355,
+      "seconds_to_publication": 45.024,
+      "relax_to_eigen_end_seconds": 1481.154,
+      "certified_continuations": 15,
+      "assembly_cache_hits": 14
+    },
+    "agreement": {
+      "max_absolute_frequency_error_hz": 0.00039958953857421875,
+      "max_relative_frequency_error": 4.8197793879808564e-14,
+      "max_absolute_weight_error": 8.999467837611519e-13,
+      "min_p1_profile_overlap": 1.0
+    }
+  }
 }

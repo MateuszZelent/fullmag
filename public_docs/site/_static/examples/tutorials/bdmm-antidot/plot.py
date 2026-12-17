@@ -16,7 +16,7 @@ import numpy as np
 
 
 DATA = Path(__file__).resolve().parent
-OUTPUT = DATA.parents[2] / "images/tutorials/control-room-bdmm-antidot"
+OUTPUT = DATA / "figures"
 INK = "#172b43"
 MUTED = "#496078"
 GRID = "#d6e1ea"
