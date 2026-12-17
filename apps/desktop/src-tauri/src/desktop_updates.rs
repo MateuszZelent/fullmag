@@ -9,11 +9,13 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, State};
 
 const REPOSITORY: &str = "MateuszZelent/fullmag";
 const CHECK_SETTING: &str = "desktop.updates.automatic";
+const LAST_CHECK: &str = "desktop.updates.last_check";
+const MAX_PAGES: usize = 4;
 const MARKER: &str = "<!-- fullmag-desktop-v1 ";
 const PLATFORM: &str = if cfg!(target_os = "windows") {
     "windows-x86_64"
@@ -29,7 +31,7 @@ enum Profile {
     NativeMpi,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Installed {
     tag: String,
     solver_profile: Profile,
@@ -106,8 +108,16 @@ fn installed() -> Option<&'static Installed> {
         .as_ref()
 }
 
+impl Installed {
+    fn version(&self) -> &str {
+        // About formats the version with a leading v. The update report
+        // and asset names must retain the exact tag.
+        self.tag.strip_prefix('v').unwrap_or(&self.tag)
+    }
+}
+
 pub(crate) fn version() -> &'static str {
-    installed().map_or(env!("CARGO_PKG_VERSION"), |app| app.tag.as_str())
+    installed().map_or(env!("CARGO_PKG_VERSION"), Installed::version)
 }
 
 fn archive_name(tag: &str) -> String {
@@ -189,25 +199,60 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, ()> {
     Ok(bytes)
 }
 
-fn github_releases() -> Result<Vec<Value>, ()> {
+fn release_pages(
+    app: &Installed,
+    mut fetch: impl FnMut(usize) -> Result<(Vec<Value>, bool), ()>,
+) -> Result<Vec<Value>, ()> {
+    let mut releases = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let (items, more) = fetch(page)?;
+        releases.extend(items);
+        if !more {
+            return Ok(releases);
+        }
+    }
+    // A real matching offer is safe. A partial list cannot establish that
+    // there is no newer compatible build.
+    newest_compatible(app, &releases)
+        .map(|_| releases)
+        .ok_or(())
+}
+
+fn github_releases(app: &Installed) -> Result<Vec<Value>, ()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
     let client = reqwest::blocking::Client::builder()
         .user_agent("Fullmag-Desktop")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(8))
         .build()
         .map_err(|_| ())?;
-    let response = client
-        .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases?per_page=50"
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .map_err(|_| ())?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(());
-    }
-    serde_json::from_slice(&read_limited(response, 2 * 1024 * 1024)?).map_err(|_| ())
+    release_pages(app, |page| {
+        // Only use the Link header as an indication to continue. Keep the
+        // origin, repository and page counter under the host's control.
+        let response = client
+            .get(format!(
+                "https://api.github.com/repos/{REPOSITORY}/releases?per_page=50&page={page}"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(deadline.checked_duration_since(Instant::now()).ok_or(())?)
+            .send()
+            .map_err(|_| ())?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(());
+        }
+        let more = response
+            .headers()
+            .get_all(reqwest::header::LINK)
+            .iter()
+            .any(|header| {
+                header
+                    .to_str()
+                    .is_ok_and(|links| links.contains("rel=\"next\""))
+            });
+        let items =
+            serde_json::from_slice(&read_limited(response, 2 * 1024 * 1024)?).map_err(|_| ())?;
+        Ok((items, more))
+    })
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -219,9 +264,19 @@ enum Status {
     Available { version: String },
 }
 
+// A writable workspace can suppress a duplicate check. It cannot grant an
+// offer: only a live, validated GitHub response can authorize a download.
+#[derive(Deserialize)]
+struct RecentCheck {
+    app: Installed,
+    platform: String,
+    time: SystemTime,
+    current: bool,
+}
+
 #[derive(Default)]
 struct Cache {
-    last: Option<(Instant, Status)>,
+    last: Option<(SystemTime, Status)>,
 }
 
 impl Cache {
@@ -242,7 +297,10 @@ impl Cache {
                 } else {
                     6 * 3600
                 };
-                if at.elapsed() < Duration::from_secs(interval) {
+                if at
+                    .elapsed()
+                    .is_ok_and(|age| age < Duration::from_secs(interval))
+                {
                     return status.clone();
                 }
             }
@@ -252,7 +310,60 @@ impl Cache {
                 .map_or(Status::Current, |version| Status::Available { version }),
             Err(()) => Status::Unavailable,
         };
-        self.last = Some((Instant::now(), status.clone()));
+        self.last = Some((SystemTime::now(), status.clone()));
+        status
+    }
+
+    fn check_workspace(
+        &mut self,
+        host: &WorkspaceHost,
+        legacy: Option<&Path>,
+        app: &Installed,
+        enabled: bool,
+        manual: bool,
+        fetch: impl FnOnce() -> Result<Vec<Value>, ()>,
+    ) -> Status {
+        if enabled && !manual && self.last.is_none() {
+            let recent = host
+                .with(legacy, |db, _| {
+                    db.get_kv(LAST_CHECK).map_err(|e| e.to_string())
+                })
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_value::<RecentCheck>(value).ok());
+            if let Some(record) = recent.filter(|r| r.platform == PLATFORM && &r.app == app) {
+                self.last = Some((
+                    record.time,
+                    if record.current {
+                        Status::Current
+                    } else {
+                        Status::Unavailable
+                    },
+                ));
+            }
+        }
+        let previous = self.last.as_ref().map(|(time, _)| *time);
+        let status = self.check(app, enabled, manual, fetch);
+        if let Some((time, _)) = &self.last {
+            if Some(*time) != previous {
+                // Persistence is best effort. A cache write must never hide an offer.
+                let _ = host.with(legacy, |db, _| {
+                    let write = match status {
+                        Status::Current | Status::Unavailable => db.set_kv(
+                            LAST_CHECK,
+                            &serde_json::json!({
+                                "app": app,
+                                "platform": PLATFORM,
+                                "time": time,
+                                "current": status == Status::Current,
+                            }),
+                        ),
+                        _ => db.remove_kv(LAST_CHECK),
+                    };
+                    write.map_err(|e| e.to_string())
+                });
+            }
+        }
         status
     }
 
@@ -339,12 +450,18 @@ pub(crate) async fn desktop_updates(
                 open::that_detached(url).map_err(|_| "Could not open the system browser")?;
                 Status::Available { version }
             }
-            Request::Check => cache.check(app, enabled, true, github_releases),
             Request::Configure { enabled: false } => {
                 cache.last = None;
                 Status::Idle
             }
-            _ => cache.check(app, enabled, false, github_releases),
+            _ => cache.check_workspace(
+                &workspace,
+                legacy.as_deref(),
+                app,
+                enabled,
+                matches!(request, Request::Check),
+                || github_releases(app),
+            ),
         };
         Ok(Some(Report {
             installed: &app.tag,

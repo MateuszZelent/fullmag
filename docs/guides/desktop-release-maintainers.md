@@ -85,15 +85,19 @@ i `release_build`. Ostatnie z nich to liczbowy `github.run_number` workflow
 wydania. Przy publikacji ten sam numer i profil trafiają do komentarza HTML
 `fullmag-desktop-v1` w opisie wydania. Zachowaj go przy edycji opisu.
 
-Na ekranie Home program sprawdza do 50 ostatnich wydań w repozytorium
-`MateuszZelent/fullmag`. Pomija szkice, wersje testowe i wydania bez metadanych.
+Na ekranie Home program sprawdza wydania z repozytorium `MateuszZelent/fullmag`
+w partiach po 50. Ogranicza sprawdzenie do czterech stron i ośmiu sekund.
+Gdy lista jest niepełna i nie znaleziono pasującej paczki, zgłasza nieudane
+sprawdzenie. Pomija szkice, wersje testowe i wydania bez metadanych.
 Wymaga innego tagu, co najmniej tej samej wersji liczbowej `X.Y.Z`, wyższego
 numeru przebiegu, zgodnego profilu, archiwum dla danego systemu i `SHA256SUMS`.
 Najpierw porównuje wersję liczbową, potem numer przebiegu. Artefakt z
 `publish=false` pozwala testować program lokalnie i nie pojawia się na tej liście.
 
-W jednym procesie kolejne otwarcia Home korzystają z wyniku przez sześć godzin
-lub przez pięć minut po błędzie sieci. **Check now** pomija tę pamięć podręczną.
+Wynik bez nowszej paczki jest ważny przez sześć godzin, błąd sieci przez pięć
+minut. Program pamięta te wyniki także po restarcie tej samej wersji.
+Propozycję pobrania przechowuje tylko w pamięci procesu i po restarcie
+potwierdza ją na GitHub. **Check now** zawsze ponawia sprawdzenie.
 Przełącznik **Check automatically** zapisuje `desktop.updates.automatic` w lokalnej
 bazie workspace. Pobranie wymaga kliknięcia i odbywa się w przeglądarce systemowej.
 

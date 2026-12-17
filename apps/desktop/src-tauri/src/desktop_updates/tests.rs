@@ -40,6 +40,15 @@ fn accepts_an_official_installed_manifest_only_on_its_own_platform() {
     let utf8_bom = format!("\u{feff}{value}");
     let parsed = parse_installation(utf8_bom.as_bytes()).unwrap();
     assert_eq!(parsed.tag, "v0.1.0-20261217-090000");
+    assert_eq!(parsed.version(), "0.1.0-20261217-090000");
+    assert_eq!(
+        Installed {
+            tag: "1.2.3".into(),
+            ..installation()
+        }
+        .version(),
+        "1.2.3"
+    );
     for (field, invalid) in [
         ("platform", json!("other")),
         ("product", json!("example")),
@@ -197,6 +206,98 @@ fn bounds_metadata_and_accepts_no_renderer_supplied_url() {
             "installed":"v1.0.0", "platform":PLATFORM, "solver_profile":"native-mpi",
             "automatic":true, "status":"available", "version":"v1.0.1",
         })
+    );
+}
+
+#[test]
+fn finds_the_matching_edition_on_another_page_and_never_treats_truncation_as_current() {
+    let app = installation();
+    let data = release_pages(&app, |page| match page {
+        1 => Ok((vec![release("v2.0.0", "reference", 45); 50], true)),
+        2 => Ok((vec![release("v0.2.0", "native-mpi", 44)], false)),
+        _ => panic!("read past the last page"),
+    })
+    .unwrap();
+    assert_eq!(offer(data).as_deref(), Some("v0.2.0"));
+    let mut calls = 0;
+    assert!(release_pages(&app, |_| {
+        calls += 1;
+        Ok((vec![release("v2.0.0", "reference", 45)], true))
+    })
+    .is_err());
+    assert_eq!(calls, MAX_PAGES);
+    assert!(release_pages(&app, |page| if page == 1 {
+        Ok((vec![], true))
+    } else {
+        Err(())
+    })
+    .is_err());
+}
+
+#[test]
+fn reopening_the_same_archive_reuses_recent_checks_but_never_trusts_a_saved_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let app = installation();
+    let start = || WorkspaceHost::at(path.clone());
+    let mut cache = Cache::default();
+    assert_eq!(
+        cache.check_workspace(&start(), None, &app, true, false, || Ok(vec![])),
+        Status::Current
+    );
+    let mut reopened = Cache::default();
+    assert_eq!(
+        reopened.check_workspace(&start(), None, &app, true, false, || panic!(
+            "duplicate check"
+        )),
+        Status::Current
+    );
+    let other = Installed {
+        release_build: 42,
+        ..installation()
+    };
+    assert_eq!(
+        Cache::default().check_workspace(&start(), None, &other, true, false, || Err(())),
+        Status::Unavailable
+    );
+    assert_eq!(
+        Cache::default().check_workspace(&start(), None, &other, true, false, || panic!(
+            "missing backoff"
+        )),
+        Status::Unavailable
+    );
+    let offered = reopened.check_workspace(&start(), None, &app, true, true, || {
+        Ok(vec![release("v2.0.0", "native-mpi", 44)])
+    });
+    assert_eq!(
+        offered,
+        Status::Available {
+            version: "v2.0.0".to_string()
+        }
+    );
+    let mut cold = Cache::default();
+    assert_eq!(
+        cold.check_workspace(&start(), None, &app, false, false, || panic!("disabled")),
+        Status::Idle
+    );
+    assert!(cold.offered_download("v2.0.0").is_err());
+    assert_eq!(
+        cold.check_workspace(&start(), None, &app, true, false, || Ok(vec![])),
+        Status::Current
+    );
+    let stale = SystemTime::now() - Duration::from_secs(7 * 3600);
+    cold.last = Some((stale, Status::Current));
+    assert_eq!(
+        cold.check(&app, true, false, || Err(())),
+        Status::Unavailable
+    );
+    cold.last = Some((
+        SystemTime::now() + Duration::from_secs(20),
+        Status::Unavailable,
+    ));
+    assert_eq!(
+        cold.check(&app, true, false, || Ok(vec![])),
+        Status::Current
     );
 }
 
