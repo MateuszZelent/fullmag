@@ -4651,10 +4651,10 @@ fn clean_scene_mesh_provenance(snapshot: &SessionStateResponse) -> Option<MeshBu
     })
 }
 
-fn build_periodic_pairs_resource(
-    snapshot: &SessionStateResponse,
+fn periodic_marker_pairs(
     mesh: &FemMeshPayload,
-) -> MeshPeriodicPairsResource {
+    certificate: Option<&fullmag_ir::PeriodicMeshCertificateV6IR>,
+) -> Vec<MeshPeriodicPairResource> {
     let boundary_nodes_by_marker = boundary_nodes_by_marker(mesh);
     let node_pairs_by_id = mesh.periodic_node_pairs.iter().fold(
         HashMap::<String, Vec<&fullmag_ir::MeshPeriodicNodePairIR>>::new(),
@@ -4664,14 +4664,9 @@ fn build_periodic_pairs_resource(
         },
     );
 
-    let pairs = mesh
-        .periodic_boundary_pairs
+    mesh.periodic_boundary_pairs
         .iter()
         .map(|boundary_pair| {
-            let node_pairs = node_pairs_by_id
-                .get(&boundary_pair.pair_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             let source_nodes = boundary_nodes_by_marker
                 .get(&boundary_pair.marker_a)
                 .cloned()
@@ -4680,6 +4675,17 @@ fn build_periodic_pairs_resource(
                 .get(&boundary_pair.marker_b)
                 .cloned()
                 .unwrap_or_default();
+            // The magnet and air can share an axis ID. Use the same marker
+            // membership as the v6 certificate, including shared edge nodes.
+            let node_pairs = node_pairs_by_id
+                .get(&boundary_pair.pair_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|pair| {
+                    source_nodes.contains(&pair.node_a) && destination_nodes.contains(&pair.node_b)
+                })
+                .collect::<Vec<_>>();
             let paired_source_nodes = node_pairs
                 .iter()
                 .map(|pair| pair.node_a)
@@ -4688,9 +4694,9 @@ fn build_periodic_pairs_resource(
                 .iter()
                 .map(|pair| pair.node_b)
                 .collect::<BTreeSet<_>>();
-            let diagnostics = periodic_pair_residuals(mesh, boundary_pair, node_pairs);
-            let domain_node_pair_counts = periodic_domain_node_pair_counts(mesh, node_pairs);
-            let boundary_face_pairs = periodic_boundary_face_pairs(mesh, boundary_pair);
+            let diagnostics = periodic_pair_residuals(mesh, boundary_pair, &node_pairs);
+            let domain_node_pair_counts = periodic_domain_node_pair_counts(mesh, &node_pairs);
+            let boundary_face_pairs = periodic_boundary_face_pairs(certificate, boundary_pair);
             let paired_source_faces = boundary_face_pairs
                 .iter()
                 .map(|pair| pair.face_a)
@@ -4756,9 +4762,16 @@ fn build_periodic_pairs_resource(
                 status,
             }
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
+fn build_periodic_pairs_resource(
+    snapshot: &SessionStateResponse,
+    mesh: &FemMeshPayload,
+) -> MeshPeriodicPairsResource {
     let mesh_ir = periodic_mesh_ir(mesh);
+    let certificate = mesh_ir.periodic_mesh_certificate_v6();
+    let pairs = periodic_marker_pairs(mesh, certificate.as_ref().ok());
     let topology_fingerprint = Some(mesh_ir.topology_fingerprint_v6());
     let mut status = if pairs.is_empty() {
         PeriodicValidationStatus::Unavailable
@@ -4773,7 +4786,7 @@ fn build_periodic_pairs_resource(
                 .then(|| format!("periodic pair '{}' status is {}", pair.pair_id, pair.status))
         }));
     }
-    let certificate_fingerprint = match mesh_ir.periodic_mesh_certificate_v6() {
+    let certificate_fingerprint = match certificate {
         Ok(certificate) => {
             let payload = serde_json::to_vec(&certificate).unwrap_or_default();
             Some(format!("sha256:{:x}", Sha256::digest(payload)))
@@ -4952,23 +4965,19 @@ fn mesh_node_domain_sets(mesh: &FemMeshPayload) -> (BTreeSet<u32>, BTreeSet<u32>
 }
 
 fn periodic_boundary_face_pairs(
-    mesh: &FemMeshPayload,
+    certificate: Option<&fullmag_ir::PeriodicMeshCertificateV6IR>,
     boundary_pair: &fullmag_ir::MeshPeriodicBoundaryPairIR,
 ) -> Vec<MeshPeriodicBoundaryFacePairResource> {
-    let mesh_ir = periodic_mesh_ir(mesh);
-    let Ok(certificate) = mesh_ir.periodic_mesh_certificate_v6() else {
-        return Vec::new();
-    };
-    let Some(axis) = certificate
-        .axis_pairs
-        .iter()
-        .find(|axis| axis.pair_id == boundary_pair.pair_id)
-    else {
-        return Vec::new();
-    };
     let translation = boundary_pair.translation.unwrap_or([0.0; 3]);
-    axis.face_pairs
-        .iter()
+    certificate
+        .into_iter()
+        .flat_map(|cert| &cert.axis_pairs)
+        .filter(|axis| axis.pair_id == boundary_pair.pair_id)
+        .flat_map(|axis| &axis.face_pairs)
+        .filter(|pair| {
+            pair.source_marker == boundary_pair.marker_a
+                && pair.destination_marker == boundary_pair.marker_b
+        })
         .map(|pair| MeshPeriodicBoundaryFacePairResource {
             face_a: pair.face_a as u32,
             face_b: pair.face_b as u32,
@@ -5900,6 +5909,86 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn bdmm_periodic_fragments_use_their_own_faces_and_shared_edge_nodes() {
+        // The two triangles on each x side have distinct markers, one
+        // periodic ID and a shared diagonal. The second triangle must not
+        // borrow the first one's certificate, even if both have one face.
+        let mut mesh = FemMeshPayload {
+            mesh_name: "split-x".into(),
+            mesh_id: "split-x:1".into(),
+            nodes: (0..8)
+                .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, (i >> 2) as f64])
+                .collect(),
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![
+                [3, 2, 1, 5],
+                [1, 2, 0, 5],
+                [0, 2, 4, 5],
+                [4, 2, 6, 5],
+                [6, 2, 7, 5],
+                [7, 2, 3, 5],
+            ]),
+            element_markers: vec![1; 6],
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+                [0, 4, 2],
+                [1, 3, 5],
+                [2, 4, 6],
+                [3, 7, 5],
+            ]),
+            boundary_markers: vec![100, 101, 102, 103],
+            periodic_boundary_pairs: [100, 102]
+                .into_iter()
+                .map(|marker| {
+                    serde_json::from_value(json!({
+                        "pair_id": "x_faces", "marker_a": marker, "marker_b": marker + 1,
+                        "translation": [1.0, 0.0, 0.0], "axis_hint": "x"
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            periodic_node_pairs: [0, 2, 4, 6]
+                .into_iter()
+                .map(|node_a| fullmag_ir::MeshPeriodicNodePairIR {
+                    pair_id: "x_faces".into(),
+                    node_a,
+                    node_b: node_a + 1,
+                })
+                .collect(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: Some("shared_domain".into()),
+            domain_frame: None,
+            generation_id: None,
+            per_domain_quality: Default::default(),
+            build_report: None,
+        };
+        let mut certificate = periodic_mesh_ir(&mesh)
+            .periodic_mesh_certificate_v6()
+            .unwrap();
+        certificate.axis_pairs.reverse();
+        let pairs = periodic_marker_pairs(&mesh, Some(&certificate));
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].node_pairs, vec![[0, 1], [2, 3], [4, 5]]);
+        assert_eq!(pairs[1].node_pairs, vec![[2, 3], [4, 5], [6, 7]]);
+        for (i, pair) in pairs.iter().enumerate() {
+            assert_eq!(pair.status, "valid");
+            assert_eq!(pair.boundary_face_pairs.len(), 1);
+            let face = &pair.boundary_face_pairs[0];
+            assert_eq!(
+                (face.source_marker, face.destination_marker),
+                (pair.marker_a, pair.marker_b)
+            );
+            assert_eq!((face.face_a, face.face_b), (2 * i as u32, 2 * i as u32 + 1));
+        }
+        mesh.periodic_node_pairs.pop();
+        assert!(periodic_mesh_ir(&mesh)
+            .periodic_mesh_certificate_v6()
+            .is_err());
+        let incomplete = periodic_marker_pairs(&mesh, None);
+        assert_eq!(incomplete[1].status, "unpaired_boundary_nodes");
+        assert!(incomplete[1].boundary_face_pairs.is_empty());
+    }
+
     #[test]
     fn periodic_pairs_etag_binds_generation_certificate_and_status() {
         let resource = MeshPeriodicPairsResource {
