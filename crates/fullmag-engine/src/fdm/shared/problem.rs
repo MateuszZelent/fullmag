@@ -8,7 +8,7 @@ use crate::{
     RegionalFieldDriveTerm, ResolvedFdmPeriodicWorkspace, Result, StepReport, TimeIntegrator,
     Vector3,
 };
-use crate::fdm::shared::terms::{SlonczewskiTimeExpression, TimeEvaluationSide};
+use crate::fdm::shared::terms::{FieldTime, SlonczewskiTimeExpression, TimeEvaluationSide};
 use crate::fdm::shared::types::{
     LlbConfig, ProjectionPolicy, VdwExchangeConfig, VdwExchangeMonotonicity,
 };
@@ -105,6 +105,9 @@ pub struct ExchangeLlgProblem {
     pub exchange_faces: Option<std::sync::Arc<crate::ExchangeFaces>>,
     /// Canonical regional field drives, separate from legacy per-node fields.
     pub regional_field_drives: Vec<RegionalFieldDriveTerm>,
+    // Execution-local. The runner refreshes the next physical event for
+    // every attempt. It is not part of the authored model or checkpoint.
+    next_mechanical_event_s: Option<f64>,
     /// Optional scalar multiplier for the canonical Slonczewski current,
     /// evaluated at every physical RK stage time.
     slonczewski_time_expression: Option<SlonczewskiTimeExpression>,
@@ -229,12 +232,26 @@ impl ExchangeLlgProblem {
             dmi_cut_cell: None,
             exchange_faces: None,
             regional_field_drives: Vec::new(),
+            next_mechanical_event_s: None,
             slonczewski_time_expression: None,
             static_external_field: None,
             allow_zero_ms: false,
             vdw_exchange: None,
             llb: None,
         })
+    }
+
+    /// Carry the scheduler's absolute event through the derivative and the
+    /// accepted-state calculation. A shorter adaptive retry keeps its own end.
+    pub fn set_next_mechanical_event(&mut self, time_s: Option<f64>) {
+        self.next_mechanical_event_s = time_s;
+    }
+
+    pub(crate) fn step_end_time(&self, start: f64, dt: f64) -> f64 {
+        match self.next_mechanical_event_s {
+            Some(edge) if edge > start && edge - start == dt => edge,
+            _ => start + dt,
+        }
     }
 
     /// Attach a compiled dimensionless multiplier to the canonical CPP STT.
@@ -263,6 +280,34 @@ impl ExchangeLlgProblem {
             Some(expression) => expression.evaluate(time_seconds, side),
             None => Ok(1.0),
         }
+    }
+
+    /// Add spin torques to a coupled solver's field-derived LLG rate in 1/s.
+    /// Return the updated maximum only when the rate has changed.
+    pub fn add_coupled_direct_torques(
+        &self,
+        magnetization: &[Vector3],
+        time: FieldTime,
+        rhs: &mut [Vector3],
+    ) -> Result<Option<f64>> {
+        if self.terms.zhang_li_stt.is_none()
+            && self.terms.slonczewski_stt.is_none()
+            && self.terms.sot.is_none()
+        {
+            return Ok(None);
+        }
+        if magnetization.len() != self.grid.cell_count() || rhs.len() != magnetization.len() {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "coupled spin torques require one magnetization and rate per cell",
+            ));
+        }
+        let multiplier = self.slonczewski_current_multiplier_at_time(time.seconds, time.side)?;
+        self.direct_torques_add_into_with_slonczewski_multiplier(magnetization, rhs, multiplier);
+        if let Some(frozen) = self.frozen_spins() {
+            frozen.mask_final_rhs(rhs);
+        }
+        Ok(Some(crate::vector::max_norm(rhs)))
     }
 
     pub(crate) fn has_slonczewski_time_expression(&self) -> bool {
@@ -704,7 +749,7 @@ impl ExchangeLlgProblem {
         &self,
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) -> EffectiveFieldObservables {
         self.observe_vectors_ws_at_time(magnetization, ws, time_seconds)
     }
@@ -810,7 +855,7 @@ impl ExchangeLlgProblem {
             || !dt.is_finite()
             || dt <= 0.0
             || dt >= self.dynamics.adaptive.dt_min
-            || current_time_s + dt != endpoint_time_s
+            || self.step_end_time(current_time_s, dt) != endpoint_time_s
         {
             return Err(EngineError::with_code(
                 EngineErrorCode::InvalidTimestep,
@@ -1833,6 +1878,7 @@ impl Clone for ExchangeLlgProblem {
             dmi_cut_cell: self.dmi_cut_cell.clone(),
             exchange_faces: self.exchange_faces.clone(),
             regional_field_drives: self.regional_field_drives.clone(),
+            next_mechanical_event_s: self.next_mechanical_event_s,
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),
             static_external_field: self.static_external_field.clone(),
             allow_zero_ms: self.allow_zero_ms,

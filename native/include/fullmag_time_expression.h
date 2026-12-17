@@ -56,9 +56,50 @@ static inline int fullmag_time_expression_opcode(double word)
     return (int)word;
 }
 
-/* Value of the program at time t_s; NaN when the program is malformed. */
-static inline double fullmag_time_expression_eval(
-    const double *code, uint64_t len, double t_s)
+static inline double fullmag_time_binary(int opcode, double left, double right)
+{
+    double result;
+    switch (opcode) {
+    case FULLMAG_TIME_OP_ADD: result = left + right; break;
+    case FULLMAG_TIME_OP_SUB: result = left - right; break;
+    case FULLMAG_TIME_OP_MUL: result = left * right; break;
+    case FULLMAG_TIME_OP_DIV: result = left / right; break;
+    case FULLMAG_TIME_OP_POW: result = pow(left, right); break;
+    case FULLMAG_TIME_OP_ATAN2: result = atan2(left, right); break;
+    case FULLMAG_TIME_OP_MIN: result = fmin(left, right); break;
+    default: result = fmax(left, right); break;
+    }
+    return result;
+}
+
+static inline double fullmag_time_unary(int opcode, double value)
+{
+    switch (opcode) {
+    case FULLMAG_TIME_OP_NEG: value = -value; break;
+    case FULLMAG_TIME_OP_SIN: value = sin(value); break;
+    case FULLMAG_TIME_OP_COS: value = cos(value); break;
+    case FULLMAG_TIME_OP_TAN: value = tan(value); break;
+    case FULLMAG_TIME_OP_ASIN: value = asin(value); break;
+    case FULLMAG_TIME_OP_ACOS: value = acos(value); break;
+    case FULLMAG_TIME_OP_ATAN: value = atan(value); break;
+    case FULLMAG_TIME_OP_SINH: value = sinh(value); break;
+    case FULLMAG_TIME_OP_COSH: value = cosh(value); break;
+    case FULLMAG_TIME_OP_TANH: value = tanh(value); break;
+    case FULLMAG_TIME_OP_EXP: value = exp(value); break;
+    case FULLMAG_TIME_OP_LOG: value = log(value); break;
+    case FULLMAG_TIME_OP_SQRT: value = sqrt(value); break;
+    case FULLMAG_TIME_OP_HEAVISIDE:
+        value = !isfinite(value) ? NAN : value == 0.0 ? 0.5 : value > 0.0 ? 1.0 : 0.0;
+        break;
+    default: value = fabs(value); break;
+    }
+    return value;
+}
+
+/* The optional second stack carries the other end of an interval with
+ * no binary64 time strictly inside it. The scalar path needs only one. */
+static inline double fullmag_time_expression_eval_impl(
+    const double *code, uint64_t len, double t_s, double *peer, double other_s)
 {
     double stack[FULLMAG_TIME_EXPRESSION_MAX_STACK];
     uint64_t depth = 0;
@@ -89,6 +130,9 @@ static inline double fullmag_time_expression_eval(
             } else {
                 stack[depth] = t_s;
             }
+            if (peer) {
+                peer[depth] = opcode == FULLMAG_TIME_OP_PUSH ? stack[depth] : other_s;
+            }
             depth += 1;
             break;
         case FULLMAG_TIME_OP_ADD:
@@ -99,59 +143,60 @@ static inline double fullmag_time_expression_eval(
         case FULLMAG_TIME_OP_ATAN2:
         case FULLMAG_TIME_OP_MIN:
         case FULLMAG_TIME_OP_MAX: {
-            double left;
-            double right;
-            double result;
             if (depth < 2) {
                 return NAN;
             }
-            right = stack[depth - 1];
-            left = stack[depth - 2];
             depth -= 1;
-            switch (opcode) {
-            case FULLMAG_TIME_OP_ADD: result = left + right; break;
-            case FULLMAG_TIME_OP_SUB: result = left - right; break;
-            case FULLMAG_TIME_OP_MUL: result = left * right; break;
-            case FULLMAG_TIME_OP_DIV: result = left / right; break;
-            case FULLMAG_TIME_OP_POW: result = pow(left, right); break;
-            case FULLMAG_TIME_OP_ATAN2: result = atan2(left, right); break;
-            case FULLMAG_TIME_OP_MIN: result = fmin(left, right); break;
-            default: result = fmax(left, right); break;
+            stack[depth - 1] = fullmag_time_binary(opcode, stack[depth - 1], stack[depth]);
+            if (peer) {
+                peer[depth - 1] = fullmag_time_binary(opcode, peer[depth - 1], peer[depth]);
             }
-            stack[depth - 1] = result;
             break;
         }
         default: {
-            double value;
             if (depth < 1) {
                 return NAN;
             }
-            value = stack[depth - 1];
-            switch (opcode) {
-            case FULLMAG_TIME_OP_NEG: value = -value; break;
-            case FULLMAG_TIME_OP_SIN: value = sin(value); break;
-            case FULLMAG_TIME_OP_COS: value = cos(value); break;
-            case FULLMAG_TIME_OP_TAN: value = tan(value); break;
-            case FULLMAG_TIME_OP_ASIN: value = asin(value); break;
-            case FULLMAG_TIME_OP_ACOS: value = acos(value); break;
-            case FULLMAG_TIME_OP_ATAN: value = atan(value); break;
-            case FULLMAG_TIME_OP_SINH: value = sinh(value); break;
-            case FULLMAG_TIME_OP_COSH: value = cosh(value); break;
-            case FULLMAG_TIME_OP_TANH: value = tanh(value); break;
-            case FULLMAG_TIME_OP_EXP: value = exp(value); break;
-            case FULLMAG_TIME_OP_LOG: value = log(value); break;
-            case FULLMAG_TIME_OP_SQRT: value = sqrt(value); break;
-            case FULLMAG_TIME_OP_HEAVISIDE:
-                value = !isfinite(value) ? NAN : value == 0.0 ? 0.5 : value > 0.0 ? 1.0 : 0.0;
-                break;
-            default: value = fabs(value); break;
+            if (peer && opcode == FULLMAG_TIME_OP_HEAVISIDE) {
+                const double a = stack[depth - 1];
+                const double b = peer[depth - 1];
+                if (!isfinite(a) || !isfinite(b) || (a == 0.0 && b == 0.0) ||
+                    (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0)) {
+                    return NAN;
+                }
+                /* Preserve this branch through nested Heaviside terms. */
+                peer[depth - 1] = stack[depth - 1] =
+                    fullmag_time_unary(opcode, a == 0.0 ? b : a);
+            } else {
+                stack[depth - 1] = fullmag_time_unary(opcode, stack[depth - 1]);
+                if (peer) {
+                    peer[depth - 1] = fullmag_time_unary(opcode, peer[depth - 1]);
+                }
             }
-            stack[depth - 1] = value;
             break;
         }
         }
     }
     return NAN;
+}
+
+/* Value of the program at time t_s; NaN when the program is malformed. */
+static inline double fullmag_time_expression_eval(
+    const double *code, uint64_t len, double t_s)
+{
+    return fullmag_time_expression_eval_impl(code, len, t_s, 0, 0.0);
+}
+
+/* One-sided value of a drive with switches at both adjacent times. */
+static inline double fullmag_time_expression_eval_adjacent(
+    const double *code, uint64_t len, double t_s, double other_s)
+{
+    double peer[FULLMAG_TIME_EXPRESSION_MAX_STACK];
+    if (!isfinite(t_s) || !isfinite(other_s) ||
+        nextafter(fmin(t_s, other_s), INFINITY) != fmax(t_s, other_s)) {
+        return NAN;
+    }
+    return fullmag_time_expression_eval_impl(code, len, t_s, peer, other_s);
 }
 
 /* Structure of a program: 1 when it is well formed and reads t, 0 when it is

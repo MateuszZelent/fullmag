@@ -57,8 +57,10 @@ for _p in (
 import fullmag as fm  # noqa: E402
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
+    from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_equilibrium_snapshot import final_displacement
+    from _mechanical_run_evidence import require_single_coupled_step
 
 GATE_ID = "G10_shape_rotation"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -597,6 +599,7 @@ def _run_g10a_state(
     )
     out_dir = work_dir / f"g10a_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     return summary, out_dir, nodes_arr, tets_list
 
 
@@ -850,6 +853,7 @@ def _run_g10b_quasistatic(
     )
     out_dir = work_dir / f"g10b_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     return summary, out_dir, nodes_arr, tets_list
 
 

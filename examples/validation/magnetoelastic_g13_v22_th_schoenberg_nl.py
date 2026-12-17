@@ -16,7 +16,7 @@ Synchronized 1:1 with Track B2 Implementation Contract (#239 §4):
        severely on flexural A0 (> 5% error) vs locking-free Taylor-Hood P2/P1 at nu = 0.4995.
    - G13.1b: Coupled magnetoelastic YIG / elastomer bilayer (t_YIG = 40 nm, t_el = 80 nm,
      nu_el = 0.4995): driven FrequencyResponse resonance peak matches Eigenmodes (< 1e-4),
-     strictly positive absorbed power, susceptibility Kramers-Kronig passivity
+     strictly positive absorbed power, passivity at the sampled frequencies
      (chi'' = (i/2)(chi - chi^H) >= 0 and exact power-susceptibility identity), and CPU
      (PARDISO mtype=13) <-> GPU (cuDSS CUDSS_C_64F, cudss_npivots_max == 0) parity < 1e-8.
 
@@ -73,10 +73,12 @@ import numpy as np
 if __package__:
     from ._mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+        bind_spectral_input, extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 else:
     from _mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+        bind_spectral_input, extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +86,7 @@ for _p in (
     Path("/opt/fullmag/source/packages/fullmag-py/src"),
     REPO_ROOT / "packages" / "fullmag-py" / "src",
     REPO_ROOT / "python",
+    REPO_ROOT,
 ):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -458,6 +461,8 @@ def run_problem_direct(
     out_dir: Path,
 ) -> tuple[dict[str, Any], Path]:
     out_dir.parent.mkdir(parents=True, exist_ok=True)
+    if ir["study"]["kind"] in ("eigenmodes", "frequency_response"):
+        ir = bind_spectral_input(ir)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     ir_path = out_dir.parent / f"{out_dir.stem}.problem.json"
@@ -650,44 +655,6 @@ def load_table_rows(out_dir: Path) -> list[dict[str, float]]:
                 rows_out.append(row_d)
             return rows_out
     raise AssertionError(f"Missing Zarr table in {out_dir}")
-
-
-def _read_spectrum_modes(out_dir: Path) -> list[dict[str, Any]]:
-    candidates: list[Path] = [
-        out_dir / "eigen" / "spectrum.v2.json",
-        out_dir / "eigen" / "spectrum.v3.json",
-        out_dir / "eigen" / "spectrum.json",
-        out_dir / "spectrum.v2.json",
-    ]
-    candidates.extend(sorted(out_dir.rglob("spectrum.v2.json")))
-    candidates.extend(sorted(out_dir.rglob("spectrum.json")))
-    for spec_path in candidates:
-        if spec_path.is_file():
-            payload = json.loads(spec_path.read_text(encoding="utf-8"))
-            if "samples" in payload and isinstance(payload["samples"], list) and payload["samples"]:
-                modes: list[dict[str, Any]] = []
-                for si, sample in enumerate(payload["samples"]):
-                    s_idx = int(sample.get("sample_index", si))
-                    for m in sample.get("modes", []):
-                        mc = dict(m)
-                        mc.setdefault("sample_index", s_idx)
-                        modes.append(mc)
-                return modes
-            if "modes" in payload and isinstance(payload["modes"], list):
-                return list(payload["modes"])
-    raise AssertionError(f"Missing eigen spectrum JSON in {out_dir}")
-
-
-def _read_response_sweep(out_dir: Path) -> dict[str, Any]:
-    for cand in (
-        out_dir / "response" / "magnetic_response_sweep.v1.json",
-        out_dir / "frequency_response" / "response.v1.json",
-        out_dir / "frequency_response" / "response.json",
-        out_dir / "response.v1.json",
-    ):
-        if cand.is_file():
-            return json.loads(cand.read_text(encoding="utf-8"))
-    raise AssertionError(f"Missing frequency response sweep JSON in {out_dir}")
 
 
 def _load_complex_zarr_array(out_dir: Path, zarr_rel_path: str) -> np.ndarray:
@@ -1345,7 +1312,7 @@ def oracle_bilayer_clamped_free_shear_modes(
 def oracle_lorentzian_peak_frequency(freqs_hz: Sequence[float], response_sq: Sequence[float]) -> float:
     """Locate resonance peak frequency to sub-grid precision via inverse-Lorentzian 3-point fit.
 
-    Near a damped resonance, 1 / |R(f)|^2 = a * (f - f_0)^2 + b is strictly quadratic in f.
+    The fit approximates the local inverse response by a quadratic near an isolated peak.
     """
     f = np.asarray(freqs_hz, dtype=np.float64)
     y = np.asarray(response_sq, dtype=np.float64)
@@ -1376,7 +1343,10 @@ def oracle_check_kramers_kronig_passivity(
     v_fm_m3: float,
     p_abs_w: float,
 ) -> dict[str, float]:
-    """Verify Kramers-Kronig passivity and power-susceptibility identity under exp(+i*omega*t).
+    """Check passivity and the power identity at one frequency under exp(+i*omega*t).
+
+    The historical function name is retained for compatibility. Checking the
+    Kramers-Kronig dispersion relations would require additional spectral data.
 
     Under exp(+i*omega*t), the dissipative Hermitian tensor is chi'' = (i / 2) * (chi - chi^H) >= 0,
     and absorbed magnetic power satisfies P_abs = 0.5 * mu0 * omega * V_FM * Re(h^H chi'' h).
@@ -3040,20 +3010,21 @@ def run_g13_1(
 
         out_dir = work_dir / f"g13_1a_plate_fem_{dev}"
         summary, out_dir = run_problem_direct(ir, until_s=None, out_dir=out_dir)
-        lane_name, receipt = extract_lane_and_receipt(
-            out_dir, summary, expected_engine="fem", expected_device=dev
+        lane_name, receipt, spectrum = extract_spectral_lane_and_receipt(
+            out_dir, summary, problem_ir=ir, expected_engine="fem", expected_device=dev,
+            spectral_kind="eigenmodes", expected_mode_count=8,
         )
         sha = zarr_tree_sha256(out_dir)
         archives[f"g13_1a_plate_fem_{dev}"] = sha
 
-        modes = sorted(_read_spectrum_modes(out_dir), key=_mode_freq_hz)
+        modes = sorted(spectrum["modes"], key=_mode_freq_hz)
         assert len(modes) >= 3, f"[G13.1a:fem_{dev}] Expected >= 3 physical modes, got {len(modes)}"
         # Zero spurious pressure modes: every mode must be real, positive, low-residual, and >= 0.95*f_A0
         max_res = 0.0
         for m in modes[:4]:
             w_re = _mode_omega_re(m)
             w_im = _mode_omega_im(m)
-            res = float(m.get("max_block_residual", 0.0))
+            res = float(m["max_block_residual"])
             max_res = max(max_res, res)
             assert w_re > 0.95 * (2.0 * math.pi * f_a0_ref), (
                 f"[G13.1a:fem_{dev}] Spurious low-frequency/pressure mode detected: {m}"
@@ -3169,10 +3140,11 @@ def run_g13_1(
     assert mech_lock.get("use_taylor_hood_p2_p1") is False, mech_lock
     out_lock = work_dir / "g13_1a_neg_tet4_nu0p475"
     s_lock, out_lock = run_problem_direct(ir_lock, until_s=None, out_dir=out_lock)
-    lane_lock, rec_lock = extract_lane_and_receipt(
-        out_lock, s_lock, expected_engine="fem", expected_device=neg_dev
+    lane_lock, rec_lock, spectrum = extract_spectral_lane_and_receipt(
+        out_lock, s_lock, problem_ir=ir_lock, expected_engine="fem", expected_device=neg_dev,
+        spectral_kind="eigenmodes", expected_mode_count=8,
     )
-    modes_lock = sorted(_read_spectrum_modes(out_lock), key=_mode_freq_hz)
+    modes_lock = sorted(spectrum["modes"], key=_mode_freq_hz)
     oracle_lock = oracle_elastomer_plate_modes(
         thickness_m=d_plate, kx_rad_m=kx_plate, mu_pa=MU_ELASTOMER, nu=0.475, rho_kg_m3=RHO_ELASTOMER
     )
@@ -3248,14 +3220,15 @@ def run_g13_1(
         assert mech_eig.get("use_taylor_hood_p2_p1") is True, mech_eig
         out_eig = work_dir / f"g13_1b_eig_fem_{dev}"
         s_eig, out_eig = run_problem_direct(ir_eig, until_s=None, out_dir=out_eig)
-        lane_eig, rec_eig = extract_lane_and_receipt(
-            out_eig, s_eig, expected_engine="fem", expected_device=dev
+        lane_eig, rec_eig, spectrum = extract_spectral_lane_and_receipt(
+            out_eig, s_eig, problem_ir=ir_eig, expected_engine="fem", expected_device=dev,
+            spectral_kind="eigenmodes", expected_mode_count=8,
         )
         sha_eig = zarr_tree_sha256(out_eig)
         archives[f"g13_1b_eig_fem_{dev}"] = sha_eig
 
         modes_c = sorted(
-            (m for m in _read_spectrum_modes(out_eig) if _mode_freq_hz(m) > 1.0e6),
+            (m for m in spectrum["modes"] if _mode_freq_hz(m) > 1.0e6),
             key=_mode_freq_hz,
         )
         assert modes_c, f"[G13.1b:eig:fem_{dev}] No positive coupled modes returned"
@@ -3265,7 +3238,7 @@ def run_g13_1(
             key=lambda m: float(m.get("mode_hybridization_index", 0.5)),
         )
         f_eig = _mode_freq_hz(target_mode)
-        eig_res = float(target_mode.get("max_block_residual", 0.0))
+        eig_res = float(target_mode["max_block_residual"])
         assert eig_res <= 1.0e-8, f"[G13.1b:eig:fem_{dev}] Coupled modal residual {eig_res:.3e} > 1e-8"
         coupled_eig_by_dev[dev] = f_eig
 
@@ -3288,13 +3261,13 @@ def run_g13_1(
         )
         out_fr = work_dir / f"g13_1b_fr_fem_{dev}"
         s_fr, out_fr = run_problem_direct(ir_fr, until_s=None, out_dir=out_fr)
-        lane_fr, rec_fr = extract_lane_and_receipt(
-            out_fr, s_fr, expected_engine="fem", expected_device=dev
+        lane_fr, rec_fr, sw = extract_spectral_lane_and_receipt(
+            out_fr, s_fr, problem_ir=ir_fr, expected_engine="fem", expected_device=dev,
+            spectral_kind="frequency_response",
         )
         sha_fr = zarr_tree_sha256(out_fr)
         archives[f"g13_1b_fr_fem_{dev}"] = sha_fr
 
-        sw = _read_response_sweep(out_fr)
         if dev == "gpu" and sw.get("cudss_npivots_status") == "measured":
             assert int(sw["cudss_npivots_max"]) == 0, (
                 f"[G13.1b:fr:fem_gpu] Non-zero cuDSS zero pivots: {sw['cudss_npivots_max']}"
@@ -3329,7 +3302,7 @@ def run_g13_1(
             min_kk_eig = min(min_kk_eig, kk["chi_diss_eig_min"] / max(kk["chi_diss_eig_max"], 1.0e-30))
             max_pow_id_err = max(max_pow_id_err, kk["power_identity_rel_err"])
             assert kk["chi_diss_eig_min"] >= -1.0e-8 * max(kk["chi_diss_eig_max"], 1.0e-30), (
-                f"[G13.1b:fr:fem_{dev}] Kramers-Kronig passivity violated: {kk}"
+                f"[G13.1b:fr:fem_{dev}] Negative dissipation at a sampled frequency: {kk}"
             )
             assert kk["power_identity_rel_err"] < 1.0e-5, (
                 f"[G13.1b:fr:fem_{dev}] Power-susceptibility identity mismatch: {kk}"
@@ -3365,8 +3338,8 @@ def run_g13_1(
                     "alpha": alpha_g,
                     "rayleigh_alpha_r_s_inv": alpha_r,
                 },
-                "observable_definition": "Driven FR peak matches Eigenmodes (<1e-4), P_abs > 0, Kramers-Kronig chi'' >= 0 & exact power-susceptibility identity, block residual < 1e-8",
-                "reference_oracle": {"f_eigen_hz": f_eig, "kk_passivity": "chi'' >= 0"},
+                "observable_definition": "Driven FR peak matches Eigenmodes (<1e-4), P_abs > 0, passive chi'' at sampled frequencies and power-susceptibility identity (<1e-5), block residual < 1e-8",
+                "reference_oracle": {"f_eigen_hz": f_eig, "kk_passivity": "chi'' >= 0 at the sampled frequencies"},
                 "measured_value": {
                     "f_peak_hz": f_peak,
                     "peak_absorbed_power_w": max(powers),
@@ -3380,7 +3353,10 @@ def run_g13_1(
                     "power_identity_rel_err": max_pow_id_err,
                     "max_block_residual": max(eig_res, max_fr_res),
                 },
-                "tolerance": {"peak_vs_eigen_rel": 1.0e-4, "block_residual": 1.0e-8},
+                "tolerance": {
+                    "peak_vs_eigen_rel": 1.0e-4, "block_residual": 1.0e-8,
+                    "power_identity_rel": 1.0e-5, "min_normalized_chi_diss_eig": -1.0e-8,
+                },
                 "passed": True,
                 "resolved_execution_lane": lane_fr,
                 "execution_receipt": {"eigenmodes": rec_eig, "frequency_response": rec_fr},
@@ -3389,7 +3365,7 @@ def run_g13_1(
         )
         print(
             f"  PASS G13.1b ({lane_fr}): f_peak vs f_eig err={peak_rel_err:.2e}, "
-            f"P_max={max(powers):.2e} W, KK_pow_err={max_pow_id_err:.2e}"
+            f"P_max={max(powers):.2e} W, power_identity_error={max_pow_id_err:.2e}"
         )
 
     if "cpu" in coupled_fr_by_dev and "gpu" in coupled_fr_by_dev:
@@ -3493,6 +3469,33 @@ def _measure_static_interface_jump(
         "slope_b": float(slope_b),
         "u_top": float(slope_b * float(np.max(zb)) + intercept_b),
     }
+
+
+_SchoenbergTrace = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def schoenberg_dynamic_parity(
+    cpu: dict[str, _SchoenbergTrace], gpu: dict[str, _SchoenbergTrace],
+) -> dict[str, float]:
+    """Compare every periodic sample, including the response to a viscous interface."""
+    errors = {}
+    for case in ("lossless", "damped"):
+        ta, ea, ua = cpu[case]
+        tb, eb, ub = gpu[case]
+        label = f"[G13.2d:{case}]"
+        assert ta.ndim == 1 and len(ta) > 0 and ta.shape == tb.shape, f"{label} clock length differs"
+        assert np.all(np.diff(ta) > 0) and np.all(np.diff(tb) > 0), f"{label} non-increasing clock"
+        assert np.all(np.isfinite(ta)) and np.all(np.isfinite(tb)), f"{label} nonfinite time"
+        assert np.allclose(ta, tb, rtol=2e-12, atol=0.0), f"{label} sample times differ"
+        for field, a, b in (("energy", ea, eb), ("displacement", ua, ub)):
+            assert a.shape == b.shape and len(a) == len(ta), f"{label} {field} sample shape differs"
+            assert np.all(np.isfinite(a)) and np.all(np.isfinite(b)), f"{label} nonfinite {field}"
+            scale = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+            assert scale > 0.0, f"{label} no {field} response"
+            error = float(np.max(np.abs(a - b))) / scale
+            assert error < 1.0e-9, f"{label} {field} CPU/GPU relative difference {error:.6e} >= 1e-9"
+            errors[f"{case}_{field}"] = error
+    return errors
 
 
 def run_g13_2(
@@ -3747,6 +3750,8 @@ def run_g13_2(
         measured_rt: dict[str, Any] = {}
         last_receipt = {}
         last_sha = ""
+        receipts_by_configuration: dict[str, dict[str, Any]] = {}
+        hashes_by_configuration: dict[str, dict[str, str]] = {}
         lane_name = ""
         rt_vec: list[complex] = []
 
@@ -3787,17 +3792,21 @@ def run_g13_2(
                 out_free = work_dir / f"g13_2b_{pol}_{damp_tag}_free_{lane_key}"
                 out_clamp = work_dir / f"g13_2b_{pol}_{damp_tag}_clamped_{lane_key}"
                 s_f, out_free = run_problem_direct(ir_free, until_s=None, out_dir=out_free)
-                _, out_clamp = run_problem_direct(ir_clamp, until_s=None, out_dir=out_clamp)
-                lane_name, receipt = extract_lane_and_receipt(
-                    out_free, s_f, expected_engine=engine, expected_device=device
+                s_c, out_clamp = run_problem_direct(ir_clamp, until_s=None, out_dir=out_clamp)
+                lane_name, pair, pts_f, pts_c = extract_spectral_response_pair(
+                    (out_free, ir_free, s_f), (out_clamp, ir_clamp, s_c),
+                    expected_engine=engine, expected_device=device, frequencies_hz=freqs_w,
                 )
                 sha_f = zarr_tree_sha256(out_free)
+                sha_c = zarr_tree_sha256(out_clamp)
                 archives[f"g13_2b_{pol}_{damp_tag}_{lane_key}"] = sha_f
-                last_receipt = receipt
+                archives[f"g13_2b_{pol}_{damp_tag}_free_{lane_key}"] = sha_f
+                archives[f"g13_2b_{pol}_{damp_tag}_clamped_{lane_key}"] = sha_c
+                configuration = f"{pol}_{damp_tag}"
+                receipts_by_configuration[configuration] = pair
+                hashes_by_configuration[configuration] = {"free": sha_f, "clamped": sha_c}
+                last_receipt = pair["free"]
                 last_sha = sha_f
-
-                pts_f = _read_response_sweep(out_free)["points"]
-                pts_c = _read_response_sweep(out_clamp)["points"]
 
                 for fi, f_hz in enumerate(freqs_w):
                     omega = 2.0 * math.pi * f_hz
@@ -3895,7 +3904,9 @@ def run_g13_2(
                 "passed": True,
                 "resolved_execution_lane": lane_name,
                 "execution_receipt": last_receipt,
+                "execution_receipt_by_configuration": receipts_by_configuration,
                 "zarr_archive_sha256": last_sha,
+                "zarr_archive_sha256_by_configuration": hashes_by_configuration,
             }
         )
         print(
@@ -3925,7 +3936,7 @@ def run_g13_2(
                     "passed": True,
                     "resolved_execution_lane": f"{backend}_cpu + {backend}_gpu",
                     "execution_receipt": {"parity_pair": [f"{backend}_cpu", f"{backend}_gpu"]},
-                    "zarr_archive_sha256": archives[f"g13_2b_P_damped_{backend}_gpu"],
+                    "zarr_archive_sha256": archives[f"g13_2b_P_damped_free_{backend}_gpu"],
                 }
             )
 
@@ -3984,13 +3995,14 @@ def run_g13_2(
             ir_flq = s.to_ir(stage_index=0, include_geometry_assets=False)
             out_flq = work_dir / f"g13_2b_floquet_fdm_{dev}"
             s_flq, out_flq = run_problem_direct(ir_flq, until_s=None, out_dir=out_flq)
-            lane_flq, rec_flq = extract_lane_and_receipt(
-                out_flq, s_flq, expected_engine="fdm", expected_device=dev
+            lane_flq, rec_flq, spectrum = extract_spectral_lane_and_receipt(
+                out_flq, s_flq, problem_ir=ir_flq, expected_engine="fdm", expected_device=dev,
+                spectral_kind="eigenmodes", expected_mode_count=6,
             )
             sha_flq = zarr_tree_sha256(out_flq)
             archives[f"g13_2b_floquet_fdm_{dev}"] = sha_flq
             modes_flq = sorted(
-                (m for m in _read_spectrum_modes(out_flq) if _mode_freq_hz(m) > 1.0e6),
+                (m for m in spectrum["modes"] if _mode_freq_hz(m) > 1.0e6),
                 key=_mode_freq_hz,
             )
             f1_meas = _mode_freq_hz(modes_flq[0])
@@ -4043,6 +4055,8 @@ def run_g13_2(
         last_receipt = {}
         last_sha = ""
         lane_name = ""
+        receipts_by_thickness = {}
+        hashes_by_thickness = {}
         for h_val in h_sweep:
             ir_f, nodes_th = build_g13_2c_thin_layer_fr_ir(
                 engine=engine,
@@ -4072,17 +4086,22 @@ def run_g13_2(
             out_f = work_dir / f"g13_2c_{h_tag}_free_{lane_key}"
             out_c = work_dir / f"g13_2c_{h_tag}_clamped_{lane_key}"
             s_f, out_f = run_problem_direct(ir_f, until_s=None, out_dir=out_f)
-            _, out_c = run_problem_direct(ir_c, until_s=None, out_dir=out_c)
-            lane_name, receipt = extract_lane_and_receipt(
-                out_f, s_f, expected_engine=engine, expected_device=device
+            s_c, out_c = run_problem_direct(ir_c, until_s=None, out_dir=out_c)
+            lane_name, pair, pts_f, pts_c = extract_spectral_response_pair(
+                (out_f, ir_f, s_f), (out_c, ir_c, s_c),
+                expected_engine=engine, expected_device=device, frequencies_hz=[f_thin_test],
             )
             sha_f = zarr_tree_sha256(out_f)
+            sha_c = zarr_tree_sha256(out_c)
+            receipts_by_thickness[h_tag] = pair
+            hashes_by_thickness[h_tag] = {"free": sha_f, "clamped": sha_c}
             archives[f"g13_2c_{h_tag}_{lane_key}"] = sha_f
-            last_receipt = receipt
+            archives[f"g13_2c_{h_tag}_free_{lane_key}"] = sha_f
+            archives[f"g13_2c_{h_tag}_clamped_{lane_key}"] = sha_c
+            last_receipt = pair["free"]
             last_sha = sha_f
 
-            pt_f = _read_response_sweep(out_f)["points"][0]
-            pt_c = _read_response_sweep(out_c)["points"][0]
+            pt_f, pt_c = pts_f[0], pts_c[0]
             u1 = _load_complex_zarr_array(out_f, pt_f["u_complex"]["zarr_array_path"])
             u2 = _load_complex_zarr_array(out_c, pt_c["u_complex"]["zarr_array_path"])
             l_tot_h = l_wave_a + h_val + l_wave_b
@@ -4117,7 +4136,7 @@ def run_g13_2(
             diffs_vs_schoenberg.append(max(abs(sc["R"] - ora_schoen_thin["R"]), abs(sc["T"] - ora_schoen_thin["T"])))
             diffs_vs_thin_oracle.append(max(abs(sc["R"] - ora_thin["R"]), abs(sc["T"] - ora_thin["T"])))
 
-        assert diffs_vs_schoenberg[-1] < diffs_vs_schoenberg[0] and diffs_vs_schoenberg[-1] < 0.03, (
+        assert all(b < a for a, b in zip(diffs_vs_schoenberg, diffs_vs_schoenberg[1:])) and diffs_vs_schoenberg[-1] < 0.03, (
             f"[G13.2c:{lane_key}] Thin-layer failed to converge to Schoenberg as h->0: {diffs_vs_schoenberg}"
         )
         cases.append(
@@ -4140,6 +4159,8 @@ def run_g13_2(
                 "tolerance": 0.03,
                 "passed": True,
                 "resolved_execution_lane": lane_name,
+                "execution_receipt_by_thickness": receipts_by_thickness,
+                "zarr_archive_sha256_by_thickness": hashes_by_thickness,
                 "execution_receipt": last_receipt,
                 "zarr_archive_sha256": last_sha,
             }
@@ -4151,7 +4172,7 @@ def run_g13_2(
 
     # ── G13.2d: Time-Domain Schoenberg Lossless Conservation (D=0) & Passive Decay (D>0) ──
     d_n_dyn = 0.25 * props["Z_L"]
-    lane_schoen_dyn_e0: dict[str, np.ndarray] = {}
+    dynamic_traces: dict[str, dict[str, _SchoenbergTrace]] = {}
     for engine, device in lanes:
         lane_key = f"{engine}_{device}"
         ir_d0, t_pulse_s, t_end_s = build_g13_2d_schoenberg_dynamics_ir(
@@ -4175,7 +4196,6 @@ def run_g13_2(
         drift_d0 = float(np.max(np.abs(e_free0 - e_free0[0])) / e_free0[0])
         tol_d0 = 1.0e-5 if engine == "fem" else 1.0e-3
         assert drift_d0 < tol_d0, f"[G13.2d:lossless:{lane_key}] Schoenberg lossless drift {drift_d0:.3e} >= {tol_d0:.1e}"
-        lane_schoen_dyn_e0[lane_key] = e_d0
 
         ir_dp, _, _ = build_g13_2d_schoenberg_dynamics_ir(
             engine=engine, device=device, k_n=k_n, k_t=k_t, d_n=d_n_dyn
@@ -4190,7 +4210,12 @@ def run_g13_2(
         rows_dp = load_table_rows(out_dp)
         ts_dp = np.array([r["t"] for r in rows_dp], dtype=np.float64)
         e_dp = np.array([r["e_el"] + r["e_kin_el"] for r in rows_dp], dtype=np.float64)
+        dynamic_traces[lane_key] = {
+            "lossless": (ts_d0, e_d0, np.stack(load_all_frames(out_d0, "u"))),
+            "damped": (ts_dp, e_dp, np.stack(load_all_frames(out_dp, "u"))),
+        }
         e_free_dp = e_dp[ts_dp > 1.1 * t_pulse_s]
+        assert len(e_free_dp) >= 10 and e_free_dp[0] > 0.0 and np.all(e_free_dp >= 0.0)
         assert float(e_free_dp[-1]) < 0.95 * float(e_free_dp[0]), (
             f"[G13.2d:damped:{lane_key}] Expected passive Schoenberg viscous decay, "
             f"got E_end={e_free_dp[-1]:.3e} vs E_start={e_free_dp[0]:.3e}"
@@ -4220,27 +4245,29 @@ def run_g13_2(
         )
 
     for backend in ("fdm", "fem"):
-        if f"{backend}_cpu" in lane_schoen_dyn_e0 and f"{backend}_gpu" in lane_schoen_dyn_e0:
-            a, b = lane_schoen_dyn_e0[f"{backend}_cpu"], lane_schoen_dyn_e0[f"{backend}_gpu"]
-            n_min = min(len(a), len(b))
-            par = float(np.max(np.abs(a[:n_min] - b[:n_min])) / max(float(np.max(np.abs(a[:n_min]))), 1.0e-30))
-            assert par < 1.0e-9, f"[G13.2d:{backend}] Dynamic Schoenberg CPU<->GPU parity {par:.3e} >= 1e-9"
+        if f"{backend}_cpu" in dynamic_traces and f"{backend}_gpu" in dynamic_traces:
+            errors = schoenberg_dynamic_parity(dynamic_traces[f"{backend}_cpu"], dynamic_traces[f"{backend}_gpu"])
+            par = max(errors.values())
             cases.append(
                 {
                     "case_id": f"g13_2d_schoenberg_dynamic_cpu_gpu_parity_{backend}",
                     "pillar": "g13_2",
                     "geometry": "Schoenberg dynamic bilayer",
                     "boundary_conditions": "same as G13.2d",
-                    "si_parameters": {"K_n_N_m3": k_n},
-                    "observable_definition": f"CPU<->GPU parity of lossless Schoenberg dynamic energy on {backend}",
+                    "si_parameters": {"K_n_N_m3": k_n, "D_n_Pa_s_m": [0.0, d_n_dyn]},
+                    "observable_definition": f"Peak-normalized energy and displacement differences on aligned lossless and damped {backend} traces",
                     "reference_oracle": 0.0,
-                    "measured_value": {"max_rel_diff": par},
+                    "measured_value": {"max_rel_diff": par, **errors},
                     "error_norm": par,
                     "tolerance": 1.0e-9,
                     "passed": True,
                     "resolved_execution_lane": f"{backend}_cpu + {backend}_gpu",
                     "execution_receipt": {"parity_pair": [f"{backend}_cpu", f"{backend}_gpu"]},
                     "zarr_archive_sha256": archives[f"g13_2d_lossless_{backend}_gpu"],
+                    "zarr_archive_sha256_by_trace": {
+                        f"{mode}_{device}": archives[f"g13_2d_{mode}_{backend}_{device}"]
+                        for mode in ("lossless", "damped") for device in ("cpu", "gpu")
+                    },
                 }
             )
 

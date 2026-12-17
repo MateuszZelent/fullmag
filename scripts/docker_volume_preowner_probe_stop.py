@@ -29,6 +29,14 @@ WORKER_CGROUP_DEFERRED_REASON = (
     'delegated worker cgroup CPU quota probe failed: '
     'delegated worker root is not on a cgroup v2 filesystem'
 )
+GPU_TIMEOUT_REASON = (
+    'native Docker host profile initialization failed: native runtime service failed: '
+    'nvidia-smi exceeded its bounded sampling timeout'
+)
+DRAINED_REASONS = {
+    'drained-worker-cgroup-deferred': WORKER_CGROUP_DEFERRED_REASON,
+    'drained-gpu-timeout': GPU_TIMEOUT_REASON,
+}
 DRAINED_ADMISSION_SCHEMA = 'fullmag.pre-owner-drained-diagnostic-admission.v1'
 
 
@@ -50,11 +58,34 @@ def require_offer_fence(resume, fence_path):
         'GPU offer diagnostic path differs from the resume receipt')
 
 
+def operation_origin(pins):
+    selected = [(phase, pins.get(phase + '_attempt')) for phase in ('resume', 'iteration')
+                if pins.get(phase + '_attempt') is not None]
+    require(len(selected) == 1, 'exactly one resume or iteration pin required')
+    phase, attempt = selected[0]
+    require(isinstance(attempt, str) and re.fullmatch('[0-9a-f]{32}', attempt), 'full operation pin required')
+    return phase, attempt
+
+
+def validate_iteration_drain(record, backend_id, process_sha):
+    require(isinstance(record, dict)
+            and record.get('schema') == 'fullmag.docker-idle-restart-drain.v1'
+            and record.get('backend_container_id') == backend_id
+            and record.get('process_receipt_sha256') == process_sha
+            and isinstance(record.get('process_receipt'), dict)
+            and record['process_receipt'].get('state') == 'drained',
+            'GPU timeout requires the same drained process as the pinned restart')
+
+
 def validate_origin(development, resume, document, scope):
-    for record, phase, attempt in ((development, 'development', scope['attempt']),
-                                   (resume, 'resume', scope['resume_attempt'])):
+    origin, successor = operation_origin(scope)
+    iteration = origin == 'iteration'
+    predecessor_state = 'succeeded' if iteration else 'failed-confirmed'
+    for record, phase, attempt, state in (
+            (development, 'development', scope['attempt'], predecessor_state),
+            (resume, origin, successor, 'failed-confirmed')):
         require(record.get('schema') == 'fullmag.docker-build-operation.v1'
-                and record.get('phase') == phase and record.get('state') == 'failed-confirmed'
+                and record.get('phase') == phase and record.get('state') == state
                 and record.get('attempt') == attempt
                 and record.get('compose_project') == scope['project']
                 and record.get('control_volume') == scope['volume']
@@ -76,7 +107,19 @@ def validate_origin(development, resume, document, scope):
     if isinstance(error_text, str) and '. Diagnostic: ' in error_text:
         require_offer_fence(resume, error_text.partition('. Diagnostic: ')[2])
         mode = 'empty-gpu-offers'
-    if error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
+    if iteration:
+        env = document.get('services', {}).get('backend', {}).get('environment', {})
+        require(error_text == 'Runtime startup failed; diagnostic API retained: ' + GPU_TIMEOUT_REASON
+                and env.get('FULLMAG_DOCKER_DEVICE_ACCESS') == 'gpu'
+                and not any(key.startswith('FULLMAG_STARTUP_') for key in env)
+                and development.get('config_sha256') == scope['config_sha256'],
+                'iteration requires the exact unclaimed GPU probe timeout')
+        for role in ('backend', 'frontend'):
+            identifier = development.get(role + '_container')
+            require(isinstance(identifier, str) and re.fullmatch('[0-9a-f]{64}', identifier)
+                    and resume.get(role + '_container') == identifier,
+                    'iteration requires both originally registered containers')
+    if iteration or error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
         cgroup = resume.get('worker_cgroup')
         require(isinstance(cgroup, dict)
                 and cgroup.get('schema') == 'fullmag.worker-cgroup-ready.v1'
@@ -92,7 +135,7 @@ def validate_origin(development, resume, document, scope):
             if recorded_backend is not None:
                 require(recorded_backend == cgroup['container_id'],
                         'worker-cgroup delegation container differs from pinned backend')
-        mode = 'drained-worker-cgroup-deferred'
+        mode = 'drained-gpu-timeout' if iteration else 'drained-worker-cgroup-deferred'
     require(mode is not None, 'not a supported pre-owner startup failure')
     require(set(document.get('services', {})) == {'backend', 'frontend'}
             and document['services']['backend'].get('environment', {}).get('FULLMAG_STARTUP_ENABLED') != '1'
@@ -175,12 +218,6 @@ def gpu_probe(mode, *, live):
 
 DRAINED_PRESERVATION_PROBE = r'''import hashlib,json,os,pathlib,re,stat,sys,uuid
 
-WORKER_CGROUP_DEFERRED_REASON = (
-    'native Docker host profile initialization failed: '
-    'delegated worker cgroup CPU quota probe failed: '
-    'delegated worker root is not on a cgroup v2 filesystem'
-)
-
 def bounded(path, maximum=1048576):
  p=pathlib.Path(path)
  if any(x.is_symlink() for x in (p,*p.parents)): raise RuntimeError('evidence traverses symlink')
@@ -257,7 +294,7 @@ def preserved_drained(fence, control_root='/opt/fullmag/runtime-control',
  owner=unique_object(owner_raw,'historical owner')
  owner_pids=validate_drained_owner(owner)
  store_owner=store/'runtime-services/OWNER.json'
- if os.path.lexists(store_owner):
+ if STRICT_TIMEOUT or os.path.lexists(store_owner):
   if bounded(store_owner,256*1024)!=owner_raw:
    raise RuntimeError('store historical owner differs from runtime-control owner')
  process_raw=bounded(control/'runtime-service/process-tree.json',1048576)
@@ -283,11 +320,12 @@ def preserved_drained(fence, control_root='/opt/fullmag/runtime-control',
  if (fence_doc.get('schema')!='fullmag.api-runtime-failure-fence.v1'
      or fence_doc.get('stage')!='runtime_startup'
      or not reason_lines
-     or reason_lines[0]!=WORKER_CGROUP_DEFERRED_REASON):
-  raise RuntimeError('failure fence does not match worker-cgroup deferral')
+     or reason_lines[0]!=EXPECTED_DRAINED_REASON
+     or (STRICT_TIMEOUT and fence_doc['reason'] not in (EXPECTED_DRAINED_REASON,EXPECTED_DRAINED_REASON+'\n'))):
+  raise RuntimeError('failure fence does not match the pinned startup failure')
  ledger_file=ledger_dir/'HOST_RESOURCE_LEDGER.json'
  ledger_sha=None
- if os.path.lexists(ledger_file):
+ if STRICT_TIMEOUT or os.path.lexists(ledger_file):
   ledger_raw=bounded(ledger_file,4*1024*1024)
   ledger_doc=unique_object(ledger_raw,'group ledger')
   if ledger_doc.get('schema_version')!='host_resource_ledger.v4' or ledger_doc.get('reservations')!=[]:
@@ -357,6 +395,13 @@ print(json.dumps({'preserved':preserved_after,'api':process_pin(api[0]),
 '''
 
 
+def drained_probe(mode, *, live):
+    require(mode in DRAINED_REASONS, 'unknown drained diagnostic')
+    source = DRAINED_LIVE_PROBE if live else DRAINED_PRESERVATION_PROBE
+    return (f'EXPECTED_DRAINED_REASON = {DRAINED_REASONS[mode]!r}\n'
+            f'STRICT_TIMEOUT = {mode == "drained-gpu-timeout"!r}\n' + source)
+
+
 def validate_drained_diagnostic_evidence(value):
     import uuid
     require(isinstance(value, dict) and value.get('schema') == DRAINED_ADMISSION_SCHEMA,
@@ -390,6 +435,34 @@ def service_pin(actual):
             'started_at': actual['State']['StartedAt'], 'fingerprint': fingerprint(actual)}
 
 
+def clean_exit_time(row):
+    from docker_volume_development_interrupted import _docker_timestamp_ns
+    state = row['State']
+    require(state.get('Status') == 'exited' and state.get('Error') == ''
+            and all(state.get(key) is False for key in ('Running', 'Paused', 'Restarting', 'OOMKilled', 'Dead'))
+            and all(type(x) is int and x == 0 for x in (state.get('Pid'), state.get('ExitCode'), row.get('RestartCount'))),
+            'frontend is not a clean, unrestarted exit')
+    net = row.get('NetworkSettings')
+    require(isinstance(net, dict) and net.get('Ports') == {} and isinstance(net.get('Networks'), dict)
+            and all(isinstance(endpoint, dict) and endpoint.get('EndpointID') == ''
+                    for endpoint in net['Networks'].values()),
+            'exited frontend retains a network endpoint')
+    require(isinstance(state.get('StartedAt'), str) and isinstance(state.get('FinishedAt'), str)
+            and _docker_timestamp_ns(state['FinishedAt']) > _docker_timestamp_ns(state['StartedAt']),
+            'frontend exit did not follow its pinned start')
+    return state['FinishedAt']
+
+
+def frontend_exit(row, mode, origin):
+    if row['State'].get('Running') is True:
+        return None
+    require(mode == 'drained-gpu-timeout' and origin['phase'] == 'iteration'
+            and origin['frontend_container'] == row['Id']
+            and origin['frontend_started_at'] == row['State'].get('StartedAt'),
+            'expected a running or pinned, cleanly exited frontend')
+    return clean_exit_time(row)
+
+
 def assert_consumers(control, operation, ids):
     from docker_volume_unclaimed_cancellation import _project_container_ids, _volume_consumer_ids
     helper = control._assert_live_operation_helper(operation)
@@ -407,28 +480,34 @@ def collect(control, args, selected, operation):
     from docker_volume_stop_diagnostic import _port_matches
     from docker_volume_stop_unadmitted import _validate_network
     dev_root = 'development/attempts/' + args.attempt
-    resume_root = 'resume/attempts/' + args.resume_attempt
+    origin, successor = operation_origin(vars(args))
+    resume_root = origin + '/attempts/' + successor
     dev_raw, resume_raw = (control.read_bytes(root + '/terminal.json') for root in (dev_root, resume_root))
     development, resume = json.loads(dev_raw), json.loads(resume_raw)
     require(control.read_bytes('development/current.json') == dev_raw
-            and control.read_bytes('resume/current.json') == resume_raw, 'origin is no longer current')
+            and control.read_bytes(origin + '/current.json') == resume_raw, 'origin is no longer current')
     document = control.read(dev_root + '/compose.json')
-    scope = {'attempt': args.attempt, 'resume_attempt': args.resume_attempt,
+    scope = {'attempt': args.attempt, origin + '_attempt': successor,
              'source_root': str(selected), 'project': control.project,
              'volume': control.volume, 'config_sha256': args.config_sha256}
     mode = validate_origin(development, resume, document, scope)
     require(development['inputs']['image_id'] == control.image, 'control helper/backend image differs')
     _port_matches(document, args.port)
     ids = {role: _compose_container_id(document, role) for role in ('backend', 'frontend')}
-    if mode == 'drained-worker-cgroup-deferred':
+    if mode in DRAINED_REASONS:
         require(resume['worker_cgroup']['container_id'] == ids['backend'],
                 'worker-cgroup delegation receipt binds a different backend container')
+    if origin == 'iteration':
+        require(all(resume[role + '_container'] == ids[role] for role in ids),
+                'iteration service identity differs from live Compose')
     actual = {role: inspect_container(identifier) for role, identifier in ids.items()}
+    exited_at = frontend_exit(actual['frontend'], mode, resume)
     for role, row in actual.items():
         validate_source_labels(row, control.identity)
         state = row['State']
         require(row['Image'] == document['services'][role]['image']
-                and state.get('Running') is True and state.get('OOMKilled') is False
+                and (state.get('Running') is True or (role == 'frontend' and exited_at is not None))
+                and state.get('OOMKilled') is False
                 and state.get('Restarting') is False
                 and state.get('StartedAt') == resume[role + '_started_at'], 'service incarnation differs')
         images = json.loads(docker_capture('image', 'inspect', row['Image']).stdout)
@@ -440,15 +519,18 @@ def collect(control, args, selected, operation):
                 and mounts[target].get('Name') == control.volume
                 for target in ('/build', '/opt/fullmag/control', '/opt/fullmag/runtime-control', '/host-ledger')),
             'private native/build/control mounts differ')
-    _validate_network(actual, ids, control.project)
+    _validate_network(actual, ids, control.project, allow_stopped_frontend=exited_at is not None)
     assert_consumers(control, operation, ids)
-    live_probe = DRAINED_LIVE_PROBE if mode == 'drained-worker-cgroup-deferred' else gpu_probe(mode, live=True)
+    live_probe = (drained_probe if mode in DRAINED_REASONS else gpu_probe)(mode, live=True)
     result = docker_capture('exec', ids['backend'], 'python3', '-I', '-B', '-c', live_probe, timeout=60)
     lines = result.stdout.decode('utf-8').splitlines()
     require(len(lines) == 2, 'diagnostic observation is incomplete')
     admission, guest = (json.loads(line) for line in lines)
-    if mode == 'drained-worker-cgroup-deferred':
+    if mode in DRAINED_REASONS:
         validate_drained_diagnostic_evidence(admission)
+        if origin == 'iteration':
+            validate_iteration_drain(control.read(resume_root + '/backend-drain.json'),
+                                     ids['backend'], admission['process_receipt_sha256'])
         require(admission['fence_sha256'] == guest['preserved']['fence_sha256']
                 and admission['owner_sha256'] == guest['preserved']['owner_sha256']
                 and admission['process_receipt_sha256'] == guest['preserved']['process_receipt_sha256'],
@@ -460,38 +542,68 @@ def collect(control, args, selected, operation):
         require(admission['fence_sha256'] == guest['preserved']['fence_sha256'], 'fence changed during observation')
     assert_consumers(control, operation, ids)
     plan = {'schema': 'fullmag.preowner-probe-stop-plan.v1', 'mode': mode, 'scope': scope,
-            'development_sha256': sha(dev_raw), 'resume_sha256': sha(resume_raw),
+            'development_sha256': sha(dev_raw), origin + '_sha256': sha(resume_raw),
             'services': {role: service_pin(row) for role, row in actual.items()},
             'admission': admission, 'guest': guest,
             'controller_sha256': sha(Path(__file__).read_bytes()),
             'probe_sha256': sha(live_probe.encode()), 'native_drained': False}
+    if exited_at is not None:
+        plan['frontend_exited_at'] = exited_at
     return plan, actual
+
+
+def preservation_mounts(backend, volume, mode):
+    from docker_volume_linux_supervision_stop import readonly_mount
+    targets = ['/state', '/host-ledger', '/opt/fullmag/runtime-control']
+    if mode == 'drained-gpu-timeout':
+        # The owner in the store is a nested mount, not part of the host state bind.
+        target = '/state/runs/docker-all/session-store/runtime-services'
+        rows = [m for m in backend['HostConfig']['Mounts'] if m.get('Target') == target]
+        require(len(rows) == 1 and rows[0].get('Type') == 'volume' and rows[0].get('Source') == volume
+                and rows[0].get('VolumeOptions', {}).get('Subpath') == 'runtime-control/runtime-services',
+                'nested store owner is not the selected private runtime-control subpath')
+        targets.append(target)
+    return [arg for target in targets for arg in ('--mount', readonly_mount(backend, target))]
 
 
 def verify_preserved(control, backend, expected, *, mode='empty-gpu-probe'):
     from docker_build_control import bounded_capture
     from docker_volume_preowner_drained import _python_helper_args
-    from docker_volume_linux_supervision_stop import readonly_mount
-    if mode == 'drained-worker-cgroup-deferred':
-        code = DRAINED_PRESERVATION_PROBE + '\nprint(json.dumps(preserved_drained(sys.argv[1]),sort_keys=True))'
+    if mode in DRAINED_REASONS:
+        code = drained_probe(mode, live=False) + '\nprint(json.dumps(preserved_drained(sys.argv[1]),sort_keys=True))'
     else:
         code = gpu_probe(mode, live=False) + '\nprint(json.dumps(preserved(sys.argv[1])))'
     command = 'python3 -I -B -c ' + shlex.quote(code) + ' ' + shlex.quote(expected['fence_path'])
     helper = _python_helper_args(control, command, backend['Image'])
     offset = helper.index('--entrypoint')
-    mounts = []
-    for target in ('/state', '/host-ledger', '/opt/fullmag/runtime-control'):
-        mounts += ['--mount', readonly_mount(backend, target)]
-    helper[offset:offset] = mounts
+    helper[offset:offset] = preservation_mounts(backend, control.volume, mode)
     result = bounded_capture(helper, data=b'', timeout=90, maximum=1024 * 1024)
-    require(result.returncode == 0 and json.loads(result.stdout) == expected,
-            'preserved native control/fence/ledger differs after stop')
+    require(result.returncode == 0, 'read-only preservation probe failed')
+    require(json.loads(result.stdout) == expected,
+            'preserved native control/fence/ledger differs from the live diagnostic')
+
+
+def stop_or_verify(role, original, frontend_exited_at):
+    if role == 'frontend' and frontend_exited_at is not None:
+        after = inspect_container(original['Id'])
+        require(service_pin(after) == service_pin(original)
+                and clean_exit_time(after) == frontend_exited_at,
+                'previously exited frontend changed')
+        return
+    docker_capture('stop', '--time', '-1', original['Id'], timeout=60)
+    after = inspect_container(original['Id'])
+    state = after['State']
+    require(service_pin(after) == service_pin(original)
+            and state.get('Running') is False and state.get('Pid') == 0
+            and state.get('ExitCode') in ({0} if role == 'backend' else {0, 143})
+            and state.get('OOMKilled') is False, 'graceful stop is not confirmed')
 
 
 def stop(args):
     from docker_dev import _compose_identity, _select_source
     from docker_dev_host import require_host
-    for value, pattern in ((args.attempt, '[0-9a-f]{32}'), (args.resume_attempt, '[0-9a-f]{32}'),
+    origin, successor = operation_origin(vars(args))
+    for value, pattern in ((args.attempt, '[0-9a-f]{32}'),
                            (args.config_sha256, '[0-9a-f]{64}'), (args.image_id, 'sha256:[0-9a-f]{64}')):
         require(isinstance(value, str) and re.fullmatch(pattern, value), 'full immutable pins required')
     require(type(args.apply) is bool and args.apply == (args.expected_plan_sha256 is not None),
@@ -504,15 +616,17 @@ def stop(args):
     control = BuildControl(identity, args.image_id)
     require(not control.namespace, 'namespaced native control is outside this recipe')
     phase = PHASE if args.apply else PHASE + '-preview'
-    inputs = {'attempt': args.attempt, 'resume_attempt': args.resume_attempt,
+    inputs = {'attempt': args.attempt, origin + '_attempt': successor,
               'source_root': str(selected), 'config_sha256': args.config_sha256,
               'port': args.port, 'image_id': args.image_id,
               'controller_sha256': sha(Path(__file__).read_bytes())}
-    journal_path = 'verification/' + PHASE + '-' + args.resume_attempt + '.json'
+    journal_path = 'verification/' + PHASE + '-' + successor + '.json'
     require(control.read(journal_path, optional=True) is None,
             'stop intent already exists; observe it without repeating the signal')
     with control.operation(phase, inputs) as operation:
         plan, actual = collect(control, args, selected, operation)
+        if origin == 'iteration':
+            verify_preserved(control, actual['backend'], plan['guest']['preserved'], mode=plan['mode'])
         digest = sha(canonical(plan))
         control.write(operation['root'] + '/plan.json', plan)
         if not args.apply:
@@ -531,14 +645,7 @@ def stop(args):
         control.write(journal_path, journal)
         operation['daemon_pending'] = True
         for role in ('backend', 'frontend'):
-            original = actual[role]
-            docker_capture('stop', '--time', '-1', original['Id'], timeout=60)
-            after = inspect_container(original['Id'])
-            state = after['State']
-            require(service_pin(after) == service_pin(original)
-                    and state.get('Running') is False and state.get('Pid') == 0
-                    and state.get('ExitCode') in ({0} if role == 'backend' else {0, 143})
-                    and state.get('OOMKilled') is False, 'graceful stop is not confirmed')
+            stop_or_verify(role, actual[role], plan.get('frontend_exited_at'))
         verify_preserved(control, actual['backend'], plan['guest']['preserved'], mode=plan['mode'])
         journal.update(state='stopped-confirmed', data_preserved=True)
         control.write(journal_path, journal)

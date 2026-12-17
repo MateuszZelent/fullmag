@@ -179,64 +179,49 @@ def run_probe(cmd_name: str, case: str) -> dict[str, Any]:
     return _extract_json(proc.stdout)
 
 
-def load_all_frames(out_dir: Path, name: str) -> tuple[list[float], list[np.ndarray]]:
-    """Load all saved frames and timestamps for field `name` from Zarr or JSON snapshots."""
-    field_dir = out_dir / "fields" / name
-    if field_dir.is_dir():
-        files = sorted(field_dir.glob("step_*.json"))
-        if files:
-            times, frames = [], []
-            for fp in files:
-                snap = json.loads(fp.read_text(encoding="utf-8"))
-                cc = int(snap["component_count"])
-                arr = np.asarray(snap["values"], dtype=np.float64)
-                times.append(float(snap.get("time_seconds", snap.get("t", 0.0))))
-                frames.append(arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc))
-            return times, frames
-    stages_dir = out_dir / "state.zarr" / "stages"
-    if stages_dir.is_dir():
-        cands = sorted(stages_dir.glob(f"*/fields/{name}"))
-        if cands:
-            fdir = cands[-1]
-            zarray = json.loads((fdir / ".zarray").read_text(encoding="utf-8"))
-            zattrs = json.loads((fdir / ".zattrs").read_text(encoding="utf-8"))
-            n_frames = int(zarray["shape"][0])
-            default_cc = 6 if name in ("eps", "sigma") else 3
-            cc = int(zattrs.get("component_count", default_cc))
-            frames = []
-            for idx in range(n_frames):
-                arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
-                frames.append(arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc))
-            # Recover timestamps from table or frames.json
-            tlist = [float(i) for i in range(n_frames)]
-            fj = out_dir / "frames.json"
-            if fj.is_file():
-                fmeta = json.loads(fj.read_text(encoding="utf-8"))
-                if isinstance(fmeta, list) and len(fmeta) >= n_frames:
-                    tlist = [float(f.get("time_s", f.get("t", i))) for i, f in enumerate(fmeta[:n_frames])]
-            return tlist, frames
-    raise AssertionError(f"Missing field {name!r} in {out_dir}")
+def load_periodic_frames(
+    out_dir: Path, name: str, period_s: float, end_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read the equally spaced stage series, excluding any off-grid terminal snapshot."""
+    stages = list((out_dir / "state.zarr" / "stages").glob("stage_*"))
+    if len(stages) != 1 or not (math.isfinite(period_s) and 0.0 < period_s <= end_s < math.inf):
+        raise ValueError(f"Expected one G3 stage and a positive sample period in {out_dir}")
+    stage = stages[0]
+    table, field = stage / "table", stage / "fields" / name
+    # A G3 table and its fields always have the same period and start at zero.
+    intervals = end_s / period_s
+    count = 1 + math.floor(intervals + 64 * math.ulp(intervals))
 
+    def samples(path: Path) -> np.ndarray:
+        spec = json.loads((path / ".zarray").read_text(encoding="utf-8"))
+        rows, cols = spec["shape"]
+        stride, width = spec["chunks"]
+        if (rows != count or cols <= 0 or stride <= 0 or width != cols
+                or spec["dtype"] != "<f8" or spec["compressor"] is not None
+                or spec.get("filters") or spec["order"] != "C"):
+            raise ValueError(f"Expected {count} uncompressed G3 sample rows in {path}")
+        data = np.empty((rows, cols), dtype=np.float64)
+        for i in range(0, rows, stride):
+            block = data[i:i + stride]
+            raw = np.fromfile(path / f"{i // stride}.0", dtype="<f8")
+            if raw.size not in (block.size, stride * cols):
+                raise ValueError(f"Invalid sample chunk at {path}, row {i}")
+            block[:] = raw[:block.size].reshape(block.shape)
+            if not np.isfinite(block).all():
+                raise ValueError(f"Nonfinite sample at {path}, row {i}")
+        return data
 
-def load_table_times_and_rows(out_dir: Path) -> list[dict[str, float]]:
-    stages_dir = out_dir / "state.zarr" / "stages"
-    if stages_dir.is_dir():
-        table_dirs = sorted(stages_dir.glob("*/table"))
-        if table_dirs:
-            tdir = table_dirs[-1]
-            zarray = json.loads((tdir / ".zarray").read_text(encoding="utf-8"))
-            zattrs = json.loads((tdir / ".zattrs").read_text(encoding="utf-8"))
-            cols = [str(c) for c in zattrs["quantities"]]
-            n_rows, n_cols = int(zarray["shape"][0]), int(zarray["shape"][1])
-            chunk_rows = int(zarray["chunks"][0])
-            rows_out: list[dict[str, float]] = []
-            for r in range(n_rows):
-                cidx, off = r // chunk_rows, r % chunk_rows
-                raw = np.frombuffer((tdir / f"{cidx}.0").read_bytes(), dtype="<f8").reshape(-1, n_cols)
-                row_d = {col.lower(): float(raw[off, j]) for j, col in enumerate(cols)}
-                rows_out.append(row_d)
-            return rows_out
-    raise AssertionError(f"Missing Zarr table in {out_dir}")
+    labels = json.loads((table / ".zattrs").read_text(encoding="utf-8"))["quantities"]
+    rows = samples(table)
+    if len(labels) != rows.shape[1] or labels.count("t") != 1:
+        raise ValueError(f"Missing or ambiguous sample times in {table}")
+    times = rows[:, labels.index("t")]
+    expected = np.arange(count, dtype=np.float64) * period_s
+    if not np.allclose(times, expected, rtol=2e-12, atol=0.0):
+        raise ValueError(f"Incomplete or nonuniform G3 sample grid in {out_dir}")
+    if json.loads((field / ".zattrs").read_text(encoding="utf-8"))["quantity"] != name:
+        raise ValueError(f"Wrong sampled quantity in {field}")
+    return times, samples(field)
 
 
 def _read_spectrum_modes(out_dir: Path) -> list[dict[str, Any]]:
@@ -418,7 +403,6 @@ def _run_absorber_reflection_angle(
         )
         abl_layer = None
         if with_absorber and kind == "abl":
-            # Smooth cubic/smootherstep sponge ABL with calibrated target_reflection = 1e-6
             abl_layer = SpatialAbsorbingLayer(
                 layer_id="g3_abl_zplus",
                 name="G3 Sponge ABL z+",
@@ -476,7 +460,7 @@ def _run_absorber_reflection_angle(
         summary, out_dir = run_problem_direct(ir, until_s=t_end, out_dir=out_dir)
         lane, receipt = extract_lane_and_receipt(out_dir, summary)
         sha = zarr_tree_sha256(out_dir)
-        _, frames = load_all_frames(out_dir, "u")
+        _, frames = load_periodic_frames(out_dir, "u", sample_every, t_end)
         # Extract probe plane iz = nz_prop - 8 (128 nm in front of absorber) across all frames, shape (n_t, nx, 3)
         iz_probe = nz_prop - 8
         probe_ts = np.stack([fr.reshape(nz_dom, ny, nx, 3)[iz_probe, 0, :, :] for fr in frames], axis=0)
@@ -484,9 +468,9 @@ def _run_absorber_reflection_angle(
 
     u_abs, lane_abs, receipt_abs, sha_abs = build_and_run(nz_short, True, f"{kind}_deg{int(angle_deg)}_abs")
     u_ref, _, _, sha_ref = build_and_run(nz_ref, False, f"{kind}_deg{int(angle_deg)}_ref")
-    n_t = min(len(u_abs), len(u_ref))
-    u_abs = u_abs[:n_t]
-    u_ref = u_ref[:n_t]
+    if u_abs.shape != u_ref.shape:
+        raise ValueError("G3 reference and absorber probes must share a sample grid")
+    n_t = len(u_ref)
     u_refl = u_abs - u_ref
 
     # Project onto spatial Fourier mode k_x (cos(2*pi*x/Lambda_x)) for oblique, or mean over x for 0 deg
@@ -523,6 +507,8 @@ def _run_absorber_reflection_angle(
         "ppw_longitudinal": ppw_l,
         "absorber_thickness_over_lambda_max": abs_thick_m / lam_max,
         "R_max_in_band": r_max_band,
+        "sample_count": n_t,
+        "period_s": sample_every,
         "R_at_f0": r_f0,
         "R_time_domain_L2": r_td_l2,
         "lane": lane_abs,
@@ -692,11 +678,11 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
     archives["g3_yz_linbo3_idt_td"] = sha_idt
 
     # Measure far-field z+ surface phase velocity via exact continuous-time carrier DFT phase slope k_R = -d(arg S(x; f_saw))/dx!
-    _, u_idt_frames = load_all_frames(out_idt, "u")
+    idt_times, u_idt_frames = load_periodic_frames(out_idt, "u", save_dt_idt, t_end_idt)
     uz_tx = np.array([fr.reshape(nz_idt, 1, nx_idt, 3)[-1, 0, :, 2] for fr in u_idt_frames], dtype=np.float64)
     # Use particle velocity v_z = du_z/dt (zero DC step leakage) and far-field x window cleanly downstream of IDT!
-    vz_tx = np.diff(uz_tx, axis=0) / save_dt_idt
-    ts_idt = (np.arange(len(vz_tx), dtype=np.float64) + 0.5) * save_dt_idt
+    vz_tx = np.diff(uz_tx, axis=0) / np.diff(idt_times)[:, None]
+    ts_idt = 0.5 * (idt_times[1:] + idt_times[:-1])
     sx_carrier = np.exp(-1j * 2.0 * math.pi * f_saw * ts_idt) @ vz_tx
     ix1, ix2 = int(0.62 * nx_idt), int(0.84 * nx_idt)
     dist_x = (ix2 - ix1) * dx_idt
@@ -772,15 +758,15 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
     sha_th = zarr_tree_sha256(out_th)
     archives["g3_thomsen_bipolar"] = sha_th
 
-    _, eps_frames = load_all_frames(out_th, "eps")
+    th_times, eps_frames = load_periodic_frames(out_th, "eps", save_th, t_end_th)
     # Inspect strain pulse at two far-field interior slices x_a = 240 nm (ix=160) and x_b = 480 nm (ix=320)
     ix_a, ix_b = 160, 320
     exx_a = np.array([fr.reshape(2, 1, nx_th, 6)[0, 0, ix_a, 0] for fr in eps_frames])
     exx_b = np.array([fr.reshape(2, 1, nx_th, 6)[0, 0, ix_b, 0] for fr in eps_frames])
     pos_peak = float(np.max(exx_b))
     neg_peak = float(np.min(exx_b))
-    t_pos = int(np.argmax(exx_b)) * save_th
-    t_neg = int(np.argmin(exx_b)) * save_th
+    t_pos = float(th_times[np.argmax(exx_b)])
+    t_neg = float(th_times[np.argmin(exx_b)])
     bipolar_ratio = min(abs(pos_peak), abs(neg_peak)) / max(abs(pos_peak), abs(neg_peak))
     assert pos_peak > 0.0 and neg_peak < 0.0, f"Thomsen pulse must be bipolar: pos={pos_peak}, neg={neg_peak}"
     assert bipolar_ratio > 0.5, f"Thomsen bipolar symmetry ratio too small: {bipolar_ratio:.3f}"
@@ -849,6 +835,8 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
                     "observable_definition": "Amplitude reflection coefficient R(omega) = ||u_refl(omega)|| / ||u_inc(omega)|| via enlarged reference subtraction (u_refl = u_abs - u_ref)",
                     "reference_oracle": {"R_amplitude_bound": 1.0e-3},
                     "measured_value": {
+                        "sample_count": res_r["sample_count"],
+                        "period_s": res_r["period_s"],
                         "R_max_in_band": res_r["R_max_in_band"],
                         "R_at_f0": res_r["R_at_f0"],
                         "R_time_domain_L2": res_r["R_time_domain_L2"],
@@ -863,7 +851,8 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
             )
             print(
                 f"  PASS {abs_kind.upper()} theta={int(angle_deg):2d} deg ({res_r['lane']}): "
-                f"R_max_band={res_r['R_max_in_band']:.3e}, R_f0={res_r['R_at_f0']:.3e}, R_TD={res_r['R_time_domain_L2']:.3e} (<1e-3)"
+                f"R_max_band={res_r['R_max_in_band']:.3e} < 1e-3, "
+                f"R_f0={res_r['R_at_f0']:.3e}, R_TD={res_r['R_time_domain_L2']:.3e} (diagnostic)"
             )
 
     # 5. Cross-lane native PML & ABL verification probes (FDM CPU, FEM CPU, FEM GPU: Central Difference & Gen-alpha)

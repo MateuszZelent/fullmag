@@ -45,6 +45,50 @@ mod tests {
     };
 
     #[test]
+    fn terminal_confirmation_preserves_the_accepted_minimizer_row() {
+        use crate::types::StepStats;
+
+        use crate::artifact_pipeline::ArtifactPipeline;
+        use crate::artifacts::FieldArtifactContext;
+
+        let output = tempfile::tempdir().unwrap();
+        let context = FieldArtifactContext {
+            snapshot_owner: None,
+            problem_name: "confirmation".into(),
+            ir_version: "v0".into(),
+            source_hash: None,
+            execution_mode: fullmag_ir::ExecutionMode::Strict,
+            layout: serde_json::json!({"kind": "fem"}),
+            magnetization_field_semantics: Ok(None),
+            execution_resolution: None,
+        };
+        let mut pipeline = ArtifactPipeline::start(output.path().into(), context, 2).unwrap();
+        for streaming in [false, true] {
+            let mut recorder = if streaming {
+                ArtifactRecorder::streaming(ExecutionProvenance::default(), pipeline.sender())
+            } else {
+                ArtifactRecorder::in_memory(ExecutionProvenance::default())
+            };
+            let accepted = StepStats { step: 1, max_dm_dt: 4.0, ..StepStats::default() };
+            recorder.record_solver_step(&accepted);
+            recorder.record_scalar(&accepted).unwrap();
+            let mut rows = vec![accepted];
+            let terminal = StepStats { step: 1, max_dm_dt: 0.0, ..StepStats::default() };
+            let confirmation = super::record_terminal_observation(&mut recorder, &mut rows, terminal)
+                .unwrap();
+            assert_eq!(confirmation.is_some(), streaming);
+            assert_eq!(rows.len(), if streaming { 1 } else { 2 });
+            assert_eq!((rows[0].step, rows[0].max_dm_dt), (1, 4.0));
+            let observed = confirmation.as_ref().unwrap_or_else(|| rows.last().unwrap());
+            assert_eq!((observed.step, observed.max_dm_dt), (1, 0.0));
+            let trace = recorder.take_solver_steps();
+            assert_eq!(trace.len(), 1);
+            assert_eq!((trace[0].step, trace[0].max_dm_dt), (1, 4.0));
+        }
+        assert_eq!(pipeline.finish().unwrap().scalar_rows_written, 1);
+    }
+
+    #[test]
     fn terminal_fields_follow_the_accepted_state_when_physical_time_does_not_advance() {
         let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
         let displacement = |step: u64| FieldSnapshot {
@@ -148,6 +192,23 @@ pub(crate) struct NativeFemRelaxationFinalization {
     pub(crate) paused: bool,
     pub(crate) preview_handoff: FemPreviewHandoff,
     pub(crate) fem_gpu_receipt_request: Option<String>,
+}
+
+fn record_terminal_observation(
+    artifacts: &mut ArtifactRecorder,
+    steps: &mut Vec<StepStats>,
+    terminal: StepStats,
+) -> Result<Option<StepStats>, RunError> {
+    if artifacts.is_streaming() && steps.last().is_some_and(|row| row.step == terminal.step) {
+        // The initial or accepted state is already in both output traces.
+        // Retain the new diagnostics separately from the sampled state.
+        return Ok(Some(terminal));
+    }
+    // A standalone probe has no prior sample. In-memory consumers such as
+    // hysteresis read the confirmed torque and energy from the final row.
+    artifacts.record_scalar(&terminal)?;
+    steps.push(terminal);
+    Ok(None)
 }
 
 fn terminal_scheduled_field_actions(
@@ -680,18 +741,15 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
         }
     }
     artifacts.replace_provenance_synchronously(final_provenance.clone())?;
+    let mut confirmation = None;
     if let Some(mut terminal_stats) = finalization.terminal_stats {
-        // Retain a terminal torque-confirmation observation for final-state
-        // provenance. The artifact writer marks same-step observations as
-        // non-accepted, so this cannot inflate accepted-step telemetry.
         ensure_fem_object_scalars(&mut terminal_stats, plan);
         if terminal_stats.vortex_core.is_none() {
             if let Some(tracker) = vortex_terminal.filter(|_| vortex_during_run) {
                 terminal_stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
             }
         }
-        artifacts.record_scalar(&terminal_stats)?;
-        steps.push(terminal_stats);
+        confirmation = record_terminal_observation(&mut artifacts, &mut steps, terminal_stats)?;
     }
     ensure_fem_object_scalars(&mut final_stats, plan);
     let finalization_start = std::time::Instant::now();
@@ -983,7 +1041,9 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
                 magnetization_carrier: magnetization_carrier.clone(),
             });
         }
-        if let Some(last_step) = steps.last_mut() {
+        if let Some(observation) = confirmation.as_mut() {
+            *observation = terminal_stats;
+        } else if let Some(last_step) = steps.last_mut() {
             *last_step = terminal_stats;
         }
     } else {
@@ -1252,6 +1312,14 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     }
     let (mut field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     let mut auxiliary_artifacts = Vec::new();
+    if let Some(observation) = confirmation {
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path: "solver/terminal_observation.v1.json".into(),
+            bytes: serde_json::to_vec(&observation).map_err(|error| RunError {
+                message: format!("failed to encode FEM terminal observation: {error}"),
+            })?,
+        });
+    }
     let node_map_bytes = serde_json::to_vec(&final_node_map).map_err(|error| RunError {
         message: format!("failed to encode final FEM local-node map: {error}"),
     })?;

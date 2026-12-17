@@ -117,7 +117,16 @@
       ],
       "sources": [
         "table-store",
-        "table-final-step"
+        "table-final-step",
+        "fdm-accepted-relax-state",
+        "fdm-cpu-relax-fields",
+        "fdm-hpc-relax-fields",
+        "cuda-multilayer-accepted-output",
+        "cuda-multilayer-sample-check",
+        "cuda-multilayer-sample-case",
+        "cuda-minimizer-accepted-fields",
+        "cuda-step-fields",
+        "cuda-step-field-test"
       ]
     },
     {
@@ -643,6 +652,90 @@
       "responsibility": "Verify accepted-step rows at the initial, periodic, and terminal states."
     },
     {
+      "id": "fdm-accepted-relax-state",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "record_relaxation_state",
+      "responsibility": "Emit the initial and accepted states and evaluate the loaded energy window in both CPU drivers."
+    },
+    {
+      "id": "fdm-cpu-relax-fields",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_coupled_single_grid_fdm_cpu",
+      "responsibility": "Sample the coupled CPU equilibrium at step zero and the accepted iterates."
+    },
+    {
+      "id": "fdm-hpc-relax-fields",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_single_grid",
+      "responsibility": "Sample mechanical and magnetic observables at the same accepted HPC step."
+    },
+    {
+      "id": "cuda-multilayer-accepted-output",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb.rs",
+      "symbol": "execute_cuda_fdm_multilayer_projected_bb",
+      "responsibility": "Publish a due scalar row and reuse each accepted field at terminal publication."
+    },
+    {
+      "id": "cuda-multilayer-sample-check",
+      "path": "examples/validation/magnetoelastic_uniform_loads.py",
+      "symbol": "check_multilayer_relaxation_samples",
+      "responsibility": "Verify scalar steps, unique field counts, equilibrium and agreement of regular and stage fields."
+    },
+    {
+      "id": "cuda-multilayer-sample-case",
+      "path": "examples/validation/test_task08_fdm_gpu_cuda.py",
+      "symbol": "test_multilayer_bb_accepted_samples",
+      "responsibility": "Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack."
+    },
+    {
+      "id": "cuda-minimizer-accepted-fields",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs",
+      "symbol": "record_accepted_state",
+      "responsibility": "Publish scalar data and due fields only after accepting the CUDA trial."
+    },
+    {
+      "id": "cuda-step-fields",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs",
+      "symbol": "record_cuda_due_fields",
+      "responsibility": "Share per-field cadence and snapshot deduplication with final publication."
+    },
+    {
+      "id": "cuda-step-field-test",
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "cuda_direct_minimizers_save_each_due_field_at_the_accepted_step",
+      "responsibility": "Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state."
+    },
+    {
+      "id": "fem-final-observation",
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "finalize_native_fem_relaxation_with_vortex",
+      "responsibility": "Keep the native terminal observation without resampling an already published state."
+    },
+    {
+      "id": "solver-advance-count",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "solver_advance_count",
+      "responsibility": "Use the accepted trace or the final step relative to the checkpoint."
+    },
+    {
+      "id": "fem-observation-test",
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium",
+      "responsibility": "Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update."
+    },
+    {
+      "id": "fem-terminal-test",
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "terminal_confirmation_preserves_the_accepted_minimizer_row",
+      "responsibility": "Preserve the accepted row and its distinct same-step diagnostic after a successful update."
+    },
+    {
+      "id": "fem-count-test",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_torque_confirmation_does_not_count_as_an_advance",
+      "responsibility": "Count no extra step for initial and terminal torque confirmations."
+    },
+    {
       "id": "native-fem-origin-limit",
       "path": "crates/fullmag-runner/src/dispatch.rs",
       "symbol": "native_fem_requires_initial_snapshot",
@@ -1022,6 +1115,31 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_initial_periodic_and_final_accepted_steps",
       "scope": "Accepted-step cadence and final-state insertion."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium",
+      "scope": "Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "terminal_confirmation_preserves_the_accepted_minimizer_row",
+      "scope": "Preserve the accepted row and its distinct same-step diagnostic after a successful update."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_torque_confirmation_does_not_count_as_an_advance",
+      "scope": "Count no extra step for initial and terminal torque confirmations."
+    },
+    {
+      "path": "examples/validation/test_task08_fdm_gpu_cuda.py",
+      "symbol": "test_multilayer_bb_accepted_samples",
+      "scope": "Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "cuda_direct_minimizers_save_each_due_field_at_the_accepted_step",
+      "scope": "Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state."
     },
     {
       "path": "crates/fullmag-runner/src/dispatch.rs",

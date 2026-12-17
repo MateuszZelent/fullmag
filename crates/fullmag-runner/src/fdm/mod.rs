@@ -16,6 +16,20 @@ pub(crate) mod spectral;
 use crate::types::FdmFftExecutionProvenance;
 use crate::types::RunError;
 
+/// The native topology splits interior faces itself. Restore the original
+/// integrated body force at the ABI boundary, leaving exterior half cells intact.
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+fn native_face_body_forces(
+    grid: &fullmag_engine::fdm::cpu::elastodynamics::staggered_grid::StaggeredVirieuxGrid,
+) -> [Vec<f64>; 3] {
+    let mut loads = [&grid.faces_x, &grid.faces_y, &grid.faces_z]
+        .map(|faces| faces.iter().map(|f| f.static_body_force).collect::<Vec<_>>());
+    for split in &grid.v22.split_faces {
+        loads[split.axis][split.face_idx] += split.body_force_half;
+    }
+    loads
+}
+
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 /// Native FDM currently samples the mass part of the mechanical heat bath.
 /// A local tensor/stiffness damping term requires the matching stochastic stress.

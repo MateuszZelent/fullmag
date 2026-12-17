@@ -51,7 +51,7 @@ use crate::relaxation::llg_overdamped_uses_pure_damping;
 use crate::relaxation::RelaxationEnergyPlateauWindow;
 use crate::runtime_registry::RuntimeRegistry;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-use crate::schedules::{advance_due_schedules, collect_field_schedules, OutputSchedule};
+use crate::schedules::{collect_field_schedules, FieldScheduleClock, OutputSchedule};
 pub(crate) use crate::solver_runtime::engine::{EngineResolution, FdmEngine};
 use crate::solver_runtime::fem_crossover::resolve_auto_fem_plan_device;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -2839,7 +2839,7 @@ fn execute_pure_elastic_native_fem(
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics(start_time_s))?;
     let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
     let mut steps = Vec::new();
     let wall_start = std::time::Instant::now();
@@ -2885,27 +2885,23 @@ fn execute_pure_elastic_native_fem(
         let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
         record_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let dt_nominal = exec_plan
             .fixed_timestep
             .or(mech.mechanical_dt)
-            .unwrap_or(1.0e-13)
-            .max(1.0e-21);
+            .unwrap_or(1.0e-13);
 
         let stats0 = build_stats(&backend, 0, start_time_s, dt_nominal)?;
         artifacts.record_scalar(&stats0)?;
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if crate::schedules::is_due(start_time_s, sched.next_time) {
+            if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_time = Some(start_time_s);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_fields(
@@ -2919,12 +2915,13 @@ fn execute_pure_elastic_native_fem(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
         {
             backend.step_mech_only(t, dt_step)?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -2934,18 +2931,12 @@ fn execute_pure_elastic_native_fem(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_fields(&backend, &due_names, step_count, t, dt_step, &mut artifacts)?;
@@ -4234,7 +4225,7 @@ fn record_native_fem_initial_field_snapshots(
             targets,
         )?;
     }
-    advance_due_schedules(field_schedules, current_stats.time);
+    FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time);
 
     Ok(())
 }
@@ -4648,9 +4639,16 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
+    let clock = FieldScheduleClock::for_fem(plan);
+    if clock.is_mechanical() {
+        artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
+    }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
     if native_relaxation_step.is_some() && current_stats.step == 0 {
         artifacts.record_scalar(&current_stats)?;
+        if artifacts.is_streaming() {
+            steps.push(current_stats.clone());
+        }
     }
     if stage_autosave_initial_table_requested
         && current_stats.step == 0
@@ -5309,7 +5307,7 @@ mod tests {
         let mut plan = fullmag_ir::FdmPlanIR::default();
         plan.has_oersted_cylinder = true;
 
-        assert_eq!(unsupported_cpu_fdm_terms(&plan, &[]), vec!["oersted"]);
+        assert_eq!(unsupported_cpu_fdm_terms(FdmEngine::CpuReference, &plan, &[]), vec!["oersted"]);
     }
 
     #[test]
@@ -5352,7 +5350,7 @@ mod tests {
         }];
 
         assert_eq!(
-            unsupported_cpu_fdm_terms(&plan, &[]),
+            unsupported_cpu_fdm_terms(FdmEngine::CpuReference, &plan, &[]),
             vec!["gpu_charge_transport"]
         );
     }
@@ -6704,7 +6702,7 @@ mod tests {
             "initial native FEM field snapshots must mutate their schedules"
         );
         assert!(
-            helper_body.contains("advance_due_schedules(field_schedules, current_stats.time)"),
+            helper_body.contains("FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time)"),
             "a successful step-0 snapshot must advance the schedule before the first accepted step"
         );
     }

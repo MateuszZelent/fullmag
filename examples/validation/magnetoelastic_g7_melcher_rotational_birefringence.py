@@ -39,8 +39,16 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G7"
+SHEAR_DT_S = 1.0e-22
+SHEAR_B2_PA = 3.0e6
+SHEAR_KU1_PA = 1.0e6
 ENGINE_ALIASES = {"cpu_reference": "fdm_cpu_reference", "cuda_fdm": "fdm_cuda"}
 MU0 = 4.0 * math.pi * 1.0e-7
 
@@ -321,8 +329,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     (b) Full 3D spectral gap ratio Delta f_3D(k||z) / Delta f_3D(k||x) = sqrt(2) * |B2 - Ku1| / |B2 + Ku1| (< 0.5%)
         via real fullmag-bin Eigenmodes on both FDM CPU and FDM GPU!
     Plus exact cancellation check at Ku1 = B2!"""
-    b2 = 3.0e6
-    ku1 = 1.0e6
+    b2, ku1 = SHEAR_B2_PA, SHEAR_KU1_PA
     # Expected ratios:
     # Matrix element ratio = |B2 - Ku1| / |B2 + Ku1| = 2/4 = 0.5
     # Full 3D spectral gap ratio = sqrt(2) * |B2 - Ku1| / |B2 + Ku1| = sqrt(2)/2 = 0.70710678...
@@ -334,7 +341,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     #     Case X: d_x u_z = gamma0 (eps_xz = +gamma0/2, omega_xz = -gamma0/2) -> H_mel_x = -(B2 + Ku1)*gamma0/(mu0*Ms)
     lbox = 40.0e-9
     disp_shear = 4.0e-13  # gamma0 = 1e-5
-    dt = 1.0e-22
+    dt = SHEAR_DT_S
 
     def eval_hmel_for_shear(axis: str) -> tuple[float, dict[str, Any]]:
         fm.reset()
@@ -372,6 +379,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         ir = _attach_zarr_stage_autosave(ir, stage_id=f"g7_matel_{axis}", fields=("H_eff",), scalars=("E_mel",), every_s=dt)
         out = work_dir / f"g7_matel_{axis}.zarr"
         summary, out = run_problem_direct(ir, until_s=dt, out_dir=out)
+        require_single_coupled_step(out, summary, dt)
         h_arr = _load_zarr_frames(out, "H_eff")[-1]
         return float(np.mean(h_arr[:, 0])), summary
 
@@ -755,15 +763,17 @@ def _matrix_element_case(work_dir: Path, mel: dict[str, Any], archives: dict[str
     resolved_lane = None
     runs = {}
     digests = {}
+    shear_hx = {}
     for role, axis in (("numerator", "z"), ("denominator", "x")):
         key = f"g7_matel_{axis}"
         out = work_dir / f"{key}.zarr"
         summary = mel["shear_summaries"][axis]
         if (summary.get("status") != "completed" or type(summary.get("final_step")) is not int
-                or summary["final_step"] < 0 or not summary.get("output_dir")
+                or summary["final_step"] != 1 or not summary.get("output_dir")
                 or Path(summary["output_dir"]).resolve() != out.resolve() or not (out / "metadata.json").is_file()):
             raise ValueError(f"G7 {key}: missing completed native run for {out}")
-        # The CLI summary identifies this run; its metadata supplies the observed engine.
+        require_single_coupled_step(out, summary, SHEAR_DT_S)
+        shear_hx[axis] = float(np.mean(_load_zarr_frames(out, "H_eff")[-1][:, 0]))
         engine, receipt = extract_lane_and_receipt(out, {})
         resolved = receipt.get("resolved_execution") or {}
         expected = {"backend": "fdm", "device": "cpu", "precision": "double", "mode": "strict"}
@@ -777,12 +787,21 @@ def _matrix_element_case(work_dir: Path, mel: dict[str, Any], archives: dict[str
         digests[key] = zarr_tree_sha256(out)
         runs[role] = {"archive_key": key, "output_dir": summary["output_dir"], "status": summary["status"],
                       "final_step": summary["final_step"], **receipt}
+    if shear_hx["x"] == 0.0:
+        raise ValueError("G7 matrix ratio has a zero denominator")
+    observed = abs(shear_hx["z"] / shear_hx["x"])
+    expected = abs(SHEAR_B2_PA - SHEAR_KU1_PA) / abs(SHEAR_B2_PA + SHEAR_KU1_PA)
+    error = abs(observed - expected) / expected
+    if (not math.isfinite(error) or error >= 1e-9 or mel["ratio_mat_exact"] != expected
+            or not math.isclose(observed, mel["ratio_mat_meas"], rel_tol=1e-12)
+            or not math.isclose(error, mel["err_mat"], rel_tol=1e-12, abs_tol=1e-15)):
+        raise ValueError("G7 matrix ratio disagrees with the terminal shear fields")
     archives.update(digests)
     return {
         "case_id": "g7_melcher_matrix_element_ratio",
         "geometry": "40nm isotropic-elastic uniaxial cube (m0 || z || e_u, Ku1=1 MPa, B2=3 MPa)",
         "boundary_conditions": "Pure affine shear d_z u_x (k || z) vs d_x u_z (k || x), demag=False",
-        "si_parameters": {"B2_MPa": 3.0, "Ku1_MPa": 1.0},
+        "si_parameters": {"B2_MPa": SHEAR_B2_PA / 1e6, "Ku1_MPa": SHEAR_KU1_PA / 1e6, "dt_s": SHEAR_DT_S},
         "observable_definition": "Mass-normalized single-polarization coupling matrix-element ratio |H_mel(d_z u_x)| / |H_mel(d_x u_z)| vs |B2 - Ku1| / |B2 + Ku1|",
         "reference_oracle": {"ratio_mat_elem": mel["ratio_mat_exact"]},
         "measured_value": {"ratio_mat_elem": mel["ratio_mat_meas"]},

@@ -11,7 +11,7 @@ use crate::fdm::gpu::cuda::spin_transport::{
 use crate::fdm::gpu::cuda::transport_publication::accepted_transport_field_snapshots;
 use crate::preview::build_grid_preview_field;
 use crate::quantities::normalized_quantity_name;
-use crate::schedules::{advance_due_schedules, is_due, same_time, OutputSchedule};
+use crate::schedules::{same_time, FieldScheduleClock, OutputSchedule};
 use crate::types::{FieldSnapshot, LivePreviewField, LivePreviewRequest, RunError, StepStats};
 use fullmag_ir::FdmPlanIR;
 
@@ -292,12 +292,13 @@ pub(crate) fn capture_initial_cuda_fields(
     capture_ledger: &mut CudaFieldCaptureLedger,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
+    let clock = FieldScheduleClock::for_fdm(plan);
     let mut due_field_names = Vec::new();
     append_unique_field_names(
         &mut due_field_names,
         field_schedules
             .iter()
-            .filter(|schedule| is_due(stats.time, schedule.next_time))
+            .filter(|schedule| clock.output_due(schedule, stats.time))
             .map(|schedule| schedule.name.clone()),
     );
     // The stage origin is a real initialized state even when an accepted-step
@@ -368,7 +369,7 @@ pub(crate) fn capture_initial_cuda_fields(
         }
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
-    advance_due_schedules(field_schedules, stats.time);
+    clock.advance_outputs(field_schedules, stats.time);
     Ok(())
 }
 
@@ -406,9 +407,10 @@ pub(crate) fn record_cuda_initial_scalar(
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
+    let clock = FieldScheduleClock::for_fdm(plan);
     let output_ir_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(stats.time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, stats.time));
     let scalar_due = default_scalar_trace
         || scalar_row_is_scheduled(output_ir_due, artifacts.accepted_step_table_due(stats.step));
     if !scalar_due {
@@ -418,7 +420,7 @@ pub(crate) fn record_cuda_initial_scalar(
     let published = super::canonical_fdm_publication_stats(plan, stats.clone());
     artifacts.record_scalar(&published)?;
     steps.push(published);
-    advance_due_schedules(scalar_schedules, stats.time);
+    clock.advance_outputs(scalar_schedules, stats.time);
     Ok(())
 }
 
@@ -437,9 +439,10 @@ pub(crate) fn record_cuda_due_outputs(
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
     track_vortex: bool,
 ) -> Result<(), RunError> {
+    let clock = FieldScheduleClock::for_fdm(plan);
     let output_ir_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(stats.time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, stats.time));
     let stage_table_due = artifacts.accepted_step_table_due(stats.step);
     let sampled_stats = if output_ir_due && !stage_table_due {
         let mut sampled_stats = stats.clone();
@@ -465,7 +468,7 @@ pub(crate) fn record_cuda_due_outputs(
         artifacts.record_scalar(&published)?;
         steps.push(published);
         if output_ir_due {
-            advance_due_schedules(scalar_schedules, stats.time);
+            clock.advance_outputs(scalar_schedules, stats.time);
         }
     }
 
@@ -474,14 +477,35 @@ pub(crate) fn record_cuda_due_outputs(
         &mut due_field_names,
         field_schedules
             .iter()
-            .filter(|schedule| is_due(stats.time, schedule.next_time))
+            .filter(|schedule| clock.output_due(schedule, stats.time))
             .map(|schedule| schedule.name.clone()),
     );
-    #[cfg(any(feature = "fem-gpu", feature = "cuda"))]
+    record_cuda_due_fields(
+        backend, plan, cell_count, stats, due_field_names, capture_ledger, artifacts, gpu_transport,
+    )?;
+    clock.advance_outputs(field_schedules, stats.time);
+    Ok(())
+}
+
+/// Merge ordinary output with per-field accepted-step requests. Direct
+/// minimizers have no periodic time events between the initial and final state.
+pub(super) fn record_cuda_due_fields(
+    backend: &NativeFdmBackend,
+    plan: &FdmPlanIR,
+    cell_count: usize,
+    stats: &StepStats,
+    mut due_field_names: Vec<String>,
+    capture_ledger: &mut CudaFieldCaptureLedger,
+    artifacts: &mut ArtifactRecorder,
+    gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+) -> Result<(), RunError> {
     append_unique_field_names(
         &mut due_field_names,
         artifacts.due_accepted_step_fields(stats.step, false),
     );
+    if due_field_names.is_empty() {
+        return Ok(());
+    }
     let due_field_names = capture_ledger.uncaptured_names(due_field_names, stats.step, stats.time);
     let mut transport_names = Vec::new();
     let mut native_names = Vec::new();
@@ -557,7 +581,6 @@ pub(crate) fn record_cuda_due_outputs(
         }
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
-    advance_due_schedules(field_schedules, stats.time);
     Ok(())
 }
 
@@ -574,6 +597,7 @@ pub(crate) fn record_cuda_final_outputs(
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
     track_vortex: bool,
 ) -> Result<(), RunError> {
+    let clock = FieldScheduleClock::for_fdm(plan);
     let Some(latest_stats) = latest_stats else {
         return Ok(());
     };
@@ -597,6 +621,8 @@ pub(crate) fn record_cuda_final_outputs(
     }
     let _ = scalar_schedules;
 
+    // The per-quantity ledger below deduplicates the actual accepted step.
+    // Two distinct coupled steps can be closer than the general output tolerance.
     let mut requested_field_names = Vec::new();
     let is_direct_minimizer =
         crate::relaxation::direct_minimizer::direct_minimizer_control(plan.relaxation.as_ref())
@@ -607,6 +633,7 @@ pub(crate) fn record_cuda_final_outputs(
             .iter()
             .filter(|schedule| {
                 is_direct_minimizer
+                    || clock.is_mechanical()
                     || schedule
                         .last_sampled_time
                         .map(|time| !same_time(time, latest_stats.time))

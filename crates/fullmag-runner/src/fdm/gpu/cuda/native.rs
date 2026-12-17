@@ -851,7 +851,7 @@ fn native_regional_field_drive_payload(
     let mut descriptors = Vec::with_capacity(specs.len());
 
     for spec in specs {
-        let (drive_id, field_xyz, field_scale, waveform, time_origin) = match spec {
+        let (drive_id, field_xyz, field_scale, waveform, mut time_origin) = match spec {
             NativeDriveSpec::Regional(resolved) => (
                 resolved.drive.id.as_str(),
                 resolved.field_xyz.as_slice(),
@@ -884,6 +884,7 @@ fn native_regional_field_drive_payload(
         let mut frequency_hz = 0.0;
         let mut phase_rad = 0.0;
         let mut offset = 0.0;
+        let mut waveform_origin_time_s = plan.time_stage.waveform_origin_time_s();
         let mut t_on_s = 0.0;
         let mut t_off_s = 0.0;
         let mut cutoff_hz = 0.0;
@@ -910,6 +911,19 @@ fn native_regional_field_drive_payload(
             fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off } => {
                 t_on_s = *t_on;
                 t_off_s = *t_off;
+                // Form each edge on the scheduler's absolute clock, then
+                // project it once. Both CUDA evaluators see solver time.
+                if crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical() {
+                    let origin = match time_origin {
+                        fullmag_ir::FieldTimeOriginIR::StageLocal => waveform_origin_time_s,
+                        fullmag_ir::FieldTimeOriginIR::Absolute => 0.0,
+                    };
+                    let start = plan.time_stage.start_time_s;
+                    t_on_s = (origin + t_on_s) - start;
+                    t_off_s = (origin + t_off_s) - start;
+                    time_origin = fullmag_ir::FieldTimeOriginIR::StageLocal;
+                    waveform_origin_time_s = start;
+                }
                 (
                     ffi::fullmag_fdm_regional_field_drive_waveform::FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE,
                     Vec::new(),
@@ -983,7 +997,7 @@ fn native_regional_field_drive_payload(
                 },
                 piecewise_point_count: (points_storage.len() / 2) as u64,
             },
-            waveform_origin_time_s: plan.time_stage.waveform_origin_time_s(),
+            waveform_origin_time_s,
         });
     }
     let mut time_programs = vec![Vec::new(); descriptors.len()];
@@ -1095,6 +1109,12 @@ pub(crate) struct NativeFdmBackend {
     centered_aligned_multilayer: bool,
     has_elastodynamics: bool,
     resolved_thermal_seed: Option<u64>,
+}
+
+#[cfg(feature = "cuda")]
+enum AdaptiveBatchBoundary {
+    Ordinary { target_time: f64, max_steps: u32 },
+    Rk45StageEnd(f64),
 }
 
 #[cfg(feature = "cuda")]
@@ -3234,6 +3254,9 @@ impl NativeFdmBackend {
                 .flat_map(|value| value.iter().copied())
                 .collect()
         });
+        let cylinder_edges = crate::time_events::mechanical_cylinder_pulse(plan)
+            .map(|edges| edges.map(|t| t - plan.time_stage.start_time_s))
+            .unwrap_or([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off]);
         let static_external_field_flat: Option<Vec<f64>> =
             plan.static_external_field_xyz.as_ref().map(|field| {
                 field
@@ -3361,8 +3384,8 @@ impl NativeFdmBackend {
             oersted_time_dep_freq: plan.oersted_time_dep_freq,
             oersted_time_dep_phase: plan.oersted_time_dep_phase,
             oersted_time_dep_offset: plan.oersted_time_dep_offset,
-            oersted_time_dep_t_on: plan.oersted_time_dep_t_on,
-            oersted_time_dep_t_off: plan.oersted_time_dep_t_off,
+            oersted_time_dep_t_on: cylinder_edges[0],
+            oersted_time_dep_t_off: cylinder_edges[1],
             oersted_field_xyz: uploaded_profile_flat
                 .as_ref()
                 .map_or(std::ptr::null(), |field| field.as_ptr()),
@@ -3928,7 +3951,7 @@ impl NativeFdmBackend {
         })
     }
 
-    fn set_coupled_energy_stats(&self, stats: &mut StepStats) -> Result<(), RunError> {
+    pub(super) fn set_coupled_energy_stats(&self, stats: &mut StepStats) -> Result<(), RunError> {
         let (e_el, e_kin_el, e_mel, residual, _, _) = self.get_mech_scalars()?;
         let piezo = self.get_piezo_scalars()?;
         stats.e_el = e_el;
@@ -3964,6 +3987,29 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("fullmag_fdm_backend_get_piezo_scalars_v1 failed"));
         }
         Ok(scalars)
+    }
+
+    /// Use the scalar sample for this trial, without another mechanical solve or transfer.
+    pub(crate) fn quasistatic_objective(&self, internal_j: f64) -> Result<f64, RunError> {
+        let mut potential_j = 0.0;
+        if self.has_elastodynamics {
+            let rc = unsafe {
+                ffi::fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+                    self.handle,
+                    &mut potential_j,
+                )
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(self.last_error_or("missing quasistatic load potential for CUDA trial"));
+            }
+        }
+        let objective_j = internal_j + potential_j;
+        if !objective_j.is_finite() {
+            return Err(RunError {
+                message: "nonfinite CUDA relaxation potential".to_string(),
+            });
+        }
+        Ok(objective_j)
     }
 
     pub(crate) fn get_mech_scalars(&self) -> Result<(f64, f64, f64, f64, f64, f64), RunError> {
@@ -4227,6 +4273,15 @@ impl NativeFdmBackend {
         dt: f64,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<StepStats>, RunError> {
+        self.step_single(dt, None, interrupt_signal)
+    }
+
+    pub(super) fn step_single(
+        &mut self,
+        dt: f64,
+        stage_end: Option<f64>,
+        interrupt_signal: Option<&AtomicBool>,
+    ) -> Result<Option<StepStats>, RunError> {
         self.set_interrupt_signal(interrupt_signal)?;
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
@@ -4255,7 +4310,14 @@ impl NativeFdmBackend {
             multilayer_pair_accumulation_count: 0,
         };
 
-        let rc = unsafe { ffi::fullmag_fdm_backend_step(self.handle, dt, &mut stats) };
+        let rc = unsafe {
+            match stage_end {
+                Some(end) => ffi::fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+                    self.handle, dt, end, &mut stats,
+                ),
+                None => ffi::fullmag_fdm_backend_step(self.handle, dt, &mut stats),
+            }
+        };
         if rc == ffi::FULLMAG_FDM_ERR_INTERRUPTED {
             return Ok(None);
         }
@@ -4271,7 +4333,11 @@ impl NativeFdmBackend {
             return Err(RunError { message });
         }
         if rc != ffi::FULLMAG_FDM_OK {
-            return Err(self.last_error_or("step failed"));
+            let mut error = self.last_error_or("step failed");
+            if stage_end.is_some() && rc == ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED {
+                self.append_failed_stage_end(&mut error);
+            }
+            return Err(error);
         }
 
         let adaptive_summary = self.copy_adaptive_attempt_summary()?;
@@ -4324,6 +4390,54 @@ impl NativeFdmBackend {
         max_steps: u32,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        self.run_adaptive_batch(
+            initial_dt,
+            AdaptiveBatchBoundary::Ordinary { target_time, max_steps },
+            interrupt_signal,
+        )
+    }
+
+    pub(crate) fn step_rk45_stage_end(
+        &mut self,
+        proposed_dt: f64,
+        stage_end: f64,
+    ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        self.run_adaptive_batch(proposed_dt, AdaptiveBatchBoundary::Rk45StageEnd(stage_end), None)
+    }
+
+    fn append_failed_stage_end(&self, error: &mut RunError) {
+        let mut failed = std::mem::MaybeUninit::uninit();
+        let mut count = 0;
+        let copied = unsafe {
+            ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                self.handle, failed.as_mut_ptr(), 1, &mut count,
+            )
+        };
+        if copied == ffi::FULLMAG_FDM_OK && count == 1 {
+            let rejected = unsafe { failed.assume_init() };
+            if rejected.decision == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED
+                && rejected.reason == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED
+            {
+                error.message.push_str(&format!(
+                    " (terminal_rk45 dt_attempt_s={:.17e} normalized_error={:.17e} dt_next_s={:.17e})",
+                    rejected.dt_attempt_seconds,
+                    rejected.normalized_error,
+                    rejected.dt_next_seconds,
+                ));
+            }
+        }
+    }
+
+    fn run_adaptive_batch(
+        &mut self,
+        initial_dt: f64,
+        boundary: AdaptiveBatchBoundary,
+        interrupt_signal: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        let (target_time, max_steps) = match boundary {
+            AdaptiveBatchBoundary::Ordinary { target_time, max_steps } => (target_time, max_steps),
+            AdaptiveBatchBoundary::Rk45StageEnd(end) => (end, 1),
+        };
         self.set_interrupt_signal(interrupt_signal)?;
         if !self.adaptive_timestep_enabled {
             return Err(RunError {
@@ -4343,22 +4457,42 @@ impl NativeFdmBackend {
             [std::mem::MaybeUninit::<ffi::fullmag_fdm_adaptive_batch_step_v1>::uninit();
                 ffi::FULLMAG_FDM_ADAPTIVE_BATCH_STEP_CAPACITY_V1];
         let mut count = 0u32;
-        let rc = unsafe {
-            ffi::fullmag_fdm_backend_step_adaptive_batch_v1(
-                self.handle,
-                initial_dt,
-                target_time,
-                max_steps,
-                records.as_mut_ptr().cast(),
-                records.len() as u32,
-                &mut count,
-            )
+        let rc = match boundary {
+            AdaptiveBatchBoundary::Ordinary { .. } => unsafe {
+                ffi::fullmag_fdm_backend_step_adaptive_batch_v1(
+                    self.handle,
+                    initial_dt,
+                    target_time,
+                    max_steps,
+                    records.as_mut_ptr().cast(),
+                    records.len() as u32,
+                    &mut count,
+                )
+            },
+            AdaptiveBatchBoundary::Rk45StageEnd(stage_end) => {
+                let rc = unsafe {
+                    ffi::fullmag_fdm_backend_step_rk45_stage_end_v1(
+                        self.handle,
+                        initial_dt,
+                        stage_end,
+                        records[0].as_mut_ptr(),
+                    )
+                };
+                count = u32::from(rc == ffi::FULLMAG_FDM_OK);
+                rc
+            }
         };
         if rc == ffi::FULLMAG_FDM_ERR_INTERRUPTED {
             return Ok(None);
         }
         if rc != ffi::FULLMAG_FDM_OK {
-            return Err(self.last_error_or("adaptive CUDA batch step failed"));
+            let mut error = self.last_error_or("adaptive CUDA batch step failed");
+            if rc == ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED
+                && matches!(boundary, AdaptiveBatchBoundary::Rk45StageEnd(_))
+            {
+                self.append_failed_stage_end(&mut error);
+            }
+            return Err(error);
         }
         if count == 0 || count > max_steps {
             return Err(RunError {
@@ -4410,11 +4544,14 @@ impl NativeFdmBackend {
                 rejected_attempts: record.rejected_attempts,
             });
         }
-        if batch.last().is_some_and(|record| {
-            record.time > target_time + crate::schedules::OUTPUT_TIME_TOLERANCE
+        if batch.last().is_some_and(|record| match boundary {
+            AdaptiveBatchBoundary::Ordinary { .. } => {
+                record.time > target_time + crate::schedules::OUTPUT_TIME_TOLERANCE
+            }
+            AdaptiveBatchBoundary::Rk45StageEnd(_) => record.time != target_time,
         }) {
             return Err(RunError {
-                message: "native adaptive CUDA batch advanced beyond its target time".to_string(),
+                message: "native adaptive CUDA batch violated its target time".to_string(),
             });
         }
         Ok(Some(batch))
@@ -6879,6 +7016,634 @@ mod tests {
         assert_eq!(policy.adaptive_safety, 0.9);
         assert_eq!(policy.adaptive_growth_limit, 2.0);
         assert_eq!(policy.adaptive_shrink_limit, 0.2);
+    }
+
+    fn prescribed_adaptive_plan(precision: ExecutionPrecision, dt_min: f64) -> FdmPlanIR {
+        let mut plan = make_masked_test_plan(false, precision);
+        plan.enable_exchange = false;
+        plan.active_mask = None;
+        plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; 9];
+        plan.external_field = None;
+        plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 1.0e5]; 9]);
+        plan.mel_b1 = Some(3.0e6);
+        plan.mel_b2 = Some(2.0e6);
+        plan.mel_uniform_strain = Some([1.0e-5, 0.0, -1.0e-5, 0.0, 0.0, 0.0]);
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        plan.fixed_timestep = None;
+        plan.adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0e-14),
+            dt_min,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: Some(0.1),
+            norm_tolerance: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn prescribed_cuda_does_not_apply_current_one_ulp_early() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed current edge test: CUDA is unavailable");
+            return;
+        }
+        let on = 1.0e-9_f64;
+        let start = on.next_down();
+        let h = on - start;
+        let mut plan = prescribed_adaptive_plan(ExecutionPrecision::Double, h);
+        plan.fixed_timestep = Some(h);
+        plan.adaptive_timestep = None;
+        plan.time_stage.start_time_s = start;
+        plan.material.damping = 0.0;
+        plan.static_external_field_xyz = None;
+        plan.mel_uniform_strain = Some([0.0; 6]);
+        plan.current_density = Some([0.0, 0.0, 1.0e11]);
+        plan.stt_spin_polarization = Some([0.0, 1.0, 0.0]);
+        plan.stt_degree = Some(0.4);
+        plan.stt_lambda = Some(1.0);
+        plan.stt_thickness = Some(plan.cell_size[2]);
+        plan.slonczewski_formula_version = Some("slonczewski.fullmag.v2".into());
+        plan.slonczewski_stack_normal = Some([0.0, 0.0, 1.0]);
+        plan.slonczewski_active_mask = Some(vec![true; 9]);
+        plan.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+            source: "heaviside(t - t_on)".into(),
+            constants: [("t_on".into(), on)].into_iter().collect(),
+            event_times_s: vec![on],
+        });
+        let mut backend = NativeFdmBackend::create(&plan).unwrap();
+        assert_eq!(backend.step(h).unwrap().time, h);
+        assert_eq!(backend.copy_m(9).unwrap(), plan.initial_magnetization);
+        assert_eq!(backend.step(h).unwrap().time, 2.0 * h);
+        assert!(backend.copy_m(9).unwrap().iter().all(|v| v[1] < 0.0));
+
+        // Now let the *local* clock itself reach the predecessor. k4 and k5
+        // round to the event even before adding the physical offset.
+        plan.time_stage.start_time_s = 0.0;
+        plan.fixed_timestep = Some(start);
+        let mut local = NativeFdmBackend::create(&plan).unwrap();
+        assert_eq!(local.step(start).unwrap().time, start);
+        assert_eq!(local.step(h).unwrap().time, on);
+        assert_eq!(local.copy_m(9).unwrap(), plan.initial_magnetization);
+        assert_eq!(local.step(h).unwrap().time, on.next_up());
+        assert!(local.copy_m(9).unwrap().iter().all(|v| v[1] < 0.0));
+
+        // A one-ULP pulse has no representable interior timestamp. Its
+        // open interval must still apply the full prescribed current.
+        let off = on.next_up();
+        plan.time_stage.start_time_s = on;
+        plan.fixed_timestep = Some(off - on);
+        plan.slonczewski_time_expression = None;
+        let mut constant = NativeFdmBackend::create(&plan).unwrap();
+        constant.step(off - on).unwrap();
+        let driven = constant.copy_m(9).unwrap();
+        assert!(driven.iter().all(|v| v[1] < 0.0));
+        plan.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+            source: "heaviside(t - a) - heaviside(t - b)".into(),
+            constants: [("a".into(), on), ("b".into(), off)].into_iter().collect(),
+            event_times_s: vec![on, off],
+        });
+        let mut pulse = NativeFdmBackend::create(&plan).unwrap();
+        pulse.step(off - on).unwrap();
+        assert_eq!(pulse.copy_m(9).unwrap(), driven);
+    }
+
+    #[test]
+    fn prescribed_cuda_replaces_an_already_observed_initial_field() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed field cache test: CUDA is unavailable");
+            return;
+        }
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = prescribed_adaptive_plan(precision, 1e-16);
+            plan.mel_uniform_strain = None;
+            plan.mel_b1 = None;
+            plan.mel_b2 = None;
+            plan.static_external_field_xyz = None;
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            assert_eq!(backend.copy_h_eff(9).unwrap(), vec![[0.0; 3]; 9]);
+            // E = a m_x m_y, m = x. Change a without taking a single step.
+            for a in [100.0, -50.0] {
+                let form = [0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0];
+                let rc = unsafe {
+                    ffi::fullmag_fdm_context_set_prescribed_mel_v2(
+                        backend.handle, u32::MAX, form.as_ptr(), 1,
+                    )
+                };
+                assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+                let expected = -a / (crate::MU0 * plan.material.saturation_magnetisation);
+                for field in backend.copy_h_eff(9).unwrap() {
+                    let tol = if precision == ExecutionPrecision::Single { 1e-5 } else { 1e-12 };
+                    assert!((field[1] - expected).abs() < tol, "{precision:?} {field:?} {expected}");
+                }
+                let stats = backend.snapshot_step_stats(plan.grid.cells).unwrap();
+                assert_eq!((stats.step, stats.time), (0, 0.0));
+            }
+        }
+    }
+
+    fn quasistatic_cuda_cube(side: u32) -> FdmPlanIR {
+        use fullmag_ir::{
+            FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR,
+            MagnetostrictionLawIR,
+        };
+        let mut plan = make_masked_test_plan(false, ExecutionPrecision::Double);
+        plan.enable_exchange = true;
+        plan.external_field = None;
+        plan.active_mask = None;
+        plan.grid.cells = [side; 3];
+        let cells = (side as usize).pow(3);
+        plan.cell_size = [10e-9; 3];
+        plan.region_mask = vec![0; cells];
+        plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; cells];
+        let mut mechanics =
+            crate::fdm::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+        mechanics.mode = FdmMechanicalModeIR::Quasistatic;
+        mechanics.layout = FdmMechanicalLayoutIR::Virieux3d;
+        mechanics.requested_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+        mechanics.resolved_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+        mechanics.mech_grid = plan.grid.clone();
+        mechanics.mech_cell_m = plan.cell_size;
+        mechanics.material_id_mask = vec![1; cells];
+        mechanics.materials_voigt_lab[0].magnetostriction_law = Some(MagnetostrictionLawIR::Cubic {
+            name: "test".into(),
+            b1: 0.0,
+            b2: 0.0,
+        });
+        plan.elastodynamics = Some(mechanics);
+        plan
+    }
+
+    #[test]
+    fn quasistatic_cuda_load_work_matches_twice_the_equilibrium_strain_energy() {
+        use fullmag_ir::{
+            AcousticDriveIR, MechanicalBoundaryConditionIR, MechanicalLoadIR,
+            ResolvedAcousticDrivePlanIR, ResolvedFdmMechanicalBcPlanIR,
+        };
+        if !single_layer_cuda_available() {
+            return;
+        }
+
+        // At Ku = f, f.u = 2 U_el. The traction on the four side walls
+        // exercises both shear closures, each sign and the shared corners.
+        for load in ["stress", "traction", "harmonic", "body"] {
+            // The body force case also exercises a multi-block work reduction.
+            let mut plan = quasistatic_cuda_cube(if load == "body" { 11 } else { 4 });
+            let mechanics = plan.elastodynamics.as_mut().unwrap();
+            let tau = 1.3e6;
+            let sigma = 0.5 * tau;
+            if load == "stress" {
+                mechanics.loads.push(MechanicalLoadIR::PrescribedStress {
+                    stress: [sigma, -sigma, 0.0, 0.0, 0.0, tau],
+                });
+            } else if load == "body" {
+                mechanics.loads.push(MechanicalLoadIR::BodyForce {
+                    f: [0.0, 0.0, 1e13],
+                });
+                mechanics
+                    .boundary_conditions
+                    .push(ResolvedFdmMechanicalBcPlanIR {
+                        object_id: Some("magnet".into()),
+                        surface: "z-".into(),
+                        bc: MechanicalBoundaryConditionIR::Clamped {
+                            surface: "z-".into(),
+                        },
+                    });
+                mechanics.free_component_count = 0;
+                mechanics.expected_rbm_nullspace_dim = 0;
+            } else {
+                for (wall, t) in [
+                    ("x-", [-sigma, -tau, 0.0]),
+                    ("x+", [sigma, tau, 0.0]),
+                    ("y-", [-tau, sigma, 0.0]),
+                    ("y+", [tau, -sigma, 0.0]),
+                ] {
+                    if load == "traction" {
+                        mechanics
+                            .boundary_conditions
+                            .push(ResolvedFdmMechanicalBcPlanIR {
+                                object_id: Some("magnet".into()),
+                                surface: wall.into(),
+                                bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+                                    surface: wall.into(),
+                                    t,
+                                },
+                            });
+                    } else {
+                        mechanics.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+                            drive_id: wall.into(),
+                            object_id: "magnet".into(),
+                            geometry_name: "magnet".into(),
+                            drive: AcousticDriveIR::HarmonicSurfaceTraction {
+                                drive_id: wall.into(),
+                                object_id: "magnet".into(),
+                                surface: wall.into(),
+                                traction_phasor_pa: t.map(|value| [value, 0.0]),
+                            },
+                        });
+                    }
+                }
+            }
+
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            backend.solve_mech_quasistatic(0.0).unwrap();
+            let (stored, _, coupling, _, _, _) = backend.get_mech_scalars().unwrap();
+            let potential = backend.quasistatic_objective(stored).unwrap();
+            assert!(
+                stored > 0.0 && coupling.abs() < 1e-10 * stored,
+                "{load} {stored} {coupling}"
+            );
+            assert!(
+                (potential / stored + 1.0).abs() < 1e-7,
+                "{load} {potential} {stored}"
+            );
+            if load != "body" {
+                let exact = (40e-9_f64).powi(3) * (tau.powi(2) + sigma.powi(2)) / (2.0 * 0.65e9);
+                assert!(
+                    (stored / exact - 1.0).abs() < 1e-7,
+                    "{load} {stored} {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quasistatic_cuda_trial_uses_electric_enthalpy_and_separate_charge_work() {
+        use fullmag_ir::{
+            ElectricBoundaryConditionIR, ResolvedElectricBoundaryPlanIR,
+            ResolvedPiezoelectricMaterialPlanIR,
+        };
+        if !single_layer_cuda_available() {
+            return;
+        }
+        let mut plan = quasistatic_cuda_cube(4);
+        let mechanics = plan.elastodynamics.as_mut().unwrap();
+        mechanics.has_piezoelectricity = true;
+        let mut e = [[0.0; 6]; 3];
+        e[2][2] = 0.02;
+        mechanics.materials_voigt_lab[0].piezoelectric = Some(ResolvedPiezoelectricMaterialPlanIR {
+            e_voigt_lab_c_per_m2: e,
+            epsilon_s_lab_upper_f_per_m: [2e-10, 0.0, 0.0, 2e-10, 0.0, 2e-10],
+            epsilon_s_min_eigenvalue_f_per_m: 2e-10,
+            free_charge_density_c_per_m3: 0.0,
+        });
+        let electrode = |side: &str, bc| ResolvedElectricBoundaryPlanIR {
+            object_id: Some("magnet".into()),
+            material_id: Some(1),
+            electrode_index: None,
+            surface: side.into(),
+            bc,
+        };
+        mechanics.electric_bcs = vec![
+            electrode(
+                "z-",
+                ElectricBoundaryConditionIR::Grounded {
+                    surface: "z-".into(),
+                },
+            ),
+            electrode(
+                "z+",
+                ElectricBoundaryConditionIR::DirichletPotential {
+                    surface: "z+".into(),
+                    voltage_v: 0.04,
+                    voltage_phasor_v: None,
+                    envelope: None,
+                },
+            ),
+        ];
+        for rho in [0.0, 500.0, -500.0] {
+            plan.elastodynamics.as_mut().unwrap().materials_voigt_lab[0]
+                .piezoelectric
+                .as_mut()
+                .unwrap()
+                .free_charge_density_c_per_m3 = rho;
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            let mut packed = [0.0; SINGLE_LAYER_BB_SCALAR_COUNT];
+            backend
+                .single_layer_bb_op(SINGLE_LAYER_BB_OP_EVALUATE, 0.0, &mut packed)
+                .unwrap();
+            let objective = backend.quasistatic_objective(packed[6]).unwrap();
+            let (elastic, _, mel, _, _, _) = backend.get_mech_scalars().unwrap();
+            let piezo = backend.get_piezo_scalars().unwrap();
+            let phi = backend
+                .copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_PHI_E, 64)
+                .unwrap();
+            let scale = piezo.e_elec_j;
+            assert_eq!(piezo.piezo_active, 1);
+            assert!(scale > 0.0 && elastic > 0.0);
+            let coupling = piezo.h_piezo_j + scale - elastic;
+            assert!(
+                coupling.abs() > 1e-6 * scale,
+                "{coupling} {elastic} {scale}"
+            );
+            assert!((packed[6] - piezo.h_piezo_j - mel).abs() < 1e-8 * scale);
+            let source = rho * (10e-9_f64).powi(3) * phi.iter().sum::<f64>();
+            assert!((objective - packed[6] - source).abs() < 1e-8 * scale);
+            if rho != 0.0 {
+                assert!(source * rho > 0.0);
+            }
+        }
+        let mechanics = plan.elastodynamics.as_mut().unwrap();
+        mechanics.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        mechanics.materials_voigt_lab[0].kinematics = mechanics.kinematics;
+        let err = NativeFdmBackend::create(&plan)
+            .err()
+            .expect("unsupported joint solve");
+        assert!(
+            err.message.contains("quasistatic_piezo_v22_unsupported"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn coupled_cuda_rolls_back_motion_when_final_statistics_fail() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping mechanical rollback test: CUDA is unavailable");
+            return;
+        }
+        unsafe extern "C" {
+            fn fullmag_fdm_test_inject_step_transaction_failure_once(
+                handle: *mut ffi::fullmag_fdm_backend, phase: u32,
+            ) -> i32;
+        }
+        const FINAL_STATS: u32 = 3;
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = prescribed_adaptive_plan(precision, h);
+            plan.mel_b1 = None;
+            plan.mel_b2 = None;
+            plan.mel_uniform_strain = None;
+            plan.fixed_timestep = Some(h);
+            plan.adaptive_timestep = None;
+            let mut mechanics =
+                crate::fdm::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+            mechanics.mech_grid = plan.grid.clone();
+            mechanics.mech_cell_m = plan.cell_size;
+            mechanics.material_id_mask = vec![1; 9];
+            plan.elastodynamics = Some(mechanics);
+            let state = |backend: &mut NativeFdmBackend| {
+                let stats = backend.snapshot_step_stats(plan.grid.cells).unwrap();
+                let m = backend.copy_m(9).unwrap();
+                let u = backend.copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_U, 27).unwrap();
+                let v = backend.copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_U_DOT, 27).unwrap();
+                (stats.step, stats.time, m, u, v)
+            };
+            let mut solver = NativeFdmBackend::create(&plan).unwrap();
+            let before = state(&mut solver);
+            let rc = unsafe {
+                fullmag_fdm_test_inject_step_transaction_failure_once(solver.handle, FINAL_STATS)
+            };
+            assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+            let err = solver.step(h).unwrap_err();
+            assert!(err.message.contains("injected step transaction failure"), "{err:?}");
+            assert_eq!(state(&mut solver), before, "failed {precision:?} transaction");
+            solver.step(h).unwrap();
+            let retry = state(&mut solver);
+            assert_eq!((retry.0, retry.1), (1, h));
+            assert_ne!(retry.2, before.2);
+            assert_ne!(retry.3, before.3);
+            assert_ne!(retry.4, before.4);
+            let mut clean = NativeFdmBackend::create(&plan).unwrap();
+            let _ = state(&mut clean);
+            clean.step(h).unwrap();
+            assert_eq!(state(&mut clean), retry, "retry must match a clean {precision:?} step");
+        }
+    }
+
+    #[test]
+    fn prescribed_pulse_commits_the_full_rotation_on_cuda() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed pulse test: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-13;
+        let h_y = 1.0e-3 / crate::MU0;
+        let drive = fullmag_ir::RegionalFieldDriveIR {
+            id: "pulse".into(),
+            name: "Pulse".into(),
+            kind: fullmag_ir::FieldDriveKindIR::Regional,
+            enabled: true,
+            target: fullmag_ir::FieldTargetIR::Global {},
+            amplitude_b_t: 1.0e-3,
+            direction: [0.0, 1.0, 0.0],
+            spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+            waveform: fullmag_ir::TimeDependenceIR::Pulse { t_on: 0.25 * h, t_off: 0.75 * h },
+            time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+            activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+            migration: None,
+        };
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for (method, adaptive) in [
+                (IntegratorChoice::Heun, false),
+                (IntegratorChoice::Rk4, false),
+                (IntegratorChoice::Rk23, false),
+                (IntegratorChoice::Rk45, false),
+                (IntegratorChoice::Rk23, true),
+                (IntegratorChoice::Rk45, true),
+            ] {
+                // A drive beyond slot 31 uses the on-device waveform evaluator.
+                let small = 7.0e-12 / 1024.0;
+                let edge = (1.0e-12 + 2.1e-11) / 1024.0;
+                for (start, padding, absolute) in [
+                    (0.0, 0, None),
+                    (2.3e-10, 32, None),
+                    (small, 0, Some((edge, 3.4e-11 / 1024.0))),
+                    (0.0, 32, Some((small, edge))),
+                ] {
+                    let mut plan = prescribed_adaptive_plan(precision, h);
+                    plan.material.damping = 0.0;
+                    plan.static_external_field_xyz = None;
+                    plan.mel_uniform_strain = Some([0.0; 6]);
+                    plan.integrator = Some(method);
+                    if adaptive {
+                        let policy = plan.adaptive_timestep.as_mut().unwrap();
+                        policy.dt_initial = Some(h);
+                        policy.dt_min = h / 256.0;
+                        policy.dt_max = Some(h);
+                        // Mixing a right-limit FSAL derivative into the
+                        // embedded estimate must not trigger extra trials.
+                        policy.atol = 1.0e-8;
+                    } else {
+                        plan.fixed_timestep = Some(h);
+                        plan.adaptive_timestep = None;
+                    }
+                    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+                    plan.time_stage.start_time_s = start;
+                    for i in 0..=padding {
+                        let mut term = drive.clone();
+                        term.id = format!("pulse-{i}");
+                        if let Some((t_on, t_off)) = absolute {
+                            term.time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+                            term.waveform = fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off };
+                        }
+                        let amplitude = if i == padding { h_y } else { 0.0 };
+                        plan.regional_field_drive_bases.push(
+                            fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
+                                drive: term.clone(),
+                                field_xyz: vec![[0.0, amplitude, 0.0]; 9],
+                                projection_signature: term.id.clone(),
+                            },
+                        );
+                        plan.field_drives.push(term);
+                    }
+                    let mut solver = NativeFdmBackend::create(&plan).unwrap();
+                    let (on, off) = absolute.unwrap_or((start + 0.25 * h, start + 0.75 * h));
+                    let theta = plan.gyromagnetic_ratio * h_y * (off - on);
+                    let mut current = 0.0;
+                    for (target, field, angle) in [
+                        (on, h_y, 0.0),
+                        (off, 0.0, theta),
+                        (start + h, 0.0, theta),
+                    ] {
+                        let local = target - start;
+                        let stats = solver.step(local - current).unwrap();
+                        assert_eq!(stats.time, local);
+                        assert_eq!(crate::fdm::gpu::cuda::canonical_fdm_time(&plan, stats.time), target);
+                        current = local;
+                        solver.snapshot_step_stats(plan.grid.cells).unwrap();
+                        for v in solver.copy_m(9).unwrap() {
+                            let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };
+                            assert!((v[2] + angle.sin()).abs() < tol,
+                                "{precision:?} {method:?} adaptive={adaptive} padding={padding} mz={} angle={angle}", v[2]);
+                        }
+                        for v in solver.copy_h_eff(9).unwrap() {
+                            assert!((v[1] - field).abs() < 1e-4,
+                                "{precision:?} {method:?} adaptive={adaptive} padding={padding} Hy={} expected={field}", v[1]);
+                        }
+                    }
+                    if adaptive && method == IntegratorChoice::Rk45 {
+                        let end = current + h / 512.0;
+                        let before = solver.copy_m(9).unwrap();
+                        assert!(solver.step_single(h, Some(current + h), None).is_err());
+                        assert!(solver.step_single(h / 512.0, Some(end), None).is_err());
+                        assert_eq!(solver.copy_m(9).unwrap(), before);
+                        let last = solver.step_single(h, Some(end), None).unwrap().unwrap();
+                        assert_eq!((last.step, last.time, last.dt), (4, end, end - current));
+                        assert!(last.dt_suggested.unwrap() >= h / 256.0);
+                        assert_eq!(last.rejected_attempts, 0);
+                        for v in solver.copy_m(9).unwrap() {
+                            let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };
+                            assert!((v[2] + theta.sin()).abs() < tol);
+                        }
+                    }
+                    if adaptive {
+                        let receipt = solver
+                            .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
+                            .unwrap();
+                        let telemetry = receipt.adaptive_execution.as_ref().unwrap();
+                        assert!(telemetry.accounting_valid);
+                        assert_eq!(telemetry.graph_launch_count, 0);
+                        assert_eq!(telemetry.realization, "legacy_host_readback");
+                        let measurements = receipt.adaptive_numerics.as_ref().unwrap();
+                        assert!(measurements.accounting_valid && receipt.accounting_valid);
+                        assert_eq!(measurements.decision_divergence_count, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed RK45 endpoint test: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let plan = prescribed_adaptive_plan(precision, h);
+            let backend = || NativeFdmBackend::create_for_adaptive_batch(&plan).unwrap();
+            let short = 0.005 * h;
+            let mut solver = backend();
+            let accepted = solver.step_rk45_stage_end(h, short).unwrap().unwrap();
+            assert_eq!(accepted.len(), 1);
+            let step = accepted[0];
+            assert_eq!((step.step, step.time, step.dt), (1, short, short));
+            assert_eq!((step.rejected_attempts, step.suggested_next_dt), (0, h));
+            assert!(step.normalized_error <= 1.0);
+            let receipt = solver
+                .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
+                .unwrap();
+            let numerics = receipt.adaptive_numerics.as_ref().unwrap();
+            assert_eq!(numerics.terminal_observation_count, 1);
+            assert_eq!(numerics.decision_comparison_count, 1);
+            assert_eq!(numerics.decision_divergence_count, 0);
+            assert!(numerics.accounting_valid && receipt.accounting_valid);
+            let mut ordinary = NativeFdmBackend::create_for_adaptive_batch(
+                &prescribed_adaptive_plan(precision, short),
+            ).unwrap();
+            ordinary.step_adaptive_batch_interruptible(short, short, 1, None).unwrap().unwrap();
+            let state = solver.copy_m(9).unwrap();
+            assert_ne!(state, plan.initial_magnetization);
+            assert_eq!(state, ordinary.copy_m(9).unwrap());
+
+            let mut prefix = backend();
+            assert!(prefix.step_rk45_stage_end(h, h).is_err());
+            assert!(prefix.step_rk45_stage_end(short, short).is_err());
+            assert!(prefix.step_adaptive_batch_interruptible(h, short, 1, None).is_err());
+            let first = prefix.step_adaptive_batch_interruptible(h, h, 1, None).unwrap().unwrap();
+            assert_eq!((first[0].step, first[0].time), (1, h));
+            let original = prefix.copy_m(9).unwrap();
+            let replace_field = |backend: &mut NativeFdmBackend, hz: f64| {
+                let field = [0.0, 0.0, hz].repeat(9);
+                let rc = unsafe {
+                    ffi::fullmag_fdm_backend_set_static_external_field_f64(
+                        backend.handle, field.as_ptr(), field.len() as u64,
+                    )
+                };
+                assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+            };
+            replace_field(&mut prefix, 1.0e9);
+            let end = h + h * 0.5;
+            let mut single = NativeFdmBackend::create(&plan).unwrap();
+            single.step(h).unwrap();
+            let saved = single.copy_m(9).unwrap();
+            replace_field(&mut single, 1.0e9);
+            let failure = single.step_single(h, Some(end), None).unwrap_err();
+            assert!(failure.message.contains("dt_min_exhausted"), "{failure:?}");
+            assert!(failure.message.contains("terminal_rk45 dt_attempt_s="), "{failure:?}");
+            assert_eq!(single.copy_m(9).unwrap(), saved);
+            let stats = single.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (1, h));
+            replace_field(&mut single, 1.0e5);
+            let retry = single.step_single(h, Some(end), None).unwrap().unwrap();
+            assert_eq!((retry.step, retry.time, retry.dt), (2, end, end - h));
+            // An unbounded call must not inherit the short-step privilege.
+            assert!(single.step(end - h).is_err());
+            let stats = single.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (2, end));
+
+            let err = prefix.step_rk45_stage_end(h, end).unwrap_err();
+            assert!(err.message.contains("dt_min_exhausted"), "{err:?}");
+            assert!(err.message.contains("terminal_rk45 dt_attempt_s="), "{err:?}");
+            assert!(err.message.contains("normalized_error="), "{err:?}");
+            assert!(err.message.contains("dt_next_s="), "{err:?}");
+            let mut failed = std::mem::MaybeUninit::uninit();
+            let mut count = 0;
+            let rc = unsafe {
+                ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                    prefix.handle, failed.as_mut_ptr(), 1, &mut count,
+                )
+            };
+            assert_eq!((rc, count), (ffi::FULLMAG_FDM_OK, 1));
+            let failed = unsafe { failed.assume_init() };
+            assert_eq!(failed.attempt_index, 0);
+            assert_eq!(failed.decision, ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED);
+            assert_eq!(failed.reason, ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED);
+            assert!(failed.normalized_error.is_finite() && failed.normalized_error > 1.0);
+            assert_eq!((failed.dt_attempt_seconds, failed.dt_next_seconds), (end - h, h));
+            assert_eq!(prefix.copy_m(9).unwrap(), original);
+            let stats = prefix.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (1, h));
+            replace_field(&mut prefix, 1.0e5);
+            let last = prefix.step_rk45_stage_end(h, end).unwrap().unwrap();
+            assert_eq!((last[0].step, last[0].time, last[0].dt), (2, end, end - h));
+        }
     }
 
     #[test]

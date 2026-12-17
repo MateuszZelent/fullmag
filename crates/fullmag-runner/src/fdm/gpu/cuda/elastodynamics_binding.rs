@@ -464,24 +464,8 @@ pub(crate) fn bind_elastodynamics_to_handle(
     }
 
     // Static body forces per face (static normal traction is already added from BC in workspace.cu!)
-    let static_face_force_x: Vec<f64> = engine
-        .grid
-        .faces_x
-        .iter()
-        .map(|f| f.static_body_force)
-        .collect();
-    let static_face_force_y: Vec<f64> = engine
-        .grid
-        .faces_y
-        .iter()
-        .map(|f| f.static_body_force)
-        .collect();
-    let static_face_force_z: Vec<f64> = engine
-        .grid
-        .faces_z
-        .iter()
-        .map(|f| f.static_body_force)
-        .collect();
+    let [static_face_force_x, static_face_force_y, static_face_force_z] =
+        crate::fdm::native_face_body_forces(&engine.grid);
     let has_static_body_force = static_face_force_x.iter().any(|&v| v != 0.0)
         || static_face_force_y.iter().any(|&v| v != 0.0)
         || static_face_force_z.iter().any(|&v| v != 0.0);

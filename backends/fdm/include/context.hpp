@@ -77,6 +77,7 @@ struct RegionalFieldDriveHostMultipliers {
     double value[FULLMAG_FDM_MAX_HOST_MULTIPLIER_DRIVES] = {};
     double precomputed[kMaxPrecomputedRegionalDriveMultipliers] = {};
     uint32_t precomputed_count = 0;
+    uint32_t pulse_left_limit = 0;
 };
 
 // Fixed-size CUDA transfer pool for observable snapshots.  The solver never
@@ -396,7 +397,8 @@ struct AdaptiveDeviceControl {
     double decision_input_previous_error = 0.0;
     double max_attempt_error = 0.0;
     uint32_t decision_input_has_previous_error = 0;
-    uint32_t reserved1 = 0;
+    // Set only by the single-attempt, physical RK45 stage-end entry point.
+    uint32_t bounded_rk45_endpoint = 0;
 };
 
 static_assert(sizeof(AdaptiveDeviceControl) == 128);
@@ -741,6 +743,8 @@ struct Context {
     bool regional_field_drive_time_dependent = false;
     // True when any uploaded drive can jump discontinuously (PULSE or HOST_MULTIPLIER).
     bool regional_field_drive_has_discontinuity = false;
+    bool regional_pulse_left_limit = false;
+    std::vector<double> regional_pulse_edges_s;
     uint64_t regional_field_drive_point_count = 0;
     // Host copies of drive parameters/knots for once-per-stage host multiplier precomputation.
     std::vector<RegionalFieldDriveParams> regional_field_drive_params_host;
@@ -905,6 +909,9 @@ struct Context {
     DeviceVectorField gpu_transport_pre_step_abm_f_n1;
     DeviceVectorField gpu_transport_pre_step_abm_f_n2;
     bool gpu_transport_pre_step_m_valid = false;
+    // The nonlinear/Verlet integrator owns this snapshot. Only the matching
+    // transaction may restore it after a late failure.
+    bool elasto_pre_step_valid = false;
     bool gpu_transport_pre_step_abm_valid = false;
     bool multilayer_pre_step_m_valid = false;
     uint64_t gpu_transport_pre_step_step_count = 0;
@@ -950,6 +957,11 @@ struct Context {
     uint64_t pending_fsal_projection_policy_identity = 0;
     uint32_t pending_fsal_integrator_identity = 0;
     uint32_t pending_fsal_precision_identity = 0;
+    struct MechanicalGrid {
+        double origin = 0.0;
+        double dt = 0.0;
+        uint64_t steps = 0;
+    } mechanical_grid, pending_mechanical_grid, gpu_transport_pre_step_mechanical_grid;
     bool accepted_step_pending = false;
     uint64_t pending_step_count = 0;
     double pending_time = 0.0;
@@ -985,6 +997,8 @@ struct Context {
     fullmag_fdm_adaptive_tolerance_mode adaptive_tolerance_mode = FULLMAG_FDM_ADAPTIVE_MAX_ERROR;
     double adaptive_atol = 0.0;
     double adaptive_rtol = 0.0;
+    // Nonzero only inside a validated, single-step RK45 endpoint transaction.
+    double single_rk45_stage_end_s = 0.0;
     double adaptive_dt_min    = 1e-18;
     double adaptive_dt_max    = 1e-10;
     double adaptive_safety = 0.8;
@@ -2043,11 +2057,10 @@ inline bool context_get_adaptive_execution_telemetry_v1(
     result.struct_size = sizeof(result);
     if (!ctx.adaptive_enabled) {
         result.realization = FULLMAG_FDM_ADAPTIVE_CONTROL_NOT_APPLICABLE;
-    } else if (ctx.adaptive_public_batch_call_count != 0) {
+    } else if (ctx.adaptive_public_batch_call_count != 0 && ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH_BATCHED;
-    } else if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
-               ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45) {
+    } else if (ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH;
     } else {
@@ -2085,7 +2098,8 @@ inline bool context_record_adaptive_execution_counter(
 void context_record_adaptive_numerics_terminal(
     Context &ctx,
     const AdaptiveDeviceControl &control,
-    int order_estimate);
+    int order_estimate,
+    bool bounded_rk45_endpoint = false);
 bool context_capture_pre_step_state(Context &ctx);
 bool context_rollback_pre_step_state(Context &ctx);
 void context_discard_pre_step_state(Context &ctx);
@@ -2803,6 +2817,17 @@ enum class SlonczewskiEventLimit {
     LeftLimit,
 };
 
+// Compare against the same stage-local projection used by the scheduler.
+// Adding the origin back can round a distinct substep onto a switch.
+inline double next_local_current_event(const Context &ctx, double start) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    const double origin = ctx.slonczewski_time_origin_s;
+    const auto next = std::upper_bound(
+        events.begin(), events.end(), start,
+        [origin](double t, double event) { return t < event - origin; });
+    return next != events.end() ? *next - origin : INFINITY;
+}
+
 inline double context_slonczewski_time_factor(
     const Context &ctx,
     double evaluation_time,
@@ -2810,29 +2835,32 @@ inline double context_slonczewski_time_factor(
 {
     if (ctx.slonczewski_time_program.empty()) return 1.0;
     double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
-    if (event_limit != SlonczewskiEventLimit::None &&
-        !ctx.slonczewski_time_events_s.empty()) {
-        const double tolerance =
-            8.0 * std::numeric_limits<double>::epsilon() * std::abs(physical_time);
-        const auto upper = std::lower_bound(
-            ctx.slonczewski_time_events_s.begin(),
-            ctx.slonczewski_time_events_s.end(),
-            physical_time);
-        auto event = upper;
-        if (upper != ctx.slonczewski_time_events_s.begin()) {
-            const auto previous = upper - 1;
-            if (upper == ctx.slonczewski_time_events_s.end() ||
-                std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
-                event = previous;
-            }
-        }
-        if (event != ctx.slonczewski_time_events_s.end() &&
-            std::abs(*event - physical_time) <= tolerance) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    if (!events.empty()) {
+        const double origin = ctx.slonczewski_time_origin_s;
+        const auto next = std::lower_bound(
+            events.begin(), events.end(), evaluation_time,
+            [origin](double event, double t) { return event - origin < t; });
+        const bool at_event = next != events.end() && *next - origin == evaluation_time;
+        const double boundary = at_event ? *next : physical_time;
+        if (at_event) {
+            physical_time = boundary;
             if (event_limit == SlonczewskiEventLimit::RightLimit) {
-                physical_time = std::nextafter(*event, INFINITY);
+                physical_time = std::nextafter(*next, INFINITY);
             } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
-                physical_time = std::nextafter(*event, -INFINITY);
+                physical_time = std::nextafter(*next, -INFINITY);
             }
+        } else if (next != events.end() && *next == physical_time) {
+            physical_time = std::nextafter(physical_time, -INFINITY);
+        } else if (next != events.begin() && *(next - 1) == physical_time) {
+            physical_time = std::nextafter(physical_time, INFINITY);
+        }
+        if (physical_time != boundary &&
+            std::binary_search(events.begin(), events.end(), physical_time)) {
+            return fullmag_time_expression_eval_adjacent(
+                ctx.slonczewski_time_program.data(),
+                ctx.slonczewski_time_program.size(),
+                boundary, physical_time);
         }
     }
     return fullmag_time_expression_eval(
@@ -2849,8 +2877,7 @@ inline bool context_stt_params_at_stage_time(
 {
     out_stt = stt_params_from_ctx(ctx);
     if (!ctx.slonczewski_time_program.empty()) {
-        out_stt.stt_cpp_pf *=
-            context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
+        out_stt.stt_cpp_pf *= context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
         if (!std::isfinite(out_stt.stt_cpp_pf)) {
             ctx.last_error =
                 "Slonczewski time expression produced a non-finite current at an RK stage";

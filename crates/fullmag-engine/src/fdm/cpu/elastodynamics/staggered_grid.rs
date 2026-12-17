@@ -1782,6 +1782,10 @@ pub struct StaggeredVirieuxGrid {
     pub n_components: usize,
     /// Global uniform prescribed strain/stress loads (if any).
     pub prescribed_stress_load: [f64; 6],
+    pub has_static_load_potential: bool,
+    pub has_static_cell_stress: bool,
+    pub has_static_face_loads: bool,
+    pub has_static_tangential_loads: bool,
     /// Track B2 (v2.2) Schoenberg linear-slip interface & Green-Lagrange kinematics metadata.
     pub v22: super::v22_mechanics::V22GridExtension,
     /// Optional coupled quasi-electrostatic piezoelectric system (Track B1 / Gate G12).
@@ -2694,12 +2698,220 @@ impl StaggeredVirieuxGrid {
             cell_component,
             n_components,
             prescribed_stress_load,
+            has_static_load_potential: false,
+            has_static_cell_stress: false,
+            has_static_face_loads: false,
+            has_static_tangential_loads: false,
             v22: super::v22_mechanics::V22GridExtension::default(),
             piezo: None,
         };
         super::v22_mechanics::build_v22_extension(plan, &mut grid)?;
+        grid.has_static_cell_stress = grid.prescribed_stress_load.iter().any(|&v| v != 0.0);
+        grid.has_static_face_loads = grid.faces_x.iter().chain(&grid.faces_y).chain(&grid.faces_z).any(|f| {
+            f.static_body_force != 0.0 || f.static_normal_traction != 0.0
+        });
+        grid.has_static_tangential_loads = grid.edges.iter().flatten().any(|e| {
+            e.static_t_p_on_q != 0.0 || e.static_t_q_on_p != 0.0
+        });
+        grid.has_static_load_potential = grid.has_static_cell_stress
+            || grid.has_static_face_loads || grid.has_static_tangential_loads;
         grid.piezo = PiezoSystem::build(plan, &grid)?;
         Ok(grid)
+    }
+
+    /// Signed external-load potential for the quasistatic solve at its current time.
+    /// `cell_e_voigt` uses engineering shear (including Green-Lagrange engineering shear).
+    pub fn static_load_potential_j(
+        &self,
+        state: &super::StaggeredMechanicalState,
+        cell_e_voigt: &[[f64; 6]],
+        mag_src: MechanicalMagneticSource<'_>,
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        dynamic_ghost_tractions: Option<(&[f64], &[f64])>,
+        dynamic_face_potential_j: f64,
+        plane_stress_already_reconstructed: bool,
+    ) -> f64 {
+        if !self.has_static_load_potential
+            && cell_drive_stress.is_none()
+            && dynamic_ghost_tractions.is_none()
+            && dynamic_face_potential_j == 0.0
+        {
+            return 0.0;
+        }
+        let mut potential = dynamic_face_potential_j;
+        let p_load = self.prescribed_stress_load;
+        if self.has_static_cell_stress || cell_drive_stress.is_some() {
+            for (c, e) in cell_e_voigt.iter().enumerate().take(self.cell_count()) {
+                let Some(mat) = self.cell_material(c) else {
+                    continue;
+                };
+                let mut strain = *e;
+                if self.layout == FdmMechanicalLayoutIR::PlaneStress2D
+                    && !plane_stress_already_reconstructed
+                {
+                    if let Some(ps) = &mat.plane_stress {
+                        let p_mel = mag_src.cell_symmetric_mel_stress(self, c);
+                        let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
+                        let eb = ps.reconstruct_eb(
+                            [strain[0], strain[1], strain[5]],
+                            [
+                                p_mel[2] + p_drv[2] - p_load[2],
+                                p_mel[3] + p_drv[3] - p_load[3],
+                                p_mel[4] + p_drv[4] - p_load[4],
+                            ],
+                        );
+                        strain[2] = eb[0];
+                        strain[3] = eb[1];
+                        strain[4] = eb[2];
+                    }
+                }
+                let p_drive = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
+                for i in 0..6 {
+                    potential -= self.vc * p_load[i] * strain[i];
+                    potential += self.vc * p_drive[i] * strain[i];
+                }
+            }
+        }
+        let face_work = |axis: usize, idx: usize, force_n: f64, average_split: bool| {
+            if idx == usize::MAX || force_n == 0.0 {
+                return 0.0;
+            }
+            let (face, u) = match axis {
+                0 => (&self.faces_x[idx], state.ux[idx]),
+                1 => (&self.faces_y[idx], state.uy[idx]),
+                _ => (&self.faces_z[idx], state.uz[idx]),
+            };
+            if !face.active || face.is_dirichlet
+                || (axis == 2 && self.layout == FdmMechanicalLayoutIR::PlaneStress2D)
+            {
+                return 0.0;
+            }
+            if average_split {
+                if let Some(&sp) = self.v22.face_to_split[axis].get(idx) {
+                    if sp != usize::MAX {
+                        return -0.5 * force_n * (u + state.v22.u_split_plus[sp]);
+                    }
+                }
+            }
+            -force_n * u
+        };
+        let area = [
+            self.vc / self.cell_m[0],
+            self.vc / self.cell_m[1],
+            self.vc / self.cell_m[2],
+        ];
+        if self.has_static_face_loads {
+            for (axis, faces) in [&self.faces_x, &self.faces_y, &self.faces_z]
+                .into_iter()
+                .enumerate()
+            {
+                for (i, f) in faces.iter().enumerate() {
+                    if f.active
+                        && !f.is_dirichlet
+                        && !(axis == 2 && self.layout == FdmMechanicalLayoutIR::PlaneStress2D)
+                    {
+                        potential += face_work(
+                            axis,
+                            i,
+                            f.static_body_force + area[axis] * f.static_normal_traction,
+                            false,
+                        );
+                    }
+                }
+            }
+            for (sp, sf) in self.v22.split_faces.iter().enumerate() {
+                if sp < state.v22.u_split_plus.len() {
+                    potential -= sf.body_force_half * state.v22.u_split_plus[sp];
+                }
+            }
+        }
+        if self.has_static_tangential_loads || dynamic_ghost_tractions.is_some() {
+            for (ghost_idx, &(fam_i, ei)) in self.ghost_edges.iter().enumerate() {
+                let e = &self.edges[fam_i][ei];
+                let (p, q) = e.family.axes();
+                let (dynamic_p, dynamic_q) =
+                    dynamic_ghost_tractions.map_or((0.0, 0.0), |(tp, tq)| {
+                        (
+                            tp.get(ghost_idx).copied().unwrap_or(0.0),
+                            tq.get(ghost_idx).copied().unwrap_or(0.0),
+                        )
+                    });
+                let load_p = e.static_t_p_on_q + dynamic_p;
+                let load_q = e.static_t_q_on_p + dynamic_q;
+                let slip_idx = if self.v22.has_schoenberg {
+                    self.v22.edge_to_slip[fam_i]
+                        .get(ei)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                };
+                let slip = self.v22.slip_edges.get(slip_idx);
+                let split_p = slip.is_some_and(|se| !se.normal_is_q);
+                let split_q = slip.is_some_and(|se| se.normal_is_q);
+                if matches!(
+                    e.kind,
+                    EdgeClosureKind::GhostQ | EdgeClosureKind::CornerBothFree
+                ) && load_p != 0.0
+                {
+                    let idx = if e.fp_minus != usize::MAX {
+                        e.fp_minus
+                    } else {
+                        e.fp_plus
+                    };
+                    let force = 2.0 * e.volume / self.cell_m[q] * load_p;
+                    potential += face_work(p, idx, force, split_p);
+                }
+                if matches!(
+                    e.kind,
+                    EdgeClosureKind::GhostP | EdgeClosureKind::CornerBothFree
+                ) && load_q != 0.0
+                {
+                    let idx = if e.fq_minus != usize::MAX {
+                        e.fq_minus
+                    } else {
+                        e.fq_plus
+                    };
+                    let force = 2.0 * e.volume / self.cell_m[p] * load_q;
+                    potential += face_work(q, idx, force, split_q);
+                }
+                let ghost_idx = e.ghost_idx;
+                if self.v22.has_v22 {
+                    let g = state.v22.gl_ghost_g.get(ghost_idx).copied().unwrap_or(0.0);
+                    let load = match e.kind {
+                        EdgeClosureKind::GhostQ => (e.sign_q as f64) * load_p,
+                        EdgeClosureKind::GhostP => (e.sign_p as f64) * load_q,
+                        EdgeClosureKind::CornerBothFree => {
+                            (e.sign_q as f64) * load_p + (e.sign_p as f64) * load_q
+                        }
+                        _ => 0.0,
+                    };
+                    potential -= e.volume * load * g;
+                } else {
+                    let g = state.ghost_eps.get(ghost_idx).copied().unwrap_or(0.0);
+                    let (target, known_gamma) = match e.kind {
+                        EdgeClosureKind::GhostQ => {
+                            let (_, gamma2) =
+                                self.edge_known_gammas(e, &state.ux, &state.uy, &state.uz, false);
+                            ((e.sign_q as f64) * load_p, gamma2)
+                        }
+                        EdgeClosureKind::GhostP => {
+                            let (gamma1, _) =
+                                self.edge_known_gammas(e, &state.ux, &state.uy, &state.uz, false);
+                            ((e.sign_p as f64) * load_q, gamma1)
+                        }
+                        EdgeClosureKind::CornerBothFree => (
+                            0.5 * ((e.sign_q as f64) * load_p + (e.sign_p as f64) * load_q),
+                            0.0,
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    potential -= 2.0 * e.volume * target * g;
+                    potential += e.volume * target * known_gamma;
+                }
+            }
+        }
+        potential
     }
 
     #[inline]

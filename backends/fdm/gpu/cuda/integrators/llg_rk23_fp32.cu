@@ -669,7 +669,7 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         if (has_elasto) {
             if (is_elasto_qs) {
-                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -678,7 +678,7 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + static_cast<double>(A32) * dt, (1.0 - static_cast<double>(A32)) * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
-                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, stream)) {
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -688,7 +688,7 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (!ctx.adaptive_enabled) {
             if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
                 if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                           step_start_time + dt)) {
+                                           context_step_end_time(ctx, step_start_time, dt))) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -715,12 +715,15 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         }
 
         // FSAL: k4 = RHS(y3)
-        if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                   step_start_time + dt)) {
-            restore_elasto_on_abort();
-            return;
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
+                endpoint_time) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) { restore_elasto_on_abort(); return; }
         }
-        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Error estimate (fp64 accumulators)
         rk23_error_fp32_kernel<<<grid, 256>>>(
@@ -757,6 +760,8 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         }
 
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) { restore_elasto_on_abort(); return; }
             launch_project_frozen_fp32(ctx, nullptr);
             context_stage_fsal_accepted_step(ctx, dt);
             context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);

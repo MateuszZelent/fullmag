@@ -267,6 +267,18 @@
       "responsibility": "Python v2.1 bidirectional magnetoelastic coupling constructor and IR lowering."
     },
     {
+      "id": "source-magnetoelastic-preflight",
+      "path": "crates/fullmag-cli/src/diagnostics.rs",
+      "symbol": "diagnose_initial_backend_plan",
+      "responsibility": "Defer field and torque estimates until the solver initializes the strain contribution."
+    },
+    {
+      "id": "test-magnetoelastic-preflight",
+      "path": "crates/fullmag-cli/src/main.rs",
+      "symbol": "magnetoelastic_preflight_defers_field_and_torque_to_the_solver",
+      "responsibility": "Check prescribed-strain FDM and FEM preflight and independent damping diagnostics."
+    },
+    {
       "id": "source-g9-barnett",
       "path": "examples/validation/magnetoelastic_g9_barnett_edh.py",
       "symbol": "run_g9",

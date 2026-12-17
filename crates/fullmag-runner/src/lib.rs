@@ -12045,7 +12045,7 @@ mod tests {
             ),
             (
                 "fdm/gpu/cuda/direct_minimizer.rs",
-                "artifacts.record_scalar(&accepted_stats)?;",
+                "self.artifacts.record_scalar(stats)?;",
             ),
             (
                 "fem/relax/direct_minimizer.rs",
@@ -12067,6 +12067,26 @@ mod tests {
             assert!(
                 boundary - observation < 2_500,
                 "{path} observation is not owned by the accepted minimizer boundary"
+            );
+        }
+
+        // A correctly instrumented helper is insufficient if any CUDA loop bypasses it.
+        let cuda = include_str!("fdm/gpu/cuda/direct_minimizer.rs");
+        for entry in [
+            "fn execute_resident_projected_gradient_bb(",
+            "fn execute_resident_nonlinear_cg(",
+            "fn execute_direct_minimizer(",
+        ] {
+            let (_, tail) = cuda
+                .split_once(entry)
+                .unwrap_or_else(|| panic!("missing CUDA minimizer {entry}"));
+            let (body, _) = tail
+                .split_once("\n}")
+                .unwrap_or_else(|| panic!("unterminated CUDA minimizer {entry}"));
+            assert_eq!(
+                body.matches("outputs.record_accepted_state(").count(),
+                1,
+                "{entry} must route each accepted evaluation through the shared recorder"
             );
         }
     }

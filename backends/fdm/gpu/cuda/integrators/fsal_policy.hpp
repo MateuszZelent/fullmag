@@ -3,6 +3,8 @@
 
 #include "context.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -202,7 +204,7 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     }
     ctx.fsal_pending = true;
     ctx.pending_fsal_accepted_state_revision = ctx.accepted_state_revision + 1;
-    ctx.pending_fsal_accepted_time_bits = fsal_double_bits(ctx.current_time + dt);
+    ctx.pending_fsal_accepted_time_bits = fsal_double_bits(ctx.pending_time);
     ctx.pending_fsal_accepted_dt_bits = fsal_double_bits(dt);
     ctx.pending_fsal_source_revision = ctx.rhs_source_revision;
     ctx.pending_fsal_field_revision = ctx.rhs_field_revision;
@@ -213,10 +215,84 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     ctx.pending_fsal_precision_identity = static_cast<uint32_t>(ctx.precision) + 1;
 }
 
+inline bool context_uses_mechanical_clock(const Context &ctx) {
+    return ctx.has_magnetoelastic || ctx.has_elastodynamics_v1;
+}
+
+inline bool context_uses_mechanical_grid(const Context &ctx) {
+    return !ctx.adaptive_enabled && context_uses_mechanical_clock(ctx);
+}
+
+// Only recompute the outgoing derivative for a switch that actually
+// coincides with this accepted adaptive endpoint.
+inline bool context_is_mechanical_pulse_edge(const Context &ctx, double end) {
+    const auto &edges = ctx.regional_pulse_edges_s;
+    return ctx.adaptive_enabled && context_uses_mechanical_clock(ctx) &&
+           !edges.empty() && std::binary_search(edges.begin(), edges.end(), end);
+}
+
+// Limit only the incoming derivative. Accepted-state fields, including
+// the right-hand FSAL endpoint, must observe the newly switched source.
+class IncomingRegionalPulse {
+    Context &ctx;
+    const bool previous;
+public:
+    explicit IncomingRegionalPulse(Context &context, bool enabled = true)
+        : ctx(context), previous(context.regional_pulse_left_limit)
+    {
+        ctx.regional_pulse_left_limit = enabled && context_uses_mechanical_clock(ctx) &&
+            ctx.regional_field_drive_has_discontinuity;
+    }
+    ~IncomingRegionalPulse() { ctx.regional_pulse_left_limit = previous; }
+    IncomingRegionalPulse(const IncomingRegionalPulse &) = delete;
+    IncomingRegionalPulse &operator=(const IncomingRegionalPulse &) = delete;
+};
+
+// Endpoint RHS evaluations and FSAL publication must refer to the same
+// representable instant. Only a committed fixed step advances the grid.
+inline double context_step_end_time(
+    const Context &ctx, double start, double dt, Context::MechanicalGrid *pending = nullptr)
+{
+    if (!ctx.slonczewski_time_events_s.empty()) {
+        const double next = next_local_current_event(ctx, start);
+        if (next - start == dt || start + dt == next) {
+            if (pending) *pending = {};
+            return next;
+        }
+    }
+    if (!context_uses_mechanical_clock(ctx)) {
+        return start + dt;
+    }
+    if (ctx.single_rk45_stage_end_s > 0.0 && ctx.single_rk45_stage_end_s - start == dt) {
+        if (pending) *pending = {};
+        return ctx.single_rk45_stage_end_s;
+    }
+    // Subtraction and addition need not round trip at a switch. Use the
+    // selected boundary in weighted stages and in the committed clock.
+    const auto &edges = ctx.regional_pulse_edges_s;
+    if (!edges.empty()) {
+        const auto next = std::upper_bound(edges.begin(), edges.end(), start);
+        if (next != edges.end() && (*next - start == dt || start + dt == *next)) {
+            if (pending) *pending = {};
+            return *next;
+        }
+    }
+    if (ctx.adaptive_enabled) return start + dt;
+    auto grid = ctx.mechanical_grid;
+    if (dt != grid.dt || start != std::fma(static_cast<double>(grid.steps), dt, grid.origin)) {
+        grid = {start, dt, 0};
+    }
+    ++grid.steps;
+    const double end = std::fma(static_cast<double>(grid.steps), dt, grid.origin);
+    if (pending) *pending = grid;
+    return end > start && std::isfinite(end) ? end : start + dt;
+}
+
 inline void context_stage_accepted_step(Context &ctx, double dt) {
     ctx.accepted_step_pending = true;
     ctx.pending_step_count = ctx.step_count + 1;
-    ctx.pending_time = ctx.current_time + dt;
+    ctx.pending_time = context_step_end_time(
+        ctx, ctx.current_time, dt, &ctx.pending_mechanical_grid);
     ctx.pending_dt = dt;
 }
 
@@ -256,6 +332,9 @@ inline void context_commit_accepted_step(Context &ctx) {
     if (!ctx.accepted_step_pending) return;
     ctx.step_count = ctx.pending_step_count;
     ctx.current_time = ctx.pending_time;
+    if (context_uses_mechanical_grid(ctx)) {
+        ctx.mechanical_grid = ctx.pending_mechanical_grid;
+    }
     ctx.current_dt = ctx.pending_dt;
     ++ctx.accepted_step_index;
     ++ctx.accepted_state_revision;

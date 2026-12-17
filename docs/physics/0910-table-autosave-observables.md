@@ -118,6 +118,37 @@ trust-region, or adaptive-controller candidates are diagnostics, not table
 rows. A relaxation table always includes the initial and final state; a final
 state already on cadence is not duplicated.
 
+Native FEM direct relaxation may confirm the torque at a state already
+observed. The completion records the stopping criterion. When the run
+streams its samples to disk, the separate
+`solver/terminal_observation.v1.json` artifact retains the native observation
+as `StepStats` with its original index and diagnostics. It does not add
+another scalar row, accepted step or table sample. If the initial
+state satisfies the torque tolerance, the stage has one sample at step zero
+and zero accepted solver steps. For a run with accepted updates, the
+accepted trace takes precedence over the output sampling cadence. A
+standalone field probe still publishes its own observation at step zero.
+In-memory callers such as hysteresis retain the terminal observation at
+the end of their diagnostic history. They can read the confirmed torque
+and energy even when the outer study keeps no per-point artifact files.
+This observation still consumes no accepted step.
+
+For single-layer FDM relaxation the same rule applies independently to
+each field requested with `FieldAutosave.every_steps`. Direct minimization
+can keep physical time fixed at zero. Use the accepted step to distinguish
+samples even when the time stamps coincide. For three accepted updates,
+a field with period one must have samples at steps 0, 1, 2 and 3. A field
+with period two must have samples at 0, 2 and 3.
+
+For CPU FDM with coupled quasistatic mechanics, the initial equilibrium
+is eligible for the torque test. Only accepted updates enter the
+50-step energy window. When static loads are present, this window tracks
+the reduced potential in [0710](0710-fdm-magnetoelastic-small-strain.md).
+The scalar table continues to report stored energy. Exhausting the
+Armijo trials before a stopping criterion is met is a failed solve.
+Do not publish the rejected trial or count the unchanged starting
+state as a successful update.
+
 (symbols-and-si-units)=
 
 ### 2.2 Symbols and SI Units
@@ -230,6 +261,25 @@ populated from the current magnetization before the row is stored; they must
 never be copied from an uninitialized step-stat snapshot.
 FDM uses the cell measure multiplied by `M_s`; the same reducer is used for
 the global step statistics and the table row.
+
+In CUDA projected gradient BB and nonlinear CG, copy a due field after the
+trial has been accepted and before another trial overwrites the device state.
+The quasistatic evaluation already supplies the displacement, strain and
+stress for that magnetization. Read those fields from the accepted evaluation.
+An extra equilibrium solve would change the sampled state. Initial, periodic
+and final publication share the record of each field's last accepted step.
+This prevents a duplicate when regular output and stage autosave request
+the same terminal field. No field transfer is needed on an iteration with
+no field consumer.
+
+For multilayer CUDA PG-BB the scalar table and the fields have separate
+periods in accepted steps. A physical-time output period does not advance
+during minimization. A requested table row at an intermediate accepted step
+must therefore be emitted even if no physical-time deadline or field is due.
+A stage field stored at the final accepted step also satisfies the matching
+regular terminal request. Count it once and use the same values for the
+regular file and the stage array. The magnetic field spans the magnetic
+layers. Displacement and strain cover the whole mechanical stack.
 
 ### 3.2 FEM
 
@@ -582,6 +632,22 @@ kwalifikacji pełnego biegu na urządzeniu.
 - Bounded artifact-pipeline and solver-callback timing regression tests.
 - Direct-minimizer scalar-row regression with nonuniform magnetization,
   including the per-object scalar map.
+- Coupled FDM reference CPU and native HPC under a fixed load. Exercise
+  PG-BB and nonlinear CG with a tilted spin. Record the equilibrated
+  mechanical state at step zero, each due accepted state and the terminal
+  state exactly once, including initial equilibrium. Verify that sampling
+  does not replace the field or mechanical state of the accepted trial.
+- CUDA BB and nonlinear CG with an overlapping regular output and unequal
+  field periods. Check the stage index for every accepted step and exactly
+  one final sample per field. For a coupled cube with period one, also
+  compare the step indices of `m`, `u`, `eps`, `sigma` and the scalar table.
+- Multilayer CUDA PG-BB on a clamped, unloaded YIG/GGG stack. For three
+  updates and period one, require four table rows and twelve field samples
+  (magnetization, displacement and strain). Check both stored copies at
+  every accepted state. For linear elasticity and a coupling linear in
+  displacement, stationarity under a uniform scaling of displacement gives
+  twice the elastic energy plus the magnetoelastic energy equal to zero.
+  This check assumes homogeneous constraints and no external work.
 - v2 route tests for cursor, columns, limit, unit metadata, and scalar
   compatibility.
 - frontend API facade and resource-hook tests proving bounded fetches and no
@@ -663,6 +729,20 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_persists_averaged_components_from_accepted_direct_step` | Verify scalar magnetization values are taken from the accepted state. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_on_simulation_time_cadence` | Verify initial sampling and coalesced physical-time cadence. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_initial_periodic_and_final_accepted_steps` | Verify accepted-step initial, periodic, and terminal rows. |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `record_relaxation_state` | Emit the initial and accepted states and evaluate the loaded energy window in both CPU drivers. |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Sample the coupled CPU equilibrium at step zero and the accepted iterates. |
+| `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Sample mechanical and magnetic observables at the same accepted HPC step. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb.rs` | `execute_cuda_fdm_multilayer_projected_bb` | Publish a due scalar row and reuse each accepted field at terminal publication. |
+| `examples/validation/magnetoelastic_uniform_loads.py` | `check_multilayer_relaxation_samples` | Verify scalar steps, unique field counts, equilibrium and agreement of regular and stage fields. |
+| `examples/validation/test_task08_fdm_gpu_cuda.py` | `test_multilayer_bb_accepted_samples` | Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_fields` | Share per-field cadence and snapshot deduplication with final publication. |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `cuda_direct_minimizers_save_each_due_field_at_the_accepted_step` | Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state. |
+| `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation_with_vortex` | Keep the native terminal observation without resampling an already published state. |
+| `crates/fullmag-runner/src/artifacts.rs` | `solver_advance_count` | Use the accepted trace or the final step relative to the checkpoint. |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium` | Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update. |
+| `crates/fullmag-runner/src/fem/relax/finalize.rs` | `terminal_confirmation_preserves_the_accepted_minimizer_row` | Preserve the accepted row and its distinct same-step diagnostic after a successful update. |
+| `crates/fullmag-runner/src/artifacts.rs` | `fem_torque_confirmation_does_not_count_as_an_advance` | Count no extra step for initial and terminal torque confirmations. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_requires_initial_snapshot` | Request initialized native FEM stats for live, minimizer, field, and physical-time table consumers. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_should_initialize_stage_autosave_table` | Admit the scalar origin event for a fresh physical-time FEM LLG stage. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `record_stage_autosave_scalar` | Enqueue initialized scalar stats for the StageAutosave table. |

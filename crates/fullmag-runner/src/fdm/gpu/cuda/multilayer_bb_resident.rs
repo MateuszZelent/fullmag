@@ -26,6 +26,7 @@ fn ns(at: Instant) -> u64 {
 // active count, weighted |g|², chord, ss/sy/yy, changed count, invalid count.
 struct Evaluation {
     state: StateObservables,
+    objective_j: f64,
     products: [f64; 6],
     e_el: f64,
     e_kin_el: f64,
@@ -124,6 +125,7 @@ fn evaluate(
         + if piezo_active { h_piezo } else { e_el };
     state.max_torque_all_Apm = state.max_torque_Apm;
     Ok(Evaluation {
+        objective_j: backend.borrow().quasistatic_objective(state.total_energy)?,
         state,
         products,
         e_el,
@@ -296,7 +298,7 @@ pub(super) fn execute_resident_bb(
         let mut backtracks = 0;
         let mut unrepresentable = current.products[0] == 0.0;
         let mut candidate = None;
-        let mut last_energy = current.state.total_energy;
+        let mut last_energy = current.objective_j;
         let mut evaluate_ns = 0;
         let mut retract_ns = 0;
         let mut copy_ns = 0;
@@ -381,14 +383,14 @@ pub(super) fn execute_resident_bb(
             evaluate_ns += ns(at);
             evaluations += 1;
             control_reads += 1;
-            last_energy = trial.state.total_energy;
+            last_energy = trial.objective_j;
             if trial.products[5] == 0.0 {
                 unrepresentable = true;
                 break;
             }
             if projected_gradient_armijo_accepts_with_tolerance(
-                current.state.total_energy,
-                trial.state.total_energy,
+                current.objective_j,
+                trial.objective_j,
                 trial.products[1],
                 0.0,
             ) {
@@ -451,7 +453,7 @@ pub(super) fn execute_resident_bb(
                 stagnation = true;
                 break;
             }
-            return Err(error(format!("multilayer PG-BB Armijo line search exhausted; accepted state restored; accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; backtracks={backtracks}",current.state.total_energy,last_energy,trial_lambda)));
+            return Err(error(format!("multilayer PG-BB Armijo line search exhausted; accepted state restored; accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; backtracks={backtracks}",current.objective_j,last_energy,trial_lambda)));
         };
         let next = projected_gradient_step_size_from_products(
             trial.products[2],
@@ -468,7 +470,7 @@ pub(super) fn execute_resident_bb(
         copy_ns += ns(at);
         current = trial;
         accepted_steps += 1;
-        plateau.record(current.state.total_energy);
+        plateau.record(current.objective_j);
         s = stats(
             &current,
             accepted_steps,

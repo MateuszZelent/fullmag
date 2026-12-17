@@ -37,6 +37,45 @@ pub(crate) struct TimeEventSchedule {
     pub times_s: Vec<f64>,
 }
 
+impl TimeEventSchedule {
+    pub(crate) fn next_after(&self, time: f64) -> Option<f64> {
+        self.times_s.get(self.times_s.partition_point(|&t| t <= time)).copied()
+    }
+
+    /// Keep a physical drive boundary separate from the step proposal.
+    /// A retry may end before the boundary, in which case FSAL stays valid.
+    pub(crate) fn next_coupled_interval(
+        &self,
+        plan: &fullmag_ir::FdmPlanIR,
+        time: f64,
+        stage_end: f64,
+        nominal: f64,
+    ) -> Result<Option<(f64, f64, f64)>, crate::types::RunError> {
+        let boundary = self.next_after(time).unwrap_or(stage_end).min(stage_end);
+        let Some((dt, next)) = crate::schedules::next_coupled_step(time, boundary, nominal)? else {
+            return Ok(None);
+        };
+        crate::schedules::check_mechanical_interval(
+            plan, time, dt, next == stage_end,
+        )?;
+        Ok(Some((dt, next, boundary)))
+    }
+}
+
+/// A multirate integrator evaluates the last stage at start + dt, which
+/// need not round back to the authored boundary. Keep interior stages exact.
+pub(crate) fn coupled_trial_field_time(
+    evaluation: f64, start: f64, dt: f64, end: f64,
+) -> fullmag_engine::fdm::FieldTime {
+    if evaluation == start + dt && evaluation > start {
+        fullmag_engine::fdm::FieldTime::incoming(end)
+    } else if evaluation == start {
+        fullmag_engine::fdm::FieldTime::outgoing(start)
+    } else {
+        evaluation.into()
+    }
+}
+
 fn waveform_event_offsets(waveform: &TimeDependenceIR) -> Vec<f64> {
     match waveform {
         TimeDependenceIR::Pulse { t_on, t_off } => vec![*t_on, *t_off],
@@ -164,6 +203,15 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
     times.sort_by(f64::total_cmp);
     times.dedup_by(|right, left| (*right - *left).abs() <= tolerance_s);
     TimeEventSchedule { times_s: times }
+}
+
+/// The cylinder envelope is evaluated on the absolute FDM clock on CPU.
+/// Device time starts at zero, so translate these same two edges on upload.
+pub(crate) fn mechanical_cylinder_pulse(plan: &fullmag_ir::FdmPlanIR) -> Option<[f64; 2]> {
+    (plan.has_oersted_cylinder
+        && plan.oersted_time_dep_kind == 2
+        && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical())
+        .then_some([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off])
 }
 
 pub(crate) fn extend_absolute_time_expression_events(

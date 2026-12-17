@@ -603,6 +603,17 @@ impl FdmCpuElastodynamicsEngine {
         plan: &FdmElastodynamicsPlanIR,
         periodic_axes: [bool; 3],
     ) -> Result<Self, EngineError> {
+        // Both native binders also construct this reference topology. The
+        // nonlinear/slip force operators omit the Gauss solve on all lanes.
+        if plan.mode == FdmMechanicalModeIR::Quasistatic
+            && plan.has_piezoelectricity
+            && (plan.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+                || !plan.mechanical_interfaces.is_empty())
+        {
+            return Err(EngineError::new(
+                "fdm_quasistatic_piezo_v22_unsupported: FDM quasistatic piezoelectricity requires small strain without slip interfaces",
+            ));
+        }
         let grid = StaggeredVirieuxGrid::build(plan, periodic_axes)?;
         let vert_ops = VerticalImexOperators::build(&grid);
         let abl = PerObjectAblDamping::build(plan, &grid)?;
@@ -2418,6 +2429,7 @@ impl FdmCpuElastodynamicsEngine {
         t_s: f64,
         h_mel_mech_out: &mut Vec<[f64; 3]>,
     ) -> Result<MechanicalEnergySummary, EngineError> {
+        self.scratch.static_load_potential_j = 0.0;
         if self.grid.v22.has_v22 {
             return v22_mechanics::eval_v22_h_mel_and_energies(
                 &self.grid,
@@ -2428,6 +2440,7 @@ impl FdmCpuElastodynamicsEngine {
                 &mut self.scratch,
                 Some(h_mel_mech_out),
                 None,
+                self.mode == FdmMechanicalModeIR::Quasistatic,
             );
         }
         self.scratch.ensure_sizes(&self.grid);
@@ -2446,7 +2459,7 @@ impl FdmCpuElastodynamicsEngine {
 
         if let Some(leb) = &self.lebedev {
             let ls = state.lebedev.get_or_insert_with(|| Lebedev4State::zeros(leb));
-            let (e_el, e_mel) = leb.evaluate_forces_and_energies(
+            let (e_el, e_mel, potential) = leb.evaluate_with_load_potential(
                 &ls.u,
                 Some(&ls.v),
                 Some(m_mech),
@@ -2455,7 +2468,9 @@ impl FdmCpuElastodynamicsEngine {
                 true,
                 None,
                 Some(h_mel_mech_out),
+                self.mode == FdmMechanicalModeIR::Quasistatic,
             );
+            self.scratch.static_load_potential_j = potential;
             let e_kin_el = leb.kinetic_energy(&ls.v);
             return Ok(MechanicalEnergySummary {
                 e_el,
@@ -2571,6 +2586,28 @@ impl FdmCpuElastodynamicsEngine {
         };
         state.last_h_piezo = h_piezo;
 
+        if self.mode == FdmMechanicalModeIR::Quasistatic {
+            let dynamic_ghost = self.drives.has_ghost_tractions.then_some((
+                self.scratch.ghost_tractions.t_p_on_q.as_slice(),
+                self.scratch.ghost_tractions.t_q_on_p.as_slice(),
+            ));
+            let face_potential = self
+                .drives
+                .face_load_potential_j(&self.grid, t_s, &state.ux, &state.uy, &state.uz)?;
+            self.scratch.static_load_potential_j = self.grid.static_load_potential_j(
+                state,
+                &self.scratch.cell_e_voigt,
+                MechanicalMagneticSource::SingleGrid { m_mech, ani_mech },
+                cell_drv_opt,
+                dynamic_ghost,
+                face_potential,
+                false,
+            );
+            if self.grid.piezo.is_some() {
+                self.scratch.static_load_potential_j += self.scratch.piezo_state.charge_work_j;
+            }
+        }
+
         Ok(MechanicalEnergySummary {
             e_el,
             e_mel,
@@ -2651,6 +2688,7 @@ impl FdmCpuElastodynamicsEngine {
                 "Lebedev4Grid is not supported on multilayer grids yet",
             ));
         }
+        self.scratch.static_load_potential_j = 0.0;
         if self.grid.v22.has_v22 {
             return v22_mechanics::eval_v22_h_mel_and_energies(
                 &self.grid,
@@ -2664,6 +2702,7 @@ impl FdmCpuElastodynamicsEngine {
                 &mut self.scratch,
                 None,
                 Some(layer_h_out),
+                false,
             );
         }
         self.scratch.ensure_sizes(&self.grid);

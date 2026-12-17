@@ -2161,6 +2161,58 @@ impl AcousticDriveEvaluator {
         self.drives.is_empty()
     }
 
+    /// Potential of the normal face forces applied by the compiled drives at `t_s`.
+    /// This mirrors `add_normal_face_forces`: split-face loads remain on the face DOF.
+    pub fn face_load_potential_j(
+        &self,
+        grid: &StaggeredVirieuxGrid,
+        t_s: f64,
+        ux: &[f64],
+        uy: &[f64],
+        uz: &[f64],
+    ) -> Result<f64, EngineError> {
+        if !self.has_face_forces {
+            return Ok(0.0);
+        }
+        let mut potential = 0.0;
+        let mut add_force = |axis: u8, face_idx: usize, force_n: f64| {
+            let (face, displacement) = match axis {
+                0 => (grid.faces_x.get(face_idx), ux.get(face_idx)),
+                1 => (grid.faces_y.get(face_idx), uy.get(face_idx)),
+                _ => (grid.faces_z.get(face_idx), uz.get(face_idx)),
+            };
+            if face.is_some_and(|f| f.active && !f.is_dirichlet) {
+                potential -= force_n * displacement.copied().unwrap_or(0.0);
+            }
+        };
+        for drive in &self.drives {
+            match drive {
+                CompiledAcousticDrive::Idt {
+                    frequency_hz,
+                    phase_rad,
+                    envelope,
+                    face_forces,
+                    ..
+                } => {
+                    let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).cos()
+                        * eval_compiled_time_envelope(envelope.as_ref(), t_s)?;
+                    if fac != 0.0 {
+                        for &(axis, face_idx, force_unit) in face_forces {
+                            add_force(axis, face_idx, fac * force_unit);
+                        }
+                    }
+                }
+                CompiledAcousticDrive::Harmonic { face_forces, .. } => {
+                    for &(axis, face_idx, re_force, _im_force) in face_forces {
+                        add_force(axis, face_idx, re_force);
+                    }
+                }
+                CompiledAcousticDrive::ThomsenLaser { .. } => {}
+            }
+        }
+        Ok(potential)
+    }
+
     /// Evaluate cell thermoelastic drive stresses `sigma_drive(t)` and ghost-edge tangential
     /// tractions at time `t_s`.
     pub fn eval_stresses_and_tractions(
@@ -2239,12 +2291,9 @@ impl AcousticDriveEvaluator {
         Ok(())
     }
 
-    /// Add dynamic normal surface traction forces AND tangential ghost-edge traction work
-    /// at time `t_s` onto `(fx, fy, fz)`.
-    pub fn add_face_forces(
+    /// Add only the normal forces when the residual already includes ghost-edge work.
+    pub(super) fn add_normal_face_forces(
         &self,
-        grid: &StaggeredVirieuxGrid,
-        ghost_tractions: &DynamicGhostTractions,
         t_s: f64,
         fx: &mut [f64],
         fy: &mut [f64],
@@ -2286,6 +2335,21 @@ impl AcousticDriveEvaluator {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Add dynamic normal surface traction forces AND tangential ghost-edge traction work
+    /// at time `t_s` onto `(fx, fy, fz)`.
+    pub fn add_face_forces(
+        &self,
+        grid: &StaggeredVirieuxGrid,
+        ghost_tractions: &DynamicGhostTractions,
+        t_s: f64,
+        fx: &mut [f64],
+        fy: &mut [f64],
+        fz: &mut [f64],
+    ) -> Result<(), EngineError> {
+        self.add_normal_face_forces(t_s, fx, fy, fz)?;
         if self.has_ghost_tractions
             && ghost_tractions.t_p_on_q.len() == grid.ghost_edges.len()
             && ghost_tractions.t_q_on_p.len() == grid.ghost_edges.len()

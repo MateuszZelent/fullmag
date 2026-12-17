@@ -28,7 +28,7 @@ use crate::relaxation::llg_overdamped_uses_pure_damping;
 #[cfg(feature = "fem-native")]
 use crate::relaxation::{RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation};
 #[cfg(feature = "fem-native")]
-use crate::schedules::{advance_due_schedules, is_due, OutputSchedule};
+use crate::schedules::{FieldScheduleClock, OutputSchedule};
 #[cfg(feature = "fem-native")]
 use crate::solver_profile::{current_thread_cpu_time_ns, elapsed_current_thread_cpu_ns};
 #[cfg(feature = "fem-native")]
@@ -518,6 +518,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     mut thermal_spectrum: Option<&mut crate::spin_wave_sampling::ThermalSpectrumCapture>,
     require_gpu_step_receipt: bool,
 ) -> Result<LlgOverdampedExecution, RunError> {
+    let output_clock = FieldScheduleClock::for_fem(plan);
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
@@ -599,7 +600,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
 
         let due_fields = field_schedules
             .iter()
-            .filter(|schedule| is_due(current_time, schedule.next_time))
+            .filter(|schedule| output_clock.output_due(schedule, current_time))
             .map(|schedule| schedule.name.clone())
             .collect::<Vec<_>>();
         let due = super::snapshots::field_sample_targets(
@@ -620,7 +621,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
             apply_artifact_enqueue_metrics(&mut current_stats, metrics);
         }
-        advance_due_schedules(field_schedules, current_time);
+        output_clock.advance_outputs(field_schedules, current_time);
         // Publish the verified source state into the new attempt before any new
         // native step, so another worker failure still has a local recovery point.
         save_fem_llg_checkpoint(
@@ -1158,7 +1159,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             capture.observe(backend, &stats)?;
         }
         let regular = field_schedules.iter()
-            .filter(|schedule| is_due(stats.time, schedule.next_time))
+            .filter(|schedule| output_clock.output_due(schedule, stats.time))
             .map(|schedule| schedule.name.as_str());
         let due = if separate_field_schedules {
             let accepted = artifacts.due_accepted_step_fields(stats.step, false);
@@ -1172,7 +1173,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             )?;
             apply_artifact_enqueue_metrics(&mut stats, metrics);
         }
-        advance_due_schedules(field_schedules, stats.time);
+        output_clock.advance_outputs(field_schedules, stats.time);
         if let Some(tracker) = vortex_during_run {
             stats.vortex_core = backend.evaluate_vortex_core(plan, tracker)?;
         }

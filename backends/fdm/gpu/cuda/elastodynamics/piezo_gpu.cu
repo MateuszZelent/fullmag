@@ -711,6 +711,11 @@ bool elasto_set_piezo_v1(
         return true;
     }
 
+    if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC && ws->v22.has_v22) {
+        ctx.last_error = "fdm_gpu_quasistatic_piezo_v22_unsupported: CUDA quasistatic piezoelectricity requires small strain without slip interfaces";
+        return false;
+    }
+
     /* Validate BCs & collect floating charges */
     const uint32_t n_float = desc.floating_electrode_count;
     std::vector<double> h_floating_charges(n_float, 0.0);
@@ -1035,6 +1040,11 @@ bool elasto_set_piezo_v1(
     auto &pz = ws->piezo;
     pz.active = true;
     pz.has_any_shear_coupling = has_shear_coupling;
+    pz.has_prescribed_charge = std::any_of(h_mats.begin(), h_mats.end(), [](const auto &mat) {
+        return mat.active != 0u && mat.free_charge_density != 0.0;
+    }) || std::any_of(h_floating_charges.begin(), h_floating_charges.end(), [](double q) {
+        return q != 0.0;
+    });
     pz.n_pcell = n_pcell;
     pz.n_float = n_float;
     pz.n_dof = n_dof;

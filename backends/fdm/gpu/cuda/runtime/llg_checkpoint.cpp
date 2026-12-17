@@ -854,6 +854,7 @@ int context_llg_checkpoint_import_v4(
     ctx.accepted_step_index = header.info.accepted_step_index;
     ctx.accepted_state_revision = header.info.accepted_state_revision;
     ctx.current_time = header.info.current_time;
+    ctx.mechanical_grid = {};
     ctx.current_dt = header.info.current_dt;
     ctx.gpu_transport_attempt_generation = header.info.transport_attempt_generation;
     ctx.rhs_source_revision = header.info.rhs_source_revision;

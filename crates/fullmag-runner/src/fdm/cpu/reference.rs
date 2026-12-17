@@ -63,7 +63,7 @@ use crate::scalar_metrics::{
     scalar_row_due, single_object_scalars,
 };
 use crate::schedules::{
-    advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
+    collect_field_schedules, collect_scalar_schedules, same_time, FieldScheduleClock,
     OutputSchedule,
 };
 use crate::types::{
@@ -181,7 +181,11 @@ fn stage_endpoint_roundoff(stage_end_time_s: f64, dt_s: f64) -> f64 {
 }
 
 fn stage_endpoint_reached(current_time_s: f64, stage_end_time_s: f64, dt_s: f64) -> bool {
-    current_time_s >= stage_end_time_s - stage_endpoint_roundoff(stage_end_time_s, dt_s)
+    // A resumed stage may itself span only one ULP of its absolute start.
+    // Keep the relative tolerance for accumulated arithmetic error bounded
+    // by the step being tested, including a clipped first step.
+    let tol = stage_endpoint_roundoff(stage_end_time_s, dt_s).min(dt_s.abs() * 1.0e-9);
+    current_time_s >= stage_end_time_s || stage_end_time_s - current_time_s <= tol
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -428,10 +432,12 @@ fn build_oersted(plan: &FdmPlanIR) -> Option<OerstedCylinderConfig> {
     if radius <= 0.0 {
         return None;
     }
+    // The FDM engine locates cell centres relative to the lower grid corner.
+    let world_center = plan.oersted_center.unwrap_or([0.0; 3]);
     Some(OerstedCylinderConfig {
         current,
         radius,
-        center: plan.oersted_center.unwrap_or([0.0, 0.0, 0.0]),
+        center: std::array::from_fn(|axis| world_center[axis] - plan.origin_m[axis]),
         axis: plan.oersted_axis.unwrap_or([0.0, 0.0, 1.0]),
         time_dep_kind: plan.oersted_time_dep_kind,
         time_dep_freq: plan.oersted_time_dep_freq,
@@ -1835,7 +1841,22 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     }
 
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
-    let stage_end_time_s = plan.time_stage.start_time_s + until_seconds;
+    let output_clock = FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s);
+    let mechanical_clock = output_clock.is_mechanical();
+    let stage_end_time_s = if mechanical_clock {
+        crate::schedules::mechanical_stage_end(
+            plan.time_stage.start_time_s, until_seconds, plan.relaxation.is_some(),
+        )?
+    } else {
+        let start = plan.time_stage.start_time_s;
+        let end = start + until_seconds;
+        if until_seconds > 0.0 && end <= start && plan.relaxation.is_none() {
+            return Err(RunError {
+                message: format!("FDM stage of {until_seconds} s cannot advance from {start} s"),
+            });
+        }
+        end
+    };
     let step_recovery_identity = step_recovery
         .as_ref()
         .map(|_| {
@@ -2110,6 +2131,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     let mut last_solver_dt = resume_previous_timestep.unwrap_or(0.0);
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count: u64 = resume_step_count.unwrap_or(0);
+    let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
     let mut cpu_rejected_attempt_count = 0u64;
     let mut cpu_rollback_count = 0u64;
     let mut accepted_state_publication_count = 0u64;
@@ -2233,13 +2255,13 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    if spin_transport.is_some() {
+    if spin_transport.is_some() || mechanical_clock {
         let origin = plan.time_stage.start_time_s;
         for schedule in scalar_schedules.iter_mut().chain(field_schedules.iter_mut()) {
             schedule.next_time = origin;
         }
-        if origin != 0.0 && !field_schedules.is_empty() {
-            artifacts.start_field_schedule(origin, crate::schedules::FieldScheduleClock::Solver)?;
+        if mechanical_clock || (origin != 0.0 && !field_schedules.is_empty()) {
+            artifacts.start_field_schedule(origin, output_clock)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
@@ -2248,13 +2270,22 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         plan.time_stage.start_time_s,
         plan.time_stage.waveform_origin_time_s(),
         stage_end_time_s,
-        outputs,
-        if spin_transport.is_some() {
+        // Periodic sampling already has a streaming clock. Materializing all
+        // deadlines here would make fix_dt depend on the sampling period.
+        if mechanical_clock && spin_transport.is_none() { &[] } else { outputs },
+        if spin_transport.is_some() || mechanical_clock {
             0.0
         } else {
             crate::schedules::OUTPUT_TIME_TOLERANCE
         },
     );
+    if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
+        time_events.times_s.extend(edges.into_iter().filter(|&t| {
+            t > plan.time_stage.start_time_s && t < stage_end_time_s
+        }));
+        time_events.times_s.sort_by(f64::total_cmp);
+        time_events.times_s.dedup();
+    }
     crate::time_events::extend_absolute_time_expression_events(
         &mut time_events,
         plan.slonczewski_time_expression.as_ref(),
@@ -2372,6 +2403,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         return super::elastodynamics_driver::execute_coupled_single_grid_fdm_cpu(
             plan,
             elasto_plan,
+            &time_events,
             problem,
             state,
             until_seconds,
@@ -2610,10 +2642,10 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             .unwrap_or_default();
         while !skip_frozen_dynamics
             && !recovery_stop_after_step
-            && if spin_transport.is_some() {
+            && if spin_transport.is_some() || mechanical_clock {
                 state.time_seconds < stage_end_time_s
             } else {
-                !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt)
+                !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt.min(until_seconds))
             }
         {
             if live
@@ -2759,13 +2791,27 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             } else {
                 None
             };
+            // Preserve the actual physical instant when the rounded interval
+            // cannot reproduce it by addition. Periodic samples are not events.
+            let exact_drive_clock = spin_transport.is_none()
+                && (mechanical_clock || plan.slonczewski_time_expression.is_some());
+            let mechanical_event = if exact_drive_clock {
+                time_events.next_after(step_start_time_s)
+            } else {
+                None
+            };
+            problem.set_next_mechanical_event(mechanical_event);
             let dt_step = transport_step_end.map_or_else(
                 || {
+                    if exact_drive_clock {
+                        let proposed = dt.min(remaining);
+                        return mechanical_event.map_or(proposed, |t| proposed.min(t - step_start_time_s));
+                    }
                     crate::time_events::cap_timestep_to_next_event(
                         state.time_seconds,
                         dt.min(remaining),
                         &time_events.times_s,
-                        if plan.slonczewski_time_expression.is_some() {
+                        if mechanical_clock || plan.slonczewski_time_expression.is_some() {
                             0.0
                         } else {
                             crate::schedules::OUTPUT_TIME_TOLERANCE
@@ -2774,15 +2820,30 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 },
                 |target| target - state.time_seconds,
             );
+            if mechanical_clock && spin_transport.is_none() {
+                let at_stage_end = dt_step == remaining
+                    && mechanical_event.is_none_or(|t| t >= stage_end_time_s);
+                crate::schedules::check_mechanical_interval(
+                    plan, step_start_time_s, dt_step, at_stage_end,
+                )?;
+            }
+            let proposed_end = mechanical_event
+                .filter(|&t| t - step_start_time_s == dt_step)
+                .unwrap_or(step_start_time_s + dt_step);
+            if proposed_end <= step_start_time_s {
+                return Err(RunError {
+                    message: format!("FDM step of {dt_step} s cannot advance from {step_start_time_s} s"),
+                });
+            }
             // The final scalar row also needs the energy when only fields were requested.
             let step_evaluation = if stage_endpoint_reached(
-                state.time_seconds + dt_step, stage_end_time_s, dt_step,
+                proposed_end, stage_end_time_s, dt_step,
             ) {
                 EvaluationRequest::Full
             } else {
                 fdm_step_evaluation_request(
                     plan,
-                    state.time_seconds + dt_step,
+                    proposed_end,
                     &scalar_schedules,
                     live.as_ref(),
                 )
@@ -2962,7 +3023,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 }
             } else {
                 let result = if use_hard_endpoint_rk45_step {
-                    let hard_endpoint_s = state.time_seconds + dt_step;
+                    let hard_endpoint_s = proposed_end;
                     step_reference_fdm_problem_to_hard_endpoint(
                         &problem,
                         &mut state,
@@ -2984,7 +3045,30 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                     )
                 };
                 match result {
-                    Ok((report, state_copy)) => {
+                    Ok((mut report, state_copy)) => {
+                        if mechanical_clock {
+                            if report.time_seconds != state.time_seconds {
+                                return Err(RunError {
+                                    message: "prescribed-strain report and accepted state disagree on time".into(),
+                                });
+                            }
+                            let endpoint = crate::schedules::accepted_mechanical_time(
+                                step_start_time_s, report.time_seconds, report.dt_used, stage_end_time_s,
+                            )?;
+                            let endpoint = if plan.fixed_timestep == Some(report.dt_used) {
+                                mechanical_grid.advance(
+                                    step_start_time_s, report.dt_used, endpoint,
+                                    mechanical_event.filter(|&t| endpoint == t).unwrap_or(stage_end_time_s),
+                                )
+                            } else {
+                                endpoint
+                            };
+                            report.time_seconds = endpoint;
+                            state.time_seconds = endpoint;
+                            if let Some(soa) = state_soa.as_mut() {
+                                soa.time_seconds = endpoint;
+                            }
+                        }
                         if state_copy.full_field_copy_count > 0 {
                             accepted_state_publication_count =
                                 accepted_state_publication_count.saturating_add(1);
@@ -4176,9 +4260,10 @@ fn fdm_step_evaluation_request(
     scalar_schedules: &[OutputSchedule],
     live: Option<&LiveStepConsumer>,
 ) -> EvaluationRequest {
+    let clock = FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s);
     let scalar_output_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(predicted_time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, predicted_time));
     let relaxation_needs_energy = plan
         .relaxation
         .as_ref()
@@ -4695,12 +4780,17 @@ fn record_due_outputs_with_extra_fields_and_vortex(
     vortex_cfg: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<FieldCopyMetrics, RunError> {
     let mut copy_metrics = FieldCopyMetrics::default();
+    let clock = plan.map(|plan| {
+        FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s)
+    }).unwrap_or_else(|| {
+        FieldScheduleClock::for_mechanics(problem.terms.magnetoelastic.is_some())
+    });
     let scalar_due = force_initial_scalar || scalar_schedules
         .iter()
-        .any(|schedule| is_due(state.time_seconds, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, state.time_seconds));
     let mut due_field_names = field_schedules
         .iter().enumerate()
-        .filter(|(_, schedule)| is_due(state.time_seconds, schedule.next_time))
+        .filter(|(_, schedule)| clock.output_due(schedule, state.time_seconds))
         .map(|(index, schedule)| (Some(index), schedule.name.clone()))
         .collect::<Vec<_>>();
     let has_due_fields = !due_field_names.is_empty();
@@ -4709,7 +4799,10 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             schedule.name == *name
                 && schedule
                     .last_sampled_time
-                    .is_some_and(|sampled_time| same_time(sampled_time, state.time_seconds))
+                    .is_some_and(|sampled_time| match clock {
+                        FieldScheduleClock::Mechanics(_) => sampled_time == state.time_seconds,
+                        FieldScheduleClock::Solver => same_time(sampled_time, state.time_seconds),
+                    })
         });
         if !already_sampled && !due_field_names.iter().any(|(_, due_name)| due_name == name) {
             due_field_names.push((None, name.clone()));
@@ -4737,7 +4830,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             );
             artifacts.record_scalar(&stats)?;
             steps.push(stats);
-            advance_due_schedules(scalar_schedules, state.time_seconds);
+            clock.advance_outputs(scalar_schedules, state.time_seconds);
         }
 
         let mut direct_fields = DirectFieldSnapshotCache::new_with_source_fields(
@@ -4762,7 +4855,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             artifacts.record_field_snapshot(snapshot)?;
         }
         if has_due_fields {
-            advance_due_schedules(field_schedules, state.time_seconds);
+            clock.advance_outputs(field_schedules, state.time_seconds);
         }
         if let Some(stats) = steps
             .last_mut()
@@ -4795,7 +4888,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
         }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
-        advance_due_schedules(scalar_schedules, state.time_seconds);
+        clock.advance_outputs(scalar_schedules, state.time_seconds);
     }
 
     if !due_field_names.is_empty() {
@@ -4814,7 +4907,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             copy_metrics.add(field_metrics);
             artifacts.record_field_snapshot(snapshot)?;
         }
-        advance_due_schedules(field_schedules, state.time_seconds);
+        clock.advance_outputs(field_schedules, state.time_seconds);
     }
 
     if let Some(stats) = steps
@@ -6060,6 +6153,9 @@ fn project_component(
 }
 
 #[cfg(test)]
+pub(crate) mod coupled_clock_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fullmag_ir::{
@@ -6199,7 +6295,7 @@ mod tests {
         ));
     }
 
-    fn make_test_plan() -> FdmPlanIR {
+    pub(super) fn make_test_plan() -> FdmPlanIR {
         FdmPlanIR {
             grid: GridDimensions { cells: [4, 4, 1] },
             cell_size: [2e-9, 2e-9, 2e-9],
@@ -6894,6 +6990,23 @@ mod tests {
             full_copy.accepted_state_publication_full_field_copy_count,
             minimal_copy.accepted_state_publication_full_field_copy_count
         );
+    }
+
+    #[test]
+    fn coupled_fdm_reference_control_resolves_one_ulp_at_a_nonzero_origin() {
+        let start = 1.0e-9_f64;
+        let h = start.next_up() - start;
+        let mut plan = make_test_plan();
+        plan.time_stage.start_time_s = start;
+        for dt in [h, 1.0e-13] {
+            plan.fixed_timestep = Some(dt);
+            let executed = execute_reference_fdm(&plan, h, &[], None, None).unwrap();
+            let last = executed.result.steps.last().unwrap();
+            assert_eq!((last.step, last.time, last.dt), (1, start.next_up(), h));
+        }
+        assert!(execute_reference_fdm(&plan, h / 4.0, &[], None, None).is_err());
+        plan.fixed_timestep = Some(h / 4.0);
+        assert!(execute_reference_fdm(&plan, h, &[], None, None).is_err());
     }
 
     #[test]
@@ -11931,6 +12044,20 @@ mod tests {
             ..make_test_plan()
         };
         match case {
+            "prescribed_origin" => {
+                let dt = 2.0_f64.powi(-73);
+                plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+                plan.time_stage.start_time_s = 2.0 * dt;
+                plan.fixed_timestep = Some(dt);
+                plan.mel_uniform_strain = Some([1.0e-6; 6]);
+                plan.mel_b1 = Some(1.0e6);
+                plan.mel_b2 = Some(1.0e6);
+                let outputs = vec![
+                    OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.0 * dt },
+                    OutputIR::Field { name: "m".into(), every_seconds: 2.0 * dt },
+                ];
+                return (plan, outputs, 10.0 * dt);
+            }
             "heun" => {}
             "rk45" => {
                 plan.integrator = Some(IntegratorChoice::Rk45);
@@ -12044,7 +12171,7 @@ mod tests {
         }
 
         let test_root = tempfile::tempdir().expect("FDM recovery test directory");
-        for case in ["heun", "rk45", "abm3", "thermal_entropy", "relaxation"] {
+        for case in ["heun", "rk45", "abm3", "thermal_entropy", "relaxation", "prescribed_origin"] {
             let recovery_directory = test_root.path().join(format!("{case}-checkpoint"));
             std::fs::create_dir(&recovery_directory).expect("checkpoint directory");
             let child_output = test_root.path().join(format!("{case}-crashed-output"));
@@ -12142,6 +12269,13 @@ mod tests {
             let resumed_terminal = resumed.result.steps.last().expect("resumed terminal row");
             assert_eq!(resumed_terminal.step, baseline_terminal.step, "absolute step must continue for {case}");
             assert_eq!(resumed_terminal.time.to_bits(), baseline_terminal.time.to_bits(), "physical time must continue for {case}");
+            if case == "prescribed_origin" {
+                let dt = plan.fixed_timestep.unwrap();
+                assert_eq!(checkpoint_time, 5.0 * dt);
+                assert_eq!((resumed_terminal.step, resumed_terminal.time), (10, 12.0 * dt));
+                let times = resumed.result.steps.iter().map(|s| (s.step, s.time)).collect::<Vec<_>>();
+                assert_eq!(times, [(4, 6.0 * dt), (6, 8.0 * dt), (8, 10.0 * dt), (10, 12.0 * dt)]);
+            }
             if case != "relaxation" {
                 assert!(
                     resumed.result.steps.iter().all(|row| row.step > checkpoint_step),

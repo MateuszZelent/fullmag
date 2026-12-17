@@ -40,6 +40,180 @@ use super::{
     FdmCpuElastodynamicsEngine, MultilayerMagneticMapping, StaggeredMechanicalState,
 };
 
+#[cfg(test)]
+mod quasistatic_source_work_tests {
+    use super::*;
+    use fullmag_ir::{
+        ElectricBoundaryConditionIR, MechanicalLoadIR, ResolvedElectricBoundaryPlanIR,
+        ResolvedPiezoelectricMaterialPlanIR,
+    };
+
+    fn test_body(layout: FdmMechanicalLayoutIR) -> FdmElastodynamicsPlanIR {
+        let c = cubic_mat6(10.0, 2.0, 4.0);
+        let mat = make_material_plan(
+            1,
+            "block",
+            false,
+            1.0,
+            &c,
+            MechanicalDampingIR::None,
+            None,
+            false,
+            false,
+        );
+        make_base_plan(
+            [2, 2, 2],
+            [0.5; 3],
+            layout,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; 8],
+        )
+    }
+
+    #[test]
+    fn lebedev_potential_derivative_matches_nodal_force_with_stress_and_body_loads() {
+        let mut plan = test_body(FdmMechanicalLayoutIR::Lebedev4Grid);
+        plan.loads = vec![
+            MechanicalLoadIR::PrescribedStress {
+                stress: [0.02, -0.01, -0.01, 0.0, 0.0, 0.03],
+            },
+            MechanicalLoadIR::BodyForce {
+                f: [0.3, -0.2, 0.05],
+            },
+        ];
+        plan.boundary_conditions
+            .push(ResolvedFdmMechanicalBcPlanIR {
+                object_id: None,
+                surface: "z-".into(),
+                bc: MechanicalBoundaryConditionIR::Clamped {
+                    surface: "z-".into(),
+                },
+            });
+        let engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3]).unwrap();
+        let grid = engine.lebedev.as_ref().unwrap();
+        let state = engine.initial_state().lebedev.unwrap();
+        let mut u = state.u;
+        let mut v = state.v;
+        let mut f = u.clone();
+        let drive = vec![[0.0, 0.0, 0.01, 0.002, 0.0, 0.0]; 8];
+        for (s, nodes) in grid.disp_nodes.iter().enumerate() {
+            for (i, node) in nodes.iter().enumerate() {
+                for a in 0..3 {
+                    if node.active && !node.dirichlet_mask[a] {
+                        u[s][i][a] = 0.001 * (node.pos[a] + (s + 1) as f64);
+                        v[s][i][a] = [0.1, -0.2, 0.4][a] + 0.3 * node.pos[(a + 1) % 3];
+                    }
+                }
+            }
+        }
+        grid.evaluate_forces_and_energies(
+            &u,
+            None,
+            None,
+            None,
+            Some(&drive),
+            true,
+            Some(&mut f),
+            None,
+        );
+        let dot: f64 = f
+            .iter()
+            .flatten()
+            .flatten()
+            .zip(v.iter().flatten().flatten())
+            .map(|(f, v)| f * v)
+            .sum();
+        let energy = |h: f64| {
+            let mut trial = u.clone();
+            for (x, dx) in trial
+                .iter_mut()
+                .flatten()
+                .flatten()
+                .zip(v.iter().flatten().flatten())
+            {
+                *x += h * dx;
+            }
+            let (elastic, mel, potential) = grid.evaluate_with_load_potential(
+                &trial,
+                None,
+                None,
+                None,
+                Some(&drive),
+                true,
+                None,
+                None,
+                true,
+            );
+            elastic + mel + potential
+        };
+        let h = 1e-5;
+        let slope = (energy(h) - energy(-h)) / (2.0 * h);
+        assert!(dot.abs() > 1e-4);
+        assert!((slope + dot).abs() < 1e-8 * dot.abs(), "{slope} {dot}");
+    }
+
+    #[test]
+    fn gauss_source_work_matches_voltage_times_charge_and_vanishes_for_homogeneous_solve() {
+        let mut plan = test_body(FdmMechanicalLayoutIR::Virieux3d);
+        plan.has_piezoelectricity = true;
+        plan.floating_electrode_count = 1;
+        let mut e = [[0.0; 6]; 3];
+        e[2][2] = 0.1;
+        plan.materials_voigt_lab[0].piezoelectric = Some(ResolvedPiezoelectricMaterialPlanIR {
+            e_voigt_lab_c_per_m2: e,
+            epsilon_s_lab_upper_f_per_m: [2.0, 0.0, 0.0, 2.0, 0.0, 2.0],
+            epsilon_s_min_eigenvalue_f_per_m: 2.0,
+            free_charge_density_c_per_m3: 0.2,
+        });
+        let electrode = |surface: &str, electrode_index, bc| ResolvedElectricBoundaryPlanIR {
+            object_id: Some("block".into()),
+            material_id: Some(1),
+            surface: surface.into(),
+            electrode_index,
+            bc,
+        };
+        plan.electric_bcs = vec![
+            electrode(
+                "z-",
+                None,
+                ElectricBoundaryConditionIR::Grounded {
+                    surface: "z-".into(),
+                },
+            ),
+            electrode(
+                "z+",
+                Some(0),
+                ElectricBoundaryConditionIR::FloatingElectrode {
+                    surface: "z+".into(),
+                    electrode_id: "top".into(),
+                    total_charge_c: 0.3,
+                },
+            ),
+        ];
+        let grid = StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap();
+        let pz = grid.piezo.as_ref().unwrap();
+        let mut state = super::super::piezo::PiezoEvalState::default();
+        pz.solve_for_strain(&grid, &[[0.0; 6]; 8], 0.0, false, &mut state)
+            .unwrap();
+        let work =
+            0.2 * grid.vc * state.phi_e.iter().sum::<f64>() + 0.3 * state.floating_voltages[0];
+        assert!(work > 0.0 && state.floating_voltages[0] > 0.0);
+        assert!((work - 2.0 * state.e_elec_j).abs() < 1e-10 * work);
+        assert!((state.charge_work_j - work).abs() < 1e-12 * work);
+        pz.solve_for_strain(&grid, &[[0.1; 6]; 8], 0.0, true, &mut state)
+            .unwrap();
+        assert_eq!(state.charge_work_j, 0.0);
+        plan.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        let msg = FdmCpuElastodynamicsEngine::new(&plan, [false; 3])
+            .err()
+            .expect("unavailable Gauss coupling");
+        assert!(msg
+            .to_string()
+            .contains("quasistatic_piezo_v22_unsupported"));
+    }
+}
+
 fn mat6_to_upper21(m: &[[f64; 6]; 6]) -> [f64; 21] {
     let mut out = [0.0_f64; 21];
     let mut k = 0;
@@ -3687,5 +3861,520 @@ mod elastic_pk1_snapshot_tests {
         assert!(s_mel[2].abs() > 1.0e6, "test needs a nonzero magnetoelastic load");
         let total_pk1_zz = f[2][2] * (s[2] + s_mel[2]);
         assert!((actual[8] - total_pk1_zz).abs() > 0.5 * (f[2][2] * s_mel[2]).abs());
+    }
+}
+
+#[cfg(test)]
+mod split_traction_tests {
+    use super::*;
+
+    const DT: f64 = 5.0e-14;
+    const DZ: f64 = 1.0e-8;
+    const DENSITY: f64 = 2700.0;
+
+    fn engine(traction: [f64; 3]) -> FdmCpuElastodynamicsEngine {
+        let c = isotropic_mat6(70e9, 0.3);
+        let mut plan = make_base_plan(
+            [2, 2, 4], [DZ; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::VerletSubcycled,
+            vec![
+                make_material_plan(1, "bot", false, DENSITY, &c, MechanicalDampingIR::None, None, false, false),
+                make_material_plan(2, "top", false, DENSITY, &c, MechanicalDampingIR::None, None, false, false),
+            ],
+            [vec![1; 8], vec![2; 8]].concat(),
+        );
+        let k_n = 2.0e18;
+        let k_t = 1.0e18;
+        plan.mechanical_interfaces.push(fullmag_ir::ResolvedMechanicalInterfacePlanIR {
+            id: "if0".into(),
+            object_a: "bot".into(),
+            object_b: "top".into(),
+            material_id_a: 1,
+            material_id_b: 2,
+            normal_lab: [0.0, 0.0, 1.0],
+            tangent1_lab: [1.0, 0.0, 0.0],
+            tangent2_lab: [0.0, 1.0, 0.0],
+            k_principal_pa_per_m: [k_n, k_t, k_t],
+            d_principal_pa_s_per_m: [0.0; 3],
+            k_lab_upper6_pa_per_m: [k_t, 0.0, 0.0, k_t, 0.0, k_n],
+            d_lab_upper6_pa_s_per_m: [0.0; 6],
+            fdm_axis: Some(2),
+            contact_face_count: 4,
+        });
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z-".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".into() },
+        });
+        plan.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+            drive_id: "mixed".into(),
+            object_id: "top".into(),
+            geometry_name: "top".into(),
+            drive: AcousticDriveIR::IdtSurfaceTraction {
+                drive_id: "mixed".into(),
+                object_id: "top".into(),
+                surface: "z+".into(),
+                center_m: [-4.9e-7, 1.0e-8, 4.0e-8],
+                direction: [1.0, 0.0, 0.0],
+                pitch_m: 2.0e-6,
+                finger_pairs: 1,
+                metallization_ratio: 0.5,
+                aperture_m: 2.0e-7,
+                traction_amplitude_pa: traction,
+                frequency_hz: 1.0,
+                phase_rad: 0.0,
+                envelope: None,
+            },
+        });
+        let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true, true, false]).unwrap();
+        engine.mechanical_dt = Some(DT);
+        engine
+    }
+
+    #[test]
+    fn mixed_idt_first_drift_matches_the_applied_surface_traction() {
+        let pressure = [1.0e7, -4.0e6, 2.5e6];
+        let mut solver = engine(pressure);
+        let mut state = solver.initial_state();
+        solver.advance_stage_subcycled(&mut state, 0.0, DT, None, None, None).unwrap();
+        let fields = solver.reconstruct_cell_observables(&mut state, None, None, DT).unwrap();
+        // The entire periodic cross section lies under the negative finger.
+        // During the first drift there is no internal elastic force. Averaging
+        // the normal displacement of the half-mass boundary face with the
+        // unmoved inner face gives the same cell mass per area as in shear.
+        for ix in 0..2 {
+            for iy in 0..2 {
+                let top = fields.u[solver.grid.cell_idx(ix, iy, 3)];
+                for axis in 0..3 {
+                    let expected = -0.5 * pressure[axis] * DT * DT / (DENSITY * DZ);
+                    let relative = (top[axis] - expected).abs() / expected.abs();
+                    assert!(relative < 1e-12, "first drift ({ix}, {iy}), axis {axis}: {relative}");
+                }
+            }
+        }
+    }
+
+    fn response(traction: [f64; 3]) -> StaggeredMechanicalState {
+        let mut engine = engine(traction);
+        let dt = DT;
+        let mut state = engine.initial_state();
+        for n in 0..12 {
+            engine.advance_stage_subcycled(&mut state, n as f64 * dt, dt, None, None, None).unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn mixed_idt_traction_superposes_normal_and_shear_drives() {
+        let x = response([1.0e7, 0.0, 0.0]);
+        let y = response([0.0, 1.0e7, 0.0]);
+        let z = response([0.0, 0.0, 1.0e7]);
+        let both = response([1.0e7; 3]);
+        for (u, a, b, c) in [
+            (&both.ux, &x.ux, &y.ux, &z.ux),
+            (&both.uy, &x.uy, &y.uy, &z.uy),
+            (&both.uz, &x.uz, &y.uz, &z.uz),
+        ] {
+            let peak = u.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            assert!(peak > 0.0);
+            let error = (0..u.len()).map(|i| (u[i] - a[i] - b[i] - c[i]).abs()).fold(0.0, f64::max);
+            assert!(error < 1e-11 * peak, "mixed traction relative error {}", error / peak);
+        }
+    }
+}
+
+#[cfg(test)]
+mod quasistatic_load_potential_tests {
+    use super::*;
+
+    const LOAD_PA: [f64; 6] = [2.0, -3.0, 4.0, 5.0, 6.0, 7.0];
+    const ENGINEERING_STRAIN: [f64; 6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+
+    fn loaded_grid(layout: FdmMechanicalLayoutIR, cells: [u32; 3]) -> StaggeredVirieuxGrid {
+        let c = cubic_mat6(10.0, 2.0, 4.0);
+        let mat = make_material_plan(
+            1,
+            "load-test",
+            false,
+            1.0,
+            &c,
+            MechanicalDampingIR::None,
+            None,
+            false,
+            false,
+        );
+        let n_cells = (cells[0] * cells[1] * cells[2]) as usize;
+        let mut plan = make_base_plan(
+            cells,
+            [1.0; 3],
+            layout,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; n_cells],
+        );
+        plan.loads
+            .push(fullmag_ir::MechanicalLoadIR::PrescribedStress { stress: LOAD_PA });
+        StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap()
+    }
+
+    #[test]
+    fn prescribed_stress_potential_uses_engineering_shear_and_all_six_components() {
+        let grid = loaded_grid(FdmMechanicalLayoutIR::VirieuxSplitAnis, [1, 1, 1]);
+        let state = StaggeredMechanicalState::zeros(&grid, false);
+        let evaluate = |strain: [f64; 6]| {
+            grid.static_load_potential_j(
+                &state,
+                &[strain],
+                MechanicalMagneticSource::None,
+                None,
+                None,
+                0.0,
+                false,
+            )
+        };
+        // Contract physical tensors independently of the Voigt implementation.
+        // Each off-diagonal tensor entry is half its engineering shear.
+        let stress = [[2.0, 7.0, 6.0], [7.0, -3.0, 5.0], [6.0, 5.0, 4.0]];
+        let strain = [[0.1, 0.3, 0.25], [0.3, 0.2, 0.2], [0.25, 0.2, 0.3]];
+        let work: f64 = stress
+            .iter()
+            .flatten()
+            .zip(strain.iter().flatten())
+            .map(|(s, e)| s * e)
+            .sum();
+        let potential = evaluate(ENGINEERING_STRAIN);
+        assert!((potential + grid.vc * work).abs() < 1.0e-13, "potential={potential}");
+
+        let components = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
+        for (c, (i, j)) in components.into_iter().enumerate() {
+            let mut isolated = [0.0; 6];
+            isolated[c] = ENGINEERING_STRAIN[c];
+            let mut term = stress[i][j] * strain[i][j];
+            if i != j {
+                term += stress[j][i] * strain[j][i];
+            }
+            assert!((evaluate(isolated) + grid.vc * term).abs() < 1.0e-13, "component {c}");
+        }
+    }
+
+    #[test]
+    fn plane_stress_load_potential_includes_reconstructed_out_of_plane_strain() {
+        let grid = loaded_grid(FdmMechanicalLayoutIR::PlaneStress2D, [2, 2, 1]);
+        let state = StaggeredMechanicalState::zeros(&grid, false);
+        let in_plane = [0.1, 0.2, 0.0, 0.0, 0.0, 0.6];
+        let strains = [in_plane; 4];
+        let material = grid.cell_material(0).expect("test material");
+        let ps = material
+            .plane_stress
+            .as_ref()
+            .expect("PlaneStress2D condensation");
+        let eb = ps.reconstruct_eb(
+            [in_plane[0], in_plane[1], in_plane[5]],
+            [-LOAD_PA[2], -LOAD_PA[3], -LOAD_PA[4]],
+        );
+        let full = [in_plane[0], in_plane[1], eb[0], eb[1], eb[2], in_plane[5]];
+        let expected = -4.0 * grid.vc * (0..6).map(|i| LOAD_PA[i] * full[i]).sum::<f64>();
+        let potential = grid.static_load_potential_j(
+            &state,
+            &strains,
+            MechanicalMagneticSource::None,
+            None,
+            None,
+            0.0,
+            false,
+        );
+        assert!(
+            (potential - expected).abs() < 1.0e-13 * expected.abs().max(1.0),
+            "potential={potential}, expected={expected}"
+        );
+        assert!(
+            eb.iter().any(|&v| v != 0.0),
+            "test must exercise reconstructed components"
+        );
+    }
+}
+
+#[cfg(test)]
+mod acoustic_cell_load_potential_tests {
+    use super::super::absorbers_and_drives::AcousticDriveEvaluator;
+    use super::*;
+
+    #[test]
+    fn thomsen_drive_potential_uses_signed_stress_from_production_evaluator() {
+        let c = cubic_mat6(10.0, 2.0, 4.0);
+        let mat = make_material_plan(
+            1,
+            "laser-load-test",
+            false,
+            1.0,
+            &c,
+            MechanicalDampingIR::None,
+            None,
+            false,
+            false,
+        );
+        let mut plan = make_base_plan(
+            [1, 1, 1],
+            [1.0; 3],
+            FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1],
+        );
+        plan.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+            drive_id: "laser".into(),
+            object_id: "laser-load-test".into(),
+            geometry_name: "laser-load-test".into(),
+            drive: AcousticDriveIR::PicosecondLaserStrain {
+                drive_id: "laser".into(),
+                object_id: "laser-load-test".into(),
+                surface: "z+".into(),
+                sigma_peak_pa: 8.0,
+                absorption_depth_m: 1.0,
+                spot_radius_m: None,
+                t0_s: 0.0,
+                tau_rise_s: 1.0,
+                tau_cool_s: 10.0,
+            },
+        });
+        let grid = StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap();
+        let evaluator = AcousticDriveEvaluator::build(&plan, &grid).unwrap();
+        let mut drive_stress = Vec::new();
+        let mut ghost_tractions = super::super::boundary_closure::DynamicGhostTractions::default();
+        evaluator
+            .eval_stresses_and_tractions(
+                1.0,
+                grid.cell_count(),
+                grid.ghost_edges.len(),
+                &mut drive_stress,
+                &mut ghost_tractions,
+            )
+            .unwrap();
+        assert!(drive_stress.iter().flatten().any(|&v| v < 0.0));
+        let strain = [0.2, 0.3, 0.4, 0.0, 0.0, 0.0];
+        let expected = grid.vc
+            * drive_stress[0]
+                .iter()
+                .zip(strain)
+                .map(|(s, e)| s * e)
+                .sum::<f64>();
+        let state = StaggeredMechanicalState::zeros(&grid, false);
+        let actual = grid.static_load_potential_j(
+            &state,
+            &[strain],
+            MechanicalMagneticSource::None,
+            Some(&drive_stress),
+            None,
+            0.0,
+            false,
+        );
+        assert!(
+            (actual - expected).abs() < 1.0e-12 * expected.abs().max(1.0),
+            "actual={actual}, expected={expected}"
+        );
+        assert!(
+            actual < 0.0,
+            "compressive eigenstress must have signed potential"
+        );
+    }
+}
+
+#[cfg(test)]
+mod linear_ghost_variational_work_tests {
+    use super::super::staggered_grid::EdgeClosureKind;
+    use super::*;
+
+    fn tangential_grid(surface: &str, traction: [f64; 3]) -> StaggeredVirieuxGrid {
+        let c = cubic_mat6(10.0, 2.0, 4.0);
+        let mat = make_material_plan(
+            1,
+            "ghost-load-derivative-test",
+            false,
+            1.0,
+            &c,
+            MechanicalDampingIR::None,
+            None,
+            false,
+            false,
+        );
+        let mut plan = make_base_plan(
+            [2, 2, 2],
+            [1.0; 3],
+            FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; 8],
+        );
+        plan.boundary_conditions
+            .push(ResolvedFdmMechanicalBcPlanIR {
+                object_id: None,
+                surface: surface.to_string(),
+                bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+                    surface: surface.to_string(),
+                    t: traction,
+                },
+            });
+        StaggeredVirieuxGrid::build(&plan, [false; 3]).unwrap()
+    }
+
+    fn get_face(state: &StaggeredMechanicalState, axis: usize, face: usize) -> f64 {
+        match axis {
+            0 => state.ux[face],
+            1 => state.uy[face],
+            _ => state.uz[face],
+        }
+    }
+
+    fn set_face(state: &mut StaggeredMechanicalState, axis: usize, face: usize, value: f64) {
+        match axis {
+            0 => state.ux[face] = value,
+            1 => state.uy[face] = value,
+            _ => state.uz[face] = value,
+        }
+    }
+
+    fn assert_known_gamma_work_derivative_matches_force_scatter(
+        surface: &str,
+        traction: [f64; 3],
+        kind: EdgeClosureKind,
+    ) {
+        let grid = tangential_grid(surface, traction);
+        let mut state = StaggeredMechanicalState::zeros(&grid, false);
+        let selected = grid
+            .ghost_edges
+            .iter()
+            .find_map(|&(fam_i, ei)| {
+                let edge = &grid.edges[fam_i][ei];
+                (edge.kind == kind && (edge.static_t_p_on_q != 0.0 || edge.static_t_q_on_p != 0.0))
+                    .then_some((fam_i, ei))
+            })
+            .expect("traction must map to the requested ghost closure");
+        let (fam_i, ei) = selected;
+        let edge = &grid.edges[fam_i][ei];
+        let (p, q) = edge.family.axes();
+        let (known_axis, known_minus, known_plus) = match kind {
+            EdgeClosureKind::GhostQ => (q, edge.fq_minus, edge.fq_plus),
+            EdgeClosureKind::GhostP => (p, edge.fp_minus, edge.fp_plus),
+            _ => unreachable!(),
+        };
+        assert!(
+            known_minus != usize::MAX || known_plus != usize::MAX,
+            "ghost closure must expose at least one known face DOF"
+        );
+        if known_minus != usize::MAX && known_plus != usize::MAX {
+            set_face(&mut state, known_axis, known_minus, -0.25);
+            set_face(&mut state, known_axis, known_plus, 0.35);
+        } else if known_plus != usize::MAX {
+            set_face(&mut state, known_axis, known_plus, 0.35);
+        } else {
+            set_face(&mut state, known_axis, known_minus, -0.25);
+        }
+        state.ghost_eps.fill(0.17);
+        let (gamma1, gamma2) = grid.edge_known_gammas(edge, &state.ux, &state.uy, &state.uz, false);
+        let known_gamma = if kind == EdgeClosureKind::GhostQ {
+            gamma2
+        } else {
+            gamma1
+        };
+        assert!(
+            known_gamma.abs() > 0.0,
+            "fixture needs a nonzero known gradient"
+        );
+
+        let face = if known_plus != usize::MAX {
+            known_plus
+        } else {
+            known_minus
+        };
+        let original = get_face(&state, known_axis, face);
+        let h = 1.0e-6;
+        set_face(&mut state, known_axis, face, original + h);
+        let plus = grid.static_load_potential_j(
+            &state,
+            &vec![[0.0; 6]; grid.cell_count()],
+            MechanicalMagneticSource::None,
+            None,
+            None,
+            0.0,
+            false,
+        );
+        set_face(&mut state, known_axis, face, original - h);
+        let minus = grid.static_load_potential_j(
+            &state,
+            &vec![[0.0; 6]; grid.cell_count()],
+            MechanicalMagneticSource::None,
+            None,
+            None,
+            0.0,
+            false,
+        );
+        set_face(&mut state, known_axis, face, original);
+        let d_potential_du = (plus - minus) / (2.0 * h);
+
+        // At the imposed shear traction, the production force scatter's reciprocal
+        // shear component is s_qp = target on GhostQ and s_pq = target on GhostP.
+        let mut sigma_sym: [Vec<f64>; 3] =
+            std::array::from_fn(|family| vec![0.0; grid.edges[family].len()]);
+        let sigma_rot: [Vec<f64>; 3] =
+            std::array::from_fn(|family| vec![0.0; grid.edges[family].len()]);
+        for (family, edges) in grid.edges.iter().enumerate() {
+            for (edge_index, e) in edges.iter().enumerate() {
+                let target = match kind {
+                    EdgeClosureKind::GhostQ if e.kind == kind => {
+                        e.sign_q as f64 * e.static_t_p_on_q
+                    }
+                    EdgeClosureKind::GhostP if e.kind == kind => {
+                        e.sign_p as f64 * e.static_t_q_on_p
+                    }
+                    _ => 0.0,
+                };
+                sigma_sym[family][edge_index] = target;
+            }
+        }
+        let mut fx = vec![0.0; state.ux.len()];
+        let mut fy = vec![0.0; state.uy.len()];
+        let mut fz = vec![0.0; state.uz.len()];
+        grid.assemble_forces_from_stresses(
+            &vec![[0.0; 3]; grid.cell_count()],
+            &sigma_sym,
+            &sigma_rot,
+            true,
+            &mut fx,
+            &mut fy,
+            &mut fz,
+        );
+        let scattered_force = match known_axis {
+            0 => fx[face],
+            1 => fy[face],
+            _ => fz[face],
+        };
+        assert!(scattered_force.abs() > 0.1);
+        let scale = d_potential_du.abs().max(scattered_force.abs()).max(1.0);
+        assert!(
+            (d_potential_du + scattered_force).abs() <= 1.0e-8 * scale,
+            "kind={kind:?}, axis={known_axis}, face={face}, dPhi/du={d_potential_du}, force={scattered_force}"
+        );
+    }
+
+    #[test]
+    fn linear_ghost_q_known_gamma_work_derivative_matches_force_scatter() {
+        for wall in ["y-", "y+"] {
+            assert_known_gamma_work_derivative_matches_force_scatter(
+                wall,
+                [1.0, 0.0, 0.0],
+                EdgeClosureKind::GhostQ,
+            );
+        }
+    }
+
+    #[test]
+    fn linear_ghost_p_known_gamma_work_derivative_matches_force_scatter() {
+        for wall in ["x-", "x+"] {
+            assert_known_gamma_work_derivative_matches_force_scatter(
+                wall,
+                [0.0, 1.0, 0.0],
+                EdgeClosureKind::GhostP,
+            );
+        }
     }
 }

@@ -66,7 +66,7 @@ pub(crate) struct ResumeProvenance {
     previous_attempt_id: String,
     previous_ownership_epoch: u64,
     checkpoint_sha256: String,
-    step: u64,
+    pub(crate) step: u64,
     time_s: f64,
     earlier_samples_included: bool,
 }

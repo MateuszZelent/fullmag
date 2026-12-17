@@ -825,6 +825,25 @@ def _build_pbc_spectral_pcg_relax_ir(*, device: str) -> dict[str, Any]:
     return ir
 
 
+def test_multilayer_bb_accepted_samples() -> None:
+    """One scalar and one copy of each requested field per accepted YIG/GGG state."""
+    if __package__:
+        from .magnetoelastic_g1_variational_fd import _attach_zarr_stage_autosave
+        from .magnetoelastic_uniform_loads import check_multilayer_relaxation_samples
+    else:
+        from magnetoelastic_g1_variational_fd import _attach_zarr_stage_autosave
+        from magnetoelastic_uniform_loads import check_multilayer_relaxation_samples
+
+    ir = _build_multilayer_yig_ggg_relax_ir(device="gpu")
+    ir["study"]["stop"] = {"torque_tolerance_apm": 1.0e-12, "max_steps": 3}
+    ir = _attach_zarr_stage_autosave(
+        ir, stage_id="yig_ggg", fields=("m", "u", "eps"),
+        scalars=("E_el", "E_mel", "E_total"), every_s=1.0e-12,
+    )
+    _, output = expect_run_ok("multilayer_accepted_samples", ir, until=1.0e-11)
+    check_multilayer_relaxation_samples(output, 3)
+
+
 def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     print("[Group 3] Quasistatic cuDSS (single+multilayer), GeometricMG, SpectralZThomasPCG, VRAM fail-closed, FP32...")
 
@@ -1508,6 +1527,7 @@ def main() -> int:
     test_v2_prescribed_field_and_energy_gpu()
     test_group1_thin_bilayer_imex_z()
     test_group2_dp45_parity_receipt_checkpoint_p01_signflip()
+    test_multilayer_bb_accepted_samples()
     test_group3_quasistatic_solvers_vram_oom_and_fp32()
     test_group4_fix_round1_physics_solvers_and_fail_closed()
     print("\nALL TASK 8 FDM GPU CUDA VALIDATION GATES PASSED!")

@@ -47,6 +47,9 @@
         "source-fem-cpu-operators",
         "source-fem-tet-snapshot-moments",
         "source-fem-relax-field-cadence",
+        "source-fem-mechanical-initial-clock",
+        "source-fem-mechanical-llg-clock",
+        "source-fem-mechanical-batch",
         "source-fem-cpu-absorbers-fdt",
         "source-fem-ade-layer-quadrature",
         "source-fem-cpu-quasistatic",
@@ -103,6 +106,24 @@
     {"id": "K_saddle_th", "latex": "$\\widehat{\\mathcal{K}}_{\\text{stat}}, \\widehat{\\mathcal{K}}_{\\text{dyn}}$", "meaning": "scale-balanced symmetric indefinite Taylor–Hood saddle operators", "si_unit": "$\\mathrm{N\\,m^{-1}}, \\mathrm{kg}$"}
   ],
   "sources": [
+    {
+      "id": "source-fem-mechanical-initial-clock",
+      "path": "crates/fullmag-runner/src/dispatch.rs",
+      "symbol": "record_native_fem_initial_field_snapshots",
+      "responsibility": "Consume only the initial field deadline at stage start."
+    },
+    {
+      "id": "source-fem-mechanical-llg-clock",
+      "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
+      "symbol": "execute_llg_overdamped_with_vortex",
+      "responsibility": "Sample magnetoelastic LLG fields at accepted times."
+    },
+    {
+      "id": "source-fem-mechanical-batch",
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "flush_if_due",
+      "responsibility": "Publish native array metadata before the frame index."
+    },
     {
       "id": "source-fem-cpu-prescribed",
       "path": "backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp",

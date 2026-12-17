@@ -280,26 +280,12 @@ static void copy_field_d2d(DeviceVectorField &dst, const DeviceVectorField &src,
  */
 
 static double slonczewski_time_factor(const Context &ctx, double evaluation_time, uint64_t stage_id) {
-    if (ctx.slonczewski_time_program.empty()) return 1.0;
-    double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
-    const double tolerance = 8.0 * DBL_EPSILON * std::abs(physical_time);
-    const auto upper = std::lower_bound(
-        ctx.slonczewski_time_events_s.begin(), ctx.slonczewski_time_events_s.end(),
-        physical_time);
-    auto event = upper;
-    if (upper != ctx.slonczewski_time_events_s.begin()) {
-        const auto previous = upper - 1;
-        if (upper == ctx.slonczewski_time_events_s.end() ||
-            std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
-            event = previous;
-        }
-    }
-    if (event != ctx.slonczewski_time_events_s.end() && std::abs(*event - physical_time) <= tolerance) {
-        if (stage_id == 1) physical_time = std::nextafter(*event, INFINITY);
-        if (stage_id == 6 || stage_id == 7) physical_time = std::nextafter(*event, -INFINITY);
-    }
-    return fullmag_time_expression_eval(
-        ctx.slonczewski_time_program.data(), ctx.slonczewski_time_program.size(), physical_time);
+    // Integration stops at the next event. A fractional stage rounded
+    // onto either endpoint must see the current inside this interval.
+    const auto limit = stage_id == 1 || (stage_id < 6 && evaluation_time == ctx.current_time)
+        ? SlonczewskiEventLimit::RightLimit
+        : SlonczewskiEventLimit::LeftLimit;
+    return context_slonczewski_time_factor(ctx, evaluation_time, limit);
 }
 
 static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
@@ -697,6 +683,7 @@ static void launch_dp45_adaptive_graph_step_fp64(
 
     AdaptiveDeviceControl initial{};
     initial.dt_candidate = dt;
+    initial.bounded_rk45_endpoint = ctx.single_rk45_stage_end_s > 0.0 ? 1U : 0U;
     initial.previous_error = ctx.adaptive_previous_error;
     initial.has_previous_error =
         ctx.adaptive_has_previous_error ? 1U : 0U;
@@ -704,7 +691,8 @@ static void launch_dp45_adaptive_graph_step_fp64(
     AdaptiveDeviceControl terminal{};
     ctx.trial_dt = dt;
     if (!context_launch_adaptive_step_graph(ctx, initial, terminal)) return;
-    context_record_adaptive_numerics_terminal(ctx, terminal, 4);
+    context_record_adaptive_numerics_terminal(
+        ctx, terminal, 4, ctx.single_rk45_stage_end_s > 0.0);
 
     ctx.adaptive_attempt_trace_count = terminal.attempt_index + 1;
     ctx.adaptive_rejected_attempts = terminal.next_rejected_attempts;
@@ -736,7 +724,8 @@ bool launch_dp45_adaptive_batch_fp64(
     uint32_t max_steps,
     AdaptiveDeviceControl *accepted_steps,
     uint32_t accepted_steps_capacity,
-    uint32_t &accepted_step_count)
+    uint32_t &accepted_step_count,
+    bool bounded_rk45_endpoint)
 {
     if (!context_adaptive_step_graph_configuration_supported(ctx)) return false;
     const int n = static_cast<int>(ctx.cell_count);
@@ -753,6 +742,7 @@ bool launch_dp45_adaptive_batch_fp64(
     }
     AdaptiveDeviceControl initial{};
     initial.dt_candidate = initial_dt;
+    initial.bounded_rk45_endpoint = bounded_rk45_endpoint ? 1U : 0U;
     initial.previous_error = ctx.adaptive_previous_error;
     initial.has_previous_error = ctx.adaptive_has_previous_error ? 1U : 0U;
     initial.decision = ADAPTIVE_DEVICE_DECISION_RETRY;
@@ -1051,8 +1041,11 @@ static void launch_coupled_dp45_step_fp64(
             static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
             n, dt, A61, A62, A63, A64, A65);
         if (!advance_stage_mechanics(C[4], C[5], dt)) return;
-        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + dt)) return;
-        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, step_start_time + dt, 6, true, stream)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 6, true, stream)) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, stream) ||
@@ -1080,7 +1073,7 @@ static void launch_coupled_dp45_step_fp64(
             ? ws->adaptive_u_rtol
             : std::max(ctx.adaptive_rtol, std::max(ctx.adaptive_atol, 1.0e-12));
         if (is_quasistatic) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, stream)) return;
         } else {
             if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
                     ctx, step_start_time, dt, C, 6u,
@@ -1089,14 +1082,22 @@ static void launch_coupled_dp45_step_fp64(
                     atol_u, rtol_u, eta_u, stream)) {
                 return;
             }
-            if (!refresh_h_mel_for_current_m(step_start_time + dt)) return;
+            if (!refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
         }
 
         /* Stage 7 (FSAL): k7 = f(t + dt, m_next, mech_corr) */
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha, step_start_time + dt, 7, true, stream)) return;
-        if (abort_step_from_tmp(ctx)) return;
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 7, true, stream) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx, ctx.adaptive_enabled);
+            if (!evaluate_endpoint()) return;
+        }
 
-        double dt_next = dt;
+        // A clipped fixed step must not become the next proposal.
+        double dt_next = 0.0;
         bool accepted = true;
         if (ctx.adaptive_enabled) {
             cudaMemsetAsync(&ws->d_energy_reduce[6], 0, 2u * sizeof(double), stream);
@@ -1189,6 +1190,8 @@ static void launch_coupled_dp45_step_fp64(
         }
 
         if (accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr && !is_quasistatic) {
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k_fsal, ws->d_cell_dm_dt, stream)) {
                     return;
@@ -1347,8 +1350,11 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const double*>(ctx.k5.x), static_cast<const double*>(ctx.k5.y), static_cast<const double*>(ctx.k5.z),
             static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
             n, dt, A61, A62, A63, A64, A65, nullptr);
-        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 6)) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha,
+                                  context_step_end_time(ctx, step_start_time, dt), 6)) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         // 5th-order solution: y5 = m0 + dt*(B1*k1 + B3*k3 + B4*k4 + B5*k5 + B6*k6)
@@ -1366,7 +1372,7 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (!ctx.adaptive_enabled) {
             if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
                 if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                                      step_start_time + dt, 7)) return;
+                                      context_step_end_time(ctx, step_start_time, dt), 7)) return;
                 if (abort_step_from_tmp(ctx)) return;
                 launch_project_frozen_fp64(ctx, nullptr);
                 context_stage_fsal_accepted_step(ctx, dt);
@@ -1390,10 +1396,16 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             return;
         }
 
-        // Stage 7 (FSAL): compute k7 = RHS(y5) — this becomes k1 for next step
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 7)) return;
-        if (abort_step_from_tmp(ctx)) return;
+        // The embedded estimate uses the incoming derivative at a pulse.
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 7) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) return;
+        }
 
         // Error estimate
         dp45_error_kernel<<<grid, 256>>>(
@@ -1430,6 +1442,8 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Accept or reject
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             // Accept step
             launch_project_frozen_fp64(ctx, nullptr);
             context_stage_fsal_accepted_step(ctx, dt);

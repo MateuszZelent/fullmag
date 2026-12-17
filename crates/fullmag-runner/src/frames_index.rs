@@ -55,6 +55,7 @@ pub struct FramesIndexWriter {
     stage_id: Option<String>,
     document: FramesIndexDocument,
     dirty_since_write: usize,
+    publication_deferred: bool,
     max_entries: usize,
 }
 
@@ -69,6 +70,7 @@ impl FramesIndexWriter {
                 frames: Vec::new(),
             },
             dirty_since_write: 0,
+            publication_deferred: false,
             max_entries: MAX_FRAME_ENTRIES,
         }
     }
@@ -149,7 +151,10 @@ impl FramesIndexWriter {
         }
         self.dirty_since_write += 1;
         let len = self.document.frames.len();
-        if publish_if_due
+        // A JSON quantity can follow a buffered native quantity in the same
+        // frame. Keep the whole index private until the Zarr batch flushes.
+        self.publication_deferred |= !publish_if_due;
+        if !self.publication_deferred
             && (len <= DENSE_REWRITE_LIMIT || self.dirty_since_write >= REWRITE_STRIDE)
         {
             self.flush()?;
@@ -159,7 +164,6 @@ impl FramesIndexWriter {
 
     /// Write the document atomically. A no-op when no frame was recorded.
     pub fn flush(&mut self) -> Result<(), String> {
-        self.dirty_since_write = 0;
         if self.document.frames.is_empty() {
             return Ok(());
         }
@@ -169,7 +173,10 @@ impl FramesIndexWriter {
         let payload = serde_json::to_vec(&self.document)
             .map_err(|error| format!("frames index: {error}"))?;
         fs::write(&temporary, payload).map_err(|error| format!("frames index: {error}"))?;
-        fs::rename(&temporary, &self.path).map_err(|error| format!("frames index: {error}"))
+        fs::rename(&temporary, &self.path).map_err(|error| format!("frames index: {error}"))?;
+        self.dirty_since_write = 0;
+        self.publication_deferred = false;
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(), String> {
@@ -249,6 +256,22 @@ mod tests {
         assert_eq!(document.frames.len(), 1);
         assert_eq!(document.frames[0].step, 3);
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn json_record_waits_for_pending_native_zarr_and_resumes_after_flush() {
+        let output = tempfile::tempdir().expect("temporary output directory");
+        let dir = output.path();
+        let mut writer = FramesIndexWriter::new(dir, None);
+        writer.record("u", 0, 0.0, "fields/u/step_000000.json".into(), None).unwrap();
+        assert_eq!(read(dir).frames.len(), 1);
+        writer.record_buffered("m", 1, 1e-22, "fields/m".into(), None).unwrap();
+        writer.record("u", 1, 1e-22, "fields/u/step_000001.json".into(), None).unwrap();
+        assert_eq!(read(dir).frames.len(), 1, "m still has an unpublished Zarr shape");
+        writer.flush().unwrap();
+        assert_eq!(read(dir).frames[1].quantity_ids, vec!["m", "u"]);
+        writer.record("u", 2, 2e-22, "fields/u/step_000002.json".into(), None).unwrap();
+        assert_eq!(read(dir).frames.len(), 3, "JSON-only publication must resume");
     }
 
     #[test]

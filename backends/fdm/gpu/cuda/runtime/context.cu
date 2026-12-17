@@ -634,6 +634,7 @@ static void free_regional_field_drives(Context &ctx) {
     ctx.regional_field_drive_has_discontinuity = false;
     ctx.regional_field_drive_point_count = 0;
     ctx.regional_field_drive_params_host.clear();
+    ctx.regional_pulse_edges_s.clear();
     ctx.regional_field_drive_points_host.clear();
     ctx.regional_field_drive_host_programs.clear();
     ctx.regional_field_drive_host_time_offsets.clear();
@@ -3700,6 +3701,7 @@ static void capture_pre_step_metadata(Context &ctx) {
     ctx.gpu_transport_pre_step_accepted_step_index = ctx.accepted_step_index;
     ctx.gpu_transport_pre_step_accepted_state_revision = ctx.accepted_state_revision;
     ctx.gpu_transport_pre_step_current_time = ctx.current_time;
+    ctx.gpu_transport_pre_step_mechanical_grid = ctx.mechanical_grid;
     ctx.gpu_transport_pre_step_current_dt = ctx.current_dt;
     ctx.gpu_transport_pre_step_adaptive_has_previous_error =
         ctx.adaptive_has_previous_error;
@@ -3713,6 +3715,7 @@ static void restore_pre_step_metadata(Context &ctx) {
     ctx.accepted_step_index = ctx.gpu_transport_pre_step_accepted_step_index;
     ctx.accepted_state_revision = ctx.gpu_transport_pre_step_accepted_state_revision;
     ctx.current_time = ctx.gpu_transport_pre_step_current_time;
+    ctx.mechanical_grid = ctx.gpu_transport_pre_step_mechanical_grid;
     ctx.current_dt = ctx.gpu_transport_pre_step_current_dt;
     ctx.trial_dt = 0.0;
     ctx.fsal_valid = false;
@@ -3727,6 +3730,7 @@ static void restore_pre_step_metadata(Context &ctx) {
 }
 
 bool context_capture_pre_step_state(Context &ctx) {
+    ctx.elasto_pre_step_valid = false;
     if (ctx.has_multilayer_plan_v2) {
         const size_t scalar_bytes = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
             ? sizeof(double) : sizeof(float);
@@ -3902,6 +3906,11 @@ bool context_rollback_pre_step_state(Context &ctx) {
         ctx.last_error = "failed to order rejected integrator work before rollback";
         return false;
     }
+    // A successful corrector may have advanced mechanics before the final
+    // RHS, diagnostics, receipt or transport commit fails. Reuse its backup
+    // and order both restores on the same stream before refreshing fields.
+    const bool mechanics_restored = !ctx.elasto_pre_step_valid ||
+        elastodynamics::elasto_restore_state_from_pre_step(ctx, stream);
     const cudaError_t copy_x = cudaMemcpyAsync(
         ctx.m.x, ctx.gpu_transport_pre_step_m.x, bytes,
         cudaMemcpyDeviceToDevice, stream);
@@ -3917,6 +3926,12 @@ bool context_rollback_pre_step_state(Context &ctx) {
         ctx.last_error = "failed to restore bound transport pre-step magnetization";
         return false;
     }
+    if (!mechanics_restored) {
+        context_discard_step_transaction_rollback_sample(ctx);
+        ctx.last_error = "failed to restore pre-step elastodynamics state";
+        return false;
+    }
+    ctx.elasto_pre_step_valid = false;
     if (ctx.gpu_transport_pre_step_abm_valid &&
         (!copy_field_d2d_async(
              ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
@@ -3949,6 +3964,7 @@ bool context_rollback_pre_step_state(Context &ctx) {
 }
 
 void context_discard_pre_step_state(Context &ctx) {
+    ctx.elasto_pre_step_valid = false;
     ctx.gpu_transport_pre_step_m_valid = false;
     ctx.gpu_transport_pre_step_abm_valid = false;
     ctx.multilayer_pre_step_m_valid = false;
@@ -7425,6 +7441,16 @@ bool context_upload_regional_field_drives(
                 drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER;
         });
     ctx.regional_field_drive_point_count = static_cast<uint64_t>(piecewise_points.size() / 2u);
+    // Resolve once during binding. No extra drive scan or device transfer
+    // is required to select the exact endpoint of a clipped interval.
+    auto &edges = ctx.regional_pulse_edges_s;
+    edges.clear();
+    for (const auto &drive : params) {
+        if (drive.waveform != FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE) continue;
+        edges.push_back(drive.t_on_s + drive.time_offset_s);
+        edges.push_back(drive.t_off_s + drive.time_offset_s);
+    }
+    std::sort(edges.begin(), edges.end());
     ctx.regional_field_drive_params_host = std::move(params);
     ctx.regional_field_drive_points_host = std::move(piecewise_points);
     ctx.regional_field_drive_host_programs = std::move(host_programs);
@@ -7487,6 +7513,9 @@ static double evaluate_regional_field_drive_host_multiplier(
         return params.offset + std::sin(
             two_pi * params.frequency_hz * time_s + params.phase_rad);
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE:
+        if (host.pulse_left_limit) {
+            return time_s > params.t_on_s && time_s <= params.t_off_s ? 1.0 : 0.0;
+        }
         return time_s >= params.t_on_s && time_s < params.t_off_s ? 1.0 : 0.0;
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PIECEWISE_LINEAR: {
         if (piecewise_points.empty() || params.point_count == 0) return 0.0;
@@ -7527,6 +7556,7 @@ RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
     double evaluation_time_s)
 {
     RegionalFieldDriveHostMultipliers host;
+    host.pulse_left_limit = ctx.regional_pulse_left_limit ? 1u : 0u;
     const size_t count = ctx.regional_field_drive_host_programs.size();
     for (size_t slot = 0; slot < count; ++slot) {
         const auto &program = ctx.regional_field_drive_host_programs[slot];

@@ -2766,6 +2766,13 @@ extern "C" {
         out_stats: *mut fullmag_fdm_step_stats,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+        handle: *mut fullmag_fdm_backend,
+        proposed_dt_seconds: f64,
+        stage_end_time_seconds: f64,
+        out_stats: *mut fullmag_fdm_step_stats,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_step_adaptive_batch_v1(
         handle: *mut fullmag_fdm_backend,
         initial_dt_seconds: f64,
@@ -2774,6 +2781,13 @@ extern "C" {
         out_steps: *mut fullmag_fdm_adaptive_batch_step_v1,
         capacity: u32,
         out_count: *mut u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_step_rk45_stage_end_v1(
+        handle: *mut fullmag_fdm_backend,
+        proposed_dt_seconds: f64,
+        stage_end_time_seconds: f64,
+        out_step: *mut fullmag_fdm_adaptive_batch_step_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_copy_adaptive_attempts_v1(
@@ -3513,6 +3527,10 @@ extern "C" {
         desc: *const fullmag_fdm_elastodynamics_desc_v1,
         ext: *const fullmag_fdm_elastodynamics_ext_desc_v1,
     ) -> i32;
+    pub fn fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+        handle: *const fullmag_fdm_backend,
+        out_load_potential_j: *mut f64,
+    ) -> i32;
     pub fn fullmag_fdm_backend_get_mech_scalars_v1(
         handle: *const fullmag_fdm_backend,
         out_e_el: *mut f64,
@@ -3556,6 +3574,10 @@ extern "C" {
         m_mech_aos: *const f64,
         time_s: f64,
         out_rel_residual: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_quasistatic_load_potential_j_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        out_load_potential_j: *mut f64,
     ) -> i32;
     pub fn fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
         handle: *mut fullmag_fdm_cpu_hpc_backend,
@@ -4988,6 +5010,18 @@ mod tests {
             u32,
             *mut u32,
         ) -> i32 = fullmag_fdm_backend_step_adaptive_batch_v1;
+        let _single_endpoint: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            f64,
+            f64,
+            *mut fullmag_fdm_step_stats,
+        ) -> i32 = fullmag_fdm_backend_step_rk45_single_stage_end_v1;
+        let _endpoint: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            f64,
+            f64,
+            *mut fullmag_fdm_adaptive_batch_step_v1,
+        ) -> i32 = fullmag_fdm_backend_step_rk45_stage_end_v1;
     }
 
     #[test]

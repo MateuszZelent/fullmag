@@ -24,7 +24,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # The documented script entry point starts Python in scripts/, outside the checkout packages.
-sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src")]
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src"), str(REPO_ROOT / "scripts")]
 
 G_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("G1", "examples/validation/magnetoelastic_g1_variational_fd.py"),
@@ -284,6 +284,622 @@ class CapabilityMatrixPromotionGateTests(unittest.TestCase):
             )
 
 
+
+class G13SpectralEvidenceTests(unittest.TestCase):
+    """Bind selected G13 spectra to their requested plan and completed native artifacts."""
+
+    @staticmethod
+    def _publish_modes(out: Path, *, immutable: bool = False, kind: str = "eigenmodes") -> str:
+        from test_frequency_domain_generation import install_generation
+        from scripts.frequency_domain_generation import SCHEMA_V1, SCHEMA_V2
+
+        names = (
+            "metadata.json", "frequency_domain/manifest.v1.json",
+            "eigen/spectrum.v2.json", "eigen/diagnostics/solver.v1.json",
+        )
+        payloads = {name: (out / name).read_bytes() for name in names if (out / name).is_file()}
+        owner = {"run_id": "run-test", "stage_id": "stage-001", "stage_kind": kind} if immutable else None
+        if owner is not None:
+            metadata = json.loads(payloads["metadata.json"])
+            runtime = metadata["problem_meta"]["runtime_metadata"]
+            for key, value in owner.items():
+                runtime.setdefault("producer_" + key, value)
+            payloads["metadata.json"] = json.dumps(metadata).encode()
+        return install_generation(out, SCHEMA_V2 if immutable else SCHEMA_V1, payloads, owner)[0]
+
+    @staticmethod
+    def _fixture(root: Path, *, backend: str, device: str, kind: str,
+                 frequencies: tuple[float, ...] = (4.5e9, 7.5e9, 11.5e9),
+                 top_bc: str = "traction_free", density: float = 2700.0, mesh_scale: float = 1.0,
+                 ) -> tuple[Path, dict[str, object], dict[str, object], str]:
+        engine_id = {
+            ("fdm", "cpu"): "fdm_cpu_native_hpc", ("fdm", "gpu"): "fdm_cuda",
+            ("fem", "cpu"): "fem_cpu_native", ("fem", "gpu"): "fem_native_gpu",
+        }[(backend, device)]
+        if backend == "fem" and kind == "eigenmodes":
+            engine_id = "fem_eigen_native_gpu" if device == "gpu" else "fem_eigen_cpu_baseline"
+        if backend == "fdm" and kind == "frequency_response":
+            model = f"fdm_virieux_harmonic_balance_3d_{'gpu_cudss_c64f' if device == 'gpu' else 'cpu_mkl_pardiso_mtype13'}"
+        elif backend == "fdm":
+            model = f"fdm_virieux_floquet_1d_{'gpu_cusolver_xgeev' if device == 'gpu' else 'cpu_mkl_zgeev'}"
+        elif backend == "fem" and kind == "eigenmodes":
+            model = f"coupled_magnon_polaron_{'gpu_cudss_block_ritz' if device == 'gpu' else 'cpu_slepc_gnhep'}"
+        else:
+            model = f"coupled_magnon_polaron_{'cudss_c64f' if device == 'gpu' else 'mkl_pardiso_mtype13'}"
+        resolved = {"backend": backend, "device": device, "precision": "double", "mode": "strict"}
+        provenance = {
+            "execution_engine": engine_id,
+            "precision": "double",
+            "resolved_linear_solver": model,
+            "uses_cuda_kernels": device == "gpu",
+            "device_name": "NVIDIA GeForce RTX 4080 SUPER" if backend == "fem" and device == "gpu" else None,
+            "execution_resolution": {
+                "authored_request": resolved, "effective_request": resolved,
+                "resolved_execution": resolved, "fallback_occurred": False,
+            },
+        }
+        out = root / "run.zarr"
+        out.mkdir(parents=True)
+        plan: dict[str, object] = {
+            "problem_meta": {"runtime_metadata": {"runtime_selection": {
+                "backend": backend, "device": device, "execution_precision": "double", "execution_mode": "strict",
+            }}},
+            "study": {"kind": kind},
+            "mechanical_bcs": [{"surface": "slab-b-id:z+", "kind": top_bc}],
+            "elasticity_modules": [{"density_kg_m3": density}],
+            "geometry_assets": {"fem_domain_mesh_asset": {"mesh": {
+                "mesh_name": root.name, "nodes": [[0.0, 0.0, mesh_scale]],
+            }}} if backend == "fem" else None,
+        }
+        if kind == "eigenmodes":
+            plan["study"]["count"] = 2
+        manifest = {
+            "schema_version": "frequency_domain_manifest.v1", "status": "ready",
+            "backend_engine_id": engine_id, "solver_model": model,
+        }
+        if kind == "frequency_response":
+            manifest["solve_kind"] = (
+                "fdm_coupled_3d_harmonic_balance_response" if backend == "fdm"
+                else "coupled_magnon_polaron_driven_response"
+            )
+        elif backend == "fdm":
+            manifest["solve_kind"] = "fdm_coupled_floquet_1d_modal_eigen"
+            manifest["artifacts"] = {
+                "spectrum_v2_path": "eigen/spectrum.v2.json",
+                "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
+            }
+        elif backend == "fem":
+            manifest["solve_kind"] = "coupled_magnon_polaron_modal_eigen"
+            manifest["artifacts"] = {
+                "spectrum_v2_path": "eigen/spectrum.v2.json",
+                "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
+            }
+        if kind == "eigenmodes":
+            eigen = out / "eigen"
+            eigen.mkdir()
+            spectrum: dict[str, object] = {
+                "schema_version": "eigen_spectrum.v2", "backend_engine_id": engine_id,
+                "mode_count": 2,
+                "modes": [
+                    {"frequency_hz": 2.0e9, "max_block_residual": 1.0e-12},
+                    {"frequency_hz": 3.0e9, "max_block_residual": 2.0e-12},
+                ],
+            }
+            if backend == "fdm":
+                spectrum.update(solver_model=model, used_gpu=device == "gpu", coupled_mechanics=True)
+            spectrum["coupled_mechanics"] = True
+            if backend == "fem":
+                manifest.pop("solver_model")
+            (eigen / "spectrum.v2.json").write_text(json.dumps(spectrum))
+            diag = out / "eigen" / "diagnostics"
+            diag.mkdir()
+            diagnostics = {
+                "status": "ready", "backend_engine_id": engine_id, "coupled_mechanics": True,
+            }
+            if backend == "fdm":
+                diagnostics.update(solver_model=model, used_gpu=device == "gpu")
+            if backend == "fem" and device == "gpu":
+                diagnostics.update(cudss_npivots_status="measured", cudss_npivots_max=0)
+            (diag / "solver.v1.json").write_text(json.dumps(diagnostics))
+        else:
+            plan["study"]["frequencies_hz"] = {"values_hz": list(frequencies)}
+            v1 = {
+                "schema_version": "magnetic_response_sweep.v1", "backend_engine_id": engine_id,
+                "solver_model": model, "used_gpu": device == "gpu", "coupled_mechanics": True,
+                "point_count": len(frequencies),
+                "points": [{"frequency_hz": f, "max_block_residual": 1.0e-12,
+                            "u_complex": {"zarr_array_path": f"response/field_payloads.zarr/frequency_{i:04d}/u_complex"}}
+                           for i, f in enumerate(frequencies)],
+            }
+            v2 = {**v1, "schema_version": "magnetic_response_sweep.v2", "status": "completed",
+                  "complete": True, "interrupted": False}
+            response = out / "response"
+            response.mkdir()
+            for i in range(len(frequencies)):
+                array_dir = out / f"response/field_payloads.zarr/frequency_{i:04d}/u_complex"
+                array_dir.mkdir(parents=True)
+                (array_dir / ".zarray").write_text(json.dumps({
+                    "zarr_format": 2, "shape": [1, 1, 1, 3, 2], "chunks": [1, 1, 1, 3, 2],
+                    "dtype": "<f8", "compressor": None, "fill_value": 0.0, "order": "C", "filters": None,
+                }))
+                (array_dir / "0.0.0.0.0").write_bytes(bytes(48))
+            (response / "magnetic_response_sweep.v1.json").write_text(json.dumps(v1))
+            (response / "magnetic_response_sweep.v2.json").write_text(json.dumps(v2))
+            manifest["artifacts"] = {
+                "response_sweep_v1_path": "response/magnetic_response_sweep.v1.json",
+                "response_sweep_v2_path": "response/magnetic_response_sweep.v2.json",
+            }
+        import hashlib
+
+        canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        runtime = {"g13_spectral_input_sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+        (out / "metadata.json").write_text(json.dumps({
+            "status": "completed", "execution_provenance": provenance,
+            "problem_meta": {"runtime_metadata": runtime},
+            "execution_plan": {"backend_plan": {
+                "mechanical_plan" if backend == "fem" else "elastodynamics": {
+                    "boundary_conditions": plan["mechanical_bcs"] if backend == "fem" else [
+                        {"object_id": "slab-b-id", "surface": "z+", "bc": plan["mechanical_bcs"][0]}
+                    ]
+                }
+            }},
+        }))
+        fd = out / "frequency_domain"
+        fd.mkdir()
+        (fd / "manifest.v1.json").write_text(json.dumps(manifest))
+        if kind == "eigenmodes":
+            G13SpectralEvidenceTests._publish_modes(out)
+        return out, plan, {"status": "completed"}, model
+
+    def test_fdm_gpu_frequency_response_uses_native_spectral_proof_without_generic_dynamic_receipt(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="gpu", kind="frequency_response")
+            lane, receipt, sweep = extract_spectral_lane_and_receipt(
+                out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
+                spectral_kind="frequency_response",
+            )
+            self.assertEqual(lane, "fdm_gpu_cuda")
+            self.assertEqual(receipt["resolved_linear_solver"], "fdm_virieux_harmonic_balance_3d_gpu_cudss_c64f")
+            self.assertEqual([p["frequency_hz"] for p in sweep["points"]], [4.5e9, 7.5e9, 11.5e9])
+
+    def test_spectral_device_flags_are_required_in_both_sweeps_and_fdm_eigen_diagnostics(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        for kind, file in (
+            ("frequency_response", "response/magnetic_response_sweep.v1.json"),
+            ("frequency_response", "response/magnetic_response_sweep.v2.json"),
+            ("eigenmodes", "eigen/diagnostics/solver.v1.json"),
+        ):
+            with self.subTest(file=file), TemporaryDirectory() as directory:
+                out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="gpu", kind=kind)
+                doc = json.loads((out / file).read_bytes())
+                del doc["used_gpu"]
+                (out / file).write_text(json.dumps(doc))
+                if kind == "eigenmodes":
+                    self._publish_modes(out)
+                with self.assertRaisesRegex(ValueError, "used_gpu"):
+                    extract_spectral_lane_and_receipt(
+                        out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
+                        spectral_kind=kind,
+                    )
+
+    def test_eigen_requires_current_solver_diagnostics(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(
+                Path(directory), backend="fem", device="cpu", kind="eigenmodes",
+            )
+            (out / "eigen/diagnostics/solver.v1.json").unlink()
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "Missing current eigen solver.v1"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+
+    def test_modal_generation_selects_verified_bytes_and_fails_closed(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device="cpu", kind="eigenmodes")
+
+            def read_modes():
+                return extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+
+            marker = out / "frequency_domain/generation.v1.json"
+            marker.unlink()
+            with self.assertRaisesRegex(ValueError, "generation"):
+                read_modes()
+            old_id = self._publish_modes(out)
+            self.assertEqual(read_modes()[1]["generation_id"], old_id)
+            wrong = self._publish_modes(out, immutable=True, kind="frequency_response")
+            with self.assertRaisesRegex(ValueError, "producer"):
+                read_modes()
+            original = (out / "metadata.json").read_bytes()
+            different = json.loads(original)
+            different["problem_meta"]["runtime_metadata"]["producer_run_id"] = "run-unrelated"
+            (out / "metadata.json").write_text(json.dumps(different))
+            self._publish_modes(out, immutable=True)
+            with self.assertRaisesRegex(ValueError, "producer"):
+                read_modes()
+            (out / "metadata.json").write_bytes(original)
+            current = self._publish_modes(out, immutable=True)
+            self.assertNotEqual(wrong, current)
+            (out / "metadata.json").write_bytes(b"stale")
+            self.assertEqual(read_modes()[1]["generation_id"], current)
+            member = out / "frequency_domain/generations" / current[7:] / "eigen/spectrum.v2.json"
+            member.write_bytes(member.read_bytes().replace(b"2000000000", b"2100000000"))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                read_modes()
+            (out / "frequency_domain/generation.v2.json").write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                read_modes()
+
+    def test_g13_scattering_requires_independent_matching_sweeps_on_both_boundaries(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_response_pair
+
+        with TemporaryDirectory() as directory:
+            def fixture(name: str, frequency: float = 7.5e9):
+                return self._fixture(
+                    Path(directory) / name, backend="fem", device="cpu",
+                    kind="frequency_response", frequencies=(frequency,),
+                    top_bc="traction_free" if name == "free" else "clamped",
+                )[:3]
+
+            free = fixture("free")
+            clamped = fixture("clamped")
+
+            def pair(other):
+                return extract_spectral_response_pair(
+                    free, other, expected_engine="fem", expected_device="cpu", frequencies_hz=[7.5e9]
+                )
+
+            _, receipts, first, second = pair(clamped)
+            self.assertEqual(set(receipts), {"free", "clamped"})
+            self.assertEqual((len(first), len(second)), (1, 1))
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                pair(free)
+            with self.assertRaisesRegex(ValueError, "frequency"):
+                pair(fixture("shifted", 7.6e9))
+            # A second execution can be individually valid and still come from a different model.
+            other = self._fixture(
+                Path(directory) / "other", backend="fem", device="cpu", kind="frequency_response",
+                frequencies=(7.5e9,), top_bc="clamped", density=3900.0,
+            )
+            with self.assertRaisesRegex(ValueError, "elasticity_modules"):
+                pair(other[:3])
+            other_mesh = self._fixture(
+                Path(directory) / "mesh", backend="fem", device="cpu", kind="frequency_response",
+                frequencies=(7.5e9,), top_bc="clamped", mesh_scale=1.1,
+            )
+            with self.assertRaisesRegex(ValueError, "mesh"):
+                pair(other_mesh[:3])
+            with self.assertRaisesRegex(ValueError, "boundary"):
+                extract_spectral_response_pair(
+                    clamped, free, expected_engine="fem", expected_device="cpu", frequencies_hz=[7.5e9],
+                )
+            with self.assertRaisesRegex(ValueError, "input"):
+                extract_spectral_response_pair(
+                    (clamped[0], free[1], clamped[2]), (free[0], clamped[1], free[2]),
+                    expected_engine="fem", expected_device="cpu", frequencies_hz=[7.5e9],
+                )
+            meta = clamped[0] / "metadata.json"
+            original = meta.read_bytes()
+            mismatch = json.loads(original)
+            mismatch["execution_plan"]["backend_plan"]["mechanical_plan"]["boundary_conditions"][0]["kind"] = "traction_free"
+            meta.write_text(json.dumps(mismatch))
+            with self.assertRaisesRegex(ValueError, "boundary"):
+                pair(clamped)
+            meta.write_bytes(original)
+            doc = clamped[0] / "response/magnetic_response_sweep.v2.json"
+            doc.write_text(json.dumps({**json.loads(doc.read_bytes()), "interrupted": True}))
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                pair(clamped)
+
+    def test_spectral_evidence_is_bound_to_the_actual_input(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        for kind in ("eigenmodes", "frequency_response"):
+            with self.subTest(kind=kind), TemporaryDirectory() as directory:
+                out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device="cpu", kind=kind)
+
+                def verify():
+                    return extract_spectral_lane_and_receipt(
+                        out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
+                        spectral_kind=kind,
+                    )
+
+                verify()
+                plan["elasticity_modules"][0]["density_kg_m3"] = 3100.0
+                with self.assertRaisesRegex(ValueError, "input"):
+                    verify()
+                plan["elasticity_modules"][0]["density_kg_m3"] = 2700.0
+                evidence = json.loads((out / "metadata.json").read_bytes())
+                digest = evidence["problem_meta"]["runtime_metadata"].pop("g13_spectral_input_sha256")
+                self.assertEqual(verify()[1]["input_sha256"], digest)
+                (out / "metadata.json").write_text(json.dumps(evidence))
+                if kind == "eigenmodes":
+                    self._publish_modes(out)
+                with self.assertRaisesRegex(ValueError, "input"):
+                    verify()
+
+    def test_bound_spectral_input_is_stable_and_rejects_stale_digests(self) -> None:
+        from examples.validation._mechanical_run_evidence import bind_spectral_input
+
+        original = {"study": {"kind": "eigenmodes"}, "problem_meta": {"runtime_metadata": {}},
+                    "geometry_assets": {"nodes": [[0, 0, 0]]}}
+        bound = bind_spectral_input(original)
+        self.assertEqual(original["problem_meta"]["runtime_metadata"], {})
+        self.assertEqual(bound, bind_spectral_input(json.loads(json.dumps(bound, sort_keys=True))))
+        bound["geometry_assets"] = {"nodes": [[1, 0, 0]]}
+        with self.assertRaisesRegex(ValueError, "input"):
+            bind_spectral_input(bound)
+
+    def test_spectral_override_is_limited_to_the_explicit_g13_call_sites(self) -> None:
+        source = Path(__file__).parents[1] / "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        calls_by_function: dict[str, int] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id not in {"extract_spectral_lane_and_receipt", "extract_spectral_response_pair"}:
+                continue
+            owner = next(
+                (function.name for function in ast.walk(tree)
+                 if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and node in ast.walk(function)),
+                None,
+            )
+            self.assertIn(owner, {"run_g13_1", "run_g13_2"})
+            calls_by_function[owner] = calls_by_function.get(owner, 0) + 1
+        self.assertEqual(calls_by_function, {"run_g13_1": 4, "run_g13_2": 3})
+
+    def test_spectral_loader_requires_current_canonical_artifacts(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(
+                Path(directory), backend="fdm", device="cpu", kind="eigenmodes",
+            )
+            canonical = out / "eigen/spectrum.v2.json"
+            legacy = out / "eigen/spectrum.json"
+            canonical.replace(legacy)
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "current eigen spectrum v2"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+
+    def test_generic_gpu_receipt_validation_remains_required_outside_g13_spectral_path(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, _, summary, _ = self._fixture(
+                Path(directory), backend="fdm", device="gpu", kind="frequency_response",
+            )
+            with self.assertRaisesRegex(AssertionError, "GPU execution receipt"):
+                extract_lane_and_receipt(out, summary, expected_engine="fdm", expected_device="gpu")
+
+    def test_fem_eigen_and_response_engines_cannot_be_substituted(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        for device, modal, harmonic in (
+            ("cpu", "fem_eigen_cpu_baseline", "fem_cpu_native"),
+            ("gpu", "fem_eigen_native_gpu", "fem_native_gpu"),
+        ):
+            for kind, expected, other in (
+                ("eigenmodes", modal, harmonic), ("frequency_response", harmonic, modal),
+            ):
+                with self.subTest(device=device, kind=kind), TemporaryDirectory() as directory:
+                    out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device=device, kind=kind)
+                    def validate():
+                        return extract_spectral_lane_and_receipt(
+                            out, summary, problem_ir=plan, expected_engine="fem", expected_device=device,
+                            spectral_kind=kind,
+                        )
+                    lane, receipt, _ = validate()
+                    self.assertEqual(lane, harmonic)
+                    self.assertEqual(receipt["execution_engine"], expected)
+                    # Corrupt all copies consistently. Looking only for disagreement
+                    # between metadata and spectrum would accept the wrong engine.
+                    for path in out.rglob("*.json"):
+                        path.write_text(path.read_text().replace(expected, other))
+                    if kind == "eigenmodes":
+                        self._publish_modes(out)
+                    with self.assertRaisesRegex(ValueError, "engine"):
+                        validate()
+
+    def test_fem_eigen_requires_actual_solver_cuda_name_and_no_conflicting_gpu_flags(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, model = self._fixture(
+                Path(directory), backend="fem", device="gpu", kind="eigenmodes",
+            )
+            lane, receipt, spectrum = extract_spectral_lane_and_receipt(
+                out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                spectral_kind="eigenmodes", expected_mode_count=2,
+            )
+            self.assertEqual(lane, "fem_native_gpu")
+            self.assertEqual(receipt["resolved_linear_solver"], model)
+            self.assertEqual(spectrum["mode_count"], 2)
+            metadata = json.loads((out / "metadata.json").read_text())
+            metadata["execution_provenance"]["device_name"] = "Tesla V100-SXM2-32GB"
+            (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            self.assertEqual(extract_spectral_lane_and_receipt(
+                out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                spectral_kind="eigenmodes", expected_mode_count=2,
+            )[0], "fem_native_gpu")
+            metadata["execution_provenance"]["device_name"] = "gpu"
+            (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "device name"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+            metadata["execution_provenance"]["device_name"] = "CPU-only execution"
+            (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "CPU device"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+            metadata["execution_provenance"]["device_name"] = "NVIDIA GeForce RTX 4080 SUPER"
+            (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            spectrum_path = out / "eigen" / "spectrum.v2.json"
+            spectrum = json.loads(spectrum_path.read_text())
+            spectrum["used_gpu"] = False
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "used_gpu"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+            spectrum["used_gpu"] = True
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            metadata["execution_provenance"]["resolved_linear_solver"] = "coupled_magnon_polaron_gpu_cudss_wrong"
+            (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "Unexpected spectral solver"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+
+    def test_g13_eigen_spectrum_rejects_missing_residual_and_bad_mode_count(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="gpu", kind="eigenmodes")
+            spectrum_path = out / "eigen" / "spectrum.v2.json"
+            spectrum = json.loads(spectrum_path.read_text())
+            del spectrum["modes"][0]["max_block_residual"]
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "residual"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+            spectrum["modes"][0]["max_block_residual"] = 1.0e-12
+            spectrum["mode_count"] = 1
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "mode_count"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+
+    def test_g13_eigen_spectrum_binds_sample_modes_and_plan_count(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="cpu", kind="eigenmodes")
+            spectrum_path = out / "eigen" / "spectrum.v2.json"
+            spectrum = json.loads(spectrum_path.read_text())
+            spectrum["samples"] = [{"sample_index": 0, "modes": json.loads(json.dumps(spectrum["modes"]))}]
+            spectrum["samples"][0]["modes"][0]["frequency_hz"] = 2.1e9
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "root modes differ"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+            spectrum["samples"][0]["modes"] = list(spectrum["modes"])
+            spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
+            plan["study"]["count"] = 3
+            with self.assertRaisesRegex(ValueError, "mode_count"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+
+    def test_g13_frequency_response_rejects_incomplete_status_plan_mismatch_and_missing_residual(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="cpu", kind="frequency_response")
+            v2_path = out / "response" / "magnetic_response_sweep.v2.json"
+            original = json.loads(v2_path.read_text())
+            for field, value, message in (("complete", False, "complete"), ("interrupted", True, "interrupted"),
+                                          ("status", "failed", "status")):
+                damaged = dict(original, **{field: value})
+                v2_path.write_text(json.dumps(damaged))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                    extract_spectral_lane_and_receipt(
+                        out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                        spectral_kind="frequency_response",
+                    )
+            v2_path.write_text(json.dumps(original))
+            damaged_v2 = dict(original, point_count=2)
+            v2_path.write_text(json.dumps(damaged_v2))
+            with self.assertRaisesRegex(ValueError, "point_count"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="frequency_response",
+                )
+            v2_path.write_text(json.dumps(original))
+            v1_path = out / "response" / "magnetic_response_sweep.v1.json"
+            v1 = json.loads(v1_path.read_text())
+            v1["points"][1]["frequency_hz"] = 8.0e9
+            v1_path.write_text(json.dumps(v1))
+            with self.assertRaisesRegex(ValueError, "frequency.*plan|plan.*frequency"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="frequency_response",
+                )
+            v1["points"][1]["frequency_hz"] = 7.5e9
+            v1_path.write_text(json.dumps(v1))
+            v2 = json.loads(v2_path.read_text())
+            v2["points"][1]["max_block_residual"] = 2.0e-12
+            v2_path.write_text(json.dumps(v2))
+            with self.assertRaisesRegex(ValueError, "v1/v2 point"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="frequency_response",
+                )
+            v2["points"][1]["max_block_residual"] = 1.0e-12
+            v2_path.write_text(json.dumps(v2))
+            del v1["points"][0]["max_block_residual"]
+            v1_path.write_text(json.dumps(v1))
+            with self.assertRaisesRegex(ValueError, "residual"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
+                    spectral_kind="frequency_response",
+                )
+
+    def test_fdm_gpu_spectral_declaration_without_executed_cuda_provenance_is_rejected(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fdm", device="gpu", kind="eigenmodes")
+            metadata_path = out / "metadata.json"
+            metadata = json.loads(metadata_path.read_text())
+            metadata["execution_provenance"]["uses_cuda_kernels"] = False
+            metadata_path.write_text(json.dumps(metadata))
+            self._publish_modes(out)
+            with self.assertRaisesRegex(ValueError, "CUDA kernels"):
+                extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
+                    spectral_kind="eigenmodes", expected_mode_count=2,
+                )
+
 class QualificationScriptsAndOracleTests(unittest.TestCase):
     """Verify all 8 benchmark scripts G1-G8 and analytical reference oracles."""
 
@@ -308,6 +924,152 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     source,
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
+
+    def test_ultrashort_coupled_step_requires_terminal_scalar_and_frame(self) -> None:
+        from examples.validation._mechanical_run_evidence import require_single_coupled_step
+
+        dt = 1.0e-22
+        completed = {"status": "completed", "final_step": 1}
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            metadata = {"status": "completed", "accepted_solver_steps": 1}
+            (out / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            stage = out / "state.zarr" / "stages" / "stage_0000_run"
+            field = stage / "fields" / "m"
+            field.mkdir(parents=True)
+            (stage / "manifest.json").write_text(
+                '{"complete":true,"field_quantities":["m"]}', encoding="utf-8"
+            )
+            (field / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}', encoding="utf-8")
+            np.array([1., 0., 0.], dtype="<f8").tofile(field / "0.0")
+            np.array([1., 2e-12, 0.], dtype="<f8").tofile(field / "1.0")
+            host = out / "fields" / "m" / "step_000001.json"
+            host.parent.mkdir(parents=True)
+            host.write_text(json.dumps({
+                "step": 1, "time": dt, "observable": "m", "values": [[1., 2e-12, 0.]]
+            }), encoding="utf-8")
+            # FDM includes the initial row. FEM may publish only the final scalar.
+            for initial in ("", "0,0,0\n"):
+                for time_s, solver_dt, frame_time in (
+                    (dt, dt, dt), (0.0, dt, dt), (dt, 0.0, dt), (dt, dt, 0.0),
+                    (dt, dt, 2 * dt), (dt, dt, float("nan")),
+                ):
+                    (out / "scalars.csv").write_text(
+                        f"step,time,solver_dt\n{initial}1,{time_s},{solver_dt}\n", encoding="utf-8"
+                    )
+                    frames = [
+                        {"step": 0, "time_s": 0, "quantity_ids": ["m"]},
+                        {"step": 1, "time_s": frame_time, "quantity_ids": ["m"]},
+                    ]
+                    (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
+                    if (time_s, solver_dt, frame_time) == (dt, dt, dt):
+                        require_single_coupled_step(out, completed, dt)
+                    else:
+                        with self.assertRaises(ValueError):
+                            require_single_coupled_step(out, completed, dt)
+
+            frames[-1]["time_s"] = dt
+            (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
+            # Native magnetic fields can coexist with JSON mechanical fields. A
+            # valid stage copy must not hide an empty standalone native array.
+            host.rename(host.with_suffix(".missing"))
+            with self.assertRaisesRegex(ValueError, "missing regular field"):
+                require_single_coupled_step(out, completed, dt)
+            regular = out / "fields" / "m.zarr"
+            regular.mkdir(parents=True)
+            index = "sample,step,time,solver_dt,chunk_key\n0,0,0,0,0.0.0\n1,1,1e-22,1e-22,1.0.0\n"
+            (regular / "samples.csv").write_text(index, encoding="utf-8")
+            for n in (0, 1):
+                (regular / f"{n}.0.0").write_bytes((field / f"{n}.0").read_bytes())
+            spec = {"shape": [0, 3, 1], "chunks": [1, 3, 1], "dtype": "<f8"}
+            (regular / ".zarray").write_text(json.dumps(spec), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            spec["shape"][0] = 2
+            (regular / ".zarray").write_text(json.dumps(spec), encoding="utf-8")
+            require_single_coupled_step(out, completed, dt)
+            (regular / "samples.csv").write_text(index.replace("1,1,", "1,0,"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            (regular / "samples.csv").write_text(index, encoding="utf-8")
+            (regular / "1.0.0").write_bytes((field / "0.0").read_bytes())
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            (regular / "1.0.0").write_bytes((field / "1.0").read_bytes())
+            # A complete time index alone must not qualify a missing or invalid final field.
+            for content in ([], [1., 2.], [1., float("nan"), 0.]):
+                np.array(content, dtype="<f8").tofile(field / "1.0")
+                with self.assertRaisesRegex(ValueError, "terminal field"):
+                    require_single_coupled_step(out, completed, dt)
+
+    def test_ultrashort_coupled_step_rejects_success_at_step_zero_and_row_counts(self) -> None:
+        from examples.validation._mechanical_run_evidence import require_single_coupled_step
+
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            (out / "scalars.csv").write_text("step,time,solver_dt\n0,0,0\n1,1e-22,1e-22\n", encoding="utf-8")
+            (out / "frames.json").write_text('{"frames":[{"step":1,"time_s":1e-22}]}', encoding="utf-8")
+            for final, accepted in ((0, 1), (True, 1), (1, 0), (1, 2), (1, True)):
+                metadata = {"status": "completed", "accepted_solver_steps": accepted}
+                (out / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    require_single_coupled_step(out, {"status": "completed", "final_step": final}, 1e-22)
+
+    def test_interface_force_check_rejects_a_missing_half_load(self) -> None:
+        from examples.validation.magnetoelastic_uniform_loads import build_split_body, check_free_translation
+
+        force = (0., 0., 2.7e16)
+        for device in ("cpu", "gpu"):
+            ir = build_split_body(device, force)
+            self.assertEqual(ir["mechanical_loads"], [dict(kind="body_force", f=list(force))])
+            self.assertEqual([m["density_kg_m3"] for m in ir["elasticity_modules"]], [2700., 2700.])
+            self.assertEqual(len(ir["mechanical_interfaces"]), 1)
+            self.assertEqual(ir["study"]["mechanics"]["mechanical_dt"], 1e-13)
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            (out / "metadata.json").write_text('{"accepted_solver_steps":3}')
+            frames = [{"step": i, "time_s": i * 1e-13} for i in range(4)]
+            (out / "frames.json").write_text(json.dumps({"frames": frames}))
+            directory = out / "fields/u"
+            directory.mkdir(parents=True)
+            for i in range(4):
+                values = np.tile([0., 0., 5e-14 * i**2], (32, 1))
+                (directory / f"step_{i}.json").write_text(json.dumps(
+                    {"component_count": 3, "values": values.tolist()},
+                ))
+            summary = {"final_step": 3}
+            self.assertLess(check_free_translation(out, summary, force)["max_displacement_error_m"], 1e-25)
+            first = directory / "step_1.json"
+            snapshot = json.loads(first.read_text())
+            for fraction in (0.75, 0.5):
+                snapshot["values"][16][2] = fraction * 5e-14
+                first.write_text(json.dumps(snapshot))
+                with self.assertRaisesRegex(AssertionError, "step 1 translation error"):
+                    check_free_translation(out, summary, force)
+
+    def test_tilted_cube_requires_work_in_the_reduced_energy(self) -> None:
+        from examples.validation.magnetoelastic_uniform_loads import _cube_response, build_cube
+
+        phi = math.atan2(0.6, 0.8)
+        delta = 2e-5
+        for sign, target in ((-1, -51.452928), (1, 87.910272)):
+            stress = sign * 1.613e6
+
+            def energy(t):
+                spin = np.array([math.cos(t), math.sin(t), 0.0])
+                return np.array(_cube_response(spin, stress)[:2])
+
+            derivative = (energy(phi + delta) - energy(phi - delta)) / (2 * delta)
+            np.testing.assert_allclose(derivative, [18.228672, target], atol=2e-7, rtol=0.0)
+            _, _, tau = _cube_response(np.array([0.8, 0.6, 0.0]), stress)
+            self.assertAlmostEqual(-4e-7 * math.pi * 140e3 * tau, target, places=8)
+            for algorithm in ("nonlinear_cg", "projected_gradient_bb"):
+                ir, _, _ = build_cube("fdm", "cpu", sign * 1e-5, loaded_step=algorithm)
+                self.assertEqual(ir["study"]["algorithm"], algorithm)
+                self.assertEqual(ir["study"]["stop"], dict(torque_tolerance_apm=1e-12, max_steps=1))
+                self.assertEqual(ir["magnets"][0]["initial_magnetization"]["preset_params"]["direction"],
+                                 [0.96, 0.28, 0.0])
+                self.assertAlmostEqual(ir["mechanical_loads"][0]["stress"][0], stress)
 
     def test_g1_binds_requested_lane_to_completed_device_execution(self) -> None:
         from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
@@ -349,7 +1111,7 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             out = Path(directory)
 
-            def extract(**updates):
+            def extract(*, identity="projected_gradient_bb", expected=None, **updates):
                 accounting = {
                     "executed": "cuda_fem_initial_equilibrium", "requested": "strict_device",
                     "precision": "double", "resolved": "device_resident", "execution_class": "device_resident",
@@ -370,12 +1132,13 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     },
                     "fem_gpu_minimizer_execution_receipt": {
                         "schema_version": "fullmag.fem.gpu.minimizer-execution-receipt.v1",
-                        "algorithm": "projected_gradient_bb", "accounting": accounting,
+                        "algorithm": identity, "accounting": accounting,
                     },
                 }
                 (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
                 return extract_lane_and_receipt(
                     out, {"status": "completed"}, expected_engine="fem", expected_device="gpu",
+                    **({"expected_minimizer": expected} if expected else {}),
                 )
 
             self.assertEqual(extract()[0], "fem_native_gpu")
@@ -384,6 +1147,23 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                              {"required_operator_mask": 1024}, {"accounting_valid": False}, {"fallback_count": 1}):
                 with self.subTest(override=override), self.assertRaises(AssertionError):
                     extract(**override)
+
+            # A real one-step NCG evaluation differs from BB only by its minimizer bit.
+            ncg = dict(identity="nonlinear_cg", expected="nonlinear_cg", executed="cuda_fem",
+                       accepted_step_count=1, required_operator_mask=26897,
+                       resolved_device_operator_mask=26897, executed_device_operator_mask=26897)
+            self.assertEqual(extract(**ncg)[0], "fem_native_gpu")
+            initial = {**ncg, "executed": "cuda_fem_initial_equilibrium",
+                       "accepted_step_count": 0, "executed_device_operator_mask": 24849}
+            self.assertEqual(extract(**initial)[0], "fem_native_gpu")
+            for override in ({"identity": "projected_gradient_bb"}, {"expected": "projected_gradient_bb"},
+                             {"expected": None}, {"accepted_step_count": True}, {"executed_device_operator_mask": 24849},
+                             {"required_operator_mask": 25873, "resolved_device_operator_mask": 25873,
+                              "executed_device_operator_mask": 25873},
+                             {"required_operator_mask": 27921, "resolved_device_operator_mask": 27921,
+                              "executed_device_operator_mask": 27921}):
+                with self.subTest(ncg=override), self.assertRaises(AssertionError):
+                    extract(**{**ncg, **override})
 
     def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
         import fullmag as fm
@@ -409,6 +1189,52 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             self.assertEqual([o for o in outputs if o["kind"] == "eigen_mode"], [mode.to_ir() for mode in expected])
             self.assertTrue(any(o["kind"] == "eigen_spectrum" for o in outputs))
 
+    def test_g3_uses_the_periodic_series_and_rejects_missing_or_irregular_samples(self) -> None:
+        from examples.validation.magnetoelastic_g3_rayleigh_saw_and_thomsen import load_periodic_frames
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "state.zarr" / "stages" / "stage_0000"
+            table, field = stage / "table", stage / "fields" / "u"
+            for group, shape, chunks, meta in (
+                (table, [3, 2], [3, 2], {"quantities": ["step", "t"]}),
+                (field, [3, 3], [1, 3], {"quantity": "u"}),
+            ):
+                group.mkdir(parents=True)
+                (group / ".zarray").write_text(json.dumps({
+                    "shape": shape, "chunks": chunks, "dtype": "<f8", "compressor": None, "order": "C",
+                }))
+                (group / ".zattrs").write_text(json.dumps(meta))
+            h = 2.0e-22
+            end = 2.5 * h
+            times = np.array([[0, 0.0], [2, h], [4, 2 * h]], dtype="<f8")
+            (table / "0.0").write_bytes(times.tobytes())
+            regular = np.arange(9, dtype="<f8").reshape(3, 3)
+            for i, row in enumerate(regular):
+                (field / f"{i}.0").write_bytes(row.tobytes())
+            snapshots = root / "fields" / "u"
+            snapshots.mkdir(parents=True)
+            for i, t in enumerate([0.0, h, 2 * h, end]):
+                (snapshots / f"step_{i:06}.json").write_text(json.dumps({
+                    "component_count": 3, "time": t, "values": [3*i, 3*i+1, 3*i+2],
+                }))
+            grid, frames = load_periodic_frames(root, "u", h, end)
+            np.testing.assert_array_equal(grid, times[:, 1])
+            np.testing.assert_array_equal(np.asarray(frames).reshape(3, 3), regular)
+            # If the horizon actually lands on a deadline it must be present.
+            with self.assertRaisesRegex(ValueError, "sample"):
+                load_periodic_frames(root, "u", h, 3 * h)
+            for incorrect in (0.0, 1.5 * h, float("nan")):
+                shifted = times.copy()
+                shifted[1, 1] = incorrect
+                (table / "0.0").write_bytes(shifted.tobytes())
+                with self.assertRaisesRegex(ValueError, "sample"):
+                    load_periodic_frames(root, "u", h, end)
+            (table / "0.0").write_bytes(times.tobytes())
+            (field / "2.0").write_bytes(regular[2, :2].tobytes())
+            with self.assertRaisesRegex(ValueError, "sample"):
+                load_periodic_frames(root, "u", h, end)
+
     def test_g5_probe_archive_contains_the_measured_values(self) -> None:
         from examples.validation.magnetoelastic_g5_yig_magnon_polaron_anticrossing import (
             write_measurement_archive, zarr_tree_sha256,
@@ -426,6 +1252,28 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_measurement_archive(out, {}, {"gap_MHz": float("nan")})
 
+    @staticmethod
+    def _write_g7_shear(out: Path, field: float) -> Path:
+        stage = out / "state.zarr" / "stages" / out.stem
+        dataset = stage / "fields" / "H_eff"
+        dataset.mkdir(parents=True, exist_ok=True)
+        host = out / "fields" / "H_eff" / "step_000001.json"
+        host.parent.mkdir(parents=True, exist_ok=True)
+        host.write_text(json.dumps({
+            "step": 1, "time": 1e-22, "observable": "H_eff", "values": [field, 0., 0.]
+        }), encoding="utf-8")
+        (out / "state.zarr" / ".zgroup").write_text('{"zarr_format":2}')
+        (stage / "manifest.json").write_text('{"complete":true,"field_quantities":["H_eff"]}')
+        (dataset / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}')
+        (dataset / ".zattrs").write_text('{"quantity":"H_eff"}')
+        np.array([0., 0., 0.], dtype="<f8").tofile(dataset / "0.0")
+        np.array([field, 0., 0.], dtype="<f8").tofile(dataset / "1.0")
+        (out / "scalars.csv").write_text("step,time,solver_dt\n0,0,0\n1,1e-22,1e-22\n")
+        (out / "frames.json").write_text(json.dumps({"frames": [
+            {"step": i, "time_s": i * 1e-22, "quantity_ids": ["H_eff"]} for i in (0, 1)
+        ]}))
+        return dataset / "1.0"
+
     def test_g7_matrix_ratio_indexes_both_measured_fields(self) -> None:
         import struct
         from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
@@ -438,18 +1286,14 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             def write_metadata(axis, engine):
                 out = work / f"g7_matel_{axis}.zarr"
                 (out / "metadata.json").write_text(json.dumps({
+                    "status": "completed", "accepted_solver_steps": 1,
                     "execution_provenance": {"execution_engine": engine, "precision": "double", **provenance},
                 }))
                 metrics["shear_summaries"][axis] = {"status": "completed", "final_step": 1, "output_dir": str(out)}
 
             paths = {}
             for axis, field in (("z", 2.0), ("x", 4.0)):
-                group = work / f"g7_matel_{axis}.zarr" / "state.zarr"
-                dataset = group / "stages" / f"g7_matel_{axis}" / "fields" / "H_eff"
-                dataset.mkdir(parents=True)
-                (group / ".zgroup").write_text('{"zarr_format":2}')
-                paths[axis] = dataset / "0.0.0"
-                paths[axis].write_bytes(struct.pack("<3d", field, 0.0, 0.0))
+                paths[axis] = self._write_g7_shear(work / f"g7_matel_{axis}.zarr", field)
 
             write_metadata("z", "cpu_reference")
             write_metadata("x", "fdm_cpu_reference")
@@ -462,7 +1306,17 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             runs = case["execution_receipt"]["runs"]
             self.assertEqual((runs["numerator"]["archive_key"], runs["numerator"]["execution_engine"]), ("g7_matel_z", "cpu_reference"))
             self.assertEqual((runs["denominator"]["archive_key"], runs["denominator"]["execution_engine"]), ("g7_matel_x", "fdm_cpu_reference"))
-            paths["x"].write_bytes(struct.pack("<3d", -4.0, 0.0, 0.0))
+            metrics["shear_summaries"]["x"]["final_step"] = 0
+            with self.assertRaises(ValueError):
+                g7._matrix_element_case(work, metrics, {})
+            metrics["shear_summaries"]["x"]["final_step"] = 1
+            paths["x"].write_bytes(struct.pack("<3d", 3.0, 0.0, 0.0))
+            with self.assertRaisesRegex(ValueError, "JSON field differs"):
+                g7._matrix_element_case(work, metrics, {})
+            self._write_g7_shear(work / "g7_matel_x.zarr", 3.0)
+            with self.assertRaisesRegex(ValueError, "ratio"):
+                g7._matrix_element_case(work, metrics, {})
+            self._write_g7_shear(work / "g7_matel_x.zarr", -4.0)
             g7._matrix_element_case(work, metrics, archives)
             self.assertNotEqual(archives["g7_matel_x"], expected["g7_matel_x"])
             self.assertEqual(archives["g7_matel_z"], expected["g7_matel_z"])
@@ -507,7 +1361,11 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 model = "fdm_virieux_floquet_1d_" + ("gpu_cusolver_xgeev" if device == "gpu" else "cpu_mkl_zgeev")
                 provenance = dict(execution_engine=engine, precision="double", resolved_linear_solver=model if spectrum else None,
                                   execution_resolution=dict(resolved_execution=resolved, fallback_occurred=False))
-                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                if key.startswith("g7_matel_"):
+                    self._write_g7_shear(out, 2.0 if role == "z" else 4.0)
+                (out / "metadata.json").write_text(json.dumps({
+                    "status": "completed", "accepted_solver_steps": 1, "execution_provenance": provenance,
+                }))
                 summary = dict(status="completed", final_step=1, output_dir=str(out))
                 run = g7._direct_evidence(out, summary, device, role, spectral=spectrum)
                 if spectrum:
@@ -924,6 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(CapabilityMatrixPromotionGateTests))
+    suite.addTests(loader.loadTestsFromTestCase(G13SpectralEvidenceTests))
     if not args.check_matrix_only:
         suite.addTests(loader.loadTestsFromTestCase(QualificationScriptsAndOracleTests))
 

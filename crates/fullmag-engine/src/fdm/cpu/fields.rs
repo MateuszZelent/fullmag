@@ -6,7 +6,7 @@
 use crate::fdm::cpu::fft::{combine_fields_4, zero_vectors};
 use crate::fdm::cpu::fft_backend::FdmFftBackend;
 use crate::fdm::cpu::soa_par::soa_fill;
-use crate::fdm::shared::terms::TimeEvaluationSide;
+use crate::fdm::shared::terms::{FieldTime, TimeEvaluationSide};
 #[cfg(test)]
 use crate::fdm::shared::types::AxisBoundary;
 use crate::telemetry::{sections, StepTelemetry};
@@ -406,7 +406,8 @@ mod spatial_ms_anisotropy_tests {
     }
 }
 
-fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, time_seconds: f64) -> f64 {
+fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, at: FieldTime) -> f64 {
+    let time_seconds = at.seconds;
     match cfg.time_dep_kind {
         0 => 1.0,
         1 => {
@@ -414,13 +415,7 @@ fn oersted_envelope_at_time(cfg: &OerstedCylinderConfig, time_seconds: f64) -> f
                 .sin()
                 + cfg.time_dep_offset
         }
-        2 => {
-            if time_seconds >= cfg.time_dep_t_on && time_seconds < cfg.time_dep_t_off {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        2 => at.pulse(cfg.time_dep_t_on, cfg.time_dep_t_off),
         _ => 0.0,
     }
 }
@@ -573,14 +568,14 @@ impl ExchangeLlgProblem {
     pub(crate) fn oersted_field_add_into_soa_at_time(
         &self,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
         let oe = match self.terms.oersted_cylinder {
             Some(ref cfg) => cfg,
             None => return,
         };
 
-        let envelope = oersted_envelope_at_time(oe, time_seconds);
+        let envelope = oersted_envelope_at_time(oe, time_seconds.into());
 
         let current = oe.current * envelope;
         if current == 0.0 {
@@ -684,7 +679,7 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         ws: &mut FftWorkspace,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
         self.effective_field_into_soa_fft_backend_at_time(magnetization, ws, h_eff, time_seconds);
     }
@@ -704,8 +699,9 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         fft_backend: &mut dyn FdmFftBackend,
         h_eff: &mut VectorFieldSoA,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         h_eff.fill_zero();
 
         if self.terms.exchange {
@@ -1152,13 +1148,13 @@ impl ExchangeLlgProblem {
         field
     }
 
-    pub(crate) fn oersted_field_add_into_at_time(&self, h_eff: &mut [Vector3], time_seconds: f64) {
+    pub(crate) fn oersted_field_add_into_at_time(&self, h_eff: &mut [Vector3], time_seconds: impl Into<FieldTime>) {
         let oe = match self.terms.oersted_cylinder {
             Some(ref cfg) => cfg,
             None => return,
         };
 
-        let envelope = oersted_envelope_at_time(oe, time_seconds);
+        let envelope = oersted_envelope_at_time(oe, time_seconds.into());
 
         let current = oe.current * envelope;
         if current == 0.0 {
@@ -1262,8 +1258,9 @@ impl ExchangeLlgProblem {
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
         h_eff: &mut [Vector3],
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) {
+        let time_seconds = time_seconds.into();
         for h in h_eff.iter_mut() {
             *h = [0.0, 0.0, 0.0];
         }

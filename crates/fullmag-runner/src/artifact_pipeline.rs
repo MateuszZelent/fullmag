@@ -422,9 +422,8 @@ pub(crate) struct ArtifactPipelineSender {
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
@@ -449,21 +448,12 @@ impl ArtifactPipelineSender {
     }
 
     pub(crate) fn has_accepted_step_autosave_schedules(&self) -> bool {
-        let has_field_schedule = {
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
-            {
-                !self.accepted_step_fields.is_empty()
-            }
-            #[cfg(not(any(feature = "cuda", feature = "fem-native")))]
-            {
-                false
-            }
-        };
-        #[cfg(feature = "fem-gpu")]
+        let has_field_schedule = !self.accepted_step_fields.is_empty();
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             has_field_schedule || self.accepted_step_table_every.is_some()
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             has_field_schedule
         }
@@ -780,9 +770,8 @@ pub(crate) struct ArtifactPipeline {
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
@@ -1007,7 +996,6 @@ impl ArtifactPipeline {
                 error
             ),
         })?;
-        #[cfg(any(feature = "cuda", feature = "fem-native"))]
         let accepted_step_fields = Arc::new(
             stage_autosave
                 .as_ref()
@@ -1025,7 +1013,7 @@ impl ArtifactPipeline {
                 })
                 .unwrap_or_default(),
         );
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         let accepted_step_table_every = stage_autosave
             .as_ref()
             .and_then(|config| config.policy.table.as_ref())
@@ -1066,9 +1054,8 @@ impl ArtifactPipeline {
             diagnostics,
             physics_execution_context,
             has_physical_time_stage_autosave_table,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields,
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every,
             scalars_schema,
             vortex_tracker_params,
@@ -1089,9 +1076,8 @@ impl ArtifactPipeline {
             diagnostics: Arc::clone(&self.diagnostics),
             physics_execution_context: self.physics_execution_context.clone(),
             has_physical_time_stage_autosave_table: self.has_physical_time_stage_autosave_table,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::clone(&self.accepted_step_fields),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: self.accepted_step_table_every,
             scalars_schema: self.scalars_schema,
             vortex_tracker_params: self.vortex_tracker_params.clone(),
@@ -1208,7 +1194,9 @@ impl StageAutosaveWriter {
 }
 
 struct StageAutosaveRuntime {
+    // CUDA can schedule fields relative to a nonzero published table origin.
     field_clock: FieldScheduleClock,
+    table_clock: FieldScheduleClock,
     state: AutosaveTargetState,
     writer: StageAutosaveWriter,
     table: Option<TableStore>,
@@ -1292,6 +1280,7 @@ impl StageAutosaveRuntime {
             table,
             fields,
             field_clock: FieldScheduleClock::Solver,
+            table_clock: FieldScheduleClock::Solver,
             relaxation_clock,
             last_stats: None,
             completion_target: None,
@@ -1320,7 +1309,7 @@ impl StageAutosaveRuntime {
         let Some(table) = self.table.as_mut() else {
             return Ok(());
         };
-        if !table.append_if_due(stats)? {
+        if !table.append_if_due_on_clock(stats, self.table_clock)? {
             return Ok(());
         }
         let values = table
@@ -1398,7 +1387,6 @@ impl StageAutosaveRuntime {
                 &mut cadence.next_time_s,
                 every_seconds,
                 schedule_time_s,
-                cadence.last_step.is_none(),
             )
         } else {
             false
@@ -1483,11 +1471,9 @@ pub(crate) struct ArtifactRecorder {
     pipeline: Option<ArtifactPipelineSender>,
     provenance: ExecutionProvenance,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_field_last_sample: std::collections::BTreeMap<String, u64>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
 }
 
@@ -1523,11 +1509,9 @@ impl ArtifactRecorder {
             pipeline: None,
             provenance,
             physics_execution_context: None,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::new(Vec::new()),
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: None,
         }
     }
@@ -1536,9 +1520,8 @@ impl ArtifactRecorder {
         provenance: ExecutionProvenance,
         pipeline: ArtifactPipelineSender,
     ) -> Self {
-        #[cfg(any(feature = "cuda", feature = "fem-native"))]
         let accepted_step_fields = Arc::clone(&pipeline.accepted_step_fields);
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         let accepted_step_table_every = pipeline.accepted_step_table_every;
         let physics_execution_context = pipeline.physics_execution_context.clone();
         Self {
@@ -1552,11 +1535,9 @@ impl ArtifactRecorder {
             pipeline: Some(pipeline),
             provenance,
             physics_execution_context,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every,
         }
     }
@@ -1566,7 +1547,6 @@ impl ArtifactRecorder {
         !self.accepted_step_fields.is_empty() && crate::fem::relax::llg_overdamped::uses_pure_damping(plan)
     }
 
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     pub(crate) fn due_accepted_step_fields(
         &mut self,
         accepted_step: u64,
@@ -1589,11 +1569,11 @@ impl ArtifactRecorder {
     }
 
     pub(crate) fn has_accepted_step_table(&self) -> bool {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             self.accepted_step_table_every.is_some()
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             false
         }
@@ -1604,12 +1584,12 @@ impl ArtifactRecorder {
         expect(dead_code, reason = "CUDA and FEM GPU accepted-step autosave paths use table cadence")
     )]
     pub(crate) fn accepted_step_table_due(&self, accepted_step: u64) -> bool {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             self.accepted_step_table_every
                 .is_some_and(|every| every > 0 && accepted_step % every == 0)
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             let _ = accepted_step;
             false
@@ -2525,6 +2505,8 @@ fn writer_loop(
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
     let mut zarr_writers: HashMap<String, ZarrFieldSeriesWriter> = HashMap::new();
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
+    // Native CUDA/FEM snapshots always write Zarr, including when host
+    // snapshots use JSON. The pending batch alone controls publication.
     let mut zarr_field_metadata = ZarrFieldMetadataBatch::default();
 
     let mut terminal_history: Option<BufWriter<File>> = None;
@@ -2544,14 +2526,12 @@ fn writer_loop(
                     runtime.flush_due(now)?;
                 }
                 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                if field_storage == FieldArtifactStorage::Zarr {
-                    zarr_field_metadata.flush_if_due(
-                        &mut zarr_writers,
-                        &mut frames_index,
-                        now,
-                        false,
-                    )?;
-                }
+                zarr_field_metadata.flush_if_due(
+                    &mut zarr_writers,
+                    &mut frames_index,
+                    now,
+                    false,
+                )?;
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2569,7 +2549,8 @@ fn writer_loop(
         match job {
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
                 if let Some(runtime) = stage_autosave.as_mut() {
-                    runtime.field_clock = clock;
+                    runtime.field_clock = clock.at_origin(origin_s);
+                    runtime.table_clock = clock;
                     for cadence in runtime.fields.values_mut() {
                         cadence.next_time_s = origin_s;
                     }
@@ -2941,14 +2922,12 @@ fn writer_loop(
             } => {
                 let result = (|| -> Result<(), String> {
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                    if field_storage == FieldArtifactStorage::Zarr {
-                        zarr_field_metadata.flush_if_due(
-                            &mut zarr_writers,
-                            &mut frames_index,
-                            Instant::now(),
-                            true,
-                        )?;
-                    }
+                    zarr_field_metadata.flush_if_due(
+                        &mut zarr_writers,
+                        &mut frames_index,
+                        Instant::now(),
+                        true,
+                    )?;
                     if let Some(runtime) = stage_autosave.as_mut() {
                         runtime.flush_field_metadata_pending()?;
                     }
@@ -2971,14 +2950,12 @@ fn writer_loop(
                     crate::artifacts::artifact_provenance_json(&field_context, &provenance);
                 let result = (|| -> Result<(), String> {
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                    if field_storage == FieldArtifactStorage::Zarr {
-                        zarr_field_metadata.flush_if_due(
-                            &mut zarr_writers,
-                            &mut frames_index,
-                            Instant::now(),
-                            true,
-                        )?;
-                    }
+                    zarr_field_metadata.flush_if_due(
+                        &mut zarr_writers,
+                        &mut frames_index,
+                        Instant::now(),
+                        true,
+                    )?;
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
                     for writer in zarr_writers.values() {
                         writer.update_provenance(&field_context, &provenance)?;
@@ -3008,14 +2985,12 @@ fn writer_loop(
             runtime.flush_due(now)?;
         }
         #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-        if field_storage == FieldArtifactStorage::Zarr {
-            zarr_field_metadata.flush_if_due(
-                &mut zarr_writers,
-                &mut frames_index,
-                now,
-                false,
-            )?;
-        }
+        zarr_field_metadata.flush_if_due(
+            &mut zarr_writers,
+            &mut frames_index,
+            now,
+            false,
+        )?;
     }
 
     if let Some(mut writer) = terminal_history {
@@ -3041,14 +3016,12 @@ fn writer_loop(
     }
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-    if field_storage == FieldArtifactStorage::Zarr {
-        zarr_field_metadata.flush_if_due(
-            &mut zarr_writers,
-            &mut frames_index,
-            Instant::now(),
-            true,
-        )?;
-    }
+    zarr_field_metadata.flush_if_due(
+        &mut zarr_writers,
+        &mut frames_index,
+        Instant::now(),
+        true,
+    )?;
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
     if let Some(stage_id) = regular_zarr_stage_id.as_ref() {
@@ -3582,7 +3555,83 @@ mod tests {
         assert_eq!(frames.frames[0].quantity_ids, ["m"]);
     }
 
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
+    #[test]
+    fn coupled_cpu_relaxation_samples_only_accepted_states_and_uses_loaded_plateau() {
+        use crate::fdm::cpu::elastodynamics_driver::record_relaxation_state;
+        use crate::relaxation::RelaxationEnergyPlateauWindow;
+        use fullmag_ir::{RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR, StageStopReason};
+
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        recorder.accepted_step_fields = Arc::new(vec![("m".into(), 2), ("u".into(), 3)]);
+        let control = RelaxationControlIR {
+            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: Some(1e-6),
+                energy_tolerance_j: Some(1e-26),
+                max_steps: Some(100),
+                max_relaxation_time_s: None,
+            },
+        };
+        let mut window = RelaxationEnergyPlateauWindow::default();
+        let mut steps = Vec::new();
+        for step in 0..=50 {
+            let stats = crate::types::StepStats {
+                step,
+                e_total: 1e-20 * step as f64,
+                max_torque_Apm: 10.0,
+                ..Default::default()
+            };
+            // Only the loaded energy plateaus. The initial observation is outside the window.
+            let (mut fields, completion) = record_relaxation_state(
+                &control,
+                &mut window,
+                &mut recorder,
+                &mut steps,
+                stats,
+                -1e-20,
+                ["m", "sigma"].into_iter(),
+            )
+            .unwrap();
+            let terminal = step == 50;
+            let mut expected = Vec::new();
+            if step % 2 == 0 || terminal {
+                expected.push("m");
+            }
+            if step == 0 || terminal {
+                expected.push("sigma");
+            }
+            if step % 3 == 0 || terminal {
+                expected.push("u");
+            }
+            fields.sort();
+            assert_eq!(fields, expected);
+            assert_eq!(steps.len(), step as usize + 1);
+            if terminal {
+                let reason = completion.expect("50 accepted samples");
+                assert!(reason.converged);
+                assert_eq!(reason.reason, Some(StageStopReason::Energy));
+                assert_eq!(reason.metric_value, Some(0.0));
+            } else {
+                assert!(completion.is_none());
+            }
+        }
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let mut steps = Vec::new();
+        let (fields, end) = record_relaxation_state(
+            &control,
+            &mut RelaxationEnergyPlateauWindow::default(),
+            &mut recorder,
+            &mut steps,
+            crate::types::StepStats::default(),
+            0.0,
+            ["m", "u"].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(fields, ["m", "u"]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(end.unwrap().reason, Some(StageStopReason::Torque));
+    }
+
     #[test]
     fn accepted_step_field_policy_samples_step_zero_and_forces_one_terminal_sample() {
         let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
@@ -3604,6 +3653,191 @@ mod tests {
             vec!["H_rotated_dmi".to_string()]
         );
         assert!(recorder.due_accepted_step_fields(2, true).is_empty());
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium() {
+        use crate::autosave_storage::StageSampleCoordinate;
+        use crate::dispatch::{execute_fem, test_tiny_fem_plan, FemEngine};
+        use fullmag_ir::{RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR};
+
+        if !crate::native_fem::is_cpu_available() {
+            assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"));
+            return;
+        }
+        for (tolerance, expected) in [(Some(1.0e30), vec![0_u64]), (None, vec![0, 1])] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(1.0);
+            config.policy.fields.clear();
+            config.policy.table = Some(fullmag_ir::TableAutosaveIR {
+                kind: "table_autosave".into(),
+                table_id: "default".into(),
+                sample_period_s: None,
+                sample_period_policy: None,
+                resolved_sample_period_s: None,
+                every_steps: Some(1),
+                quantities: vec!["step".into()],
+                expressions: Vec::new(),
+            });
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "fem-minimizer".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fem"}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(), recording.path().into(), context, 2, Some(config),
+                None, Some("run".into()), FieldArtifactStorage::Zarr,
+            ).unwrap();
+            let mut plan = test_tiny_fem_plan();
+            plan.external_field = Some([0.0, 0.0, 2.0e5]);
+            plan.relaxation = Some(RelaxationControlIR {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                stop: RelaxStopIR {
+                    torque_tolerance_apm: tolerance,
+                    energy_tolerance_j: None,
+                    max_steps: Some(if tolerance.is_some() { 5 } else { 1 }),
+                    max_relaxation_time_s: None,
+                },
+            });
+            let run = execute_fem(
+                FemEngine::CpuNative, &plan, 1e-12, &[], None, Some(pipeline.sender()),
+            ).unwrap();
+            let rows = run.result.steps.iter().map(|row| row.step).collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+            let confirmation = run.auxiliary_artifacts.iter().find(|item| {
+                item.relative_path == "solver/terminal_observation.v1.json"
+            });
+            if tolerance.is_some() {
+                let obs: StepStats = serde_json::from_slice(&confirmation.unwrap().bytes).unwrap();
+                assert_eq!(obs.step, 0);
+                assert_eq!(run.result.completion.unwrap().reason, Some(fullmag_ir::StageStopReason::Torque));
+            } else {
+                assert!(confirmation.is_none());
+            }
+            assert_eq!(pipeline.finish().unwrap().scalar_rows_written, expected.len());
+            let index = crate::autosave_zarr::read_logical_index(
+                &recording.path().join("state.zarr"),
+            ).unwrap();
+            let steps = index.iter().map(|item| match item.coordinate {
+                StageSampleCoordinate::AcceptedStep { accepted_step } => accepted_step,
+                other => panic!("unexpected table coordinate {other:?}"),
+            }).collect::<Vec<_>>();
+            assert_eq!(steps, expected);
+
+            let memory = execute_fem(FemEngine::CpuNative, &plan, 1e-12, &[], None, None).unwrap();
+            assert_eq!(memory.result.steps.len(), 1);
+            let last = memory.result.steps.last().unwrap();
+            assert_eq!(last.step, *expected.last().unwrap());
+            if tolerance.is_some() {
+                let completion = memory.result.completion.as_ref().unwrap();
+                assert_eq!(completion.metric_value, Some(last.max_torque_Apm));
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_direct_minimizers_save_each_due_field_at_the_accepted_step() {
+        use crate::autosave_storage::StageSampleCoordinate;
+        use crate::fdm::gpu::cuda::{execute::execute_cuda_fdm, native::is_cuda_available};
+        use fullmag_ir::{BackendTarget, ExecutionMode, FdmPlanIR, OutputIR, RelaxationAlgorithmIR};
+
+        if !is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"));
+            return;
+        }
+
+        for algorithm in [
+            RelaxationAlgorithmIR::ProjectedGradientBb,
+            RelaxationAlgorithmIR::NonlinearCg,
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(1.0);
+            config.policy.fields[0].every_seconds = None;
+            config.policy.fields[0].every_steps = Some(1);
+            config.policy.fields.push(fullmag_ir::FieldAutosaveIR {
+                quantity: "H_eff".into(),
+                every_steps: Some(2),
+                ..config.policy.fields[0].clone()
+            });
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "cuda-minimizer".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "grid": [4, 4, 1]}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(), recording.path().into(), context, 2, Some(config),
+                None, Some("run".into()), FieldArtifactStorage::Zarr,
+            ).unwrap();
+
+            let mut plan = FdmPlanIR {
+                grid: fullmag_ir::GridDimensions { cells: [4, 4, 1] },
+                cell_size: [4e-9; 3],
+                precision: fullmag_ir::ExecutionPrecision::Double,
+                enable_exchange: true,
+                enable_demag: false,
+                external_field: Some([1e5, 0.0, 0.0]),
+                initial_magnetization: vec![[0.6, 0.8, 0.0]; 16],
+                gyromagnetic_ratio: 2.211e5,
+                relaxation: Some(fullmag_ir::RelaxationControlIR {
+                    algorithm,
+                    stop: fullmag_ir::RelaxStopIR {
+                        torque_tolerance_apm: None,
+                        energy_tolerance_j: None,
+                        max_steps: Some(3),
+                        max_relaxation_time_s: None,
+                    },
+                }),
+                ..FdmPlanIR::default()
+            };
+            plan.material.saturation_magnetisation = 8e5;
+            plan.material.exchange_stiffness = 1.3e-11;
+            plan.material.damping = 0.5;
+            // Both the ordinary output and stage autosave request the terminal m.
+            let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 1e-12 }];
+            let run = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, 1e-9,
+                &outputs, None, Some(pipeline.sender()), None,
+            ).expect("three accepted CUDA relaxation steps");
+            assert_eq!(run.result.steps.last().unwrap().step, 3);
+            let summary = pipeline.finish().unwrap();
+            assert_eq!(summary.field_snapshots_written, 7);
+            let index = crate::autosave_zarr::read_logical_index(
+                &recording.path().join("state.zarr"),
+            ).unwrap();
+            assert_eq!(index.len(), 7);
+            let frames: crate::frames_index::FramesIndexDocument =
+                serde_json::from_slice(&fs::read(output.path().join("frames.json")).unwrap()).unwrap();
+            for (name, expected) in [("m", vec![0, 1, 2, 3]), ("H_eff", vec![0, 2, 3])] {
+                let part = format!("/fields/{name}/");
+                let recorded = index.iter()
+                    .filter(|item| item.payload_ref.contains(&part))
+                    .map(|item| match item.coordinate {
+                        StageSampleCoordinate::AcceptedStep { accepted_step } => accepted_step,
+                        other => panic!("unexpected field coordinate {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(recorded, expected, "autosave {name}");
+                let ordinary = frames.frames.iter()
+                    .filter(|entry| entry.quantity_ids.iter().any(|id| id == name))
+                    .map(|entry| entry.step)
+                    .collect::<Vec<_>>();
+                assert_eq!(ordinary, expected, "frame index {name}");
+            }
+        }
     }
 
     #[cfg(feature = "fem-native")]
@@ -3816,9 +4050,8 @@ mod tests {
             diagnostics: Arc::new(ArtifactPipelineDiagnosticsState::default()),
             physics_execution_context: None,
             has_physical_time_stage_autosave_table: false,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::new(Vec::new()),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: None,
             scalars_schema: ScalarsCsvSchema::default(),
             vortex_tracker_params: None,
@@ -3827,7 +4060,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     #[test]
     fn accepted_step_table_cadence_is_detected_without_field_schedules() {
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
@@ -4574,7 +4807,7 @@ mod tests {
         let period = 1e-18;
         let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
             .expect("start autosave");
-        runtime.field_clock = FieldScheduleClock::PureMechanics;
+        runtime.field_clock = FieldScheduleClock::Mechanics(0.0);
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
             runtime
                 .append_field_values("m", step, time, period, time, &[0.0, 0.0, 1.0])
@@ -4602,18 +4835,13 @@ mod tests {
             (FieldArtifactStorage::Zarr, None),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
-            (FieldArtifactStorage::Json, Some(FieldScheduleClock::PureMechanics)),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::CpuMechanics)),
+            (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::PureMechanics) {
+            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics(origin)) {
                 period
             } else {
                 due
-            };
-            let early = if absolute_clock == Some(FieldScheduleClock::CpuMechanics) {
-                period - 2e-15
-            } else {
-                early
             };
             let output = tempfile::tempdir().expect("temporary field output");
             let recording = tempfile::tempdir().expect("temporary stage recording");

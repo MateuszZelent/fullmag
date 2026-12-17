@@ -42,6 +42,11 @@ for _p in (
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 GATE_ID = "G2"
 
 
@@ -639,6 +644,7 @@ def run_g2(work_dir: Path) -> dict[str, Any]:
         )
         out_dir = work_dir / f"g2_bilayer_ni_al_{lane_key}.zarr"
         summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+        require_single_coupled_step(out_dir, summary, dt)
         lane_name, receipt = extract_lane_and_receipt(out_dir, summary)
         sha_b = zarr_tree_sha256(out_dir)
         archives[f"g2_bilayer_ni_al_{lane_key}"] = sha_b
@@ -870,6 +876,7 @@ def run_g2(work_dir: Path) -> dict[str, Any]:
     )
     out_c = work_dir / "g2_cantilever_cofeb_sio2_fdm_gpu.zarr"
     sum_c, out_c = run_problem_direct(ir_c, until_s=dt, out_dir=out_c)
+    require_single_coupled_step(out_c, sum_c, dt)
     lane_c, receipt_c = extract_lane_and_receipt(out_c, sum_c)
     sha_c = zarr_tree_sha256(out_c)
     archives["g2_cantilever_cofeb_sio2_fdm_gpu"] = sha_c

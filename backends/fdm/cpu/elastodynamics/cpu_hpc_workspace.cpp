@@ -2698,6 +2698,10 @@ bool cpu_hpc_workspace_init(
                     }
                     if (abl_arr != nullptr) info.abl_damping = abl_arr[f];
                     if (static_force_arr != nullptr) info.static_force_n += static_force_arr[f];
+                    if (info.active && !info.is_dirichlet && info.static_force_n != 0.0) {
+                        ws.has_static_face_loads = true;
+                        ws.has_static_load_potential = true;
+                    }
                     faces_out[f] = info;
                 }
             }
@@ -2874,6 +2878,10 @@ bool cpu_hpc_workspace_init(
                         }
                     }
 
+                    if (e.static_t_p_on_q != 0.0 || e.static_t_q_on_p != 0.0) {
+                        ws.has_static_tangential_loads = true;
+                        ws.has_static_load_potential = true;
+                    }
                     if (has_g1 && has_g2) e.kind = kEdgeInterior;
                     else if (!has_g1 && has_g2) e.kind = q_is_dir ? kEdgeDirichletQ : kEdgeGhostQ;
                     else if (has_g1 && !has_g2) e.kind = p_is_dir ? kEdgeDirichletP : kEdgeGhostP;
@@ -3105,6 +3113,9 @@ bool cpu_hpc_workspace_init(
     if (ext != nullptr && ext->static_cell_stress_voigt != nullptr) {
         ws.static_cell_stress_voigt.assign(ext->static_cell_stress_voigt,
                                            ext->static_cell_stress_voigt + 6u * ws.n_cells);
+        ws.has_static_load_potential = ws.has_static_load_potential || std::any_of(
+            ws.static_cell_stress_voigt.begin(), ws.static_cell_stress_voigt.end(),
+            [](double v) { return v != 0.0; });
     }
     ws.drives = CpuAcousticDrives{};
     if (ext != nullptr && ext->drive_meta_count > 0u && ext->drive_meta != nullptr) {
@@ -5800,6 +5811,138 @@ bool cpu_hpc_eval_h_mel_and_energies(
         }
     }
     return true;
+}
+
+bool cpu_hpc_quasistatic_load_potential_j(
+    const CpuHpcWorkspace &ws,
+    double &out_load_potential_j)
+{
+    if (ws.mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        out_load_potential_j = 0.0;
+        return true;
+    }
+    const bool has_drive_cell = !ws.drives.cell_entries.empty();
+    const bool has_drive_face = !ws.drives.face_entries.empty();
+    const bool has_drive_ghost = !ws.drives.ghost_entries.empty();
+    double value = 0.0;
+    const auto &pz = ws.piezo;
+    if (pz.active) {
+        for (size_t i = 0; i < pz.n_float; ++i) {
+            value += pz.floating_charges[i] * pz.phi_dofs[pz.n_pcell + i];
+        }
+        if (std::any_of(pz.materials.begin(), pz.materials.end(),
+                        [](const auto &mat) { return mat.free_charge_density != 0.0; })) {
+            for (const auto &cell : pz.cells) {
+                value += ws.vc * pz.materials[cell.mat_id].free_charge_density * pz.phi_dofs[cell.phi_dof];
+            }
+        }
+    }
+    if (!ws.has_static_load_potential && !has_drive_cell && !has_drive_face && !has_drive_ghost) {
+        out_load_potential_j = value;
+        return std::isfinite(value);
+    }
+
+    if (!ws.static_cell_stress_voigt.empty() || has_drive_cell) {
+        const auto &strain = ws.v22.has_green_lagrange
+            ? ws.v22.cell_gl_strain_voigt : ws.cell_eps_voigt;
+        for (uint64_t c = 0; c < ws.n_cells; ++c) {
+            if (ws.material_id_mask[c] == 0u) continue;
+            for (int k = 0; k < 6; ++k) {
+                const double drive = has_drive_cell ? ws.cell_drive_stress[6u * c + k] : 0.0;
+                const double static_signed = ws.static_cell_stress_voigt.empty()
+                    ? 0.0 : ws.static_cell_stress_voigt[6u * c + k];
+                value += ws.vc * (drive + static_signed) * strain[6u * c + k];
+            }
+        }
+    }
+    auto face_u = [&](uint8_t axis, int32_t f) {
+        return ws.dims.read_u(axis, f, ws.u.x.ptr, ws.u.y.ptr, ws.u.z.ptr);
+    };
+    auto face_work = [&](uint8_t axis, int32_t f, double force, bool average_split) {
+        if (f < 0 || force == 0.0 || (ws.plane_stress_2d && axis == 2u)) return;
+        const auto &face = axis == 0u ? ws.faces_x[f] : (axis == 1u ? ws.faces_y[f] : ws.faces_z[f]);
+        if (!face.active || face.is_dirichlet) return;
+        const double u = face_u(axis, f);
+        const uint32_t sp = (ws.v22.has_schoenberg && static_cast<size_t>(f) < ws.v22.face_to_split[axis].size())
+            ? ws.v22.face_to_split[axis][static_cast<size_t>(f)] : UINT32_MAX;
+        if (average_split && sp != UINT32_MAX && sp < ws.v22.u_split_plus.size())
+            value -= 0.5 * force * (u + ws.v22.u_split_plus[sp]);
+        else
+            value -= force * u;
+    };
+    const auto add_normal = [&](uint8_t axis, const auto &faces, uint64_t n) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const auto &f = faces[i];
+            if (f.active && !f.is_dirichlet) face_work(axis, static_cast<int32_t>(i), f.static_force_n, false);
+        }
+    };
+    if (ws.has_static_face_loads) {
+        add_normal(0u, ws.faces_x, ws.n_fx);
+        add_normal(1u, ws.faces_y, ws.n_fy);
+        if (!ws.plane_stress_2d) add_normal(2u, ws.faces_z, ws.n_fz);
+        for (size_t sp = 0; sp < ws.v22.split_faces.size(); ++sp) {
+            if (sp < ws.v22.u_split_plus.size())
+                value -= ws.v22.split_faces[sp].static_force_half * ws.v22.u_split_plus[sp];
+        }
+    }
+    for (const auto &entry : ws.drives.face_entries) {
+        const uint32_t f = entry.face_idx;
+        const double force = ws.drives.drive_factors[2u * entry.drive_idx] * entry.re_force_n
+            + ws.drives.drive_factors[2u * entry.drive_idx + 1u] * entry.im_force_n;
+        bool active_free = false;
+        if (entry.axis == 0u && f < ws.n_fx) active_free = ws.faces_x[f].active && !ws.faces_x[f].is_dirichlet;
+        else if (entry.axis == 1u && f < ws.n_fy) active_free = ws.faces_y[f].active && !ws.faces_y[f].is_dirichlet;
+        else if (entry.axis == 2u && f < ws.n_fz) active_free = ws.faces_z[f].active && !ws.faces_z[f].is_dirichlet;
+        if (active_free) face_work(entry.axis, static_cast<int32_t>(f), force, false);
+    }
+    const double h[3] = {ws.dx, ws.dy, ws.dz};
+    if (ws.has_static_tangential_loads || has_drive_ghost) {
+        for (const auto &g : ws.ghost_edges) {
+            const auto &e = ws.edges[g.family][static_cast<size_t>(g.edge_idx)];
+            const uint8_t p = (g.family == kEdgeYz) ? 1u : 0u;
+            const uint8_t q = (g.family == kEdgeXy) ? 1u : 2u;
+            const size_t gi = static_cast<size_t>(e.ghost_idx);
+            const double dynamic_tp = has_drive_ghost && 2u * gi < ws.dyn_ghost_traction.size()
+                ? ws.dyn_ghost_traction[2u * gi] : 0.0;
+            const double dynamic_tq = has_drive_ghost && 2u * gi + 1u < ws.dyn_ghost_traction.size()
+                ? ws.dyn_ghost_traction[2u * gi + 1u] : 0.0;
+            const double tp = e.static_t_p_on_q + dynamic_tp;
+            const double tq = e.static_t_q_on_p + dynamic_tq;
+            uint32_t slip_idx = UINT32_MAX;
+            if (ws.v22.has_schoenberg && g.family < 3u && static_cast<size_t>(g.edge_idx) < ws.v22.edge_to_slip[g.family].size())
+                slip_idx = ws.v22.edge_to_slip[g.family][static_cast<size_t>(g.edge_idx)];
+            const bool has_slip = ws.v22.has_schoenberg && slip_idx != UINT32_MAX && slip_idx < ws.v22.slip_edges.size();
+            const bool split_p = has_slip && !ws.v22.slip_edges[slip_idx].normal_is_q;
+            const bool split_q = has_slip && ws.v22.slip_edges[slip_idx].normal_is_q;
+            if ((e.kind == kEdgeGhostQ || e.kind == kEdgeCornerBothFree) && tp != 0.0) {
+                const int32_t f = (e.f_p_m >= 0) ? e.f_p_m : e.f_p_p;
+                face_work(p, f, 2.0 * e.volume / h[q] * tp, split_p);
+            }
+            if ((e.kind == kEdgeGhostP || e.kind == kEdgeCornerBothFree) && tq != 0.0) {
+                const int32_t f = (e.f_q_m >= 0) ? e.f_q_m : e.f_q_p;
+                face_work(q, f, 2.0 * e.volume / h[p] * tq, split_q);
+            }
+            if (ws.v22.has_v22 && gi < ws.v22.gl_ghost_g.size()) {
+                const double load = (e.kind == kEdgeGhostQ ? e.sign_q * tp : 0.0)
+                    + (e.kind == kEdgeGhostP ? e.sign_p * tq : 0.0)
+                    + (e.kind == kEdgeCornerBothFree ? e.sign_q * tp + e.sign_p * tq : 0.0);
+                value -= e.volume * load * ws.v22.gl_ghost_g[gi];
+            } else if (gi < ws.ghost_eps.size()) {
+                double gamma1_known = 0.0, gamma2_known = 0.0;
+                edge_known_gammas_cpu(
+                    e, ws.dims, ws.u.x.ptr, ws.u.y.ptr, ws.u.z.ptr,
+                    false, gamma1_known, gamma2_known);
+                const double target = (e.kind == kEdgeGhostQ ? e.sign_q * tp : 0.0)
+                    + (e.kind == kEdgeGhostP ? e.sign_p * tq : 0.0)
+                    + (e.kind == kEdgeCornerBothFree ? 0.5 * (e.sign_q * tp + e.sign_p * tq) : 0.0);
+                value -= 2.0 * e.volume * target * ws.ghost_eps[gi];
+                if (e.kind == kEdgeGhostQ) value += e.volume * target * gamma2_known;
+                else if (e.kind == kEdgeGhostP) value += e.volume * target * gamma1_known;
+            }
+        }
+    }
+    out_load_potential_j = value;
+    return std::isfinite(value);
 }
 
 bool cpu_hpc_reconstruct_and_copy_field_f64(

@@ -29,6 +29,61 @@
     }
   ],
   "equations": [
+    {"id": "eq-fdm-loaded-relaxation", "symbols": ["loaded_potential", "static_work", "charge_work", "stress_vector", "strain_vector", "static_force", "boundary_coordinate", "boundary_work_coefficient", "V_c", "u_f", "m_c"], "sources": ["source-fdm-coupled", "source-fdm-hpc-single", "source-fdm-virieux-grid", "source-fdm-static-load-work", "source-fdm-load-faces", "source-fdm-load-lebedev", "source-fdm-load-charge", "source-fdm-load-hpc", "source-fdm-load-device", "source-fdm-load-scalar", "source-fdm-load-trial", "source-fdm-load-ent", "source-fdm-load-cpu-test", "source-fdm-loaded-bb", "source-fdm-loaded-multilayer", "source-fdm-loaded-check"]},
+    {"id": "eq-fdm-normal-slip", "symbols": ["normal_interface_k", "normal_interface_d", "normal_face_area", "normal_face_mass", "normal_velocity_jump", "normal_relaxation_rate", "interface_half_step"], "sources": ["source-fdm-split-verlet-rust", "source-fdm-split-verlet-native", "source-fdm-split-verlet-cuda", "source-fdm-g13-interface"]},
+    {"id": "eq-fdm-tangential-slip", "symbols": ["interface_jump_s", "interface_normal_h", "interface_gamma_b", "interface_mu_e", "interface_eta_e", "interface_k_t", "interface_d_t"], "sources": ["source-fdm-split-verlet-native", "source-fdm-slip-rust", "source-fdm-slip-gpu", "source-fdm-normal-load"]},
+    {
+      "id": "eq-fdm-coupled-clock",
+      "symbols": [
+        "stage_time",
+        "stage_end",
+        "proposal",
+        "clipped_trial",
+        "clock_slack",
+        "sample_period",
+        "epsilon64"
+      ],
+      "sources": [
+        "source-fdm-grid",
+        "source-fdm-cuda-grid",
+        "source-fdm-clock",
+        "source-fdm-prescribed-clock",
+        "source-fdm-accepted-time",
+        "source-fdm-deadline",
+        "source-fdm-coupled",
+        "source-fdm-hpc-single",
+        "source-fdm-hpc-multi",
+        "source-fdm-stage-duration",
+        "source-fdm-solver-step",
+        "source-fdm-multi-cpu",
+        "source-fdm-cpu-stage",
+        "source-fdm-gpu-endpoint",
+        "source-fdm-bounded-decision",
+        "source-fdm-gpu-policy",
+        "source-fdm-gpu-budget",
+        "source-fdm-gpu-incoming",
+        "source-fdm-gpu-region-host",
+        "source-fdm-gpu-region-device",
+        "source-fdm-event-target",
+        "source-fdm-solver-payload",
+        "source-fdm-solver-event",
+        "source-fdm-published-edge",
+        "source-fdm-pulse-time",
+        "source-fdm-pulse-endpoint",
+        "test-fdm-prescribed-checkpoint",
+        "source-fdm-cylinder-admission",
+        "source-fdm-cylinder-position",
+        "source-fdm-cylinder-pulse",
+        "source-fdm-gpu-stage",
+        "source-fdm-cuda-sampling",
+        "source-fdm-elastic-cpu",
+        "source-fdm-elastic-gpu",
+        "source-fem-elastic-step",
+        "source-fdm-result-time",
+        "source-fdm-wave-times",
+        "source-fdm-g1"
+      ]
+    },
     {
       "id": "eq-fdm-transient-plane-stress",
       "symbols": ["e_membrane", "p_membrane", "eta_membrane"],
@@ -88,6 +143,35 @@
     }
   ],
   "symbols": [
+    {"id": "charge_work", "latex": "$W_{\\mathrm{charge}}$", "meaning": "Prescribed charge times equilibrium electric potential", "si_unit": "$\\mathrm{J}$"},
+    {"id": "loaded_potential", "latex": "$\\Phi$", "meaning": "Reduced potential for a trial at fixed external loads", "si_unit": "$\\mathrm{J}$"},
+    {"id": "static_work", "latex": "$W_{\\mathrm{stat}}$", "meaning": "Work of prescribed stress and static forces", "si_unit": "$\\mathrm{J}$"},
+    {"id": "stress_vector", "latex": "$\\mathbf{T}_c$", "meaning": "Prescribed tensor stress in Voigt order", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "strain_vector", "latex": "$\\mathbf{e}_c$", "meaning": "Work-conjugate strain with engineering shears", "si_unit": "$1$"},
+    {"id": "boundary_coordinate", "latex": "$q_g$", "meaning": "Eliminated boundary shear or displacement gradient", "si_unit": "$1$"},
+    {"id": "boundary_work_coefficient", "latex": "$Q_g$", "meaning": "Static load conjugate to the boundary coordinate", "si_unit": "$\\mathrm{J}$"},
+    {"id": "static_force", "latex": "$F_f$", "meaning": "Static force conjugate to a free displacement degree of freedom", "si_unit": "$\\mathrm{N}$"},
+    {"id": "normal_interface_k", "latex": "$K_N$", "meaning": "normal interface stiffness per unit area", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "normal_interface_d", "latex": "$D_N$", "meaning": "passive normal interface viscosity per unit area", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
+    {"id": "normal_face_area", "latex": "$A_f$", "meaning": "area of a split mechanical face", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "normal_face_mass", "latex": "$m_-,m_+$", "meaning": "lumped masses on the two sides of the face", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "normal_velocity_jump", "latex": "$w$", "meaning": "normal velocity on the positive side minus that on the negative side", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "normal_relaxation_rate", "latex": "$\\lambda_N$", "meaning": "decay rate of the isolated normal velocity jump", "si_unit": "$\\mathrm{s^{-1}}$"},
+    {"id": "interface_half_step", "latex": "$\\tau$", "meaning": "half of one mechanical time step", "si_unit": "$\\mathrm{s}$"},
+    {"id": "interface_jump_s", "latex": "$s$", "meaning": "tangential displacement jump at the edge", "si_unit": "$\\mathrm{m}$"},
+    {"id": "interface_normal_h", "latex": "$h_f$", "meaning": "normal cell spacing of the edge", "si_unit": "$\\mathrm{m}$"},
+    {"id": "interface_gamma_b", "latex": "$\\gamma_b$", "meaning": "engineering shear strain before removing the jump", "si_unit": "$1$"},
+    {"id": "interface_mu_e", "latex": "$\\mu_e$", "meaning": "harmonic shear modulus at the edge", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "interface_eta_e", "latex": "$\\eta_e$", "meaning": "effective shear viscosity at the edge", "si_unit": "$\\mathrm{Pa\\,s}$"},
+    {"id": "interface_k_t", "latex": "$K_T,K_*$", "meaning": "tangential interface and combined shear stiffness per unit area", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "interface_d_t", "latex": "$D_T,D_*$", "meaning": "tangential interface and combined viscosity per unit area", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
+    {"id": "stage_time", "latex": "$t_n$", "meaning": "time of the last accepted state", "si_unit": "$\\mathrm{s}$"},
+    {"id": "stage_end", "latex": "$T$", "meaning": "requested stage end on the same clock", "si_unit": "$\\mathrm{s}$"},
+    {"id": "proposal", "latex": "$h_n$", "meaning": "positive proposed macro step before clipping", "si_unit": "$\\mathrm{s}$"},
+    {"id": "clipped_trial", "latex": "$d_n$", "meaning": "duration supplied to the trial integrator", "si_unit": "$\\mathrm{s}$"},
+    {"id": "clock_slack", "latex": "$b_n$", "meaning": "maximum endpoint rounding allowance", "si_unit": "$\\mathrm{s}$"},
+    {"id": "sample_period", "latex": "$p$", "meaning": "positive periodic observation interval", "si_unit": "$\\mathrm{s}$"},
+    {"id": "epsilon64", "latex": "$\\varepsilon_{64}$", "meaning": "binary64 distance from one to the next greater number", "si_unit": "$1$"},
     {"id": "e_membrane", "latex": "$e_a,e_b$", "meaning": "retained and eliminated engineering strains", "si_unit": "$1$"},
     {"id": "p_membrane", "latex": "$p_b$", "meaning": "transverse eigenstress supplied by each cell source", "si_unit": "$\\mathrm{Pa}$"},
     {"id": "eta_membrane", "latex": "$\\eta$", "meaning": "laboratory-frame Kelvin–Voigt viscosity tensor", "si_unit": "$\\mathrm{Pa\\,s}$"},
@@ -112,6 +196,397 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {"id": "source-fdm-body-handoff", "path": "crates/fullmag-runner/src/fdm/mod.rs", "symbol": "native_face_body_forces", "responsibility": "Recombine the reference face pair for the native full-face binding."},
+    {"id": "source-fdm-body-split", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "build_v22_extension", "responsibility": "Split each interface face into two half volumes with corresponding body forces."},
+    {"id": "source-fdm-body-split-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_set_v22", "responsibility": "Partition the unsplit native face load between the two interface displacements."},
+    {"id": "source-fdm-body-split-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "k_v22_apply_external_and_mask_faces", "responsibility": "Apply the normal body force to both split face displacements in the CUDA residual."},
+    {"id": "source-fdm-body-split-check", "path": "examples/validation/magnetoelastic_uniform_loads.py", "symbol": "check_free_translation", "responsibility": "Compare all cell displacements of the free bilayer with uniform acceleration."},
+    {"id": "source-fdm-load-faces", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs", "symbol": "static_load_potential_j", "responsibility": "Contract the signed stress, free face forces and ghost tractions with their work coordinates."},
+    {"id": "source-fdm-load-lebedev", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs", "symbol": "evaluate_with_load_potential", "responsibility": "Evaluate the work of stress and body force on all four grids."},
+    {"id": "source-fdm-load-charge", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/piezo.rs", "symbol": "solve_for_strain", "responsibility": "Accumulate charge work using the Gauss degrees of freedom."},
+    {"id": "source-fdm-load-hpc", "path": "backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp", "symbol": "cpu_hpc_quasistatic_load_potential_j", "responsibility": "Evaluate signed mechanical and charge loading for the current HPC equilibrium."},
+    {"id": "source-fdm-load-device", "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu", "symbol": "reduce_quasistatic_load_potential", "responsibility": "Reduce force, stress and charge work directly on the GPU."},
+    {"id": "source-fdm-load-scalar", "path": "backends/fdm/api/c_api.cpp", "symbol": "fullmag_fdm_backend_last_quasistatic_load_potential_v1", "responsibility": "Read the matching CUDA trial potential without another device transfer."},
+    {"id": "source-fdm-load-trial", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "quasistatic_objective", "responsibility": "Form the loaded objective separately from stored energy."},
+    {"id": "source-fdm-load-ent", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "quasistatic_cuda_trial_uses_electric_enthalpy_and_separate_charge_work", "responsibility": "Compare the resident subtotal with the measured enthalpy and charge work."},
+    {"id": "source-fdm-load-cpu-test", "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs", "symbol": "coupled_fdm_loaded_relaxation_publishes_initial_and_accepted_fields_on_cpu", "responsibility": "Exercise both CPU line searches when the internal energy rises."},
+    {"id": "source-fdm-static-load-work", "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu", "symbol": "elasto_get_scalars", "responsibility": "Signed static virtual work on CUDA with the same strains and face loads as the residual."},
+    {"id": "source-fdm-loaded-bb", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs", "symbol": "evaluate_resident_bb", "responsibility": "Loaded trial and accepted energies for PG-BB and nonlinear CG, preserving internal energy in the output."},
+    {"id": "source-fdm-loaded-multilayer", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb_resident.rs", "symbol": "evaluate", "responsibility": "One global load potential for multilayer PG-BB."},
+    {"id": "source-fdm-loaded-check", "path": "examples/validation/magnetoelastic_uniform_loads.py", "symbol": "check_loaded_step", "responsibility": "Independent signed potential, initial torque and accepted step with a tilted magnetization."},
+    {"id": "source-fdm-split-verlet-rust", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "step_v22_verlet_substep", "responsibility": "Compose the split-face viscous steps around reference FDM Verlet."},
+    {"id": "source-fdm-split-verlet-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_v22_verlet_substep", "responsibility": "Advance split faces and tangential jumps in the native CPU integrator."},
+    {"id": "source-fdm-split-verlet-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "elasto_v22_verlet_substep_gpu", "responsibility": "Apply the two normal damping steps on the CUDA stream."},
+    {"id": "source-fdm-g13-interface", "path": "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py", "symbol": "run_g13_2", "responsibility": "Check lossless and damped interface dynamics on CPU and GPU."},
+    {"id": "source-fdm-slip-rust", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "update_viscous_edge_slips", "responsibility": "Advance viscous tangential jumps once per drift."},
+    {"id": "source-fdm-slip-gpu", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "k_v22_verlet_viscous_edge_slip", "responsibility": "Include viscous bulk traction in the CUDA edge update."},
+    {"id": "source-fdm-normal-load", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs", "symbol": "AcousticDriveEvaluator", "responsibility": "Compile and evaluate acoustic surface loads on faces and ghost edges."},
+    {
+      "id": "source-fdm-prescribed-clock",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "record_due_outputs_with_extra_fields_and_vortex",
+      "responsibility": "Use the accepted magnetic time when sampling prescribed strain and stress."
+    },
+    {
+      "id": "source-fdm-multi-cpu",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "execute_reference_fdm_multilayer_with_checkpoint",
+      "responsibility": "Schedule the reference multilayer magnetic and mechanical outputs."
+    },
+    {
+      "id": "source-fdm-cpu-stage",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "execute_reference_fdm_with_terminal_context_and_vortex",
+      "responsibility": "Split prescribed-strain steps at forcing events and enforce the accepted clock."
+    },
+    {
+      "id": "source-fdm-bounded-decision",
+      "path": "native/include/fullmag_adaptive_step_decision.hpp",
+      "symbol": "decide",
+      "responsibility": "Validate the bounded RK45 interval against unchanged controller limits."
+    },
+    {
+      "id": "source-fdm-gpu-endpoint",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_step_rk45_stage_end_v1",
+      "responsibility": "Isolate a short physical RK45 endpoint from earlier accepted steps."
+    },
+    {
+      "id": "source-fdm-gpu-policy",
+      "path": "backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh",
+      "symbol": "evaluate_adaptive_error_policy_loop_device",
+      "responsibility": "Keep the error test and proposal bounds for a single physical endpoint."
+    },
+    {
+      "id": "source-fdm-gpu-budget",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "mechanical_batch_limit",
+      "responsibility": "Bound the number of advances before an observation or a terminal transaction."
+    },
+    {
+      "id": "source-fdm-cpu-coupled-split",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "next_coupled_interval",
+      "responsibility": "Clip a coupled interval at the next physical drive boundary."
+    },
+    {
+      "id": "source-fdm-interval-minimum",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "check_mechanical_interval",
+      "responsibility": "Enforce the adaptive lower bound before an internal drive switch."
+    },
+    {
+      "id": "source-fdm-incoming-stage",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "incoming",
+      "responsibility": "Sample a pulse on the approaching side of an endpoint."
+    },
+    {
+      "id": "source-fdm-gpu-adaptive-switch",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_is_mechanical_pulse_edge",
+      "responsibility": "Refresh the outgoing field at an accepted adaptive switch."
+    },
+    {
+      "id": "source-fdm-gpu-adaptive-path",
+      "path": "backends/fdm/include/context.hpp",
+      "symbol": "context_get_adaptive_execution_telemetry_v1",
+      "responsibility": "Distinguish graph launches from host-controlled CUDA steps."
+    },
+    {
+      "id": "source-fdm-cpu-edge-spin",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_regional_pulse_delivers_the_full_spin_rotation",
+      "responsibility": "Check the angular impulse with prescribed strain and a moving lattice."
+    },
+    {
+      "id": "source-fdm-gpu-edge-spin",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_pulse_commits_the_full_rotation_on_cuda",
+      "responsibility": "Check rotation, edge fields and adaptive execution for both CUDA precisions."
+    },
+    {
+      "id": "source-fdm-coupled-drive",
+      "path": "crates/fullmag-engine/src/fdm/shared/problem.rs",
+      "symbol": "add_coupled_direct_torques",
+      "responsibility": "Apply direct torques at the physical stage time with the final spin constraint."
+    },
+    {
+      "id": "source-fdm-cpu-stage-current",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "rk45_step_soa_state_buf_with_endpoint_policy",
+      "responsibility": "Evaluate the current and field with the same Runge-Kutta stage times."
+    },
+    {
+      "id": "source-fdm-cpu-fixed-current",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_prescribed_strain_tracks_the_current_window",
+      "responsibility": "Check the integrated current when the strain is prescribed."
+    },
+    {
+      "id": "source-fdm-cpu-current-spin",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_direct_torques_advance_the_lattice_coupled_spin",
+      "responsibility": "Check signed continuous and gated currents in a coupled CPU step."
+    },
+    {
+      "id": "source-fdm-cpu-switch-test",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "current_limits_do_not_move_a_stage_across_a_nearby_event",
+      "responsibility": "Check time-expression samples on either side of a representable edge."
+    },
+    {
+      "id": "source-fdm-cpu-interior",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "rk45_interior_time",
+      "responsibility": "Select the value inside the RK45 interval when a fractional stage rounds to an edge."
+    },
+    {
+      "id": "source-fdm-cuda-current-edge",
+      "path": "backends/fdm/include/context.hpp",
+      "symbol": "context_slonczewski_time_factor",
+      "responsibility": "Compare current events and stages in the same local CUDA time frame."
+    },
+    {
+      "id": "source-fdm-cuda-current-edge-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_cuda_does_not_apply_current_one_ulp_early",
+      "responsibility": "Compare a step ending at a current switch with the next step."
+    },
+    {
+      "id": "source-fdm-cuda-single-end",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_step_rk45_single_stage_end_v1",
+      "responsibility": "Run one interruptible subminimum RK45 endpoint without changing the configured policy."
+    },
+    {
+      "id": "source-fdm-cuda-bound",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "valid_prescribed_rk45_endpoint",
+      "responsibility": "Validate both CUDA endpoint paths against drive events and controller limits."
+    },
+    {
+      "id": "source-fdm-cuda-scalar-policy",
+      "path": "backends/fdm/gpu/cuda/runtime/reductions_fp64.cu",
+      "symbol": "adaptive_error_policy_kernel",
+      "responsibility": "Pass the one-attempt exception to device decisions and host verification."
+    },
+    {
+      "id": "source-fdm-initial-cache",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_solve_mech_quasistatic_v1",
+      "responsibility": "Invalidate field and derivative caches when solving mechanical equilibrium."
+    },
+    {
+      "id": "source-fdm-mechanical-snapshot",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu",
+      "symbol": "elasto_snapshot_state_to_pre_step",
+      "responsibility": "Keep the completed mechanical backup associated with this step."
+    },
+    {
+      "id": "source-fdm-mechanical-rollback",
+      "path": "backends/fdm/gpu/cuda/runtime/context.cu",
+      "symbol": "context_rollback_pre_step_state",
+      "responsibility": "Restore mechanics and magnetization on failure before refreshing observables."
+    },
+    {
+      "id": "source-fdm-initial-cache-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_cuda_replaces_an_already_observed_initial_field",
+      "responsibility": "Check the initial field for opposite signs of a prescribed shear term."
+    },
+    {
+      "id": "source-fdm-mechanical-rollback-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "coupled_cuda_rolls_back_motion_when_final_statistics_fail",
+      "responsibility": "Reject the tentative step after the mechanical corrector and compare a retry."
+    },
+    {
+      "id": "source-fdm-gpu-incoming",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_uses_mechanical_grid",
+      "responsibility": "Identify fixed mechanical steps that advance the committed grid."
+    },
+    {
+      "id": "source-fdm-gpu-region-host",
+      "path": "backends/fdm/gpu/cuda/runtime/context.cu",
+      "symbol": "evaluate_regional_field_drive_host_multiplier",
+      "responsibility": "Apply pulse limits to host-precomputed regional multipliers."
+    },
+    {
+      "id": "source-fdm-gpu-region-device",
+      "path": "backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh",
+      "symbol": "regional_field_drive_multiplier",
+      "responsibility": "Apply the same limits beyond the precomputed drive capacity."
+    },
+    {
+      "id": "source-fdm-event-target",
+      "path": "crates/fullmag-engine/src/fdm/shared/problem.rs",
+      "symbol": "step_end_time",
+      "responsibility": "Restore the selected edge only for the matching accepted interval."
+    },
+    {
+      "id": "source-fdm-solver-payload",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "native_regional_field_drive_payload",
+      "responsibility": "Project absolute mechanical pulse edges into the native solver clock."
+    },
+    {
+      "id": "source-fdm-solver-event",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "cap_cuda_step_to_drive_event",
+      "responsibility": "Select a clipped CUDA step without reconstructing the absolute time."
+    },
+    {
+      "id": "source-fdm-published-edge",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/mod.rs",
+      "symbol": "canonical_fdm_time",
+      "responsibility": "Restore the absolute clock and selected pulse boundary at publication."
+    },
+    {
+      "id": "source-fdm-pulse-time",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "FieldTime",
+      "responsibility": "Distinguish the two pulse limits at one physical instant."
+    },
+    {
+      "id": "source-fdm-pulse-endpoint",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "endpoint_field_time",
+      "responsibility": "Evaluate incoming derivatives at the left limit in prescribed-strain integration."
+    },
+    {
+      "id": "test-fdm-prescribed-checkpoint",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "accepted_fdm_step_checkpoint_resumes_exactly_after_process_death",
+      "responsibility": "Verify accepted steps and the restored absolute sampling cursor after process loss."
+    },
+    {
+      "id": "source-fdm-cylinder-admission",
+      "path": "crates/fullmag-runner/src/solvers/fdm/interactions/capabilities.rs",
+      "symbol": "supports_prescribed_strain_cylinder",
+      "responsibility": "Admit a certified single-object analytic cylinder on fixed-step reference CPU."
+    },
+    {
+      "id": "source-fdm-cylinder-position",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "build_oersted",
+      "responsibility": "Translate the cylinder axis point to grid-local coordinates in metres."
+    },
+    {
+      "id": "source-fdm-cylinder-pulse",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "mechanical_cylinder_pulse",
+      "responsibility": "Share the two absolute Oersted pulse boundaries across mechanical FDM paths."
+    },
+    {
+      "id": "source-fdm-gpu-stage",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "execute_cuda_fdm_impl",
+      "responsibility": "Check accepted CUDA times against the endpoint and advance sampling from the actual batch time."
+    },
+    {
+      "id": "source-fdm-cuda-sampling",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs",
+      "symbol": "record_cuda_due_outputs",
+      "responsibility": "Sample coupled CUDA fields and scalars on the local solver clock."
+    },
+    {
+      "id": "source-fdm-elastic-cpu",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_pure_elastic_fdm_cpu",
+      "responsibility": "Apply the declared mechanical step on FDM CPU."
+    },
+    {
+      "id": "source-fdm-elastic-gpu",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "execute_pure_elastic_fdm_gpu",
+      "responsibility": "Apply the declared mechanical step on FDM GPU."
+    },
+    {
+      "id": "source-fem-elastic-step",
+      "path": "crates/fullmag-runner/src/dispatch.rs",
+      "symbol": "execute_pure_elastic_native_fem",
+      "responsibility": "Use the same clipping rule for pure elastic native FEM."
+    },
+    {
+      "id": "source-fdm-wave-times",
+      "path": "examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py",
+      "symbol": "load_periodic_frames",
+      "responsibility": "Check the actual periodic sample grid for G3 wave measurements."
+    },
+    {
+      "id": "source-fdm-result-time",
+      "path": "examples/validation/_mechanical_run_evidence.py",
+      "symbol": "require_single_coupled_step",
+      "responsibility": "Check the accepted index and the times of the final scalar row and field frame."
+    },
+    {
+      "id": "source-fdm-grid",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "MechanicalGrid",
+      "responsibility": "Anchor regular mechanical steps at the start of each fixed segment."
+    },
+    {
+      "id": "source-fdm-cuda-grid",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_step_end_time",
+      "responsibility": "Align fixed mechanical RHS evaluations and FSAL identity on CUDA."
+    },
+    {
+      "id": "source-fdm-clock",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "next_elastic_step",
+      "responsibility": "Clip a mechanical trial to the remaining stage duration and bound endpoint rounding."
+    },
+    {
+      "id": "source-fdm-accepted-time",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "accepted_mechanical_time",
+      "responsibility": "Check solver advancement before rounding an accepted endpoint."
+    },
+    {
+      "id": "source-fdm-deadline",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "elastic_due_through",
+      "responsibility": "Bound sampling tolerance by the period and current clock scale."
+    },
+    {
+      "id": "source-fdm-coupled",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_coupled_single_grid_fdm_cpu",
+      "responsibility": "Advance coupled reference FDM CPU from accepted steps."
+    },
+    {
+      "id": "source-fdm-hpc-single",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_single_grid",
+      "responsibility": "Advance coupled native CPU single-grid states."
+    },
+    {
+      "id": "source-fdm-hpc-multi",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_multilayer",
+      "responsibility": "Advance coupled native CPU multilayer states."
+    },
+    {
+      "id": "source-fdm-stage-duration",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_run",
+      "responsibility": "Author the run duration in seconds."
+    },
+    {
+      "id": "source-fdm-solver-step",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyBuilder",
+      "responsibility": "StudyBuilder.solver selects fixed or adaptive dynamics."
+    },
+    {
+      "id": "source-fdm-g1",
+      "path": "examples/validation/magnetoelastic_g1_variational_fd.py",
+      "symbol": "_run_quasistatic_state",
+      "responsibility": "Check the one-step coupled trajectory before evaluating energy derivatives."
+    },
     {
       "id": "source-fdm-membrane-admission",
       "path": "crates/fullmag-ir/src/fdm_plane_stress.rs",
@@ -349,6 +824,29 @@
   ],
   "public_api": {
     "parameters": [
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_n", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "normal viscous traction per unit jump in normal velocity", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_n_pa_s_per_m"},
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_t1", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "viscous shear traction per unit jump rate in tangent 1", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_t1_pa_s_per_m"},
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_t2", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "viscous shear traction per unit jump rate in tangent 2", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_t2_pa_s_per_m"},
+      {
+        "python": "study.solver.fix_dt",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "positive finite value for fixed stepping",
+        "meaning": "proposed magnetic macro step",
+        "backend_support": "FDM CPU/GPU",
+        "problem_ir": "study.dynamics.fixed_timestep"
+      },
+      {
+        "python": "study.stages.add_run.until",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "positive finite duration",
+        "meaning": "duration from the stage start",
+        "backend_support": "FDM CPU/GPU",
+        "problem_ir": "stage duration passed separately to the direct runner"
+      },
       {
         "python": "study.stages.add_run.mechanics",
         "type": "str",

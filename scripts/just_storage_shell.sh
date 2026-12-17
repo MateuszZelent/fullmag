@@ -801,7 +801,7 @@ case "${recipe}" in
     exec "${python_cmd}" -B "${script_dir}/fullmag_console.py" "${fullmag_console_args[@]}"
     ;;
   *"scripts/docker_dev.py"*)
-    docker_dev_preowner_probe_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-preowner-probe-volume --attempt '([0-9a-f]{32})' --resume-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --image-id '(sha256:[0-9a-f]{64})' --port '([0-9]{4,5})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    docker_dev_preowner_probe_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-preowner-probe-volume --attempt '([0-9a-f]{32})' --(resume|iteration)-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --image-id '(sha256:[0-9a-f]{64})' --port '([0-9]{4,5})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_build_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" build --gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?[[:space:]]*$"
     docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?[[:space:]]*$"
     docker_dev_codegen_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" codegen-openapi( --source-root '([^']+)')?[[:space:]]*$"
@@ -834,10 +834,10 @@ case "${recipe}" in
     docker_dev_args=(--repo-root "${repo_root}")
     if [[ "${recipe}" =~ ${docker_dev_preowner_probe_pattern} ]]; then
       docker_dev_args+=(stop-preowner-probe-volume --attempt "${BASH_REMATCH[1]}"
-        --resume-attempt "${BASH_REMATCH[2]}" --config-sha256 "${BASH_REMATCH[3]}"
-        --source-root "${BASH_REMATCH[4]}" --image-id "${BASH_REMATCH[5]}" --port "${BASH_REMATCH[6]}")
-      if [[ -n "${BASH_REMATCH[7]:-}" ]]; then
-        docker_dev_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[8]}")
+        "--${BASH_REMATCH[2]}-attempt" "${BASH_REMATCH[3]}" --config-sha256 "${BASH_REMATCH[4]}"
+        --source-root "${BASH_REMATCH[5]}" --image-id "${BASH_REMATCH[6]}" --port "${BASH_REMATCH[7]}")
+      if [[ -n "${BASH_REMATCH[8]:-}" ]]; then
+        docker_dev_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[9]}")
       fi
     elif [[ "${recipe}" =~ ${docker_dev_offline_reconcile_pattern} ]]; then
       docker_dev_args+=(reconcile-offline-volume --source-root "${BASH_REMATCH[1]}"

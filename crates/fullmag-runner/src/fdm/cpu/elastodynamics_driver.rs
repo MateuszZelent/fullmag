@@ -21,6 +21,7 @@ use fullmag_ir::{
 };
 
 use crate::artifact_pipeline::ArtifactRecorder;
+use crate::schedules::{mechanical_stage_end, reduced_mechanical_step, FieldScheduleClock};
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, resolve_stage_completion,
     RelaxationCompletionMetrics, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
@@ -439,10 +440,6 @@ fn collect_simple_field_schedules(outputs: &[OutputIR], start_time_s: f64) -> Ve
     schedules
 }
 
-fn is_due(time: f64, next_time: f64) -> bool {
-    crate::schedules::mechanical_due_through(time) >= next_time
-}
-
 fn periodic_axes_from_plan(plan: &FdmPlanIR) -> [bool; 3] {
     match plan.periodicity.as_ref() {
         Some(pbc) => [
@@ -492,7 +489,7 @@ fn eval_coupled_fields_and_energies(
     mech_state: &mut StaggeredMechanicalState,
     mapping: &SingleGridMagneticMapping,
     m: &[Vector3],
-    t_s: f64,
+    field_time: impl Into<fullmag_engine::fdm::FieldTime>,
 ) -> Result<
     (
         fullmag_engine::EffectiveFieldObservables,
@@ -501,7 +498,9 @@ fn eval_coupled_fields_and_energies(
     ),
     RunError,
 > {
-    let mut obs = problem.observe_vectors_with_workspace(m, ws, t_s);
+    let field_time = field_time.into();
+    let t_s = field_time.seconds;
+    let mut obs = problem.observe_vectors_with_workspace(m, ws, field_time);
     let mut m_mech = Vec::new();
     mapping.map_aos_to_mech(&mech_engine.grid, m, &mut m_mech);
     let mut h_mel_mech = Vec::new();
@@ -612,8 +611,17 @@ fn compute_coupled_llg_rhs(
     m: &[Vector3],
     h_eff: &[Vector3],
     pure_damping: bool,
-) -> (Vec<Vector3>, f64) {
+    field_time: fullmag_engine::fdm::FieldTime,
+) -> Result<(Vec<Vector3>, f64), RunError> {
     let (mut rhs, mut max_rhs) = compute_llg_rhs_from_heff(problem, m, h_eff, pure_damping);
+    if !pure_damping {
+        if let Some(max) = problem
+            .add_coupled_direct_torques(m, field_time, &mut rhs)
+            .map_err(|e| RunError { message: e.to_string() })?
+        {
+            max_rhs = max;
+        }
+    }
     if !is_quasistatic && !pure_damping && mech_engine.has_any_barnett() {
         mech_engine.add_barnett_direct_torque_mag(
             mech_state,
@@ -637,7 +645,7 @@ fn compute_coupled_llg_rhs(
             max_rhs = max_rhs.max((dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt());
         }
     }
-    (rhs, max_rhs)
+    Ok((rhs, max_rhs))
 }
 
 fn normalize_active_spins(problem: &ExchangeLlgProblem, m: &mut [Vector3]) {
@@ -868,12 +876,65 @@ fn record_coupled_field_snapshots(
     Ok(())
 }
 
+/// Publish an equilibrated initial or accepted state. Physical time is fixed
+/// here. Only the step schedules can request samples between the endpoints.
+pub(crate) fn record_relaxation_state<'a>(
+    control: &fullmag_ir::RelaxationControlIR,
+    window: &mut RelaxationEnergyPlateauWindow,
+    artifacts: &mut ArtifactRecorder,
+    steps: &mut Vec<StepStats>,
+    stats: StepStats,
+    objective_j: f64,
+    regular_fields: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<String>, Option<StageCompletionIR>), RunError> {
+    let step = stats.step;
+    let torque = stats.max_torque_Apm;
+    if !objective_j.is_finite() || !torque.is_finite() {
+        return Err(RunError {
+            message: "nonfinite FDM relaxation potential or torque".into(),
+        });
+    }
+    let plateau = if step == 0 {
+        None
+    } else {
+        window.record(objective_j)
+    };
+    let converged = crate::relaxation::relaxation_stop_criteria_satisfied(control, plateau, torque);
+    let terminal = converged || step >= control.max_steps().unwrap_or(5_000);
+    let completion = terminal.then(|| {
+        resolve_stage_completion(
+            RunStatus::Completed,
+            Some(control),
+            RelaxationCompletionMetrics {
+                max_torque_apm: Some(torque),
+                torque_confirmed: converged,
+                accepted_energy_plateau_range_j: plateau,
+                steps: step,
+                relaxation_time_s: None,
+                numerical_stagnation: false,
+            },
+        )
+    });
+    let mut names = artifacts.due_accepted_step_fields(step, terminal);
+    if step == 0 || terminal {
+        for name in regular_fields {
+            if !names.iter().any(|entry| entry == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    artifacts.record_scalar(&stats)?;
+    steps.push(stats);
+    Ok((names, completion))
+}
+
 /// Execute a single-grid FDM CPU run with active bidirectional `FdmElastodynamicsPlanIR`
 /// (`Quasistatic`, `VerletSubcycled`, `ImexZHevi`, or `ImplicitHht`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     plan: &FdmPlanIR,
     elasto_plan: &FdmElastodynamicsPlanIR,
+    drive_events: &crate::time_events::TimeEventSchedule,
     problem: ExchangeLlgProblem,
     mut state: ExchangeLlgState,
     until_seconds: f64,
@@ -913,14 +974,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time);
-    artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+    artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics(start_time))?;
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
+    let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
     let mut last_dt = 0.0_f64;
     let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
 
-    // Mandatory initial quasistatic equilibrium solve at t = start_time when mode == Quasistatic!
-    if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+    // Direct minimization solves the initial equilibrium in its first evaluation.
+    if !is_direct_minimization && elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
         let mut m_mech = Vec::new();
         mapping.map_aos_to_mech(&mech_engine.grid, &m, &mut m_mech);
         mech_engine
@@ -933,11 +995,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let completion: StageCompletionIR;
 
     if is_direct_minimization {
-        // Coupled Quasistatic Barzilai-Borwein / Nonlinear CG minimizing
-        // E_red(m) = E_mag(m) + U_el(u*(m)) + U_mel(m, u*(m)) via Danskin's theorem!
+        // Minimize the equilibrated potential (internal energy minus external
+        // work). The conjugate magnetic gradient uses the equilibrated strain.
         let control = plan.relaxation.as_ref().expect("checked direct minimization");
-        let max_steps = control.max_steps().unwrap_or(5_000);
-        let torque_threshold = control.torque_tolerance_apm().unwrap_or(1.0e-3);
         let wall_start = Instant::now();
 
         let eval_red = |m_eval: &[Vector3],
@@ -953,14 +1013,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 })?;
             let (obs, _, mech_e) =
                 eval_coupled_fields_and_energies(&problem, ws_in, eng, mst, &mapping, m_eval, start_time)?;
-            let e_red = obs.total_energy_joules
-                + if elasto_plan.has_piezoelectricity {
-                    mech_e.h_piezo
-                } else {
-                    mech_e.e_el
-                }
-                + mech_e.e_mel;
-            let h_eff = obs.effective_field.clone();
+            let e_red = super::quasistatic_objective::reduced_quasistatic_energy(
+                obs.total_energy_joules,
+                mech_e,
+                elasto_plan.has_piezoelectricity,
+                eng.scratch.static_load_potential_j,
+            );
+                        let h_eff = obs.effective_field.clone();
             Ok((e_red, h_eff, obs, mech_e))
         };
 
@@ -991,9 +1050,47 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         // Initial descent direction d_0 = -g_0 (for both PG-BB and Riemannian Polak-Ribiere+ NCG).
         let mut d_cur: Vec<Vector3> = g_cur.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
         let mut step_size = 1.0 / (obs_cur.max_effective_field_amplitude.max(1.0));
-        let mut converged = obs_cur.max_torque_Apm <= torque_threshold;
+        let mut energy_window = RelaxationEnergyPlateauWindow::default();
+        loop {
+            let stats = build_coupled_step_stats(
+                step_count,
+                state.time_seconds,
+                0.0,
+                wall_start.elapsed().as_nanos() as u64,
+                &problem,
+                &m,
+                &obs_cur,
+                mech_cur,
+                elasto_plan.has_piezoelectricity,
+                0.0,
+            );
+            let (due, end) = record_relaxation_state(
+                control,
+                &mut energy_window,
+                &mut artifacts,
+                &mut steps,
+                stats,
+                e_cur,
+                field_schedules.iter().map(|s| s.name.as_str()),
+            )?;
+            record_coupled_field_snapshots(
+                &due,
+                &problem,
+                &mut ws,
+                &mut mech_engine,
+                &mech_state,
+                &mapping,
+                &m,
+                step_count,
+                state.time_seconds,
+                0.0,
+                &mut artifacts,
+            )?;
+            if let Some(done) = end {
+                completion = done;
+                break;
+            }
 
-        while !converged && step_count < max_steps {
             let mut accepted = false;
             let mut alpha = step_size;
             let mut m_trial = vec![[0.0; 3]; m.len()];
@@ -1019,9 +1116,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     })
                     .sum();
             }
-            if dir_deriv.abs() <= 1.0e-300 {
-                converged = true;
-                break;
+            if !dir_deriv.is_finite() || dir_deriv >= -1.0e-300 {
+                return Err(RunError {
+                    message: format!(
+                        "coupled FDM relaxation has no descent direction at step {step_count} before meeting its stop criteria"
+                    ),
+                });
             }
             for _bt in 0..25 {
                 for i in 0..m.len() {
@@ -1044,7 +1144,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 let mut trial_mech = mech_state.clone();
                 let (e_trial, h_trial, obs_trial, mech_trial) =
                     eval_red(&m_trial, &mut ws, &mut mech_engine, &mut trial_mech)?;
-                if e_trial <= e_cur + 1.0e-4 * alpha * dir_deriv + 1.0e-14 * e_cur.abs().max(1.0e-30) {
+                if super::quasistatic_objective::armijo_accepts(e_cur, e_trial, alpha, dir_deriv) {
                     let g_trial = tangent_grad(&m_trial, &h_trial);
                     // Update step size & next search direction according to algorithm:
                     if use_nonlinear_cg {
@@ -1115,63 +1215,24 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 }
                 alpha *= 0.5;
             }
-            if !accepted || obs_cur.max_torque_Apm <= torque_threshold {
-                converged = obs_cur.max_torque_Apm <= torque_threshold;
-                break;
+            if !accepted {
+                return Err(RunError {
+                    message: format!(
+                        "coupled FDM {:?} failed Armijo line search after 25 trials at step {step_count}, potential {e_cur:e} J",
+                        control.algorithm
+                    ),
+                });
             }
         }
 
         state.set_magnetization(m.clone()).map_err(|e| RunError {
             message: format!("updating relaxed magnetization: {e}"),
         })?;
-        let wall_ns = wall_start.elapsed().as_nanos() as u64;
         last_piezo_scalars = (
             mech_cur.e_elec,
             mech_cur.h_piezo,
             mech_cur.gauss_residual_norm,
             mech_cur.max_abs_phi_e_v,
-        );
-        let final_stats = build_coupled_step_stats(
-            step_count,
-            state.time_seconds,
-            0.0,
-            wall_ns,
-            &problem,
-            &m,
-            &obs_cur,
-            mech_cur,
-            elasto_plan.has_piezoelectricity,
-            0.0,
-        );
-        artifacts.record_scalar(&final_stats)?;
-        steps.push(final_stats);
-
-        let all_requested: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
-        record_coupled_field_snapshots(
-            &all_requested,
-            &problem,
-            &mut ws,
-            &mut mech_engine,
-            &mech_state,
-            &mapping,
-            &m,
-            step_count,
-            state.time_seconds,
-            0.0,
-            &mut artifacts,
-        )?;
-
-        completion = resolve_stage_completion(
-            RunStatus::Completed,
-            plan.relaxation.as_ref(),
-            RelaxationCompletionMetrics {
-                max_torque_apm: Some(obs_cur.max_torque_Apm),
-                torque_confirmed: converged,
-                accepted_energy_plateau_range_j: None,
-                steps: step_count,
-                relaxation_time_s: None,
-                numerical_stagnation: false,
-            },
         );
     } else {
         // Time-domain coupled execution (Heun, RK4, RK23, RK45/DP45+Hermite, ABM3)
@@ -1188,7 +1249,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             });
         }
         let mut dt = timestep_policy.initial_dt();
-        let target_end_time = start_time + until_seconds;
+        let target_end_time = mechanical_stage_end(start_time, until_seconds, plan.relaxation.is_some())?;
 
         let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         // Initial observation at step 0
@@ -1210,7 +1271,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &init_obs.effective_field,
             pure_damping_relax,
-        );
+            state.time_seconds.into(),
+        )?;
         last_piezo_scalars = (
             init_mech.e_elec,
             init_mech.h_piezo,
@@ -1234,12 +1296,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
 
         let mut init_due = Vec::new();
         for sched in &mut field_schedules {
-            if is_due(state.time_seconds, sched.next_time) {
+            if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, state.time_seconds,
+            ) {
                 init_due.push(sched.name.clone());
                 sched.last_sampled_step = Some(0);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = state.time_seconds + sched.every_seconds;
-                }
             }
         }
         record_coupled_field_snapshots(
@@ -1264,13 +1325,10 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut dm_dt_mech = Vec::new();
         let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-        while state.time_seconds + 1.0e-18 < target_end_time {
+        while let Some((mut dt_step, mut next_time, boundary)) =
+            drive_events.next_coupled_interval(plan, state.time_seconds, target_end_time, dt)?
+        {
             let wall_start = Instant::now();
-            let remaining = target_end_time - state.time_seconds;
-            let mut dt_step = dt.min(remaining);
-            if dt_step <= 0.0 {
-                break;
-            }
             let t0 = state.time_seconds;
             let mut step_rejected_attempts = 0u32;
             let mut step_rhs_evals = 0u32;
@@ -1298,7 +1356,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m,
                         &obs0.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::outgoing(t0),
+                    )?;
                     let mut m_pred = m.clone();
                     for i in 0..m.len() {
                         m_pred[i][0] += dt_step * k1[i][0];
@@ -1340,7 +1399,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &mut mech_state,
                         &mapping,
                         &m_pred,
-                        t0 + dt_step,
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
                     )?;
                     let (k2, _) = compute_coupled_llg_rhs(
                         &problem,
@@ -1351,7 +1410,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m_pred,
                         &obs1.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
+                    )?;
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
                         m_next[i][0] += 0.5 * dt_step * (k1[i][0] + k2[i][0]);
@@ -1436,7 +1496,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m,
                         &obs1.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::outgoing(t0),
+                    )?;
                     let mut m2 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1486,7 +1547,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m2,
                         &obs2.effective_field,
                         pure_damping_relax,
-                    );
+                        (t0 + 0.5 * dt_step).into(),
+                    )?;
                     let mut m3 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1512,7 +1574,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m3,
                         &obs3.effective_field,
                         pure_damping_relax,
-                    );
+                        (t0 + 0.5 * dt_step).into(),
+                    )?;
                     let mut m4 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1551,7 +1614,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &mut mech_work,
                         &mapping,
                         &m4,
-                        t0 + dt_step,
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
                     )?;
                     let (k4, _) = compute_coupled_llg_rhs(
                         &problem,
@@ -1562,7 +1625,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m4,
                         &obs4.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
+                    )?;
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1626,7 +1690,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
 
                     let mut dt_try = dt_step;
                     let mut accepted_step = false;
-                    for attempt in 0..max_retries {
+                    for _ in 0..max_retries {
                         let cfg = match adaptive_opt {
                             Some(ad) => CoupledMultirateStepConfig {
                                 atol_m: ad.atol.max(1.0e-15),
@@ -1652,8 +1716,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                       t_eval: f64,
                                       dm_out: &mut [[f64; 3]]|
                          -> Result<(), EngineError> {
+                            let field_time = crate::time_events::coupled_trial_field_time(
+                                t_eval, t0, dt_try, next_time,
+                            );
                             let (obs_s, _, _) = eval_coupled_fields_and_energies(
-                                &problem, &mut ws, eng, st, &mapping, m_in, t_eval,
+                                &problem, &mut ws, eng, st, &mapping, m_in, field_time,
                             )
                             .map_err(|e| EngineError::new(e.message))?;
                             let (rhs_v, _) = compute_coupled_llg_rhs(
@@ -1665,7 +1732,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 m_in,
                                 &obs_s.effective_field,
                                 pure_damping_relax,
-                            );
+                                field_time,
+                            )
+                            .map_err(|e| EngineError::new(e.message))?;
                             dm_out.copy_from_slice(&rhs_v);
                             Ok(())
                         };
@@ -1728,9 +1797,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 };
                                 let dt_next = (dt_try * fac).clamp(ad.dt_min, dt_max);
                                 step_dt_suggested = Some(dt_next);
-                                if dt_try + 1.0e-18 < remaining {
-                                    dt = dt_next;
-                                }
+                                dt = dt_next;
                             }
                             accepted_step = true;
                             break;
@@ -1754,15 +1821,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                             shrink.min(0.5)
                         };
                         let next_try = (dt_try * fac).max(ad.dt_min);
-                        if (next_try - dt_try).abs() <= 1.0e-15 * dt_try && attempt + 1 >= max_retries {
-                            return Err(RunError {
-                                message: format!(
-                                    "coupled adaptive {:?} rejected at dt_min={:.3e} (eta_m={:.3e}, eta_u={:.3e})",
-                                    integrator, ad.dt_min, outcome.eta_m, outcome.eta_u
-                                ),
-                            });
-                        }
-                        dt_try = next_try;
+                        (dt_try, next_time) = reduced_mechanical_step(t0, dt_try, next_try)?;
                     }
                     if !accepted_step {
                         return Err(RunError {
@@ -1775,7 +1834,15 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 }
             }
 
-            state.time_seconds = t0 + dt_step;
+            state.time_seconds = if plan.adaptive_timestep.is_none() {
+                mechanical_grid.advance(t0, dt_step, next_time, boundary)
+            } else {
+                next_time
+            };
+            if state.time_seconds == boundary {
+                // The next k1 must see the outgoing pulse, even for equal steps.
+                fsal_k1 = None;
+            }
             state.set_magnetization(m.clone()).map_err(|e| RunError {
                 message: format!("updating magnetization at step {step_count}: {e}"),
             })?;
@@ -1801,7 +1868,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &m,
                 &obs.effective_field,
                 pure_damping_relax,
-            );
+                state.time_seconds.into(),
+            )?;
             last_piezo_scalars = (
                 mech_e.e_elec,
                 mech_e.h_piezo,
@@ -1831,14 +1899,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             // Non-mutating due field snapshots (P0.1 save-list invariant!)
             let mut due_names = Vec::new();
             for sched in &mut field_schedules {
-                if is_due(state.time_seconds, sched.next_time) {
+                if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, state.time_seconds,
+                ) {
                     due_names.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(state.time_seconds) {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    }
                 }
             }
             record_coupled_field_snapshots(
@@ -1878,9 +1943,6 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             };
             if stop_for_relax {
                 break;
-            }
-            if dt <= 0.0 {
-                dt = dt_step;
             }
         }
 
@@ -1974,7 +2036,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, FieldScheduleClock::Mechanics(start_time_s))?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -2079,7 +2141,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             &mut artifacts,
         )?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let default_dt = match elasto_plan.mode {
             FdmMechanicalModeIR::ImexZHevi => elasto_plan.dt_imex_z_cfl_s,
             _ => elasto_plan.dt_explicit_cfl_s,
@@ -2087,8 +2149,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let dt_nominal = plan
             .fixed_timestep
             .or(elasto_plan.mechanical_dt)
-            .unwrap_or(default_dt)
-            .max(1e-21);
+            .unwrap_or(default_dt);
 
         let stats0 = build_elastic_stats(
             0,
@@ -2104,15 +2165,12 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if is_due(start_time_s, sched.next_time) {
+            if FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_step = Some(0);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_mech_only(
@@ -2127,6 +2185,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
@@ -2136,7 +2195,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
                 .map_err(|e| RunError {
                     message: format!("FDM CPU elastic_only step failed at t={t:.3e}: {e}"),
                 })?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -2154,18 +2213,12 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_step = Some(step_count);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_mech_only(
