@@ -31,6 +31,109 @@ export function canAttachRunner(runner: RunnerLifecycle): boolean {
     !["releasing", "draining", "held_before_submit", "submission_unknown"].includes(runner.state);
 }
 
+export type RunnerSolver = "fdm" | "fem";
+export type RunnerPrecision = "single" | "double";
+export type RunnerDevice = "cpu" | "gpu";
+
+export interface RunnerSolverCapability {
+  readonly solver: RunnerSolver;
+  readonly precision: RunnerPrecision;
+  readonly label: string;
+}
+
+export interface RunnerDeviceCapabilities {
+  readonly device: RunnerDevice;
+  readonly label: "CPU" | "GPU";
+  readonly capabilities: readonly RunnerSolverCapability[];
+}
+
+const RUNNER_SOLVERS = new Set<RunnerSolver>(["fdm", "fem"]);
+const RUNNER_PRECISIONS = new Set<RunnerPrecision>(["single", "double"]);
+
+export function primaryRunnerDevice(partition: string): RunnerDevice | null {
+  if (partition === "proxima") return "gpu";
+  if (partition === "standard" || partition === "proxima-cpu") return "cpu";
+  return null;
+}
+
+/**
+ * Protocol 2 keeps the legacy solver:precision entries. They describe the
+ * allocation's primary device. Explicit CPU entries are the only extension
+ * that can add CPU work to a GPU allocation.
+ */
+export function runnerDeviceCapabilities(
+  lanes: readonly string[],
+  partition: string,
+): readonly RunnerDeviceCapabilities[] {
+  const primary = primaryRunnerDevice(partition);
+  const supported = new Map<RunnerDevice, Map<string, RunnerSolverCapability>>();
+
+  for (const lane of lanes) {
+    if (typeof lane !== "string") continue;
+    const parts = lane.split(":");
+    let device: RunnerDevice | null = null;
+    let solver: string | undefined;
+    let precision: string | undefined;
+    if (parts.length === 2) {
+      [solver, precision] = parts;
+      device = primary;
+    } else if (parts.length === 3 && parts[0] === "cpu" && parts[2] === "double" && partition === "proxima") {
+      [, solver, precision] = parts;
+      device = "cpu";
+    }
+    if (
+      !device || !solver || !precision ||
+      !RUNNER_SOLVERS.has(solver as RunnerSolver) ||
+      !RUNNER_PRECISIONS.has(precision as RunnerPrecision)
+    ) continue;
+
+    const key = `${solver}:${precision}`;
+    let deviceCapabilities = supported.get(device);
+    if (!deviceCapabilities) {
+      deviceCapabilities = new Map();
+      supported.set(device, deviceCapabilities);
+    }
+    deviceCapabilities.set(key, {
+      solver: solver as RunnerSolver,
+      precision: precision as RunnerPrecision,
+      label: `${solver.toUpperCase()} · ${precision === "single" ? "Single" : "Double"}`,
+    });
+  }
+
+  return (["cpu", "gpu"] as const).flatMap((device) => {
+    const capabilities = supported.get(device);
+    if (!capabilities?.size) return [];
+    return [{
+      device,
+      label: device.toUpperCase() as "CPU" | "GPU",
+      capabilities: [...capabilities.values()].sort((left, right) =>
+        left.solver.localeCompare(right.solver) || left.precision.localeCompare(right.precision)),
+    }];
+  });
+}
+
+export function runnerSupportsCapability(
+  lanes: readonly string[],
+  partition: string,
+  device: RunnerDevice,
+  solver: string,
+  precision: string,
+): boolean {
+  if (!RUNNER_SOLVERS.has(solver as RunnerSolver) || !RUNNER_PRECISIONS.has(precision as RunnerPrecision)) {
+    return false;
+  }
+  return runnerDeviceCapabilities(lanes, partition)
+    .find((group) => group.device === device)
+    ?.capabilities.some((capability) => capability.solver === solver && capability.precision === precision) ?? false;
+}
+
+export function describeRunnerPartition(partition: string): string {
+  if (partition === "proxima") return "Proxima · CPU + H100";
+  if (partition === "proxima-cpu") return "CPU · Proxima";
+  if (partition === "standard") return "CPU · Standard";
+  return "Device not reported";
+}
+
 /** Durable, account-scoped retry data. This intentionally contains no credential. */
 export interface PendingRunnerReservation {
   readonly saved_at_ms: number;

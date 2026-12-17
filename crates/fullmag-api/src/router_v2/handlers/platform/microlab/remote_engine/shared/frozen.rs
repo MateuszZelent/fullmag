@@ -223,23 +223,45 @@ impl Segment {
         sha256_hex(self.scene.to_string().as_bytes())
     }
 
-    pub(super) fn validate(&self, binding: &Binding, revision: u64) -> Result<(), ApiError> {
+    pub(super) fn resolved_device(&self, binding: &Binding) -> Result<String, ApiError> {
         let method = self.execution["method"].as_str().ok_or_else(linear)?;
         let precision = self.execution["precision"].as_str().ok_or_else(linear)?;
         let requested = self.execution["device"].as_str().ok_or_else(linear)?;
+        if !matches!(binding.device.as_str(), "cpu" | "gpu") {
+            return Err(linear());
+        }
+        let resolved = match requested {
+            "auto" => binding.device.as_str(),
+            "cpu" => "cpu",
+            "gpu" => "gpu",
+            _ => return Err(linear()),
+        };
+        let lane = if resolved == binding.device {
+            format!("{method}:{precision}")
+        } else if binding.device == "gpu"
+            && resolved == "cpu"
+            && precision == "double"
+            && matches!(method, "fdm" | "fem")
+        {
+            format!("cpu:{method}:double")
+        } else {
+            return Err(invalid(format!(
+                "The selected image is not qualified for {method} {precision} on {resolved}."
+            )));
+        };
+        if !binding.lanes.iter().any(|qualified| qualified == &lane) {
+            return Err(invalid(format!(
+                "The selected image is not qualified for {method} {precision} on {resolved}."
+            )));
+        }
+        Ok(resolved.to_owned())
+    }
+
+    pub(super) fn validate(&self, binding: &Binding, revision: u64) -> Result<(), ApiError> {
         if self.scene["revision"] != revision || self.scene["version"] != "scene.v2" {
             return Err(linear());
         }
-        if requested != "auto" && requested != binding.device {
-            return Err(invalid(format!("This study requests {requested}. Choose a matching runner or update the study’s device.")));
-        }
-        if !binding.lanes.contains(&format!("{method}:{precision}")) {
-            return Err(invalid(format!(
-                "The selected image is not qualified for {method} {precision} on {}.",
-                binding.device
-            )));
-        }
-        Ok(())
+        self.resolved_device(binding).map(|_| ())
     }
 }
 
@@ -275,6 +297,110 @@ mod tests {
             .validate(&binding, 4)
             .is_err());
     }
+    fn binding(device: &str, lanes: &[&str]) -> Binding {
+        Binding {
+            runner_id: Uuid::new_v4(),
+            client_instance_id: Uuid::new_v4(),
+            session_id: "A".into(),
+            binding_id: Uuid::new_v4(),
+            task_id: 3,
+            lanes: lanes.iter().map(|lane| (*lane).to_owned()).collect(),
+            device: device.into(),
+            sif_sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn resolves_each_job_from_intent_and_qualified_primary_or_cpu_extension_lane() {
+        let gpu = binding(
+            "gpu",
+            &["fdm:double", "fem:single", "cpu:fdm:double", "future:lane"],
+        );
+        let auto_fdm = Segment::new(scene(), "s").unwrap();
+        assert_eq!(auto_fdm.resolved_device(&gpu).unwrap(), "gpu");
+        assert!(auto_fdm
+            .resolved_device(&binding("gpu", &["cpu:fdm:double"]))
+            .is_err());
+
+        let mut cpu_scene = scene();
+        cpu_scene["study"]["requested_device"] = json!("cpu");
+        let cpu_fdm = Segment::new(cpu_scene.clone(), "s").unwrap();
+        assert_eq!(cpu_fdm.resolved_device(&gpu).unwrap(), "cpu");
+        assert_ne!(auto_fdm.digest(), cpu_fdm.digest());
+        let gpu_without_cpu_extension = binding("gpu", &["fdm:double"]);
+        assert!(cpu_fdm.resolved_device(&gpu_without_cpu_extension).is_err());
+
+        let mut cpu_single_scene = scene();
+        cpu_single_scene["study"]["requested_device"] = json!("cpu");
+        cpu_single_scene["study"]["requested_precision"] = json!("single");
+        let cpu_single = Segment::new(cpu_single_scene, "s").unwrap();
+        assert!(cpu_single
+            .resolved_device(&binding("gpu", &["fdm:single", "cpu:fdm:single"]))
+            .is_err());
+
+        cpu_scene["study"]["requested_backend"] = json!("fem");
+        let cpu_fem = Segment::new(cpu_scene, "s").unwrap();
+        let gpu_with_cpu_fem = binding("gpu", &["fem:double", "cpu:fem:double"]);
+        assert_eq!(cpu_fem.resolved_device(&gpu_with_cpu_fem).unwrap(), "cpu");
+
+        let mut fem_single_scene = scene();
+        fem_single_scene["study"]["requested_backend"] = json!("fem");
+        fem_single_scene["study"]["requested_precision"] = json!("single");
+        let fem_single = Segment::new(fem_single_scene, "s").unwrap();
+        assert_eq!(fem_single.resolved_device(&gpu).unwrap(), "gpu");
+
+        let cpu = binding("cpu", &["fdm:double", "future:lane"]);
+        assert_eq!(auto_fdm.resolved_device(&cpu).unwrap(), "cpu");
+        let mut forced_gpu_scene = scene();
+        forced_gpu_scene["study"]["requested_device"] = json!("gpu");
+        let forced_gpu = Segment::new(forced_gpu_scene, "s").unwrap();
+        assert!(forced_gpu.resolved_device(&cpu).is_err());
+        assert!(Segment::new(scene(), "s")
+            .unwrap()
+            .resolved_device(&binding("cpu", &["future:fdm:double"]))
+            .is_err());
+        assert!(Segment::new(scene(), "s")
+            .unwrap()
+            .resolved_device(&binding("unknown", &["fdm:double"]))
+            .is_err());
+    }
+
+    #[test]
+    fn preserves_safe_fem_mesh_identity_and_rejects_unsafe_paths() {
+        let mut fem_scene = scene();
+        fem_scene["study"]["requested_backend"] = json!("fem");
+        fem_scene["study"]["fem_domain_mesh"] = json!({
+            "source": "assets/domain.fullmag-mesh",
+            "sha256": "a".repeat(64),
+            "build_requested": false
+        });
+        let segment = Segment::new(fem_scene.clone(), "s").unwrap();
+        assert_eq!(segment.execution["method"], "fem");
+        assert_eq!(
+            segment.scene["study"]["fem_domain_mesh"]["source"],
+            "assets/domain.fullmag-mesh"
+        );
+        assert_eq!(
+            segment.scene["study"]["fem_domain_mesh"]["sha256"],
+            json!("a".repeat(64))
+        );
+        let mut changed_mesh = fem_scene.clone();
+        changed_mesh["study"]["fem_domain_mesh"]["sha256"] = json!("b".repeat(64));
+        assert_ne!(
+            segment.digest(),
+            Segment::new(changed_mesh, "s").unwrap().digest()
+        );
+
+        let mut unsafe_scene = scene();
+        unsafe_scene["study"]["requested_backend"] = json!("fem");
+        unsafe_scene["study"]["fem_domain_mesh"] = json!({
+            "source": "/outside/domain.fullmag-mesh",
+            "sha256": "a".repeat(64),
+            "build_requested": false
+        });
+        assert!(Segment::new(unsafe_scene, "s").is_err());
+    }
+
     #[test]
     fn forbids_host_files_and_inconsistent_pipeline_segments() {
         for key in ["source_path", "script", "file", "python", "shell"] {

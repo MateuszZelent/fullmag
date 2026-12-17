@@ -175,6 +175,26 @@ fn continuation(
 
 // A continuation is one-shot. Its saved policy remains the authority for
 // replays even after the active policy has consumed continue_run_id.
+fn replay_policy_matches(
+    existing: &RemoteEnginePolicy,
+    requested: &RemoteEnginePolicy,
+    binding: &Binding,
+) -> bool {
+    if existing.runner_id != Some(binding.runner_id)
+        || requested.runner_id != Some(binding.runner_id)
+    {
+        return false;
+    }
+    let mut existing = existing.clone();
+    let mut requested = requested.clone();
+    for policy in [&mut existing, &mut requested] {
+        if policy.pcss_defaults.requested_device.as_str() == binding.device.as_str() {
+            policy.pcss_defaults.requested_device = RequestedDevice::Auto;
+        }
+    }
+    existing == requested
+}
+
 pub(super) fn replay(
     guard: &CoordinatorInner,
     request: &CreateHybridRunRequest,
@@ -190,13 +210,19 @@ pub(super) fn replay(
     else {
         return Ok(None);
     };
+    let policy_matches = request.expected_policy.as_ref().is_some_and(|requested| {
+        existing
+            .shared
+            .as_ref()
+            .is_some_and(|run| replay_policy_matches(&existing.policy, requested, &run.binding))
+    });
     let matches = existing.owner_id == owner
         && request.workspace_project_id.as_ref() == Some(&study.session_id)
         && existing
             .study_identity
             .as_ref()
             .is_some_and(|(id, rev)| id == &study.session_id && *rev == study.scene_revision)
-        && request.expected_policy.as_ref() == Some(&existing.policy)
+        && policy_matches
         && request
             .project_id
             .or(existing.policy.pcss_defaults.project_id)
@@ -231,6 +257,40 @@ pub(super) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_accepts_legacy_primary_policy_after_normalization() {
+        let runner_id = Uuid::new_v4();
+        let binding = Binding {
+            runner_id,
+            binding_id: Uuid::new_v4(),
+            client_instance_id: Uuid::new_v4(),
+            session_id: "session".into(),
+            task_id: 17,
+            lanes: vec!["fdm:double".into()],
+            device: "gpu".into(),
+            sif_sha256: "a".repeat(64),
+        };
+        let base = RemoteEnginePolicy {
+            default_target: EngineTarget::PcssRunner,
+            stage_kind_routes: BTreeMap::new(),
+            stage_override_session_id: Some("session".into()),
+            runner_id: Some(runner_id),
+            pcss_defaults: PcssEngineDefaults {
+                project_id: Some(11),
+                partition: Partition::Proxima,
+                requested_device: RequestedDevice::Gpu,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut normalized = base.clone();
+        normalized.pcss_defaults.requested_device = RequestedDevice::Auto;
+        assert!(replay_policy_matches(&base, &normalized, &binding));
+        let mut different_intent = normalized.clone();
+        different_intent.pcss_defaults.requested_device = RequestedDevice::Cpu;
+        assert!(!replay_policy_matches(&base, &different_intent, &binding));
+    }
 
     pub(super) fn cancelling() -> HybridRunInner {
         HybridRunInner {

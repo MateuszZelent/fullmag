@@ -157,6 +157,9 @@ pub(super) async fn prepare_pending(
 ) -> Result<Pending, String> {
     if let Some(saved) = run.pending.lock().map_err(|_| UNKNOWN)?.clone() {
         let segment = stage.scene.as_ref().ok_or(CONFLICT)?;
+        let resolved_device = segment
+            .resolved_device(&run.binding)
+            .map_err(|_| CONFLICT)?;
         if saved.index != stage.stage_index
             || saved.input["step_id"] != stage.stage_id
             || saved.input["session_id"] != run.binding.session_id
@@ -165,7 +168,7 @@ pub(super) async fn prepare_pending(
             || saved.input["execution"] != segment.execution
             || saved.input["stage_ids"] != json!(segment.stage_ids)
             || saved.input["revision"] != segment.scene["revision"]
-            || saved.input["resolved_device"] != run.binding.device
+            || saved.input["resolved_device"] != json!(resolved_device)
             || saved.input["require_final"] != true
             || saved.input["budget_bytes"] != (8_u64 << 30)
             || saved.input["minimum_seconds"] != 60
@@ -179,6 +182,9 @@ pub(super) async fn prepare_pending(
         return Ok(saved);
     }
     let segment = stage.scene.as_ref().ok_or(CONFLICT)?;
+    let resolved_device = segment
+        .resolved_device(&run.binding)
+        .map_err(|_| CONFLICT)?;
     let parent = match predecessor(entry, stage, run).await? {
         Some(file) => previous_identity(&file).await?,
         None => Value::Null,
@@ -194,7 +200,7 @@ pub(super) async fn prepare_pending(
         ack_id: Uuid::new_v4(),
         receipt: None,
         input: json!({"schema":"fullmag.runner_input.v1","session_id":run.binding.session_id,"document_id":run.binding.session_id,
-          "resolved_device":run.binding.device,"run_id":run.run_id,"step_id":stage.stage_id,
+          "resolved_device":resolved_device,"run_id":run.run_id,"step_id":stage.stage_id,
           "revision":segment.scene["revision"],"scene":segment.scene,"stage_ids":segment.stage_ids,
           "execution":segment.execution,"predecessor":parent,"require_final":true,
           "budget_bytes":8_u64<<30,"minimum_seconds":60}),
@@ -205,6 +211,40 @@ pub(super) async fn prepare_pending(
     // Record the UUIDs and the immutable payload before the first network write.
     save_pending(entry, Some(pending.clone()))?;
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_resolved_device_stays_local_while_the_request_preserves_study_intent() {
+        let pending = Pending {
+            index: 0,
+            request_id: Uuid::new_v4(),
+            ack_id: Uuid::new_v4(),
+            receipt: None,
+            input: json!({
+                "schema":"fullmag.runner_input.v1",
+                "execution":{"method":"fdm","precision":"double","device":"auto"},
+                "resolved_device":"cpu"
+            }),
+        };
+        let binding = Binding {
+            runner_id: Uuid::new_v4(),
+            binding_id: Uuid::new_v4(),
+            client_instance_id: Uuid::new_v4(),
+            session_id: "session".into(),
+            task_id: 17,
+            lanes: vec!["fdm:double".into()],
+            device: "cpu".into(),
+            sif_sha256: "a".repeat(64),
+        };
+        let body = input_body(&pending, &binding).unwrap();
+        assert_eq!(body["execution"]["device"], "auto");
+        assert!(body.get("resolved_device").is_none());
+        assert_eq!(pending.input["resolved_device"], "cpu");
+    }
 }
 
 async fn submit(

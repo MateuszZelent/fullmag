@@ -18,7 +18,7 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
   };
   const readiness = {
     protocol: 2 as const, project_id: 17, partition: "proxima" as const,
-    can_reserve: true, existing_runner_id: null, reasons: [], lanes: ["fdm:double"],
+    can_reserve: true, existing_runner_id: null, reasons: [], lanes: ["fdm:double", "fdm:single", "fem:double", "cpu:fem:double", "cpu:fdm:double"],
   };
   const runners = {
     items: [], hasOlderRunners: false, details: {}, logs: {}, pendingReservation: null, readiness,
@@ -45,6 +45,18 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
     }
 
     await act(async () => check.click());
+    expect(form.textContent).toContain("Available solvers");
+    const groups = [...form.querySelectorAll(".fm-runner-capabilities__group")];
+    expect(groups.map(group => group.querySelector("strong")?.textContent)).toEqual(["CPU", "GPU"]);
+    expect(groups.map(group => [...group.querySelectorAll(".fm-runner-capabilities__items > span")]
+      .map(item => item.textContent))).toEqual([
+      ["FDM · Double", "FEM · Double"],
+      ["FDM · Double", "FDM · Single", "FEM · Double"],
+    ]);
+    expect(form.textContent).toContain("GPU");
+    expect(form.textContent).toContain("FDM · Double");
+    expect(form.textContent).toContain("Each simulation selects its solver, precision and device");
+    expect(form.textContent).not.toContain("fdm:double");
     expect(reserve.disabled).toBe(false);
     for (const name of ["num-cpus", "memory-gb", "idle-seconds"]) {
       const field = form.querySelector<HTMLInputElement>(`[name="${name}"]`)!;

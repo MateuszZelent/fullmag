@@ -383,6 +383,8 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(pending.input["execution"]["device"], "auto");
+        assert_eq!(pending.input["resolved_device"], "cpu");
         assert!(!std::fs::read_to_string(&path)
             .unwrap()
             .contains("ephemeral"));

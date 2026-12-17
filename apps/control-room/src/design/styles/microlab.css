@@ -2870,6 +2870,13 @@
 
 .fm-runner-readiness ul { margin: var(--fm-space-1) 0 0; padding-inline-start: var(--fm-space-4); }
 .fm-runner-readiness p { margin-top: var(--fm-space-1); }
+.fm-runner-capabilities { display: grid; gap: var(--fm-space-1); margin-top: var(--fm-space-1); min-width: 0; }
+.fm-runner-capabilities__group { display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: var(--fm-space-2); margin: 0; }
+.fm-runner-capabilities__group strong { color: var(--fm-text-primary); }
+.fm-runner-capabilities__items { display: flex; flex-wrap: wrap; gap: var(--fm-space-1) var(--fm-space-3); }
+.fm-runner-capabilities__items > span { white-space: nowrap; }
+.fm-runner-capabilities__items,
+.fm-runner-capabilities__empty { margin: 0; color: var(--fm-text-secondary); overflow-wrap: anywhere; }
 .fm-runner-notice a,
 .fm-runner-readiness a { color: var(--fm-accent-text); text-decoration: underline; text-underline-offset: 3px; }
 

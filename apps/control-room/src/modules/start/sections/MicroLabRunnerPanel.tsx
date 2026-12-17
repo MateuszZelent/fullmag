@@ -16,9 +16,15 @@ import {
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
-import { isRunnerActive, type RunnerReceipt, type RunnerSummary } from "@/kernel/api/microLabRunners";
+import {
+  describeRunnerPartition,
+  isRunnerActive,
+  type RunnerReceipt,
+  type RunnerSummary,
+} from "@/kernel/api/microLabRunners";
 import { isRunnerImageVerifying, type UseMicroLabRunnersResult } from "@/kernel/resources/useMicroLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui/AlertDialog";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -355,11 +361,11 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                     {partitions.map(partition => (
                       <RadioGroupItem className="fm-runner-partition" id={`${id}-${partition}`} key={partition} value={partition}>
                         <span className="fm-runner-partition__icon">{partition === "proxima" ? <Server aria-hidden="true" size={17} /> : <Cpu aria-hidden="true" size={17} />}</span>
-                        <span className="fm-runner-partition__label"><strong>{partition === "standard" ? "Standard CPU" : partition === "proxima-cpu" ? "Proxima CPU" : "Proxima GPU"}</strong><small>{partition === "proxima" ? "1 × NVIDIA H100" : "CPU only"}</small></span>
+                        <span className="fm-runner-partition__label"><strong>{partition === "standard" ? "Standard CPU" : partition === "proxima-cpu" ? "Proxima CPU" : "Proxima"}</strong><small>{partition === "proxima" ? "CPU + 1 × H100" : "CPU only"}</small></span>
                       </RadioGroupItem>
                     ))}
                   </RadioGroup>
-                  <span className="fm-runner-hint">Only queues reported by MicroLab are shown. CPU partitions share the same runner profile.</span>
+                  <span className="fm-runner-hint">Reserve the resources here. Choose the solver in each simulation.</span>
                 </fieldset>
 
                 <div className="fm-runner-form__resources">
@@ -408,8 +414,15 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                     {runners.readiness.can_reserve ? <Check aria-hidden="true" size={15} /> : <AlertTriangle aria-hidden="true" size={15} />}
                     <div>
                       <strong>{runners.readiness.can_reserve ? "Ready to reserve" : "Reservation is not available"}</strong>
-                      {runners.readiness.can_reserve && runners.readiness.lanes.length > 0 && (
-                        <p>Verified for {runners.readiness.lanes.map(lane => lane.replace(":", " ").toUpperCase()).join(", ")}</p>
+                      {runners.readiness.can_reserve && (
+                        <>
+                          <p>Available solvers</p>
+                          <RunnerCapabilityGroups
+                            lanes={runners.readiness.lanes}
+                            partition={runners.readiness.partition}
+                          />
+                          <p>Each simulation selects its solver, precision and device. Auto uses {runners.readiness.partition === "proxima" ? "GPU" : "CPU"}.</p>
+                        </>
                       )}
                       {runners.readiness.reasons.length > 0 && (
                         <ul>
@@ -551,7 +564,7 @@ function RunnerCard({
       <header className="fm-runner-card__header">
         <div className="fm-runner-card__identity">
           <span className="fm-runner-card__mark"><Server aria-hidden="true" size={16} /></span>
-          <div><h4>{runner.name}</h4><p>{projectName ?? `Project #${runner.project_id}`} · {runner.configuration.partition}</p></div>
+          <div><h4>{runner.name}</h4><p>{projectName ?? `Project #${runner.project_id}`} · {describeRunnerPartition(runner.configuration.partition)}</p></div>
         </div>
         <Badge variant={statusVariant(runner.state)}>{runner.busy && runner.state === "ready" ? "Running" : readableState(runner.state)}</Badge>
       </header>
@@ -565,6 +578,10 @@ function RunnerCard({
         </span>
         <span><HardDrive aria-hidden="true" size={13} />{runner.accepting ? "Accepting work" : "Not accepting work"}</span>
       </div>
+      <RunnerCapabilityGroups
+        lanes={runner.lanes}
+        partition={runner.configuration.partition}
+      />
       <dl className="fm-runner-card__ids">
         <div><dt>MicroLab task</dt><dd>#{runner.task_id}</dd></div>
         <div><dt>Slurm job</dt><dd>{runner.slurm_job_id ? `#${runner.slurm_job_id}` : "Waiting for submission"}</dd></div>

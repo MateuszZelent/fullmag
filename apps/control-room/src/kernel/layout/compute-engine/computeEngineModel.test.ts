@@ -27,10 +27,49 @@ describe("computeEngineModel", () => {
     const study = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
     const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };
     expect(runnerStudyProblem({ study }, runner)).toBeNull();
-    expect(runnerStudyProblem({ study: { ...study, requested_device: "gpu" } }, runner)).toContain("GPU");
+    expect(runnerStudyProblem({ study: { ...study, requested_device: "gpu" } }, runner)).toContain("CPU-only");
     expect(runnerStudyProblem({ scene: { study: { ...study, requested_backend: "fem" } } }, runner)).toContain("FEM");
-    expect(runnerStudyProblem({ study: { ...study, requested_precision: "single" } }, runner)).toContain("single");
+    expect(runnerStudyProblem({ study: { ...study, requested_precision: "single" } }, runner)).toContain("Single");
     expect(runnerStudyProblem({ study: { ...study, requested_mode: "preview" } }, runner)).toContain("strict");
+  });
+
+  it("uses legacy lanes on the allocation's primary device and admits explicitly qualified CPU work on Proxima", () => {
+    const gpuRunner = {
+      configuration: { partition: "proxima" as const },
+      lanes: ["fdm:double", "cpu:fem:double"],
+    };
+    const study = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
+    expect(runnerStudyProblem({ study }, gpuRunner)).toBeNull();
+    expect(runnerStudyProblem({
+      study: { ...study, requested_backend: "fem", requested_precision: "double", requested_device: "cpu" },
+    }, gpuRunner)).toBeNull();
+    expect(runnerStudyProblem({
+      study: { ...study, requested_backend: "fem", requested_precision: "single", requested_device: "cpu" },
+    }, gpuRunner)).toContain("CPU FEM Single");
+    expect(runnerStudyProblem({ study: { ...study, requested_device: "cpu" } }, gpuRunner)).toContain("CPU FDM Double");
+    expect(runnerStudyProblem({
+      study: { ...study, requested_backend: "fem", requested_precision: "single", requested_device: "auto" },
+    }, gpuRunner)).toContain("GPU FEM Single");
+  });
+
+  it("rejects CPU-only GPU requests and does not infer a known lane from unknown strings", () => {
+    const cpuRunner = { configuration: { partition: "proxima-cpu" as const }, lanes: ["fdm:double"] };
+    const study = { requested_backend: "fdm", requested_precision: "double", requested_device: "gpu" };
+    expect(runnerStudyProblem({ study }, cpuRunner)).toContain("CPU-only");
+    expect(runnerStudyProblem({
+      study: { ...study, requested_device: "auto" },
+    }, { configuration: { partition: "proxima" as const }, lanes: ["cuda:double"] })).toContain("GPU FDM Double");
+  });
+
+  it.each(["cpu", "gpu"] as const)("keeps a legacy shared-runner device policy of %s readable", (device) => {
+    const legacyPolicy = {
+      ...createDefaultRemoteEnginePolicy(),
+      default_target: "pcss_runner" as const,
+      runner_id: "runner-old-client",
+      stage_override_session_id: "session-A",
+      pcss_defaults: { ...createDefaultRemoteEnginePolicy().pcss_defaults, requested_device: device },
+    };
+    expect(forSession(legacyPolicy, "session-A").pcss_defaults.requested_device).toBe(device);
   });
 
   it("exposes all 19 canonical compute stage types and 14 pipeline config nodes", () => {

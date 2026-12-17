@@ -1071,6 +1071,7 @@ function makeKernel(
     savedResultsPlayback: options.savedResultsPlayback,
     visualization: new ObjectVisualizationController(),
     api: {
+      getBaseUrl: () => "http://localhost:3197",
       diagnostics: {
         cpuTelemetry: async () => { throw new Error("telemetry is not served in this test"); },
         gpuTelemetry: async () => { throw new Error("telemetry is not served in this test"); },

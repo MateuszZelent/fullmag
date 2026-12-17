@@ -198,7 +198,7 @@ function useRoutingDraft(
         ...routed.pcss_defaults,
         project_id: runner.project_id,
         partition: runner.configuration.partition,
-        requested_device: runner.configuration.partition === "proxima" ? "gpu" : "cpu",
+        requested_device: "auto",
         num_cpus: runner.configuration.num_cpus,
         memory_gb: runner.configuration.memory_gb,
         per_compute_time_limit: runner.configuration.time_limit,

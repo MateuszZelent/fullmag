@@ -1580,6 +1580,23 @@ mod implementation {
                 snapshot: &snapshot,
                 stage_directory: Path::new("/tmp/output"),
             };
+            let mut wrong_device = manifest.clone();
+            wrong_device["resolved"]["device"] = json!("gpu");
+            let wrong_manifest_sha = sha256(&python_canonical_json(&wrong_device).unwrap());
+            let wrong_request = Delivery {
+                runner_id: request.runner_id,
+                execution_id: request.execution_id,
+                delivery_id: request.delivery_id,
+                client_instance_id: request.client_instance_id,
+                manifest_sha256: &wrong_manifest_sha,
+                input_sha256: request.input_sha256,
+                ack_request_id: request.ack_request_id,
+                snapshot: request.snapshot,
+                stage_directory: request.stage_directory,
+            };
+            let error = check_manifest(&wrong_device, &wrong_request).unwrap_err();
+            assert!(error.contains("requested execution"));
+
             let error = check_manifest(&manifest, &request).unwrap_err();
             assert!(error.contains("required result directory"));
         }

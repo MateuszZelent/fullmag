@@ -9,7 +9,11 @@ import type {
   RemoteEnginePolicy,
   StageFamilyId,
 } from "@/kernel/api/apiTypes";
-import type { RunnerConfiguration } from "@/kernel/api/microLabRunners";
+import {
+  primaryRunnerDevice,
+  runnerSupportsCapability,
+  type RunnerConfiguration,
+} from "@/kernel/api/microLabRunners";
 
 export interface ReservedDurationPreset {
   readonly minutes: number;
@@ -287,15 +291,38 @@ export function runnerStudyProblem(
 ): string | null {
   const root = record(scene);
   const study = record(root.study ?? record(root.scene).study ?? root);
-  const method = study.requested_backend;
-  const precision = study.requested_precision;
+  const method = typeof study.requested_backend === "string"
+    ? study.requested_backend.toLowerCase()
+    : null;
+  const precision = typeof study.requested_precision === "string"
+    ? study.requested_precision.toLowerCase()
+    : null;
   const requested = study.requested_device;
-  const device = runner.configuration.partition === "proxima" ? "gpu" : "cpu";
-  if ((requested === "cpu" || requested === "gpu") && device !== requested) {
-    return `This study requires ${requested.toUpperCase()}. Choose a ${requested.toUpperCase()} runner or update the study device.`;
+  const primaryDevice = primaryRunnerDevice(runner.configuration.partition);
+  if (!primaryDevice) {
+    return "The runner's primary device is not recognized. Choose a runner with a reported CPU or GPU allocation.";
   }
-  if (typeof method === "string" && typeof precision === "string" && !runner.lanes.includes(`${method}:${precision}`)) {
-    return `This runner does not support ${method.toUpperCase()} at ${precision} precision. Choose a compatible runner or change the study settings.`;
+  if (requested != null && requested !== "auto" && requested !== "cpu" && requested !== "gpu") {
+    return "This simulation's device request is not recognized. Choose Auto, CPU or GPU in its execution settings.";
+  }
+  const device = requested === "cpu" || requested === "gpu" ? requested : primaryDevice;
+  if (device === "gpu" && primaryDevice === "cpu") {
+    return "This reservation is CPU-only. Choose a node with a GPU or set this simulation's device to Auto or CPU.";
+  }
+  if (method !== "fdm" && method !== "fem") {
+    return "This simulation's solver is not recognized. Select FDM or FEM in its execution settings before using a shared runner.";
+  }
+  if (precision !== "single" && precision !== "double") {
+    return "This simulation's precision is not recognized. Select Single or Double in its execution settings before using a shared runner.";
+  }
+  if (!runnerSupportsCapability(runner.lanes, runner.configuration.partition, device, method, precision)) {
+    const solverLabel = method.toUpperCase();
+    const precisionLabel = precision === "single" ? "Single" : "Double";
+    const deviceLabel = device.toUpperCase();
+    const deviceNote = requested === "cpu" || requested === "gpu"
+      ? ` The requested ${deviceLabel} device will not be replaced automatically.`
+      : " Auto uses the allocation's primary device and does not fall back.";
+    return `This runner has no reported ${deviceLabel} ${solverLabel} ${precisionLabel} capability. Choose a runner with that capability or change this simulation's execution settings.${deviceNote}`;
   }
   if (study.requested_mode != null && study.requested_mode !== "strict") {
     return "Shared runners require strict execution mode.";

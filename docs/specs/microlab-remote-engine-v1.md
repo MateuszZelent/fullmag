@@ -38,6 +38,28 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
 | **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
 
+### Wybór solvera na wspólnym węźle
+
+W HOME rezerwujesz zasoby węzła. W każdej symulacji wybierasz metodę
+(FDM lub FEM), precyzję i urządzenie. Przykładowo na jednym przydziale
+z H100 możesz uruchomić FEM na GPU, potem FDM na CPU, a następnie wrócić
+do FEM. W danej chwili runner wykonuje jedno obliczenie. Kolejne gotowe
+zadania czekają w jego kolejce, bez dodatkowych rezerwacji Slurma.
+
+- **CPU** wybiera CPU, również na węźle z H100, jeśli MicroLab potwierdził
+  daną metodę i precyzję na procesorze.
+- **GPU** wymaga karty w przydziale oraz potwierdzonego wykonania wybranego
+  solvera na GPU. Przydział `standard` lub `proxima-cpu` odrzuci takie zadanie.
+- **Auto** używa GPU na `proxima`, a CPU na `standard` i `proxima-cpu`.
+  Jeśli danej kombinacji brakuje, Fullmag wskaże problem przed zleceniem.
+  Zmianę urządzenia lub precyzji zatwierdza użytkownik w ustawieniach symulacji.
+
+**Check availability** pokazuje możliwości nowej rezerwacji. Przydział
+już istniejący zachowuje obraz i listę możliwości z chwili rezerwacji.
+Użyj listy przy wybranym runnerze, szczególnie po aktualizacji MicroLaba.
+Obsługa metody i precyzji nie gwarantuje obsługi każdej geometrii, fizyki
+lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
+
 ### Jeden runner dla kilku lokalnych sesji
 
 1. Wejdź w **HOME → MicroLab → Shared runners**. Wyszukaj projekt z dostępnym
@@ -254,6 +276,16 @@ Panel HOME używa lokalnego prefiksu `/v2/platform/microlab/runners`.
 | `GET /{runner_id}` | Sesje, licznik pracy i kolejka z podziałem na strony. |
 | `GET /{runner_id}/log` | Log skojarzonego zadania Slurm. |
 | `POST /{runner_id}/control` | Wznowienie wstrzymanego zgłoszenia lub zwolnienie węzła. |
+
+W protokole v2 wpisy `metoda:precyzja` w `lanes` dotyczą podstawowego
+urządzenia partycji. Na `proxima` tylko jawne wpisy `cpu:fdm:double`
+i `cpu:fem:double` rozszerzają tę listę o obliczenia na CPU. Starsze
+przydziały nie zyskują dodatkowych możliwości. Dla `pcss_runner` wartość
+`pcss_defaults.requested_device` jest zapisywana jako `auto`. Urządzenie
+dla obliczenia pochodzi z `scene.study.requested_device`. MicroLab
+sprawdza je względem przypiętych możliwości. Fullmag porównuje otrzymany
+wynik z żądaniem i urządzeniem ustalonym przy zapisie wejścia. Zachowuje
+również pierwotny wybór `auto`, jeśli podał go użytkownik.
 
 Ustawienia i wykonania mają prefiks `/v2/platform/microlab/remote-engine`.
 Tryb `pcss_runner` zapisuje w polityce `runner_id` oraz opcjonalne

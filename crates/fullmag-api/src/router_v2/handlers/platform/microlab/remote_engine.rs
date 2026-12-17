@@ -610,6 +610,19 @@ impl Default for RemoteEnginePolicy {
 }
 
 impl RemoteEnginePolicy {
+    fn normalize_shared_requested_device(&mut self) {
+        if self.runner_id.is_none() {
+            return;
+        }
+        let primary = match self.pcss_defaults.partition {
+            Partition::Proxima => RequestedDevice::Gpu,
+            Partition::ProximaCpu | Partition::Standard => RequestedDevice::Cpu,
+        };
+        if self.pcss_defaults.requested_device == primary {
+            self.pcss_defaults.requested_device = RequestedDevice::Auto;
+        }
+    }
+
     fn validate(&self) -> Result<(), ApiError> {
         shared::validate_policy(self)?;
         let catalog_kinds: HashSet<&'static str> = canonical_stage_catalog()
@@ -1409,6 +1422,9 @@ impl HybridEngineCoordinator {
                 .entry(entry.stage_kind.to_string())
                 .or_insert(policy.default_target);
         }
+        policy.normalize_shared_requested_device();
+        let mut shared = persisted.shared;
+        shared.normalize_shared_requested_devices();
 
         let mut reservations = HashMap::new();
         for mut lease in persisted.reservations {
@@ -1442,7 +1458,7 @@ impl HybridEngineCoordinator {
             state_file_path,
             local_mode_override,
             inner: Mutex::new(CoordinatorInner {
-                shared: persisted.shared,
+                shared,
                 policy,
                 reservations,
                 cache_stats: CacheStats::default(),
@@ -1611,6 +1627,7 @@ impl HybridEngineCoordinator {
             self.apply_session_route(headers, session_id, policy).await?;
             return self.get_state(headers).await;
         }
+        policy.normalize_shared_requested_device();
 
         {
             let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
@@ -3387,6 +3404,7 @@ mod tests {
     #[test]
     fn policy_enforces_gpu_fail_closed_and_reserved_duration_bounds() {
         let mut policy = RemoteEnginePolicy::default();
+        assert_eq!(policy.pcss_defaults.requested_device, RequestedDevice::Gpu);
         assert!(policy.validate().is_ok());
 
         // Forced GPU on CPU partition must fail closed.

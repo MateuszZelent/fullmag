@@ -4,8 +4,9 @@ import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
-import type { RunnerSummary } from "@/kernel/api/microLabRunners";
+import { describeRunnerPartition, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -32,8 +33,7 @@ interface Props {
 }
 
 function runnerPartitionLabel(runner: RunnerSummary): string {
-  if (runner.configuration.partition === "proxima") return "GPU · proxima";
-  return `CPU · ${runner.configuration.partition}`;
+  return describeRunnerPartition(runner.configuration.partition);
 }
 
 function runnerProgress(runner: RunnerSummary): string {
@@ -131,7 +131,11 @@ export function ComputeAllocation({
               <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
               <p>Project {selectedRunner.project_id} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
               <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
-              {selectedRunner.lanes.length > 0 && <p>Solver lanes: {selectedRunner.lanes.join(", ")}</p>}
+              <RunnerCapabilityGroups
+                lanes={selectedRunner.lanes}
+                partition={selectedRunner.configuration.partition}
+              />
+              <p>Each simulation selects its solver, precision and device. Auto uses {selectedRunner.configuration.partition === "proxima" ? "GPU" : "CPU"}.</p>
             </div>
           ) : runnerError ? (
             <div className="fm-ce__results fm-ce__runner-empty" role="alert">

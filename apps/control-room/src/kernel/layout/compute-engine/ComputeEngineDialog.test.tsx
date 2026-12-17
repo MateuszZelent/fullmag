@@ -35,11 +35,16 @@ vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
 }));
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
-  useSceneResource: () => ({ data: { study: { study_pipeline: { nodes: [
-    { id: "one", stage_kind: "relax", label: "Initial state" },
-    { id: measurementId, stage_kind: "run", label: "Measurement" },
-    { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
-  ] } } } }),
+  useSceneResource: () => ({ data: { study: {
+    requested_backend: "fdm",
+    requested_device: "auto",
+    requested_precision: "double",
+    study_pipeline: { nodes: [
+      { id: "one", stage_kind: "relax", label: "Initial state" },
+      { id: measurementId, stage_kind: "run", label: "Measurement" },
+      { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
+    ] },
+  } } }),
 }));
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
@@ -351,6 +356,9 @@ describe("ComputeEngineDialog", () => {
     expect(document.body.textContent).toContain("Processing queued work");
     expect(document.body.textContent).toContain("0 waiting");
     expect(document.body.textContent).toContain("2 results to collect");
+    expect(document.body.textContent).toContain("CPU");
+    expect(document.body.textContent).toContain("FDM · Double");
+    expect(document.body.textContent).not.toContain("fdm:double");
     expect(button("Apply").disabled).toBe(false);
     await act(async () => button("Apply").click());
     expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
@@ -358,7 +366,7 @@ describe("ComputeEngineDialog", () => {
       default_target: "pcss_runner",
       runner_id: "runner-a",
       pcss_defaults: expect.objectContaining({
-        project_id: 8, partition: "standard", requested_device: "cpu",
+        project_id: 8, partition: "standard", requested_device: "auto",
         num_cpus: 8, memory_gb: 32, per_compute_time_limit: "01:00:00",
       }),
     }));

@@ -32,6 +32,14 @@ impl Default for State {
     }
 }
 
+impl State {
+    pub(in super::super) fn normalize_shared_requested_devices(&mut self) {
+        for route in self.sessions.values_mut() {
+            route.policy.normalize_shared_requested_device();
+        }
+    }
+}
+
 pub(in super::super) fn validate_policy(policy: &RemoteEnginePolicy) -> Result<(), ApiError> {
     let targets = std::iter::once(&policy.default_target)
         .chain(policy.stage_kind_routes.values())
@@ -223,7 +231,7 @@ impl HybridEngineCoordinator {
         &self,
         headers: &HeaderMap,
         session: String,
-        policy: RemoteEnginePolicy,
+        mut policy: RemoteEnginePolicy,
     ) -> Result<(), ApiError> {
         let _update = self.route_update.lock().await;
         let auth = if headers.contains_key(super::super::super::SESSION_HEADER) {
@@ -299,6 +307,7 @@ impl HybridEngineCoordinator {
         } else {
             None
         };
+        policy.normalize_shared_requested_device();
         let same = prior.as_ref().map(|b| b.binding_id) == binding.as_ref().map(|b| b.binding_id);
         let route = Route {
             owner: owner.filter(|_| {
@@ -491,6 +500,91 @@ mod tests {
             restored.sessions["b"].binding.as_ref().unwrap().binding_id,
             b.binding_id
         );
+    }
+
+    #[test]
+    fn legacy_primary_device_policy_normalizes_and_roundtrips_as_auto() {
+        let mut state = State::default();
+        route(&mut state, 42, "a", Uuid::new_v4());
+        assert_eq!(
+            state.sessions["a"].policy.pcss_defaults.requested_device,
+            RequestedDevice::Cpu
+        );
+        state.normalize_shared_requested_devices();
+        assert_eq!(
+            state.sessions["a"].policy.pcss_defaults.requested_device,
+            RequestedDevice::Auto
+        );
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            wire["sessions"]["a"]["policy"]["pcss_defaults"]["requested_device"],
+            "auto"
+        );
+        let restored: State = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            restored.sessions["a"].policy.pcss_defaults.requested_device,
+            RequestedDevice::Auto
+        );
+
+        let mut proxima = RemoteEnginePolicy {
+            default_target: EngineTarget::PcssRunner,
+            stage_kind_routes: BTreeMap::new(),
+            pcss_defaults: PcssEngineDefaults {
+                project_id: Some(11),
+                partition: Partition::Proxima,
+                requested_device: RequestedDevice::Gpu,
+                ..Default::default()
+            },
+            stage_override_session_id: Some("proxima-session".into()),
+            runner_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        proxima.normalize_shared_requested_device();
+        assert_eq!(
+            proxima.pcss_defaults.requested_device,
+            RequestedDevice::Auto
+        );
+    }
+
+    #[test]
+    fn future_lane_labels_do_not_reject_a_runner_or_match_a_known_job() {
+        let state = State::default();
+        let runner_id = Uuid::new_v4();
+        let policy = RemoteEnginePolicy {
+            default_target: EngineTarget::PcssRunner,
+            stage_kind_routes: BTreeMap::new(),
+            pcss_defaults: PcssEngineDefaults {
+                project_id: Some(11),
+                partition: Partition::Standard,
+                requested_device: RequestedDevice::Auto,
+                num_cpus: 5,
+                memory_gb: 24,
+                ..Default::default()
+            },
+            stage_override_session_id: Some("session".into()),
+            runner_id: Some(runner_id),
+            ..Default::default()
+        };
+        let described = describe(
+            &json!({
+                "runner_id":runner_id, "project_id":11, "profile":"cpu", "cluster":"pcss",
+                "state":"ready", "task_id":17, "accepting":true,
+                "configuration":{"partition":"standard","num_cpus":5,"memory_gb":24},
+                "sif_sha256":"a".repeat(64), "lanes":["future:solver:precision"],
+            }),
+            &policy,
+            "session",
+            state.client_instance_id,
+        )
+        .unwrap();
+        let segment = Segment::new(
+            json!({"version":"scene.v2","revision":4,
+                "study":{"requested_backend":"fdm","requested_device":"auto","requested_precision":"double",
+                    "stages":[{"kind":"relax","stage_id":"s"}]}}),
+            "s",
+        )
+        .unwrap();
+        assert!(segment.validate(&described, 4).is_err());
     }
 
     #[cfg(target_os = "linux")]
