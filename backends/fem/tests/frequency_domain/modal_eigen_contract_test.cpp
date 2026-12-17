@@ -7140,6 +7140,33 @@ void generic_dense_window_refills_after_search_filtering()
         tangent_mass[static_cast<std::size_t>((row + 1) * tangent_dof_count + row + 1)] = 1.0;
     }
 
+#if FULLMAG_FEM_WITH_SLEPC
+    // Only one resonance lies in this Floquet subwindow. More converged
+    // eigenpairs outside it must not force a NEV refill to four modes.
+    fd::SLEPcTinyGyrotropicModalEigenRequest bounded{};
+    bounded.tangent_dof_count = tangent_dof_count;
+    bounded.stiffness_matrix_row_major = stiffness.data();
+    bounded.gyrotropic_matrix_row_major = gyrotropic.data();
+    bounded.tangent_mass_matrix_row_major = tangent_mass.data();
+    bounded.requested_mode_count = 4;
+    bounded.frequency_min_hz = 0.96;
+    bounded.frequency_max_hz = 1.02;
+    bounded.target_frequency_hz = 0.99;
+    bounded.bounded_floquet_window = true;
+    const auto underfilled = fd::solve_slepc_tiny_gyrotropic_modal_eigen(bounded);
+    check(underfilled.ok && underfilled.eps_window_guard_reached &&
+              underfilled.eps_attempt_count == 1 && underfilled.accepted_mode_count == 1 &&
+              underfilled.residual_rejection_count == 0 &&
+              std::abs(underfilled.frequency_hz - 1.0) < 1.e-8,
+          "bounded magnetic Floquet window stops at a converged exterior guard");
+    bounded.frequency_min_hz = 1.25;
+    bounded.frequency_max_hz = 1.75;
+    bounded.target_frequency_hz = 1.5;
+    const auto empty = fd::solve_slepc_tiny_gyrotropic_modal_eigen(bounded);
+    check(!empty.ok && !empty.eps_window_guard_reached && empty.accepted_modes.empty(),
+          "bounded search does not turn exterior modes into accepted modes");
+#endif
+
     FullmagFemModalEigenRequest request = base_request();
     request.target_kind = "frequency_window";
     request.target_frequency_hz = 1.0;

@@ -182,6 +182,8 @@ def check_dipolar_diagnostics(spectrum: FemBdmmSpectrum, diagnostics: dict[str, 
                         for a, b in zip(q, sample.k_rad_per_m)), "diagnostics use a different k")
         detail = record.get("diagnostics")
         require(isinstance(detail, dict), "missing native sample diagnostics")
+        require(detail.get("magnetization_order") == 1 and detail.get("potential_order") == 2,
+                "the antidot reference requires P1 magnetization and P2 potential")
         if any(abs(k) > 0 for k in sample.k_rad_per_m):
             require(detail.get("demag_kind") == "floquet_airbox", "nonzero-k dipolar operator was not reported")
             require(detail.get("solver_adapter") == "floquet_airbox_cpu_schur_slepc",
@@ -189,6 +191,8 @@ def check_dipolar_diagnostics(spectrum: FemBdmmSpectrum, diagnostics: dict[str, 
         else:
             require(detail.get("demag_kind") in ("floquet_airbox", "periodic_airbox_k0"),
                     "Gamma dipolar operator was not reported")
+            require(detail.get("solver_adapter") == "k0_poisson_airbox_cpu_schur_slepc",
+                    "unexpected Gamma dipolar solver adapter")
         execution = detail.get("resolved_execution")
         require(isinstance(execution, dict) and execution.get("device") == "cpu"
                 and execution.get("precision") == "double", "expected native CPU FP64 execution")

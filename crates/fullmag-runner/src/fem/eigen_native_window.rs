@@ -120,8 +120,9 @@ const NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT: i32 = 1;
 /// candidate and its residual, but does not produce an independent count
 /// certificate for the requested interval. Its best-effort policy therefore
 /// permits a residual-validated result without claiming that the returned
-/// modes exhaust the interval. Keep certified-count behavior for Gamma/K0,
-/// GPU, non-shared-domain, nearest-target, and other operator shapes.
+/// modes exhaust the interval. A magnetic-only BDMM scan uses the same
+/// best-effort policy across Gamma and signed k. Other K0 operators, GPU,
+/// nearest-target and ordinary dense modal solves retain their own policy.
 pub(super) fn native_modal_window_completeness_policy(
     plan: &FemEigenPlanIR,
     execution_target: native_fem::NativeModalExecutionTarget,
@@ -135,7 +136,11 @@ pub(super) fn native_modal_window_completeness_policy(
             fullmag_ir::EigenTargetIR::FrequencyWindow { .. }
         )
         && native_cpu_modal_window_has_floquet_dynamic_demag_path(plan);
-    if bounded_cpu_sparse_floquet_window {
+    let magnetic_bdmm_window = !shared_domain_operator
+        && execution_target == native_fem::NativeModalExecutionTarget::ProductionCpu
+        && plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && super::eigen_capability::bdmm_magnetic_only(plan);
+    if bounded_cpu_sparse_floquet_window || magnetic_bdmm_window {
         NATIVE_MODAL_COMPLETENESS_BEST_EFFORT
     } else {
         NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT
@@ -2664,10 +2669,12 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         spin_wave_bc_kind: native_modal_spin_wave_bc_kind(&plan.spin_wave_bc),
         k_vector_rad_m: native_modal_k_vector(plan.k_sampling.as_ref()),
         operator_diagnostics_json: Some(operator_diagnostics_json.as_str()),
-        // The real split also contains the conjugate Bloch sector. Request
-        // extra candidates before projecting onto the requested sector.
+        // Reserve room for conjugate sectors, the rotated real pencil and
+        // two overlapping shifts. Their bases in a degenerate eigenspace
+        // need not be pairwise collinear. Apply the physical cap after
+        // projection and rank selection in the magnetic mass metric.
         requested_mode_count: if is_bdmm {
-            (plan.count as usize).saturating_mul(2)
+            (plan.count as usize).saturating_mul(8)
                 .min(payload.physical_complex_dof).min(i32::MAX as usize) as i32
         } else { plan.count as i32 },
         target_kind: native_modal_target_kind(&plan.target),
@@ -2679,11 +2686,11 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         max_linear_iterations: solver_policy.max_linear_iterations,
         output_directory: None,
         write_partial_artifacts: false,
-        completeness_policy: if is_bdmm {
-            NATIVE_MODAL_COMPLETENESS_BEST_EFFORT
-        } else {
-            NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT
-        },
+        completeness_policy: native_modal_window_completeness_policy(
+            plan,
+            native_fem::NativeModalExecutionTarget::ProductionCpu,
+            false,
+        ),
         eigensolver_family: 1,
         spectral_transform_kind: 1,
         execution_target: native_fem::NativeModalExecutionTarget::ProductionCpu,

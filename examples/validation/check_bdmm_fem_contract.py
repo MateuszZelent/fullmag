@@ -60,7 +60,9 @@ def diagnostics_fixture(payload):
             "sample_index": sample["sample_index"], "k_vector": sample["k_vector"],
             "diagnostics": {
                 "demag_kind": "floquet_airbox" if any(sample["k_vector"]) else "periodic_airbox_k0",
-                "solver_adapter": "floquet_airbox_cpu_schur_slepc",
+                "solver_adapter": ("floquet_airbox_cpu_schur_slepc" if any(sample["k_vector"])
+                                   else "k0_poisson_airbox_cpu_schur_slepc"),
+                "magnetization_order": 1, "potential_order": 2,
                 "resolved_execution": {"device": "cpu", "precision": "double"},
             },
         })
@@ -110,6 +112,16 @@ class FemBdmmContractTests(unittest.TestCase):
         diagnostics = diagnostics_fixture(payload)
         diagnostics["sample_solver_diagnostics"][1]["diagnostics"]["resolved_execution"]["device"] = "gpu"
         with self.assertRaisesRegex(ValueError, "CPU FP64"):
+            check_antidot(spectrum, diagnostics)
+        diagnostics = diagnostics_fixture(payload)
+        records = diagnostics["sample_solver_diagnostics"]
+        gamma = next(record for record in records if not any(record["k_vector"]))
+        gamma["diagnostics"]["solver_adapter"] = "floquet_airbox_cpu_schur_slepc"
+        with self.assertRaisesRegex(ValueError, "Gamma dipolar solver"):
+            check_antidot(spectrum, diagnostics)
+        diagnostics = diagnostics_fixture(payload)
+        diagnostics["sample_solver_diagnostics"][0]["diagnostics"]["potential_order"] = 1
+        with self.assertRaisesRegex(ValueError, "P1 magnetization and P2"):
             check_antidot(spectrum, diagnostics)
 
     def test_committed_generation_and_diagnostic_digest(self):

@@ -128,6 +128,10 @@ W zapisie blokowym $A,B$ oznaczają parę macierzy natywnego równania
 modalnego z [noty 0831](0831-fem-dynamic-pencil-modal-response-and-krylov.md).
 Włączenie demagnetyzacji wymaga rozwiązania zespolonego problemu Poissona
 w tym samym sektorze Blocha. W punkcie $\Gamma$ faza wynosi jeden.
+W przykładzie paska z otworem magnetyzacja ma liniowe funkcje kształtu
+P1, a potencjał ma kwadratowe funkcje P2 z dodatkowymi stopniami swobody
+na krawędziach czworościanów. Te węzły na ścianach okresowych również
+otrzymują czynnik Blocha. Oba rzędy podaje diagnostyka każdej próbki.
 Bez pola dipolowego macierz żyroskopową wyznacza całka z
 $N_i N_j\,\mathbf m_0\cdot(\mathbf e_{ia}\times\mathbf e_{jb})$.
 $N_i$ oznacza funkcję kształtu, zaś $\mathbf e_{ia}$ wektor lokalnej
@@ -302,6 +306,24 @@ W wariancie bez demagnetyzacji pole `bdmm_selection` w diagnostyce próbki
 podaje liczbę kandydatów przed projekcją i liczbę niezależnych modów po
 projekcji. Odrzucamy pusty wynik oraz wzrost lub zanik amplitudy w modelu
 bez tłumienia. Samo osiągnięcie limitu nie potwierdza kompletności widma.
+
+W obliczeniu bez pola dipolowego dzielimy okno na zachodzące na siebie
+przedziały. W każdym szukamy wartości najbliższych środkowi przedziału.
+Gdy zbieżny przebieg SLEPc zwróci dodatnią częstość poza przeszukiwanym
+przedziałem, a wszystkie znalezione w nim wektory przejdą kontrolę residuum,
+nie zwiększamy liczby szukanych wartości wyłącznie po to, aby wypełnić
+lokalny limit. Dotyczy to także $\Gamma$. W diagnostyce takiego przedziału
+pojawia się `window_guard_reached=true`. Wynik zachowuje status
+`best_effort` bez gwarancji kompletności. Brak zbieżności solvera
+pozostaje błędem.
+
+Dla $\mathbf q\ne0$ przed rzutowaniem na sektor fizyczny rezerwujemy
+miejsce na maksymalnie osiem kandydatów na mod z ograniczeniem do
+wymiaru zespolonego zagadnienia. Budżet uwzględnia dwa sektory fazowe,
+zdwojenie przy przejściu do rzeczywistej postaci rotowanego równania
+i możliwość powtórzenia tej samej przestrzeni własnej w dwóch sąsiednich
+przedziałach. O liczbie zwracanych modów decydują rząd przestrzeni
+po rzutowaniu w metryce masy i limit użytkownika.
 
 Jeśli początkowa magnetyzacja już spełnia próg momentu siły, relaksacja
 FEM CPU może potwierdzić równowagę w kroku zerowym. Przekazanie do modów
@@ -603,6 +625,10 @@ Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 | `crates/fullmag-runner/src/fem/eigen_operator.rs` | `bdmm_exchange_curvature` | Hesjan wymiany na sferze jednostkowej |
 | `crates/fullmag-runner/src/fem/eigen_operator.rs` | `assemble_bdmm_gyrotropic` | Forma żyroskopowa bez pola dipolowego |
 | `backends/fem/src/frequency_domain/modal_eigen_solver.cpp` | `solve_modal_eigen_contract` | Wybór operatora Poissona i solvera modalnego |
+| `crates/fullmag-runner/src/fem/eigen_native_window.rs` | `native_modal_window_completeness_policy` | Zasady przeszukiwania okna przy zerowej i niezerowej fazie |
+| `backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp` | `solve_dense_production_modal_window_payload` | Podział okna i wybór kandydatów |
+| `backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp` | `solve_slepc_gyrotropic_modal_eigen_with_matrices` | Warunek zakończenia przeszukiwania przedziału |
+| `crates/fullmag-runner/src/fem/eigen_native_result.rs` | `independent_bdmm_modes` | Rzutowanie na sektor fizyczny i kontrola residuum |
 | `crates/fullmag-runner/src/fem/eigen_bdmm.rs` | `project_path` | Wagi modów i harmonicznych na tetraedrach |
 | `packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py` | `project_fem_mode` | Projekcja P1 na wybrane wektory odwrotne |
 | `packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py` | `load_fem_bdmm_spectrum` | Odczyt i walidacja widma FEM |

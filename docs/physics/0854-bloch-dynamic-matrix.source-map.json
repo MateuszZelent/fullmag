@@ -140,6 +140,10 @@
         "fem-assembly",
         "fem-gyro",
         "fem-native",
+        "fem-window-policy",
+        "fem-window-shifts",
+        "fem-window-guard",
+        "fem-window-projection",
         "fem-check"
       ]
     },
@@ -495,6 +499,30 @@
       "path": "backends/fem/src/frequency_domain/modal_eigen_solver.cpp",
       "symbol": "solve_modal_eigen_contract",
       "responsibility": "Wybór operatora Poissona i solvera modalnego"
+    },
+    {
+      "id": "fem-window-policy",
+      "path": "crates/fullmag-runner/src/fem/eigen_native_window.rs",
+      "symbol": "native_modal_window_completeness_policy",
+      "responsibility": "Zasady przeszukiwania okna przy zerowej i niezerowej fazie"
+    },
+    {
+      "id": "fem-window-shifts",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
+      "symbol": "solve_dense_production_modal_window_payload",
+      "responsibility": "Podział okna i wybór kandydatów"
+    },
+    {
+      "id": "fem-window-guard",
+      "path": "backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp",
+      "symbol": "solve_slepc_gyrotropic_modal_eigen_with_matrices",
+      "responsibility": "Warunek zakończenia przeszukiwania przedziału"
+    },
+    {
+      "id": "fem-window-projection",
+      "path": "crates/fullmag-runner/src/fem/eigen_native_result.rs",
+      "symbol": "independent_bdmm_modes",
+      "responsibility": "Rzutowanie na sektor fizyczny i kontrola residuum"
     },
     {
       "id": "fem-weight",

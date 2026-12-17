@@ -520,6 +520,8 @@ struct SLEPcTinyGyrotropicModalEigenRequest {
     int max_linear_iterations = 128;
     FrequencyDomainPhaseConvention phase_convention =
         FrequencyDomainPhaseConvention::exp_i_omega_t;
+    // Internal policy for best-effort, magnetic-only Floquet subwindows.
+    bool bounded_floquet_window = false;
 };
 
 struct SLEPcModalAcceptedMode {
@@ -904,6 +906,7 @@ struct SLEPcTinyGyrotropicModalEigenResult {
     bool eps_first_attempt_unique_certified_mode_count_available = false;
     int eps_first_attempt_unique_certified_mode_count = 0;
     bool eps_outer_iteration_budget_exhausted = false;
+    bool eps_window_guard_reached = false;
     FloquetShiftedKspFailureProbe shifted_ksp_failure_probe{};
     FloquetShiftedKspCertifiedRecoveryProvenance shifted_ksp_certified_recovery{};
     bool eps_iteration_budget_available = false;
