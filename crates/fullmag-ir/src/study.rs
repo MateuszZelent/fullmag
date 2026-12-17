@@ -2608,6 +2608,10 @@ pub enum StudyIR {
         dc_bias_current: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circuit_id: Option<String>,
+        /// Constant mu0*H_bias in mT added to every point:
+        /// H_i = H_bias + h_i u_H (docs/physics/0930-hysteresis-sweep-semantics.md).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias_field_mT: Option<[f64; 3]>,
         sampling: SamplingIR,
     },
     IvSweep {

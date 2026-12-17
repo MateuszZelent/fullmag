@@ -5134,10 +5134,16 @@ match &study {
         minor_loops,
         dc_bias_current,
         circuit_id,
+        bias_field_mT,
         ..
     } => {
         if !dc_bias_current.is_finite() {
             errors.push("study.stages[].hysteresis.dc_bias_current must be finite".to_string());
+        }
+        if bias_field_mT.as_ref().is_some_and(|bias| !vector_is_finite(bias)) {
+            errors.push(
+                "study.stages[].hysteresis.bias_field_mT must contain finite values".to_string(),
+            );
         }
         if circuit_id
             .as_deref()

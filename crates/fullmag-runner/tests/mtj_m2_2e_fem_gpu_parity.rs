@@ -2440,6 +2440,7 @@ fn fem_gpu_electrical_hysteresis_with_split_demag_parity() {
         per_layer_magnetization: true,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

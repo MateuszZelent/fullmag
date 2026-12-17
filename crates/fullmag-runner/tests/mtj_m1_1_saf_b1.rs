@@ -354,6 +354,7 @@ fn make_b1_hysteresis_study(field_values_mt: Vec<f64>, use_direct_minimizer: boo
         per_layer_magnetization: true,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

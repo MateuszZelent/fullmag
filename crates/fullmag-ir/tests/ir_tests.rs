@@ -2586,6 +2586,7 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2636,6 +2637,7 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2704,6 +2706,7 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2766,6 +2769,7 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2818,6 +2822,7 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Field {
                 name: "m".to_string(),
@@ -2876,6 +2881,7 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2923,6 +2929,7 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2970,6 +2977,7 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3023,6 +3031,7 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3088,6 +3097,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3151,6 +3161,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3216,6 +3227,7 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3281,6 +3293,7 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3346,6 +3359,7 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3462,6 +3476,7 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3543,6 +3558,7 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3616,6 +3632,7 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3628,6 +3645,65 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
 
     ir.validate()
         .expect("custom hysteresis measurement axis vector should validate");
+}
+
+#[test]
+fn hysteresis_bias_field_is_optional_finite_and_round_trips() {
+    let bias_study = |bias_field_mT: Option<[f64; 3]>| StudyIR::Hysteresis {
+        field_min_mT: None,
+        field_max_mT: None,
+        field_step_mT: None,
+        field_values_mT: Some(vec![-99.0, -98.0]),
+        field_unit_provenance: None,
+        direction: Some([0.0, 1.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::Named("field_axis".to_string()),
+        angular_family: None,
+        initial_protocol: "as_authored".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT,
+        sampling: SamplingIR {
+            outputs: vec![OutputIR::Scalar {
+                name: "mz".to_string(),
+                every_seconds: 1.0e-12,
+            }],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+
+    // Absent bias keeps the serialized study free of the key.
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = bias_study(None);
+    ir.validate().expect("hysteresis without bias should validate");
+    let json = serde_json::to_value(&ir.study).expect("serialize study");
+    assert!(json.get("bias_field_mT").is_none());
+
+    // A finite bias validates and round-trips exactly (B_z = 1 nT = 1e-6 mT).
+    ir.study = bias_study(Some([0.0, 0.0, 1.0e-6]));
+    ir.validate().expect("finite hysteresis bias should validate");
+    let json = serde_json::to_value(&ir.study).expect("serialize study");
+    assert_eq!(json["bias_field_mT"], serde_json::json!([0.0, 0.0, 1.0e-6]));
+    let back: StudyIR = serde_json::from_value(json).expect("deserialize study");
+    assert_eq!(back, ir.study);
+
+    ir.study = bias_study(Some([0.0, f64::NAN, 0.0]));
+    let errors = ir.validate().expect_err("non-finite bias must fail");
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("hysteresis.bias_field_mT must contain finite values")));
 }
 
 #[test]
@@ -3660,6 +3736,7 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3704,6 +3781,7 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3752,6 +3830,7 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,

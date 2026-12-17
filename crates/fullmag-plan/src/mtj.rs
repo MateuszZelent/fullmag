@@ -4865,6 +4865,7 @@ mod tests {
             per_layer_magnetization: true,
             dc_bias_current: 1.0e-3,
             circuit_id: Some("circ".to_string()),
+            bias_field_mT: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -6879,6 +6880,7 @@ mod tests {
             per_layer_magnetization: false,
             dc_bias_current: 0.0,
             circuit_id: None,
+            bias_field_mT: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,

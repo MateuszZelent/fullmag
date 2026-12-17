@@ -2143,6 +2143,9 @@ def _render_hysteresis_payload_args(payload: Mapping[str, object]) -> list[str]:
         args.append(f"dc_bias_current={_py_number(float(payload['dc_bias_current']))}")
     if payload.get("circuit_id") is not None:
         args.append(f"circuit_id={_py_repr(str(payload['circuit_id']))}")
+    if payload.get("bias_field_mT") is not None:
+        bias = tuple(float(component) for component in payload["bias_field_mT"])  # type: ignore[union-attr]
+        args.append(f"bias_field_mT={_py_literal(bias)}")
     return args
 
 
@@ -4885,7 +4888,7 @@ def _render_scene_stage_bootstrap(
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
-                "dc_bias_current", "circuit_id",
+                "dc_bias_current", "circuit_id", "bias_field_mT",
             },
         )
         kwargs = {}
@@ -4917,6 +4920,9 @@ def _render_scene_stage_bootstrap(
             kwargs["dc_bias_current"] = dc_bias
         if stage.get("circuit_id") not in (None, ""):
             kwargs["circuit_id"] = str(stage["circuit_id"])
+        bias_field = _scene_float_sequence(stage.get("bias_field_mT"), count=3)
+        if bias_field is not None:
+            kwargs["bias_field_mT"] = bias_field
         unsupported = (
             "orientation", "angular_family", "saturation", "settle_pipeline",
             "storage", "field_schedule", "schedule_refinements",

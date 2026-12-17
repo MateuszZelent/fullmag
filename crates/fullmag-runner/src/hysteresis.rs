@@ -829,11 +829,11 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             &fem_mesh_generation_id,
             problem,
             &current_m,
-            [
-                preparation_field_Apm * u_H[0],
-                preparation_field_Apm * u_H[1],
-                preparation_field_Apm * u_H[2],
-            ],
+            hysteresis_applied_field(
+                preparation_field_Apm,
+                u_H,
+                hysteresis_bias_h_apm(problem),
+            ),
             Some(HysteresisProgressContext {
                 point_idx: None,
                 field_m_t: preparation_field_mT,
@@ -894,7 +894,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     if !stop_after_saturation_probe {
         for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
             let H_Apm = field_mT_to_h_apm(H_mT);
-            let H_ext = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
+            let H_ext = hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem));
             let field_vector_A_per_m = H_ext;
             let planned_entry = sweep_plan.get(point_idx);
             let index_metadata = planned_entry
@@ -2291,7 +2291,7 @@ fn run_hysteresis_saturation_probe(
             fem_mesh_generation_id,
             problem,
             &current_m,
-            [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]],
+            hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem)),
             Some(HysteresisProgressContext {
                 point_idx: None,
                 field_m_t: field_value_mT,
@@ -6150,6 +6150,28 @@ fn field_mT_to_h_apm(field_mT: f64) -> f64 {
     field_mT * 1.0e-3 / MU0_H_PER_M
 }
 
+/// Constant bias H_bias (A/m) of a Hysteresis stage, if authored.
+fn hysteresis_bias_h_apm(problem: &ProblemIR) -> Option<[f64; 3]> {
+    match &problem.study {
+        StudyIR::Hysteresis {
+            bias_field_mT: Some(bias_mT),
+            ..
+        } => Some(bias_mT.map(field_mT_to_h_apm)),
+        _ => None,
+    }
+}
+
+/// Applied field of one sweep point: H_i = H_bias + h_i u_H
+/// (docs/physics/0930-hysteresis-sweep-semantics.md, section 2.1).
+/// Without a bias the result is exactly h_i u_H, as before the bias existed.
+fn hysteresis_applied_field(h_apm: f64, u_H: [f64; 3], bias_h_apm: Option<[f64; 3]>) -> [f64; 3] {
+    let swept = [h_apm * u_H[0], h_apm * u_H[1], h_apm * u_H[2]];
+    match bias_h_apm {
+        Some(bias) => [bias[0] + swept[0], bias[1] + swept[1], bias[2] + swept[2]],
+        None => swept,
+    }
+}
+
 fn materialize_settle_steps(pipeline: Option<&SettlePipelineIR>) -> Vec<PlannedSettleStep> {
     match pipeline {
         Some(SettlePipelineIR::Sequence { steps }) => steps
@@ -6517,7 +6539,8 @@ fn run_hysteresis_angular_family_variant(
 
     for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
         let H_Apm = field_mT_to_h_apm(H_mT);
-        let field_vector_A_per_m = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
+        let field_vector_A_per_m =
+            hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem));
         let point_run = run_settle_at_field_with_session(
             &plan.backend_plan,
             fem_mesh_generation_id,
@@ -6825,7 +6848,8 @@ fn run_hysteresis_adaptive_refinement(
             let point_id = next_point_id;
             next_point_id += 1;
             let field_Apm = field_mT_to_h_apm(candidate.field_value_mT);
-            let field_vector_A_per_m = [field_Apm * u_H[0], field_Apm * u_H[1], field_Apm * u_H[2]];
+            let field_vector_A_per_m =
+                hysteresis_applied_field(field_Apm, u_H, hysteresis_bias_h_apm(problem));
             let solve_res = run_settle_at_field_with_session(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -7030,11 +7054,8 @@ fn run_hysteresis_minor_loops(
         let loop_id = format!("minor_loop_{:03}", idx + 1);
         let reversal_field_mT = configured.reversal_mT;
         let reversal_field_Apm = field_mT_to_h_apm(reversal_field_mT);
-        let reversal_field_vector_A_per_m = [
-            reversal_field_Apm * u_H[0],
-            reversal_field_Apm * u_H[1],
-            reversal_field_Apm * u_H[2],
-        ];
+        let reversal_field_vector_A_per_m =
+            hysteresis_applied_field(reversal_field_Apm, u_H, hysteresis_bias_h_apm(problem));
         let (reversal_magnetization, reversal_point, mut settle_trace) =
             if same_field_value(parent.point.field_value_mT, reversal_field_mT) {
                 let mut point = parent.point.clone();
@@ -7193,11 +7214,8 @@ fn run_hysteresis_minor_loops(
             let point_id = target_index + 1;
             let is_return_point = target_index + 1 == target_fields_mT.len();
             let target_field_Apm = field_mT_to_h_apm(target_field_mT);
-            let field_vector_A_per_m = [
-                target_field_Apm * u_H[0],
-                target_field_Apm * u_H[1],
-                target_field_Apm * u_H[2],
-            ];
+            let field_vector_A_per_m =
+                hysteresis_applied_field(target_field_Apm, u_H, hysteresis_bias_h_apm(problem));
             let solve_res = run_settle_at_field_with_session(
                 &plan.backend_plan,
                 fem_mesh_generation_id,
@@ -8280,6 +8298,7 @@ mod tests {
             per_layer_magnetization: false,
             dc_bias_current: 0.0,
             circuit_id: None,
+            bias_field_mT: None,
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,

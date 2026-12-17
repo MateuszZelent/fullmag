@@ -22175,6 +22175,7 @@ fn minimal_hysteresis_study() -> StudyIR {
         per_layer_magnetization: false,
         dc_bias_current: 0.0,
         circuit_id: None,
+        bias_field_mT: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

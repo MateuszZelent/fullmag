@@ -4121,6 +4121,8 @@ class Hysteresis:
     per_layer_magnetization: bool = False
     dc_bias_current: float = 0.0
     circuit_id: str | None = None
+    # Constant mu0*H_bias in mT added to every point: H_i = H_bias + h_i u_H.
+    bias_field_mT: tuple[float, float, float] | None = None
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -4203,6 +4205,12 @@ class Hysteresis:
         object.__setattr__(self, "dc_bias_current", dc_bias)
         if self.circuit_id is not None:
             object.__setattr__(self, "circuit_id", require_non_empty(str(self.circuit_id), "circuit_id"))
+        if self.bias_field_mT is not None:
+            object.__setattr__(
+                self,
+                "bias_field_mT",
+                _normalize_finite_vec3(self.bias_field_mT, "bias_field_mT"),
+            )
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -4255,6 +4263,8 @@ class Hysteresis:
             payload["dc_bias_current"] = self.dc_bias_current
         if self.circuit_id is not None:
             payload["circuit_id"] = self.circuit_id
+        if self.bias_field_mT is not None:
+            payload["bias_field_mT"] = list(self.bias_field_mT)
         if self._table_autosave is not None:
             payload["sampling"]["table_autosave"] = self._table_autosave.to_ir()
         return payload

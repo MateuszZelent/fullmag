@@ -2864,6 +2864,7 @@ fn build_hysteresis_problem(
         per_layer_magnetization: true,
         dc_bias_current,
         circuit_id: circuit_opt.map(|c| c.id),
+        bias_field_mT: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

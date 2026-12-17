@@ -17,7 +17,17 @@ Quasistatic hysteresis loops are a primary scientific diagnostic in micromagneti
 
 Hysteresis is treated as a sequence of equilibrium or metastable states. For each external field magnitude $h_i$ along a unit direction vector $\mathbf{u}_H$, the total magnetic field is:
 
-$$\mathbf{H}_{\text{ext}, i} = h_i \mathbf{u}_H$$
+$$\mathbf{H}_{\text{ext}, i} = \mathbf{H}_{\text{bias}} + h_i \mathbf{u}_H$$
+
+$\mathbf{H}_{\text{bias}}$ is an optional constant bias field that stays the
+same at every point of the stage. It is zero when it is not authored, which
+gives the original definition $\mathbf{H}_{\text{ext}, i} = h_i \mathbf{u}_H$.
+A typical use is a small field that breaks a symmetry, for example a sweep of
+$B_y$ from $-100$ to $-15$ mT with a constant $B_z = +1$ nT. This is the
+mumax-style loop `B_ext = vector(0, B, 1e-9)` with one `minimize()` per field.
+The sweep field replaces any uniform Zeeman field authored on the problem
+(`b_ext`). A constant part of the field must therefore be given as the bias,
+not as `b_ext`.
 
 The magnetization $\mathbf{m}$ is relaxed to a local minimum of the total energy density:
 
@@ -35,8 +45,14 @@ We define the following scalar observables:
 - Transverse component: $\mathbf{m}_{\text{transverse}} = \langle\mathbf{m}\rangle - m_{\parallel} \mathbf{u}_H$
 
 #### Metrics
-- Remanence $M_{r\pm}$: Interpolated value of $m_{\parallel}$ at $H_{\text{ext}} = 0$.
-- Coercivity $H_{c\pm}$: Interpolated value of $H_{\text{ext}}$ where $m_{\parallel} = 0$.
+- Field coordinate of a point: all loop metrics use the swept amplitude
+  $h_i$ (the authored `field_values_mT`), not $|\mathbf{H}_{\text{ext}, i}|$.
+  A bias parallel to $\mathbf{u}_H$ therefore shifts the loop along the
+  field axis, and a perpendicular bias changes the equilibrium states but not
+  the field coordinate. Point records report the full vector
+  $\mathbf{H}_{\text{ext}, i}$, bias included.
+- Remanence $M_{r\pm}$: Interpolated value of $m_{\parallel}$ at $h = 0$.
+- Coercivity $H_{c\pm}$: Interpolated value of $h$ where $m_{\parallel} = 0$.
 - Differential susceptibility diagnostic:
   $\chi_{\Delta,i}=\Delta m_{\parallel}/\Delta H_{\text{mT}}$ between adjacent
   settled points. Fullmag reports the maximum absolute finite value in
@@ -49,6 +65,8 @@ We define the following scalar observables:
 - Loop Area (Energy Dissipation):
   
   $$W = \mu_0 \oint \mathbf{M} \cdot d\mathbf{H}_{\text{ext}}$$
+  The bias is constant, so $d\mathbf{H}_{\text{ext}} = \mathbf{u}_H\,dh$ and
+  the bias does not enter $W$ directly.
   Fullmag also reports `loop_closure_summary` with the first/last field gap
   and $m_{\parallel}$ gap. `loop_area` remains numeric for compatibility, but
   its metric status is `warning` unless the sampled path returns to the initial
@@ -72,6 +90,7 @@ or loop-completeness diagnostics.
 |---|---|---|
 | $\mathbf{H}_{\text{ext}}$ | External magnetic field vector | $\text{A/m}$ |
 | $h_i$ | Field amplitude at step $i$ | $\text{A/m}$ |
+| $\mathbf{H}_{\text{bias}}$ | Constant bias field of the stage (default zero) | $\text{A/m}$ |
 | $\mu_0$ | Vacuum permeability ($4\pi \times 10^{-7}$) | $\text{H/m}$ |
 | $M_s$ | Saturation magnetization | $\text{A/m}$ |
 | $\mathbf{m}$ | Normalized local magnetization vector | $1$ |
@@ -90,6 +109,8 @@ $\mathbf{H}_{\text{ext}}$ in $\text{A/m}$; lowering therefore records
 `authored_unit="mT"`, `canonical_quantity="h_ext"`,
 `canonical_unit="A/m"`, `display_unit="mT"`, and
 `mu0_h_per_m=1.2566370614359172e-6`.
+The optional `bias_field_mT` is the vector $\mu_0 \mathbf{H}_{\text{bias}}$ in
+millitesla with the same convention; $1$ nT is `1e-6` mT.
 
 ### 2.3 Assumptions and Approximations
 - **Quasistatic limit:** The sweep rate $dH/dt$ is assumed to be slow enough that magnetization relaxes fully to a steady state at each step.
@@ -306,7 +327,22 @@ study.stages.add_hysteresis_sweep(
     initial_protocol="positive_saturation",
     settle_pipeline=fm.SettlePipeline([...])
 )
+
+# mumax-style loop with a constant transverse bias (B_z = +1 nT):
+study.stages.add_hysteresis_sweep(
+    field_values_mT=list(range(-99, -14)),
+    direction=(0.0, 1.0, 0.0),
+    bias_field_mT=(0.0, 0.0, 1e-6),
+    initial_protocol="as_authored",
+    settle_pipeline=fm.SettlePipeline([
+        fm.RelaxStep(method="projected_gradient_bb", torque_tolerance=0.7957747154594766,
+                     on_non_convergence="stop_stage"),
+    ]),
+)
 ```
+Each such call is one stage. A script with a relaxation, three sweeps and a
+time run has five stages; the number of points and the settle steps of each
+sweep are independent.
 
 ### 4.2 ProblemIR Representation
 `StudyIR` is extended to support `Hysteresis` containing a `field_schedule`, `settle_pipeline`, and `storage_policy`.
@@ -376,6 +412,9 @@ are included in the final metrics calculation.
   pipeline constraints
 - [x] Planner routes canonical hysteresis as one workflow stage and leaves
   per-point field injection to runtime
+- [ ] Constant bias field `bias_field_mT` ($\mathbf{H}_{\text{bias}}$) in the
+  Python API, ProblemIR, runner field injection, point records and canonical
+  script export
 - [x] Runner execution for average-only major-loop workflow, settle trace,
   auto-saturation probe artifacts, selected snapshots, and explicit
   average-weighting provenance

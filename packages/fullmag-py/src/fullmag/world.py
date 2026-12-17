@@ -7552,10 +7552,29 @@ class StudyStagesBuilder:
         per_layer_magnetization: bool = False,
         dc_bias_current: float = 0.0,
         circuit_id: str | None = None,
+        bias_field_mT: tuple[float, float, float] | None = None,
     ) -> "StudyStagesBuilder":
-        """Add a canonical hysteresis sweep stage."""
+        """Add a canonical hysteresis sweep stage.
+
+        The stage applies ``H_i = H_bias + h_i u_H`` at every point; the sweep
+        field replaces a uniform ``b_ext``. ``bias_field_mT`` is the constant
+        ``mu0 H_bias`` in mT, for example ``(0, 0, 1e-6)`` for ``B_z = 1 nT``.
+        """
         from fullmag.model.study import Hysteresis, SaveField, SaveScalar
         s = _state
+        if (
+            bias_field_mT is None
+            and s._b_ext is not None
+            and any(component != 0.0 for component in s._b_ext)
+        ):
+            # The runner replaces the uniform field at every point (H_i = H_bias + h_i u_H).
+            warnings.warn(
+                "add_hysteresis_sweep(): the sweep field replaces the active b_ext "
+                f"{tuple(s._b_ext)} T at every point; pass a constant part as "
+                "bias_field_mT=(bx, by, bz) in mT",
+                UserWarning,
+                stacklevel=2,
+            )
         outputs = s._outputs if s._outputs else [
             SaveField(field="m", every=1e-12),
             SaveScalar(scalar="E_total", every=1e-12),
@@ -7588,6 +7607,7 @@ class StudyStagesBuilder:
             per_layer_magnetization=per_layer_magnetization,
             dc_bias_current=dc_bias_current,
             circuit_id=resolved_circuit_id,
+            bias_field_mT=bias_field_mT,
             _table_autosave=s._table_autosave,
         )
         return self.add_stage(stage)
