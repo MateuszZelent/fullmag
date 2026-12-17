@@ -77,6 +77,13 @@ class HysteresisBiasFieldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._study(bias_field_mT=(0.0, 1.0))
 
+    def test_bias_is_rejected_with_angular_family(self) -> None:
+        with self.assertRaises(ValueError):
+            self._study(
+                bias_field_mT=(0.0, 0.0, 1e-6),
+                angular_family=fm.HysteresisAngularFamily.sample_angles([0.0, 45.0]),
+            )
+
     def test_canonical_script_renders_bias(self) -> None:
         args = _render_hysteresis_payload_args(self._study(bias_field_mT=(0, 0, 1e-6)).to_ir())
         self.assertIn("bias_field_mT=(0, 0, 1e-06)", args)

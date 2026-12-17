@@ -5145,6 +5145,13 @@ match &study {
                 "study.stages[].hysteresis.bias_field_mT must contain finite values".to_string(),
             );
         }
+        if bias_field_mT.is_some() && angular_family.is_some() {
+            // The bias frame of a rotating sweep axis is not defined yet.
+            errors.push(
+                "study.stages[].hysteresis.bias_field_mT is not supported with angular_family"
+                    .to_string(),
+            );
+        }
         if circuit_id
             .as_deref()
             .is_some_and(|cid| cid.trim().is_empty())

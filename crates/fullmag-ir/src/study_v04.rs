@@ -822,6 +822,7 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "schedule_refinements",
             "adaptive_refinement",
             "minor_loops",
+            "bias_field_mT",
             "sampling",
             "spatial_representation",
         ],

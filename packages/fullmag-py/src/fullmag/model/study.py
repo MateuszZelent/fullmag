@@ -4211,6 +4211,9 @@ class Hysteresis:
                 "bias_field_mT",
                 _normalize_finite_vec3(self.bias_field_mT, "bias_field_mT"),
             )
+            if self.angular_family is not None:
+                # The bias frame of a rotating sweep axis is not defined yet.
+                raise ValueError("bias_field_mT is not supported with angular_family")
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
