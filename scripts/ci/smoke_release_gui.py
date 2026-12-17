@@ -87,13 +87,20 @@ def check_external_ui(root: Path, home: str, env: dict) -> None:
             body = b"""<!DOCTYPE html><title>Fullmag</title>
             <script>
             (async () => {
-                let result = "granted";
-                try {
-                    await window.__TAURI__.core.invoke("workspace_list", {query: {kind: "script"}});
-                } catch (error) {
-                    result = String(error);
+                const commands = {
+                    workspace_list: {query: {kind: "script"}},
+                    desktop_window: {action: "attach"},
+                };
+                const result = {};
+                for (const [command, args] of Object.entries(commands)) {
+                    try {
+                        await window.__TAURI__.core.invoke(command, args);
+                        result[command] = "granted";
+                    } catch (error) {
+                        result[command] = String(error);
+                    }
                 }
-                await fetch("/result", {method: "POST", body: result});
+                await fetch("/result", {method: "POST", body: JSON.stringify(result)});
             })();
             </script>"""
             self.send_response(200)
@@ -117,10 +124,11 @@ def check_external_ui(root: Path, home: str, env: dict) -> None:
         try:
             ui = subprocess.Popen([root / "bin/fullmag-ui"], env=dict(env, FULLMAG_UI_URL=url), cwd=home)
             try:
-                result = reports.get(timeout=40)
-                if "workspace_list not allowed by ACL" not in result:
-                    raise RuntimeError(f"Expected a Tauri ACL refusal for a foreign origin, got {result!r}")
-                print("Verified that an external loopback UI cannot read the workspace")
+                result = json.loads(reports.get(timeout=40))
+                for command in ("workspace_list", "desktop_window"):
+                    if f"{command} not allowed by ACL" not in result.get(command, ""):
+                        raise RuntimeError(f"Expected an external UI ACL refusal for {command}, got {result!r}")
+                print("Verified that an external loopback UI cannot read the workspace or change its frame")
             finally:
                 # The external test page has no owned API or work to save.
                 if ui.poll() is None:
@@ -160,6 +168,18 @@ def smoke(root: Path) -> None:
             else:
                 raise RuntimeError("Missing Tauri window or packaged API")
             check_api(root, api)
+            # GTK removes the system decorations only after the actual Control Room
+            # renderer attaches its window controls. Xvfb has no window manager.
+            motif = connection.intern_atom("_MOTIF_WM_HINTS")
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                hints = window.get_full_property(motif, X.AnyPropertyType)
+                if hints and len(hints.value) >= 3 and hints.value[0] & 2 and hints.value[2] == 0:
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("The packaged workspace did not attach its desktop window controls")
+            print("Verified the packaged renderer attached the custom desktop frame")
             window.send_event(event.ClientMessage(
                 window=window, client_type=connection.intern_atom("WM_PROTOCOLS"),
                 data=(32, [connection.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]),

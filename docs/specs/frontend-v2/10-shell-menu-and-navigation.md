@@ -80,6 +80,17 @@ Przycisk zamknięcia obcej instancji ma własne pole co najmniej 24 px i nie nac
 
 Aktywna karta zdalnego backendu (`remote`) nie renderuje pośredniego paska informacyjnego pomiędzy paskiem kart instancji a kartą nagłówka `app-menu`. Zamiast tego szczegóły i akcje połączenia zdalnego (adres endpointu z kopiowaniem i otwarciem linku, tryb uwierzytelniania, aktywna sesja lub projekt, powrót do lobby zdalnych sesji oraz `Disconnect`) są dostępne z dedykowanego przycisku połączenia zdalnego obok menu `Help` w głównym pasku aplikacji (oraz w nagłówku lobby zdalnego), który otwiera dedykowane okno modalne połączenia zdalnego.
 
+### Pasek okna w aplikacji desktopowej
+
+Główne okno Tauri z własnym API i okna uruchomionych skryptów otwierają się
+zmaksymalizowane w obszarze roboczym systemu. Po podłączeniu kontrolek w pasku
+kart aplikacja wyłącza systemową ramkę. Pusty obszar służy do przeciągania.
+Podwójne kliknięcie zmienia rozmiar okna. Minimalizacja, przywracanie,
+maksymalizacja i zamknięcie dotyczą wyłącznie okna wywołującego. Zamknięcie
+zachowuje potwierdzenie zatrzymania skryptu. Tryb pracy Alt+Shift+F pozostaje
+niezależny od rozmiaru okna. Przeglądarka, osadzona karta i zewnętrzny adres
+`FULLMAG_UI_URL` zachowują dotychczasowe sterowanie.
+
 ## 2. Workspace Contexts
 
 Top-level contexts are:

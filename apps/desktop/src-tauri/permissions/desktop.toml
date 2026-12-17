@@ -1,4 +1,9 @@
 [[permission]]
+identifier = "allow-own-window"
+description = "Use the title bar of the calling Fullmag window."
+commands.allow = ["desktop_window"]
+
+[[permission]]
 identifier = "allow-owned-workspace"
 description = "Use the desktop workspace and consent-checked script commands of this Fullmag instance."
 commands.allow = [

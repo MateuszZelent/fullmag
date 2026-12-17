@@ -6,6 +6,7 @@ mod api_sidecar;
 mod commands;
 mod compute_probe;
 mod desktop_acl;
+mod desktop_window;
 mod provenance;
 mod recent_index;
 mod script_run;
@@ -113,6 +114,7 @@ fn main() {
             let owned_ui = sidecar.as_ref().map(|_| parsed_url.clone());
             if let Some(ui) = &owned_ui {
                 app.add_capability(desktop_acl::workspace_capability(ui))?;
+                app.add_capability(desktop_window::capability("main", ui))?;
             }
             let allow_blank = window_bridge_bootstrap.is_some();
             let navigation = move |target: &url::Url| {
@@ -122,21 +124,23 @@ fn main() {
                 })
             };
 
-            if let Some(bootstrap) = window_bridge_bootstrap {
+            let initial_url = if let Some(ref bootstrap) = window_bridge_bootstrap {
                 bootstrap
                     .validate_for_url(parsed_url.as_str())
                     .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
-                let blank_url: url::Url = "about:blank".parse().map_err(|error| {
-                    Box::<dyn std::error::Error>::from(format!("invalid about:blank URL: {error}"))
-                })?;
-                let window =
-                    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(blank_url))
-                        .on_navigation(navigation)
-                        .title("Fullmag")
-                        .inner_size(1400.0, 900.0)
-                        .min_inner_size(800.0, 600.0)
-                        .center()
-                        .build()?;
+                "about:blank".parse()?
+            } else {
+                parsed_url.clone()
+            };
+            let window = desktop_window::configure(
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
+                    .on_navigation(navigation)
+                    .title("Fullmag"),
+                app.handle(),
+                sidecar.is_some(),
+            )
+            .build()?;
+            if let Some(bootstrap) = window_bridge_bootstrap {
                 let cookie_str = bootstrap
                     .to_static_set_cookie_string()
                     .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
@@ -147,14 +151,6 @@ fn main() {
                 })?;
                 window.set_cookie(cookie)?;
                 window.navigate(parsed_url)?;
-            } else {
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
-                    .on_navigation(navigation)
-                    .title("Fullmag")
-                    .inner_size(1400.0, 900.0)
-                    .min_inner_size(800.0, 600.0)
-                    .center()
-                    .build()?;
             }
 
             if let Some(mut sidecar) = sidecar {
@@ -165,6 +161,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(desktop_acl::with_live_sidecar(tauri::generate_handler![
+            desktop_window::desktop_window,
             commands::open_file_dialog,
             commands::open_project_dialog,
             commands::open_project_archive_dialog,

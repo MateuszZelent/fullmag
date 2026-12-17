@@ -32,6 +32,16 @@ These packages omit libCEED, oneMKL and SLEPc.
 The Windows build runs the native C++ loops without OpenMP. Features that use
 a managed compute service require a separate service configuration.
 
+## Using the desktop window
+
+Fullmag opens maximized and keeps the system taskbar available. Use the three
+buttons beside the tabs to minimize, restore or maximize, and close the window.
+Drag the space between the tabs and buttons to move it. Double-click that space
+to restore or maximize. Closing a running script window asks for confirmation.
+
+The Home footer saves your **Telemetry** preference. This build collects no
+usage data. Solver and GPU statistics remain available in either position.
+
 ## Run a study in the window
 
 Copy the whole `examples` directory to a writable folder in your home directory.

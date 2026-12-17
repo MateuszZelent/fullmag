@@ -30,6 +30,7 @@ import {
   sessionPreviewSelection,
   useSessionPreviewSelection,
 } from "./sessionPreviewSelection";
+import { DesktopWindowFrame } from "./DesktopWindowFrame";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 import { useWorkspaceFullscreen } from "./workspaceFullscreenPreference";
 
@@ -407,37 +408,39 @@ export function InstanceTabStrip() {
           ))}
         </TabsList>
       </Tabs>
-      <div className="fm-instance-tabs__actions">
-        {analyzeTabs.tabs.length > 0 ? (
+      <DesktopWindowFrame>
+        <div className="fm-instance-tabs__actions">
+          {analyzeTabs.tabs.length > 0 ? (
+            <Button
+              aria-label="New Analyze Studio tab"
+              className="fm-instance-tabs__new-analyze"
+              data-new-analyze-tab="true"
+              onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
+              size="icon"
+              title="New Analyze Studio tab"
+              type="button"
+              variant="ghost"
+            >
+              <Plus aria-hidden="true" size={13} />
+            </Button>
+          ) : null}
           <Button
-            aria-label="New Analyze Studio tab"
-            className="fm-instance-tabs__new-analyze"
-            data-new-analyze-tab="true"
-            onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
-            size="icon"
-            title="New Analyze Studio tab"
+            className="fm-instance-tabs__add-remote"
+            data-action="connect-remote"
+            onClick={() => remoteBackends.openDialog()}
+            size="sm"
+            title="Open a Remote session or connect to a Fullmag server"
             type="button"
             variant="ghost"
           >
-            <Plus aria-hidden="true" size={13} />
+            <Plus aria-hidden="true" size={12} />
+            <span>Remote</span>
           </Button>
-        ) : null}
-        <Button
-          className="fm-instance-tabs__add-remote"
-          data-action="connect-remote"
-          onClick={() => remoteBackends.openDialog()}
-          size="sm"
-          title="Open a Remote session or connect to a Fullmag server"
-          type="button"
-          variant="ghost"
-        >
-          <Plus aria-hidden="true" size={12} />
-          <span>Remote</span>
-        </Button>
-        {remote.activeRemoteId === null ? (
-          <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
-        ) : null}
-      </div>
+          {remote.activeRemoteId === null ? (
+            <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
+          ) : null}
+        </div>
+      </DesktopWindowFrame>
     </nav>
   );
 }
