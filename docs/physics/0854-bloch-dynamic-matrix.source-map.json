@@ -142,6 +142,7 @@
         "fem-native",
         "fem-window-policy",
         "fem-window-shifts",
+        "fem-window-csr",
         "fem-window-guard",
         "fem-window-projection",
         "fem-check"
@@ -511,6 +512,12 @@
       "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
       "symbol": "solve_dense_production_modal_window_payload",
       "responsibility": "Podział okna i wybór kandydatów"
+    },
+    {
+      "id": "fem-window-csr",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
+      "symbol": "bounded_magnetic_floquet_window",
+      "responsibility": "Wspólna reguła dla macierzy gęstej i CSR w punkcie Gamma"
     },
     {
       "id": "fem-window-guard",

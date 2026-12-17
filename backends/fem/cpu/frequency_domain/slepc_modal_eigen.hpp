@@ -1019,6 +1019,7 @@ struct SLEPcSparseGyrotropicModalEigenRequest {
     const FloquetSharedDomainSparseModalOperator *floquet_shared_domain_operator = nullptr;
     void *cancel_user_data = nullptr;
     int (*cancel_requested)(void *user_data) = nullptr;
+    bool bounded_floquet_window = false;
 };
 
 SLEPcTinyGyrotropicModalEigenResult

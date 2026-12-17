@@ -312,7 +312,9 @@ przedziały. W każdym szukamy wartości najbliższych środkowi przedziału.
 Gdy zbieżny przebieg SLEPc zwróci dodatnią częstość poza przeszukiwanym
 przedziałem, a wszystkie znalezione w nim wektory przejdą kontrolę residuum,
 nie zwiększamy liczby szukanych wartości wyłącznie po to, aby wypełnić
-lokalny limit. Dotyczy to także $\Gamma$. W diagnostyce takiego przedziału
+lokalny limit. Reguła obowiązuje dla gęstego operatora przy niezerowej
+fazie oraz dla rzeczywistej macierzy rzadkiej CSR w punkcie $\Gamma$.
+W diagnostyce takiego przedziału
 pojawia się `window_guard_reached=true`. Wynik zachowuje status
 `best_effort` bez gwarancji kompletności. Brak zbieżności solvera
 pozostaje błędem.
@@ -627,6 +629,7 @@ Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 | `backends/fem/src/frequency_domain/modal_eigen_solver.cpp` | `solve_modal_eigen_contract` | Wybór operatora Poissona i solvera modalnego |
 | `crates/fullmag-runner/src/fem/eigen_native_window.rs` | `native_modal_window_completeness_policy` | Zasady przeszukiwania okna przy zerowej i niezerowej fazie |
 | `backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp` | `solve_dense_production_modal_window_payload` | Podział okna i wybór kandydatów |
+| `backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp` | `bounded_magnetic_floquet_window` | Wspólna reguła dla macierzy gęstej i CSR w punkcie Gamma |
 | `backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp` | `solve_slepc_gyrotropic_modal_eigen_with_matrices` | Warunek zakończenia przeszukiwania przedziału |
 | `crates/fullmag-runner/src/fem/eigen_native_result.rs` | `independent_bdmm_modes` | Rzutowanie na sektor fizyczny i kontrola residuum |
 | `crates/fullmag-runner/src/fem/eigen_bdmm.rs` | `project_path` | Wagi modów i harmonicznych na tetraedrach |

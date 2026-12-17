@@ -2373,6 +2373,7 @@ solve_slepc_sparse_gyrotropic_modal_eigen(
     solve_request.max_outer_iterations = request.max_outer_iterations;
     solve_request.max_linear_iterations = request.max_linear_iterations;
     solve_request.phase_convention = request.phase_convention;
+    solve_request.bounded_floquet_window = request.bounded_floquet_window;
     result = solve_slepc_gyrotropic_modal_eigen_with_matrices(
         solve_request,
         stiffness,
