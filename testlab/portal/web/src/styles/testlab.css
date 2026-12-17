@@ -1091,8 +1091,9 @@
   flex: 1 1 auto;
   max-height: 480px;
   overflow-y: auto;
-  background: #0d1117;
-  color: #e6edf3;
+  color-scheme: inherit;
+  background: var(--fm-editor-bg);
+  color: var(--fm-text-primary);
   font-family: var(--fm-font-mono);
   font-size: 11.5px;
   line-height: 1.5;
@@ -1100,12 +1101,12 @@
 
 .tl-log-empty {
   padding: 20px;
-  color: #8b949e;
+  color: var(--fm-text-muted);
   font-size: 12px;
 }
 
 .tl-log-group {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--fm-border-subtle);
 }
 
 .tl-log-group__head {
@@ -1115,8 +1116,8 @@
   gap: 8px;
   padding: 7px 12px;
   border: 0;
-  background: #161b22;
-  color: #e6edf3;
+  background: var(--fm-editor-gutter);
+  color: var(--fm-text-primary);
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1125,7 +1126,12 @@
 }
 
 .tl-log-group__head:hover {
-  background: #1f2630;
+  background: color-mix(in oklab, var(--fm-editor-gutter) 90%, var(--fm-text-primary) 10%);
+}
+
+.tl-log-group__head:focus-visible {
+  outline: 2px solid var(--fm-accent);
+  outline-offset: -2px;
 }
 
 .tl-log-group__title {
@@ -1133,7 +1139,7 @@
 }
 
 .tl-log-group__meta {
-  color: #8b949e;
+  color: var(--fm-text-muted);
   font-size: 11px;
   font-weight: 400;
 }
@@ -1158,38 +1164,38 @@
 }
 
 .tl-log-line:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--fm-editor-active-line);
 }
 
 .tl-log-line--stderr {
-  background: rgba(239, 68, 68, 0.09);
-  color: #fca5a5;
+  background: var(--fm-editor-diff-del);
+  color: var(--fm-danger-text);
 }
 
 .tl-log-line--step {
-  color: #7dd3fc;
+  color: var(--fm-info-text);
 }
 
 .tl-log-line--build {
-  color: #c4b5fd;
+  color: var(--fm-stale-text);
 }
 
 .tl-log-line--verify {
-  color: #86efac;
+  color: var(--fm-success-text);
 }
 
 .tl-log-line--muted {
-  color: #8b949e;
+  color: var(--fm-text-muted);
 }
 
 .tl-log-line__no {
   text-align: right;
-  color: #98a2b1;
+  color: var(--fm-editor-gutter-text);
   user-select: none;
 }
 
 .tl-log-line__ts {
-  color: #98a2b1;
+  color: var(--fm-editor-gutter-text);
   font-size: 10.5px;
 }
 
@@ -1198,39 +1204,57 @@
   font-weight: 700;
   padding: 0 4px;
   border-radius: 3px;
+  border: 1px solid color-mix(in oklab, var(--fm-text-muted) 24%, transparent);
   text-align: center;
-  background: rgba(255, 255, 255, 0.08);
-  color: #cbd5e1;
+  background: color-mix(in oklab, var(--fm-text-muted) 10%, var(--fm-editor-bg));
+  color: var(--fm-text-secondary);
 }
 
 .tl-log-badge--build {
-  background: rgba(167, 139, 250, 0.2);
-  color: #ddd6fe;
+  background: color-mix(in oklab, var(--fm-stale) 12%, var(--fm-editor-bg));
+  border-color: color-mix(in oklab, var(--fm-stale) 32%, transparent);
+  color: var(--fm-stale-text);
 }
 
 .tl-log-badge--step {
-  background: rgba(56, 189, 248, 0.2);
-  color: #bae6fd;
+  background: color-mix(in oklab, var(--fm-info) 12%, var(--fm-editor-bg));
+  border-color: color-mix(in oklab, var(--fm-info) 32%, transparent);
+  color: var(--fm-info-text);
 }
 
 .tl-log-badge--stderr {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fecaca;
+  background: color-mix(in oklab, var(--fm-danger) 12%, var(--fm-editor-bg));
+  border-color: color-mix(in oklab, var(--fm-danger) 36%, transparent);
+  color: var(--fm-danger-text);
 }
 
 .tl-log-badge--verify {
-  background: rgba(34, 197, 94, 0.2);
-  color: #bbf7d0;
+  background: color-mix(in oklab, var(--fm-success) 12%, var(--fm-editor-bg));
+  border-color: color-mix(in oklab, var(--fm-success) 32%, transparent);
+  color: var(--fm-success-text);
 }
 
 .tl-log-badge--muted {
-  background: rgba(148, 163, 184, 0.16);
-  color: #94a3b8;
+  background: color-mix(in oklab, var(--fm-text-muted) 10%, var(--fm-editor-bg));
+  border-color: color-mix(in oklab, var(--fm-text-muted) 22%, transparent);
+  color: var(--fm-text-muted);
 }
 
 .tl-log-line__text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+@media (forced-colors: active) {
+  .tl-log-console__body,
+  .tl-log-group,
+  .tl-log-badge {
+    border-color: CanvasText;
+  }
+
+  .tl-log-group__head {
+    border-bottom: 1px solid ButtonBorder;
+  }
 }
 
 .tl-section-kicker {
