@@ -98,6 +98,25 @@ impl LocalLiveWorkspaceState {
         self.field_generation = None;
     }
 
+    /// A preview regenerated from the idle runtime can lack capture coordinates.
+    /// Keep the active copy in sync with its cache even after a delta drains the cache.
+    pub(crate) fn set_idle_preview(
+        &mut self,
+        mut preview: Option<fullmag_runner::LivePreviewField>,
+    ) {
+        let step = &mut self.live_state.latest_step;
+        if let Some(field) = preview.as_mut() {
+            if step.is_physical_observation()
+                && step.step > 0
+                && field.source_step == 0
+                && field.source_time_seconds.is_none()
+            {
+                align_preview_field_source_coordinates(field, step.step, Some(step.time));
+            }
+        }
+        step.preview_field = preview;
+    }
+
     pub fn build_publish_payload(
         &self,
         include_mesh: bool,
@@ -383,7 +402,11 @@ impl LocalLiveWorkspace {
             state.superseded_pending_preview_fields.clear();
             state.clear_preview_cache = true;
             state.preview_cache_revision = state.preview_cache_revision.saturating_add(1);
-            state.field_generation = None;
+            // A terminal replacement, its generation and the cache clear form
+            // one transaction until take_publish_delta_parts drains them.
+            if !state.replace_latest_fields {
+                state.field_generation = None;
+            }
         });
     }
 
@@ -561,6 +584,35 @@ impl LocalLiveWorkspace {
 
     pub fn publish_snapshot(&self) {
         self.publisher.request_publish();
+    }
+
+    /// The normal deltas omit the plan after step zero. A short solve can otherwise
+    /// overwrite the prepared domain before the publisher sends its first sample.
+    pub fn publish_prepared_domain_and_wait(&self, timeout: std::time::Duration) -> Result<()> {
+        if !self.publisher.terminal.enabled() {
+            return Ok(());
+        }
+        let snapshot = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("prepared workspace lock poisoned"))?;
+            let mut snapshot = state.build_publish_payload(true, None, false);
+            if snapshot.metadata.is_none() {
+                snapshot.metadata = state.metadata.clone();
+            }
+            anyhow::ensure!(
+                snapshot.metadata.is_some(),
+                "prepared workspace lacks its execution plan"
+            );
+            snapshot
+        };
+        self.publisher.terminal.enqueue_and_wait(
+            terminal_publication::PublicationKind::PreparedDomain,
+            snapshot,
+            timeout,
+            &self.publisher.wake_tx,
+        )
     }
 
     /// Wait for this immutable terminal snapshot, not for a momentarily idle queue.
@@ -2458,6 +2510,84 @@ mod tests {
         assert_eq!(pending[0].config_revision, 2);
         assert_eq!(pending[0].vector_field_values, vec![0.0, 0.0, 2.0]);
         assert_eq!(state.preview_cache_revision, 2);
+    }
+
+    #[test]
+    fn script_mode_close_preserves_an_unsent_terminal_field_generation() {
+        let mut state = workspace_with_domain_mesh().snapshot();
+        let mut field = preview_field("H_eff", 1, 2.0);
+        field.spatial_kind = "grid".into();
+        field.quantity_domain = "full_domain".into();
+        let mut update = preview_update(field);
+        update.finished = true;
+        update.stats.step = 4;
+        update.cached_preview_fields = Some(vec![update.preview_field.take().unwrap()]);
+        ingest_preview_fields_from_update(&mut state, &mut update);
+        let generation = state.field_generation.clone().unwrap();
+
+        // Simulate closing before the publisher wakes up to take this delta.
+        let workspace = LocalLiveWorkspace::new(state, CurrentLivePublisher::disabled());
+        workspace.discard_retained_observations();
+        let mut closed = workspace.snapshot();
+        let first = closed.publish_delta();
+        assert!(first.replace_latest_fields && first.clear_preview_cache);
+        assert_eq!(first.field_generation, Some(generation));
+        assert_eq!(first.latest_fields.unwrap().0["H_eff"]["source_step"], 4);
+        let next = closed.publish_delta();
+        assert!(!next.replace_latest_fields);
+        assert!(next.field_generation.is_none());
+    }
+
+    #[test]
+    fn script_mode_prepared_domain_is_acknowledged_before_solver_samples() {
+        let mut initial = workspace_with_domain_mesh().snapshot();
+        initial.metadata = Some(serde_json::json!({"backend": "fem"}));
+        let publisher = CurrentLivePublisher::spawn_with_test_sink("test-session", |_, payload| {
+            assert_eq!(payload.metadata.as_ref().unwrap()["backend"], "fem");
+            assert!(payload.fem_mesh.is_some());
+            assert!(payload.latest_scalar_row.is_none());
+            assert!(!payload.replace_latest_fields);
+            Err(anyhow::anyhow!("rejected prepared domain"))
+        });
+        let workspace = LocalLiveWorkspace::new(initial, publisher);
+        let error = workspace
+            .publish_prepared_domain_and_wait(std::time::Duration::from_secs(5))
+            .expect_err("a rejected plan cannot admit a running solver");
+        assert!(format!("{error:#}").contains("rejected prepared domain"));
+    }
+
+    #[test]
+    fn script_mode_idle_preview_keeps_the_same_source_after_the_pending_cache_drains() {
+        let mut state = workspace_with_domain_mesh().snapshot();
+        state.live_state.latest_step.step = 4;
+        state.live_state.latest_step.time = 4.0e-13;
+        let field = preview_field("m", 0, 1.0);
+        state.set_idle_preview(Some(field.clone()));
+        upsert_cached_preview_field(&mut state, &field);
+        for payload in [
+            state.publish_delta(),
+            state.publish_delta(),
+            state.snapshot(),
+        ] {
+            let active = payload
+                .live_state
+                .unwrap()
+                .latest_step
+                .preview_field
+                .unwrap();
+            assert_eq!(active.source_step, 4);
+            assert_eq!(active.source_time_seconds, Some(4.0e-13));
+            assert_eq!(active.source_revision, 4);
+            assert_eq!(active.vector_field_values, field.vector_field_values);
+        }
+        let mut captured_initial = field;
+        captured_initial.source_time_seconds = Some(0.0);
+        captured_initial.source_revision = 13;
+        state.set_idle_preview(Some(captured_initial));
+        let initial = state.live_state.latest_step.preview_field.unwrap();
+        assert_eq!(initial.source_step, 0);
+        assert_eq!(initial.source_time_seconds, Some(0.0));
+        assert_eq!(initial.source_revision, 13);
     }
 
     #[test]
@@ -4407,6 +4537,82 @@ mod tests {
     }
 
     #[test]
+    fn script_mode_prepared_fem_domain_finishes_serialization_after_the_build_summary() {
+        let workspace = workspace_in_preparation_stage(PreparationStageId::DomainPreparation);
+        let summary = serde_json::json!({"n_nodes": 70, "duration_ms": 42});
+        apply_python_progress_event(
+            &workspace,
+            structured_event("mesh_build_summary", summary.clone()),
+        );
+        // ProblemIR export emits a separate phase after the mesher has returned.
+        for status in ["started", "heartbeat", "completed"] {
+            apply_python_progress_event(
+                &workspace,
+                structured_event(
+                    "mesh_build_phase",
+                    serde_json::json!({
+                        "phase": "postprocessing",
+                        "status": status,
+                        "progress_kind": "indeterminate",
+                        "progress_label": "serializing and validating shared-domain mesh",
+                    }),
+                ),
+            );
+        }
+        let detailed = workspace.snapshot().mesh_workspace.unwrap();
+        let planned = serde_json::json!({
+            "mesh_summary": {"backend": "fem", "node_count": 70, "element_count": 140},
+        });
+        let merged = merge_detailed_mesh_workspace(Some(planned.clone()), Some(&detailed)).unwrap();
+        assert_eq!(merged["last_build_summary"], summary);
+        assert!(merged["active_build"].is_null());
+        let phases = merged["mesh_pipeline_status"].as_array().unwrap();
+        assert!(phases
+            .iter()
+            .any(|p| p["id"] == "ready" && p["status"] == "active"));
+        assert!(phases
+            .iter()
+            .all(|p| p["id"] == "ready" || p["status"] == "done"));
+
+        // Reusing a cached domain can skip the Python mesher summary.
+        let mut cached = detailed.clone();
+        cached["last_build_summary"] = serde_json::Value::Null;
+        let revived = merge_detailed_mesh_workspace(Some(planned.clone()), Some(&cached)).unwrap();
+        assert!(revived["last_build_summary"].is_null());
+        assert!(revived["mesh_pipeline_status"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "ready" && p["status"] == "active"));
+
+        // An intermediate phase ending does not finish a new job or recover a failure.
+        for (key, value) in [
+            ("active_build", serde_json::json!({"status": "running"})),
+            ("last_build_error", serde_json::json!("validation failed")),
+        ] {
+            let mut other = detailed.clone();
+            other[key] = value;
+            let merged =
+                merge_detailed_mesh_workspace(Some(planned.clone()), Some(&other)).unwrap();
+            assert_eq!(merged[key], other[key]);
+            assert_eq!(
+                merged["mesh_pipeline_status"],
+                other["mesh_pipeline_status"]
+            );
+        }
+        for other in [
+            None,
+            Some(serde_json::json!({"mesh_summary": {"backend": "fdm"}})),
+        ] {
+            let merged = merge_detailed_mesh_workspace(other, Some(&detailed)).unwrap();
+            assert_eq!(
+                merged["mesh_pipeline_status"],
+                detailed["mesh_pipeline_status"]
+            );
+        }
+    }
+
+    #[test]
     fn mesh_events_update_canonical_preparation_stages() {
         let workspace = workspace_in_preparation_stage(PreparationStageId::DomainPreparation);
 
@@ -4582,7 +4788,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_failure_uses_safe_preparation_summary_and_keeps_raw_mesh_diagnostics() {
+    fn script_mode_mesh_failure_uses_safe_preparation_summary_and_keeps_raw_mesh_diagnostics() {
         let workspace = workspace_in_preparation_stage(PreparationStageId::Meshing);
 
         apply_python_progress_event(
@@ -4594,6 +4800,13 @@ mod tests {
                     "error": "raw mesher stderr with /private/model/path",
                     "message": "Shared-domain mesh build failed",
                 }),
+            ),
+        );
+        apply_python_progress_event(
+            &workspace,
+            structured_event(
+                "mesh_build_phase",
+                serde_json::json!({"phase": "postprocessing", "status": "completed"}),
             ),
         );
 
@@ -6002,6 +6215,13 @@ fn publish_requested_terminal(
         terminal_workspace_owner(state_source, identity)?;
         Ok(())
     }, |identity, snapshot| {
+        if identity.kind == terminal_publication::PublicationKind::PreparedDomain {
+            // The same scope, worker and acknowledgement as the regular live API.
+            // No solver rows have been queued yet. Do not drain terminal fields.
+            full_sink(session_id, snapshot)?;
+            *has_published = true;
+            return Ok(());
+        }
         // Preserve queued scalar history and the existing generation-aware
         // field replacement before acknowledging the immutable terminal state.
         build_pending_payload_from_workspace(state_source, payload, scalar_gate, diagnostics);
@@ -6930,6 +7150,15 @@ fn mesh_active_build_with_attempt_telemetry(
     payload: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let telemetry = mesh_attempt_telemetry_from_payload(payload)?;
+    // The indicator for an indeterminate phase belongs on that phase. By
+    // itself it identifies neither an active build nor a meshing attempt.
+    if telemetry
+        .as_object()?
+        .keys()
+        .all(|key| key == "progress_kind")
+    {
+        return None;
+    }
     let mut active_build = active_build.unwrap_or_else(|| serde_json::json!({}));
     if !active_build.is_object() {
         active_build = serde_json::json!({ "intent": active_build });
@@ -7200,6 +7429,47 @@ pub(crate) fn merge_detailed_mesh_workspace(
             planned.insert(key.to_string(), value.clone());
         }
     }
+    // ProblemIR serialization follows the mesher summary, including on
+    // cache hits without a fresh summary. Individual Python phases can
+    // finish while more work is pending. Only the successfully planned
+    // FEM domain closes this last phase, before its first publication.
+    let prepared_fem = planned.get("mesh_summary").is_some_and(|mesh| {
+        mesh["backend"] == "fem"
+            && mesh["node_count"].as_u64().unwrap_or_default() > 0
+            && mesh["element_count"].as_u64().unwrap_or_default() > 0
+    });
+    if prepared_fem
+        && planned
+            .get("active_build")
+            .is_none_or(serde_json::Value::is_null)
+        && planned
+            .get("last_build_error")
+            .is_none_or(serde_json::Value::is_null)
+        && planned
+            .get("mesh_pipeline_status")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|stages| {
+                stages
+                    .iter()
+                    .any(|p| p["id"] == "postprocessing" && p["status"] == "active")
+            })
+    {
+        let duration = planned
+            .get("last_build_summary")
+            .and_then(mesh_duration_ms_from_payload);
+        planned.insert(
+            "mesh_pipeline_status".to_string(),
+            mesh_build_pipeline_status_json(
+                Some("ready"),
+                false,
+                None,
+                Some(100),
+                Some("mesh ready"),
+                duration,
+                None,
+            ),
+        );
+    }
     planned_resource
 }
 
@@ -7315,11 +7585,28 @@ pub(crate) fn apply_python_progress_event(
                             false,
                         );
                     }
+                    // A late phase from the failed build cannot start a new one.
+                    "mesh_build_phase"
+                        if state
+                            .mesh_workspace
+                            .as_ref()
+                            .and_then(|workspace| workspace.get("last_build_error"))
+                            .is_some_and(|error| !error.is_null()) => {}
                     "mesh_build_phase" => {
                         let phase = payload
                             .get("phase")
                             .and_then(|value| value.as_str())
                             .unwrap_or("queued");
+                        let summary =
+                            if phase == "postprocessing" && existing_active_build.is_none() {
+                                state
+                                    .mesh_workspace
+                                    .as_mut()
+                                    .and_then(|workspace| workspace.get_mut("last_build_summary"))
+                                    .map(serde_json::Value::take)
+                            } else {
+                                None
+                            };
                         upsert_mesh_build_overlay(
                             state,
                             mesh_active_build_with_attempt_telemetry(
@@ -7329,7 +7616,7 @@ pub(crate) fn apply_python_progress_event(
                             .or(existing_active_build),
                             existing_airbox_target,
                             existing_object_targets,
-                            None,
+                            summary,
                             None,
                             Some(phase),
                             mesh_progress_percent_from_payload(&payload),

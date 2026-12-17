@@ -31,6 +31,10 @@ import type {
 import type { KernelApi } from "@/kernel/types";
 
 import {
+  useGeometryValidationResource,
+  useMeshSemanticsResource,
+} from "./geometryLifecycleResources";
+import {
   buildRuntimeCommandControlResourceData,
   runtimeCommandControlSessionStatusEquals,
   selectRuntimeCommandControlSessionStatus,
@@ -166,6 +170,80 @@ describe("production runtime command resource provider", () => {
   afterEach(() => {
     resetSharedResourceRuntimeStoreForTests();
     resetRealtimeCommunicationPolicyForTests();
+  });
+
+  it("hydrates a script scene once before readiness, validation and mesh semantics", async () => {
+    const pending = deferred<{ revision: number }>();
+    const scene = vi.fn(() => pending.promise);
+    const readiness = vi.fn(async () => readinessAt(1));
+    const validation = vi.fn(async () => ({ diagnostics: [], revision: 1 }));
+    const semantics = vi.fn(async () => ({ revision: 1 }));
+    const status = statusAt(1);
+    const bus = new EventBus<KernelEventMap>();
+    const failed = vi.fn();
+    bus.on("resource:load-failed", failed);
+    const kernel = {
+      api: {
+        model: { geometry: { validation }, readiness, scene },
+        meshing: { semantics },
+        sessions: {
+          ...sessionsApi,
+          current: {
+            status: async () => ({
+              ...status,
+              lifecycle: { solver: "waiting_for_compute" },
+              resources: {},
+              session: {
+                ...status.session,
+                script: { origin: "user_file", path: "study.py", writable: false },
+              },
+            }),
+          },
+        },
+      },
+      bus,
+      diagnosticRecorder: new DiagnosticRecorderController({ config: { enabled: false } }),
+      resources: new ResourceInvalidationController(bus),
+    } as unknown as KernelApi;
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    function Harness() {
+      useModelReadinessResource();
+      useGeometryValidationResource();
+      useMeshSemanticsResource();
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <Harness />
+          </KernelContext.Provider>,
+        );
+      });
+      await vi.waitFor(() => expect(scene).toHaveBeenCalledTimes(1));
+      expect(readiness).not.toHaveBeenCalled();
+      expect(validation).not.toHaveBeenCalled();
+      expect(semantics).not.toHaveBeenCalled();
+      await act(async () => {
+        pending.resolve({ revision: 1 });
+        await pending.promise;
+      });
+      await vi.waitFor(() => {
+        expect(readiness).toHaveBeenCalledTimes(1);
+        expect(validation).toHaveBeenCalledTimes(1);
+        expect(semantics).toHaveBeenCalledTimes(1);
+      });
+      expect(scene).toHaveBeenCalledTimes(1);
+      expect(failed).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 
   it("publishes server-owned model readiness without manual command resource injection", async () => {

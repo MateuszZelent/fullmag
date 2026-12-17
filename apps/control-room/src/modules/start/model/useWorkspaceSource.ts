@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
@@ -99,7 +99,20 @@ export function useWorkspaceSource(
       ? desktopScripts.state.items
       : null;
 
-  const { pin: apiPin, forget: apiForget, scan, refresh: apiRefresh, addByPath, thumbnailUrl } = workspace;
+  const { pin: apiPin, forget: apiForget, scan, refresh: apiRefresh, addByPath: apiAddByPath, thumbnailUrl } = workspace;
+  const refreshDesktopScripts = desktopScripts.refresh;
+  // The server picker stays inside the webview. No native focus event will
+  // refresh the desktop's numeric IDs after the API commits a new script.
+  const addByPath = useCallback<WorkspaceItemsController["addByPath"]>(
+    async (path, kind) => {
+      const added = await apiAddByPath(path, kind);
+      if ("item" in added && added.item.kind === "script" && canUseDesktopFs && workspaceHostAvailable()) {
+        await refreshDesktopScripts();
+      }
+      return added;
+    },
+    [apiAddByPath, canUseDesktopFs, refreshDesktopScripts],
+  );
 
   const projectWorkspaceIds = useMemo(() => {
     const ids = new Map<string, string>();
@@ -196,7 +209,7 @@ export function useWorkspaceSource(
       item: Awaited<ReturnType<WorkspaceScriptsView["pickAndOpen"]>>["item"],
     ) => {
       if (!item) return { item: null, failure: null };
-      const added = await addByPath(item.path, "script");
+      const added = await apiAddByPath(item.path, "script");
       return "item" in added
         ? { item: apiScriptToItem(added.item), failure: null }
         : { item: null, failure: added.failure };
@@ -337,7 +350,7 @@ export function useWorkspaceSource(
       },
       desktopIdOf: desktopId,
     };
-  }, [origin, workspace.state, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, addByPath, api, canUseDesktopFs, kernel]);
+  }, [origin, workspace.state, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, apiAddByPath, addByPath, api, canUseDesktopFs, kernel]);
 
   const results = useMemo<WorkspaceResultsView>(() => {
     const state =
@@ -354,5 +367,5 @@ export function useWorkspaceSource(
     [projectWorkspaceIds],
   );
 
-  return { origin, recent, scripts, results, workspace, workspaceIdOfProject };
+  return { origin, recent, scripts, results, workspace: { ...workspace, addByPath }, workspaceIdOfProject };
 }

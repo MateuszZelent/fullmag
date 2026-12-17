@@ -65,15 +65,18 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
         self.assertIsNotNone(cudss_if_match, "Expected cuDSS detection block in FEM CMakeLists")
         self.assertNotIn("FULLMAG_FEM_WITH_SLEPC", cudss_if_match.group(0))
 
-        modal_guard_match = re.search(
-            r"if\s*\(\s*FULLMAG_FEM_WITH_SLEPC\s*\).*?gpu/frequency_domain/modal_cudss_shift\.cpp.*?endif\s*\(\s*\)",
-            fem_cmake,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            modal_guard_match,
-            "modal_cudss_* sources must remain guarded by if(FULLMAG_FEM_WITH_SLEPC)",
-        )
+        # A guard in a previous, unrelated block cannot protect these sources.
+        cudss = fem_cmake[cudss_if_match.end():].split("set(FULLMAG_FEM_CUDSS_SUPPORTED TRUE)", 1)[0]
+        modal = re.search(r"if\(FULLMAG_FEM_WITH_SLEPC\)(.*?)endif\(\)", cudss, flags=re.DOTALL)
+        self.assertIsNotNone(modal, "The modal and magnon-polaron solvers depend on SLEPc")
+        for token in ("modal_cudss_shift.cpp", "modal_augmented_ritz.cu", "magnon_polaron_gpu_ritz.cu",
+                      "FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1"):
+            self.assertIn(token, modal.group(1))
+            self.assertEqual(cudss.count(token), 1)
+        for token in ("cudss_refinement.cu", "driven_response_cudss_kernels.cu",
+                      "FULLMAG_FEM_CUDSS_POISSON_ENABLED=1", "FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1"):
+            self.assertIn(token, cudss)
+            self.assertNotIn(token, modal.group(1))
         self.assertIn("FULLMAG_FEM_WITH_MKL", fem_cmake)
         self.assertIn("Fullmag::MklGnuThread", fem_cmake)
         self.assertIn("MPI::MPI_CXX", fem_cmake)

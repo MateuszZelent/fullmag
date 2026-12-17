@@ -41,7 +41,7 @@ def inspect_runtime(root):
     inventory = []
     for path in files:
         content = regular_bytes(path)
-        if path.suffix.lower() not in {".exe", ".dll", ".pyd", ".zip", "._pth", ".txt"}:
+        if path.name != "python.cat" and path.suffix.lower() not in {".exe", ".dll", ".pyd", ".zip", "._pth", ".txt"}:
             raise ValueError(f"Unexpected embeddable runtime input: {path.name}")
         if path.suffix.lower() in {".exe", ".dll", ".pyd"}:
             require_x64_pe(path)
@@ -111,14 +111,19 @@ def verify_runtime(inventory, destination):
         path = destination / entry["path"]
         if not path.resolve(strict=True).is_relative_to(destination) or digest(regular_bytes(path)) != entry["sha256"]:
             raise ValueError("Staged Python runtime hash mismatch")
-    # Poison interpreter environment and remove PATH: all Python paths must remain local.
-    env = dict(os.environ, PATH="", PYTHONHOME="invalid-external-python", PYTHONPATH="invalid-external-modules")
-    result = subprocess.run([str(destination / "python/python.exe"), "-c",
+    # Match the packaged launcher. With "import site" enabled, CPython 3.12
+    # can add the user's packages even with an isolated ._pth unless given -I.
+    env = dict(os.environ, PATH="", PYTHONHOME="invalid-external-python",
+               PYTHONPATH="invalid-external-modules", PYTHONNOUSERSITE="0")
+    result = subprocess.run([str(destination / "python/python.exe"), "-I", "-u", "-B", "-X", "utf8", "-c",
         "import json,sys,sitecustomize; assert len(sitecustomize._dll_handles)==1; print(json.dumps(dict(version=list(sys.version_info[:3]), isolated=sys.flags.isolated, no_user_site=sys.flags.no_user_site, paths=sys.path, executable=sys.executable)))"],
         cwd=destination, env=env, capture_output=True, text=True, timeout=15, check=True)
     proof = json.loads(result.stdout)
     if proof["version"] != inventory["host"]["version"] or proof["isolated"] != 1 or proof["no_user_site"] != 1:
-        raise ValueError("Staged Python interpreter is not the isolated pinned runtime")
+        raise ValueError(
+            f"Staged Python expected {inventory['host']['version']} in isolated mode, "
+            f"got {proof['version']}, isolated={proof['isolated']}, no_user_site={proof['no_user_site']}"
+        )
     python_dir = destination / "python"
     if Path(proof["executable"]).resolve() != python_dir / "python.exe" or not proof["paths"]:
         raise ValueError("Staged Python executable/path proof is invalid")

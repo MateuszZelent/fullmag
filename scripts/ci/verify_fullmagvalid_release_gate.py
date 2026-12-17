@@ -247,8 +247,14 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
     snapshot_sha: str | None = (args.source_snapshot_sha256 or "").strip().lower() or None
     if snapshot_sha is None and args.sha256sums:
         sums_path = Path(args.sha256sums)
-        if sums_path.is_file():
+        if not sums_path.is_file():
+            sys.stderr.write("[fullmagvalid-release-gate] ERROR: Requested archive checksum file is missing.\n")
+            return 2
+        try:
             snapshot_sha = hashlib.sha256(sums_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            sys.stderr.write(f"[fullmagvalid-release-gate] ERROR: Cannot read archive checksums: {exc}\n")
+            return 2
     if snapshot_sha is not None and not SHA256_RE.fullmatch(snapshot_sha):
         sys.stderr.write(
             f"[fullmagvalid-release-gate] ERROR: Invalid 64-char source_snapshot_sha256 '{snapshot_sha}'.\n"
@@ -309,6 +315,12 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
             "[fullmagvalid-release-gate] BLOCKED: Cryptographic signature or schema verification FAILED "
             "for ReleaseQualificationReceipt.v1!\n"
         )
+        return 1
+
+    # Rebuilding one commit can produce different archives. Check the
+    # signed snapshot before saving the receipt or requesting its dossier.
+    if snapshot_sha is not None and receipt.get("source_snapshot_sha256") != snapshot_sha:
+        sys.stderr.write("[fullmagvalid-release-gate] BLOCKED: Signed snapshot does not match this build.\n")
         return 1
 
     out_path = Path(args.output)

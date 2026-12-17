@@ -4393,6 +4393,11 @@ FULLMAG_FEM_API void fullmag_fem_frequency_domain_result_v20_destroy(
  * initialized SLEPc, call on the runtime owner thread. An externally managed
  * SLEPc runtime remains owned by the caller. */
 FULLMAG_FEM_API int fullmag_fem_modal_eigen_gpu_runtime_finalize(void);
+/* Call on the owner thread after the last job and backend handle, before
+ * unloading the DLL. Standalone MFEM releases its device here. Builds with
+ * SLEPc defer exclusively to the modal runtime's ownership rules, since
+ * PETSc can finalize MPI. No further solves are permitted. */
+FULLMAG_FEM_API int fullmag_fem_process_runtime_finalize_v1(void);
 FULLMAG_FEM_API FullmagFemFrequencyDomainResult fullmag_fem_driven_response_solve(
     const FullmagFemDrivenResponseRequest *request
 );
@@ -6052,6 +6057,18 @@ FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1
     uint64_t phi_dof_count,
     double *out_element_field_re_im,
     uint64_t out_element_field_re_im_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *workspace,
+    const uint32_t *vertex_reduced_class,
+    uint64_t vertex_class_count,
+    const uint32_t *periodic_node_pairs,
+    uint64_t periodic_node_pairs_len,
+    uint32_t *out_dof_reduced_class,
+    uint32_t *out_dof_phase_vertex_pair,
+    uint64_t out_dof_count,
+    uint64_t *out_reduced_phi_dof_count,
     char *error_buffer,
     size_t error_buffer_len);
 FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(

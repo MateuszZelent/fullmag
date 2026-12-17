@@ -16,8 +16,11 @@
 #include <map>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
+
+#if FULLMAG_HAS_LIBCEED
+#include <unistd.h>
+#endif
 
 namespace fullmag::fem {
 

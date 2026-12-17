@@ -33,6 +33,11 @@ export the model as an editable Python script.
 
 ## Quick start
 
+If you have a [desktop archive](docs/guides/desktop-release.md), extract it
+and open `bin\fullmag-ui.exe` on Windows or `./bin/fullmag-ui` on Linux.
+Keep the other folders beside `bin`. The app uses its own Python interpreter.
+Maintainers can [build and test both archives in GitHub Actions](docs/guides/desktop-release-maintainers.md).
+
 The [Python package](https://pypi.org/project/fullmag/) lets you write and
 inspect studies with Python 3.10 or later. To run a solver or open Control
 Room, use a running FullMag instance or [start one locally](#docker-development-workspace).

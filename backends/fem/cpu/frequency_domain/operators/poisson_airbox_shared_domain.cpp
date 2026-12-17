@@ -8330,7 +8330,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     return out_result->status;
 }
 
-extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
+extern "C" FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *mesh_desc,
     uint32_t *out_edge_dofs,
     uint64_t out_edge_dof_count,
@@ -8452,7 +8452,7 @@ void write_p2_gradient_workspace_error(
 
 } // namespace
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
     const fullmag_fem_mesh_desc *mesh_desc,
     void **out_workspace,
     std::uint64_t *out_phi_dof_count,
@@ -8547,7 +8547,7 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
     return -1;
 }
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
     void *opaque_workspace,
     const double *phi_re,
     const double *phi_im,
@@ -8663,7 +8663,7 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
     return -1;
 }
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
     void *opaque_workspace,
     const std::uint32_t *vertex_reduced_class,
     std::uint64_t vertex_class_count,
@@ -8752,7 +8752,7 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map
     return -1;
 }
 
-extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+extern "C" FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
     void *opaque_workspace)
 {
     delete static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
@@ -8762,7 +8762,7 @@ extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
 
 #else
 
-extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
+extern "C" FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *,
     uint32_t *,
     uint64_t,
@@ -8777,7 +8777,7 @@ extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
     return -1;
 }
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
     const fullmag_fem_mesh_desc *,
     void **out_workspace,
     std::uint64_t *out_phi_dof_count,
@@ -8795,7 +8795,7 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
     return -1;
 }
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
     void *,
     const double *,
     const double *,
@@ -8812,7 +8812,7 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
     return -1;
 }
 
-extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
     void *,
     const std::uint32_t *,
     std::uint64_t,
@@ -8833,6 +8833,6 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map
     return -1;
 }
 
-extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(void *) {}
+extern "C" FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(void *) {}
 
 #endif

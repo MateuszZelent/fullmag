@@ -621,6 +621,15 @@ pub(crate) fn all_in_gpu_fem_required() -> bool {
     all_in_gpu_fem_env_requested()
 }
 
+/// Match the FEM planner: only the Demag term enables a Poisson solve.
+/// Device execution of local terms or exchange needs CUDA, but no GPU hypre.
+pub(crate) fn fem_problem_uses_demag(problem: &ProblemIR) -> bool {
+    problem
+        .energy_terms
+        .iter()
+        .any(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }))
+}
+
 pub(crate) fn fem_policy_requires_gpu(policy: &str) -> bool {
     matches!(policy, "gpu" | "all_in_gpu")
 }

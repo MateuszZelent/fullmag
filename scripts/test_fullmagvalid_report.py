@@ -10,6 +10,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
 import fullmagvalid_report as fmv_rep  # noqa: E402
@@ -151,6 +152,52 @@ class FullMagValidReportTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_release_gate_binds_the_signed_receipt_to_the_archive_checksums(self) -> None:
+        commit = "b" * 40
+        secret = "local-release-test"
+        sums = b"a" * 64 + b"  fullmag-v1-linux-x86_64.tar.gz\n" + b"b" * 64 + b"  fullmag-v1-windows-x86_64.zip\n"
+        digest = hashlib.sha256(sums).hexdigest()
+        payload = {
+            "schema_version": fmv_gate.RECEIPT_SCHEMA_V1,
+            "git_commit": commit,
+            "source_snapshot_sha256": digest,
+            "scenarios": [{"verdict": "passed"}],
+            "signature_algorithm": "hmac-sha256",
+        }
+        signature = hmac.new(secret.encode(), fmv_gate.canonicalize_receipt_payload(payload), hashlib.sha256).hexdigest()
+        response = json.dumps({"receipt": {**payload, "signature": signature}}).encode()
+        env = {
+            "FULLMAGVALID_HUB_URL": "https://hub.invalid",
+            "FULLMAGVALID_API_TOKEN": "local-test",
+            "FULLMAGVALID_RELEASE_VERIFY_KEY": secret,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checksums = root / "SHA256SUMS"
+            for name, contents, expected in (
+                ("match", sums, 0),
+                ("rebuilt", sums.replace(b"b" * 64, b"c" * 64), 1),
+                ("absent", None, 2),
+            ):
+                with self.subTest(name=name):
+                    if contents is not None:
+                        checksums.write_bytes(contents)
+                    else:
+                        checksums.unlink()
+                    out = root / (name + ".json")
+                    with patch.object(fmv_gate, "_open_url", return_value=io.BytesIO(response)) as send:
+                        rc = fmv_gate.main(
+                            ["--commit-sha", commit, "--sha256sums", str(checksums), "--output", str(out)],
+                            env=env,
+                        )
+                    self.assertEqual(rc, expected)
+                    self.assertEqual(out.exists(), expected == 0)
+                    if contents is None:
+                        send.assert_not_called()
+                    else:
+                        request = json.loads(send.call_args.args[0].data)
+                        self.assertEqual(request["source_snapshot_sha256"], hashlib.sha256(contents).hexdigest())
 
     def test_release_gate_verifier_validates_hmac_ed25519_and_fail_closed_rules(self) -> None:
         commit_sha = "c" * 40

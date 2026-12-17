@@ -1,0 +1,36 @@
+name: Build native desktop solvers
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Native FDM and FEM (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+        exclude: ${{ fromJSON(inputs.platform == 'windows' && '[{"os":"ubuntu-22.04"}]' || inputs.platform == 'linux' && '[{"os":"windows-2022"}]' || '[]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    env:
+      DESKTOP_MPI: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: ./.github/actions/desktop-native
+        with:
+          platform: ${{ matrix.os }}

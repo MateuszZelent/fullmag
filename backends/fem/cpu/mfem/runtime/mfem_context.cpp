@@ -239,12 +239,6 @@ static const char *resolve_global_device_config(const Context &ctx)
 
 static mfem::Device *global_device = nullptr;
 
-static void cleanup_global_device()
-{
-    delete global_device;
-    global_device = nullptr;
-}
-
 class MfemInitializationRollback {
 public:
     explicit MfemInitializationRollback(Context &ctx) : ctx_(ctx) {}
@@ -264,6 +258,16 @@ private:
 };
 
 } // namespace
+
+void release_owned_mfem_device() noexcept
+{
+    // Device::~Device finalizes hypre and drains MFEM's memory manager,
+    // including the pinned reduction buffers shared by successive contexts.
+    // An externally configured device is never stored in global_device.
+    auto *owned = global_device;
+    global_device = nullptr;
+    delete owned;
+}
 
 bool context_initialize_mfem(Context &ctx, std::string &error)
 {
@@ -322,7 +326,7 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
             } else {
                 global_device = new mfem::Device(global_config);
                 ctx.mfem_context.device = global_device;
-                std::atexit(cleanup_global_device);
+                std::atexit(release_owned_mfem_device);
             }
 
             if (use_gpu_device) {
@@ -371,7 +375,7 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
             } else {
                 global_device = new mfem::Device(host_device);
                 ctx.mfem_context.device = global_device;
-                std::atexit(cleanup_global_device);
+                std::atexit(release_owned_mfem_device);
             }
             ctx.mfem_context.selected_device_index = -1;
             log_cpu_runtime_selection(ctx);
@@ -383,7 +387,7 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
         } else {
             global_device = new mfem::Device("cpu");
             ctx.mfem_context.device = global_device;
-            std::atexit(cleanup_global_device);
+            std::atexit(release_owned_mfem_device);
         }
         ctx.mfem_context.selected_device_index = -1;
         log_cpu_runtime_selection(ctx);

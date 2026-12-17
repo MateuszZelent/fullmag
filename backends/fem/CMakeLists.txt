@@ -564,7 +564,7 @@ set(FULLMAG_CUDSS_ROOT "$ENV{FULLMAG_CUDSS_ROOT}" CACHE PATH
     "Private CUDA 12 cuDSS SDK for native FEM sparse direct solvers")
 set(FULLMAG_FEM_CUDSS_SUPPORTED FALSE)
 set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED FALSE)
-if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
+if(NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
    FULLMAG_ENABLE_FEM_GPU AND FULLMAG_CUDSS_ROOT)
     unset(FULLMAG_CUDSS_INCLUDE_DIR)
     unset(FULLMAG_CUDSS_INCLUDE_DIR CACHE)
@@ -576,26 +576,32 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
         PATHS "${FULLMAG_CUDSS_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     target_sources(fullmag_fem PRIVATE
         gpu/cuda/demag_poisson/cudss_refinement.cu
-        gpu/frequency_domain/modal_cudss_shift.cpp
-        gpu/frequency_domain/modal_cudss_device_graph.cpp
-        gpu/frequency_domain/modal_augmented_ritz.cu
-        gpu/frequency_domain/modal_augmented_window.cpp
-        gpu/frequency_domain/modal_augmented_window_count.cpp
         gpu/frequency_domain/driven_response_cudss_kernels.cu
-        gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
     )
+    # The augmented eigensolvers live in modal_petsc_slepc.cpp. The
+    # magnon-polaron adapter also needs the SLEPc stack's LAPACK symbols.
+    if(FULLMAG_FEM_WITH_SLEPC)
+        target_sources(fullmag_fem PRIVATE
+            gpu/frequency_domain/modal_cudss_shift.cpp
+            gpu/frequency_domain/modal_cudss_device_graph.cpp
+            gpu/frequency_domain/modal_augmented_ritz.cu
+            gpu/frequency_domain/modal_augmented_window.cpp
+            gpu/frequency_domain/modal_augmented_window_count.cpp
+            gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
+        )
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
+        set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
+    endif()
     target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CUDSS_INCLUDE_DIR}")
     target_link_libraries(fullmag_fem PRIVATE
         "${FULLMAG_CUDSS_LIBRARY}" CUDA::cublas CUDA::cusparse CUDA::cusolver
     )
     target_compile_definitions(fullmag_fem PRIVATE
         FULLMAG_FEM_CUDSS_ENABLED=1
-        FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
         FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
         FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1
     )
     set(FULLMAG_FEM_CUDSS_SUPPORTED TRUE)
-    set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
 else()
     target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_ENABLED=0)
 endif()
@@ -637,6 +643,11 @@ set_source_files_properties(
 )
 
 if(FULLMAG_USE_MFEM_STACK)
+    # Serial MFEM does not transitively provide hypre for runtime build information.
+    if(FULLMAG_FEM_HYPRE_ROOT)
+        find_package(HYPRE CONFIG REQUIRED PATHS "${FULLMAG_FEM_HYPRE_ROOT}/lib/cmake/HYPRE" NO_DEFAULT_PATH)
+        target_link_libraries(fullmag_fem PRIVATE HYPRE::HYPRE)
+    endif()
     # DOC-ANCHOR: antenna-surface-gmp-dependency
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FULLMAG_SURFACE_ARITHMETIC REQUIRED IMPORTED_TARGET gmp "mpfr>=4.1")
@@ -815,8 +826,53 @@ set_target_properties(fullmag_fem PROPERTIES
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fullmag-fem-library-path.txt"
     CONTENT "$<TARGET_FILE:fullmag_fem>\n")
 
+# Transport is part of the shared library even in a package-only build.
+if(FULLMAG_USE_MFEM_STACK)
+    set(FULLMAG_OET0_PRODUCTION_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_constraint_rank.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/periodic_charge_potential.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_current_view.cpp
+    )
+    set(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT 0)
+    foreach(FULLMAG_OET0_SOURCE IN LISTS FULLMAG_OET0_PRODUCTION_SOURCES)
+        if(EXISTS "${FULLMAG_OET0_SOURCE}")
+            math(EXPR FULLMAG_OET0_PRODUCTION_SOURCE_COUNT
+                "${FULLMAG_OET0_PRODUCTION_SOURCE_COUNT} + 1")
+        endif()
+    endforeach()
+    list(LENGTH FULLMAG_OET0_PRODUCTION_SOURCES
+        FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT GREATER 0 AND
+            NOT FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
+                FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+        message(FATAL_ERROR
+            "OE-T0 production source set is partial; rank, periodic potential, and current view must appear together")
+    endif()
+    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
+            FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+        target_sources(fullmag_fem PRIVATE
+            ${FULLMAG_OET0_PRODUCTION_SOURCES})
+    endif()
+endif()
+
+option(FULLMAG_FEM_BUILD_TESTS "Build FEM contract tests and benchmarks" ON)
+option(FULLMAG_FEM_CHECK_SNAPSHOT_SLOTS "Test FEM snapshot bookkeeping without CUDA" OFF)
+if(FULLMAG_FEM_BUILD_TESTS OR FULLMAG_FEM_CHECK_SNAPSHOT_SLOTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(fem_snapshot_slot_contract
+        tests/snapshot_slot_contract.cpp
+        gpu/cuda/transfer/snapshot_pool.cpp)
+    target_compile_definitions(fem_snapshot_slot_contract PRIVATE FULLMAG_HAS_CUDA_RUNTIME=0)
+    target_include_directories(fem_snapshot_slot_contract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_snapshot_slot_contract PRIVATE Threads::Threads)
+    add_test(NAME fem_snapshot_slot_contract COMMAND fem_snapshot_slot_contract)
+endif()
+if(NOT FULLMAG_FEM_BUILD_TESTS)
+    return()
+endif()
+
 # ── Tests ──
-enable_testing()
 
 add_executable(fem_cuda_activity_trace_contract tests/cuda_activity_trace_contract.cpp)
 target_link_libraries(fem_cuda_activity_trace_contract PRIVATE fullmag_fem)
@@ -864,7 +920,7 @@ if(FULLMAG_USE_MFEM_STACK)
     else()
         target_link_libraries(fem_sparse_linear_solver_contract PRIVATE mfem)
     endif()
-    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
         target_compile_definitions(fem_sparse_linear_solver_contract PRIVATE
             FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
         target_link_libraries(fem_sparse_linear_solver_contract PRIVATE CUDA::cudart)
@@ -967,7 +1023,7 @@ if(FULLMAG_USE_MFEM_STACK)
     if(FULLMAG_ENABLE_CUDA)
         target_link_libraries(fem_steady_transport_contract PRIVATE CUDA::cusparse)
     endif()
-    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
         target_sources(fem_steady_transport_contract PRIVATE
             gpu/cuda/demag_poisson/cudss_direct_solver.cpp
             gpu/cuda/demag_poisson/cudss_refinement.cu)
@@ -985,38 +1041,12 @@ if(FULLMAG_USE_MFEM_STACK)
     )
     add_test(NAME fem_steady_transport_contract COMMAND fem_steady_transport_contract)
 
-    # OE-T0 TDD target. The three production TUs (rank, periodic potential,
-    # and conservative current view) are added only in GREEN; keeping them out
-    # lets CMake configure and makes RED occur on the first missing rank/view
-    # public API rather than an unrelated existing target.
     add_executable(
         fem_conservative_current_view_contract
         tests/conservative_current_view_contract.cpp
     )
-    set(FULLMAG_OET0_PRODUCTION_SOURCES
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_constraint_rank.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/periodic_charge_potential.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_current_view.cpp
-    )
-    set(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT 0)
-    foreach(FULLMAG_OET0_SOURCE IN LISTS FULLMAG_OET0_PRODUCTION_SOURCES)
-        if(EXISTS "${FULLMAG_OET0_SOURCE}")
-            math(EXPR FULLMAG_OET0_PRODUCTION_SOURCE_COUNT
-                "${FULLMAG_OET0_PRODUCTION_SOURCE_COUNT} + 1")
-        endif()
-    endforeach()
-    list(LENGTH FULLMAG_OET0_PRODUCTION_SOURCES
-        FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT GREATER 0 AND
-            NOT FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
-                FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-        message(FATAL_ERROR
-            "OE-T0 production source set is partial; rank, periodic potential, and current view must appear together")
-    endif()
     if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
             FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-        target_sources(fullmag_fem PRIVATE
-            ${FULLMAG_OET0_PRODUCTION_SOURCES})
         target_sources(fem_conservative_current_view_contract PRIVATE
             ${FULLMAG_OET0_PRODUCTION_SOURCES}
             cpu/mfem/common/sparse_linear_solver.cpp
@@ -1268,7 +1298,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE CUDA::cudart)
     endif()
 endif()
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_cuda_rk_heun_rk4_fsal_predictor_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
 endif()
@@ -2057,7 +2087,7 @@ add_fem_source_facade_contract(
     fem_driven_response_cudss_contract
     tests/frequency_domain/driven_response_cudss_contract.cpp
 )
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_driven_response_cudss_contract
         PRIVATE FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1)
     target_link_libraries(fem_driven_response_cudss_contract PRIVATE CUDA::cudart)
@@ -2446,7 +2476,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_link_libraries(fem_gpu_strict_execution_contract PRIVATE mfem)
     endif()
 endif()
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_gpu_strict_execution_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
 endif()

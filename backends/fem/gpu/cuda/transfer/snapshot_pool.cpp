@@ -57,8 +57,8 @@ void destroy_gpu_snapshot_pool(FemGpuSnapshotPoolState &pool)
 #endif
     pool.component_bytes = 0;
     pool.host_aos_bytes = 0;
-    __atomic_store_n(&pool.leased_slots, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&pool.retired_slots, 0, __ATOMIC_RELEASE);
+    pool.leased_slots.store(0, std::memory_order_release);
+    pool.retired_slots.store(0, std::memory_order_release);
     pool.initialized = false;
 }
 
@@ -116,8 +116,8 @@ bool initialize_gpu_snapshot_pool(
         }
         slot.done_event = reinterpret_cast<void *>(done_event);
     }
-    __atomic_store_n(&pool.leased_slots, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&pool.retired_slots, 0, __ATOMIC_RELEASE);
+    pool.leased_slots.store(0, std::memory_order_release);
+    pool.retired_slots.store(0, std::memory_order_release);
     pool.initialized = true;
     return true;
 #else
@@ -137,7 +137,7 @@ bool gpu_snapshot_pool_acquire(
         error = "FEM GPU snapshot pool is not initialized";
         return false;
     }
-    uint32_t observed = __atomic_load_n(&pool.leased_slots, __ATOMIC_ACQUIRE);
+    uint32_t observed = pool.leased_slots.load(std::memory_order_acquire);
     for (;;) {
         std::size_t slot_index = kFemGpuSnapshotPoolCapacity;
         for (std::size_t candidate = 0; candidate < kFemGpuSnapshotPoolCapacity; ++candidate) {
@@ -147,18 +147,14 @@ bool gpu_snapshot_pool_acquire(
                 break;
             }
 #if FULLMAG_HAS_CUDA_RUNTIME
-            uint32_t retired = __atomic_load_n(&pool.retired_slots, __ATOMIC_ACQUIRE);
+            uint32_t retired = pool.retired_slots.load(std::memory_order_acquire);
             const uint32_t desired_retired = retired & ~bit;
             if ((retired & bit) != 0 &&
                 cudaEventQuery(reinterpret_cast<cudaEvent_t>(pool.slots[candidate].done_event)) ==
                     cudaSuccess &&
-                __atomic_compare_exchange_n(
-                    &pool.retired_slots,
-                    &retired,
-                    desired_retired,
-                    false,
-                    __ATOMIC_ACQ_REL,
-                    __ATOMIC_ACQUIRE)) {
+                pool.retired_slots.compare_exchange_strong(
+                    retired, desired_retired,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
                 const auto &slot = pool.slots[candidate];
                 lease.slot_index = candidate;
                 lease.host_aos = slot.host_aos;
@@ -175,13 +171,8 @@ bool gpu_snapshot_pool_acquire(
             return false;
         }
         const uint32_t desired = observed | (uint32_t{1} << slot_index);
-        if (__atomic_compare_exchange_n(
-                &pool.leased_slots,
-                &observed,
-                desired,
-                true,
-                __ATOMIC_ACQ_REL,
-                __ATOMIC_ACQUIRE)) {
+        if (pool.leased_slots.compare_exchange_weak(
+                observed, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
             const auto &slot = pool.slots[slot_index];
             lease.slot_index = slot_index;
             lease.host_aos = slot.host_aos;
@@ -204,10 +195,10 @@ void gpu_snapshot_pool_release(
     }
     const uint32_t bit = uint32_t{1} << slot_index;
     if (work_complete) {
-        __atomic_fetch_and(&pool.retired_slots, ~bit, __ATOMIC_ACQ_REL);
-        __atomic_fetch_and(&pool.leased_slots, ~bit, __ATOMIC_ACQ_REL);
+        pool.retired_slots.fetch_and(~bit, std::memory_order_acq_rel);
+        pool.leased_slots.fetch_and(~bit, std::memory_order_acq_rel);
     } else {
-        __atomic_fetch_or(&pool.retired_slots, bit, __ATOMIC_ACQ_REL);
+        pool.retired_slots.fetch_or(bit, std::memory_order_acq_rel);
     }
 }
 

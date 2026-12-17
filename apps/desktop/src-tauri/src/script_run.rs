@@ -970,7 +970,7 @@ impl Supervisor {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .stop_requested_at
-                .is_some_and(|at| at.elapsed() >= STOP_GRACE);
+                .is_some_and(|at| at.elapsed() >= stop_grace(progress.as_ref()));
             if escalate && !killed {
                 killed = true;
                 tree.kill();
@@ -1116,12 +1116,12 @@ impl Supervisor {
                 }
                 let shared = shared.clone();
                 app.dialog()
-                    .message("Closing this window stops the script run. Stop it now?")
-                    .title("Stop script run?")
+                    .message("Closing ends this session and stops any unfinished calculation. Saved results are kept.")
+                    .title("Close script window?")
                     .kind(MessageDialogKind::Warning)
                     .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Stop run".to_string(),
-                        "Keep running".to_string(),
+                        "Close window".to_string(),
+                        "Keep open".to_string(),
                     ))
                     .show(move |stop| {
                         shared.close_prompt_open.store(false, Ordering::SeqCst);
@@ -1166,6 +1166,7 @@ impl Supervisor {
                     &now,
                 )
             });
+        reconcile_worker_exit(&mut receipt, exit_code);
         finalize_receipt(
             &mut receipt,
             self.shared.consent_mode,
@@ -1220,7 +1221,7 @@ pub async fn script_run_status(
         .ok_or_else(|| format!("unknown script run: {run_handle}"))
 }
 
-/// Ask a run to stop: gracefully first, the process tree is ended after 10 s.
+/// Ask a run to stop. The supervisor gives completed runs time to flush results.
 #[tauri::command]
 pub async fn script_run_stop(
     host: State<'_, ScriptRunHost>,

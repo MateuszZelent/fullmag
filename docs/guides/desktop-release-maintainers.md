@@ -1,0 +1,95 @@
+# Budowanie aplikacji Fullmag na Windows i Linux
+
+[Workflow release](../../.github/workflows/release.yml) uruchamia się ręcznie.
+Dla użytkownika przeznaczona jest [instrukcja z archiwum](desktop-release.md).
+Poniższe kroki służą zespołowi przygotowującemu wydanie.
+
+## Paczki do sprawdzenia
+
+Uruchom workflow dla wybranej gałęzi. Poniższe polecenie wybiera `master`
+i wyłącza publikację. Wyniki znajdziesz w sekcji **Artifacts** danego
+przebiegu. GitHub nie utworzy tagu ani wydania.
+
+```sh
+gh workflow run release.yml --ref master -f solver_profile=native-mpi -f platform=both -f publish=false
+```
+
+| `solver_profile` | Wynik |
+|---|---|
+| `native-mpi` | Tauri z FDM i FEM na CPU oraz GPU, CUDA, Gmsh i hypre na GPU do pola odmagnesowania w FEM |
+| `native` | Tauri z FDM i FEM na CPU oraz GPU, CUDA, Gmsh i szeregowym MFEM bez pola odmagnesowania w FEM na GPU |
+| `reference` | Tauri z referencyjnym FDM na CPU |
+| `native-check` | Próba kompilacji bibliotek C++ i CUDA z MPI oraz hypre na GPU, bez pakowania aplikacji |
+
+`platform=linux` i `platform=windows` skracają diagnostykę do jednego
+systemu. Wymagają `publish=false`, podobnie jak `native-check`.
+
+W linuksowym `native-mpi` biblioteki MPICH korzystają domyślnie z komunikacji
+wewnątrz jednego procesu. Solver FEM używa `MPI_COMM_SELF`. Plik
+`lib/etc/ucx/ucx.conf` ustawia `UCX_TLS=self` tylko dla bibliotek z paczki.
+Jawna zmienna `UCX_TLS` ma pierwszeństwo. Test wydania uruchamia też MPICH
+z niedostępnymi transportami pamięci współdzielonej.
+
+W Windows także praca na CPU wymaga zainstalowanego Microsoft MPI.
+Jeśli go brakuje, uruchom
+`prerequisites\MSMpiSetup.exe` przed testami. Workflow weryfikuje sumę
+instalatora i używa go tylko na tymczasowym runnerze Windows.
+
+Zapisz identyfikator przebiegu, pełny SHA commita i sumy obu archiwów.
+Pobierając wynik z interfejsu Actions, rozpakuj najpierw zewnętrzny plik
+artefaktu. Zachowaj wewnętrzny ZIP dla Windows albo tar.gz dla Linuksa
+i wypakuj go do osobnego katalogu. W każdym jest plik `release-manifest.json`.
+
+## Weryfikacja na docelowym sprzęcie
+
+Runner kompiluje kod CUDA bez karty. Sprawdza pliki rozpakowanego archiwum,
+uruchamia CLI i API oraz krótki przykład na CPU. Dla obu profili z CUDA wykonuje też
+test siatki Gmsh i obliczenie FEM na CPU. W Linuksie otwiera okno Tauri
+pod Xvfb. Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
+z kompatybilną kartą i sterownikiem NVIDIA dla każdego systemu.
+
+Uruchom testy z checkoutu tego samego commita, z którego powstała paczka.
+Użyj Pythona 3.12 i zastąp pola w nawiasach własnymi wartościami.
+`<katalog>` zawiera `bin` i `release-manifest.json`. Jako `<dowody>` podaj
+nowy katalog w przestrzeni wyników tego zadania, poza rozpakowaną paczką.
+
+```sh
+python -B scripts/ci/verify_release_bundle.py "<katalog>" "<tag>" "<pełny-SHA>" "<platforma>"
+python -B scripts/ci/smoke_release_solver.py "<katalog>" examples/fdm_cpu_relax_smoke.py --gpu --evidence "<dowody>"
+```
+
+Dla pierwszego polecenia wybierz `linux-x86_64` albo `windows-x86_64`.
+W drugim poleceniu `--gpu` wymaga wykonania czterech wariantów na tym samym
+komputerze. Zostawia podsumowania, pliki `receipt.json` i wyniki Zarr
+dla FDM i FEM. Sprawdza zgodność żądanego i wybranego urządzenia oraz
+porównuje końcowe pola FEM na tej samej siatce. Wariant testu `--native`
+ogranicza się do CPU. Dla wydania `reference` pomiń oba przełączniki.
+
+Sprawdź też otwarcie okna, uruchomienie skryptu, wynik i zamknięcie API.
+Do dowodów wykonania na GPU dołącz ślad kerneli z Nsight Systems dla
+procesu solvera, model karty, wersję sterownika oraz ścieżki i sumy
+załadowanych bibliotek. Sam wynik `runtime doctor` opisuje dostępność.
+Próbki obejmują krótką relaksację FDM z polem odmagnesowania i dynamikę
+FEM bez tego pola na ustalonej siatce. [Warunki wyboru FEM na GPU](../specs/capability-matrix-v0.md#fem-gpu-selection-for-models-without-demagnetization)
+rozróżniają dostępność CUDA i dostępność solvera Poissona na urządzeniu.
+W profilu `native-mpi` test uruchamia też `examples/fem_relax_gpu_smoke.py`
+z polem odmagnesowania na CPU, a z opcją `--gpu` również na GPU. Dla każdej
+kopii sprawdza stan początkowy i cztery kroki relaksacji. Przy wymuszonym
+GPU wymaga potwierdzenia, że solver Poissona pracował na karcie.
+Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
+
+## Publikacja
+
+W formularzu Actions sprawdź ustawienie `publish` przed każdym startem.
+Publikacja wymaga `platform=both` i kompletu dwóch archiwów. Nowy przebieg
+ponownie buduje paczki. Hub sprawdza wyniki testów dla wskazanego commita.
+Workflow porównuje commit i skrót SHA-256 pliku `SHA256SUMS` z danymi
+w podpisanym potwierdzeniu. Jeżeli choć jedno archiwum ma inną sumę,
+potwierdzenie z poprzedniego przebiegu nie wystarczy do publikacji.
+
+Zespół konfiguruje `FULLMAGVALID_HUB_URL`, sekret `FULLMAGVALID_API_TOKEN`
+oraz publiczny klucz `FULLMAGVALID_RELEASE_PUBLIC_KEY` do weryfikacji podpisu.
+[Kontrola FullMagValid](../../scripts/ci/verify_fullmagvalid_release_gate.py)
+blokuje stabilne wydanie bez potwierdzenia. Dopiero po niej workflow wiąże
+tag z commitem i publikuje dwa archiwa oraz `SHA256SUMS`. Raport
+kwalifikacji i załączniki pozostają w katalogu tymczasowym runnera.

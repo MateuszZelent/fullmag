@@ -132,12 +132,12 @@ export function StartScreen({ kernel }: ModuleProps) {
   // The HTTP workspace API is the source of every list when the backend serves
   // it; the desktop host's own data is the fallback, and still serves dialogs,
   // reading and running scripts and revealing files.
-  const workspaceApi = useWorkspaceItems();
+  const rawWorkspaceApi = useWorkspaceItems();
   const preferences = useStartPreferences();
   const desktopRecent = useRecentIndex();
   const desktopScripts = useWorkspaceScripts();
-  const source = useWorkspaceSource(workspaceApi, desktopRecent, desktopScripts);
-  const { recent, scripts, results } = source;
+  const source = useWorkspaceSource(rawWorkspaceApi, desktopRecent, desktopScripts);
+  const { recent, scripts, results, workspace: workspaceApi } = source;
   const runtimeContext = useRuntimeContext();
   const canUseDesktopFs = useCanUseLocalDesktopFs();
   const canBrowseServerFiles = Boolean(
@@ -169,15 +169,6 @@ export function StartScreen({ kernel }: ModuleProps) {
     pendingScriptImportDecision.current?.("cancel");
     pendingScriptImportDecision.current = null;
   }, []);
-  const computeProbe = useComputeProbe();
-  const { compute } = computeProbe;
-  const executionAvailability = useExecutionAvailability({
-    compute,
-    error: computeProbe.error,
-    nodeInventory: computeProbe.nodeInventory,
-    refreshing: computeProbe.refreshing,
-    stale: computeProbe.stale,
-  });
   const authorName = useAuthorName();
   const {
     section,
@@ -192,6 +183,10 @@ export function StartScreen({ kernel }: ModuleProps) {
     startScreenStore.getServerSnapshot,
   );
   const homeViewOpen = useSyncExternalStore(homeView.subscribe, homeView.isOpen, () => false);
+  const computeProbe = useComputeProbe(canUseDesktopFs && selectedScriptId != null && section === "home");
+  const { compute } = computeProbe;
+  const executionAvailability = useExecutionAvailability(computeProbe);
+  const scriptAvailability = useExecutionAvailability(computeProbe, computeProbe.standaloneScriptGpu);
   const archivedResults = useWorkspaceArchivedResults(section === "home", homeViewOpen);
   const apiScope = kernel.api.resourceCacheScope;
   const currentApiScope = useRef(apiScope);
@@ -852,7 +847,7 @@ export function StartScreen({ kernel }: ModuleProps) {
           void scripts.forget(id);
         },
         onCreateProjectFromScript: createProjectFromServerScript,
-        executionAvailability,
+        executionAvailability: scriptAvailability,
       }}
       projectCreator={projectCreator}
       scriptSaver={scriptSaver}

@@ -150,22 +150,65 @@ struct Report {
     next_to_script: bool,
     api_port: Option<u16>,
     ui_ready: bool,
+    solve_phase: SolvePhase,
+    finish_requested: bool,
     failure: Option<ExitKind>,
     finalized: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SolvePhase {
+    #[default]
+    Active,
+    Finalizing,
+    AwaitingCommand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAction {
+    Terminate,
+    CancelWaiting,
+    Finish,
+}
+
+impl Report {
+    fn advance_stage(&mut self, stage: Stage) -> bool {
+        if self.failure == Some(ExitKind::Stopped)
+            || self.stage.is_some_and(|current| stage <= current)
+        {
+            return false;
+        }
+        self.stage = Some(stage);
+        true
+    }
+
+    fn request_stop(&mut self) -> StopAction {
+        if self.stage == Some(Stage::WaitingForSolve) {
+            self.failure.get_or_insert(ExitKind::Stopped);
+            return StopAction::CancelWaiting;
+        }
+        if self.solve_phase != SolvePhase::Active && self.failure.is_none() {
+            self.finish_requested = true;
+            return StopAction::Finish;
+        }
+        StopAction::Terminate
+    }
+
+    fn set_solve_phase(&mut self, phase: SolvePhase) -> bool {
+        if self.finish_requested || self.solve_phase == phase {
+            return false;
+        }
+        self.solve_phase = phase;
+        true
+    }
+}
+
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
-static WAIT_FOR_SOLVE: AtomicBool = AtomicBool::new(false);
 static FINALIZED: AtomicBool = AtomicBool::new(false);
 
 fn with_report<T>(body: impl FnOnce(&mut Report) -> T) -> Option<T> {
     let mut guard = REPORT.lock().unwrap_or_else(|poison| poison.into_inner());
     guard.as_mut().map(body)
-}
-
-/// `--wait-for-solve` as a flag instead of `FULLMAG_ATTACHED_WAIT_FOR_SOLVE`.
-pub(crate) fn wait_for_solve_flag() -> bool {
-    WAIT_FOR_SOLVE.load(Ordering::Relaxed)
 }
 
 /// True when this process is a managed run (a report exists).
@@ -175,18 +218,40 @@ pub(crate) fn is_managed_run() -> bool {
 
 // ── hooks called by the orchestrator; all are no-ops outside managed runs ───
 
-pub(crate) fn note_stage(stage: Stage) {
-    let changed = with_report(|report| {
-        if report.stage.map_or(true, |current| stage > current) {
-            report.stage = Some(stage);
-            true
-        } else {
-            false
-        }
-    });
+/// A managed run can advance only if the stop watcher has not cancelled it.
+pub(crate) fn note_stage(stage: Stage) -> bool {
+    let changed = with_report(|report| report.advance_stage(stage));
     if changed == Some(true) {
         write_progress();
     }
+    changed.unwrap_or(true)
+}
+
+/// Protect the last successful solver result while its artifacts and live
+/// observations are still being committed. Errors still follow normal exit.
+pub(crate) fn note_solve_completed() {
+    set_solve_phase(SolvePhase::Finalizing);
+}
+
+/// A close takes priority over dequeuing another solve from the idle interval.
+pub(crate) fn set_awaiting_command_after_solve(waiting: bool) -> bool {
+    set_solve_phase(if waiting {
+        SolvePhase::AwaitingCommand
+    } else {
+        SolvePhase::Active
+    })
+}
+
+fn set_solve_phase(phase: SolvePhase) -> bool {
+    let Some((changed, finish_requested)) =
+        with_report(|report| (report.set_solve_phase(phase), report.finish_requested))
+    else {
+        return false;
+    };
+    if changed {
+        write_progress();
+    }
+    finish_requested
 }
 
 pub(crate) fn note_api_port(port: u16) {
@@ -424,6 +489,8 @@ fn progress_document(report: &Report) -> Value {
         "state": report.stage.unwrap_or(Stage::Starting).as_str(),
         "api_port": report.api_port,
         "ui_ready": report.ui_ready,
+        "solve_completed": report.solve_phase != SolvePhase::Active,
+        "awaiting_command_after_solve": report.solve_phase == SolvePhase::AwaitingCommand,
         "session_id": report.session_id,
         "at": now_rfc3339(),
     })
@@ -493,6 +560,11 @@ fn stage_now() -> Stage {
     with_report(|report| report.stage.unwrap_or(Stage::Starting)).unwrap_or(Stage::Starting)
 }
 
+/// Let the waiting loop unwind its ControlRoomGuard before returning exit 130.
+pub(crate) fn stop_before_compute_requested() -> bool {
+    with_report(|report| report.failure == Some(ExitKind::Stopped)).unwrap_or(false)
+}
+
 fn spawn_stop_watcher(stop_file: PathBuf) {
     let spawned = std::thread::Builder::new()
         .name("fullmag-stop-watch".to_string())
@@ -502,6 +574,25 @@ fn spawn_stop_watcher(stop_file: PathBuf) {
                 continue;
             }
             eprintln!("[fullmag] stop requested by the launching application");
+            match with_report(Report::request_stop) {
+                // The orchestrator owns the terminal ACK, output lease and
+                // receipt. A forced exit here would skip all three.
+                Some(StopAction::Finish) => return,
+                Some(StopAction::CancelWaiting) => {
+                    // Let the waiting loop unwind its API guard first.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if FINALIZED.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(STOP_WATCH_INTERVAL);
+                    }
+                }
+                Some(StopAction::Terminate) | None => {}
+            }
+            if FINALIZED.load(Ordering::SeqCst) {
+                return;
+            }
             let outcome = classify_outcome(None, Some(ExitKind::Stopped), stage_now(), None, None);
             finalize(&outcome);
             std::process::exit(ExitKind::Stopped.code());
@@ -528,6 +619,33 @@ fn script_json(script: &Path, facts: &ScriptFacts) -> Value {
 
 // ── the entry point called from `main` ──────────────────────────────────────
 
+// Shut down process-owned resources on the script thread before publishing
+// the terminal receipt or manifest. Each script has its own worker process.
+fn run_script_to_completion(raw_args: Vec<OsString>) -> Result<()> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::orchestrator::run_script_mode(raw_args)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("script-mode worker panicked")));
+
+    #[cfg(feature = "fem-gpu")]
+    {
+        #[cfg(windows)]
+        // SAFETY: run_script_mode has dropped the final backend and returned.
+        // No subsequent solve runs in this worker, including on script errors.
+        let shutdown = unsafe { fullmag_runner::finalize_native_fem_process_runtime() };
+        #[cfg(not(windows))]
+        let shutdown = fullmag_runner::finalize_native_fem_gpu_modal_runtime();
+        if let Err(status) = shutdown {
+            let error = anyhow!("failed to finalize the FEM runtime (status {status})");
+            if result.is_ok() {
+                return Err(error);
+            }
+            eprintln!("Error: {error:#}");
+        }
+    }
+    result
+}
+
 /// Run script mode. Returns the result and, for managed runs only, the exit
 /// code to use when the result is an error.
 pub(crate) fn run_script_entry(raw_args: Vec<OsString>) -> (Result<()>, Option<i32>) {
@@ -538,7 +656,7 @@ pub(crate) fn run_script_entry(raw_args: Vec<OsString>) -> (Result<()>, Option<i
         // Usage history is best effort and never changes the run.
         let usage = crate::workspace_usage::begin_script_run(&raw_args);
         let tracked = begin_plain_manifest(&raw_args);
-        let result = crate::orchestrator::run_script_mode(raw_args);
+        let result = run_script_to_completion(raw_args);
         if tracked {
             finish_plain_manifest(&result);
         }
@@ -616,7 +734,6 @@ fn run_managed(cli: &ScriptCli, raw_args: Vec<OsString>) -> (Result<()>, i32) {
         });
     }
     FINALIZED.store(false, Ordering::SeqCst);
-    WAIT_FOR_SOLVE.store(cli.wait_for_solve, Ordering::Relaxed);
     write_progress();
 
     let early = prelude(cli);
@@ -639,10 +756,7 @@ fn run_managed(cli: &ScriptCli, raw_args: Vec<OsString>) -> (Result<()>, i32) {
             } else {
                 crate::workspace_usage::begin_script_run(&raw_args)
             };
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::orchestrator::run_script_mode(raw_args)
-            }));
-            let result = run.unwrap_or_else(|_| Err(anyhow!("script-mode worker panicked")));
+            let result = run_script_to_completion(raw_args);
             if !desktop {
                 crate::workspace_usage::finish_script_run(usage, &result);
             }
@@ -859,6 +973,97 @@ mod tests {
             "p",
             "x.py"
         ])));
+    }
+
+    #[test]
+    fn script_mode_stop_only_finishes_a_completed_final_stage() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            ..Report::default()
+        };
+        assert_eq!(report.request_stop(), StopAction::Terminate);
+        assert!(!report.finish_requested);
+
+        report.solve_phase = SolvePhase::AwaitingCommand;
+        assert_eq!(report.request_stop(), StopAction::Finish);
+        assert!(report.finish_requested);
+        assert!(report.failure.is_none());
+        assert_eq!(
+            progress_document(&report)["awaiting_command_after_solve"],
+            true
+        );
+
+        let mut waiting = Report {
+            stage: Some(Stage::WaitingForSolve),
+            ..Report::default()
+        };
+        assert_eq!(waiting.request_stop(), StopAction::CancelWaiting);
+        assert_eq!(waiting.failure, Some(ExitKind::Stopped));
+        assert!(!waiting.finish_requested);
+    }
+
+    #[test]
+    fn script_mode_stop_during_compute_admission_prevents_solver_start() {
+        let waiting = || Report {
+            stage: Some(Stage::WaitingForSolve),
+            ..Report::default()
+        };
+
+        // The Solve command has been dequeued, but its plan is still being prepared.
+        let mut closed = waiting();
+        assert_eq!(closed.request_stop(), StopAction::CancelWaiting);
+        assert!(!closed.advance_stage(Stage::Running));
+        assert_eq!(closed.stage, Some(Stage::WaitingForSolve));
+        assert_eq!(closed.failure, Some(ExitKind::Stopped));
+
+        let mut admitted = waiting();
+        assert!(admitted.advance_stage(Stage::Running));
+        assert_eq!(admitted.request_stop(), StopAction::Terminate);
+        assert!(!admitted.advance_stage(Stage::WaitingForSolve));
+        assert_eq!(admitted.stage, Some(Stage::Running));
+    }
+
+    #[test]
+    fn script_mode_close_between_final_result_and_idle_preserves_finalization() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            ..Report::default()
+        };
+        assert!(report.set_solve_phase(SolvePhase::Finalizing));
+        let progress = progress_document(&report);
+        assert_eq!(progress["solve_completed"], true);
+        assert_eq!(progress["awaiting_command_after_solve"], false);
+
+        // A close wins the race against returning to idle or accepting a new command.
+        assert_eq!(report.request_stop(), StopAction::Finish);
+        assert!(!report.set_solve_phase(SolvePhase::AwaitingCommand));
+        assert!(!report.set_solve_phase(SolvePhase::Active));
+        assert!(report.finish_requested);
+        assert_eq!(report.solve_phase, SolvePhase::Finalizing);
+        assert!(report.failure.is_none());
+
+        // The normal exit still reports errors from storage or publication.
+        let outcome = classify_outcome(
+            Some("terminal publication failed"),
+            report.failure,
+            Stage::Running,
+            None,
+            None,
+        );
+        assert_eq!(outcome.status, "failed");
+    }
+
+    #[test]
+    fn script_mode_next_solve_revokes_completed_close_handling() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            solve_phase: SolvePhase::AwaitingCommand,
+            ..Report::default()
+        };
+        assert!(report.set_solve_phase(SolvePhase::Active));
+        assert_eq!(progress_document(&report)["solve_completed"], false);
+        assert_eq!(report.request_stop(), StopAction::Terminate);
+        assert!(!report.finish_requested);
     }
 
     #[test]

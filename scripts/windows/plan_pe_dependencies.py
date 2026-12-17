@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from verify_pe_dependencies import dump_imports, external_resolution, file_sha256, require_not_driver, require_x64_pe
+from verify_pe_dependencies import dump_imports, external_resolution, file_sha256, reject_external_dll, require_x64_pe
 
 
 def regular_image(path, parent):
@@ -14,7 +14,7 @@ def regular_image(path, parent):
     require_x64_pe(path)
 
 
-def plan_dependencies(directory, dumpbin, dependency_roots, allow_cuda_driver=False, include_pyd=False):
+def plan_dependencies(directory, dumpbin, dependency_roots, allow_cuda_driver=False, include_pyd=False, *, allow_msmpi=False):
     directory = directory.resolve(strict=True)
     images = {}
     for path in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
@@ -36,7 +36,7 @@ def plan_dependencies(directory, dumpbin, dependency_roots, allow_cuda_driver=Fa
             if path.suffix.lower() == '.dll':
                 if not path.resolve(strict=True).is_relative_to(root):
                     raise ValueError(f'Dependency escapes declared SDK root: {path}')
-                require_not_driver(path)
+                reject_external_dll(path)
                 candidates.setdefault(path.name.lower(), []).append(path)
     queue = deque(images.values())
     sources = {}
@@ -54,7 +54,7 @@ def plan_dependencies(directory, dumpbin, dependency_roots, allow_cuda_driver=Fa
             raise ValueError(f'Image changed during dependency planning: {path}')
         analyzed[path.name.lower()] = digest
         for name in imports:
-            if name in images or external_resolution(name, allow_cuda_driver):
+            if name in images or external_resolution(name, allow_cuda_driver, allow_msmpi=allow_msmpi):
                 continue
             options = candidates.get(name, [])
             if not options:

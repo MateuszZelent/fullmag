@@ -44,7 +44,8 @@ CLI/API korzystają ze wspólnej polityki `fullmag-runtime-control/python_runtim
 Windowsowy executable, `_pth` lub `share/version.json` oznacza obowiązek
 dołączonego runtime, także po utracie executable. Nie zastępujemy go
 FULLMAG_PYTHON, developerską venv lub PATH. Kontrolujemy podstawowe pliki
-i dokładny `_pth`, uruchamiamy z `-I -u`, usuwamy środowisko Python i
+i dokładny `_pth`, uruchamiamy z `-I -u -B`, wyłączając zapis cache bajtkodu w instalacji.
+Usuwamy środowisko Python i
 ograniczamy PATH do bin/python aplikacji. To sprawdzenie layoutu, nie
 kryptograficzna kwalifikacja wszystkich plików podczas każdego startu.
 Starszy pakiet Windows bez tego runtime wymaga aktualizacji; nie korzysta

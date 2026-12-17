@@ -481,7 +481,18 @@ function createMockKernel() {
 
   const kernel = {
     api: {
+      simulation: {
+        solver: { status: vi.fn().mockResolvedValue(null) },
+      },
       model: {
+        readiness: vi.fn(async () => ({
+          blockers: [],
+          capabilities: {},
+          checks: [],
+          ready_to_export: true,
+          ready_to_run: true,
+          scene_revision: (resourceMocks.scene as { revision: number }).revision,
+        })),
         commitTransaction,
         planarMonitors: {
           create: createMonitor,
@@ -574,6 +585,12 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       },
     };
     resourceMocks.sessionStatus = {
+      session: {
+        session_id: "sess-1",
+        session_epoch: "epoch-1",
+        request_scope_epoch: "api-instance:sess-1",
+      },
+      resources: { scene_revision: 7 },
       capabilities: {
         cuda_available: true,
         algorithms_available: [
@@ -738,6 +755,12 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       kernel,
     );
 
+    // Let the connected telemetry request settle before editing the stage.
+    await act(async () => {
+      await vi.waitFor(() =>
+        expect(kernel.api.simulation.solver.status).toHaveBeenCalled(),
+      );
+    });
     const relaxSwitch = findElement(
       host,
       (el) => el.getAttribute("role") === "switch",

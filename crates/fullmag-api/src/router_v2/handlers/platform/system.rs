@@ -406,8 +406,13 @@ pub async fn get_run_performance(
                     &revalidation_root, &revalidation_run_id, &revalidation_stages,
                     allow_terminal_fallback, &observed_body))
                 .await.map_err(|error| ApiError::internal(format!("revalidate automatic performance: {error}")))?;
-            accepted_fence = Some(match revalidation {
-                Ok(crate::accepted_run_performance::AttemptRevalidation::Current(fence)) => fence,
+            accepted_fence = match revalidation {
+                Ok(crate::accepted_run_performance::AttemptRevalidation::Current(fence)) => {
+                    Some(fence)
+                }
+                Ok(crate::accepted_run_performance::AttemptRevalidation::UninitializedStore) => {
+                    None
+                }
                 Ok(crate::accepted_run_performance::AttemptRevalidation::Changed) => {
                     return Err(ApiError::conflict_with_code("performance_attempt_changed",
                         "The accepted performance attempt changed during this read; retry"));
@@ -418,12 +423,12 @@ pub async fn get_run_performance(
                 }
                 Err(error) => return Err(ApiError::internal(
                     format!("revalidate automatic performance: {error}"))),
-            });
+            };
             body
         }
         _ => crate::accepted_run_performance::unavailable(run_id.clone(), "No current accepted run"),
     };
-    // The accepted-store fence is held at this point. Avoid waiting on the
+    // When the accepted store exists we hold its fence. Avoid waiting on the
     // async state lock while holding it: a state publisher may acquire these
     // resources in the opposite order. If the current snapshot is being
     // published, return a retryable conflict and let the next read observe it.

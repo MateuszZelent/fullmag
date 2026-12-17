@@ -193,6 +193,7 @@ export interface ComputeNodeInventorySummary {
 }
 
 export interface ComputeProbeController {
+  readonly standaloneScriptGpu: boolean;
   readonly compute: ComputeProbeState;
   readonly nodeInventory: ComputeNodeInventorySummary;
   readonly canEditNodePolicy: boolean;

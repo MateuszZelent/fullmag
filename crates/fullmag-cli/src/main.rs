@@ -67,18 +67,7 @@ fn main() -> Result<()> {
         let script_mode = std::thread::Builder::new()
             .name("fullmag-script-mode".to_string())
             .stack_size(SCRIPT_MODE_STACK_SIZE_BYTES)
-            .spawn(move || {
-                let outcome = script_launch::run_script_entry(raw_args);
-                #[cfg(feature = "fem-gpu")]
-                if let Err(status) = fullmag_runner::finalize_native_fem_gpu_modal_runtime() {
-                    let error = anyhow!("failed to finalize the FEM GPU modal runtime (status {status})");
-                    if outcome.0.is_ok() {
-                        return (Err(error), None);
-                    }
-                    eprintln!("Error: {error:#}");
-                }
-                outcome
-            })
+            .spawn(move || script_launch::run_script_entry(raw_args))
             .context("failed to spawn script-mode worker")?;
         let (result, exit_code) = script_mode
             .join()
@@ -1330,32 +1319,10 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "project",
         "script",
     ];
-    const FLAG_ONLY: &[&str] = &[
-        "-i",
-        "--interactive",
-        "--headless",
-        "--dev",
-        "--json",
-        "--wait-for-solve",
-    ];
-    const VALUE_FLAGS: &[&str] = &[
-        "--backend",
-        "--mode",
-        "--precision",
-        "--output-dir",
-        "--initial-magnetization-state",
-        "--initial-magnetization-state-format",
-        "--initial-magnetization-state-dataset",
-        "--initial-magnetization-state-sample-index",
-        "--workspace-root",
-        "--web-port",
-        "--ui",
-        "--api-port",
-        "--expect-script-sha256",
-        "--receipt",
-        "--launched-by",
-        "--python",
-    ];
+    // Tauri puts every option before the script. Keep option arity in
+    // ScriptCli so adding a value such as --existing-output cannot silently
+    // route a desktop launch to the unrelated subcommand parser.
+    let script = <ScriptCli as clap::CommandFactory>::command();
 
     let mut index = 1usize;
     while index < raw_args.len() {
@@ -1366,23 +1333,29 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         if SUBCOMMANDS.contains(&arg) {
             return false;
         }
-        if FLAG_ONLY.contains(&arg) {
-            index += 1;
-            continue;
-        }
-        if VALUE_FLAGS.contains(&arg) {
-            index += 2;
-            continue;
-        }
-        if VALUE_FLAGS
-            .iter()
-            .any(|flag| arg.starts_with(&format!("{flag}=")))
-        {
-            index += 1;
-            continue;
-        }
         if arg == "--" {
             return raw_args.get(index + 1).is_some();
+        }
+        if arg == "-i" {
+            index += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, false), |(key, _)| (key, true));
+            let Some(option) = script
+                .get_arguments()
+                .find(|field| field.get_long() == Some(name))
+            else {
+                return false;
+            };
+            index += if option.get_action().takes_values() && !inline {
+                2
+            } else {
+                1
+            };
+            continue;
         }
         if arg.starts_with('-') {
             return false;
@@ -1475,7 +1448,9 @@ fn resolve_runtime_invocation(raw_args: Vec<OsString>) -> Result<RuntimeResoluti
         &preferred_runtime_family,
         explicit_selection,
     );
-    let resolved_session_runtime = fullmag_runner::resolve_session_runtime(problem).ok();
+    let resolved_session_runtime = fullmag_runner::resolve_session_runtime(problem)
+        .map(crate::control_room::with_installed_worker)
+        .ok();
 
     Ok(RuntimeResolutionSummary {
         script_mode: true,
@@ -2397,6 +2372,43 @@ mod tests {
             cli.command,
             Command::Runtime(RuntimeCommand::FemAvailability { json: true })
         ));
+    }
+
+    #[test]
+    fn script_mode_detects_desktop_runs_with_output_policy_before_the_script() {
+        for policy in ["error", "timestamp"] {
+            let args = [
+                "fullmag",
+                "--interactive",
+                "--wait-for-solve",
+                "--ui",
+                "desktop",
+                "--launched-by",
+                "desktop",
+                "--api-port",
+                "8082",
+                "--receipt",
+                "receipt.json",
+                "--output-dir",
+                "result folder",
+                "--existing-output",
+                policy,
+                "study file.py",
+            ]
+            .map(OsString::from);
+            assert!(is_script_mode(&args));
+            let parsed = ScriptCli::try_parse_from(args).unwrap();
+            assert!(parsed.interactive && parsed.wait_for_solve && parsed.is_managed());
+        }
+        let args = [
+            "fullmag",
+            "--device=cpu",
+            "--existing-output=error",
+            "study.py",
+        ]
+        .map(OsString::from);
+        assert!(is_script_mode(&args));
+        assert!(ScriptCli::try_parse_from(args).is_ok());
     }
 
     #[test]

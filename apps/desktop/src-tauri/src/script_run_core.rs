@@ -19,8 +19,6 @@ use sha2::{Digest, Sha256};
 
 /// At most this many script runs are active at once.
 pub const MAX_CONCURRENT_RUNS: usize = 2;
-/// A stop request is graceful for this long, then the process tree is killed.
-pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Tickets kept in memory; the oldest is dropped first.
 pub const MAX_TICKETS: usize = 64;
 pub const RECEIPT_SCHEMA: &str = "fullmag.script_run_receipt.v1";
@@ -588,6 +586,7 @@ pub fn child_env_changes(
         .collect();
     let mut set: Vec<(String, OsString)> = vec![
         ("FULLMAG_LAUNCHED_BY".into(), "desktop".into()),
+        ("FULLMAG_API_BIND_IP".into(), "127.0.0.1".into()),
         ("FULLMAG_REPO_ROOT".into(), repo_root.as_os_str().to_owned()),
         ("FULLMAG_STATE_ROOT".into(), state_root.as_os_str().to_owned()),
     ];
@@ -702,6 +701,32 @@ pub fn synthesize_receipt(
             "synthesized_by": "desktop",
         },
     })
+}
+
+/// A worker can report success and then fail in a native library destructor.
+/// Keep its solver and result metadata, and record how the process ended.
+pub fn reconcile_worker_exit(receipt: &mut Value, exit_code: Option<i32>) {
+    if receipt["outcome"]["status"] != "completed" || exit_code == Some(0) {
+        return;
+    }
+    let outcome = &mut receipt["outcome"];
+    let (status, error) = match exit_code {
+        Some(130) => (
+            "cancelled",
+            "The worker was stopped after reporting completion".to_owned(),
+        ),
+        Some(code) => (
+            "failed",
+            format!("The worker exited with code {code} after reporting completion"),
+        ),
+        None => (
+            "failed",
+            "The worker ended without an exit code after reporting completion".to_owned(),
+        ),
+    };
+    outcome["status"] = json!(status);
+    outcome["error"] = json!(error);
+    outcome["exit_code"] = json!(exit_code);
 }
 
 /// Complete a CLI receipt with what only the host knows: the consent and the
@@ -841,6 +866,20 @@ pub fn plan_reconcile(state: &RunDirState) -> ReconcileAction {
         ReconcileAction::RecordReceipt
     } else {
         ReconcileAction::Synthesize
+    }
+}
+
+/// The CLI allows 30 s for terminal publication. Leave time to close its API
+/// and release output storage, while keeping cancellation of active runs short.
+pub fn stop_grace(progress: Option<&Value>) -> Duration {
+    if progress
+        .and_then(|p| p.get("solve_completed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(10)
     }
 }
 
@@ -1114,6 +1153,7 @@ mod tests {
         assert!(!remove.contains(&"PATH".to_string()));
         let value = |name: &str| set.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned());
         assert_eq!(value("FULLMAG_LAUNCHED_BY").as_deref(), Some("desktop"));
+        assert_eq!(value("FULLMAG_API_BIND_IP").as_deref(), Some("127.0.0.1"));
         assert_eq!(value("FULLMAG_FDM_EXECUTION").as_deref(), Some("gpu"));
         assert_eq!(value("FULLMAG_FEM_EXECUTION").as_deref(), Some("gpu"));
         assert!(value("FULLMAG_STATE_ROOT").is_some() && value("FULLMAG_REPO_ROOT").is_some());
@@ -1180,6 +1220,45 @@ mod tests {
     }
 
     #[test]
+    fn script_mode_worker_exit_overrides_a_premature_success_in_history() {
+        let crash = 0xc0000409_u32 as i32;
+        for (code, expected) in [
+            (Some(crash), "failed"),
+            (None, "failed"),
+            (Some(130), "cancelled"),
+        ] {
+            let mut receipt = sample_receipt();
+            let original = receipt.clone();
+            reconcile_worker_exit(&mut receipt, code);
+            assert_eq!(receipt["outcome"]["status"], expected);
+            assert_eq!(receipt["outcome"]["exit_code"], json!(code));
+            assert!(receipt["outcome"]["error"].is_string());
+            for field in ["resolved", "results", "ids", "requested"] {
+                assert_eq!(receipt[field], original[field]);
+            }
+            let event = run_event(Path::new("C:/w/sp4.py"), &receipt, "now");
+            assert_eq!(event.detail["status"], expected);
+            assert_eq!(event.detail["exit_code"], json!(code));
+            assert_eq!(event.meta_patch.unwrap()["last_run"]["status"], expected);
+        }
+    }
+
+    #[test]
+    fn script_mode_worker_exit_preserves_confirmed_success_and_solver_errors() {
+        let mut receipt = sample_receipt();
+        reconcile_worker_exit(&mut receipt, Some(0));
+        assert_eq!(receipt, sample_receipt());
+
+        let mut unavailable = sample_receipt();
+        unavailable["outcome"] = json!({"status": "failed", "error": "no GPU", "exit_code": 14});
+        for code in [Some(0), Some(14), None] {
+            let mut observed = unavailable.clone();
+            reconcile_worker_exit(&mut observed, code);
+            assert_eq!(observed, unavailable);
+        }
+    }
+
+    #[test]
     fn a_missing_receipt_is_synthesized_from_the_exit_code() {
         let none = RequestedRuntime::default();
         let killed = synthesize_receipt("C:/w/x.py", "ab", Some(130), "stopped", &none, "t");
@@ -1209,6 +1288,19 @@ mod tests {
         assert_eq!(last["at"], "2026-10-05T10:00:12.500Z");
         assert_eq!(last_run_status("cancelled"), "cancelled");
         assert_eq!(last_run_status("not_started"), "failed");
+    }
+
+    #[test]
+    fn script_mode_terminal_ack_outlives_the_normal_stop_grace() {
+        let finishing = json!({"state": "running", "solve_completed": true});
+        assert!(stop_grace(Some(&finishing)) > Duration::from_secs(30));
+        for progress in [
+            None,
+            Some(json!({"state": "running", "solve_completed": false})),
+            Some(json!({"state": "waiting_for_solve"})),
+        ] {
+            assert_eq!(stop_grace(progress.as_ref()), Duration::from_secs(10));
+        }
     }
 
     #[test]

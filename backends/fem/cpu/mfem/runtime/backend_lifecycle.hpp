@@ -34,4 +34,7 @@ bool initialize_backend_runtime(
  */
 void destroy_backend_runtime(Context &ctx);
 
+// Terminal process boundary only, after the last Context has been destroyed.
+void finalize_backend_process_runtime() noexcept;
+
 } // namespace fullmag::fem

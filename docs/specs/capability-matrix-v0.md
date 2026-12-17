@@ -297,6 +297,17 @@ execution, `fallback=none`, and the `free_tetrahedral` alternative are
 diagnostics supplied by the planner/runtime path; rendering them must never be
 used to infer executable availability or validation.
 
+### FEM GPU selection for models without demagnetization
+
+The runtime checks device hypre support when the authored FEM model contains
+`EnergyTermIR::Demag`. Strict GPU selection for a model without this term
+still requires the native CUDA backend and all other operator checks. The
+[Zhang–Li example](../../examples/fem_zhang_li_skew_tetra_runtime.py) uses
+this path on a fixed P1 mesh with demagnetization disabled, as described in
+the [FEM spin-torque contract](../physics/fem_stt.md). A successful run
+provides no evidence for a GPU Poisson solve. A strict GPU request with
+demagnetization and no device hypre support must fail, with no CPU fallback.
+
 ### FEM Fredkin-Köhler capability reporting reconciliation
 
 The existing `Demag` row includes the initial body-only Fredkin-Köhler FEM/BEM

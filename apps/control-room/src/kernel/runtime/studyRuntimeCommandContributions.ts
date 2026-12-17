@@ -594,6 +594,15 @@ function runtimeReadinessDisabledReason(
   if (!status) return "Session status is unavailable.";
 
   if (isStudyCompute(kind)) {
+    // Session and solver data refresh independently. Wait for both before
+    // capturing the mesh revision for the first Compute.
+    if (
+      status.lifecycle?.solver === "materializing_script" ||
+      status.solver?.state === "materializing_script" ||
+      runtimeState(context) === "materializing_script"
+    ) {
+      return "Wait for the script model to finish loading.";
+    }
     if (isMeshBuildRunning(context)) return "A mesh build is still running.";
     const readiness = resourceData<ModelReadinessResource>(
       context,

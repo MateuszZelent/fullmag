@@ -228,6 +228,8 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+#[cfg(all(windows, feature = "fem-gpu"))]
+pub use native_fem::finalize_native_fem_process_runtime;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use native_fem::{
     attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,

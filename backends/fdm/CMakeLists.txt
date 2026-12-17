@@ -402,6 +402,13 @@ add_test(NAME fdm_gpu_m1_spin_memory_policy_contract
 add_executable(source_layout_contract tests/source_layout_contract.cpp)
 add_test(NAME fdm_source_layout_contract COMMAND source_layout_contract)
 
+add_executable(fdm_aligned_buffer_contract tests/aligned_padded_buffer_contract.cpp)
+target_include_directories(fdm_aligned_buffer_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_test(NAME fdm_aligned_buffer_contract COMMAND fdm_aligned_buffer_contract)
+
 add_executable(magnetic_overlap_quadrature tests/magnetic_overlap_quadrature.cpp)
 target_include_directories(magnetic_overlap_quadrature PRIVATE
     ${CMAKE_SOURCE_DIR}/include
