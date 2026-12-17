@@ -1,28 +1,101 @@
-# Specyfikacja: MicroLab Remote Engine (sesje hybrydowe Local-UI + Remote PCSS Compute) v1
+# Compute Engine w lokalnej symulacji Fullmaga
 
-**Status:** wdrożenie v1 (`antigravity/remote-engine-hybrid-20261216`)  
-**Powiązane kontrakty:** [microlab-account-v1.md](microlab-account-v1.md), [resource-first-control-room-api-v2.md](resource-first-control-room-api-v2.md), [capability-matrix-v0.md](capability-matrix-v0.md)
+[Logowanie do MicroLaba](microlab-account-v1.md) · [API v2](resource-first-control-room-api-v2.md) · [Dostępność solverów](capability-matrix-v0.md)
 
-## 1. Cel i model pracy
+## 1. Wybór miejsca obliczeń
 
-Tryb **Remote Engine** oddziela lokalną pracę interaktywną w Control Room (viewport 3D, budowa geometrii, materiały, fizyka, analiza wykresów, projekt `.fms`) od ciężkich obliczeń uruchamianych w PCSS/MicroLab w trybie headless (`mode: "remote-controlled"`).
+Model, podgląd i plik projektu pozostają w lokalnym Control Room. Opcje zdalne
+pojawiają się po włączeniu MicroLaba w ustawieniach. Do zajęcia zasobów trzeba
+się zalogować i samodzielnie wybrać projekt. Pole wyszukiwania obsługuje
+filtrowanie klawiaturą.
 
-- Lokalny UI nigdy nie blokuje się w oczekiwaniu na kolejkę Slurm.
-- Wszystkie funkcje zdalne są ściśle **opt-in**: są ukryte i zablokowane (fail-closed), dopóki użytkownik nie włączy `Enable MicroLab` w Settings i nie zaloguje się na swoje konto MicroLab.
-- Konfiguracja silnika obliczeniowego znajduje się w dedykowanym modalu **`Simulation → Compute Engine…`** (`Ctrl+Shift+E`), a nie jako rozbudowane kontrolki w głównym pasku narzędzi; w nagłówku pozostaje wyłącznie kompaktowy wskaźnik stanu otwierający ten modal.
+W oknie **Simulation → Compute Engine** wybierz miejsce obliczeń.
 
-## 2. Dwa tryby alokacji zdalnej PCSS
+- **Local** uruchamia zwykłe obliczenie interaktywne na tym komputerze.
+- **PCSS** przekazuje całe aktywne badanie do jednego procesu Fullmaga.
+- **Hybrid** pozwala przypisać bieżące etapy do komputera lub PCSS. Wybór
+  dotyczy identyfikatorów etapów tej sesji. Zmiana sesji nie przenosi
+  przypisania do innego modelu o podobnych nazwach.
 
-1. **PCSS Reserved Engine (`30 min – 7 dni`, `00:30:00` – `168:00:00`)**
-   - Rezerwuje stały, ciepły worker headless (`mode: "remote-controlled"`) na wybrany przedział czasu (od 30 minut do 7 dni / 10080 minut).
-   - Może być podpięty do aktywnego projektu `.fms`, odpięty (`detach`) i przepięty do innego projektu (`attach`) bez zwalniania alokacji Slurm (z izolacją danych per `project_id` / `run_id`).
-   - Utrzymuje pamięć podręczną plików wejściowych po `SHA-256` (delta-sync — pliki już obecne na workerze nie są ponownie wysyłane).
-   - Obsługuje bezpiecznik bezczynności (`idle_auto_release_minutes`) oraz natychmiastowe zwolnienie (`release`) w celu oszczędzania godzin grantowych.
-   - Dla rezerwacji wielogodzinnych/wielodniowych (`> 8 h`) wspiera ciche odświeżanie JWT z lokalnego zaszyfrowanego skarbca hosta (`cli-token-v1.enc` w `device.rs`); brak zapisanego tokenu hosta generuje jawne ostrzeżenie preflight.
-2. **PCSS Per-Compute / Pool**
-   - Każde uruchomienie tworzy niemutowalny snapshot etapu, dzięki czemu lokalny edytor pozostaje natychmiast wolny do dalszej pracy i kolejkowania kolejnych wariantów.
-   - Zwalnia zasób Slurm natychmiast po zakończeniu etapu (zero marnowanych godzin grantowych między obliczeniami).
-   - Dla etapów oznaczonych `supports_pool: true` obsługuje równoległą pulę `N` workerów (`1..=32`) przez współdzielony sterownik `PoolControlDriver`.
+**Apply** zapisuje konfigurację. **Compute** i **F5** uruchamiają tę samą
+komendę. Fullmag odczytuje identyfikator sesji, rewizję sceny i zapisane
+ustawienia. Przy zmianie sceny lub ustawień w trakcie zgłaszania trzeba
+odświeżyć wybór. Jedno zgłoszenie ma jeden UUID, również przy ponowieniu
+po utracie odpowiedzi. Stan kolejki, wyniki, błąd oraz dostępne działania
+widać w oknie Compute Engine. W Home proces widnieje w Remote Tasks jako
+**Compute Engine**. Otwieranie karty Remote pozostaje funkcją sesji z API.
+
+## 2. Przydział w MicroLabie
+
+Wybierz procesor lub kartę, liczbę CPU, pamięć i czas. Dostępne partycje
+zależą od odpowiedzi MicroLaba. Na `standard` i `proxima-cpu` pracuje obraz
+CPU, na `proxima` obraz GPU. Wymuszenie GPU wyklucza wykonanie na CPU.
+Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
+
+| Wybór | Kiedy zajmuje zasoby | Zakończenie |
+|---|---|---|
+| **On demand** | Po Compute, gdy wykonanie dochodzi do części zdalnej | Po odbiorze i potwierdzeniu wyników Fullmag zwalnia przydział. |
+| **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
+
+Rezerwacja trwa od 30 minut do 7 dni. Licznik bezczynności pomija wykonywane
+obliczenie. Wartość 0 wyłącza ten licznik. Przyłączenie wymaga zgodności
+konta, projektu MicroLaba, partycji, urządzenia, CPU i pamięci. Przy kilku
+pasujących przydziałach wybierz jeden. Po restarcie API poprzednią
+rezerwację z potwierdzonym właścicielem trzeba ponownie podłączyć. Fullmag
+weryfikuje połączenie z tym samym zadaniem. Sam zapis na dysku nie
+potwierdza gotowości procesu.
+
+Przed przydziałem Fullmag wymaga `temporary_engine_protocol=1` i wybiera
+partycje obecne zarówno w `partitions`, jak i w `temporary_engine_partitions`.
+MicroLab potwierdza CPU i GPU osobno, po teście przesłania skryptu, obliczeń,
+pobrania i weryfikacji wyników oraz usunięcia potwierdzonej kopii tymczasowej.
+Starszy serwer nadal obsłuży zwykłe pule. Brak potwierdzenia dla danego obrazu
+blokuje tylko przydziały Compute Engine na odpowiadających mu partycjach.
+
+MicroLab otrzymuje `POST /api/v1/tasks/fullmag` z `operation=enqueue`,
+`mode=remote-controlled`, `workspace=temporary`, `scripts=[]` i UUID żądania.
+Brama tego przydziału udostępnia wyłącznie uwierzytelniony protokół silnika.
+Każdy proces obliczeniowy uruchamia się z `--headless` i kończy po wykonaniu
+skryptu. Zwykła sesja Remote z przestrzenią `project`, WebUI na PCSS oraz
+jednorazowy skrypt w trybie `headless` zachowują własne reguły.
+
+Gdy odpowiedź na zgłoszenie przydziału zaginie, Fullmag pyta MicroLab
+o potwierdzenie przez `resolve_engine` z pierwotnym zgłoszeniem.
+Do wyjaśnienia stanu przydziału na żądanie kolejne Compute w tej sesji
+pozostaje zablokowane. **Resume** najpierw sprawdza poprzedni UUID
+i używa znalezionego zadania. Tylko gdy MicroLab nie odnalazł zgłoszenia,
+może je powtórzyć z tym samym UUID. **Stop** jedynie sprawdza stan
+i anuluje odnalezione zadanie. Gdy nie da się potwierdzić zatrzymania,
+użytkownik widzi **Retry stop**.
+
+### Granice obsługi Hybrid
+
+Serwer zamraża zapisaną scenę i eksportuje ją do kanonicznego skryptu.
+Sąsiednie etapy na tym samym urządzeniu docelowym wykonują się razem.
+Podział na osobne procesy obsługuje liniowe sekwencje Relax i Run z
+przekazaniem magnetyzacji końcowej. Pipeline zawierający grupy, makra lub
+węzły konfiguracji wymagające wspólnego stanu trzeba wysłać w całości.
+Katalog poniżej opisuje rodzaje etapów w modelu. Sama obecność w katalogu
+nie potwierdza możliwości podziału konkretnego badania.
+
+Każda granica procesów wymaga pliku `results.zarr/artifacts/m_final.json`
+o zgodnej sumie SHA-256. Kolejny proces odczytuje go przez
+`--initial-magnetization-state`. Ma własny czas, licznik kroków i historię
+integratora. Przed zatwierdzeniem wyniku Fullmag porównuje backend, liczbę
+próbek i SHA-256 układu stanu końcowego z danymi początkowymi następnego
+etapu. Przy zmianie układu zatrzymuje obliczenia bez potwierdzania odbioru.
+Jeżeli badanie wymaga ciągłości czasu, historii integratora lub dodatkowych
+zmiennych dynamicznych, uruchom je w całości na jednym silniku. Brak pliku
+albo niezgodność sumy blokuje następny etap. Surowy skrypt wysłany przez
+klienta API nie może uruchomić się jako lokalny etap hybrydowy.
+
+Podgląd `POST /plan` odrzuca zduplikowane identyfikatory, nieobsługiwane typy
+etapów i niepoprawne skróty SHA-256. Do oszacowania transferów wykorzystuje
+podane rozmiary wyników. Gdy zna tylko sumy kontrolne plików wejściowych,
+ostrzega, że ich rozmiarów brakuje w podsumowaniu. Nie zakłada oszczędności
+z pamięci podręcznej. Szczegóły uruchomienia pokazują przekazania
+`results.zarr/artifacts/m_final.json` wyłącznie między segmentami tej samej
+symulacji. Skrypty przesłane oddzielnie wykonują niezależne obliczenia.
 
 ## 3. Kanoniczny katalog 19 typów etapów (`ComputeStageRoutingCatalog`)
 
@@ -56,32 +129,69 @@ Macierz routingu etapów jest sterowana schematem z jednego źródła prawdy w R
 
 ### 3.2. 14 węzłów konfiguracyjnych / I/O pipeline'u
 
-Węzły z `StudyPrimitiveStageKind::is_pipeline_input_configuration()` oraz węzły I/O/urządzenia (`set_field`, `set_current`, `set_transport_current`, `set_spin_torque_enabled`, `add_field_drive`, `add_mask_field_drive`, `update_mask_field_drive`, `remove_field_drive`, `table_autosave`, `autosave`, `change_device`, `save_state`, `load_state`, `export`) nie są samodzielnymi zadaniami obliczeniowymi — automatycznie podążają za etapem obliczeniowym, który konfigurują. Testy jednostkowe Rust wymuszają 100% pokrycia `StudyPrimitiveStageKind::ALL`.
+Węzły konfiguracji, wejścia i wyjścia oraz zmiany urządzenia (`set_field`, `set_current`, `set_transport_current`, `set_spin_torque_enabled`, `add_field_drive`, `add_mask_field_drive`, `update_mask_field_drive`, `remove_field_drive`, `table_autosave`, `autosave`, `change_device`, `save_state`, `load_state`, `export`) nie są samodzielnymi zadaniami obliczeniowymi. Zachowuje je wspólny eksport całego badania. Testy jednostkowe Rust wymuszają 100% pokrycia `StudyPrimitiveStageKind::ALL`.
 
-## 4. Przekazywanie danych, spójność i bezpieczeństwo
+## 4. Przechowywanie i zwalnianie danych
 
-1. **Spójność numeracji węzłów FEM (`Local Mesh → Remote Solve`)**: przy lokalnej budowie siatki i zdalnym solverze transferowany jest gotowy plik `.msh` wraz z `mesh_content_sha256` oraz `node_indexing_sha256`; worker zdalny nigdy nie uruchamia ponownie Gmsha.
-2. **Brak „bouncingu” przez łącze domowe (`Remote k → Remote k+1`)**: dwa kolejne etapy na tej samej rezerwacji `pcss_reserved` mają `0 B` transferu przez host lokalny; między różnymi workerami `pcss_per_compute` w tym samym projekcie PCSS plan używa wspólnego CAS na PCSS Lustre scratch (`.fullmag_cas/<sha256>`).
-3. **Fail-closed dla linii GPU**: wymuszone `requested_device = "gpu"` odrzuca partycje CPU (`proxima-cpu`, `standard`) bez cichego fallbacku; `auto` zachowuje jawnie `requested` i `resolved` w provenance.
-4. **Granica trwałości (`.fms` vs stan lokalny hosta)**:
-   - Przenośny `.fms` i kanoniczny eksport Python zawierają wyłącznie abstrakcyjny routing etapów (`StageRoutingPolicy`) i skróty `SHA-256` zasobów wejściowych — zero tokenów, Slurm ID ani ID grantów. Otwarcie `.fms` bez włączonego MicroLaba degraduje czysto do wykonania lokalnego.
-   - Stan maszynowy (aktywne rezerwacje, lokalne ścieżki wyjściowe, manifest cache `SHA-256`, dziennik runów i checkpointów etapów) jest zapisywany atomowo w katalogu stanu użytkownika (`FULLMAG_WORKSPACE_STATE_DIR` / `fullmag_workspace::state_dir()`) z uprawnieniami `0o600`, bez tokenów bearer workerów.
-5. **Polityki pobierania wyników (`.zarr`)**:
-   - `smart_sync` (domyślna): automatycznie pobiera lekkie tabele, widma, krzywe, logi oraz stan wymagany przez kolejny etap lokalny; ciężkie snapshoty pól 3D dociągane są na żądanie lub w tle.
-   - `full_mirror`: pełna kopia wszystkich artefaktów `.zarr` do `<output_directory>/<run_id>/stage_<k>/`.
-   - `metadata_only`: tylko metadane, logi i manifesty plików z pełnym pobieraniem na żądanie.
-6. **Checkpointy na granicach etapów**: każdy ukończony etap zapisuje `checkpoint.json` + zweryfikowane pliki w `<output_directory>/<run_id>/stage_<k>/`; błąd etapu $k$ (`TIMEOUT`, `NODE_FAIL`, przerwanie połączenia) pozwala na wznowienie (`resume_from_failed_stage`) od etapu $k$ bez powtarzania wcześniejszych etapów.
+Weryfikacja projektu i działający scratch są wymagane. MicroLab tworzy
+pod scratch projektu osobny katalog
+`fullmag_temp/tasks/<task_id>/<attempt_id>.<slurm_job_id>/`.
+W obrębie tego przydziału wyniki trafiają do `results/<id_próby>/`.
+Profil tymczasowy i baza robocza powstają na węźle. Zwykłe katalogi
+projektów i profil użytkownika pozostają poza operacją sprzątania.
 
-## 5. Kontrakt API v2 (OpenAPI)
+1. Brama potwierdza protokół v1 i urządzenie. Fullmag przesyła wejścia
+   każdej próby z ich SHA-256. Zmiana przydziału wymaga ponownego
+   potwierdzenia tożsamości i plików.
+2. Po wyjściu solvera brama sprawdza kod wyjścia, manifest
+   `fullmag.run_manifest.v1`, stan `completed`, identyfikator wykonania,
+   skrót skryptu i urządzenie. Zwraca pełny wykaz plików łącznie z
+   metadanymi Zarr, po 512 pozycji na stronę. Przekroczenie limitów
+   kończy transfer błędem.
+3. Pliki większe niż 16 MiB wędrują w częściach. Klient sprawdza długość,
+   sumę SHA-256 każdego pliku i całego wykazu. W katalogu wyników tworzy
+   `hybrid-<run_id>/stage_<numer>_<etap>/` z osobnymi próbami. Plik końcowy
+   pojawia się po weryfikacji i synchronizacji danych. Dla tej przestrzeni
+   wymagane jest pełne pobranie. Tryb `metadata_only` jest odrzucany.
+4. Po zapisie `checkpoint.json` klient ponownie sprawdza pliki lokalne
+   i wysyła potwierdzenie z sumą wykazu. Brama sprawdza całą próbę
+   ponownie. Usuwa tylko pliki z potwierdzonego wykazu i puste katalogi
+   tej próby. Nowy plik, dowiązanie lub zmieniona suma blokują usunięcie.
+   Powtórzenie potwierdzenia w tej samej bramie jest bezpieczne.
+5. Przy przerwie w transferze wybierz wznowienie. Klient oczekuje tego
+   samego przydziału i próby, pomija zweryfikowane pliki i pobiera
+   niedokończony plik od początku. Anulowanie wymaga potwierdzenia.
+   Jeśli pozostaje nierozliczona próba, kolejne Compute w tej samej sesji
+   jest zablokowane. Wybierz **Resume** lub **Stop**. Po niepotwierdzonym
+   zatrzymaniu **Retry stop** sprawdzi to samo zadanie. Jeśli brakuje
+   identyfikatora przydziału, sprawdź kolejkę MicroLaba przed nowym
+   zgłoszeniem. Zamknięcie okna nie potwierdza odbioru ani anulowania.
 
-Wszystkie trasy działają pod `/v2/platform/microlab/remote-engine/*` z nagłówkiem `Cache-Control: no-store` i confinementem ścieżek lokalnych do dozwolonych katalogów danych użytkownika:
+Ustawienia i metadane rezerwacji są zapisywane lokalnie bez tokenów bramy.
+Dziennik aktywnych wykonań i identyfikatory ponowień są w pamięci procesu
+API. Po jego restarcie pozostają utrwalone pliki i punkty kontrolne.
+Jeżeli brama zakończyła pracę bez potwierdzenia, odzyskaj dane z katalogu
+konkretnej próby przed upływem retencji scratch. Automatyczne wznowienie
+takiego transferu po wygaśnięciu przydziału nie jest dostępne.
 
-- `GET /v2/platform/microlab/remote-engine/catalog` — kanoniczny katalog 19 typów etapów + 14 węzłów konfiguracji pipeline'u (dostępny również w trybie lokalnym).
-- `GET /v2/platform/microlab/remote-engine/state` — stan koordynatora: aktywna polityka, aktywne rezerwacje, historia runów hybrydowych, statystyki cache `SHA-256`, wynik preflight JWT oraz kanoniczny snippet Python DSL.
-- `PUT /v2/platform/microlab/remote-engine/policy` — walidacja i zapis `RemoteEnginePolicy`.
-- `POST /v2/platform/microlab/remote-engine/reservations` — utworzenie rezerwacji `Reserved Engine` (`30 min – 7 dni`).
-- `POST /v2/platform/microlab/remote-engine/reservations/{reservation_id}/control` — operacje `attach`, `detach`, `release`, `sync_assets`.
-- `POST /v2/platform/microlab/remote-engine/plan` — wyliczenie planu wykonania DAG, handoffów między etapami, estymacji transferu i ostrzeżeń preflight.
-- `POST /v2/platform/microlab/remote-engine/runs` — uruchomienie wieloetapowego runu hybrydowego.
-- `GET /v2/platform/microlab/remote-engine/runs/{run_id}` — szczegóły runu hybrydowego (etapy, handoffy, wyniki, provenance).
-- `POST /v2/platform/microlab/remote-engine/runs/{run_id}/control` — operacje `cancel` oraz `resume_from_failed_stage`.
+## 5. Zasoby API v2
+
+Wspólny prefiks to `/v2/platform/microlab/remote-engine`.
+
+| Metoda i ścieżka | Zastosowanie |
+|---|---|
+| `GET /catalog` | Katalog rodzajów etapów i węzłów konfiguracji. |
+| `GET /state` | Ustawienia, logowanie, dostępne rezerwacje i bieżące wykonania właściciela. |
+| `PUT /policy` | Walidacja i zapis polityki wykonania. |
+| `POST /reservations` | Zamówienie rezerwacji z UUID żądania. |
+| `POST /reservations/{id}/control` | `attach`, `detach` lub `release`. |
+| `POST /plan` | Zaplanowane miejsca wykonania i przekazania wyników. |
+| `POST /runs` | Zgłoszenie bieżącej sceny przez `current_study` i `expected_policy` albo jawnych skryptów zdalnych. |
+| `GET /runs/{id}` | Stan etapów, błędy, wyniki i informacje o urządzeniu. |
+| `POST /runs/{id}/control` | `cancel` lub `resume_from_failed_stage`. |
+
+Przed włączeniem funkcji w danym środowisku sprawdź zgodność klienta,
+API i procesu kolejki MicroLaba, bramy oraz szablonu Slurma. Wykonaj
+próbę na oddzielnym przydziale CPU. Sprawdź scenariusz przerwy w
+pobieraniu, zgodność wyników lokalnych oraz zawartość katalogu próby
+po potwierdzeniu odbioru. Osobno sprawdź rzeczywiste wykonanie na GPU.

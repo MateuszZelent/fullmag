@@ -71241,6 +71241,9 @@
                                   "null"
                                 ]
                               },
+                              "temporary_engine": {
+                                "type": "boolean"
+                              },
                               "time_limit": {
                                 "type": "string"
                               }
@@ -71307,6 +71310,21 @@
                             "type": "object"
                           },
                           "type": "array"
+                        },
+                        "temporary_engine_partitions": {
+                          "items": {
+                            "enum": [
+                              "proxima",
+                              "proxima-cpu",
+                              "standard"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "temporary_engine_protocol": {
+                          "minimum": 0,
+                          "type": "integer"
                         },
                         "workers": {
                           "items": {
@@ -71945,7 +71963,7 @@
                               "local_to_local",
                               "local_to_remote",
                               "remote_to_remote_same_worker",
-                              "remote_to_remote_lustre_cas",
+                              "remote_to_remote_via_local",
                               "remote_to_local"
                             ],
                             "type": "string"
@@ -72160,7 +72178,7 @@
                         "type": "integer"
                       },
                       "memory_gb": {
-                        "maximum": 2048,
+                        "maximum": 1024,
                         "minimum": 1,
                         "type": "integer"
                       },
@@ -72168,8 +72186,8 @@
                         "type": "boolean"
                       },
                       "num_cpus": {
-                        "maximum": 256,
-                        "minimum": 1,
+                        "maximum": 128,
+                        "minimum": 4,
                         "type": "integer"
                       },
                       "output_directory": {
@@ -72238,6 +72256,10 @@
                     },
                     "type": "object"
                   },
+                  "stage_override_session_id": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
                   "stage_overrides": {
                     "additionalProperties": {
                       "enum": [
@@ -72252,8 +72274,7 @@
                   "transfer_mode": {
                     "enum": [
                       "smart_sync",
-                      "full_mirror",
-                      "metadata_only"
+                      "full_mirror"
                     ],
                     "type": "string"
                   }
@@ -72361,7 +72382,7 @@
                     "type": "integer"
                   },
                   "memory_gb": {
-                    "maximum": 2048,
+                    "maximum": 1024,
                     "minimum": 1,
                     "type": "integer"
                   },
@@ -72371,8 +72392,8 @@
                     "type": "string"
                   },
                   "num_cpus": {
-                    "maximum": 256,
-                    "minimum": 1,
+                    "maximum": 128,
+                    "minimum": 4,
                     "type": "integer"
                   },
                   "partition": {
@@ -72386,6 +72407,10 @@
                   "project_id": {
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "request_id": {
+                    "format": "uuid",
+                    "type": "string"
                   },
                   "requested_device": {
                     "enum": [
@@ -72504,37 +72529,9 @@
                     "enum": [
                       "attach",
                       "detach",
-                      "release",
-                      "sync_assets"
+                      "release"
                     ],
                     "type": "string"
-                  },
-                  "assets": {
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "content_base64": {
-                          "type": "string"
-                        },
-                        "content_utf8": {
-                          "type": "string"
-                        },
-                        "expected_sha256": {
-                          "type": "string"
-                        },
-                        "local_path": {
-                          "type": "string"
-                        },
-                        "remote_name": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "remote_name"
-                      ],
-                      "type": "object"
-                    },
-                    "type": "array"
                   },
                   "workspace_project_id": {
                     "type": "string"
@@ -72590,7 +72587,7 @@
             "description": "Reservation not found"
           }
         },
-        "summary": "Attach, detach, pre-sync assets, or release a persistent PCSS Reserved Engine lease",
+        "summary": "Attach, detach or release a temporary PCSS worker",
         "tags": [
           "platform"
         ]
@@ -72615,7 +72612,55 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
+                "oneOf": [
+                  {
+                    "required": [
+                      "current_study",
+                      "workspace_project_id",
+                      "expected_policy"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "current_study"
+                      ]
+                    },
+                    "required": [
+                      "stages"
+                    ]
+                  }
+                ],
                 "properties": {
+                  "current_study": {
+                    "additionalProperties": false,
+                    "description": "Freeze and export a committed local session. The client must omit inline stages and shared assets.",
+                    "properties": {
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "scene_revision": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "session_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "session_id",
+                      "scene_revision",
+                      "request_id"
+                    ],
+                    "type": "object"
+                  },
+                  "expected_policy": {
+                    "additionalProperties": true,
+                    "description": "Exact policy returned by remote-engine/state. A concurrent change rejects this request.",
+                    "type": "object"
+                  },
                   "name": {
                     "maxLength": 128,
                     "minLength": 1,
@@ -72759,7 +72804,6 @@
                         },
                         "target_override": {
                           "enum": [
-                            "local",
                             "pcss_reserved",
                             "pcss_per_compute"
                           ],
@@ -72781,8 +72825,7 @@
                   "transfer_mode": {
                     "enum": [
                       "smart_sync",
-                      "full_mirror",
-                      "metadata_only"
+                      "full_mirror"
                     ],
                     "type": "string"
                   },
@@ -72791,8 +72834,7 @@
                   }
                 },
                 "required": [
-                  "name",
-                  "stages"
+                  "name"
                 ],
                 "type": "object"
               }
@@ -72841,7 +72883,7 @@
             }
           }
         },
-        "summary": "Launch a multi-stage hybrid compute run across local, PCSS Reserved, and PCSS Per-Compute / Pool stages",
+        "summary": "Compute a committed study locally and on PCSS, or submit remote-only scripts",
         "tags": [
           "platform"
         ]
@@ -72898,6 +72940,13 @@
                     },
                     "project_id": {
                       "type": "integer"
+                    },
+                    "recovery": {
+                      "enum": [
+                        "resume_or_stop",
+                        "confirm_stop"
+                      ],
+                      "type": "string"
                     },
                     "reservation_id": {
                       "type": "string"
@@ -73020,6 +73069,7 @@
                       "enum": [
                         "planned",
                         "running",
+                        "cancelling",
                         "completed",
                         "failed",
                         "cancelled"
@@ -73298,7 +73348,7 @@
                               "type": "integer"
                             },
                             "memory_gb": {
-                              "maximum": 2048,
+                              "maximum": 1024,
                               "minimum": 1,
                               "type": "integer"
                             },
@@ -73306,8 +73356,8 @@
                               "type": "boolean"
                             },
                             "num_cpus": {
-                              "maximum": 256,
-                              "minimum": 1,
+                              "maximum": 128,
+                              "minimum": 4,
                               "type": "integer"
                             },
                             "output_directory": {
@@ -73375,6 +73425,10 @@
                             "type": "string"
                           },
                           "type": "object"
+                        },
+                        "stage_override_session_id": {
+                          "maxLength": 128,
+                          "type": "string"
                         },
                         "stage_overrides": {
                           "additionalProperties": {
@@ -73558,6 +73612,13 @@
                           "output_directory": {
                             "type": "string"
                           },
+                          "recovery": {
+                            "enum": [
+                              "resume_or_stop",
+                              "confirm_stop"
+                            ],
+                            "type": "string"
+                          },
                           "run_id": {
                             "format": "uuid",
                             "type": "string"
@@ -73566,6 +73627,7 @@
                             "enum": [
                               "planned",
                               "running",
+                              "cancelling",
                               "completed",
                               "failed",
                               "cancelled"
@@ -74138,6 +74200,9 @@
                           "status": {
                             "type": "string"
                           },
+                          "temporary_engine": {
+                            "type": "boolean"
+                          },
                           "time_limit": {
                             "type": "string"
                           }
@@ -74322,6 +74387,9 @@
                           },
                           "status": {
                             "type": "string"
+                          },
+                          "temporary_engine": {
+                            "type": "boolean"
                           },
                           "time_limit": {
                             "type": "string"

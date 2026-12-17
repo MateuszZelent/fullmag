@@ -35,7 +35,7 @@ import { Textarea } from "@/shared/ui/Textarea";
 
 import type { Catalog } from "./microLabActivity";
 import { partitions as listCatalogPartitions, validTime } from "./microLabPreferences";
-import { MicroLabProjectPicker } from "./MicroLabProjectPicker";
+import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 
 const DEFAULT_POOL_SCRIPT_TEMPLATE = `import fullmag as fm
 

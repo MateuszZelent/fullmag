@@ -66,6 +66,7 @@ describe("useRemoteEngine strict MicroLab opt-in", () => {
     }
     container?.remove();
     container = null;
+    vi.useRealTimers();
     microLabEnabledMock = false;
     catalogMock.mockReset();
     stateMock.mockReset();
@@ -115,5 +116,30 @@ describe("useRemoteEngine strict MicroLab opt-in", () => {
     expect(catalogMock).toHaveBeenCalledTimes(1);
     expect(stateMock).toHaveBeenCalledTimes(1);
     expect(container.textContent).toBe("fdm_gpu:19");
+  });
+
+  it("avoids overlapping polls and aborts a pending request when the chip unmounts", async () => {
+    vi.useFakeTimers();
+    microLabEnabledMock = true;
+    const initial = {
+      policy: createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG),
+      auth_preflight: {},
+      reservations: [],
+      runs: [{ status: "running" }],
+    };
+    catalogMock.mockResolvedValue(FALLBACK_STAGE_CATALOG);
+    stateMock.mockResolvedValueOnce(initial).mockImplementation(() => new Promise(() => {}));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root?.render(<Probe label="chip" />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_000); });
+    expect(stateMock).toHaveBeenCalledTimes(2);
+    const signal = stateMock.mock.calls[1][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    await act(async () => { root?.unmount(); });
+    root = null;
+    expect(signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

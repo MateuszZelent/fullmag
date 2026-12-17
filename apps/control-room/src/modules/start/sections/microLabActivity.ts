@@ -35,6 +35,7 @@ export type Workload = {
   project: string;
   projectId: number | null;
   kind: WorkloadKind;
+  temporaryEngine?: boolean;
   slurm: string | null;
   phase: Phase;
   status: string;
@@ -85,22 +86,7 @@ const naturalCollator = new Intl.Collator(undefined, {
   sensitivity: "base",
 });
 
-function normalize(text: string) {
-  return text
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .replaceAll("ł", "l");
-}
-
-export function matches(text: string, search: string) {
-  const trimmed = search.trim();
-  if (!trimmed) return true;
-  const name = normalize(text);
-  return normalize(trimmed)
-    .split(/\s+/)
-    .every((word) => name.includes(word));
-}
+export { matches } from "@/kernel/remote/microLabSearch";
 
 export function phaseFromStatus(status: string): Phase {
   switch (status.toUpperCase()) {
@@ -223,7 +209,8 @@ function mapTask(
     sourceKind: "task",
     id: task.id,
     name: task.name,
-    kind:
+    temporaryEngine: task.temporary_engine,
+    kind: task.temporary_engine ? "Headless" :
       task.mode === "remote-controlled"
         ? "Remote"
         : task.mode === "ui"
@@ -296,6 +283,7 @@ export function activity(workspace: MicroLabWorkspaceResource | undefined, catal
   for (const worker of catalog?.workers ?? []) {
     const key = `task:${worker.id}`;
     const existing = jobs.get(key);
+    if (existing?.temporaryEngine) continue;
     const upper = worker.status.toUpperCase();
     const itemPhase = phaseFromStatus(worker.status);
     jobs.set(key, {
@@ -358,7 +346,8 @@ export function activity(workspace: MicroLabWorkspaceResource | undefined, catal
       sourceKind,
       id: record.id,
       name: existing?.name ?? record.name,
-      kind,
+      temporaryEngine: record.temporary_engine ?? existing?.temporaryEngine,
+      kind: record.temporary_engine || existing?.temporaryEngine ? "Headless" : kind,
       status: record.status,
       phase: itemPhase,
       slurm: record.slurm_job_id ?? existing?.slurm ?? null,

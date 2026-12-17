@@ -1990,6 +1990,7 @@ export interface MicroLabLogReply {
 
 export interface MicroLabCatalogActivity {
   id: number;
+  temporary_engine?: boolean;
   mode: "remote" | "remote-controlled" | "headless";
   name: string;
   status: string;
@@ -2204,6 +2205,7 @@ export interface RemoteEnginePolicy {
   readonly transfer_mode: TransferMode;
   readonly stage_kind_routes: Record<string, EngineTarget>;
   readonly stage_overrides: Record<string, EngineTarget>;
+  readonly stage_override_session_id?: string;
   readonly pcss_defaults: PcssEngineDefaults;
 }
 
@@ -2259,7 +2261,7 @@ export interface RemoteEngineAuthPreflight {
   readonly multi_day_safe: boolean;
 }
 
-export type HybridRunStatus = "planned" | "running" | "completed" | "failed" | "cancelled";
+export type HybridRunStatus = "planned" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
 export type HybridStageStatus =
   | "pending"
   | "provisioning"
@@ -2272,7 +2274,7 @@ export type HandoffDirection =
   | "local_to_local"
   | "local_to_remote"
   | "remote_to_remote_same_worker"
-  | "remote_to_remote_lustre_cas"
+  | "remote_to_remote_via_local"
   | "remote_to_local";
 
 export interface StageHandoffPlan {
@@ -2290,6 +2292,7 @@ export interface HybridRunSummary {
   readonly name: string;
   readonly workspace_project_id?: string;
   readonly status: HybridRunStatus;
+  readonly recovery?: "resume_or_stop" | "confirm_stop";
   readonly transfer_mode: TransferMode;
   readonly total_stages: number;
   readonly completed_stages: number;
@@ -2327,6 +2330,7 @@ export interface HybridRunDetail {
   readonly project_id?: number;
   readonly reservation_id?: string;
   readonly status: HybridRunStatus;
+  readonly recovery?: "resume_or_stop" | "confirm_stop";
   readonly transfer_mode: TransferMode;
   readonly output_directory: string;
   readonly stages: readonly HybridStageExecution[];
@@ -2347,6 +2351,7 @@ export interface RemoteEngineStateResource {
 }
 
 export interface CreateReservationRequest {
+  readonly request_id?: string;
   readonly name: string;
   readonly project_id: number;
   readonly workspace_project_id?: string;
@@ -2358,7 +2363,7 @@ export interface CreateReservationRequest {
   readonly idle_auto_release_minutes?: number;
 }
 
-export type ReservationControlAction = "attach" | "detach" | "release" | "sync_assets";
+export type ReservationControlAction = "attach" | "detach" | "release";
 
 export interface ReservationControlRequest {
   readonly action: ReservationControlAction;
@@ -2423,7 +2428,13 @@ export interface CreateHybridRunRequest {
   readonly output_directory?: string;
   readonly transfer_mode?: TransferMode;
   readonly shared_assets?: readonly MicroLabPoolInputFile[];
-  readonly stages: readonly CreateHybridRunStageInput[];
+  readonly stages?: readonly CreateHybridRunStageInput[];
+  readonly current_study?: {
+    readonly session_id: string;
+    readonly scene_revision: number;
+    readonly request_id: string;
+  };
+  readonly expected_policy?: RemoteEnginePolicy;
 }
 
 export type HybridRunControlAction = "cancel" | "resume_from_failed_stage";

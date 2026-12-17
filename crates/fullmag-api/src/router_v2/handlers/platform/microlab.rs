@@ -639,17 +639,21 @@ impl MicroLabSessions {
         }
     }
 
+    fn can_refresh_session(&self, session: &SessionEntry) -> bool {
+        if session.auth_revision.is_some() {
+            session.host_token_saved
+        } else {
+            self.vault.has_saved_token()
+        }
+    }
+
     async fn status(&self, handle: &str) -> Result<SessionStatusResponse, ApiError> {
         let (session, user) = self.revalidate_session(handle).await?;
         Ok(SessionStatusResponse {
             user_id: user.id,
             username: user.username,
             expires_at_ms: session.expires_at_ms,
-            host_token_saved: if session.auth_revision.is_some() {
-                session.host_token_saved
-            } else {
-                self.vault.has_saved_token()
-            },
+            host_token_saved: self.can_refresh_session(&session),
         })
     }
 
@@ -711,61 +715,64 @@ impl MicroLabSessions {
     pub(super) async fn ensure_fresh_access_token(
         &self,
         handle: &str,
-        current_token: &str,
+        _current_token: &str,
     ) -> Result<String, ApiError> {
         const REFRESH_WINDOW_MS: u64 = 10 * 60 * 1000;
-        let now_ms = unix_time_ms();
-        let existing = self
-            .registry
-            .lock()
-            .ok()
-            .and_then(|mut reg| reg.session(handle).ok());
-        if let Some(ref entry) = existing {
-            if entry.expires_at_ms > now_ms.saturating_add(REFRESH_WINDOW_MS) {
-                return Ok(entry.access_token.clone());
+        let existing = self.registry.lock().map_err(|_| registry_unavailable())?.session(handle)?;
+        if let Some(revision) = existing.auth_revision.as_deref() {
+            profile::validate(self, handle, revision).await?;
+        }
+        let current = || -> Result<Arc<SessionEntry>, ApiError> {
+            let session = self.registry.lock().map_err(|_| registry_unavailable())?.session(handle)?;
+            if session.user_id != existing.user_id || session.auth_revision != existing.auth_revision {
+                return Err(invalid_session_error());
             }
-        }
-        if self.is_device_signed_out() {
-            return Ok(current_token.to_string());
-        }
-        let Some(cli_token) = self.vault.load_token() else {
-            return Ok(existing
-                .map(|e| e.access_token.clone())
-                .unwrap_or_else(|| current_token.to_string()));
+            Ok(session)
         };
-        let upstream = self
-            .authenticator
-            .cli_login(&cli_token)
-            .await
-            .map_err(|error| map_auth_error(error, RequestStage::Login))?;
-        if upstream.expires_at_ms <= unix_time_ms() {
-            return Ok(current_token.to_string());
+        if existing.expires_at_ms > unix_time_ms().saturating_add(REFRESH_WINDOW_MS) {
+            return Ok(current()?.access_token.clone());
         }
-        let fresh_token = upstream.access_token.clone();
-        if let Ok(mut reg) = self.registry.lock() {
-            if let Some(prev) = reg.entries.get(handle) {
-                let remaining_ms = upstream.expires_at_ms.saturating_sub(unix_time_ms());
-                if let Some(expires_at) = Instant::now().checked_add(Duration::from_millis(remaining_ms)) {
-                    let user_id = prev.user_id;
-                    let profile_revision = prev.profile_revision.clone();
-                    let auth_revision = prev.auth_revision.clone();
-                    let host_token_saved = prev.host_token_saved;
-                    reg.entries.insert(
-                        handle.to_string(),
-                        Arc::new(SessionEntry {
-                            access_token: upstream.access_token,
-                            user_id,
-                            expires_at_ms: upstream.expires_at_ms,
-                            expires_at,
-                            profile_revision,
-                            auth_revision,
-                            host_token_saved,
-                        }),
-                    );
-                }
+        let cli_token = if let Some(revision) = existing.auth_revision.as_deref() {
+            profile::renewal_token(self, handle, revision).await?
+        } else if !self.is_device_signed_out()
+            && self.vault.read_shm_grant().is_some_and(|grant| grant.handle == handle)
+        {
+            self.vault.load_token()
+        } else {
+            None
+        };
+        let Some(cli_token) = cli_token else {
+            return Ok(current()?.access_token.clone());
+        };
+        let (upstream, user) = self.authenticate(&cli_token).await?;
+        if existing.user_id != user.id {
+            return Err(invalid_session_error());
+        }
+        if let Some(revision) = existing.auth_revision.as_deref() {
+            profile::validate(self, handle, revision).await?;
+        }
+        let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+        let latest = registry.session(handle)?;
+        if !Arc::ptr_eq(&existing, &latest) {
+            // Another shard may have renewed this handle while authentication was in flight.
+            if latest.user_id == existing.user_id && latest.auth_revision == existing.auth_revision {
+                return Ok(latest.access_token.clone());
             }
+            return Err(invalid_session_error());
         }
-        Ok(fresh_token)
+        let remaining_ms = upstream.expires_at_ms.checked_sub(unix_time_ms()).ok_or_else(expired_session_error)?;
+        let expires_at = Instant::now().checked_add(Duration::from_millis(remaining_ms))
+            .ok_or_else(upstream_response_error)?;
+        registry.entries.insert(handle.to_owned(), Arc::new(SessionEntry {
+            access_token: upstream.access_token.clone(),
+            user_id: existing.user_id,
+            expires_at_ms: upstream.expires_at_ms,
+            expires_at,
+            profile_revision: existing.profile_revision.clone(),
+            auth_revision: existing.auth_revision.clone(),
+            host_token_saved: existing.host_token_saved,
+        }));
+        Ok(upstream.access_token)
     }
 }
 
@@ -919,7 +926,7 @@ pub(crate) struct MicroLabRoutes<S> {
     pub(crate) remote_engine_run_control: axum::routing::MethodRouter<S>,
 }
 
-pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> MicroLabRoutes<S> {
+pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
@@ -1481,6 +1488,14 @@ mod tests {
         let error = sessions.status(&created.session_handle).await.unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert_eq!(error.code.as_deref(), Some("microlab_session_invalid"));
+    }
+
+    #[tokio::test]
+    async fn engine_refresh_cannot_revive_a_signed_out_handle() {
+        let sessions = service(MockUpstream::active(future_expiry_ms()));
+        let created = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        sessions.sign_out(&created.session_handle).unwrap();
+        assert!(sessions.ensure_fresh_access_token(&created.session_handle, "previous").await.is_err());
     }
 
     #[tokio::test]

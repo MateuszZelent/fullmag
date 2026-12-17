@@ -770,7 +770,7 @@ export function MicroLabJobs({
                     <td className="fm-ml-td fm-ml-td--kind" data-label="Mode">
                       <div className="fm-ml-kind-group">
                         <span className="fm-ml-kind-chip" data-domain={domainKind}>
-                          {job.kind}
+                          {job.temporaryEngine ? "Compute Engine" : job.kind}
                         </span>
                         {job.partition && (
                           <span
@@ -919,7 +919,7 @@ export function MicroLabJobs({
                           </Button>
                         )}
 
-                        {job.isTerminal && onCloneToLauncher && (
+                        {job.isTerminal && !job.temporaryEngine && onCloneToLauncher && (
                           <Button
                             aria-label={`Retry or clone ${job.name} #${job.id}`}
                             onClick={() => onCloneToLauncher(job)}

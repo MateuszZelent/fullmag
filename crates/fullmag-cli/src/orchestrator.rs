@@ -8275,11 +8275,16 @@ fn print_script_summary(summary: &ScriptRunSummary) {
     }
     println!("- artifact_dir: {}", summary.artifact_dir);
     println!("- workspace_dir: {}", summary.workspace_dir);
-    println!("- web_ui: bootstrap auto-launch attempted for this workspace");
-    println!(
-        "- control_room_hint: if the browser did not open, run `./scripts/dev-control-room.sh {}` from the repo root for this workspace",
-        summary.session_id
-    );
+}
+
+fn script_ui_summary(launched: bool, session_id: &str) -> String {
+    if !launched {
+        return "- web_ui: disabled".to_owned();
+    }
+    format!(
+        "- web_ui: bootstrap auto-launch attempted for this workspace\n\
+         - control_room_hint: if the browser did not open, run `./scripts/dev-control-room.sh {session_id}` from the repo root for this workspace"
+    )
 }
 
 fn cumulative_rhs_evals(steps: &[fullmag_runner::StepStats]) -> u64 {
@@ -10257,7 +10262,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
 
     eprintln!("fullmag materializing script");
 
-    if !args.headless && !control_room_bootstrap_disabled() {
+    let launch_control_room = !args.headless && !control_room_bootstrap_disabled();
+    if launch_control_room {
         let (web_port, child, frontend_child, window_bridge) = own_preparation_boundary_failure(
             &live_workspace,
             "control_room_bootstrap_failed",
@@ -15998,6 +16004,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         print_script_summary(&summary);
+        println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
     storage_lease.finish(true)?;
 
@@ -21693,6 +21700,14 @@ mod tests {
             assert_eq!(stages[1].ir.magnets[0].initial_magnetization,
                 Some(fullmag_ir::InitialMagnetizationIR::Uniform { value: [0., 1., 0.] }));
         }
+    }
+
+    #[test]
+    fn headless_summary_does_not_suggest_opening_a_browser() {
+        assert_eq!(super::script_ui_summary(false, "stage-1"), "- web_ui: disabled");
+        let interactive = super::script_ui_summary(true, "stage-1");
+        assert!(interactive.contains("auto-launch attempted"));
+        assert!(interactive.contains("dev-control-room.sh stage-1"));
     }
 
     #[test]

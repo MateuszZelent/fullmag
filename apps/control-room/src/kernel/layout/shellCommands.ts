@@ -1,3 +1,4 @@
+import { canRouteStudy } from "@/kernel/runtime/computeEngineRun";
 import { requestThemeToggle } from "@/design/theme/themeEvents";
 
 import { requestComputeEngineDialogOpen } from "./compute-engine/computeEngineDialogRequest";
@@ -1068,8 +1069,9 @@ export const SHELL_COMMANDS: CommandContribution[] = [
     category: "Simulation",
     scope: "global",
     shortcut: "Ctrl+Shift+E",
-    isEnabled: () => true,
-    run: async () => {
+    isEnabled: canRouteStudy,
+    run: async (context) => {
+      if (!canRouteStudy(context)) return { status: "cancelled" };
       requestComputeEngineDialogOpen();
       return {
         message: "Opened Compute Engine configuration.",
