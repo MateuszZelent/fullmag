@@ -6,9 +6,25 @@ Poniższe kroki służą zespołowi przygotowującemu wydanie.
 
 ## Paczki do sprawdzenia
 
-Uruchom workflow dla wybranej gałęzi. Poniższe polecenie wybiera `master`
-i wyłącza publikację. Wyniki znajdziesz w sekcji **Artifacts** danego
-przebiegu. GitHub nie utworzy tagu ani wydania.
+Zaloguj się do GitHub CLI poleceniem `gh auth login`. Potrzebujesz uprawnienia
+do uruchamiania Actions w repozytorium. W katalogu Fullmag wybierz jedno
+z poleceń.
+
+| Polecenie | Archiwa |
+|---|---|
+| `just release` | Windows i Linux |
+| `just release windows` | Windows |
+| `just release linux` | Linux |
+
+Każde polecenie zleca jeden build `native-mpi` w GitHub Actions z gałęzi
+`master`. GitHub bierze kod z serwera. Lokalne zmiany i bieżąca gałąź
+w katalogu roboczym nie wpływają na zawartość paczek. Polecenie wypisuje
+link do przebiegu i kończy pracę. Pod tym linkiem sprawdzisz wynik i pobierzesz
+paczki z sekcji **Artifacts**. Opcja `publish=false` wyłącza tworzenie tagu
+i publicznego wydania. Jeśli połączenie zostanie przerwane, zajrzyj
+do **Actions → release** przed ponowieniem polecenia.
+
+Do testu innej gałęzi albo profilu użyj GitHub CLI i zmień odpowiedni parametr.
 
 ```sh
 gh workflow run release.yml --ref master -f solver_profile=native-mpi -f platform=both -f publish=false
@@ -45,7 +61,9 @@ i wypakuj go do osobnego katalogu. W każdym jest plik `release-manifest.json`.
 Runner kompiluje kod CUDA bez karty. Sprawdza pliki rozpakowanego archiwum,
 uruchamia CLI i API oraz krótki przykład na CPU. Dla obu profili z CUDA wykonuje też
 test siatki Gmsh i obliczenie FEM na CPU. W Linuksie otwiera okno Tauri
-pod Xvfb. Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
+pod Xvfb z menedżerem okien Fluxbox. Sprawdza wymiary okna względem obszaru
+nad paskiem zadań i zamyka aplikację przyciskiem w pasku kart.
+Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
 z kompatybilną kartą i sterownikiem NVIDIA dla każdego systemu.
 
 Uruchom testy z checkoutu tego samego commita, z którego powstała paczka.
@@ -77,6 +95,29 @@ z polem odmagnesowania na CPU, a z opcją `--gpu` również na GPU. Dla każdej
 kopii sprawdza stan początkowy i cztery kroki relaksacji. Przy wymuszonym
 GPU wymaga potwierdzenia, że solver Poissona pracował na karcie.
 Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
+
+## Jak aplikacja rozpoznaje aktualizację
+
+Workflow umieszcza w `release-manifest.json` pola `repository`, `solver_profile`
+i `release_build`. Ostatnie z nich to liczbowy `github.run_number` workflow
+wydania. Przy publikacji ten sam numer i profil trafiają do komentarza HTML
+`fullmag-desktop-v1` w opisie wydania. Zachowaj go przy edycji opisu.
+
+Na ekranie Home program sprawdza wydania z repozytorium `MateuszZelent/fullmag`
+w partiach po 50. Ogranicza sprawdzenie do czterech stron i ośmiu sekund.
+Gdy lista jest niepełna i nie znaleziono pasującej paczki, zgłasza nieudane
+sprawdzenie. Pomija szkice, wersje testowe i wydania bez metadanych.
+Wymaga innego tagu, co najmniej tej samej wersji liczbowej `X.Y.Z`, wyższego
+numeru przebiegu, zgodnego profilu, archiwum dla danego systemu i `SHA256SUMS`.
+Najpierw porównuje wersję liczbową, potem numer przebiegu. Artefakt z
+`publish=false` pozwala testować program lokalnie i nie pojawia się na tej liście.
+
+Wynik bez nowszej paczki jest ważny przez sześć godzin, błąd sieci przez pięć
+minut. Program pamięta te wyniki także po restarcie tej samej wersji.
+Propozycję pobrania przechowuje tylko w pamięci procesu i po restarcie
+potwierdza ją na GitHub. **Check now** zawsze ponawia sprawdzenie.
+Przełącznik **Check automatically** zapisuje `desktop.updates.automatic` w lokalnej
+bazie workspace. Pobranie wymaga kliknięcia i odbywa się w przeglądarce systemowej.
 
 ## Publikacja
 

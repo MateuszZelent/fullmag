@@ -21,12 +21,19 @@ def verify_desktop_importer(root: Path) -> None:
             raise ValueError("The desktop wheel and installed package must include the same MuMax3 importer")
 
 
-def verify(root: Path, tag: str, commit: str, platform: str) -> None:
+def verify(root: Path, tag: str, commit: str, platform: str, desktop=None) -> None:
     manifest_path = root / "release-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if (manifest["tag"], manifest["git_sha"], manifest["source_identity"]["head_commit_full"],
             manifest["platform"]) != (tag, commit, commit, platform):
         raise ValueError("release manifest does not match the requested tag, build SHA or platform")
+    if desktop is not None:
+        profile, build, repository = desktop
+        if (manifest.get("product") != "fullmag" or manifest.get("repository") != repository
+                or manifest.get("solver_profile") != profile or profile not in {"native-mpi", "native", "reference"}
+                or type(manifest.get("release_build")) is not int
+                or manifest["release_build"] != int(build) or int(build) < 1):
+            raise ValueError("the desktop update identity does not match the release workflow")
     expected = manifest["files_sha256"]
     files = {
         path.relative_to(root).as_posix(): path for path in root.rglob("*")
@@ -55,5 +62,7 @@ if __name__ == "__main__":
     parser.add_argument("tag")
     parser.add_argument("commit")
     parser.add_argument("platform")
+    parser.add_argument("--desktop", nargs=3, metavar=("PROFILE", "BUILD", "REPOSITORY"),
+                        help="Also verify the update identity against this workflow run")
     args = parser.parse_args()
-    verify(args.root, args.tag, args.commit, args.platform)
+    verify(args.root, args.tag, args.commit, args.platform, args.desktop)

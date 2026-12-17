@@ -82,6 +82,11 @@ jobs:
             TAG_NAME="v${PREFIX}-${TIMESTAMP}"
           fi
 
+          if [[ ${#TAG_NAME} -gt 128 || "$TAG_NAME" == *..* || "$TAG_NAME" == *. ]]; then
+            echo "release tags must fit the desktop update format" >&2
+            exit 2
+          fi
+
           case "$SOLVER_PROFILE" in
             native) EDITION="FDM and experimental FEM on CPU and CUDA 12.8. GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
             native-mpi) EDITION="FDM and experimental FEM on CPU and CUDA 12.8 with GPU hypre. Windows requires Microsoft MPI (installer included). GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
@@ -160,6 +165,7 @@ jobs:
             librsvg2-dev \
             patchelf \
             dbus-x11 \
+            fluxbox \
             python3-psutil \
             python3-xlib \
             xauth \
@@ -186,7 +192,7 @@ jobs:
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
       - name: Check desktop worker shutdown and history
-        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
 
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'
@@ -209,6 +215,9 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           VERSION_PREFIX: ${{ needs.prepare-release.outputs.version_prefix }}
           GIT_SHA: ${{ github.sha }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
+          RELEASE_BUILD: ${{ github.run_number }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           BUNDLE="fullmag-${TAG}-linux-x86_64"
@@ -241,12 +250,21 @@ jobs:
           tag = sys.argv[2]
           git_sha = sys.argv[3]
           version_prefix = os.environ.get("VERSION_PREFIX", "")
+          solver_profile = os.environ.get("SOLVER_PROFILE", "")
+          if solver_profile not in {"native-mpi", "native", "reference"}:
+              raise ValueError(f"unsupported desktop solver profile: {solver_profile!r}")
+          release_build = int(os.environ.get("RELEASE_BUILD", "0"))
+          if release_build <= 0:
+              raise ValueError("release build number must be positive")
+          repository = os.environ.get("REPOSITORY", "")
+          if not repository:
+              raise ValueError("GitHub repository identity is required")
           identity = json.loads(pathlib.Path("source-identity.json").read_text())
           files = {}
           for path in sorted(dist.rglob("*")):
               if path.is_file() and path.name != "release-manifest.json":
                   files[str(path.relative_to(dist)).replace("\\", "/")] = hashlib.sha256(path.read_bytes()).hexdigest()
-          payload = {"product": "fullmag", "tag": str(tag), "version_prefix": version_prefix, "git_sha": str(git_sha), "platform": "linux-x86_64", "source_identity": identity, "files_sha256": files}
+          payload = {"product": "fullmag", "tag": str(tag), "version_prefix": version_prefix, "git_sha": str(git_sha), "platform": "linux-x86_64", "solver_profile": solver_profile, "release_build": release_build, "repository": repository, "source_identity": identity, "files_sha256": files}
           (dist / "release-manifest.json").write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
           PY
 
@@ -264,17 +282,18 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
         run: |
           set -euo pipefail
           bundle="fullmag-${TAG}-linux-x86_64"
           tar -xzf "${bundle}.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$bundle"
-          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
+          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64 --desktop "$SOLVER_PROFILE" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY"
           python "$GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin "$GITHUB_SHA"
           python -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
           xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" dbus-run-session -- \
             /usr/bin/python3 -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_gui.py" .
-          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
+          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64 --desktop "$SOLVER_PROFILE" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -352,7 +371,7 @@ jobs:
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
       - name: Check desktop worker shutdown and history
-        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests desktop_window::tests desktop_updates::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
 
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'
@@ -381,6 +400,9 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           VERSION_PREFIX: ${{ needs.prepare-release.outputs.version_prefix }}
           GIT_SHA: ${{ github.sha }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
+          RELEASE_BUILD: ${{ github.run_number }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           $TAG = $env:TAG
           $BUNDLE = "fullmag-$TAG-windows-x86_64"
@@ -409,12 +431,22 @@ jobs:
           }
           python -B scripts/ci/stage_release_runtime.py $DIST $TAG @runtimeArgs
           if ($LASTEXITCODE -ne 0) { throw "Desktop runtime staging failed" }
+          $solverProfile = $env:SOLVER_PROFILE
+          if ($solverProfile -notin @("native-mpi", "native", "reference")) {
+            throw "Unsupported desktop solver profile: $solverProfile"
+          }
+          $releaseBuild = 0L
+          if (-not [long]::TryParse($env:RELEASE_BUILD, [ref]$releaseBuild) -or $releaseBuild -le 0) {
+            throw "Release build number must be positive"
+          }
+          $repository = $env:REPOSITORY
+          if ([string]::IsNullOrWhiteSpace($repository)) { throw "GitHub repository identity is required" }
           $files = @{}
           Get-ChildItem "$DIST" -File -Recurse -Force | Where-Object { $_.Name -ne "release-manifest.json" } | ForEach-Object {
             $relative = [System.IO.Path]::GetRelativePath((Resolve-Path $DIST).Path, $_.FullName).Replace('\', '/')
             $files[$relative] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           }
-          @{ product = "fullmag"; tag = $TAG; version_prefix = $env:VERSION_PREFIX; git_sha = $env:GIT_SHA; platform = "windows-x86_64"; source_identity = $identity; files_sha256 = $files } |
+          @{ product = "fullmag"; tag = $TAG; version_prefix = $env:VERSION_PREFIX; git_sha = $env:GIT_SHA; platform = "windows-x86_64"; solver_profile = $solverProfile; release_build = $releaseBuild; repository = $repository; source_identity = $identity; files_sha256 = $files } |
             ConvertTo-Json -Depth 30 -Compress | Set-Content "$DIST\release-manifest.json" -Encoding UTF8
 
           $required = @(
@@ -466,17 +498,18 @@ jobs:
         shell: pwsh
         env:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
         run: |
           $bundle = "fullmag-$env:TAG-windows-x86_64"
           [IO.Compression.ZipFile]::ExtractToDirectory("$PWD/$bundle.zip", $env:RUNNER_TEMP)
           Set-Location "$env:RUNNER_TEMP/$bundle"
-          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
+          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64 --desktop $env:SOLVER_PROFILE $env:GITHUB_RUN_NUMBER $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "Windows archive verification failed" }
           python "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw "Windows CLI or API smoke failed" }
           python -B "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$env:GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
           if ($LASTEXITCODE -ne 0) { throw "Windows solver smoke failed" }
-          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
+          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64 --desktop $env:SOLVER_PROFILE $env:GITHUB_RUN_NUMBER $env:GITHUB_REPOSITORY
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
@@ -551,6 +584,8 @@ jobs:
             - **Build Timestamp (UTC)**: `${{ needs.prepare-release.outputs.timestamp }}`
             - **Commit**: `${{ github.sha }}`
             - **Target Platforms**: Linux (x86_64), Windows (x86_64)
+
+            <!-- fullmag-desktop-v1 {"solver_profile":"${{ inputs.solver_profile }}","release_build":${{ github.run_number }}} -->
 
             ### Package Assets
             - `fullmag-${{ needs.prepare-release.outputs.tag_name }}-linux-x86_64.tar.gz`

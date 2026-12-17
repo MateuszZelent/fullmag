@@ -8,10 +8,9 @@ import { StartStatusBar } from "./StartStatusBar";
 import { TelemetrySwitch, UpdateNoticeItem } from "./TelemetrySwitch";
 import { telemetryLabel } from "./TelemetrySwitch.model";
 
-const ready = (telemetryEnabled: boolean, update?: { version?: string }): PreferencesState => ({
+const ready = (telemetryEnabled: boolean): PreferencesState => ({
   kind: "ready",
   telemetryEnabled,
-  update,
 });
 const render = (state: PreferencesState, saving = false) =>
   renderToStaticMarkup(<TelemetrySwitch onChange={vi.fn(async () => null)} saving={saving} state={state} />);
@@ -21,14 +20,24 @@ describe("TelemetrySwitch", () => {
     const html = render(ready(false));
     expect(html).toContain('role="switch"');
     expect(html).toContain('aria-checked="false"');
-    expect(html).toContain("Telemetry off — this build sends no data");
+    expect(html).toContain("Telemetry off — this build sends no usage data");
     expect(html).not.toContain("disabled");
   });
 
   it("is checked and still says no collector is configured when on", () => {
     const html = render(ready(true));
     expect(html).toContain('aria-checked="true"');
-    expect(html).toContain("Telemetry on — no collector is configured in this build");
+    expect(html).toContain("Telemetry on — preference saved, no usage data is sent");
+  });
+
+  it("links a stable clickable name to the switch and preserves focus while saving", () => {
+    const html = render(ready(true), true);
+    const id = html.match(/<button[^>]* id="([^"]+)"/)?.[1];
+    expect(id).toBeTruthy();
+    expect(html).toContain(`<label for="${id}"`);
+    expect(html).toContain('aria-busy="true"');
+    expect(html).toContain('aria-disabled="true"');
+    expect(html).not.toContain(' disabled=""');
   });
 
   it("has an explanatory popover trigger that starts closed", () => {
@@ -78,6 +87,8 @@ describe("StartStatusBar preferences", () => {
   it("shows the switch always and the update notice only when stored", () => {
     expect(bar(controller(ready(false)))).toContain("Telemetry off");
     expect(bar(controller(ready(false)))).not.toContain("Update available");
-    expect(bar(controller(ready(false, { version: "2.0.0" })))).toContain("Update available: 2.0.0");
+    expect(bar({ ...controller(ready(false)), update: { version: "2.0.0" } })).toContain("Update available: 2.0.0");
+    const unavailable = controller({ kind: "unavailable", reason: "Offline" });
+    expect(bar({ ...unavailable, update: {} })).toContain("Update available");
   });
 });

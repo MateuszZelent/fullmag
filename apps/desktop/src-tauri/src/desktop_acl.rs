@@ -3,6 +3,7 @@
 // Tauri treats the loopback UI as remote. Grant the desktop host only to
 // the main webview of the API whose process and instance we have verified.
 use crate::api_sidecar::ApiSidecar;
+use crate::script_run::ScriptRunHost;
 use std::sync::Mutex;
 use tauri::ipc::{CapabilityBuilder, Invoke};
 use tauri::Manager;
@@ -36,11 +37,26 @@ pub(crate) fn is_workspace_navigation(ui: &Url, target: &Url) -> bool {
             .any(|(name, value)| name == "fullmag_api_instance" && value == pin)
 }
 
+fn script_window_command(command: &str, label: &str, active: impl FnOnce(&str) -> bool) -> bool {
+    command == "desktop_window"
+        && label
+            .strip_prefix("script-run-")
+            .is_some_and(|id| !id.is_empty() && active(id))
+}
+
 // A TCP port can be reused after a crash. Never let a replacement listener
 // inherit the sidecar's desktop access, even if its URL matches the ACL.
 pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
     move |invoke| {
         let view = invoke.message.webview_ref();
+        // A script has its own verified API and can only handle its own frame.
+        // Its ACL never grants access to main's workspace or bridge commands.
+        if script_window_command(invoke.message.command(), view.label(), |id| {
+            view.try_state::<ScriptRunHost>()
+                .is_some_and(|host| host.has_active_run(id))
+        }) {
+            return handler(invoke);
+        }
         let live = view.label() == "main"
             && view
                 .try_state::<Mutex<Option<ApiSidecar>>>()
@@ -50,6 +66,16 @@ pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Inv
                         .is_ok_and(|mut api| api.as_mut().is_some_and(ApiSidecar::is_running))
                 });
         if !live {
+            // Recover a usable system close button if the sidecar exits unexpectedly.
+            if view.label() == "main"
+                && invoke.message.command() == "desktop_window"
+                && view.window().set_decorations(true).is_ok()
+            {
+                invoke
+                    .resolver
+                    .reject(serde_json::json!({"code": "system-frame-restored"}));
+                return true;
+            }
             invoke
                 .resolver
                 .reject("The local Fullmag API is no longer available");
@@ -64,6 +90,32 @@ mod tests {
     use super::*;
     use tauri::ipc::RuntimeCapability;
     use tauri::utils::acl::capability::CapabilityFile;
+
+    #[test]
+    fn a_script_can_only_control_its_window_while_its_run_is_active() {
+        assert!(script_window_command(
+            "desktop_window",
+            "script-run-abc",
+            |id| id == "abc"
+        ));
+        assert!(!script_window_command(
+            "desktop_window",
+            "script-run-abc",
+            |_| false
+        ));
+        for label in ["main", "script-run-", "other"] {
+            assert!(!script_window_command("desktop_window", label, |_| true));
+        }
+        for command in [
+            "local_window_bridge_capability",
+            "workspace_list",
+            "script_run",
+            "desktop_window_extra",
+            "desktop_updates",
+        ] {
+            assert!(!script_window_command(command, "script-run-abc", |_| true));
+        }
+    }
 
     #[test]
     fn only_the_pinned_webview_has_access() {

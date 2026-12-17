@@ -2163,8 +2163,8 @@
 }
 
 .fm-start-status__item + .fm-start-status__item {
-  border-left: 1px solid var(--fm-border-subtle);
-  padding-left: var(--fm-space-4);
+  border-inline-start: 1px solid var(--fm-border-subtle);
+  padding-inline-start: var(--fm-space-4);
 }
 
 /* ── Provenance tabs ──────────────────────────────────────────────────── */
@@ -3051,54 +3051,107 @@
   font-size: var(--fm-font-size-2xs);
 }
 
+.fm-start-updates {
+  display: inline-flex;
+  margin-inline-start: auto;
+}
+
+.fm-start-updates + .fm-start-telemetry {
+  margin-inline-start: 0;
+}
+
+.fm-start-updates .fm-start-updates__trigger {
+  min-block-size: var(--fm-space-6);
+  max-inline-size: min(33vw, 36ch);
+  padding-inline: var(--fm-space-2);
+  border-radius: var(--fm-radius-pill);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-start-updates__trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-start-updates__trigger > svg {
+  flex: none;
+}
+
+.fm-start-updates[data-status="available"] .fm-start-updates__trigger {
+  background: var(--fm-accent-soft);
+  color: var(--fm-accent-text);
+}
+
+.fm-start-updates__panel {
+  display: grid;
+  gap: var(--fm-space-3);
+  inline-size: min(21rem, calc(100vw - var(--fm-space-8)));
+  max-block-size: var(--radix-popover-content-available-height);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: var(--fm-space-4);
+  color: var(--fm-text-primary);
+  font-size: var(--fm-text-xs);
+  line-height: 1.5;
+}
+
+.fm-start-updates__preference {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-4);
+  padding-block-start: var(--fm-space-3);
+  border-block-start: 1px solid var(--fm-glass-line);
+}
+
+.fm-start-updates__preference > label {
+  cursor: pointer;
+}
+
+.fm-start-updates__meta {
+  color: var(--fm-text-secondary);
+}
+
 .fm-start-telemetry {
-  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-1);
+  margin-inline-start: auto;
+}
+
+.fm-start-telemetry__label {
   display: inline-flex;
   align-items: center;
   gap: var(--fm-space-2);
-  margin-left: auto;
-}
-
-.fm-start-switch {
-  position: relative;
-  width: 26px;
-  height: 14px;
-  border: 1px solid var(--fm-border-default);
-  border-radius: var(--fm-radius-pill);
-  background: var(--fm-bg-panel-raised);
+  min-block-size: var(--fm-space-6);
+  color: var(--fm-text-secondary);
   cursor: pointer;
-  padding: 0;
 }
 
-.fm-start-switch[data-checked="true"] {
-  border-color: var(--fm-accent);
-  background: var(--fm-accent-soft);
+.fm-start-telemetry__value {
+  min-inline-size: 3ch;
 }
 
-.fm-start-switch:disabled {
-  border-color: var(--fm-border-disabled);
-  cursor: default;
+.fm-start-telemetry__message {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.fm-start-switch__thumb,
-.fm-start-switch > .fm-switch__thumb {
-  position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 10px;
-  height: 10px;
-  border-radius: var(--fm-radius-pill);
-  background: var(--fm-text-secondary);
+.fm-start-telemetry__message:empty {
+  display: none;
 }
 
-.fm-start-switch[data-checked="true"] .fm-start-switch__thumb,
-.fm-start-switch[data-checked="true"] > .fm-switch__thumb {
-  left: 13px;
-  background: var(--fm-accent);
+.fm-start-switch[aria-busy="true"] {
+  cursor: progress;
 }
 
 .fm-start-status__info {
   display: inline-grid;
+  min-inline-size: var(--fm-space-6);
+  min-block-size: var(--fm-space-6);
+  border-radius: var(--fm-radius-pill);
   place-items: center;
   border: 0;
   background: transparent;
@@ -3120,8 +3173,9 @@
   white-space: normal;
 }
 
-.fm-start-telemetry__failure {
-  color: var(--fm-start-meta);
+.fm-start-status__info:hover {
+  background: var(--fm-bg-panel-raised);
+  color: var(--fm-text-primary);
 }
 
 /* ── About section/inspector (token-based replacements for former inline styles) ── */
@@ -3306,7 +3360,7 @@
   }
 
   .fm-start-status__item + .fm-start-status__item {
-    padding-left: var(--fm-space-2);
+    padding-inline-start: var(--fm-space-2);
   }
 }
 
