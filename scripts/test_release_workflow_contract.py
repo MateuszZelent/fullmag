@@ -81,6 +81,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 manifest["files_sha256"][path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
             manifest_path.write_text(json.dumps(manifest))
             subprocess.run([*command, "linux-x86_64"], check=True, capture_output=True)
+            pinned = [*command, "linux-x86_64", "--desktop", "native-mpi", "53", "team/fullmag"]
+            manifest.update(product="fullmag", repository="team/fullmag", solver_profile="native-mpi", release_build=53)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8-sig")
+            subprocess.run(pinned, check=True, capture_output=True)
+            for key, invalid in (
+                ("product", "other"), ("repository", "owner/fork"), ("solver_profile", "native"),
+                ("release_build", "53"), ("release_build", 52), ("release_build", None),
+            ):
+                with self.subTest(key=key, invalid=invalid):
+                    manifest_path.write_text(json.dumps({**manifest, key: invalid}))
+                    mismatch = subprocess.run(pinned, capture_output=True, text=True)
+                    self.assertNotEqual(mismatch.returncode, 0)
+                    self.assertIn("desktop update identity", mismatch.stderr)
             # An internally consistent inventory can still omit the attribution.
             notice = root / "NOTICE"
             notice.unlink()

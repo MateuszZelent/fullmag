@@ -78,6 +78,25 @@ kopii sprawdza stan początkowy i cztery kroki relaksacji. Przy wymuszonym
 GPU wymaga potwierdzenia, że solver Poissona pracował na karcie.
 Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
 
+## Jak aplikacja rozpoznaje aktualizację
+
+Workflow umieszcza w `release-manifest.json` pola `repository`, `solver_profile`
+i `release_build`. Ostatnie z nich to liczbowy `github.run_number` workflow
+wydania. Przy publikacji ten sam numer i profil trafiają do komentarza HTML
+`fullmag-desktop-v1` w opisie wydania. Zachowaj go przy edycji opisu.
+
+Na ekranie Home program sprawdza do 50 ostatnich wydań w repozytorium
+`MateuszZelent/fullmag`. Pomija szkice, wersje testowe i wydania bez metadanych.
+Wymaga innego tagu, co najmniej tej samej wersji liczbowej `X.Y.Z`, wyższego
+numeru przebiegu, zgodnego profilu, archiwum dla danego systemu i `SHA256SUMS`.
+Najpierw porównuje wersję liczbową, potem numer przebiegu. Artefakt z
+`publish=false` pozwala testować program lokalnie i nie pojawia się na tej liście.
+
+W jednym procesie kolejne otwarcia Home korzystają z wyniku przez sześć godzin
+lub przez pięć minut po błędzie sieci. **Check now** pomija tę pamięć podręczną.
+Przełącznik **Check automatically** zapisuje `desktop.updates.automatic` w lokalnej
+bazie workspace. Pobranie wymaga kliknięcia i odbywa się w przeglądarce systemowej.
+
 ## Publikacja
 
 W formularzu Actions sprawdź ustawienie `publish` przed każdym startem.

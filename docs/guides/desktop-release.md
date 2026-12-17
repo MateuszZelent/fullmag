@@ -42,6 +42,20 @@ to restore or maximize. Closing a running script window asks for confirmation.
 The Home footer saves your **Telemetry** preference. This build collects no
 usage data. Solver and GPU statistics remain available in either position.
 
+## Check for updates
+
+Select the version in the Home footer to see your installed edition. By default,
+opening Home checks [GitHub Releases](https://github.com/MateuszZelent/fullmag/releases)
+in the background. This sends a request to GitHub without your project, local
+settings or solver results. Turn off **Check automatically** to use **Check now**
+only. This setting is separate from Telemetry.
+
+When a newer stable build matches your system and solver edition, select
+**Download for Windows** or **Download for Linux**. Your browser downloads the
+archive. Compare its SHA-256 with `SHA256SUMS` on the release page, then extract
+it into a new directory. Finish running studies and close the old app before
+opening the new one. Fullmag leaves the current installation in place.
+
 ## Run a study in the window
 
 Copy the whole `examples` directory to a writable folder in your home directory.

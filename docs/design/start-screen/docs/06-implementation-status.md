@@ -197,7 +197,12 @@ Packaging and process:
   from solver statistics. If the setting is unavailable, the footer explains
   why. A failed write keeps the previous value and allows another try.
   The optional, read-only `update.available` notice loads independently.
-  Both settings use `/v2/workspace/settings/{key}`. The browser check in
+  Both settings use `/v2/workspace/settings/{key}`. In an official desktop
+  archive the version button takes the place of this notice. The main window
+  asks the host to check stable releases of the installed edition. Users can
+  disable this check, request a manual check and open the matching archive in
+  the system browser. See [desktop updates](../../../guides/desktop-release.md#check-for-updates).
+  The browser check in
   `scripts/smoke-start-compute.mjs` uses in-memory settings so it cannot change
   a user's preference.
 - **Open recent (quick switch)** is `Ctrl Alt O`, not the design's `Ctrl ⇧ O`, which

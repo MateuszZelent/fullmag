@@ -90,6 +90,7 @@ def check_external_ui(root: Path, home: str, env: dict) -> None:
                 const commands = {
                     workspace_list: {query: {kind: "script"}},
                     desktop_window: {action: "attach"},
+                    desktop_updates: {request: {kind: "startup"}},
                 };
                 const result = {};
                 for (const [command, args] of Object.entries(commands)) {
@@ -125,10 +126,10 @@ def check_external_ui(root: Path, home: str, env: dict) -> None:
             ui = subprocess.Popen([root / "bin/fullmag-ui"], env=dict(env, FULLMAG_UI_URL=url), cwd=home)
             try:
                 result = json.loads(reports.get(timeout=40))
-                for command in ("workspace_list", "desktop_window"):
+                for command in ("workspace_list", "desktop_window", "desktop_updates"):
                     if f"{command} not allowed by ACL" not in result.get(command, ""):
                         raise RuntimeError(f"Expected an external UI ACL refusal for {command}, got {result!r}")
-                print("Verified that an external loopback UI cannot read the workspace or change its frame")
+                print("Verified that an external loopback UI cannot access the workspace, frame or updates")
             finally:
                 # The external test page has no owned API or work to save.
                 if ui.poll() is None:

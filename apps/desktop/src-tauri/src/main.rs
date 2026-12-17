@@ -6,6 +6,7 @@ mod api_sidecar;
 mod commands;
 mod compute_probe;
 mod desktop_acl;
+mod desktop_updates;
 mod desktop_window;
 mod provenance;
 mod recent_index;
@@ -113,6 +114,7 @@ fn main() {
             // opt in to local commands simply by using a loopback address.
             let owned_ui = sidecar.as_ref().map(|_| parsed_url.clone());
             if let Some(ui) = &owned_ui {
+                app.manage(desktop_updates::Updates::default());
                 app.add_capability(desktop_acl::workspace_capability(ui))?;
                 app.add_capability(desktop_window::capability("main", ui))?;
             }
@@ -162,6 +164,7 @@ fn main() {
         })
         .invoke_handler(desktop_acl::with_live_sidecar(tauri::generate_handler![
             desktop_window::desktop_window,
+            desktop_updates::desktop_updates,
             commands::open_file_dialog,
             commands::open_project_dialog,
             commands::open_project_archive_dialog,

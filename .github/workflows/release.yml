@@ -82,6 +82,11 @@ jobs:
             TAG_NAME="v${PREFIX}-${TIMESTAMP}"
           fi
 
+          if [[ ${#TAG_NAME} -gt 128 || "$TAG_NAME" == *..* || "$TAG_NAME" == *. ]]; then
+            echo "release tags must fit the desktop update format" >&2
+            exit 2
+          fi
+
           case "$SOLVER_PROFILE" in
             native) EDITION="FDM and experimental FEM on CPU and CUDA 12.8. GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
             native-mpi) EDITION="FDM and experimental FEM on CPU and CUDA 12.8 with GPU hypre. Windows requires Microsoft MPI (installer included). GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
@@ -276,17 +281,18 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
         run: |
           set -euo pipefail
           bundle="fullmag-${TAG}-linux-x86_64"
           tar -xzf "${bundle}.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$bundle"
-          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
+          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64 --desktop "$SOLVER_PROFILE" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY"
           python "$GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin "$GITHUB_SHA"
           python -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
           xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" dbus-run-session -- \
             /usr/bin/python3 -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_gui.py" .
-          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
+          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64 --desktop "$SOLVER_PROFILE" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -491,17 +497,18 @@ jobs:
         shell: pwsh
         env:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
         run: |
           $bundle = "fullmag-$env:TAG-windows-x86_64"
           [IO.Compression.ZipFile]::ExtractToDirectory("$PWD/$bundle.zip", $env:RUNNER_TEMP)
           Set-Location "$env:RUNNER_TEMP/$bundle"
-          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
+          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64 --desktop $env:SOLVER_PROFILE $env:GITHUB_RUN_NUMBER $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "Windows archive verification failed" }
           python "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw "Windows CLI or API smoke failed" }
           python -B "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$env:GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
           if ($LASTEXITCODE -ne 0) { throw "Windows solver smoke failed" }
-          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
+          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64 --desktop $env:SOLVER_PROFILE $env:GITHUB_RUN_NUMBER $env:GITHUB_REPOSITORY
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7

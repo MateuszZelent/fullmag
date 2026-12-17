@@ -8,6 +8,7 @@ identifier = "allow-owned-workspace"
 description = "Use the desktop workspace and consent-checked script commands of this Fullmag instance."
 commands.allow = [
     "app_build_info",
+    "desktop_updates",
     "compute_probe",
     "get_app_config",
     "local_compute_operator_capability",

@@ -105,6 +105,7 @@ mod tests {
             "workspace_list",
             "script_run",
             "desktop_window_extra",
+            "desktop_updates",
         ] {
             assert!(!script_window_command(command, "script-run-abc", |_| true));
         }

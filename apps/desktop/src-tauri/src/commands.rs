@@ -735,7 +735,7 @@ fn recent_project_roots(documents: Option<PathBuf>, previous: Vec<PathBuf>) -> V
 #[tauri::command]
 pub fn app_build_info() -> Value {
     json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::desktop_updates::version(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
