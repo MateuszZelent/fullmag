@@ -301,9 +301,14 @@ export class WorkerRunnerLoop {
   }
 
   private get leaseTtlS(): number {
-    // Cold native builds can stall the Windows Hub under memory pressure.
-    // Keep renewals frequent and leave the UI and explicit operator leases alone.
-    return this.options.leaseTtlS ?? (this.options.workerType === "runner-solver" ? 30 * 60 : 120);
+    // Cold native builds (solver and UI alike) can stall the Windows Hub under memory pressure.
+    // Keep renewals frequent (15s) and leave explicit operator leases alone.
+    return (
+      this.options.leaseTtlS ??
+      (this.options.workerType === "runner-solver" || this.options.workerType === "runner-ui"
+        ? 30 * 60
+        : 120)
+    );
   }
 
   private get effectiveNodeId(): string {
@@ -768,9 +773,9 @@ export class WorkerRunnerLoop {
         }
       };
 
-      // Only retry reads for an already submitted solver job. Replaying a POST
+      // Only retry reads for an already submitted checkout or execution job. Replaying a POST
       // after a dropped response could launch a second checkout or computation.
-      const readSolverJob = async (jobId: string) => {
+      const readManagedJob = async (jobId: string) => {
         const { signal } = abortController;
         const windowMs = Math.min(15 * 60_000, (leaseTtlS * 1000) / 2);
         const deadline = performance.now() + windowMs;
@@ -817,8 +822,11 @@ export class WorkerRunnerLoop {
 
         abortController.signal.throwIfAborted();
         const targetCommit = options.targetCommit ?? assignment.requested_commit_sha ?? null;
+        const modeMatchesFrontend =
+          (assignment.mode === "solver_headless" && options.needsFrontend === false) ||
+          (assignment.mode === "ui" && options.needsFrontend !== false);
         const managedBuild = !checkoutBudgetUsed && needsProvisionBudget &&
-          assignment.mode === "solver_headless" && options.needsFrontend === false &&
+          modeMatchesFrontend &&
           targetCommit === assignment.requested_commit_sha && /^[a-f0-9]{40}$/.test(targetCommit ?? "");
         const input = {
           worker_id: this.options.workerId,
@@ -863,7 +871,7 @@ export class WorkerRunnerLoop {
         let pollMs = 400;
         while (!abortController.signal.aborted) {
           const state = managedBuild
-            ? await readSolverJob(job.job_id)
+            ? await readManagedJob(job.job_id)
             : await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
           abortController.signal.throwIfAborted();
           if (!managedBuild && state.job_id !== job.job_id) {
@@ -981,7 +989,7 @@ export class WorkerRunnerLoop {
         });
 
         while (!abortController.signal.aborted) {
-          const state = await readSolverJob(job.job_id);
+          const state = await readManagedJob(job.job_id);
           if (state.status === "failed") {
             throw new Error(state.error || "Wykonanie skryptu Fullmag w kontenerze backendu nie powiodło się.");
           }

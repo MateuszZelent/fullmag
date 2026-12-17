@@ -10,32 +10,33 @@ skryptu w backendzie. MuMax3 korzysta z czasu swojej próby od jej rozpoczęcia,
 również gdy kampania wskazuje konkretny commit Fullmaga. Przypisanie commita
 do kampanii nie dodaje MuMax3 czasu na przygotowanie backendu.
 
-W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca czeka
+W trybach `solver_headless` oraz `ui` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od
 złożenia tego samego zlecenia. Obejmuje on czas w kolejce, budowanie
-zależności CUDA od zera, synchronizację źródeł i kompilację backendu.
+zależności CUDA od zera, synchronizację źródeł, kompilację backendu oraz
+uruchomienie frontendu (dla trybu `ui`).
 Przy uruchamianiu bez interfejsu na synchronizację źródeł i publikację
 backendu przypada łącznie do 8 godzin. Jeżeli kompilacja rozpocznie się
 w ciągu pierwszych 4 godzin, może wykorzystać całą pozostałą część tych
 8 godzin. Przykładowo po godzinie synchronizacji zostaje do 7 godzin
 na kompilację i publikację.
-Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
-`timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
+Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas wykonania
+`timeout_s` zaczyna biec po uzyskaniu gotowego środowiska. Operator może
 anulować próbę również podczas przygotowania.
 
-Wykonawca solvera domyślnie odnawia dzierżawę próby co 15 sekund,
+Wykonawcy solvera i UI domyślnie odnawiają dzierżawę próby co 15 sekund,
 a provisioner odnawia zlecenie przygotowania lub wykonania co 25 sekund.
 Obie dzierżawy trwają 30 minut od ostatniego potwierdzenia przez Hub.
 Po awarii wykonawcy uzgodnienie stanu zasobu może więc zacząć się później.
 Przy przejściowym błędzie łączności wykonawca ponawia tylko odczyt stanu
 istniejącego zadania przygotowania przypiętej wersji lub obliczeń, przez
 najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
-obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
+obliczeń i nie przedłuża limitu przygotowania ani czasu wykonania.
 Odrzucenie dzierżawy kończy ponawianie.
 
 Jeśli Hub zwróci HTTP 503 z kodem `PROVISIONER_OFFLINE` przed utworzeniem
-pierwszego zadania przygotowania przypiętego backendu, wykonawca może
+pierwszego zadania przygotowania przypiętego środowiska, wykonawca może
 ponowić zgłoszenie co 5 sekund przez maksymalnie minutę, do połowy czasu
 dzierżawy. Utrata odpowiedzi lub inny błąd HTTP wyklucza ponowienie.
 Ta reguła dotyczy wyłącznie przygotowania środowiska.
@@ -48,9 +49,9 @@ zaginie po zapisaniu wyniku, provisioner nie zgłasza sprzecznego błędu
 wykonania. Do oceny badania służy wynik zapisany przez Hub.
 
 Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
-Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
-nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie
-tej próby. Status i historia próby pozostaną bez zmian.
+Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy gotowość
+(dla UI) oraz wykonanie nie ruszyły i zwolniono rezerwacje, Hub zleci
+provisionerowi sprzątanie tej próby. Status i historia próby pozostaną bez zmian.
 
 Przed podłączeniem wykonawcy do środowiska provisioner ponownie potwierdza
 dzierżawę w Hubie. Jeżeli Hub odrzuci przekazanie, provisioner zwalnia

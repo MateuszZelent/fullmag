@@ -5,9 +5,10 @@ import { WorkerRunnerLoop, type AttemptExecutionContext } from "../../common/src
 
 const commit = "b".repeat(40);
 const minute = 60_000;
-const ready = { job_id: "job", status: "ready", result: { backend_api_url: "http://backend" } };
+const ready = { job_id: "job", status: "ready", result: { backend_api_url: "http://backend", target_url: "http://frontend" } };
 
 async function run(t: TestContext, options: {
+  mode?: "solver_headless" | "ui";
   buildMs?: number;
   executeMs?: number;
   timeoutSeconds?: number;
@@ -35,13 +36,14 @@ async function run(t: TestContext, options: {
   const client = {
     claimNext: async ({ lease_ttl_s }: { lease_ttl_s: number }) => {
       result.claimTtl = lease_ttl_s;
+      const mode = options.mode ?? "solver_headless";
       return {
-        attempt_id: "static-fields", mode: "solver_headless", timeout_s: options.timeoutSeconds ?? 1200,
-        execution_adapter: options.oracle === "adapter" ? "mumax3_oracle" : "fullmag_solver",
-        requested_solver_spec: { engine: options.oracle === "spec" ? "mumax3" : "fullmag" },
+        attempt_id: "static-fields", mode, timeout_s: options.timeoutSeconds ?? 1200,
+        execution_adapter: mode === "ui" ? "playwright_ui" : options.oracle === "adapter" ? "mumax3_oracle" : "fullmag_solver",
+        requested_solver_spec: mode === "ui" ? null : { engine: options.oracle === "spec" ? "mumax3" : "fullmag" },
         requested_commit_sha: options.unpinned ? null : commit,
         target_checkout: options.noProvision && !options.oracle ? null : "master",
-        environment: { capabilities: options.oracle ? ["fullmag-checkout-provision"] : [] },
+        environment: { capabilities: options.oracle || mode === "ui" ? ["fullmag-checkout-provision"] : [] },
       };
     },
     heartbeat: async (_id: string, { lease_ttl_s }: { lease_ttl_s: number }) => {
@@ -86,12 +88,16 @@ async function run(t: TestContext, options: {
       result.cause = context.signal.reason?.message ?? "";
     },
   };
+  const mode = options.mode ?? "solver_headless";
   const loop = new WorkerRunnerLoop({
-    client, workerId: "test", workerType: "runner-solver", capabilities: [],
-    supportedModes: ["solver_headless"], logger: () => {}, leaseTtlS: options.leaseTtlS,
+    client, workerId: "test", workerType: mode === "ui" ? "runner-ui" : "runner-solver", capabilities: [],
+    supportedModes: [mode], logger: () => {}, leaseTtlS: options.leaseTtlS,
     executor: async (ctx) => {
       context = ctx;
-      const checkout = { checkoutId: "master", needsFrontend: options.needsFrontend ?? false };
+      const checkout = {
+        checkoutId: "master",
+        needsFrontend: options.needsFrontend ?? (mode === "ui"),
+      };
       if (options.backendOnly) {
         await ctx.executeFullmagBackendPython!({
           checkoutId: "master", scriptRelPath: "test.py", files: [], env: {}, timeoutS: 43200,
@@ -293,4 +299,73 @@ test("an unpinned checkout retains the existing bounded allowance", async (t) =>
   const result = await run(t, { unpinned: true, buildMs: 40 * minute });
   assert.equal(result.verdict, "timed_out");
   assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("UI worker claim and first heartbeat reserve the same 30 minute window", async (t) => {
+  const result = await run(t, { mode: "ui", buildMs: 16_000 });
+  assert.equal(result.claimTtl, 1800);
+  assert.deepEqual(result.renewals, [1800]);
+});
+
+test("a cold managed UI checkout can take hours without consuming UI test time", async (t) => {
+  const result = await run(t, {
+    mode: "ui", timeoutSeconds: 240, buildMs: 135 * minute, executeMs: 240_000 - 1,
+  });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.starts, 1);
+});
+
+test("even a warm UI checkout grants only the declared UI test time", async (t) => {
+  const result = await run(t, {
+    mode: "ui", timeoutSeconds: 240, buildMs: 100, executeMs: 240_000,
+  });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+  assert.equal(result.starts, 1);
+});
+
+test("transient Hub errors retry only the same UI checkout status read", async (t) => {
+  const result = await run(t, { mode: "ui", timeoutSeconds: 240, readFailures: [502, "fetch", 504] });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.requests, 1);
+  assert.equal(result.polls, 4);
+  assert.equal(result.starts, 1);
+});
+
+test("a pinned UI checkout recovers from explicit pre-admission offline replies", async (t) => {
+  const result = await run(t, { mode: "ui", timeoutSeconds: 240, admissionFailures: ["offline"] });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.requests, 2);
+  assert.equal(result.polls, 1);
+  assert.equal(result.starts, 1);
+});
+
+test("a headless checkout request on a UI attempt cannot claim the cold UI build allowance", async (t) => {
+  const result = await run(t, {
+    mode: "ui", needsFrontend: false, timeoutSeconds: 240, progress: ["running"], buildMs: 25 * minute,
+  });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+  assert.equal(result.starts, 0);
+});
+
+test("UI heartbeat renewal runs every 15s with 30m lease and cancels mid-build on operator request", async (t) => {
+  const result = await run(t, { mode: "ui", cancelDuringBuild: true, buildMs: 16_000 });
+  assert.equal(result.verdict, "cancelled");
+  assert.equal(result.starts, 0);
+  assert.equal(result.cause, "ATTEMPT_CANCELLED_BY_OPERATOR");
+  assert.equal(result.claimTtl, 1800);
+  assert.ok(result.renewals.length >= 2 && result.renewals.every((ttl) => ttl === 1800));
+});
+
+test("an unpinned UI checkout retains the existing bounded allowance", async (t) => {
+  const timedOut = await run(t, { mode: "ui", unpinned: true, timeoutSeconds: 240, buildMs: 25 * minute });
+  assert.equal(timedOut.verdict, "timed_out");
+  assert.equal(timedOut.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("an unpinned UI checkout does not retry pre-admission offline replies", async (t) => {
+  const offline = await run(t, { mode: "ui", unpinned: true, timeoutSeconds: 240, admissionFailures: ["offline"] });
+  assert.equal(offline.requests, 1);
+  assert.equal(offline.verdict, "infra_error");
 });

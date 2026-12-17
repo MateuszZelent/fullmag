@@ -670,14 +670,10 @@ export class SlotPoolManager {
           `Slot ${slot.slotId} jest dzierżawiony przez '${slot.leasedAttemptId}', odmowa zwolnienia przez '${attemptId}'.`,
         );
       }
-      if (
-        recorderSessionId &&
-        slot.leasedRecorderSessionId &&
-        slot.leasedRecorderSessionId !== recorderSessionId
-      ) {
+      if (slot.leasedRecorderSessionId && slot.leasedRecorderSessionId !== recorderSessionId) {
         throw new SlotPoolError(
           "SLOT_LEASE_MISMATCH",
-          `Slot ${slot.slotId} jest dzierżawiony przez sesję '${slot.leasedRecorderSessionId}', odmowa zwolnienia przez '${recorderSessionId}'.`,
+          `Slot ${slot.slotId} jest dzierżawiony przez sesję '${slot.leasedRecorderSessionId}', odmowa zwolnienia przez '${recorderSessionId ?? "none"}'.`,
         );
       }
     } else if (slot.state === "empty" || slot.state === "quarantined_blocked") {
