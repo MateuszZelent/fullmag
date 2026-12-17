@@ -155,26 +155,26 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   const existingRunner = runners.readiness?.existing_runner_id
     ? runners.items.find(item => item.runner_id === runners.readiness?.existing_runner_id)
     : undefined;
-  const validation = !selectedProject
-    ? "Choose a project with an available Fullmag scratch directory."
-    : !selectedPartition
-      ? "Choose a partition reported by MicroLab."
-      : !preferences.name.trim()
-        ? "Enter a name for this shared runner."
-        : !Number.isInteger(preferences.cpus) || preferences.cpus < 4 || preferences.cpus > 128
-          ? "Choose between 4 and 128 CPU cores."
-          : !Number.isInteger(preferences.memoryGb) || preferences.memoryGb < 1 || preferences.memoryGb > 1024
-            ? "Choose between 1 and 1024 GB of memory."
-            : !parseTimeLimit(preferences.timeLimit)
-              ? "Use HH:MM:SS between 00:30:00 and 168:00:00."
-              : !Number.isInteger(preferences.idleSeconds) || preferences.idleSeconds < 0 || preferences.idleSeconds > 604800
-                ? "Idle release must be between 0 and 604800 seconds."
-                : null;
-  const invalidName = !preferences.name.trim();
-  const invalidCpus = !Number.isInteger(preferences.cpus) || preferences.cpus < 4 || preferences.cpus > 128;
-  const invalidMemory = !Number.isInteger(preferences.memoryGb) || preferences.memoryGb < 1 || preferences.memoryGb > 1024;
-  const invalidTime = !parseTimeLimit(preferences.timeLimit);
-  const invalidIdle = !Number.isInteger(preferences.idleSeconds) || preferences.idleSeconds < 0 || preferences.idleSeconds > 604800;
+  const violations = {
+    project: !selectedProject && "Choose a project with an available Fullmag scratch directory.",
+    partition: !selectedPartition && "Choose a partition reported by MicroLab.",
+    name: !preferences.name.trim() && "Enter a name for this shared runner.",
+    cpus: (!Number.isInteger(preferences.cpus) || preferences.cpus < 4 || preferences.cpus > 128) &&
+      "Choose between 4 and 128 CPU cores.",
+    memoryGb: (!Number.isInteger(preferences.memoryGb) || preferences.memoryGb < 1 || preferences.memoryGb > 1024) &&
+      "Choose between 1 and 1024 GB of memory.",
+    timeLimit: !parseTimeLimit(preferences.timeLimit) && "Use HH:MM:SS between 00:30:00 and 168:00:00.",
+    idleSeconds: (!Number.isInteger(preferences.idleSeconds) || preferences.idleSeconds < 0 || preferences.idleSeconds > 604800) &&
+      "Enter 0 to keep the runner until wall time ends, or 1 to 604800 seconds to release it when idle.",
+  };
+  const validation = Object.values(violations).find(Boolean);
+  function fieldStatus(field: keyof typeof violations, hint?: string) {
+    const invalid = (attempted || readinessFresh) && Boolean(violations[field]);
+    return {
+      "aria-invalid": invalid,
+      "aria-describedby": invalid && validation === violations[field] ? `${id}-validation` : hint,
+    };
+  }
 
   useEffect(() => {
     if (!activeCount) return;
@@ -194,7 +194,10 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     const next = { ...preferences, ...patch };
     setConfirmation(null);
     setPreferences(next);
-    setSaved(writeRunnerPreferences(accountId, next));
+    // Empty number inputs produce NaN. Preserve the last saved settings until
+    // the user finishes editing, especially because 0 disables idle release.
+    const incomplete = [next.cpus, next.memoryGb, next.idleSeconds].some(Number.isNaN);
+    setSaved(incomplete ? null : writeRunnerPreferences(accountId, next));
     setAttempted(false);
   }
 
@@ -339,13 +342,13 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                   <MicroLabProjectPicker id={`${id}-project`} projects={projects} select={project => update({ project })} value={preferences.project} />
                   <label className="fm-ml-field">
                     Runner name
-                    <Input aria-describedby={attempted && invalidName ? `${id}-validation` : undefined} aria-invalid={attempted && invalidName || undefined} autoComplete="off" maxLength={100} name="runner-name" onChange={event => update({ name: event.target.value })} required value={preferences.name} />
+                    <Input {...fieldStatus("name")} autoComplete="off" maxLength={100} name="runner-name" onChange={event => update({ name: event.target.value })} required value={preferences.name} />
                   </label>
                 </div>
 
                 <fieldset className="fm-runner-partitions" disabled={runners.submitting || Boolean(runners.pendingReservation)}>
                   <legend>PCSS partition</legend>
-                  <RadioGroup aria-describedby={attempted && !selectedPartition ? `${id}-validation` : undefined} aria-invalid={attempted && !selectedPartition || undefined} aria-label="PCSS partition" className="fm-runner-partitions__options" onValueChange={value => {
+                  <RadioGroup {...fieldStatus("partition")} aria-label="PCSS partition" className="fm-runner-partitions__options" onValueChange={value => {
                     const partition = partitions.find(item => item === value) ?? null;
                     if (partition) update({ partition });
                   }} value={selectedPartition ?? ""}>
@@ -362,20 +365,20 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 <div className="fm-runner-form__resources">
                   <label className="fm-ml-field">
                     CPU cores
-                    <Input aria-describedby={attempted && invalidCpus ? `${id}-validation` : undefined} aria-invalid={attempted && invalidCpus || undefined} max={128} min={4} name="num-cpus" onChange={event => update({ cpus: Number(event.target.value) })} required type="number" value={preferences.cpus} />
+                    <Input {...fieldStatus("cpus")} max={128} min={4} name="num-cpus" onChange={event => update({ cpus: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.cpus) ? "" : preferences.cpus} />
                   </label>
                   <label className="fm-ml-field">
                     Memory (GB)
-                    <Input aria-describedby={attempted && invalidMemory ? `${id}-validation` : undefined} aria-invalid={attempted && invalidMemory || undefined} max={1024} min={1} name="memory-gb" onChange={event => update({ memoryGb: Number(event.target.value) })} required type="number" value={preferences.memoryGb} />
+                    <Input {...fieldStatus("memoryGb")} max={1024} min={1} name="memory-gb" onChange={event => update({ memoryGb: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.memoryGb) ? "" : preferences.memoryGb} />
                   </label>
                   <label className="fm-ml-field">
                     Wall time
-                    <Input aria-describedby={attempted && invalidTime ? `${id}-validation` : `${id}-time-hint`} aria-invalid={attempted && invalidTime || undefined} maxLength={9} name="time-limit" onChange={event => update({ timeLimit: event.target.value })} pattern="\d{2,3}:[0-5]\d:[0-5]\d" placeholder="HH:MM:SS" required value={preferences.timeLimit} />
+                    <Input {...fieldStatus("timeLimit", `${id}-time-hint`)} maxLength={9} name="time-limit" onChange={event => update({ timeLimit: event.target.value })} pattern="\d{2,3}:[0-5]\d:[0-5]\d" placeholder="HH:MM:SS" required value={preferences.timeLimit} />
                     <span className="fm-runner-hint" id={`${id}-time-hint`}>Between 00:30:00 and 168:00:00.</span>
                   </label>
                   <label className="fm-ml-field">
                     Release when idle (seconds)
-                    <Input aria-describedby={attempted && invalidIdle ? `${id}-validation` : `${id}-idle-hint`} aria-invalid={attempted && invalidIdle || undefined} max={604800} min={0} name="idle-seconds" onChange={event => update({ idleSeconds: Number(event.target.value) })} required type="number" value={preferences.idleSeconds} />
+                    <Input {...fieldStatus("idleSeconds", `${id}-idle-hint`)} max={604800} min={0} name="idle-seconds" onChange={event => update({ idleSeconds: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.idleSeconds) ? "" : preferences.idleSeconds} />
                     <span className="fm-runner-hint" id={`${id}-idle-hint`}>0 keeps it until wall time ends.</span>
                   </label>
                 </div>
@@ -389,7 +392,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                   <span>{saved === false ? "Settings could not be saved on this device." : saved === true ? "Settings saved on this device." : preset ? "Resources from link. Check your project and idle limit before reserving." : "Settings auto-save as you edit."}</span>
                 </div>
 
-                {attempted && validation && <p className="fm-runner-validation" id={`${id}-validation`} role="alert">{validation}</p>}
+                {(attempted || readinessFresh) && validation && <p className="fm-runner-validation" id={`${id}-validation`} role="alert">{validation}</p>}
                 {attempted && !readinessFresh && readinessKey && !validation && <p className="fm-runner-validation" role="alert">Check the current project and partition before reserving a node.</p>}
                 {verifyingImage && (
                   <div className="fm-runner-readiness" role="status">
@@ -400,7 +403,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                     </div>
                   </div>
                 )}
-                {readinessFresh && runners.readiness && (
+                {readinessFresh && !validation && runners.readiness && (
                   <div className={`fm-runner-readiness ${runners.readiness.can_reserve ? "is-ready" : "is-blocked"}`} role="status">
                     {runners.readiness.can_reserve ? <Check aria-hidden="true" size={15} /> : <AlertTriangle aria-hidden="true" size={15} />}
                     <div>
@@ -428,7 +431,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                     {checking ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Check aria-hidden="true" size={14} />}
                     Check availability
                   </Button>
-                  <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || (!validation && (!readinessFresh || !runners.readiness?.can_reserve || Boolean(runners.readiness.existing_runner_id)))} type="submit" variant="primary">
+                  <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || Boolean(validation) || !readinessFresh || !runners.readiness?.can_reserve || Boolean(runners.readiness.existing_runner_id)} type="submit" variant="primary">
                     {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Server aria-hidden="true" size={14} />}
                     Reserve runner
                   </Button>
