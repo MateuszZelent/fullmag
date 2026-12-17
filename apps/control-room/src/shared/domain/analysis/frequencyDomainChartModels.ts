@@ -1,4 +1,5 @@
 import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
+import { isFemBdmmSpectrum } from "./femBdmm";
 import { finiteModalScalar } from "./modalDampingObservables";
 import { fieldVectorResourceKey as canonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import type { AnalysisChartResourceRef } from "./chartCursorPoint";
@@ -2270,7 +2271,7 @@ function minMax(values: readonly number[]): { max: number | null; min: number | 
 
 function spectrumRows(payload: unknown): unknown[] {
   const root = record(payload);
-  if (root?.solver_model === "fdm_bdmm" && Array.isArray(root.samples)) {
+  if ((root?.solver_model === "fdm_bdmm" || isFemBdmmSpectrum(root)) && Array.isArray(root?.samples)) {
     return sampleModeRows(root.samples);
   }
   const directRows = array(

@@ -7140,6 +7140,53 @@ void generic_dense_window_refills_after_search_filtering()
         tangent_mass[static_cast<std::size_t>((row + 1) * tangent_dof_count + row + 1)] = 1.0;
     }
 
+#if FULLMAG_FEM_WITH_SLEPC
+    // Only one resonance lies in this Floquet subwindow. More converged
+    // eigenpairs outside it must not force a NEV refill to four modes.
+    fd::SLEPcTinyGyrotropicModalEigenRequest bounded{};
+    bounded.tangent_dof_count = tangent_dof_count;
+    bounded.stiffness_matrix_row_major = stiffness.data();
+    bounded.gyrotropic_matrix_row_major = gyrotropic.data();
+    bounded.tangent_mass_matrix_row_major = tangent_mass.data();
+    bounded.requested_mode_count = 4;
+    bounded.frequency_min_hz = 0.96;
+    bounded.frequency_max_hz = 1.02;
+    bounded.target_frequency_hz = 0.99;
+    bounded.bounded_floquet_window = true;
+    const auto underfilled = fd::solve_slepc_tiny_gyrotropic_modal_eigen(bounded);
+    check(underfilled.ok && underfilled.eps_window_guard_reached &&
+              underfilled.eps_attempt_count == 1 && underfilled.accepted_mode_count == 1 &&
+              underfilled.residual_rejection_count == 0 &&
+              std::abs(underfilled.frequency_hz - 1.0) < 1.e-8,
+          "bounded magnetic Floquet window stops at a converged exterior guard");
+    // At Gamma the runner supplies the same real pencil in CSR form.
+    const auto k_csr = dense_to_csr(tangent_dof_count, tangent_dof_count, stiffness.data());
+    const auto b_csr = dense_to_csr(tangent_dof_count, tangent_dof_count, gyrotropic.data());
+    const auto m_csr = dense_to_csr(tangent_dof_count, tangent_dof_count, tangent_mass.data());
+    fd::SLEPcSparseGyrotropicModalEigenRequest gamma{};
+    gamma.tangent_dof_count = tangent_dof_count;
+    gamma.stiffness_csr = native_csr_view(k_csr);
+    gamma.gyrotropic_csr = native_csr_view(b_csr);
+    gamma.tangent_mass_csr = native_csr_view(m_csr);
+    gamma.requested_mode_count = bounded.requested_mode_count;
+    gamma.frequency_min_hz = bounded.frequency_min_hz;
+    gamma.frequency_max_hz = bounded.frequency_max_hz;
+    gamma.target_frequency_hz = bounded.target_frequency_hz;
+    gamma.bounded_floquet_window = true;
+    const auto at_gamma = fd::solve_slepc_sparse_gyrotropic_modal_eigen(gamma);
+    check(at_gamma.ok && at_gamma.eps_window_guard_reached &&
+              at_gamma.eps_attempt_count == 1 && at_gamma.accepted_mode_count == 1 &&
+              at_gamma.residual_rejection_count == 0 &&
+              std::abs(at_gamma.frequency_hz - underfilled.frequency_hz) < 1.e-8,
+          "magnetic Floquet CSR and dense searches honor the same subwindow cap");
+    bounded.frequency_min_hz = 1.25;
+    bounded.frequency_max_hz = 1.75;
+    bounded.target_frequency_hz = 1.5;
+    const auto empty = fd::solve_slepc_tiny_gyrotropic_modal_eigen(bounded);
+    check(!empty.ok && !empty.eps_window_guard_reached && empty.accepted_modes.empty(),
+          "bounded search does not turn exterior modes into accepted modes");
+#endif
+
     FullmagFemModalEigenRequest request = base_request();
     request.target_kind = "frequency_window";
     request.target_frequency_hz = 1.0;
@@ -9938,6 +9985,9 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
     }
     check(window_result.status == FULLMAG_FEM_FD_OK,
           "native Floquet production frequency window accepts a certified mode");
+    check(contains(window_result.diagnostics_json, "\"demag_kind\":\"floquet_airbox\"") &&
+              contains(window_result.result_json, "\"demag_kind\":\"floquet_airbox\""),
+          "the shared-domain window identifies the Bloch potential in both payloads");
     if (count_certificate_only) {
         const double selected_frequency_hz = extract_json_number(
             window_result.result_json,

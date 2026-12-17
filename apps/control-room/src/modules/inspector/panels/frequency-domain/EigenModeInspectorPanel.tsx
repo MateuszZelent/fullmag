@@ -28,6 +28,7 @@ import {
   type EigenResidualSummary,
 } from "@/shared/domain/analysis/eigenResidualSummary";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
+import { readFemBdmmMode } from "@/shared/domain/analysis/femBdmm";
 import {
   finiteModalScalar,
   modalDampingObservables,
@@ -65,6 +66,15 @@ export function EigenModeInspectorPanel({
           <FieldRow label="Sample mode index" value={summary.bdmm.modeIndex?.toString() ?? "not available"} />
           <FieldRow label="Tracked band" value={summary.bdmm.bandIndex?.toString() ?? "not available"} />
           <FieldRow label="Projected relative residual" value={formatNumberOrUnavailable(summary.bdmm.projectedResidual)} />
+        </> : null}
+        {summary.femBdmm ? <>
+          <FieldRow label="Bloch orders" value={String(summary.femBdmm.harmonics.length)} />
+          {summary.femBdmm.harmonics.find((h) => h.orders.every((n) => n === 0)) ? (
+            <FieldRow label="Zero-order x/y/z weight" value={
+              summary.femBdmm.harmonics.find((h) => h.orders.every((n) => n === 0))!.weights
+                .map((n) => formatNumber(n)).join(" / ")
+            } />
+          ) : null}
         </> : null}
         <FieldRow label="Imaginary frequency" value={summary.imaginaryFrequency} />
         <EigenModeDampingFields damping={summary.damping} />
@@ -295,6 +305,8 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
       : null;
   const bdmm = modalSpectrumMatchesSelection(spectrumPublication, ref)
     ? readBdmmSpectrumModeMetadata(spectrumPublication?.payload, sampleIndex, modeIndex) : null;
+  const femBdmm = modalSpectrumMatchesSelection(spectrumPublication, ref)
+    ? readFemBdmmMode(spectrumPublication?.payload, sampleIndex, modeIndex) : null;
   const publication = modePublication ?? spectrumPublication;
   const publicationMatches = modalSpectrumMatchesSelection(publication, ref);
   const spectrumModel = buildEigenSpectrumChartModel(
@@ -376,6 +388,7 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
 
   return {
     bdmm,
+    femBdmm,
     angularFrequency:
       angularFrequency == null
         ? "not available"

@@ -520,6 +520,13 @@ Dyspersja FEM ma dwie odrębne reprezentacje opisane w
 - falowód 2.5D o przekroju niezmiennym wzdłuż osi stosuje operator obwiedni
   `D(k)=grad_perp-i*k*z_hat`, bez podłużnych par fazowych `C(k)`.
 
+Metoda BDMM na siatce FEM korzysta z pierwszej reprezentacji. W
+[nocie 0854](../physics/0854-bloch-dynamic-matrix.md) opisano wyznaczanie
+sieci odwrotnej z wybranych par, obie realizacje CPU oraz projekcję
+harmonicznych na magnetycznych czworościanach P1. Plan wyznacza osobno
+silnik Poissona i wariant bez potencjału. Oba zachowują intencję BDMM
+w etapie Eigenmodes i korzystają ze wspólnych artefaktów modalnych.
+
 Nie wolno stosować jednocześnie ograniczeń fazowych i przesuniętego gradientu,
 ani kierować żądania nonzero-k do operatora K0. Obie reprezentacje współdzielą
 modalny pencil, proweniencję i artefakty, ale mają osobne warunki topologii,

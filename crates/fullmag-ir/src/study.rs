@@ -1831,8 +1831,28 @@ pub enum EigenOperatorIR {
     /// Doubles the DOF from N to 2N.
     #[serde(rename = "full_2x2", alias = "full2x2")]
     Full2x2,
-    /// Bloch dynamic matrix in a periodic stripe cell.
+    /// Bloch dynamic matrix in a periodic FDM stripe or tetrahedral FEM cell.
     Bdmm(BlochBasisIR),
+}
+
+impl EigenOperatorIR {
+    /// Both options linearize the two physical tangent components. Grid-only
+    /// truncation parameters never select the complete nodal FEM basis.
+    pub fn is_fem_full_tangent(self) -> bool {
+        matches!(
+            self,
+            Self::Full2x2 | Self::Bdmm(BlochBasisIR { harmonics: None, thickness_modes: None })
+        )
+    }
+
+    /// Preserve the existing FEM diagnostic keys independently of Rust Debug.
+    pub fn fem_diagnostic_name(self) -> &'static str {
+        match self {
+            Self::LinearizedLlg => "linearizedllg",
+            Self::Full2x2 => "full2x2",
+            Self::Bdmm(_) => "bdmm",
+        }
+    }
 }
 
 /// Optional truncation of the Bloch dynamic-matrix trial space.

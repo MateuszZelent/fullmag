@@ -1634,7 +1634,26 @@ solve_slepc_gyrotropic_modal_eigen_with_matrices(
             : 0;
         const bool dimension_exhausted = current_nev >= legal_nev_cap;
 
-        if (attempt.ok && accepted_count >= requested_count && eps_converged) {
+        // EPS_TARGET_MAGNITUDE orders candidates by distance to the shift.
+        // In a narrow Floquet interval the local guard count can exceed the
+        // number of modes. A converged exterior pair bounds this best-effort
+        // search. It does not certify the number of eigenvalues in the band.
+        const double search_radius = std::max(
+            request.target_frequency_hz - request.frequency_min_hz,
+            request.frequency_max_hz - request.target_frequency_hz);
+        const bool reached_guard = request.bounded_floquet_window &&
+            has_frequency_window(request) && accepted_count > 0 &&
+            accepted_count < requested_count &&
+            attempt.positive_frequency_candidate_count > attempt.frequency_window_candidate_count &&
+            attempt.residual_rejection_count == 0 &&
+            attempt.non_real_rotated_eigenvalue_count == 0 &&
+            attempt.eigenpair_evaluation_failure_count == 0 &&
+            attempt.mode_vector_failure_count == 0 &&
+            std::max(request.target_frequency_hz - attempt.min_candidate_frequency_hz,
+                     attempt.max_candidate_frequency_hz - request.target_frequency_hz) > search_radius;
+        if (attempt.ok && eps_converged &&
+            (accepted_count >= requested_count || reached_guard)) {
+            attempt.eps_window_guard_reached = reached_guard;
             attempt.status = "ok";
             attempt.unsupported_reason = "";
             return attempt;
@@ -2354,6 +2373,7 @@ solve_slepc_sparse_gyrotropic_modal_eigen(
     solve_request.max_outer_iterations = request.max_outer_iterations;
     solve_request.max_linear_iterations = request.max_linear_iterations;
     solve_request.phase_convention = request.phase_convention;
+    solve_request.bounded_floquet_window = request.bounded_floquet_window;
     result = solve_slepc_gyrotropic_modal_eigen_with_matrices(
         solve_request,
         stiffness,

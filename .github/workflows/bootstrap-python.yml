@@ -113,6 +113,8 @@ jobs:
           python -B -m pytest -q
           packages/fullmag-py/tests/test_bdmm_authoring.py
           packages/fullmag-py/tests/test_bdmm_analysis.py
+          packages/fullmag-py/tests/test_fem_bdmm_analysis.py
+          examples/validation/check_bdmm_fem_contract.py
 
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py

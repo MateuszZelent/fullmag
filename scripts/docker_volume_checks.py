@@ -273,6 +273,8 @@ FRONTEND_COMMANDS = (
 )
 
 BDMM_FILES = (
+    'src/shared/domain/analysis/femBdmm.ts',
+    'src/modules/inspector/panels/StudyStageDraftEditor.tsx',
     'src/modules/analysis-eigensolve/bdmmDispersion.ts',
     'src/modules/analysis-eigensolve/bdmmDispersion.test.ts',
     'src/modules/analysis-eigensolve/eigensolveModel.ts',

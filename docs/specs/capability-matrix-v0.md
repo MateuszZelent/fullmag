@@ -566,11 +566,18 @@ coverage, and known limits.
 
 | Study | FDM CPU | FDM GPU | FEM CPU | FEM GPU |
 |---|---|---|---|---|
-| [BDMM](../physics/0854-bloch-dynamic-matrix.md) | FP64 reference, periodic x, invariant y, open layered z, conservative modes, full or reduced Fourier and thickness basis | Unsupported | Unsupported | Unsupported |
+| [BDMM](../physics/0854-bloch-dynamic-matrix.md) | FP64 reference, periodic x, invariant y, open layered z, conservative modes, full or reduced Fourier and thickness basis | Unsupported | Strict FP64, periodic 3D P1 tetrahedra, full tangent basis, signed path, frequency window, consistent-mass harmonic weights | Unsupported |
 
 The study requests CPU double explicitly. The returned spatial weights do
 not include excitation, linewidth or detector response. Timings and
 convergence depend on the basis, grid, equilibrium and sampled path.
+
+The FEM implementation uses a certified equilibrium. With demagnetization,
+one or two Cartesian periods close the shared magnetic and air mesh.
+Without demagnetization, one to three independent translations and uniform
+magnetic saturation are required. The magnetic-only assembly uses dense
+matrices. Extended mode, hybrid execution, grid truncation and device
+fallback are unavailable for FEM BDMM.
 
 ## Drive / STNO alignment slice
 

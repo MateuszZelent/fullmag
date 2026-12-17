@@ -2955,7 +2955,7 @@ fn mixed_p1_v3_scope_failed_predicates(
             "auto" | "heun" | "rk4" | "rk23" | "rk45" | "bdf2" | "implicit_midpoint" | "esdirk"
         ),
         fullmag_ir::StudyIR::Eigenmodes { operator, .. } => {
-            matches!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+            operator.kind.is_fem_full_tangent()
         }
         fullmag_ir::StudyIR::Hysteresis { .. }
         | fullmag_ir::StudyIR::IvSweep { .. }

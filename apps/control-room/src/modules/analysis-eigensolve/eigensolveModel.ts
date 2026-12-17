@@ -72,6 +72,7 @@ import {
   type ModeVectorCacheScope,
 } from "./bulkModeLoader";
 import { parseBdmmHarmonics, type BdmmHarmonic } from "./bdmmDispersion";
+import { isFemBdmmSpectrum, parseFemBdmmHarmonics, type FemBdmmHarmonic } from "@/shared/domain/analysis/femBdmm";
 
 export type EigenModeSortKey = "frequency" | "wavevector" | "eta" | "veff" | "alpha_eff";
 export type StiffnessDisplayUnit = "GHz" | "mT";
@@ -189,6 +190,7 @@ export interface EigenModeEntry {
   readonly bdmmBandIndex?: number;
   readonly bdmmModeIndex?: number;
   readonly bdmmEnvelopeOffsetBytes?: number;
+  readonly femBdmmHarmonics?: readonly FemBdmmHarmonic[];
   /** Optional solver relative residual ||A x - lambda B x|| / ||x||. */
   readonly residualRelativeL2?: number | null;
   /** API route identity for the mode vector, usually the analysis field id. */
@@ -964,6 +966,7 @@ function parseSingleNativeModeRecord(
   raw: Record<string, unknown>,
   idx: number,
   ctx: NativeEigenModeParseContext,
+  femBdmm = false,
 ): EigenModeEntry | null {
   const freqGHz =
     typeof raw.frequencyGHz === "number" && Number.isFinite(raw.frequencyGHz)
@@ -1275,6 +1278,7 @@ function parseSingleNativeModeRecord(
 
   const reportedEta = typeof raw.eta === "number" && Number.isFinite(raw.eta);
   const bdmmHarmonics = parseBdmmHarmonics(raw.harmonics);
+  const femBdmmHarmonics = femBdmm ? parseFemBdmmHarmonics(raw.bloch_harmonics) : undefined;
   const bdmmModeIndex = bdmmHarmonics && typeof raw.mode_index === "number" && Number.isSafeInteger(raw.mode_index) && raw.mode_index >= 0
     ? raw.mode_index : undefined;
   const bdmmEnvelopeOffsetBytes = bdmmHarmonics && typeof raw.envelope_offset_bytes === "number" &&
@@ -1326,6 +1330,7 @@ function parseSingleNativeModeRecord(
     ...(dominantPolarization !== null ? { dominantPolarization } : {}),
     ...(componentParticipation !== null ? { componentParticipation } : {}),
     ...(bdmmHarmonics ? { bdmmHarmonics } : {}),
+    ...(femBdmmHarmonics ? { femBdmmHarmonics } : {}),
     ...(bdmmBandIndex !== undefined ? { bdmmBandIndex } : {}),
     ...(bdmmModeIndex !== undefined ? { bdmmModeIndex } : {}),
     ...(bdmmEnvelopeOffsetBytes !== undefined ? { bdmmEnvelopeOffsetBytes } : {}),
@@ -1355,8 +1360,9 @@ export function parseNativeEigenModesPayload(
   if (!payload || typeof payload !== "object") return [];
   const rec = payload as Record<string, unknown>;
   const rawList: Record<string, unknown>[] = [];
+  const femBdmm = isFemBdmmSpectrum(rec);
 
-  if (Array.isArray(rec.modes) && !(rec.solver_model === "fdm_bdmm" && Array.isArray(rec.samples))) {
+  if (Array.isArray(rec.modes) && !((rec.solver_model === "fdm_bdmm" || femBdmm) && Array.isArray(rec.samples))) {
     for (const item of rec.modes) {
       if (item && typeof item === "object") rawList.push(item as Record<string, unknown>);
     }
@@ -1411,7 +1417,7 @@ export function parseNativeEigenModesPayload(
   const resolvedContext: NativeEigenModeParseContext = rec.solver_model === "fdm_bdmm"
     ? { ...ctx, discretization: "fdm" } : ctx;
   for (let i = 0; i < rawList.length; i++) {
-    const parsed = parseSingleNativeModeRecord(rawList[i]!, i, resolvedContext);
+    const parsed = parseSingleNativeModeRecord(rawList[i]!, i, resolvedContext, femBdmm);
     if (parsed) out.push(parsed);
   }
   return out;
@@ -1893,8 +1899,8 @@ export async function loadNativeEigenModesForSource(
     })) : modes;
   // Legacy catalog rows have no Bloch sample index. Their raw mode index
   // repeats at each q, so only the scoped spectrum can bind the harmonics.
-  const isBdmm = spectrum?.payload && typeof spectrum.payload === "object"
-    && "solver_model" in spectrum.payload && spectrum.payload.solver_model === "fdm_bdmm";
+  const isBdmm = isFemBdmmSpectrum(spectrum?.payload) || (spectrum?.payload && typeof spectrum.payload === "object"
+    && "solver_model" in spectrum.payload && spectrum.payload.solver_model === "fdm_bdmm");
   if (eigenDataset && itemModes.length && !isBdmm) {
     return {
       datasetId: eigenDataset.dataset_id,

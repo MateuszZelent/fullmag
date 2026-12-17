@@ -4737,10 +4737,12 @@ match &study {
                 }
                 if *damping_policy != EigenDampingPolicyIR::Ignore
                     || spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet
-                    || !magnetostatic_bc.is_open()
-                    || !spin_wave_bc.boundary_pair_ids().is_empty()
+                    || !(magnetostatic_bc.is_open()
+                        || *magnetostatic_bc == MagnetostaticBoundaryConditionIR::FloquetAirbox)
+                    || ((!spin_wave_bc.boundary_pair_ids().is_empty() || !magnetostatic_bc.is_open())
+                        && !operator.kind.is_fem_full_tangent())
                 {
-                    errors.push("eigenmodes.bdmm requires conservative damping, grid Floquet seams and open magnetostatics".to_string());
+                    errors.push("eigenmodes.bdmm requires conservative Floquet dynamics and a full nodal basis for FEM boundary pairs or Floquet magnetostatics".to_string());
                 }
                 if matches!(equilibrium, EquilibriumSourceIR::Artifact { .. })
                     || bias_field_sweep.is_some()

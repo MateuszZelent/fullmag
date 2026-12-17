@@ -16,6 +16,208 @@ use nalgebra::DMatrix;
 use num_complex::Complex64;
 use std::collections::HashSet;
 
+mod bdmm {
+    use super::*;
+    use crate::types::RunError;
+
+    // Positive degree-five tetrahedron rule, normalized to unit volume.
+    fn quadrature() -> Vec<([f64; 4], f64)> {
+        let mut points = Vec::with_capacity(14);
+        for (large, small, weight) in [
+            (0.721_794_249_067_326_4, 0.092_735_250_310_891_2, 0.073_493_043_116_361_95),
+            (0.067_342_242_210_098_17, 0.310_885_919_263_300_6, 0.112_687_925_718_015_9),
+        ] {
+            for index in 0..4 {
+                let mut shape = [small; 4];
+                shape[index] = large;
+                points.push((shape, weight));
+            }
+        }
+        for first in 0..4 {
+            for second in (first + 1)..4 {
+                let mut shape = [0.045_503_704_125_649_65; 4];
+                shape[first] = 0.454_496_295_874_350_35;
+                shape[second] = 0.454_496_295_874_350_35;
+                points.push((shape, 0.042_546_020_777_081_47));
+            }
+        }
+        points
+    }
+
+    pub(super) fn bdmm_frame_pair(
+        left: (Vector3, Vector3), right: (Vector3, Vector3), m: Vector3,
+    ) -> ([[f64; 2]; 2], [[f64; 2]; 2]) {
+        let l = [left.0, left.1];
+        let r = [right.0, right.1];
+        let mut mass = [[0.0; 2]; 2];
+        let mut gyro = [[0.0; 2]; 2];
+        for a in 0..2 {
+            for b in 0..2 {
+                mass[a][b] = dot(l[a], r[b]);
+                gyro[a][b] = dot(m, cross(l[a], r[b]));
+            }
+        }
+        (mass, gyro)
+    }
+
+    pub(super) fn bdmm_exchange_curvature(coefficient: f64, left: Vector3, right: Vector3) -> f64 {
+        -coefficient * dot(left, right)
+    }
+
+    fn interpolated_m(
+        element: &[u32; 4], shape: [f64; 4], equilibrium: &[Vector3],
+    ) -> Result<Vector3, RunError> {
+        let mut m = [0.0; 3];
+        for i in 0..4 {
+            for axis in 0..3 {
+                m[axis] += shape[i] * equilibrium[element[i] as usize][axis];
+            }
+        }
+        let length = norm(m);
+        if !length.is_finite() || length <= 1.0e-12 {
+            return Err(RunError {
+                message: "FEM BDMM equilibrium interpolation has zero or nonfinite length".into(),
+            });
+        }
+        Ok([m[0] / length, m[1] / length, m[2] / length])
+    }
+
+    pub(in crate::fem) fn assemble_bdmm_gyrotropic(
+        topology: &MeshTopology, reduction: &ReductionMap, equilibrium: &[Vector3],
+        bases: &[(Vector3, Vector3)],
+    ) -> Result<Vec<Vec<Complex64>>, RunError> {
+        let n = reduction.active_nodes.len();
+        let mut gyro = vec![vec![Complex64::new(0.0, 0.0); 2 * n]; 2 * n];
+        let quadrature = quadrature();
+        for (element_index, element) in topology.elements.iter().enumerate() {
+            if !topology.magnetic_element_mask[element_index] { continue; }
+            let volume = topology.element_volumes[element_index];
+            for &(shape, weight) in &quadrature {
+                let m = interpolated_m(element, shape, equilibrium)?;
+                for i in 0..4 {
+                    let ni = element[i] as usize;
+                    let Some(row) = reduction.node_map[ni] else { continue };
+                    let left = bases[reduction.active_nodes[row]];
+                    for j in 0..4 {
+                        let nj = element[j] as usize;
+                        let Some(col) = reduction.node_map[nj] else { continue };
+                        let right = bases[reduction.active_nodes[col]];
+                        let (_, block) = bdmm_frame_pair(left, right, m);
+                        let scale = reduction.node_phases[ni].conj()
+                            * reduction.node_phases[nj] * (volume * weight * shape[i] * shape[j]);
+                        for a in 0..2 {
+                            for b in 0..2 {
+                                gyro[row + a * n][col + b * n] += scale * block[a][b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(gyro)
+    }
+
+    pub(super) fn assemble(
+        plan: &FemEigenPlanIR, topology: &MeshTopology, reduction: &ReductionMap,
+        observables: &EffectiveFieldObservables, equilibrium: &[Vector3],
+        bases: &[(Vector3, Vector3)],
+    ) -> (Vec<Vec<Complex64>>, Vec<Vec<Complex64>>) {
+        let n = reduction.active_nodes.len();
+        let mut stiffness = vec![vec![Complex64::new(0.0, 0.0); 2 * n]; 2 * n];
+        let mut mass = vec![vec![Complex64::new(0.0, 0.0); 2 * n]; 2 * n];
+        let quadrature = quadrature();
+        for (element_index, element) in topology.elements.iter().enumerate() {
+            if !topology.magnetic_element_mask[element_index] { continue; }
+            let volume = topology.element_volumes[element_index];
+            let exchange = if plan.enable_exchange {
+                exchange_field_coefficient_for_element(plan, element)
+            } else { 0.0 };
+            let (d_ind, d_bulk, normal) = element_dmi_coeffs(plan, element);
+            let gradients = &topology.grad_phi[element_index];
+            for i in 0..4 {
+                let ni = element[i] as usize;
+                let Some(row) = reduction.node_map[ni] else { continue };
+                let left = bases[reduction.active_nodes[row]];
+                for j in 0..4 {
+                    let nj = element[j] as usize;
+                    let Some(col) = reduction.node_map[nj] else { continue };
+                    let right = bases[reduction.active_nodes[col]];
+                    let phase = reduction.node_phases[ni].conj() * reduction.node_phases[nj];
+                    let mij = volume * if i == j { 0.1 } else { 0.05 };
+                    let (gram, _) = bdmm_frame_pair(left, right, equilibrium[ni]);
+                    let ex = exchange * topology.element_stiffness[element_index][i][j];
+                    let dmi = dmi_element_2x2_block(
+                        d_ind, d_bulk, normal, volume, gradients[i], gradients[j], left, right,
+                    );
+                    for a in 0..2 {
+                        for b in 0..2 {
+                            mass[row + a * n][col + b * n] += phase * (mij * gram[a][b]);
+                            stiffness[row + a * n][col + b * n] +=
+                                phase * (ex * gram[a][b] + dmi[a][b]);
+                        }
+                    }
+                    // Curvature of the unit-spin constraint before Bloch projection.
+                    let mi = equilibrium[ni];
+                    let mj = equilibrium[nj];
+                    let dmi_static = dmi_element_2x2_block(
+                        d_ind, d_bulk, normal, volume, gradients[i], gradients[j],
+                        (mi, mi), (mj, mj),
+                    )[0][0];
+                    let curvature = bdmm_exchange_curvature(ex, mi, mj) - dmi_static;
+                    for a in 0..2 {
+                        stiffness[row + a * n][row + a * n] += Complex64::new(curvature, 0.0);
+                    }
+                }
+            }
+            for &(shape, weight) in &quadrature {
+                let m = interpolated_m(element, shape, equilibrium).unwrap_or([f64::NAN; 3]);
+                let mut h = [0.0; 3];
+                for l in 0..4 {
+                    let node = element[l] as usize;
+                    let mut local = volume_anisotropy_field_at_node(m, plan, node);
+                    if plan.external_field.is_some() {
+                        local = add_vector(local, observables.external_field[node]);
+                    }
+                    for axis in 0..3 { h[axis] += shape[l] * local[axis]; }
+                }
+                let parallel = dot(m, h);
+                for i in 0..4 {
+                    let ni = element[i] as usize;
+                    let Some(row) = reduction.node_map[ni] else { continue };
+                    let left = bases[reduction.active_nodes[row]];
+                    let left_vectors = [left.0, left.1];
+                    for j in 0..4 {
+                        let nj = element[j] as usize;
+                        let Some(col) = reduction.node_map[nj] else { continue };
+                        let right = bases[reduction.active_nodes[col]];
+                        let right_vectors = [right.0, right.1];
+                        let phase = reduction.node_phases[ni].conj() * reduction.node_phases[nj];
+                        let scale = volume * weight * shape[i] * shape[j];
+                        for a in 0..2 {
+                            for b in 0..2 {
+                                let u = left_vectors[a];
+                                let v = right_vectors[b];
+                                let mut anis = 0.0;
+                                for l in 0..4 {
+                                    anis += shape[l] * volume_anisotropy_hessian_tangent(
+                                        m, u, v, plan, element[l] as usize,
+                                    )[0][1];
+                                }
+                                stiffness[row + a * n][col + b * n] +=
+                                    phase * (scale * (parallel * dot(u, v) + anis));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (stiffness, mass)
+    }
+}
+pub(super) use bdmm::assemble_bdmm_gyrotropic;
+#[cfg(test)]
+use bdmm::{bdmm_exchange_curvature, bdmm_frame_pair};
+
 pub(super) fn assemble_projected_scalar_operator_real(
     plan: &FemEigenPlanIR,
     topology: &MeshTopology,
@@ -168,6 +370,14 @@ pub(super) fn assemble_full_2x2_operator_real(
     equilibrium: &[Vector3],
     bases: &[(Vector3, Vector3)],
 ) -> (DMatrix<f64>, DMatrix<f64>) {
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        let (stiffness, mass) = bdmm::assemble(plan, topology, reduction, observables, equilibrium, bases);
+        let n = stiffness.len();
+        return (
+            DMatrix::from_fn(n, n, |i, j| stiffness[i][j].re),
+            DMatrix::from_fn(n, n, |i, j| mass[i][j].re),
+        );
+    }
     let n = reduction.active_nodes.len();
     let dim = 2 * n;
     let mut stiffness = DMatrix::<f64>::zeros(dim, dim);
@@ -391,6 +601,9 @@ pub(super) fn assemble_projected_full_2x2_operator_complex(
     equilibrium: &[Vector3],
     bases: &[(Vector3, Vector3)],
 ) -> (Vec<Vec<Complex64>>, Vec<Vec<Complex64>>) {
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        return bdmm::assemble(plan, topology, reduction, observables, equilibrium, bases);
+    }
     let n = reduction.active_nodes.len();
     let dim = 2 * n;
     let mut stiffness = vec![vec![Complex64::new(0.0, 0.0); dim]; dim];
@@ -1143,6 +1356,42 @@ fn triangle_surface_matrix_scalar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bdmm_frame_pair_preserves_cartesian_mass_and_antisymmetric_gyro() {
+        let frame_i = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let frame_j = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let m = [0.0, 0.0, 1.0];
+        let (mass_ij, gyro_ij) = bdmm_frame_pair(frame_i, frame_j, m);
+        let (mass_ji, gyro_ji) = bdmm_frame_pair(frame_j, frame_i, m);
+        assert_eq!(mass_ij, [[0.0, 0.0], [1.0, 0.0]]);
+        assert_eq!(gyro_ij, [[1.0, 0.0], [0.0, 0.0]]);
+        for a in 0..2 {
+            for b in 0..2 {
+                assert_eq!(mass_ij[a][b], mass_ji[b][a]);
+                assert_eq!(gyro_ij[a][b], -gyro_ji[b][a]);
+            }
+        }
+    }
+
+    #[test]
+    fn bdmm_exchange_curvature_cancels_uniform_rotation_at_gamma() {
+        // A common rotation of a nonuniform texture leaves exchange energy unchanged.
+        let m = [[1.0, 0.0, 0.0], [0.6, 0.8, 0.0]];
+        let dm = [cross([0.0, 0.0, 1.0], m[0]), cross([0.0, 0.0, 1.0], m[1])];
+        let exchange = [[2.0, -2.0], [-2.0, 2.0]];
+        let mut quadratic = 0.0;
+        for i in 0..2 {
+            let curvature = (0..2)
+                .map(|j| bdmm_exchange_curvature(exchange[i][j], m[i], m[j]))
+                .sum::<f64>();
+            quadratic += curvature * dot(dm[i], dm[i]);
+            for j in 0..2 {
+                quadratic += exchange[i][j] * dot(dm[i], dm[j]);
+            }
+        }
+        assert!(quadratic.abs() < 1e-14);
+    }
 
     #[test]
     fn c2_dmi_element_block_is_strictly_symmetric_under_node_swap() {

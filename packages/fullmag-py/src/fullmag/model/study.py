@@ -1583,13 +1583,22 @@ class Eigenmodes:
                 object.__setattr__(self, "basis", BlochBasis())
             elif not isinstance(self.basis, BlochBasis):
                 raise TypeError("BDMM basis must be a BlochBasis")
+            if self.magnetostatic_bc == "floquet_airbox" and (
+                not self.include_demag or self.target != "frequency_window"
+                or self.k_sampling is None or self.basis != BlochBasis()
+            ):
+                raise ValueError(
+                    "FEM BDMM with floquet_airbox requires demag, frequency_window, "
+                    "a KPath and the complete nodal basis"
+                )
             if (self.operator != "full_2x2" or _spin_wave_bc_kind(self.spin_wave_bc) != "floquet"
-                    or self.magnetostatic_bc != "open" or self.damping_policy != "ignore"
+                    or self.magnetostatic_bc not in ("open", "floquet_airbox")
+                    or self.damping_policy != "ignore"
                     or self.equilibrium_source not in ("relax", "provided")
                     or self.equilibrium_acceptance != "certified"
                     or self.normalization != "unit_l2"):
                 raise ValueError(
-                    "BDMM requires full_2x2, bc='floquet', open magnetostatics, unit_l2, "
+                    "BDMM requires full_2x2, bc='floquet', open or floquet_airbox magnetostatics, unit_l2, "
                     "ignored damping and a certified provided or relaxed equilibrium"
                 )
             if (self.include_mechanics or self.equilibrium_mechanics is not None

@@ -49,6 +49,14 @@ fn bdmm_plan() -> FdmEigenPlanIR {
 #[test]
 fn bdmm_wire_format_is_strict_and_preserves_full_basis() {
     let full = EigenOperatorIR::Bdmm(BlochBasisIR::default());
+    assert!(full.is_fem_full_tangent());
+    assert_eq!(full.fem_diagnostic_name(), "bdmm");
+    assert!(EigenOperatorIR::Full2x2.is_fem_full_tangent());
+    assert!(!EigenOperatorIR::LinearizedLlg.is_fem_full_tangent());
+    assert!(!EigenOperatorIR::Bdmm(BlochBasisIR {
+        harmonics: Some(0),
+        thickness_modes: None,
+    }).is_fem_full_tangent());
     assert_eq!(
         serde_json::to_value(full).unwrap(),
         json!({"bdmm": {"harmonics": null, "thickness_modes": null}})

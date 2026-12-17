@@ -73,6 +73,16 @@ pub(super) fn native_gpu_k0_kittel_modal_supported(plan: &FemEigenPlanIR) -> boo
         && k_sampling_is_single_k0(plan.k_sampling.as_ref())
 }
 
+pub(super) fn bdmm_magnetic_only(plan: &FemEigenPlanIR) -> bool {
+    matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_))
+        && plan.operator.kind.is_fem_full_tangent()
+        && !plan.enable_demag && !plan.operator.include_demag
+        && plan.magnetostatic_bc.is_open()
+        && matches!(plan.target, fullmag_ir::EigenTargetIR::FrequencyWindow { .. })
+        && plan.damping_policy == EigenDampingPolicyIR::Ignore
+        && native_cpu_modal_window_has_bloch_floquet_payload_path(plan)
+}
+
 pub(super) fn native_cpu_modal_window_enabled(plan: &FemEigenPlanIR) -> bool {
     if shared_domain_k0_modal_requested(plan) {
         return native_shared_domain_cpu_modal_supported(plan);
@@ -87,7 +97,7 @@ pub(super) fn native_cpu_modal_window_enabled(plan: &FemEigenPlanIR) -> bool {
         matches!(
             plan.target,
             fullmag_ir::EigenTargetIR::FrequencyWindow { .. }
-        ) && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        ) && plan.operator.kind.is_fem_full_tangent()
             && matches!(
                 plan.damping_policy,
                 fullmag_ir::EigenDampingPolicyIR::Ignore
@@ -108,7 +118,7 @@ pub(crate) fn native_cpu_modal_window_has_floquet_dynamic_demag_path(
 ) -> bool {
     if !plan.enable_demag
         || !plan.operator.include_demag
-        || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        || !plan.operator.kind.is_fem_full_tangent()
         || !native_cpu_modal_floquet_target_supported(&plan.target)
         || !matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Floquet)
         || plan.magnetostatic_bc
@@ -270,7 +280,7 @@ pub(crate) fn native_cpu_modal_window_rejection_reason(
     if shared_domain_k0_modal_requested(plan) {
         return Some("production_cpu_modal_periodic_airbox_k0_payload_missing");
     }
-    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+    if plan.operator.kind.is_fem_full_tangent()
         && matches!(
             plan.damping_policy,
             fullmag_ir::EigenDampingPolicyIR::Ignore

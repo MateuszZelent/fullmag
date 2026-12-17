@@ -89,6 +89,8 @@ jobs:
           cargo test --locked -p fullmag-ir --test bdmm_contract
           cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::fem_bdmm_validates_signed_orders_weights_and_exact_lattice -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_gpu_state::tests::bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint -- --exact
 
       - name: Compare BDMM bands and complex envelopes to uniform and stripe references
         env:

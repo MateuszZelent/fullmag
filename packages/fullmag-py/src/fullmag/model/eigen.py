@@ -49,6 +49,8 @@ class BlochBasis:
 
     harmonics=M uses the orders -M through M of the tangent amplitudes.
     thickness_modes retains that many cosine profiles, starting at zero.
+    Both limits apply only to FDM. FEM uses all magnetic P1 nodes and
+    derives reciprocal vectors from the selected periodic boundary pairs.
     Output harmonics describe the reconstructed Cartesian field.
     """
 

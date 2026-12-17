@@ -4437,7 +4437,7 @@ pub(crate) fn modal_tangent_transport_diagnostics(plan: &FemEigenPlanIR) -> serd
         max_nonunitarity = max_nonunitarity.max(tangent_transport_nonunitarity(transport));
     }
     serde_json::json!({
-        "basis_transport_policy": if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+        "basis_transport_policy": if plan.operator.kind.is_fem_full_tangent() {
             "tangent_frame_transport"
         } else {
             "tangent_frame_identity"
@@ -4513,17 +4513,17 @@ pub(super) fn spin_wave_bc_json(bc: &SpinWaveBoundaryConditionIR) -> serde_json:
 
 pub(super) fn solver_kind_label(plan: &FemEigenPlanIR) -> &'static str {
     if matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Floquet) {
-        if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+        if plan.operator.kind.is_fem_full_tangent() {
             "cpu_full_2x2_phase_reduced_floquet"
         } else {
             "cpu_phase_reduced_floquet"
         }
     } else {
-        match (plan.operator.kind, plan.damping_policy) {
-            (fullmag_ir::EigenOperatorIR::Full2x2, EigenDampingPolicyIR::Ignore) => {
+        match (plan.operator.kind.is_fem_full_tangent(), plan.damping_policy) {
+            (true, EigenDampingPolicyIR::Ignore) => {
                 "cpu_full_2x2_symmetric"
             }
-            (fullmag_ir::EigenOperatorIR::Full2x2, EigenDampingPolicyIR::Include) => {
+            (true, EigenDampingPolicyIR::Include) => {
                 "cpu_full_2x2_damped"
             }
             (_, EigenDampingPolicyIR::Ignore) => "cpu_reference_symmetric",
@@ -4539,15 +4539,15 @@ pub(super) fn solver_notes(
 ) -> &'static str {
     if matches!(plan.damping_policy, EigenDampingPolicyIR::Include) {
         "include applies an approximate proportional linewidth correction over the undamped CPU reference eigenbasis; it does not solve the exact damped eigenproblem"
-    } else if complex_reduction && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    } else if complex_reduction && plan.operator.kind.is_fem_full_tangent() {
         "phase-aware Floquet reduction on the full 2x2 tangent-frame block with phase*(T_node^T T_root) transport"
     } else if complex_reduction {
         "phase-aware periodic reduction on a real doubled Hermitian block"
-    } else if use_sparse && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    } else if use_sparse && plan.operator.kind.is_fem_full_tangent() {
         "sparse LOBPCG on full 2×2 Herring-Kittel block operator (2N DOF)"
     } else if use_sparse {
         "sparse LOBPCG iterative eigensolver for large DOF systems"
-    } else if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    } else if plan.operator.kind.is_fem_full_tangent() {
         "full 2×2 Herring-Kittel block operator in tangent plane (2N DOF)"
     } else {
         "cpu reference symmetric eigen solve"
@@ -4563,7 +4563,7 @@ pub(super) fn solver_capabilities(
     if use_sparse {
         capabilities.push("sparse_lobpcg");
     }
-    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if plan.operator.kind.is_fem_full_tangent() {
         capabilities.push("full_2x2_herring_kittel");
     }
     match plan.spin_wave_bc.kind() {
@@ -4615,7 +4615,7 @@ pub(super) fn solver_capabilities(
     }
     if complex_reduction {
         capabilities.push("complex_mode_projection");
-        if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+        if plan.operator.kind.is_fem_full_tangent() {
             capabilities.push("floquet_tangent_frame_transport");
         }
     }
@@ -4639,7 +4639,7 @@ pub(super) fn solver_limitations(
         limitations.push("frequency_window_sparse_lobpcg_uses_oversampled_lowest_candidates");
         limitations.push("no_shift_invert_or_feast_window_solver_yet");
     }
-    if !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if !plan.operator.kind.is_fem_full_tangent() {
         limitations.push("scalar_projection_only_accurate_for_uniform_equilibrium");
     }
     if matches!(plan.damping_policy, EigenDampingPolicyIR::Include) {
@@ -4648,7 +4648,7 @@ pub(super) fn solver_limitations(
     }
     if complex_reduction {
         limitations.push("floquet_uses_phase_reduced_hermitian_block");
-        if !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+        if !plan.operator.kind.is_fem_full_tangent() {
             limitations.push("scalar_floquet_requires_identity_tangent_frame_transport");
         }
     }

@@ -537,6 +537,7 @@ fn floquet_eigen_step_contract(
         bail!("accepted FEM eigenmodes activation differs from its authored node");
     }
     let fullmag_ir::StudyIR::Eigenmodes {
+        operator,
         equilibrium,
         k_sampling,
         spin_wave_bc,
@@ -546,10 +547,24 @@ fn floquet_eigen_step_contract(
     } = &problem.study else {
         bail!("accepted eigenmodes node differs from captured Eigenmodes IR");
     };
+    let floquet_boundary = if matches!(operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        let has_demag = problem.energy_terms.iter()
+            .any(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
+        if !operator.kind.is_fem_full_tangent() || operator.include_demag != has_demag {
+            bail!("accepted FEM BDMM requires a full nodal basis and matching static and dynamic demagnetization");
+        }
+        if has_demag {
+            fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        } else {
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+        }
+    } else {
+        fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+    };
     let is_floquet_lane =
         matches!(k_sampling, Some(fullmag_ir::KSamplingIR::Path { points, .. }) if points.len() >= 2)
             && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet
-            && *magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+            && *magnetostatic_bc == floquet_boundary;
     let is_open_airbox_k0_lane =
         matches!(
             k_sampling,
@@ -569,7 +584,7 @@ fn floquet_eigen_step_contract(
         || *include_mechanics
         || !problem_has_no_current(problem)
     {
-        bail!("accepted FemEigen requires passive RelaxedInitialState with either Floquet KPath + Floquet airbox, free k=0 + open_airbox_k0, or periodic k=0 + periodic_airbox_k0");
+        bail!("accepted FemEigen requires passive RelaxedInitialState with a Floquet KPath (Floquet airbox or magnetic-only BDMM), free k=0 + open_airbox_k0, or periodic k=0 + periodic_airbox_k0");
     }
     let input = StudyInputPort {
         port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
@@ -1004,12 +1019,18 @@ mod tests {
         }
     }
 
-    fn compile_fem_relax_eigen_run() -> Result<AcceptedScriptPipeline> {
+    fn compile_fem_relax_eigen_run(
+        operator: &str,
+        include_demag: bool,
+        magnetostatic_bc: &str,
+    ) -> Result<AcceptedScriptPipeline> {
         let mut base = fullmag_ir::ProblemIR::bootstrap_example();
         base.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
-        base.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
-            realization: fullmag_ir::RequestedFemDemagIR::default(),
-        });
+        if include_demag {
+            base.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+                realization: fullmag_ir::RequestedFemDemagIR::default(),
+            });
+        }
         let mut relax = crate::script_stage_materialization::materialize_pipeline_relax(
             &base,
             &BTreeMap::from([("max_steps".into(), json!(4))]),
@@ -1021,8 +1042,8 @@ mod tests {
             "eigen_target": "frequency_window",
             "eigen_frequency_min": "9.5e9",
             "eigen_frequency_max": "1.05e10",
-            "eigen_operator": "full_2x2",
-            "eigen_include_demag": true,
+            "eigen_operator": operator,
+            "eigen_include_demag": include_demag,
             "eigen_equilibrium_source": "relax",
             "eigen_normalization": "unit_l2",
             "eigen_damping_policy": "ignore",
@@ -1032,7 +1053,7 @@ mod tests {
                 "pair_ids": ["x_periodic", "y_periodic"],
                 "phase_convention": "exp_minus_i_k_dot_delta_r"
             },
-            "eigen_magnetostatic_bc": "floquet_airbox"
+            "eigen_magnetostatic_bc": magnetostatic_bc
         }))?;
         let mut eigen = crate::script_stage_materialization::materialize_pipeline_eigenmodes(
             &relax,
@@ -1093,8 +1114,28 @@ mod tests {
     }
 
     #[test]
+    fn accepted_fem_bdmm_compiles_and_revalidates_both_relax_handoffs() {
+        for (demag, bc) in [(false, "open"), (true, "floquet_airbox")] {
+            let compiled = compile_fem_relax_eigen_run("bdmm", demag, bc).unwrap();
+            let entry = &compiled.catalog.entries()[1];
+            let fullmag_ir::StudyIR::Eigenmodes { operator, .. } = &entry.problem().study else {
+                panic!("expected FEM eigenmodes");
+            };
+            assert_eq!(operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(Default::default()));
+            assert_eq!(operator.include_demag, demag);
+            assert_eq!(compiled.study.steps[1].inputs[0].port_id, crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID);
+            validate_accepted_script_pipeline_source(
+                &compiled.study, &compiled.catalog, &compiled.source_bytes,
+            ).unwrap();
+        }
+        assert!(compile_fem_relax_eigen_run("full_2x2", false, "open").is_err());
+        assert!(compile_fem_relax_eigen_run("bdmm", true, "open").is_err());
+        assert!(compile_fem_relax_eigen_run("bdmm", false, "floquet_airbox").is_err());
+    }
+
+    #[test]
     fn accepted_fem_eigen_uses_exact_relax_handoff_and_preserves_state_for_next_run() {
-        let compiled = compile_fem_relax_eigen_run().unwrap();
+        let compiled = compile_fem_relax_eigen_run("full_2x2", true, "floquet_airbox").unwrap();
         let relax = &compiled.study.steps[0];
         let eigen = &compiled.study.steps[1];
         let run = &compiled.study.steps[2];

@@ -761,7 +761,7 @@ fn verify_under_writer(
         fullmag_ir::BackendTarget::Fem,
         &plan,
     )?;
-    if eigen.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2 {
+    if !eigen.operator.kind.is_fem_full_tangent() {
         bail!("modal publication recovery requires the full_2x2 passive FEM eigen operator");
     }
     let requires_handoff = step
@@ -856,11 +856,13 @@ fn verify_under_writer(
         .into_iter()
         .map(|s| s.k_vector)
         .collect();
+    let fem_bdmm_header = modal_adapter::fem_bdmm_header(eigen)?;
     let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
     modal_adapter::validate_modal_control_json_members(
         &identity,
         &samples,
         Some(resolved_lease_device),
+        fem_bdmm_header.as_ref(),
         |rel| capture.commit.content.members.contains_key(rel),
         |rel| {
             capture
@@ -884,6 +886,7 @@ fn verify_under_writer(
 
     let context = modal_adapter::ModalManifestPublishContext {
         bdmm_basis: None,
+        fem_bdmm_header,
         identity,
         task_id: request.task_id.clone(),
         attempt_id: request.attempt_id.clone(),

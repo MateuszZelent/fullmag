@@ -1577,16 +1577,17 @@ export function studyStageDraftToSceneStage(
     stage.eigen_target = stage.target;
     stage.operator = requiredText(draft.operator, "linearized_llg");
     stage.eigen_operator = stage.operator;
-    if (stage.operator === "bdmm") {
+    if (stage.operator === "bdmm" && (draft.bdmmHarmonics !== undefined || draft.bdmmThicknessModes !== undefined)) {
       stage.bdmm_harmonics = parseBdmmBasisCount(draft.bdmmHarmonics ?? "", "BDMM harmonics", 0);
       stage.bdmm_thickness_modes = parseBdmmBasisCount(draft.bdmmThicknessModes ?? "", "BDMM thickness modes", 1);
       stage.eigen_spin_wave_bc_config = null;
     }
-    setOptionalNumber(stage, "target_frequency", draft.targetFrequency, "frequency");
-    setOptionalNumber(stage, "eigen_target_frequency", draft.targetFrequency, "frequency");
-    setOptionalNumber(stage, "frequency_min", draft.frequencyMin, "frequency");
+    const setLowerBound = stage.operator === "bdmm" ? setOptionalNonnegativeNumber : setOptionalNumber;
+    setLowerBound(stage, "target_frequency", draft.targetFrequency, "frequency");
+    setLowerBound(stage, "eigen_target_frequency", draft.targetFrequency, "frequency");
+    setLowerBound(stage, "frequency_min", draft.frequencyMin, "frequency");
     setOptionalNumber(stage, "frequency_max", draft.frequencyMax, "frequency");
-    setOptionalNumber(stage, "eigen_frequency_min", draft.frequencyMin, "frequency");
+    setLowerBound(stage, "eigen_frequency_min", draft.frequencyMin, "frequency");
     setOptionalNumber(stage, "eigen_frequency_max", draft.frequencyMax, "frequency");
     setOptionalText(stage, "eigen_k_path", draft.kPath);
     stage.magnetostatic_bc = requiredText(draft.magnetostaticBc, "open");
@@ -2007,18 +2008,23 @@ export function validateStudyStageDraft(
   if (draft.kind === "eigenmodes") {
     validateSpectralOptions(issues, draft, SUPPORTED_EIGEN_CALCULATION_MODES);
     if (draft.operator === "bdmm") {
-      for (const [value, label, min] of [
-        [draft.bdmmHarmonics ?? "", "BDMM harmonics", 0],
-        [draft.bdmmThicknessModes ?? "", "BDMM thickness modes", 1],
-      ] as const) {
-        try {
-          parseBdmmBasisCount(value, label, min);
-        } catch (error) {
-          issues.push({ severity: "error", message: (error as Error).message });
+      const fem = execution?.backend === "fem";
+      if (!fem) {
+        for (const [value, label, min] of [
+          [draft.bdmmHarmonics ?? "", "BDMM harmonics", 0],
+          [draft.bdmmThicknessModes ?? "", "BDMM thickness modes", 1],
+        ] as const) {
+          try {
+            parseBdmmBasisCount(value, label, min);
+          } catch (error) {
+            issues.push({ severity: "error", message: (error as Error).message });
+          }
         }
       }
-      if (draft.dampingPolicy !== "ignore" || draft.magnetostaticBc !== "open" || draft.bc !== "floquet" || draft.normalization !== "unit_l2" || !["provided", "relax"].includes(draft.equilibriumSource)) {
-        issues.push({ severity: "error", message: "BDMM requires conservative dynamics, open magnetostatics, Floquet boundaries, unit L2 normalization and a provided or relaxed equilibrium." });
+      const floquet = isFloquetSpinWaveBc(draft.bc);
+      const expectedMagnetostatics = fem && draft.includeDemag ? "floquet_airbox" : "open";
+      if (draft.dampingPolicy !== "ignore" || draft.magnetostaticBc !== expectedMagnetostatics || !floquet || (!fem && draft.bc.trim() !== "floquet") || draft.normalization !== "unit_l2" || !["provided", "relax"].includes(draft.equilibriumSource)) {
+        issues.push({ severity: "error", message: `BDMM requires conservative dynamics, Floquet boundaries, ${expectedMagnetostatics} magnetostatics, unit L2 normalization and a provided or relaxed equilibrium.` });
       }
       if (execution?.demagEnabled !== undefined && execution.demagEnabled !== draft.includeDemag) {
         issues.push({ severity: "error", message: "BDMM demagnetization must match the study settings." });
@@ -2026,8 +2032,11 @@ export function validateStudyStageDraft(
       if (draft.biasFieldSamplesApm.trim()) {
         issues.push({ severity: "error", message: "BDMM does not support bias-field sweeps." });
       }
-      if (execution && (execution.backend === "fem" || execution.device !== "cpu" || execution.precision === "single")) {
-        issues.push({ severity: "error", message: "BDMM requires FDM CPU execution with double precision." });
+      if (fem && (draft.target !== "frequency_window" || !draft.kPath.trim() || draft.kVector.trim() || draft.kSampling.trim())) {
+        issues.push({ severity: "error", message: "FEM BDMM requires a frequency window and a three-dimensional k-path." });
+      }
+      if (execution && (execution.device !== "cpu" || execution.precision !== "double" || execution.mode !== "strict")) {
+        issues.push({ severity: "error", message: `BDMM requires ${fem ? "strict FEM CPU" : "FDM CPU"} execution with double precision and strict mode.` });
       }
     }
     validatePositiveInteger(issues, draft.count, "Mode count", true);
@@ -4125,8 +4134,10 @@ function spectralDraft(
       kind === "eigenmodes"
         ? scalarText(spectralRecordValue(record, kind, "operator"), base.operator)
         : base.operator,
-    bdmmHarmonics: scalarText(record?.bdmm_harmonics, ""),
-    bdmmThicknessModes: scalarText(record?.bdmm_thickness_modes, ""),
+    ...(record && ("bdmm_harmonics" in record || "bdmm_thickness_modes" in record) ? {
+      bdmmHarmonics: scalarText(record.bdmm_harmonics, ""),
+      bdmmThicknessModes: scalarText(record.bdmm_thickness_modes, ""),
+    } : {}),
     solverMethod:
       kind === "frequency_response"
         ? scalarText(
@@ -4200,7 +4211,12 @@ function spectralSceneStage(
       stage.bias_field_sweep = biasFieldSweep;
       stage.eigen_bias_field_sweep = biasFieldSweep;
     }
-    stage.eigen_spin_wave_bc = stage.bc;
+    if (typeof stage.bc === "object" && stage.bc !== null && !Array.isArray(stage.bc)) {
+      stage.eigen_spin_wave_bc = stage.bc.kind ?? "floquet";
+      stage.eigen_spin_wave_bc_config = stage.bc;
+    } else {
+      stage.eigen_spin_wave_bc = stage.bc;
+    }
   } else {
     stage.magnetostatic_bc = requiredText(draft.magnetostaticBc, "open");
     stage.solver_method = requiredText(draft.solverMethod, "auto");
@@ -4713,6 +4729,17 @@ const PERIODIC_SPIN_WAVE_BC_KINDS = new Set([
   "periodic_2d",
 ]);
 
+export function isFloquetSpinWaveBc(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "floquet") return true;
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    return asRecord(JSON.parse(trimmed) as unknown)?.kind === "floquet";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Returns true when a spin-wave boundary condition string or canonical JSON/object
  * represents a periodic spin-wave BC (e.g. `"periodic"`, `"periodic_1d"`,
@@ -4795,8 +4822,13 @@ function setOptionalNumber(
   }
 }
 
-function setOptionalNonnegativeNumber(target: JsonObject, key: string, value: string): void {
-  const parsed = draftNumber(value);
+function setOptionalNonnegativeNumber(
+  target: JsonObject,
+  key: string,
+  value: string,
+  dimension: QuantityDimension = "dimensionless",
+): void {
+  const parsed = draftNumber(value, dimension);
   if (Number.isFinite(parsed) && parsed >= 0) target[key] = parsed;
 }
 

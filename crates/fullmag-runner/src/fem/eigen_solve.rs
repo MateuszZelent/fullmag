@@ -708,6 +708,36 @@ pub(super) fn native_bloch_floquet_dense_payload_from_complex_pair(
     })
 }
 
+/// Realify all three physical BDMM matrices with the same map. The native
+/// solver accepts real matrices and performs its own frequency rotation.
+pub(super) fn native_bdmm_bloch_floquet_dense_payload(
+    stiffness: &[Vec<Complex64>],
+    mass: &[Vec<Complex64>],
+    gyro: &[Vec<Complex64>],
+) -> Result<NativeBlochFloquetDensePayload, RunError> {
+    let n = stiffness.len();
+    if n == 0 || mass.len() != n || gyro.len() != n
+        || stiffness.iter().chain(mass).chain(gyro).any(|row| row.len() != n)
+    {
+        return Err(RunError { message: "FEM BDMM Floquet matrices must be matching and square".into() });
+    }
+    let (stiffness, tangent_mass) = complex_pair_to_real_blocks(stiffness, mass);
+    let (gyro, _) = complex_pair_to_real_blocks(gyro, mass);
+    let mut gyrotropic_row_major = Vec::with_capacity(4 * n * n);
+    for row in 0..2 * n {
+        for col in 0..2 * n {
+            gyrotropic_row_major.push(gyro[(row, col)]);
+        }
+    }
+    Ok(NativeBlochFloquetDensePayload {
+        physical_complex_dof: n,
+        stiffness,
+        gyrotropic_row_major,
+        tangent_mass,
+        physical_mass: mass.to_vec(),
+    })
+}
+
 pub(super) fn deembed_native_bloch_floquet_mode_vector(
     embedded: &[Complex64],
     physical_complex_dof: usize,
@@ -717,6 +747,13 @@ pub(super) fn deembed_native_bloch_floquet_mode_vector(
         .ok_or_else(|| RunError {
             message: "native Bloch/Floquet de-embedding dimension overflow".to_string(),
         })?;
+    // BDMM realifies the physical pencil once. The older Full2x2 adapter
+    // includes an additional gyrotropic embedding.
+    if physical_complex_dof != 0 && embedded.len() == real_block_dof {
+        return Ok((0..physical_complex_dof)
+            .map(|index| embedded[index] + Complex64::i() * embedded[index + physical_complex_dof])
+            .collect());
+    }
     let expected = real_block_dof.checked_mul(2).ok_or_else(|| RunError {
         message: "native Bloch/Floquet embedded mode dimension overflow".to_string(),
     })?;
@@ -960,4 +997,46 @@ fn sort_and_truncate_complex_modes(plan: &FemEigenPlanIR, eigenpairs: &mut Vec<C
     }
     let requested_count = usize::try_from(plan.count).unwrap_or(usize::MAX);
     eigenpairs.truncate(requested_count.min(eigenpairs.len()));
+}
+
+#[cfg(test)]
+mod bdmm_realification_tests {
+    use super::*;
+
+    #[test]
+    fn signed_complex_pencil_preserves_positive_physical_sector() {
+        // The imaginary off-diagonal term splits the two circular modes.
+        let k = vec![
+            vec![Complex64::new(2.0, 0.0), Complex64::new(0.0, 0.5)],
+            vec![Complex64::new(0.0, -0.5), Complex64::new(2.0, 0.0)],
+        ];
+        let g = vec![
+            vec![Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)],
+            vec![Complex64::new(-1.0, 0.0), Complex64::new(0.0, 0.0)],
+        ];
+        let m = vec![
+            vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)],
+            vec![Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)],
+        ];
+        let payload = native_bdmm_bloch_floquet_dense_payload(&k, &m, &g).unwrap();
+        assert_eq!(payload.stiffness.nrows(), 4);
+        let u = [Complex64::new(1.0, 0.0), Complex64::new(0.0, -1.0)];
+        let mut lifted = u.to_vec();
+        lifted.extend(u.iter().map(|z| -Complex64::i() * *z));
+        let projected = deembed_native_bloch_floquet_mode_vector(&lifted, 2).unwrap();
+        assert!((projected[0] - 2.0 * u[0]).norm() < 1e-14);
+        for row in 0..4 {
+            let mut residual = Complex64::new(0.0, 0.0);
+            for col in 0..4 {
+                residual += (payload.stiffness[(row, col)]
+                    - Complex64::i() * 2.5 * payload.gyrotropic_row_major[row * 4 + col])
+                    * lifted[col];
+            }
+            assert!(residual.norm() < 1e-14, "row={row}, residual={residual}");
+        }
+        let conjugate_sector: Vec<_> = u.iter().copied()
+            .chain(u.iter().map(|z| Complex64::i() * *z)).collect();
+        assert!(deembed_native_bloch_floquet_mode_vector(&conjugate_sector, 2)
+            .unwrap().iter().all(|z| z.norm() < 1e-14));
+    }
 }

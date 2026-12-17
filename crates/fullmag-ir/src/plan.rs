@@ -2552,6 +2552,8 @@ pub enum FemEigenEngineIR {
     /// SLEPc modal adapter.  It is intentionally distinct from the k=0
     /// Schur engine so provenance cannot collapse the two physical problems.
     FloquetAirboxCpuSchurSlepc,
+    /// Full nodal Bloch pencil without a magnetostatic potential.
+    FloquetCpuSlepc,
     /// Canonical planner identity for the production GPU modal lane.
     ///
     /// The native PETSc/SLEPc adapter remains an implementation detail of

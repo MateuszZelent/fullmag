@@ -377,6 +377,12 @@ def generate_mesh(
             recombine=recombine, airbox=resolved_airbox, options=opts,
         )
 
+    # The primitive fast paths omit surface pairing. Route periodic solids
+    # through the OCC path that constrains, extracts and certifies the seams.
+    if opts.periodic_pair_ids and isinstance(geometry, (Box, Cylinder)):
+        return _generate_csg_mesh(
+            geometry, resolved_hmax, order, resolved_airbox, options=opts, object_id=object_id,
+        )
     if isinstance(geometry, Box):
         return generate_box_mesh(
             geometry.size,

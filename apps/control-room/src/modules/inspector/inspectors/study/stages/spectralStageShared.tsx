@@ -365,6 +365,7 @@ export function resolveInitialFrequencyResponseTab(
 export function toEigenmodesStudyStageDraft(
   draft: EigenmodesStageSpecDraft,
   base?: StudyStageDraft,
+  backend?: string,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("eigenmodes", 0);
   const allowK =
@@ -391,8 +392,8 @@ export function toEigenmodesStudyStageDraft(
     biasFieldEquilibriumPolicy: draft.biasEquilibriumPolicy,
     biasFieldContinuationSeed: draft.biasContinuationSeed,
     includeDemag: draft.includeDemag,
-    bdmmHarmonics: draft.bdmmHarmonics,
-    bdmmThicknessModes: draft.bdmmThicknessModes,
+    bdmmHarmonics: backend === "fem" ? undefined : draft.bdmmHarmonics,
+    bdmmThicknessModes: backend === "fem" ? undefined : draft.bdmmThicknessModes,
     dampingPolicy: draft.dampingPolicy,
     bc: draft.lateralBc === "custom" ? draft.customBcText : draft.lateralBc,
     magnetostaticBc: draft.magnetostaticBc,

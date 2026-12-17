@@ -2355,6 +2355,8 @@ std::string generic_slepc_nev_refill_json_field(
         std::to_string(result.accepted_mode_count) +
         ",\"unique_certified_mode_count\":" +
         std::to_string(result.eps_unique_certified_mode_count) +
+        ",\"window_guard_reached\":" +
+        std::string(result.eps_window_guard_reached ? "true" : "false") +
         ",\"attempt_count\":" + std::to_string(result.eps_attempt_count) +
         ",\"solved_attempt_count\":" +
         std::to_string(result.eps_solved_attempt_count) +
@@ -3726,6 +3728,16 @@ void emit_production_shift_invert_progress(
     request.progress_callback(request.progress_user_data, progress_json.c_str());
 }
 
+bool bounded_magnetic_floquet_window(const ModalEigenRequest &request) noexcept
+{
+    return request.completeness_policy == 0 &&
+        request.floquet_shared_domain_operator == nullptr &&
+        request.operator_request.include_demag == 0 &&
+        request.operator_request.spin_wave_bc_kind != nullptr &&
+        std::strcmp(request.operator_request.spin_wave_bc_kind, "floquet") == 0 &&
+        modal_request_has_bloch_floquet_tangent_operator_payload(request);
+}
+
 FrequencyDomainContractResult solve_dense_production_modal_window_payload(
     const ModalEigenRequest &request,
     const ModalSolverSelection &selection,
@@ -3770,6 +3782,7 @@ FrequencyDomainContractResult solve_dense_production_modal_window_payload(
             request.mfem_mass_matrix_row_major;
         slepc_request.tangent_mass_action_context = &tangent_mass_context;
         slepc_request.requested_mode_count = subwindow.guard_modes_per_shift;
+        slepc_request.bounded_floquet_window = bounded_magnetic_floquet_window(request);
         slepc_request.target_frequency_hz = subwindow.shift_hz;
         slepc_request.frequency_min_hz = subwindow.search_min_hz;
         slepc_request.frequency_max_hz = subwindow.search_max_hz;
@@ -4755,6 +4768,7 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         slepc_request.floquet_shared_domain_operator =
             request.floquet_shared_domain_operator;
         slepc_request.requested_mode_count = subwindow.guard_modes_per_shift;
+        slepc_request.bounded_floquet_window = bounded_magnetic_floquet_window(request);
         slepc_request.target_frequency_hz = subwindow.shift_hz;
         slepc_request.frequency_min_hz = subwindow.search_min_hz;
         slepc_request.frequency_max_hz = subwindow.search_max_hz;
@@ -5153,6 +5167,9 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
     const char *kSparseWindowSolverModel = modal_request_is_nonzero_k_floquet(request)
         ? "floquet_multi_shift_invert_slepc_sparse"
         : "slepc_multi_shift_invert_production_cpu_sparse_csr";
+    const char *demag_fields = native_floquet_sparse
+        ? "\"demag_kind\":\"floquet_airbox\","
+        : "";
     const std::string window_diagnostics = production_window_diagnostics_json(
         request,
         partition,
@@ -5419,7 +5436,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         std::string(kSparseWindowSolverModel) +
         "\",\"solver_family\":\"" +
         std::string(kSparseWindowSolverModel) +
-        "\",\"spectral_transform\":\"shift_invert\","
+        "\",\"spectral_transform\":\"shift_invert\"," +
+        demag_fields +
         "\"stop_reason\":\"" +
         std::string(window_stop_reason) +
         "\","
@@ -5463,7 +5481,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         "\","
         "\"solver_adapter\":\"" +
         std::string(kSparseAdapter) +
-        "\","
+        "\"," +
+        demag_fields +
         "\"resolved_solver_family\":\"" +
         std::string(selection.family) +
         "\",\"stop_reason\":\"" +

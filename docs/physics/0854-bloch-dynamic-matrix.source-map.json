@@ -17,14 +17,13 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "unsupported",
-      "reason": "BDMM requires a uniformly sampled periodic FDM film."
+      "status": "documented"
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "unsupported",
-      "reason": "BDMM requires a uniformly sampled periodic FDM film."
+      "reason": "The FEM BDMM path requires a certified FP64 CPU eigensolve. GPU execution is rejected."
     }
   ],
   "equations": [
@@ -125,6 +124,47 @@
         "weights",
         "projection",
         "track"
+      ]
+    },
+    {
+      "id": "bdmm-fem-pencil",
+      "symbols": [
+        "cell",
+        "basis",
+        "fem-pencil",
+        "transport",
+        "wave"
+      ],
+      "sources": [
+        "fem-plan",
+        "fem-assembly",
+        "fem-gyro",
+        "fem-native",
+        "fem-window-policy",
+        "fem-window-shifts",
+        "fem-window-csr",
+        "fem-window-guard",
+        "fem-window-projection",
+        "fem-check"
+      ]
+    },
+    {
+      "id": "bdmm-fem-projection",
+      "symbols": [
+        "basis",
+        "fem-wave",
+        "power",
+        "cell",
+        "transport",
+        "mag",
+        "fem-mass",
+        "envelope"
+      ],
+      "sources": [
+        "fem-lattice",
+        "fem-weight",
+        "fem-projection",
+        "fem-reader"
       ]
     }
   ],
@@ -266,6 +306,42 @@
       "latex": "S",
       "meaning": "Pole powierzchni",
       "si_unit": "m²"
+    },
+    {
+      "id": "envelope",
+      "latex": "N_z,u",
+      "meaning": "liczba warstw i obwiednia kartezjańska",
+      "si_unit": "1"
+    },
+    {
+      "id": "cell",
+      "latex": "L,\\mathbf a_j,\\mathbf r_i",
+      "meaning": "Macierz translacji, wektor okresu i współrzędne węzła",
+      "si_unit": "m"
+    },
+    {
+      "id": "fem-wave",
+      "latex": "R,\\mathbf G,\\mathbf q,\\mathbf k",
+      "meaning": "Baza odwrotna, przesunięcie, wektor Blocha i wektor obserwacji",
+      "si_unit": "rad/m"
+    },
+    {
+      "id": "fem-mass",
+      "latex": "M",
+      "meaning": "Spójna macierz masy P1 na domenie magnetycznej",
+      "si_unit": "m³"
+    },
+    {
+      "id": "transport",
+      "latex": "C,f_i,n,a,b",
+      "meaning": "Transport z fazą, odniesienie harmoniczne, rzędy i indeksy kartezjańskie",
+      "si_unit": "1"
+    },
+    {
+      "id": "fem-pencil",
+      "latex": "A,B,\\lambda",
+      "meaning": "Para operatorów i wartość własna w konwencji noty 0831",
+      "si_unit": "zgodnie z równaniem modalnym 0831"
     }
   ],
   "sources": [
@@ -394,6 +470,102 @@
       "path": "examples/validation/check_bdmm_stripes.py",
       "symbol": "check_stripes",
       "responsibility": "Kontrola częstości, obwiedni i wag jednowarstwowej cykloidy"
+    },
+    {
+      "id": "fem-plan",
+      "path": "crates/fullmag-plan/src/fem_bdmm.rs",
+      "symbol": "validate_request",
+      "responsibility": "Zakres metody i zgodność modelu pola"
+    },
+    {
+      "id": "fem-lattice",
+      "path": "crates/fullmag-plan/src/fem_bdmm.rs",
+      "symbol": "from_translations",
+      "responsibility": "Baza dualna dla rzeczywistych translacji"
+    },
+    {
+      "id": "fem-assembly",
+      "path": "crates/fullmag-runner/src/fem/eigen_operator.rs",
+      "symbol": "bdmm_exchange_curvature",
+      "responsibility": "Hesjan wymiany na sferze jednostkowej"
+    },
+    {
+      "id": "fem-gyro",
+      "path": "crates/fullmag-runner/src/fem/eigen_operator.rs",
+      "symbol": "assemble_bdmm_gyrotropic",
+      "responsibility": "Forma żyroskopowa bez pola dipolowego"
+    },
+    {
+      "id": "fem-native",
+      "path": "backends/fem/src/frequency_domain/modal_eigen_solver.cpp",
+      "symbol": "solve_modal_eigen_contract",
+      "responsibility": "Wybór operatora Poissona i solvera modalnego"
+    },
+    {
+      "id": "fem-window-policy",
+      "path": "crates/fullmag-runner/src/fem/eigen_native_window.rs",
+      "symbol": "native_modal_window_completeness_policy",
+      "responsibility": "Zasady przeszukiwania okna przy zerowej i niezerowej fazie"
+    },
+    {
+      "id": "fem-window-shifts",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
+      "symbol": "solve_dense_production_modal_window_payload",
+      "responsibility": "Podział okna i wybór kandydatów"
+    },
+    {
+      "id": "fem-window-csr",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
+      "symbol": "bounded_magnetic_floquet_window",
+      "responsibility": "Wspólna reguła dla macierzy gęstej i CSR w punkcie Gamma"
+    },
+    {
+      "id": "fem-window-guard",
+      "path": "backends/fem/cpu/frequency_domain/slepc_modal_eigen.cpp",
+      "symbol": "solve_slepc_gyrotropic_modal_eigen_with_matrices",
+      "responsibility": "Warunek zakończenia przeszukiwania przedziału"
+    },
+    {
+      "id": "fem-window-projection",
+      "path": "crates/fullmag-runner/src/fem/eigen_native_result.rs",
+      "symbol": "independent_bdmm_modes",
+      "responsibility": "Rzutowanie na sektor fizyczny i kontrola residuum"
+    },
+    {
+      "id": "fem-weight",
+      "path": "crates/fullmag-runner/src/fem/eigen_bdmm.rs",
+      "symbol": "project_path",
+      "responsibility": "Wagi modów i harmonicznych na tetraedrach"
+    },
+    {
+      "id": "fem-projection",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "project_fem_mode",
+      "responsibility": "Projekcja P1 na wybrane wektory odwrotne"
+    },
+    {
+      "id": "fem-reader",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fem_bdmm.py",
+      "symbol": "load_fem_bdmm_spectrum",
+      "responsibility": "Odczyt i walidacja widma FEM"
+    },
+    {
+      "id": "fem-check",
+      "path": "examples/validation/check_bdmm_fem.py",
+      "symbol": "check_exchange",
+      "responsibility": "Analityczne pasma pręta przy obu znakach wektora Blocha"
+    },
+    {
+      "id": "fem-bulk-check",
+      "path": "examples/validation/check_bdmm_fem.py",
+      "symbol": "check_bulk",
+      "responsibility": "Wymiana przy trzech niezależnych okresach"
+    },
+    {
+      "id": "fem-antidot-check",
+      "path": "examples/validation/check_bdmm_fem.py",
+      "symbol": "check_antidot",
+      "responsibility": "Mody i diagnostyka operatora dipolowego w pasku z otworem"
     }
   ],
   "public_api": {
@@ -405,7 +577,7 @@
         "si_unit": "1",
         "validation": "bdmm dla konserwatywnych modów",
         "meaning": "Wybór metody",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.operator.kind.bdmm"
       },
       {
@@ -413,9 +585,9 @@
         "type": "BlochBasis lub None",
         "default": "None",
         "si_unit": "1",
-        "validation": "tylko z method=bdmm",
+        "validation": "FEM wymaga pełnej bazy",
         "meaning": "Baza pełna albo obcięta",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.operator.kind.bdmm"
       },
       {
@@ -445,17 +617,17 @@
         "si_unit": "1",
         "validation": "wymagane full_2x2",
         "meaning": "Dwie składowe styczne",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.operator.kind"
       },
       {
         "python": "bc",
-        "type": "str",
+        "type": "str lub FloquetBC",
         "default": "free",
         "si_unit": "1",
         "validation": "wymagane floquet",
         "meaning": "Faza na szwie siatki",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.spin_wave_bc"
       },
       {
@@ -463,9 +635,9 @@
         "type": "str",
         "default": "relax",
         "si_unit": "1",
-        "validation": "provided lub relax",
+        "validation": "FDM provided lub relax, FEM zweryfikowany stan",
         "meaning": "Źródło stanu stacjonarnego",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.equilibrium.kind"
       },
       {
@@ -473,9 +645,9 @@
         "type": "KPath lub None",
         "default": "None",
         "si_unit": "rad/m",
-        "validation": "podpisane q w pierwszej strefie, qz=0",
+        "validation": "FDM w pierwszej strefie, FEM w podprzestrzeni okresowej",
         "meaning": "Próbki wektora Blocha",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.k_sampling"
       },
       {
@@ -483,9 +655,9 @@
         "type": "int",
         "default": "10",
         "si_unit": "1",
-        "validation": "1 do połowy wymiaru macierzy",
+        "validation": "dodatnia liczba modów",
         "meaning": "Limit modów na próbkę",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.count"
       },
       {
@@ -495,8 +667,48 @@
         "si_unit": "1",
         "validation": "zgodność z energią",
         "meaning": "Pole dipolowe w statyce i dynamice",
-        "backend_support": "FDM CPU FP64",
+        "backend_support": "FDM i FEM CPU FP64",
         "problem_ir": "study.operator.include_demag"
+      },
+      {
+        "python": "target",
+        "type": "str",
+        "default": "lowest",
+        "si_unit": "1",
+        "validation": "FEM wymaga frequency_window",
+        "meaning": "Wybór zakresu modów",
+        "backend_support": "FDM i FEM CPU FP64",
+        "problem_ir": "study.target.kind"
+      },
+      {
+        "python": "frequency_min",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "Hz",
+        "validation": "nieujemna dla frequency_window",
+        "meaning": "Dolny brzeg okna",
+        "backend_support": "FDM i FEM CPU FP64",
+        "problem_ir": "study.target.frequency_min_hz"
+      },
+      {
+        "python": "frequency_max",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "Hz",
+        "validation": "większa od frequency_min",
+        "meaning": "Górny brzeg okna",
+        "backend_support": "FDM i FEM CPU FP64",
+        "problem_ir": "study.target.frequency_max_hz"
+      },
+      {
+        "python": "magnetostatic_bc",
+        "type": "str",
+        "default": "open",
+        "si_unit": "1",
+        "validation": "FEM z demag wymaga floquet_airbox",
+        "meaning": "Warunek dla potencjału",
+        "backend_support": "FDM i FEM CPU FP64",
+        "problem_ir": "study.magnetostatic_bc"
       }
     ]
   }
