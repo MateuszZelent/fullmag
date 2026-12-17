@@ -256,3 +256,110 @@ test("ConfirmDialog reconciles modal open state via useLayoutEffect, closes on u
     "ConfirmDialog must close an open <dialog> on unmount so conditionally mounted confirmations restore focus",
   );
 });
+
+test("attempt log viewer follows light/dark theme tokens with WCAG 2.2 AA contrast and color-scheme metadata", () => {
+  const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(
+    indexHtml,
+    /<meta\s+name="color-scheme"\s+content="light dark"\s*\/?>/i,
+    "index.html must declare color-scheme meta for both light and dark themes",
+  );
+
+  const testlabCss = readFileSync(new URL("../src/styles/testlab.css", import.meta.url), "utf8");
+  const startIdx = testlabCss.indexOf(".tl-log-console-card {");
+  const endIdx = testlabCss.indexOf(".tl-section-kicker {", startIdx);
+  assert.ok(startIdx >= 0 && endIdx > startIdx, "Expected .tl-log-console-card section in testlab.css");
+  const logSection = testlabCss.slice(startIdx, endIdx);
+
+  for (const hardcodedHex of [
+    "#0d1117",
+    "#161b22",
+    "#1f2630",
+    "#e6edf3",
+    "#8b949e",
+    "#fca5a5",
+    "#7dd3fc",
+    "#c4b5fd",
+    "#86efac",
+    "#98a2b1",
+    "#cbd5e1",
+    "#ddd6fe",
+    "#bae6fd",
+    "#fecaca",
+    "#bbf7d0",
+    "#94a3b8",
+  ]) {
+    assert.equal(
+      logSection.toLowerCase().includes(hardcodedHex),
+      false,
+      `Hardcoded dark-only hex ${hardcodedHex} must not appear in attempt log styles`,
+    );
+  }
+  assert.equal(
+    /rgba\(\s*255\s*,\s*255\s*,\s*255/.test(logSection),
+    false,
+    "White-only rgba overlays must not appear in attempt log styles",
+  );
+  for (const token of [
+    "color-scheme: inherit",
+    "var(--fm-editor-bg)",
+    "var(--fm-editor-gutter)",
+    "var(--fm-editor-gutter-text)",
+    "var(--fm-editor-active-line)",
+    "var(--fm-editor-diff-del)",
+    "var(--fm-text-primary)",
+    "var(--fm-text-muted)",
+    "var(--fm-danger-text)",
+    "var(--fm-info-text)",
+    "var(--fm-stale-text)",
+    "var(--fm-success-text)",
+    "@media (forced-colors: active)",
+  ]) {
+    assert.ok(logSection.includes(token), `Expected ${token} in attempt log styles`);
+  }
+
+  const blendHex = (fgHex: string, bgHex: string, alpha: number): string => {
+    const [fr, fg, fb] = parseHexRgb(fgHex);
+    const [br, bg, bb] = parseHexRgb(bgHex);
+    const mix = (f: number, b: number) => Math.round(f * alpha + b * (1 - alpha)).toString(16).padStart(2, "0");
+    return `#${mix(fr, br)}${mix(fg, bg)}${mix(fb, bb)}`;
+  };
+
+  const pairs: readonly [string, string, string][] = [
+    // Dark theme (Mocha + portal overrides)
+    ["dark primary on editor-bg", "#e2e7fb", "#11111b"],
+    ["dark muted on editor-bg", "#a6adc8", "#11111b"],
+    ["dark gutter text on editor-bg", "#9399b2", "#11111b"],
+    ["dark head primary on editor-gutter", "#e2e7fb", "#181825"],
+    ["dark head meta on editor-gutter", "#a6adc8", "#181825"],
+    ["dark stderr on diff-del", "#f592ad", blendHex("#f38ba8", "#11111b", 0.14)],
+    ["dark step on editor-bg", "#89dceb", "#11111b"],
+    ["dark build on editor-bg", "#cba6f7", "#11111b"],
+    ["dark verify on editor-bg", "#a6e3a1", "#11111b"],
+    ["dark stderr badge", "#f592ad", blendHex("#f38ba8", "#11111b", 0.12)],
+    ["dark build badge", "#cba6f7", blendHex("#cba6f7", "#11111b", 0.12)],
+    ["dark step badge", "#89dceb", blendHex("#89dceb", "#11111b", 0.12)],
+    ["dark verify badge", "#a6e3a1", blendHex("#a6e3a1", "#11111b", 0.12)],
+    ["dark muted badge", "#a6adc8", blendHex("#a6adc8", "#11111b", 0.10)],
+    // Light theme (Latte + portal overrides)
+    ["light primary on editor-bg", "#17243b", "#f9fafc"],
+    ["light muted on editor-bg", "#576782", "#f9fafc"],
+    ["light gutter text on editor-bg", "#585c71", "#f9fafc"],
+    ["light head primary on editor-gutter", "#17243b", "#eef0f6"],
+    ["light head meta on editor-gutter", "#576782", "#eef0f6"],
+    ["light stderr on diff-del", "#ad1f3a", blendHex("#d20f39", "#f9fafc", 0.12)],
+    ["light step on editor-bg", "#036397", "#f9fafc"],
+    ["light build on editor-bg", "#7218df", "#f9fafc"],
+    ["light verify on editor-bg", "#04634d", "#f9fafc"],
+    ["light stderr badge", "#ad1f3a", blendHex("#d20f39", "#f9fafc", 0.12)],
+    ["light build badge", "#7218df", blendHex("#8839ef", "#f9fafc", 0.12)],
+    ["light step badge", "#036397", blendHex("#0284c7", "#f9fafc", 0.12)],
+    ["light verify badge", "#04634d", blendHex("#087c62", "#f9fafc", 0.12)],
+    ["light muted badge", "#576782", blendHex("#576782", "#f9fafc", 0.10)],
+    ["light default badge", "#40506a", blendHex("#576782", "#f9fafc", 0.10)],
+  ];
+  for (const [label, fg, bg] of pairs) {
+    const ratio = contrastRatio(fg, bg);
+    assert.ok(ratio >= 4.5, `${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)} < 4.5`);
+  }
+});
