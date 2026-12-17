@@ -26,6 +26,7 @@ study = fm.study("bdmm_fem_antidot")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
+study.interactive(True)
 study.wait_for_solve(True)
 study.universe(
     mode="manual", size=(PERIOD_M, WIDTH_M + 2 * AIR_PADDING_M, THICKNESS_M + 2 * AIR_PADDING_M),

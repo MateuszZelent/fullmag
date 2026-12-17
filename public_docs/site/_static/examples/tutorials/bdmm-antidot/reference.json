@@ -24,7 +24,7 @@
   },
   "independent_discrete_max_relative_frequency_error": 4.729550084903167e-14,
   "scope": "CPU FP64, magnetization P1, scalar potential P2, x periodic, Dirichlet air box with 16 nm padding in y and z. Frequencies are not a mesh convergence test.",
-  "tutorial_model_note": "The tutorial adds cell comments and enables wait_for_solve so the study can be inspected before Compute. The reference timings come from the original input.",
+  "tutorial_model_note": "The tutorial adds cell comments and enables interactive mode and wait_for_solve for inspection before Compute. The timings come from batch runs.",
   "measurement": {
     "host_cpu": "AMD Ryzen Threadripper 3960X",
     "resolved_cpu_threads": 12,
@@ -39,6 +39,29 @@
       "relax_to_eigen_end_seconds": 1481.154,
       "certified_continuations": 15,
       "assembly_cache_hits": 14
+    },
+    "ordinary_eigensolve": {
+      "source_commit": "ad426f8c38a1d7556063e0134a6aec70527516e1",
+      "artifact_generation": "sha256:559ea2bf07c58cb20ea561b6925cf85049bf391050509ff018a23c35e361536a",
+      "relaxation_seconds": 1188.187756,
+      "eigen_stage_seconds": 156.180865,
+      "seconds_to_publication": 102.521,
+      "relax_to_eigen_end_seconds": 1347.432056,
+      "certified_continuations": 0
+    },
+    "eigensolve_vs_optimized_bdmm": {
+      "mesh_sha256": "sha256:bad71304382b3a6a1603497372fbb9b2a3cd024cf403607170e2348bd7c65357",
+      "equilibrium_sha256": "sha256:1f046bdf2f6069dd3f50e16f5295503e094a6a8b026b1bde714f93696d915740",
+      "frequencies": 34,
+      "max_absolute_frequency_error_hz": 0.00039958953857421875,
+      "max_relative_frequency_error": 4.8197793879808564e-14,
+      "published_profile_pairs": 6,
+      "additional_checkpoint_profile_pairs": 28,
+      "min_p1_profile_overlap": 0.9999999999999979,
+      "max_aligned_p1_error": 9.545307135307843e-12,
+      "harmonics": 102,
+      "max_absolute_weight_error": 9.00390872971002e-13,
+      "eigensolve_weight_source": "P1 projection of the phase-corrected mode field"
     },
     "agreement": {
       "max_absolute_frequency_error_hz": 0.00039958953857421875,

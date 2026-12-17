@@ -31,30 +31,57 @@ the top surface. The two curves join the sampled frequencies for each rank.
 
 ## 1. Load the example
 
-Download the self-contained {download}`model.py
-</_static/examples/tutorials/bdmm-antidot/model.py>` or use the same file in
-the repository. Keep the file in a location accessible to your Fullmag backend
-or desktop host. Use the Python package and runtime from the same checkout.
+Use the self-contained {download}`model.py
+</_static/examples/tutorials/bdmm-antidot/model.py>` with a matching Fullmag
+backend. Choose one of the following ways to run the Python file directly.
+The script requests an interactive session and waits for **Compute** after
+preparing the mesh.
 
-1. Connect Control Room to the backend. Open the **Home** tab, choose
-   **Import** and select the downloaded `model.py`.
-2. Read the Python source in the **Review** panel. Choose **Create project…**.
-   In **Run this script to create a project?**, verify the file name and
-   select **Run script and create project**. This executes the trusted
-   script to read the model.
-3. Review any import warnings. Check that the hole, shared magnetic and air
-   mesh, periodic faces and both stages described below are present before
-   starting the calculation.
+### From the desktop app
 
-On a desktop installation you can also open the file directly. Choose
-**Home → Open script…**, select the file in **Recent work** and choose
-**Run in new window**. Keep **Build the model, then wait for COMPUTE**
-enabled to inspect the study first. Use this route if the imported
-project omits settings.
+1. Save `model.py` in a new writable folder and review the script.
+2. On the {doc}`Home screen </frontend/control-room/start-screen>`, choose
+   **Open script…** and select that file.
+3. Select the script in **Recent work**. In the details panel, choose
+   **Run in new window**. Keep **Build the model, then wait for COMPUTE**
+   enabled. Choose **Review and run…**, confirm the launch and wait for
+   the model to appear.
 
-See {doc}`/frontend/control-room/start-screen` for the desktop and server
-requirements. The script creates the model and registers its stages. Computing
-the mesh and running the stages can take several minutes.
+### From a browser connected to Docker
+
+Follow {doc}`/getting-started/installation` through the storage setup. Use
+an empty workspace. Place `model.py` in a new folder under the checkout,
+for example `examples/bdmm_ui`. If you already have a script output folder,
+use a new subfolder there and adjust the command below.
+
+For a new setup, create the folder before starting the services. Set
+`FULLMAG_SCRIPT_OUTPUT_DIRECTORY=examples/bdmm_ui` in the main checkout's
+local `.env`. This grants the backend write access to that folder so it
+can save `model.zarr` beside the script. From the selected checkout, run
+
+```console
+just docker-dev-toolchain
+just docker-dev "$PWD"
+```
+
+With the services running, open a terminal in the same checkout and run
+
+```console
+just docker-dev-script examples/bdmm_ui/model.py "$PWD"
+```
+
+Leave this terminal open. Follow its **Web interface** link. If you selected
+a port explicitly at startup, pass that same port after `"$PWD"` in the
+last command. Wait for **Waiting for Compute in the web interface** before
+inspecting the stages.
+
+```{warning}
+**Home → Import → Create project…** converts the script to an editable
+project. For this example the conversion can report **Round trip failed**.
+The converted scene can lose the periodic mesh pairs and the choice of
+saved mode profiles. If you see that warning, open the original script
+using one of the routes above before computing the reference bands.
+```
 
 ## 2. Inspect the cell and stages
 
@@ -204,7 +231,7 @@ trial space still has to recover two independent modes and pass the full
 magnetic and potential equations. Otherwise the solver repeats that point
 in the full space. Γ has its own solver. No additional setting is required.
 
-### Measured on this bar
+### BDMM before and after the optimization
 
 We ran the same script once per version on an AMD Ryzen Threadripper
 3960X with 12 CPU threads. Both runs started from uniform magnetization.
@@ -243,6 +270,44 @@ frequencies to a maximum relative difference of $4.73\times10^{-14}$.
 This checks the discrete equations. To assess physical accuracy, refine the
 magnetic mesh and vary the air-box padding. Compare both frequencies and
 profiles across these runs.
+
+### Compare BDMM with ordinary Eigensolve
+
+Keep the same mesh, field, relaxation and 17 wavevectors. Copy the original
+script to a separate results folder. In the copy, remove only
+`method="bdmm",` from `study.stages.add_eigenmodes(...)`. Keep
+`operator="full_2x2"`, the Floquet boundary conditions, dynamic
+demagnetization and the output requests. Run each file in its own empty
+workspace. For timings, exclude the time spent waiting for **Compute**.
+
+We ran this pair on the same Fullmag build and CPU. Both scripts
+produced identical mesh and equilibrium arrays. Ordinary Eigensolve solved
+the full problem at each point. BDMM used a 24-vector trial space at 15
+points. The solver used the full system at the starting point and Γ.
+
+| Timed interval | Eigensolve | BDMM | Change in elapsed time |
+|---|---:|---:|---:|
+| Bands up to result publication | 102.52 s | 45.02 s | −56.1% |
+| Eigenmodes including result handling | 156.18 s | 77.38 s | −50.5% |
+| Relaxation including result handling | 1188.19 s | 1401.15 s | +17.9% |
+| Start of relaxation to end of eigenmodes | 1347.43 s | 1481.15 s | +9.9% |
+
+In this pair of runs BDMM computed the bands 2.28 times as fast.
+The full modal stage saved 78.80 s. Relaxation took the same 15,636 steps
+in both runs, but occupied the worker for 213 s longer in the BDMM run.
+This difference includes 14.88 s versus 129.23 s between the relaxation
+completion record and resource release. The speedup applies to dispersion
+once an equilibrium is available.
+
+Across all 34 eigenfrequencies the largest difference was 0.000400 Hz.
+After mass normalization and phase alignment, the largest P1 norm of a
+mode difference was $9.55\times10^{-12}$. Six profiles came from published
+results and the other 28 from solver checkpoints checked against the
+published frequencies and equilibrium. We reconstructed the three Fourier
+orders from each Eigensolve field using the same P1 projection as BDMM.
+The largest difference in any Cartesian weight was $9.004\times10^{-13}$.
+Both methods solve the same discretized equations. These figures concern
+only the two requested modes at each point.
 
 ### Verify that the optimization ran
 
@@ -286,8 +351,9 @@ curves. The comparison commands need the original run directories.
 ## Complete script and reference data
 
 The following script uses the public Python API. It waits for Compute so the
-model can be reviewed in Control Room. Set `study.wait_for_solve(False)` if
-you want a matching command-line run to start immediately. It saves the spectrum,
+model can be reviewed in Control Room. For a batch run that starts
+immediately, set both `study.interactive(False)` and
+`study.wait_for_solve(False)`. The script saves the spectrum,
 diagnostics and the six selected mode profiles. Run it with a matching
 Fullmag installation and open the results in Control Room.
 
