@@ -2425,6 +2425,13 @@ class TestScratchDirIsolationAndFemMeshIrExport(unittest.TestCase):
             observed_dirs,
             [(scratch_dir / "stage_0000").resolve(), (scratch_dir / "stage_0001").resolve()],
         )
+        from fullmagvalid_field3d import _resolve_stage_dir
+
+        self.assertEqual(_resolve_stage_dir(scratch_dir, "relax"), observed_dirs[0])
+        self.assertEqual(_resolve_stage_dir(scratch_dir, "evolve"), observed_dirs[1])
+        self.assertEqual(_resolve_stage_dir(scratch_dir), observed_dirs[1])
+        with self.assertRaises(FileNotFoundError):
+            _resolve_stage_dir(scratch_dir, "missing")
         out_entries = sorted(p.name for p in out_dir.iterdir())
         self.assertEqual(
             out_entries,

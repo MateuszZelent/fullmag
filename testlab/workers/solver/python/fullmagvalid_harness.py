@@ -6450,6 +6450,20 @@ def _execute_captured_study_with_scratch(
             ),
         }
 
+    # Each native CLI invocation sees one stage and may omit the study's
+    # original ID. Bind the solver directories to the actual execution order
+    # in scratch, including when that tree is bundled for a remote comparator.
+    stage_map = {
+        "schema": "fullmagvalid.stages.v1",
+        "stages": [
+            {"stage_id": stage["stage_id"], "directory": stage["stage_out_dir"].name}
+            for stage in stage_results
+        ],
+    }
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=scratch_root, delete=False) as index:
+        json.dump(stage_map, index)
+    os.replace(index.name, scratch_root / "fullmagvalid_stages.json")
+
     return save_study_results(
         out_dir=target_dir,
         spec=eff_spec,
