@@ -62,8 +62,6 @@ impl Frames {
     }
 }
 
-/// Choose decorations before the first maximize. Some X11 window managers
-/// otherwise reserve the old title bar height until the next maximize.
 pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'a, R, M>,
     app: &AppHandle<R>,
@@ -90,9 +88,15 @@ pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
     };
     let frames = app.state::<Frames>();
     frames.start(label);
+    // Tao on GTK maps visible windows before setting their decorations.
+    // Delay the first map until the frame is configured so X11 doesn't
+    // reserve space for a title bar when maximizing.
+    #[cfg(target_os = "linux")]
+    let builder = builder.visible(false);
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.maximized(true);
     let window = builder
         .decorations(false)
-        .maximized(true)
         .build()
         .inspect_err(|_| frames.forget(label))?;
     let owner = app.clone();
@@ -102,6 +106,12 @@ pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
             owner.state::<Frames>().forget(&key);
         }
     });
+    #[cfg(target_os = "linux")]
+    if let Err(error) = window.maximize().and_then(|_| window.show()) {
+        frames.forget(label);
+        let _ = window.destroy();
+        return Err(error);
+    }
     let owner = app.clone();
     let key = label.to_owned();
     tauri::async_runtime::spawn(async move {
