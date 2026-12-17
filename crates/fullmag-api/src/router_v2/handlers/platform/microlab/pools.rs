@@ -490,7 +490,42 @@ impl PoolFsPolicy {
     }
 }
 
+/// Only ambiguous admissions retain their credential-free submission for reconciliation.
+#[derive(Debug)]
+pub(super) struct SubmissionError {
+    pub message: String,
+    pub unresolved: Option<serde_json::Value>,
+}
+
+impl From<String> for SubmissionError {
+    fn from(message: String) -> Self {
+        Self { message, unresolved: None }
+    }
+}
+
+fn admission_receipt(
+    payload: &serde_json::Value,
+    operation: &str,
+) -> Result<Option<u64>, String> {
+    if payload["operation"] == operation {
+        match payload["ids"].as_array().map(Vec::as_slice) {
+            Some([id]) if id.as_u64().is_some_and(|id| id > 0) => return Ok(id.as_u64()),
+            Some([]) if operation == "resolve_engine" => return Ok(None),
+            _ => {}
+        }
+    }
+    Err("MicroLab did not return a valid single-worker receipt.".to_owned())
+}
+
 pub(super) trait PoolControlDriver: Send + Sync + 'static {
+    fn resolve_worker<'a>(
+        &'a self,
+        _access_token: &'a str,
+        _submission: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Option<u64>, String>> {
+        Box::pin(async { Err("Engine submission lookup is unavailable.".to_owned()) })
+    }
+
     fn enqueue_worker<'a>(
         &'a self,
         access_token: &'a str,
@@ -501,7 +536,7 @@ pub(super) trait PoolControlDriver: Send + Sync + 'static {
         memory_gb: u32,
         time_limit: &'a str,
         request_id: Uuid,
-    ) -> BoxFuture<'a, Result<u64, String>>;
+    ) -> BoxFuture<'a, Result<u64, SubmissionError>>;
 
     fn connect_worker<'a>(
         &'a self,
@@ -675,7 +710,7 @@ fn extract_upstream_error_detail(payload: &serde_json::Value) -> Option<String> 
     None
 }
 
-async fn read_bounded_error_body(mut resp: reqwest::Response) -> Vec<u8> {
+async fn read_bounded_queue_reply(mut resp: reqwest::Response) -> Vec<u8> {
     const MAX_ERR_BYTES: usize = 4096;
     let mut body = Vec::new();
     while body.len() < MAX_ERR_BYTES {
@@ -701,6 +736,34 @@ fn cancellation_confirmed(reply: &serde_json::Value) -> Option<bool> {
 }
 
 impl PoolControlDriver for ReqwestPoolControlDriver {
+    fn resolve_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        submission: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Option<u64>, String>> {
+        Box::pin(async move {
+            if !self.temporary_engine || submission["workspace"] != "temporary" {
+                return Err("Only a temporary worker has a Compute Engine receipt.".into());
+            }
+            let resp = self.microlab_client()?
+                .post(QUEUE_URL)
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .json(&serde_json::json!({"operation":"resolve_engine","submission":submission}))
+                .send()
+                .await
+                .map_err(|_| "Could not read the MicroLab submission receipt.".to_owned())?;
+            let status = resp.status();
+            let bytes = read_bounded_queue_reply(resp).await;
+            if !status.is_success() {
+                return Err(format_upstream_http_error("resolve_engine", status, &bytes));
+            }
+            let payload = serde_json::from_slice(&bytes)
+                .map_err(|_| "Invalid MicroLab submission receipt.".to_owned())?;
+            admission_receipt(&payload, "resolve_engine")
+        })
+    }
+
     fn enqueue_worker<'a>(
         &'a self,
         access_token: &'a str,
@@ -711,7 +774,7 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
         memory_gb: u32,
         time_limit: &'a str,
         request_id: Uuid,
-    ) -> BoxFuture<'a, Result<u64, String>> {
+    ) -> BoxFuture<'a, Result<u64, SubmissionError>> {
         Box::pin(async move {
             let client = self.microlab_client()?;
             if self.temporary_engine {
@@ -720,29 +783,49 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
             let body = worker_enqueue_body(
                 self.temporary_engine, project_id, name, partition, num_cpus, memory_gb, time_limit, request_id,
             );
-            let resp = client
+            let reply = client
                 .post(QUEUE_URL)
                 .bearer_auth(access_token)
                 .header(header::ACCEPT, "application/json")
                 .json(&body)
                 .send()
-                .await
-                .map_err(|_| "Failed to contact MicroLab queue endpoint.".to_string())?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let err_body = read_bounded_error_body(resp).await;
-                return Err(format_upstream_http_error("enqueue", status, &err_body));
+                .await;
+            let message = match reply {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let bytes = read_bounded_queue_reply(resp).await;
+                    if status.is_success() {
+                        if let Ok(payload) = serde_json::from_slice(&bytes) {
+                            if let Ok(Some(task)) = admission_receipt(&payload, "enqueue") {
+                                return Ok(task);
+                            }
+                        }
+                        "MicroLab returned an incomplete submission receipt.".to_string()
+                    } else {
+                        let error = format_upstream_http_error("enqueue", status, &bytes);
+                        if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+                            return Err(error.into());
+                        }
+                        error
+                    }
+                }
+                Err(error) if error.is_connect() => {
+                    return Err("Could not connect to the MicroLab queue.".to_string().into());
+                }
+                Err(_) => "Lost the response from the MicroLab queue.".to_string(),
+            };
+            if !self.temporary_engine {
+                return Err(message.into());
             }
-            let payload: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|_| "MicroLab enqueue returned invalid JSON.".to_string())?;
-            payload["ids"]
-                .as_array()
-                .and_then(|ids| ids.first())
-                .and_then(serde_json::Value::as_u64)
-                .filter(|&id| id > 0)
-                .ok_or_else(|| "MicroLab enqueue did not return a valid task_id.".to_string())
+            // Only a read is safe after an ambiguous response. Never enqueue
+            // another allocation speculatively, including on an HTTP timeout.
+            if let Ok(Some(task)) = self.resolve_worker(access_token, &body).await {
+                return Ok(task);
+            }
+            Err(SubmissionError {
+                message: format!("Submission {request_id} unconfirmed. Verify Remote Tasks before retrying. {message}"),
+                unresolved: Some(body),
+            })
         })
     }
 
@@ -767,7 +850,7 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
                 .map_err(|_| "Failed to poll MicroLab worker tunnel readiness.".to_string())?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let err_body = read_bounded_error_body(resp).await;
+                let err_body = read_bounded_queue_reply(resp).await;
                 return Err(format_upstream_http_error("connect", status, &err_body));
             }
             let payload: serde_json::Value = resp
@@ -826,7 +909,7 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
                     .send().await.map_err(|_| format!("Could not confirm cancellation of task #{task_id}."))?;
                 if !response.status().is_success() {
                     let status = response.status();
-                    let body = read_bounded_error_body(response).await;
+                    let body = read_bounded_queue_reply(response).await;
                     return Err(format_upstream_http_error("cancel", status, &body));
                 }
                 let reply: serde_json::Value = response.json().await
@@ -1503,7 +1586,7 @@ impl PoolManager {
                 if let Ok(mut guard) = entry.inner.lock() {
                     if let Some(w) = guard.workers.get_mut(slot) {
                         w.status = "failed".to_string();
-                        w.last_error = workspace::redact_and_truncate(Some(err), 256);
+                        w.last_error = workspace::redact_and_truncate(Some(err.message), 256);
                     }
                     guard.touch();
                 }
@@ -2999,6 +3082,18 @@ mod tests {
     }
 
     #[test]
+    fn worker_receipt_requires_one_valid_id_or_an_explicit_empty_lookup() {
+        let reply = |ids| serde_json::json!({"operation":"resolve_engine","ids":ids});
+        assert_eq!(admission_receipt(&reply(vec![7]), "resolve_engine").unwrap(), Some(7));
+        assert_eq!(admission_receipt(&reply(vec![]), "resolve_engine").unwrap(), None);
+        for ids in [vec![0], vec![7,8]] {
+            assert!(admission_receipt(&reply(ids), "resolve_engine").is_err());
+        }
+        assert!(admission_receipt(&reply(vec![7]), "enqueue").is_err());
+        assert!(admission_receipt(&serde_json::json!({"operation":"enqueue","ids":[]}), "enqueue").is_err());
+    }
+
+    #[test]
     fn interactive_worker_enqueue_preserves_uuid_and_has_no_headless_scripts() {
         let id = Uuid::new_v4();
         for (partition, wire_name) in [
@@ -3433,7 +3528,7 @@ mod tests {
             _memory_gb: u32,
             _time_limit: &'a str,
             _request_id: Uuid,
-        ) -> BoxFuture<'a, Result<u64, String>> {
+        ) -> BoxFuture<'a, Result<u64, SubmissionError>> {
             Box::pin(async move {
                 let idx = (self.next_task_id.fetch_add(1, Ordering::SeqCst) - 1000) as usize;
                 let tid = 1001 + idx as u64;

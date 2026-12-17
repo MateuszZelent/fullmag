@@ -889,7 +889,16 @@ impl HybridEngineCoordinator {
     }
 
     pub(super) async fn reconcile_stops(&self, entry: &HybridRunEntry) -> Result<(), String> {
-        let pending = entry
+        let unknown = entry
+            .submissions
+            .lock()
+            .map_err(|_| "Engine state unavailable.")?
+            .iter()
+            .filter_map(|(key, submission)| {
+                Some((*key, submission.id, submission.unresolved.clone()?))
+            })
+            .collect::<Vec<_>>();
+        let mut pending = entry
             .attempts
             .lock()
             .map_err(|_| "Engine state unavailable.")?
@@ -901,6 +910,35 @@ impl HybridEngineCoordinator {
             .1
             .clone();
         let mut errors = Vec::new();
+        // Stopping after a lost reply must never repeat an enqueue. Resolve
+        // the signed original request and cancel only its own queue identity.
+        for (key, request_id, body) in unknown {
+            match self.driver.resolve_worker(&token, &body).await {
+                Ok(found) => {
+                    entry
+                        .submissions
+                        .lock()
+                        .map_err(|_| "Engine state unavailable.")?
+                        .remove(&key);
+                    if let Some(task) = found {
+                        let attempt = Attempt::new(task);
+                        pending.insert(key, attempt.clone());
+                        entry
+                            .attempts
+                            .lock()
+                            .map_err(|_| "Engine state unavailable.")?
+                            .insert(key, attempt);
+                        if let Ok(mut inner) = entry.inner.lock() {
+                            let ids = &mut inner.stages[key.0].worker_task_ids;
+                            if !ids.contains(&task) {
+                                ids.push(task);
+                            }
+                        }
+                    }
+                }
+                Err(reason) => errors.push(format!("submission {request_id}: {reason}")),
+            }
+        }
         for (key, attempt) in pending {
             let stopped =
                 if entry.resolved_stages[key.0].resolved_target == EngineTarget::PcssReserved {
@@ -929,6 +967,80 @@ impl HybridEngineCoordinator {
                 "Stop unconfirmed. Retry cancellation for {}.",
                 errors.join(", ")
             ))
+        }
+    }
+
+    async fn admit_worker(
+        &self,
+        entry: &HybridRunEntry,
+        stage: &ResolvedHybridStage,
+        key: (usize, usize),
+        access_token: &str,
+    ) -> Result<u64, String> {
+        let submission = entry
+            .submissions
+            .lock()
+            .map_err(|_| "Engine state unavailable.")?
+            .entry(key)
+            .or_insert_with(|| EngineSubmission {
+                id: Uuid::new_v4(),
+                unresolved: None,
+            })
+            .clone();
+        if let Some(body) = &submission.unresolved {
+            if let Some(task) = self.driver.resolve_worker(access_token, body).await? {
+                entry
+                    .submissions
+                    .lock()
+                    .map_err(|_| "Engine state unavailable.")?
+                    .remove(&key);
+                return Ok(task);
+            }
+        }
+        if is_run_cancelled(entry) {
+            return Err("Compute cancelled before allocation.".into());
+        }
+        let opts = &entry.policy.pcss_defaults;
+        let name = format!(
+            "pc-{}-{}-{}",
+            sanitize_worker_label(&stage.stage_kind),
+            sanitize_worker_label(&stage.stage_id),
+            key.1
+        );
+        let result = self
+            .driver
+            .enqueue_worker(
+                access_token,
+                entry.project_id.ok_or("Choose a project.")?,
+                &name,
+                opts.partition,
+                opts.num_cpus,
+                opts.memory_gb,
+                &opts.per_compute_time_limit,
+                submission.id,
+            )
+            .await;
+        let mut submissions = entry
+            .submissions
+            .lock()
+            .map_err(|_| "Engine state unavailable.")?;
+        match result {
+            Ok(task) => {
+                submissions.remove(&key);
+                Ok(task)
+            }
+            Err(error) => {
+                if error.unresolved.is_some() {
+                    submissions.insert(
+                        key,
+                        EngineSubmission {
+                            id: submission.id,
+                            unresolved: error.unresolved,
+                        },
+                    );
+                }
+                Err(error.message)
+            }
         }
     }
 
@@ -966,30 +1078,7 @@ impl HybridEngineCoordinator {
                         None,
                         None,
                     );
-                    let opts = &entry.policy.pcss_defaults;
-                    let request_id = *entry
-                        .submissions
-                        .lock()
-                        .map_err(|_| "Engine state unavailable.")?
-                        .entry(key)
-                        .or_insert_with(Uuid::new_v4);
-                    let name = format!(
-                        "pc-{}-{}-{index}",
-                        sanitize_worker_label(&stage.stage_kind),
-                        sanitize_worker_label(&stage.stage_id)
-                    );
-                    self.driver
-                        .enqueue_worker(
-                            access_token,
-                            entry.project_id.ok_or("Choose a project.")?,
-                            &name,
-                            opts.partition,
-                            opts.num_cpus,
-                            opts.memory_gb,
-                            &opts.per_compute_time_limit,
-                            request_id,
-                        )
-                        .await?
+                    self.admit_worker(entry, stage, key, access_token).await?
                 };
                 if let Ok(mut inner) = entry.inner.lock() {
                     let ids = &mut inner.stages[stage.stage_index].worker_task_ids;
@@ -1079,11 +1168,6 @@ impl HybridEngineCoordinator {
                     "{reason} Task #{task} release unconfirmed: {error}"
                 ));
             }
-            entry
-                .submissions
-                .lock()
-                .map_err(|_| "Engine state unavailable.")?
-                .remove(&key);
         }
         entry.attempts.lock().map_err(lock_error)?.remove(&key);
         result

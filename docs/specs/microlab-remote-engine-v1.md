@@ -57,6 +57,15 @@ Każdy proces obliczeniowy uruchamia się z `--headless` i kończy po wykonaniu
 skryptu. Zwykła sesja Remote z przestrzenią `project`, WebUI na PCSS oraz
 jednorazowy skrypt w trybie `headless` zachowują własne reguły.
 
+Gdy odpowiedź na zgłoszenie przydziału zaginie, Fullmag pyta MicroLab
+o potwierdzenie przez `resolve_engine` z pierwotnym zgłoszeniem.
+Do wyjaśnienia stanu przydziału na żądanie kolejne Compute w tej sesji
+pozostaje zablokowane. **Resume** najpierw sprawdza poprzedni UUID
+i używa znalezionego zadania. Tylko gdy MicroLab nie odnalazł zgłoszenia,
+może je powtórzyć z tym samym UUID. **Stop** jedynie sprawdza stan
+i anuluje odnalezione zadanie. Gdy nie da się potwierdzić zatrzymania,
+użytkownik widzi **Retry stop**.
+
 ### Granice obsługi Hybrid
 
 Serwer zamraża zapisaną scenę i eksportuje ją do kanonicznego skryptu.

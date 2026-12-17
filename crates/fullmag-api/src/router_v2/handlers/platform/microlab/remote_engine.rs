@@ -44,7 +44,7 @@ use super::{
         resolve_staged_files, sanitize_worker_label, sha256_hex, write_confined_output_atomic,
         FailurePolicy, PoolControlDriver, PoolFsPolicy, PoolInputFile, PoolOutputFile,
         PoolTimingConfig, RequestedDevice, ReqwestPoolControlDriver, ResolvedStagedFile,
-        ShardExecError, WorkerGrant, MAX_SCRIPT_BYTES,
+        ShardExecError, SubmissionError, WorkerGrant, MAX_SCRIPT_BYTES,
     },
     queue::Partition,
     session_handle, unix_time_ms, workspace, MicroLabSessions,
@@ -1200,12 +1200,18 @@ struct ResolvedStageShard {
     input_files: Vec<ResolvedStagedFile>,
 }
 
+#[derive(Clone)]
+struct EngineSubmission {
+    id: Uuid,
+    unresolved: Option<serde_json::Value>,
+}
+
 struct HybridRunEntry {
     policy: RemoteEnginePolicy,
     canonical_study: bool,
     study_identity: Option<(String, u64)>,
     attempts: Mutex<HashMap<(usize, usize), execution::Attempt>>,
-    submissions: Mutex<HashMap<(usize, usize), Uuid>>,
+    submissions: Mutex<HashMap<(usize, usize), EngineSubmission>>,
     completed_shards: Mutex<HashMap<(usize, usize), StageExecOutcome>>,
     owner_id: i64,
     username: String,
@@ -1657,7 +1663,7 @@ impl HybridEngineCoordinator {
                 ApiError::with_status_and_code(
                     StatusCode::BAD_GATEWAY,
                     "remote_engine_enqueue_failed",
-                    workspace::redact_and_truncate(Some(err), 384)
+                    workspace::redact_and_truncate(Some(err.message), 384)
                         .unwrap_or_else(|| "Failed to reserve PCSS worker.".to_string()),
                 )
             })?;
@@ -2465,7 +2471,14 @@ impl HybridEngineCoordinator {
                 }
                 Err(err_msg) => {
                     let needs_recovery =
-                        entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true);
+                        entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true)
+                            || entry
+                                .submissions
+                                .lock()
+                                .map(|submissions| {
+                                    submissions.values().any(|s| s.unresolved.is_some())
+                                })
+                                .unwrap_or(true);
                     let cancelled = if let Ok(mut guard) = entry.inner.lock() {
                         if !guard.cancel_requested {
                             guard.status = HybridRunStatus::Failed;
@@ -3035,6 +3048,7 @@ mod tests {
 
     struct FakeDriver {
         next_task_id: AtomicU64,
+        lose_submission: std::sync::atomic::AtomicBool,
         lose_release: std::sync::atomic::AtomicBool,
         cancelled_tasks: Mutex<Vec<u64>>,
         worker_url: String,
@@ -3046,6 +3060,7 @@ mod tests {
         fn new(worker_url: String) -> Self {
             Self {
                 next_task_id: AtomicU64::new(700),
+                lose_submission: std::sync::atomic::AtomicBool::new(false),
                 lose_release: std::sync::atomic::AtomicBool::new(false),
                 cancelled_tasks: Mutex::new(Vec::new()),
                 worker_url,
@@ -3066,9 +3081,25 @@ mod tests {
             _memory_gb: u32,
             _time_limit: &'a str,
             _request_id: Uuid,
-        ) -> super::super::BoxFuture<'a, Result<u64, String>> {
+        ) -> super::super::BoxFuture<'a, Result<u64, SubmissionError>> {
             let id = self.next_task_id.fetch_add(1, Ordering::SeqCst);
+            if self.lose_submission.swap(false, Ordering::SeqCst) {
+                return Box::pin(async move {
+                    Err(SubmissionError {
+                        message: "Admission response lost".into(),
+                        unresolved: Some(serde_json::json!({"recovered":id})),
+                    })
+                });
+            }
             Box::pin(async move { Ok(id) })
+        }
+
+        fn resolve_worker<'a>(
+            &'a self,
+            _: &'a str,
+            body: &'a serde_json::Value,
+        ) -> super::super::BoxFuture<'a, Result<Option<u64>, String>> {
+            Box::pin(async move { Ok(body["recovered"].as_u64()) })
         }
 
         fn connect_worker<'a>(
@@ -3637,5 +3668,68 @@ mod tests {
             .unwrap();
         assert_eq!(rel_resp.status(), StatusCode::OK);
         assert!(driver.cancelled_tasks.lock().unwrap().contains(&700));
+
+        // A dropped enqueue response must not strand the task or allow a
+        // duplicate allocation. Resume recovers it. Stop performs reads only.
+        for (task, action, expected) in [
+            (702u64, "resume_from_failed_stage", "completed"),
+            (703, "cancel", "cancelled"),
+        ] {
+            driver.lose_submission.store(true, Ordering::SeqCst);
+            let request = Request::post("/runs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(super::super::SESSION_HEADER, &login.session_handle)
+                .body(Body::from(serde_json::json!({
+                    "name":"lost reply", "project_id":9,
+                    "stages":[{"stage_id":"lost","label":"A","stage_kind":"eigenmodes","script_source":"import fullmag as fm\n# eigen"}]
+                }).to_string())).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let created: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap())
+                    .unwrap();
+            let id = created["run_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{created}"));
+            let headers = |req: axum::http::request::Builder| {
+                req.header(super::super::SESSION_HEADER, &login.session_handle)
+            };
+            let mut controlled = false;
+            let mut last = serde_json::Value::Null;
+            for _ in 0..200 {
+                let read = headers(Request::get(format!("/runs/{id}")))
+                    .body(Body::empty())
+                    .unwrap();
+                let reply = app.clone().oneshot(read).await.unwrap();
+                last = serde_json::from_slice(&to_bytes(reply.into_body(), 32_768).await.unwrap())
+                    .unwrap();
+                if last["status"] == expected {
+                    break;
+                }
+                if last["status"] == "failed" && !controlled {
+                    assert_eq!(last["recovery"], "resume_or_stop", "{last}");
+                    let call = headers(Request::post(format!("/runs/{id}/control")))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::json!({"action":action}).to_string()))
+                        .unwrap();
+                    assert!(app
+                        .clone()
+                        .oneshot(call)
+                        .await
+                        .unwrap()
+                        .status()
+                        .is_success());
+                    controlled = true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(controlled);
+            assert_eq!(last["status"], expected, "{last}");
+            assert_eq!(
+                last["stages"][0]["worker_task_ids"],
+                serde_json::json!([task])
+            );
+            assert_eq!(driver.next_task_id.load(Ordering::SeqCst), task + 1);
+            assert!(driver.cancelled_tasks.lock().unwrap().contains(&task));
+        }
     }
 }
