@@ -1043,7 +1043,9 @@ impl Supervisor {
         url: &str,
         bootstrap: Option<WindowBridgeSessionBootstrap>,
     ) -> Result<(), String> {
-        let mut parsed: url::Url = url.parse().map_err(|error| format!("invalid URL: {error}"))?;
+        let mut parsed: url::Url = url
+            .parse()
+            .map_err(|error| format!("invalid URL: {error}"))?;
         // Serve the directory index directly so any redirect cannot drop the API pin.
         if parsed.path() == "/workspace" {
             parsed.set_path("/workspace/");
@@ -1065,23 +1067,21 @@ impl Supervisor {
             let cookie_str = bootstrap
                 .to_static_set_cookie_string()
                 .map_err(|error| format!("window bridge static cookie invalid: {error:#}"))?;
-            let cookie = tauri::webview::Cookie::parse(cookie_str).map_err(|error| {
-                format!("failed to parse window bridge static cookie: {error}")
-            })?;
+            let cookie = tauri::webview::Cookie::parse(cookie_str)
+                .map_err(|error| format!("failed to parse window bridge static cookie: {error}"))?;
             let blank_url: url::Url = "about:blank"
                 .parse()
                 .map_err(|error| format!("invalid about:blank URL: {error}"))?;
             self.app
                 .state::<LocalWindowBridgeRegistry>()
                 .register(label.clone(), bootstrap);
-            let build_res = crate::desktop_window::configure(
+            let build_res = crate::desktop_window::build(
                 WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(blank_url))
                     .on_navigation(navigation)
                     .title(format!("Fullmag - {}", self.shared.script.name)),
                 &self.app,
-                true,
+                Some(&label),
             )
-            .build()
             .map_err(|error| error.to_string())
             .and_then(|window| {
                 if let Err(error) = window.set_cookie(cookie) {
@@ -1097,21 +1097,18 @@ impl Supervisor {
             match build_res {
                 Ok(window) => window,
                 Err(error) => {
-                    self.app
-                        .state::<LocalWindowBridgeRegistry>()
-                        .remove(&label);
+                    self.app.state::<LocalWindowBridgeRegistry>().remove(&label);
                     return Err(error);
                 }
             }
         } else {
-            crate::desktop_window::configure(
+            crate::desktop_window::build(
                 WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
                     .on_navigation(navigation)
                     .title(format!("Fullmag - {}", self.shared.script.name)),
                 &self.app,
-                true,
+                Some(&label),
             )
-            .build()
             .map_err(|error| error.to_string())?
         };
         let shared = self.shared.clone();

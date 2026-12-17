@@ -1,4 +1,5 @@
 """Launch the extracted Tauri app under Xvfb and close its window normally."""
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -12,21 +13,103 @@ import time
 import urllib.request
 
 import psutil
-from Xlib import X, Xatom, display, error
-from Xlib.protocol import event
+from Xlib import X, display, error
+from Xlib.ext import xtest
+
+
+def x_values(connection, window, name):
+    prop = window.get_full_property(connection.intern_atom(name), X.AnyPropertyType)
+    return list(prop.value) if prop else []
+
+
+@contextmanager
+def work_area(connection, env):
+    """Run only on the fresh Xvfb display created by the release workflow."""
+    root = connection.screen().root
+    if x_values(connection, root, "_NET_SUPPORTING_WM_CHECK") or root.query_tree().children:
+        raise RuntimeError("The desktop smoke test requires an empty Xvfb display")
+    with subprocess.Popen(["fluxbox", "-no-slit"], env=env, cwd=env["HOME"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as wm:
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and wm.poll() is None:
+                area = x_values(connection, root, "_NET_WORKAREA")[:4]
+                if len(area) == 4 and 0 < area[3] < root.get_geometry().height:
+                    yield area
+                    return
+                time.sleep(0.1)
+            raise RuntimeError("The test desktop did not reserve space for its taskbar")
+        finally:
+            if wm.poll() is None:
+                wm.terminate()
+                try:
+                    wm.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    wm.kill()
 
 
 def main_window(connection, pid):
-    pid_atom = connection.intern_atom("_NET_WM_PID")
-    for window in connection.screen().root.query_tree().children:
+    root = connection.screen().root
+    for xid in x_values(connection, root, "_NET_CLIENT_LIST"):
         try:
-            owner = window.get_full_property(pid_atom, Xatom.CARDINAL)
-            if (owner and owner.value[0] == pid and window.get_wm_name() == "Fullmag"
+            window = connection.create_resource_object("window", xid)
+            if (x_values(connection, window, "_NET_WM_PID") == [pid] and window.get_wm_name() == "Fullmag"
                     and window.get_attributes().map_state == X.IsViewable):
                 return window
         except error.BadWindow:
             continue
     return None
+
+
+def check_frame(connection, window, area):
+    root = connection.screen().root
+    deadline = time.monotonic() + 12
+    while True:
+        hints = x_values(connection, window, "_MOTIF_WM_HINTS")
+        states = {connection.get_atom_name(key) for key in x_values(connection, window, "_NET_WM_STATE")}
+        pos = root.translate_coords(window, 0, 0)
+        size = window.get_geometry()
+        rect = [pos.x, pos.y, size.width, size.height]
+        if (len(hints) >= 3 and hints[0] & 2 and hints[2] == 0 and rect == area
+                and {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"} <= states
+                and "_NET_WM_STATE_FULLSCREEN" not in states):
+            print(f"Verified the borderless maximized window covers exactly the work area {area}")
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Expected a maximized client in {area}, got {rect}, hints={hints}, states={states}")
+        time.sleep(0.2)
+
+
+def close_with_title_bar(connection, window, ui, area):
+    # This is the test's own initially empty, 1x Xvfb screen. GTK may map
+    # a borderless window before WebKit has mounted the title bar.
+    root = connection.screen().root
+    left, top, width, _ = area
+    clicks = 0
+    deadline = time.monotonic() + 40
+    while ui.poll() is None and time.monotonic() < deadline:
+        if main_window(connection, ui.pid) != window:
+            break
+        hints = x_values(connection, window, "_MOTIF_WM_HINTS")
+        if len(hints) < 3 or not (hints[0] & 2) or hints[2] != 0:
+            raise RuntimeError("The system title bar replaced the custom controls")
+        if x_values(connection, root, "_NET_ACTIVE_WINDOW") == [window.id]:
+            # The close button is the last 36px control, inside a 23px inset.
+            xtest.fake_input(connection, X.MotionNotify, x=left + width - 41, y=top + 21)
+            connection.sync()
+            pointer = window.query_pointer()
+            if pointer.win_x != width - 41 or pointer.win_y != 21:
+                raise RuntimeError("The maximized client moved before the close action")
+            xtest.fake_input(connection, X.ButtonPress, 1)
+            xtest.fake_input(connection, X.ButtonRelease, 1)
+            connection.sync()
+            clicks += 1
+        try:
+            ui.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    if clicks == 0 or ui.wait(timeout=10) != 0:
+        raise RuntimeError("Tauri did not exit normally through the title bar")
 
 
 def check_api(root, api):
@@ -143,65 +226,51 @@ def check_external_ui(root: Path, home: str, env: dict) -> None:
 def smoke(root: Path) -> None:
     root = root.resolve(strict=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FULLMAG_", "PYTHON"))}
-    connection = display.Display()
-    with tempfile.TemporaryDirectory(prefix="fm-desktop-") as home:
+    with tempfile.TemporaryDirectory(prefix="fm-desktop-") as home, closing(display.Display()) as connection:
         env.update(HOME=home, XDG_DATA_HOME=home + "/data", XDG_CACHE_HOME=home + "/cache",
                    XDG_CONFIG_HOME=home + "/config",
-                   GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1")
-        ui = subprocess.Popen([root / "bin/fullmag-ui"], env=env, cwd=home)
-        api = None
-        try:
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if ui.poll() is not None:
-                    raise RuntimeError(f"Tauri exited before startup with status {ui.returncode}")
-                children = psutil.Process(ui.pid).children()
-                for child in children:
-                    try:
-                        if child.exe() == str(root / "bin/fullmag-api"):
-                            api = child
-                    except psutil.NoSuchProcess:
-                        continue
-                window = main_window(connection, ui.pid)
-                if window and api:
-                    break
-                time.sleep(0.25)
-            else:
-                raise RuntimeError("Missing Tauri window or packaged API")
-            check_api(root, api)
-            # GTK removes the system decorations only after the actual Control Room
-            # renderer attaches its window controls. Xvfb has no window manager.
-            motif = connection.intern_atom("_MOTIF_WM_HINTS")
-            deadline = time.monotonic() + 40
-            while time.monotonic() < deadline:
-                hints = window.get_full_property(motif, X.AnyPropertyType)
-                if hints and len(hints.value) >= 3 and hints.value[0] & 2 and hints.value[2] == 0:
-                    break
-                time.sleep(0.25)
-            else:
-                raise RuntimeError("The packaged workspace did not attach its desktop window controls")
-            print("Verified the packaged renderer attached the custom desktop frame")
-            window.send_event(event.ClientMessage(
-                window=window, client_type=connection.intern_atom("WM_PROTOCOLS"),
-                data=(32, [connection.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]),
-            ))
-            connection.sync()
-            if ui.wait(timeout=20) != 0:
-                raise RuntimeError("Tauri did not close normally")
-            try:
-                api.wait(timeout=5)
-            except psutil.TimeoutExpired as exc:
-                raise RuntimeError("Closing the Tauri window left fullmag-api running") from exc
-            print("Verified the Tauri window, packaged workspace, FDM capabilities and API shutdown")
-        finally:
-            connection.close()
-            if ui.poll() is None:
-                ui.kill()
-                ui.wait(timeout=5)
-            if api and api.is_running():
-                api.kill()
-                api.wait(timeout=5)
+                   GDK_BACKEND="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", LIBGL_ALWAYS_SOFTWARE="1")
+        with work_area(connection, env) as area:
+            check_owned_ui(root, home, env, connection, area)
         check_external_ui(root, home, env)
+
+
+def check_owned_ui(root, home, env, connection, area):
+    ui = subprocess.Popen([root / "bin/fullmag-ui"], env=env, cwd=home)
+    api = None
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if ui.poll() is not None:
+                raise RuntimeError(f"Tauri exited before startup with status {ui.returncode}")
+            children = psutil.Process(ui.pid).children()
+            for child in children:
+                try:
+                    if child.exe() == str(root / "bin/fullmag-api"):
+                        api = child
+                except psutil.NoSuchProcess:
+                    continue
+            window = main_window(connection, ui.pid)
+            if window and api:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Missing Tauri window or packaged API")
+        check_api(root, api)
+        check_frame(connection, window, area)
+        close_with_title_bar(connection, window, ui, area)
+        try:
+            api.wait(timeout=5)
+        except psutil.TimeoutExpired as exc:
+            raise RuntimeError("Closing the Tauri window left fullmag-api running") from exc
+        print("Verified the Tauri window, packaged workspace, FDM capabilities and API shutdown")
+    finally:
+        if ui.poll() is None:
+            ui.kill()
+            ui.wait(timeout=5)
+        if api and api.is_running():
+            api.kill()
+            api.wait(timeout=5)
 
 
 if __name__ == "__main__":

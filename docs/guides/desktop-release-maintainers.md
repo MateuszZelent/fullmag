@@ -45,7 +45,9 @@ i wypakuj go do osobnego katalogu. W każdym jest plik `release-manifest.json`.
 Runner kompiluje kod CUDA bez karty. Sprawdza pliki rozpakowanego archiwum,
 uruchamia CLI i API oraz krótki przykład na CPU. Dla obu profili z CUDA wykonuje też
 test siatki Gmsh i obliczenie FEM na CPU. W Linuksie otwiera okno Tauri
-pod Xvfb. Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
+pod Xvfb z menedżerem okien Fluxbox. Sprawdza wymiary okna względem obszaru
+nad paskiem zadań i zamyka aplikację przyciskiem w pasku kart.
+Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
 z kompatybilną kartą i sterownikiem NVIDIA dla każdego systemu.
 
 Uruchom testy z checkoutu tego samego commita, z którego powstała paczka.

@@ -115,6 +115,7 @@ fn main() {
             let owned_ui = sidecar.as_ref().map(|_| parsed_url.clone());
             if let Some(ui) = &owned_ui {
                 app.manage(desktop_updates::Updates::default());
+                app.manage(desktop_window::Frames::default());
                 app.add_capability(desktop_acl::workspace_capability(ui))?;
                 app.add_capability(desktop_window::capability("main", ui))?;
             }
@@ -134,14 +135,13 @@ fn main() {
             } else {
                 parsed_url.clone()
             };
-            let window = desktop_window::configure(
+            let window = desktop_window::build(
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
                     .on_navigation(navigation)
                     .title("Fullmag"),
                 app.handle(),
-                sidecar.is_some(),
-            )
-            .build()?;
+                sidecar.as_ref().map(|_| "main"),
+            )?;
             if let Some(bootstrap) = window_bridge_bootstrap {
                 let cookie_str = bootstrap
                     .to_static_set_cookie_string()

@@ -165,6 +165,7 @@ jobs:
             librsvg2-dev \
             patchelf \
             dbus-x11 \
+            fluxbox \
             python3-psutil \
             python3-xlib \
             xauth \

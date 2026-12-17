@@ -21,6 +21,7 @@ sha2 = "0.10"
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-shell.workspace = true
+tokio.workspace = true
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

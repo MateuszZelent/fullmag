@@ -83,8 +83,10 @@ Aktywna karta zdalnego backendu (`remote`) nie renderuje pośredniego paska info
 ### Pasek okna w aplikacji desktopowej
 
 Główne okno Tauri z własnym API i okna uruchomionych skryptów otwierają się
-zmaksymalizowane w obszarze roboczym systemu. Po podłączeniu kontrolek w pasku
-kart aplikacja wyłącza systemową ramkę. Pusty obszar służy do przeciągania.
+zmaksymalizowane w obszarze roboczym systemu. Aplikacja wyłącza ramkę systemową
+przed pierwszą maksymalizacją. Jeśli interfejs nie zgłosi gotowości przycisków
+w ciągu 15 sekund, system przywraca ramkę dla tego okna. Pusty obszar w pasku
+kart służy do przeciągania.
 Podwójne kliknięcie zmienia rozmiar okna. Minimalizacja, przywracanie,
 maksymalizacja i zamknięcie dotyczą wyłącznie okna wywołującego. Zamknięcie
 zachowuje potwierdzenie zatrzymania skryptu. Tryb pracy Alt+Shift+F pozostaje
