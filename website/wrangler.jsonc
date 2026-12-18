@@ -1,0 +1,14 @@
+{
+  "name": "fullmag-website",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-18",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "404-page",
+  },
+  "vars": {
+    "DOCS_REDIRECT_STATUS": "302",
+  },
+}

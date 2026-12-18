@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Package the public website from versioned FullMag sources."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+from pathlib import Path
+
+
+WEBSITE = Path(__file__).resolve().parent
+ROOT = WEBSITE.parent
+CURRENT_DOCS = "https://fullmag.mzelent.pl"
+FUTURE_DOCS = "https://docs.fullmag.mzelent.pl"
+DOCS = ROOT / "public_docs/site"
+UI = DOCS / "_static/images/ui"
+FONTS = ROOT / "apps/control-room/public/fonts"
+ASSETS = {
+    "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
+    "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
+    "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
+    "workspace.png": UI / "control-room-workspace-overview.png",
+    "fem-mesh.png": UI / "viewport-3d-fem-mesh-airbox.png",
+    "eigenmode.png": UI / "viewport-3d-eigenmode-spatial-profile.png",
+    "dispersion.png": UI / "charts-dispersion-and-fmr-spectrum.png",
+    "hysteresis.png": UI / "charts-hysteresis-loop-playback.png",
+}
+
+
+def build(output: Path, docs_base: str) -> None:
+    if docs_base not in (CURRENT_DOCS, FUTURE_DOCS):
+        raise ValueError(f"Unsupported FullMag documentation origin: {docs_base}")
+    if output.exists() and any(output.iterdir()):
+        raise ValueError(f"Output directory must be empty: {output}")
+    output.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    for page in output.glob("*.html"):
+        html = page.read_text(encoding="utf-8")
+        page.write_text(html.replace("@@DOCS_BASE@@", docs_base), encoding="utf-8")
+    assets = output / "assets"
+    assets.mkdir()
+    for name, source in ASSETS.items():
+        shutil.copyfile(source, assets / name)
+    acknowledgements = (DOCS / "acknowledgements/index.md").read_text(encoding="utf-8")
+    emblem = re.search(r'<svg viewBox="0 0 54 36".*?</svg>', acknowledgements, re.DOTALL)
+    if emblem is None:
+        raise ValueError("European Union emblem missing from canonical acknowledgements")
+    (assets / "eu-emblem.svg").write_text(emblem.group(), encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=WEBSITE / "dist")
+    parser.add_argument("--docs-base", choices=[CURRENT_DOCS, FUTURE_DOCS], default=CURRENT_DOCS)
+    args = parser.parse_args()
+    build(args.output, args.docs_base)
+
+
+if __name__ == "__main__":
+    main()
