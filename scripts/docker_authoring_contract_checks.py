@@ -51,6 +51,7 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
     if woodpile:
+        paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
         paths.extend((selected / 'tests/fem_woodpile_validation').glob('*.py'))
     if bdmm:
         paths.extend(selected / 'examples' / 'validation' / name for name in (

@@ -26,7 +26,7 @@ const result = {
   public_url: env.CONTROL_ROOM_PUBLIC_URL, probe_url: env.CONTROL_ROOM_URL,
   playwright_version: createRequire(import.meta.url)("playwright/package.json").version,
   source_sha256_before: await hashes(),
-  object_id: objectId, errors: [], violations: [], images_sha256: {}, images_jpeg: {},
+  object_id: objectId, errors: [], violations: [], images_sha256: {}, images_jpeg: {}, themes: {},
 };
 const timeout = Number(env.CONTROL_ROOM_BROWSER_QA_TIMEOUT_MS);
 const deadline = Date.now() + timeout - 15_000;
@@ -107,6 +107,8 @@ async function canvas() {
 }
 
 async function capture(stage) {
+  result.themes[stage] = await page.evaluate(() => document.documentElement.dataset.theme);
+  assert.equal(result.themes[stage], stage === "reopened" ? "light" : "dark");
   const jpg = await page.screenshot({ type: "jpeg", quality: 62, animations: "disabled", timeout: budget() });
   assert(jpg.length < 350_000);
   result.images_sha256[stage] = sha(jpg);
@@ -140,6 +142,7 @@ async function run() {
     if (result.errors.length < 8) result.errors.push(String(e.message).slice(0, 256));
   });
   await page.addInitScript(() => {
+    if (!localStorage.getItem("fullmag.control-room.theme")) localStorage.setItem("fullmag.control-room.theme", "dark");
     window.__FULLMAG_CONFIG__ = { ...window.__FULLMAG_CONFIG__, enableAuditHooks: true };
   });
   phase = "waiting session";
@@ -189,10 +192,19 @@ async function run() {
   await page.mouse.move(center.x, center.y);
   await panel.getByRole("status").filter({ hasText: hit }).first().waitFor();
   await page.mouse.click(center.x, center.y);
-  await fields.getByLabel("Crossing ID").waitFor();
+  await fields.getByLabel("Crossing ID", { exact: true }).waitFor();
   assert.equal(await crossing.inputValue(), hit);
-  assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
+  assert.equal(await fields.getByLabel("Crossing ID", { exact: true }).inputValue(), hit);
   result.selection = { hit_id: hit, method: "canvas-pointer" };
+  phase = "invalid size preserves published mesh";
+  const size = fields.getByLabel("Max size (nm)", { exact: true });
+  await size.fill("0");
+  await size.press("Tab");
+  await fields.getByRole("status").filter({ hasText: "requires a positive size" }).waitFor();
+  assert.equal(digest(await get(domain + "/manifest")), digest(baseline));
+  assert.deepEqual(await local(), []);
+  result.retained_after_invalid_input = true;
+  phase = "edit central rule";
   for (const [label, value] of [["Max size", "2"], ["Transition", "10"], ["Radius", "20"]]) {
     const input = fields.getByLabel(label + " (nm)", { exact: true });
     await input.fill(value);
@@ -246,7 +258,7 @@ async function run() {
   const [refused] = await Promise.all([page.waitForResponse(put), apply.click()]);
   assert.equal(refused.status(), 409);
   await button(inspector, "Keep draft").waitFor();
-  assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
+  assert.equal(await fields.getByLabel("Crossing ID", { exact: true }).inputValue(), hit);
   await button(inspector, "Keep draft").click();
   phase = "lost policy acknowledgement";
   await Promise.all([
@@ -340,11 +352,12 @@ async function run() {
   phase = "portable project reopen";
   result.project = await reopenProject(saved);
   phase = "reopen";
+  await page.evaluate(() => localStorage.setItem("fullmag.control-room.theme", "light"));
   await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
   await openMesh();
   await tab("Refinement & Fields");
   await list.first().waitFor();
-  assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
+  assert.equal(await fields.getByLabel("Crossing ID", { exact: true }).inputValue(), hit);
   assert.deepEqual(await local(), saved);
   assert.equal(buildRequests, 2);
   result.session_after = await fixture();

@@ -3138,6 +3138,9 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
             or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
         raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
+    if (payload.get("themes") != {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light"}
+            or payload.get("retained_after_invalid_input") is not True):
+        raise BuildControlError("Woodpile theme or invalid draft recovery evidence is incomplete")
     project = payload.get("project")
     if (not isinstance(project, dict) or project.get("reopened") is not True
             or not isinstance(project.get("project_id"), str) or not project["project_id"].strip()
