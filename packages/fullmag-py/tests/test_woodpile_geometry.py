@@ -34,6 +34,12 @@ def _volume(spec):
 
 
 class WoodpileGeometryTests(unittest.TestCase):
+    def test_entire_crossing_must_fit_the_straight_span(self):
+        with self.assertRaisesRegex(ValueError, "straight spans"):
+            WoodpileSpec(length=242e-9)
+        self.assertEqual(len(WoodpileSpec(length=270e-9).crossings()), 9)
+        self.assertEqual(WoodpileSpec(length=242e-9, axis_spacing=22e-9).contact_state, "gap")
+
     def test_roundtrip_stable_identity_and_exact_bounds(self):
         spec = WoodpileSpec()
         self.assertEqual(WoodpileSpec.from_mapping(spec.to_dict()), spec)

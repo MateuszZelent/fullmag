@@ -260,7 +260,11 @@ Poniższe parametry są danymi geometrycznymi. Długości są skończone w SI,
 indeksy i liczności są całkowite. Pominięte pola otrzymują domyślne
 wartości modelu kontrolnego. Obowiązuje limit 2500 prętów zgodny z `MAX_ARRAY_INSTANCES_FEM_OCC`.
 Przy co najmniej trzech warstwach odstęp osi musi przekraczać półwysokość.
-Skrajne skrzyżowanie musi mieścić się na prostym odcinku obu prętów.
+Cały kwadrat skrajnego skrzyżowania musi mieścić się na prostym odcinku obu prętów.
+Do maksymalnego przesunięcia osi pręta dodajemy połowę szerokości przekroju
+w płaszczyźnie środkowej. Suma nie może przekraczać połowy długości pręta
+pomniejszonej o promień poziomy. Inaczej zaokrąglone końce odcinają narożniki,
+a wzór na pole kwadratu i wybór jego obrzeża tracą ważność.
 Naruszenie dziedziny zgłasza `ValueError`.
 
 | Pole | Typ | Domyślnie | SI | Walidacja | Znaczenie | Zakres | Pole geometrii |

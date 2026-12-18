@@ -21,6 +21,20 @@ def plan(*fields, **policy):
 
 
 class LocalRules(unittest.TestCase):
+    def test_resolved_measurement_support_includes_size_dependent_defaults(self):
+        for target, key in ((dict(kind="point", center=[0.]*3), "radius"),
+                            (dict(kind="surface", center=[0.]*3, radius=5e-9, axis=[0.,0.,1.]), "thickness"),
+                            (dict(kind="pair", other_id="right"), "thickness")):
+            for h in (1e-9, 2e-9):
+                fields = _build_field_stack([Box(size=(20e-9,)*3, name=name) for name in ("left", "right")],
+                    default_hmax=5e-9, per_geometry=[{"geometry": "left", "size_fields": [
+                        rule(target=target, hmax=h)]}])
+                local, = [f for f in fields if f.get("rule_id")]
+                self.assertEqual(local["resolved_target"].get(key), h)
+                self.assertNotIn(key, target)
+                if target["kind"] == "pair":
+                    self.assertNotIn("thickness", local["params"]["Shape"])
+
     def _runtime_options(self, *fields, **options):
         from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
         return _mesh_options_from_runtime_metadata(

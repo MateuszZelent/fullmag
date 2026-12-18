@@ -83,7 +83,7 @@ class WoodpileSpec:
             raise ValueError("woodpile only supports intersections of adjacent layers")
         offset = abs(self.stagger) if self.layers > 2 else 0.0
         reach = (self.rods_per_layer - 1) * self.pitch / 2 + offset
-        if self.layers > 1 and reach > self.straight_half_length:
+        if self.layers > 1 and reach + self._crossing_width() / 2 > self.straight_half_length:
             raise ValueError("woodpile crossings must lie on the straight spans of both rods")
         minimum_radius = min(self.radius, self.half_height) ** 2 / max(self.radius, self.half_height)
         if not 0 <= self.shell_thickness < minimum_radius:

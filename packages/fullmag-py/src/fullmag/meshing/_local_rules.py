@@ -257,7 +257,14 @@ def resolve_local_rules(entries, geometries, default_hmax, regions=()):
                     shape["axis"] = (axis / np.linalg.norm(axis)).tolist()
                 if shape["kind"] in ("box", "rim"):
                     shape["rotation"] = r.tolist()
-                meta.update(resolved_target=shape, restriction=restriction)
+                # Store the actual measurement window. Keep implicit pair thickness
+                # out of the generator input, where an explicit band opts into gaps.
+                resolved = dict(shape)
+                if shape["kind"] == "point":
+                    resolved.setdefault("radius", h)
+                if shape["kind"] in {"surface", "pair"}:
+                    resolved.setdefault("thickness", h)
+                meta.update(resolved_target=resolved, restriction=restriction)
                 transition = float(rule["transition"])
                 if shape["kind"] == "box" and np.array_equal(r, np.eye(3)) and not transition and not restriction:
                     params = {"VIn": h, "VOut": NEUTRAL}
