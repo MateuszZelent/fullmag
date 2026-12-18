@@ -23,6 +23,8 @@ export async function putArtifactFile(
   const expectContinue = size > 1024 * 1024;
   const upload = request(url, {
     method: "PUT",
+    // Never reuse a pooled keep-alive socket that may still be bound to a detached slot bridge.
+    agent: false,
     headers: {
       ...headers,
       "Accept-Encoding": "identity",

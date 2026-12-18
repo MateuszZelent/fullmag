@@ -695,9 +695,9 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       dockerExec: async (args: string[]) => {
         dockerNetCalls.push(args);
         if (args[0] === "network" && args[1] === "connect") {
-          attachedInDocker.add(`${args[3]}@${args[2]}`);
+          attachedInDocker.add(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "disconnect") {
-          attachedInDocker.delete(`${args[3]}@${args[2]}`);
+          attachedInDocker.delete(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "inspect") {
           const netName = args[2];
           const containers: Record<string, { Name: string }> = {};
@@ -1466,6 +1466,170 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches runner containers with --gw-priority -1 to prevent default gateway hijacking and falls back on legacy Docker CLI", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-net-gwprio-"));
+    try {
+      const modernCalls: string[][] = [];
+      const modern = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "modern.json"),
+        dockerExec: async (args: string[]) => {
+          modernCalls.push(args);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const res = await modern.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-1_default",
+        "att_gw_1",
+      );
+      assert.equal(res.connectedNow, true);
+      assert.deepEqual(modernCalls, [
+        [
+          "network",
+          "connect",
+          "--gw-priority",
+          "-1",
+          "fullmag-worktree-valid-slot-1_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+      ]);
+
+      const legacyCalls: string[][] = [];
+      const legacy = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "legacy.json"),
+        dockerExec: async (args: string[]) => {
+          legacyCalls.push(args);
+          if (args.includes("--gw-priority")) {
+            return { exitCode: 125, stdout: "", stderr: "unknown flag: --gw-priority" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const legacyRes = await legacy.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-2_default",
+        "att_gw_2",
+      );
+      assert.equal(legacyRes.connectedNow, true);
+      assert.deepEqual(legacyCalls, [
+        [
+          "network",
+          "connect",
+          "--gw-priority",
+          "-1",
+          "fullmag-worktree-valid-slot-2_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+        [
+          "network",
+          "connect",
+          "fullmag-worktree-valid-slot-2_default",
+          "fullmagvalid-remote-runner-runner-ui-1",
+        ],
+      ]);
+
+      const oldDaemonCalls: string[][] = [];
+      const oldDaemon = new RefcountedNetworkRegistry({
+        stateFile: path.join(dir, "old-daemon.json"),
+        dockerExec: async (args: string[]) => {
+          oldDaemonCalls.push(args);
+          if (args.includes("--gw-priority")) {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr: '"--gw-priority" requires API version 1.48, but the Docker daemon API version is 1.47',
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const oldDaemonRes = await oldDaemon.attach(
+        "fullmagvalid-remote-runner-runner-ui-1",
+        "fullmag-worktree-valid-slot-3_default",
+        "att_gw_3",
+      );
+      assert.equal(oldDaemonRes.connectedNow, true);
+      assert.equal(oldDaemonCalls.length, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries transient post-attempt frontend readiness blips in releaseSlot without evicting healthy slots, but evicts dirty worktrees immediately", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-release-retry-"));
+    const mainRepo = path.join(dir, "fullmag");
+    const sha = "a".repeat(40);
+    let releasePhase = false;
+    let releaseProbes = 0;
+    let dirtyMode = false;
+    let mismatchMode = false;
+
+    const pool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: dir,
+      nodeId: "eos",
+      maxSlots: 2,
+      releaseProbeRetries: 3,
+      releaseProbeRetryDelayMs: 0,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+      execCommand: async (_bin: string, args: string[]) => ({
+        exitCode: 0,
+        stdout: storageReply(args),
+        stderr: "",
+      }),
+      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => {
+        if (!releasePhase) {
+          return { cleanGit: true, backendCommitSha: commitSha, frontendHttpOk: needsUi };
+        }
+        releaseProbes += 1;
+        if (dirtyMode) {
+          return { cleanGit: false, backendCommitSha: commitSha, frontendHttpOk: false };
+        }
+        if (mismatchMode) {
+          return { cleanGit: true, backendCommitSha: "b".repeat(40), frontendHttpOk: true };
+        }
+        // Fail first 2 release probes transiently (simulating busy Next.js dev server), succeed on 3rd.
+        return {
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: releaseProbes >= 3,
+        };
+      },
+    });
+
+    try {
+      await pool.acquireSlot({ attemptId: "att-rel-1", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      const released = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-1" });
+      assert.equal(released.state, "warm_idle");
+      assert.equal(released.frontend_ready, true);
+      assert.equal(releaseProbes, 3);
+
+      // Re-acquire and verify a dirty git worktree fails fast on probe 1 without retrying.
+      releasePhase = false;
+      await pool.acquireSlot({ attemptId: "att-rel-2", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      releaseProbes = 0;
+      dirtyMode = true;
+      const evicted = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-2" });
+      assert.equal(evicted.state, "empty");
+      assert.equal(releaseProbes, 1);
+
+      // Re-acquire and verify a deterministic backend commit mismatch fails fast on probe 1 without retrying.
+      releasePhase = false;
+      dirtyMode = false;
+      await pool.acquireSlot({ attemptId: "att-rel-3", commitSha: sha, needsUi: true });
+      releasePhase = true;
+      releaseProbes = 0;
+      mismatchMode = true;
+      const mismatched = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-3" });
+      assert.equal(mismatched.state, "empty");
+      assert.equal(releaseProbes, 1);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

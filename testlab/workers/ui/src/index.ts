@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -529,6 +530,258 @@ export default {
   ]
 };
 `.trimStart();
+}
+
+export const DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS = 6 * 60 * 1000;
+const DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS = 15_000;
+const DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS = 2_000;
+
+export interface WarmUpFrontendRouteOptions {
+  readonly routes?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly progressIntervalMs?: number;
+  readonly retryDelayMs?: number;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (elapsedMs: number, route: string) => void;
+}
+
+export interface WarmUpFrontendRouteResult {
+  readonly route: string;
+  readonly status: number;
+  readonly elapsedMs: number;
+  readonly attempts: number;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function makeWarmupTimeoutError(message: string): Error {
+  return Object.assign(new Error(message), {
+    name: "TimeoutError",
+    code: "FRONTEND_WARMUP_TIMED_OUT",
+    nonRetryable: true,
+  });
+}
+
+function validateWarmupBaseUrl(targetUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw Object.assign(new Error(`Nieprawidłowy adres URL frontendu: '${targetUrl}'.`), {
+      nonRetryable: true,
+    });
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw Object.assign(
+      new Error(`Oczekiwano adresu HTTP(S) frontendu bez osadzonych poświadczeń: '${targetUrl}'.`),
+      { nonRetryable: true },
+    );
+  }
+  return targetUrl.replace(/\/+$/, "");
+}
+
+function requestFrontendRouteOnce(
+  baseUrl: string,
+  route: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ status: number }> {
+  const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
+  const url = new URL(`${baseUrl}${normalizedRoute}`);
+  const requestFn = url.protocol === "https:" ? https.request : http.request;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Frontend warmup aborted."));
+      return;
+    }
+
+    let settled = false;
+    let gotResponse = false;
+    const wallClockMs = Math.max(1, Math.trunc(timeoutMs));
+    let wallTimer: NodeJS.Timeout | undefined;
+    const finish = (err: unknown, value?: { status: number }) => {
+      if (settled) return;
+      settled = true;
+      if (wallTimer) clearTimeout(wallTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const req = requestFn(url, {
+      method: "GET",
+      agent: false,
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Connection: "close",
+      },
+    });
+
+    const onAbort = () => {
+      const reason = signal?.reason ?? new Error("Frontend warmup aborted.");
+      req.destroy(reason instanceof Error ? reason : new Error(String(reason)));
+      finish(reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const onTimeout = () => {
+      const err = makeWarmupTimeoutError(
+        `Przekroczono czas odpowiedzi dla GET ${normalizedRoute} (${Math.round(wallClockMs / 1000)} s).`,
+      );
+      req.destroy(err);
+      finish(err);
+    };
+    wallTimer = setTimeout(onTimeout, wallClockMs);
+    wallTimer.unref?.();
+    req.setTimeout(wallClockMs, onTimeout);
+
+    req.on("error", (err) => finish(err));
+    req.once("close", () => {
+      if (!gotResponse) {
+        finish(new Error(`Połączenie dla GET ${normalizedRoute} zostało zamknięte bez odpowiedzi.`));
+      }
+    });
+    req.once("response", (res) => {
+      gotResponse = true;
+      const status = res.statusCode ?? 0;
+      res.on("error", (err) => finish(err));
+      res.once("close", () => {
+        if (!res.complete) {
+          finish(new Error(`Połączenie dla GET ${normalizedRoute} zostało przerwane przed końcem odpowiedzi.`));
+        }
+      });
+      res.once("end", () => finish(null, { status }));
+      res.resume();
+    });
+
+    req.end();
+  });
+}
+
+/**
+ * Warms up a Control Room frontend route (default `/workspace`, fallback `/home`) before launching
+ * Playwright so cold Next.js dev webpack compilation completes inside Stage 2 (`readiness`) instead
+ * of tripping Playwright's `page.goto` timeout.
+ */
+export async function warmUpFrontendRoute(
+  targetUrl: string,
+  options: WarmUpFrontendRouteOptions = {},
+): Promise<WarmUpFrontendRouteResult> {
+  const baseUrl = validateWarmupBaseUrl(targetUrl);
+  const routes = options.routes && options.routes.length > 0 ? options.routes : ["/workspace", "/home"];
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 1
+      ? Math.trunc(options.timeoutMs)
+      : DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS;
+  const progressIntervalMs =
+    typeof options.progressIntervalMs === "number" && Number.isFinite(options.progressIntervalMs)
+      ? Math.max(0, Math.trunc(options.progressIntervalMs))
+      : DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS;
+  const retryDelayMs =
+    typeof options.retryDelayMs === "number" && Number.isFinite(options.retryDelayMs)
+      ? Math.max(0, Math.trunc(options.retryDelayMs))
+      : DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS;
+
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let activeRoute = routes[0] ?? "/workspace";
+  let attempts = 0;
+
+  const progressTimer =
+    progressIntervalMs > 0 && options.onProgress
+      ? setInterval(() => {
+          options.onProgress?.(Date.now() - startedAt, activeRoute);
+        }, progressIntervalMs)
+      : null;
+  progressTimer?.unref?.();
+
+  try {
+    let lastError: Error | null = null;
+    for (const route of routes) {
+      activeRoute = route;
+      let serverErrors = 0;
+      for (;;) {
+        options.signal?.throwIfAborted();
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw (
+            lastError ??
+            makeWarmupTimeoutError(
+              `Przekroczono czas rozgrzewania frontendu (${Math.round(timeoutMs / 1000)} s) dla ${baseUrl}${route}.`,
+            )
+          );
+        }
+
+        attempts += 1;
+        try {
+          const { status } = await requestFrontendRouteOnce(baseUrl, route, remainingMs, options.signal);
+          if (status >= 200 && status < 400) {
+            return {
+              route,
+              status,
+              elapsedMs: Date.now() - startedAt,
+              attempts,
+            };
+          }
+          if (status === 404) {
+            lastError = new Error(`Frontend ${targetUrl}${route} zwrócił HTTP 404.`);
+            break;
+          }
+          if (status >= 500) {
+            serverErrors += 1;
+            const err = new Error(`Frontend ${targetUrl}${route} zwrócił HTTP ${status}.`);
+            lastError = err;
+            if (serverErrors >= 3 || deadline - Date.now() <= retryDelayMs) {
+              throw Object.assign(err, { nonRetryable: true });
+            }
+            await sleepAbortable(retryDelayMs, options.signal);
+            continue;
+          }
+          throw Object.assign(
+            new Error(`Frontend ${targetUrl}${route} zwrócił nieoczekiwany status HTTP ${status}.`),
+            { nonRetryable: true },
+          );
+        } catch (err) {
+          options.signal?.throwIfAborted();
+          const errorObj = err instanceof Error ? err : new Error(String(err));
+          if ((errorObj as { nonRetryable?: boolean }).nonRetryable) {
+            throw errorObj;
+          }
+          lastError = errorObj;
+          const remainingAfterErr = deadline - Date.now();
+          if (remainingAfterErr <= retryDelayMs) {
+            throw errorObj;
+          }
+          await sleepAbortable(Math.min(retryDelayMs, remainingAfterErr), options.signal);
+        }
+      }
+    }
+    throw (
+      lastError ??
+      new Error(`Frontend pod adresem ${targetUrl} nie odpowiedział na żadną trasę rozgrzewania (${routes.join(", ")}).`)
+    );
+  } finally {
+    if (progressTimer) clearInterval(progressTimer);
+  }
 }
 
 export interface PlaywrightUiExecutorOptions {
@@ -1111,6 +1364,72 @@ export class PlaywrightUiExecutor {
 
     if (attemptObserver instanceof FullmagV2UiTargetObserverAdapter) {
       await attemptObserver.beforeScenario(apiTargetUrl);
+    }
+
+    const shouldWarmUpFrontend = !this.explicitObserver && targetKey.startsWith("fullmag-");
+    if (shouldWarmUpFrontend) {
+      ctx.appendLog(
+        "readiness",
+        `Rozgrzewanie frontendu Control Room (${targetUrl}/workspace) przed startem Playwright...`,
+        "system",
+      );
+      await ctx.flushLogs();
+      try {
+        const executeWarmup = (warmupSignal: AbortSignal) =>
+          warmUpFrontendRoute(targetUrl, {
+            routes: ["/workspace", "/home"],
+            timeoutMs: DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS,
+            progressIntervalMs: DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS,
+            signal: warmupSignal,
+            onProgress: (elapsedMs, route) => {
+              const sec = Math.max(1, Math.round(elapsedMs / 1000));
+              ctx.appendLog(
+                "readiness",
+                `Trwa kompilacja / rozgrzewanie frontendu Control Room (${route})... (${sec} s)`,
+                "system",
+              );
+              void ctx.flushLogs();
+            },
+          });
+        const warmupResult = ctx.runWithWarmupBudget
+          ? await ctx.runWithWarmupBudget(executeWarmup, DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS)
+          : await executeWarmup(ctx.signal);
+        ctx.appendLog(
+          "readiness",
+          `Frontend Control Room gotowy: GET ${warmupResult.route} → HTTP ${warmupResult.status} (${(warmupResult.elapsedMs / 1000).toFixed(1)} s)`,
+          "system",
+        );
+      } catch (warmupErr) {
+        const detail = warmupErr instanceof Error ? warmupErr.message : String(warmupErr);
+        const isWarmupTimeout =
+          ctx.isTimedOut() ||
+          (warmupErr instanceof Error &&
+            (warmupErr.name === "TimeoutError" ||
+              (warmupErr as { code?: unknown }).code === "FRONTEND_WARMUP_TIMED_OUT"));
+        ctx.appendLog(
+          "readiness",
+          `Niepowodzenie rozgrzewania frontendu Control Room (${targetUrl}): ${detail}`,
+          "stderr",
+        );
+        await cleanupEphemeralIfAllocated();
+        await ctx.updateStage("readiness", ctx.isCancelled() ? "cancelled" : "failed", {
+          summary: detail.slice(0, 240),
+        });
+        await ctx.updateStage("execution", "skipped", {
+          summary: "Pominięto — frontend Control Room nie ukończył rozgrzewania.",
+        });
+        await ctx.flushLogs();
+        return {
+          status: ctx.isCancelled() ? "cancelled" : "failed",
+          verdict: ctx.isCancelled()
+            ? "cancelled"
+            : isWarmupTimeout
+              ? "timed_out"
+              : "infra_error",
+          verifyArtifacts: true,
+          message: `Nie udało się rozgrzać frontendu Control Room (${targetUrl}): ${detail}`,
+        };
+      }
     }
 
     ctx.appendLog(

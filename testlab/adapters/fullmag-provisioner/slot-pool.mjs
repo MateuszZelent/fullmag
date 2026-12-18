@@ -20,6 +20,8 @@ import path from "node:path";
 export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
 export const DEFAULT_MAX_USED_PCT = 90;
 export const DEFAULT_IDLE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+export const DEFAULT_RELEASE_PROBE_RETRIES = 3;
+export const DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS = 2_500;
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const MAX_CAPTURE_CHARS = 256 * 1024;
@@ -226,6 +228,8 @@ export class SlotPoolManager {
    *   minFreeBytes?: number;
    *   maxUsedPct?: number;
    *   idleTtlMs?: number;
+   *   releaseProbeRetries?: number;
+   *   releaseProbeRetryDelayMs?: number;
    *   diskProbe?: () => Promise<{ freeBytes: number; usedPct: number }> | { freeBytes: number; usedPct: number };
    *   execCommand?: (bin: string, args: string[], opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
    *   checkReadiness?: (req: { slotId: string; worktreePath: string; composeProject: string; commitSha: string; needsUi: boolean }) => Promise<{ cleanGit: boolean; backendCommitSha: string | null; frontendHttpOk: boolean; backendApiUrl?: string; frontendUrl?: string | null }>;
@@ -271,6 +275,18 @@ export class SlotPoolManager {
       typeof options.idleTtlMs === "number" && Number.isFinite(options.idleTtlMs) && options.idleTtlMs > 0
         ? options.idleTtlMs
         : DEFAULT_IDLE_TTL_MS;
+    this.releaseProbeRetries =
+      typeof options.releaseProbeRetries === "number" &&
+      Number.isFinite(options.releaseProbeRetries) &&
+      options.releaseProbeRetries >= 1
+        ? Math.trunc(options.releaseProbeRetries)
+        : DEFAULT_RELEASE_PROBE_RETRIES;
+    this.releaseProbeRetryDelayMs =
+      typeof options.releaseProbeRetryDelayMs === "number" &&
+      Number.isFinite(options.releaseProbeRetryDelayMs) &&
+      options.releaseProbeRetryDelayMs >= 0
+        ? Math.trunc(options.releaseProbeRetryDelayMs)
+        : DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS;
 
     this.now = typeof options.now === "function" ? options.now : () => Date.now();
     this.execCommand = typeof options.execCommand === "function" ? options.execCommand : defaultExecCommand;
@@ -715,17 +731,33 @@ export class SlotPoolManager {
       }
     }
 
-    const probe = await this.#safeCheckReadiness({
-      slot,
-      commitSha: slot.currentCommitSha || "",
-      needsUi: slot.frontendReady,
-    });
-    const healthyAfterRun =
-      probe.cleanGit === true &&
-      typeof probe.backendCommitSha === "string" &&
-      slot.currentCommitSha !== null &&
-      probe.backendCommitSha.trim().toLowerCase() === slot.currentCommitSha &&
-      (!slot.frontendReady || probe.frontendHttpOk === true);
+    let probe = { cleanGit: false, backendCommitSha: null, frontendHttpOk: false };
+    let healthyAfterRun = false;
+    for (let attempt = 1; attempt <= this.releaseProbeRetries; attempt += 1) {
+      probe = await this.#safeCheckReadiness({
+        slot,
+        commitSha: slot.currentCommitSha || "",
+        needsUi: slot.frontendReady,
+      });
+      const commitMatches =
+        typeof probe.backendCommitSha === "string" &&
+        slot.currentCommitSha !== null &&
+        probe.backendCommitSha.trim().toLowerCase() === slot.currentCommitSha;
+      const deterministicMismatch =
+        typeof probe.backendCommitSha === "string" &&
+        probe.backendCommitSha.trim().length > 0 &&
+        !commitMatches;
+      healthyAfterRun =
+        probe.cleanGit === true &&
+        commitMatches &&
+        (!slot.frontendReady || probe.frontendHttpOk === true);
+      if (healthyAfterRun || !probe.cleanGit || deterministicMismatch) {
+        break;
+      }
+      if (attempt < this.releaseProbeRetries && this.releaseProbeRetryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.releaseProbeRetryDelayMs));
+      }
+    }
 
     if (!healthyAfterRun) {
       const reason = !probe.cleanGit ? "dirty_worktree_after_attempt" : "container_unhealthy_after_attempt";
@@ -1177,7 +1209,7 @@ export class SlotPoolManager {
     const backendContainer = `${composeProject}-backend-1`;
     const pyBackendProbe = [
       "import json, urllib.request",
-      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=5) as resp:',
+      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=10) as resp:',
       "    doc = json.loads(resp.read())",
       'ident = doc.get("x-fullmag-build-identity") or (doc.get("info") or {}).get("x-fullmag-build-identity") or {}',
       'print(ident.get("git_commit", ""))',
@@ -1185,7 +1217,7 @@ export class SlotPoolManager {
     const backendProbe = await this.execCommand(
       "docker",
       ["exec", backendContainer, "python3", "-c", pyBackendProbe],
-      { cwd: this.mainRepo, timeoutMs: 10_000 },
+      { cwd: this.mainRepo, timeoutMs: 15_000 },
     );
     const backendCommitSha =
       backendProbe.exitCode === 0 && backendProbe.stdout.trim()
@@ -1199,7 +1231,7 @@ export class SlotPoolManager {
       // dev compilation of the full workspace bundle and times out short readiness probes.
       const pyFrontendProbe = [
         "import http.client",
-        'conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=15)',
+        'conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=30)',
         "try:",
         '    conn.request("GET", "/", headers={"Host": "127.0.0.1:8080", "Connection": "close"})',
         "    resp = conn.getresponse()",
@@ -1211,7 +1243,7 @@ export class SlotPoolManager {
       const feProbe = await this.execCommand(
         "docker",
         ["exec", frontendContainer, "/usr/local/bin/python3", "-c", pyFrontendProbe],
-        { cwd: this.mainRepo, timeoutMs: 20_000 },
+        { cwd: this.mainRepo, timeoutMs: 35_000 },
       );
       const status = Number(feProbe.stdout.trim());
       frontendHttpOk = feProbe.exitCode === 0 && status >= 200 && status < 400;

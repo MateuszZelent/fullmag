@@ -1214,6 +1214,22 @@ export async function executeCleanupJob(job, ctx) {
       .catch(() => {});
   };
 
+  // Renew the 60s cleanup job lease every 20s while slot release probes or eviction run
+  // so dead provisioners still expire in 60s, while live retries never race with Hub reconcile.
+  const cleanupHeartbeatMs =
+    typeof ctx.jobHeartbeatMs === "number" && Number.isFinite(ctx.jobHeartbeatMs) && ctx.jobHeartbeatMs > 0
+      ? Math.min(ctx.jobHeartbeatMs, 20_000)
+      : 20_000;
+  const cleanupLeaseHeartbeatTimer = setInterval(() => {
+    ctx
+      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
+        claimed_by: claimedBy,
+        lease_ttl_s: 60,
+      })
+      .catch(() => {});
+  }, cleanupHeartbeatMs);
+  cleanupLeaseHeartbeatTimer.unref?.();
+
   try {
     if (!ephemeralDir && !attachedNetwork && !slotId) {
       throw new Error("Brak ephemeral_dir, attached_network oraz slot_id w zadaniu czyszczenia.");
@@ -1356,6 +1372,8 @@ export async function executeCleanupJob(job, ctx) {
       })
       .catch(() => {});
     throw err;
+  } finally {
+    clearInterval(cleanupLeaseHeartbeatTimer);
   }
 }
 
