@@ -36,6 +36,7 @@ import { useKernel } from "../KernelContext";
 import { remoteBackends } from "../remote/remoteBackends";
 import { analyzeSessionTabs } from "./analyzeSessionTabs";
 import { createProblemWithPendingFormGuard } from "./createProblemWithPendingFormGuard";
+import { homeView } from "./homeView";
 import { markPendingTabSessionReplacement } from "./tabRoutes";
 import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
 import {
@@ -562,8 +563,12 @@ export function NewProblemDialog({
       // Leave any active standalone Analyze tab in the tab strip while moving
       // focus to the newly created live simulation tab.
       analyzeSessionTabs.deactivate();
+      const isLocalWorkspace = remoteBackends.getSnapshot().activeRemoteId === null;
+      if (isLocalWorkspace) {
+        homeView.close();
+      }
       const response = outcome.response;
-      if (replaceCurrent && remoteBackends.getSnapshot().activeRemoteId === null) {
+      if (replaceCurrent && isLocalWorkspace) {
         markPendingTabSessionReplacement(targetSessionId, response.session_id);
       }
       if (typeof kernel.api.setActiveSessionId === "function") {

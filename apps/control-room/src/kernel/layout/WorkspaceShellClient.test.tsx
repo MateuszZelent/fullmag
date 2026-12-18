@@ -360,6 +360,105 @@ describe("WorkspaceShellClient Home entry surface", () => {
     }
   });
 
+  it("closes Home when a first live session is created after confirmed empty /home discovery", async () => {
+    const createdSession = {
+      current: true,
+      name: "New FEM simulation",
+      session_id: "created-fem-session",
+      session_epoch: "created-fem-session@1",
+      status: "idle",
+    };
+    let sessionsPayload: Array<typeof createdSession> = [];
+    const list = vi.fn(async () => ({
+      schema_version: "2.0.0",
+      sessions: sessionsPayload,
+    }));
+    const currentStatus = vi.fn(async () => ({
+      resources: {},
+      session: { ...createdSession, request_scope_epoch: "api:1" },
+      domain: UNMATERIALIZED_DOMAIN,
+      lifecycle: ACTIVE_IDLE_LIFECYCLE,
+      solver: { state: "idle" },
+    }) as unknown as LiveStatusResource);
+    // TabRouteSync speculatively opens Home while initial session discovery is pending.
+    homeView.open("home");
+    const kernel = makeKernel(list, currentStatus);
+    const { container, dispose } = await mountWorkspace(kernel, "/home");
+
+    try {
+      await settle();
+      expect(findByAttribute(container, "data-state", "no-session")).toBeTruthy();
+      expect(homeView.isOpen()).toBe(false);
+
+      const generationBeforeCreate = workspaceViewGeneration.current();
+      sessionsPayload = [createdSession];
+      await act(async () => {
+        kernel.resources.invalidate(SESSIONS_PATH, "session:created-fem-session");
+        kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, "session:created-fem-session");
+      });
+      await settle();
+
+      expect(homeView.isOpen()).toBe(false);
+      expect(findByAttribute(container, "data-state", "home-overlay")).toBeNull();
+      expect(findByAttribute(container, "data-workspace-session-mode", "live-session")).toBeTruthy();
+      expect(workspaceViewGeneration.current()).toBe(generationBeforeCreate);
+    } finally {
+      await dispose();
+      homeView.close();
+      homeView.setSection("home");
+    }
+  });
+
+  it("closes Home if reopened during confirmed empty state before a newly created session activates", async () => {
+    const createdSession = {
+      current: true,
+      name: "New FDM simulation",
+      session_id: "created-fdm-session",
+      session_epoch: "created-fdm-session@1",
+      status: "idle",
+    };
+    let sessionsPayload: Array<typeof createdSession> = [];
+    const list = vi.fn(async () => ({
+      schema_version: "2.0.0",
+      sessions: sessionsPayload,
+    }));
+    const currentStatus = vi.fn(async () => ({
+      resources: {},
+      session: { ...createdSession, request_scope_epoch: "api:1" },
+      domain: UNMATERIALIZED_DOMAIN,
+      lifecycle: ACTIVE_IDLE_LIFECYCLE,
+      solver: { state: "idle" },
+    }) as unknown as LiveStatusResource);
+    const kernel = makeKernel(list, currentStatus);
+    const { container, dispose } = await mountWorkspace(kernel, "/home");
+
+    try {
+      await settle();
+      expect(findByAttribute(container, "data-state", "no-session")).toBeTruthy();
+
+      await act(async () => {
+        homeView.open("templates");
+      });
+      await settle();
+      expect(homeView.isOpen()).toBe(true);
+
+      sessionsPayload = [createdSession];
+      await act(async () => {
+        kernel.resources.invalidate(SESSIONS_PATH, "session:created-fdm-session");
+        kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, "session:created-fdm-session");
+      });
+      await settle();
+
+      expect(homeView.isOpen()).toBe(false);
+      expect(findByAttribute(container, "data-state", "home-overlay")).toBeNull();
+      expect(findByAttribute(container, "data-workspace-session-mode", "live-session")).toBeTruthy();
+    } finally {
+      await dispose();
+      homeView.close();
+      homeView.setSection("home");
+    }
+  });
+
   it("keeps Home mounted while the initial session collection is loading", async () => {
     const pending = deferred<{ schema_version: string; sessions: never[] }>();
     const currentStatus = vi.fn();

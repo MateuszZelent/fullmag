@@ -223,18 +223,42 @@ export function WorkspaceShellClient() {
 
   // The overlay is a visit, not a mode: starting or opening something, or the
   // workspace going away, ends it so it cannot reappear on top of the next one.
-  // A session confirmed while none was is not a visit ending: a /home address
-  // may have opened Home while the page's session was still loading.
+  // A session confirmed during initial discovery is not a visit ending: a /home
+  // address may have opened Home while an existing session was still loading.
   const shownScopeKey = useRef<string | null>(null);
+  const initialDiscoverySettled = useRef(false);
   useEffect(() => {
     const previous = shownScopeKey.current;
     shownScopeKey.current = sessionScopeKey;
-    // Route sync may have opened /home/<section> before the first collection
-    // request. Neither mounting the start screen nor confirming that session
-    // counts as changing a previously visible workspace.
-    if (previous === null && (startOwnsPage || sessionScopeKey !== null)) return;
-    homeView.closeForActiveSession();
-  }, [sessionScopeKey, startOwnsPage]);
+
+    if (sessionState === "no-session") {
+      initialDiscoverySettled.current = true;
+      // Discovery confirmed there is no existing session: clear any
+      // speculative Home overlay opened before the collection answered,
+      // unless a standalone Analyze workspace already owns the shell.
+      if (startOwnsPage || previous !== null) {
+        homeView.closeForActiveSession();
+      }
+      return;
+    }
+
+    if (previous === null && sessionScopeKey !== null) {
+      if (!initialDiscoverySettled.current) {
+        // Route sync may have opened /home/<section> before the first
+        // collection request. Confirming that initial session does not count
+        // as changing a previously visible workspace.
+        initialDiscoverySettled.current = true;
+        return;
+      }
+      homeView.closeForActiveSession();
+      return;
+    }
+
+    if (previous !== sessionScopeKey) {
+      initialDiscoverySettled.current = true;
+      homeView.closeForActiveSession();
+    }
+  }, [sessionScopeKey, sessionState, startOwnsPage]);
 
   // If a live session connects while the user was in empty-session Analyze, clear the empty flag.
   useEffect(() => {
