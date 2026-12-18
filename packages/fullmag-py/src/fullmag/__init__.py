@@ -394,6 +394,7 @@ from .analysis import (
 from .runtime import BackendTarget, Result, Simulation, load_problem_from_script
 from ._material_versions import materials
 from .meshing import (
+    WoodpileSpec,
     MeshData,
     MeshOptions,
     MeshQualityReport,
@@ -1042,6 +1043,7 @@ __all__ = [
     "SincEnvelope",
     "SinWaveguide",
     "Woodpile",
+    "WoodpileSpec",
     "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",

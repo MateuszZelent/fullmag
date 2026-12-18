@@ -193,6 +193,19 @@ def _build_shared_domain_build_report(
             region_markers=region_markers, object_region_markers=object_region_markers or [],
             object_regions=regions,
         )
+        for row in size_fields_realized:
+            target = row.get("resolved_target") or {}
+            if target.get("kind") != "pair" or row.get("reason") in ("disabled", "excluded"):
+                continue
+            if "center" in target and row.get("pair_components") != 1:
+                reason = (row.get("measurement") or {}).get("reason") or row["status"]
+                raise ValueError(
+                    f"Pair anchor '{row.get('rule_name') or row['id']}' resolved to "
+                    f"{row.get('pair_components', 'unknown')} components ({reason}), "
+                    "rebind the pair or resolve the gap with a finer Tet4 mesh"
+                )
+            if target.get("shared_only") and row["status"] == "applied" and not row.get("pair_components"):
+                raise ValueError("Material pair lacks a verified shared Tet4 interface, rebind the pair")
     return SharedDomainBuildReport(
         build_mode=build_mode,
         fallbacks_triggered=list(fallbacks_triggered),

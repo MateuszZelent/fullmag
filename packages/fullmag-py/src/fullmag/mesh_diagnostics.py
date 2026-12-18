@@ -15,8 +15,9 @@ from typing import Any
 import numpy as np
 
 from .meshing._section import line_probe, section_mesh
+from .meshing._suggestions import suggest_magnetization_angle, suggest_quality
 
-__all__ = ["section_mesh", "line_probe", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
+__all__ = ["suggest_magnetization_angle", "suggest_quality", "section_mesh", "line_probe", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
 
 _CHUNK = 32768
 _SCHEMA = "fullmag.mesh-convergence.v1"
@@ -190,11 +191,53 @@ def _within_surface(nodes, faces, points, tree, thickness):
     return near
 
 
+def _component_count(simplexes, nodes=None, anchor=None):
+    """Connectivity across a complete face, or an edge entering an open anchor ball."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n, width = simplexes.shape
+    if n < 2:
+        return n
+    boundary = np.empty((n, width, width - 1), dtype=simplexes.dtype)
+    for i in range(width):
+        boundary[:, i] = np.delete(simplexes, i, axis=1)
+    boundary = boundary.reshape(-1, width - 1)
+    boundary.sort(axis=1)
+    keys = boundary.view(np.dtype((np.void, simplexes.dtype.itemsize * (width - 1)))).ravel()
+    order = np.argsort(keys)
+    shared = keys[order[1:]] == keys[order[:-1]]
+    left, right = order[:-1][shared], order[1:][shared]
+    if anchor is not None:
+        center = np.asarray(anchor["center"])
+        a, b = nodes[boundary[left]].transpose(1, 0, 2)
+        edge = b - a
+        length2 = np.einsum("ij,ij->i", edge, edge)
+        t = np.einsum("ij,ij->i", edge, center - a) / np.maximum(length2, np.finfo(float).tiny)
+        inside = np.linalg.norm(a + np.clip(t, 0., 1.)[:, None] * edge - center, axis=1) < anchor["radius"]
+        left, right = left[inside], right[inside]
+    graph = coo_matrix((np.ones(len(left), dtype=np.int8), (left // width, right // width)), shape=(n, n))
+    return int(connected_components(graph, directed=False, return_labels=False))
+
+
+def _interface_components(nodes, faces, shape):
+    if "center" not in shape:
+        return _component_count(faces)
+    # Spheres and triangles are convex. Each retained triangle contributes
+    # one connected patch. A tangency alone cannot bind a contact patch.
+    center, radius = np.asarray(shape["center"]), np.nextafter(shape["radius"], 0.)
+    keep = np.empty(len(faces), dtype=bool)
+    for start in range(0, len(faces), _CHUNK):
+        batch = nodes[faces[start:start + _CHUNK]]
+        keep[start:start + _CHUNK] = _near_triangles(np.broadcast_to(center, (len(batch), 3)), batch, radius)
+    return _component_count(faces[keep], nodes, shape)
+
+
 def _surface_selection(row, ids, centers, nodes, cells, domains, markers, surfaces):
     from scipy.spatial import cKDTree
 
     shape = row["resolved_target"]
-    owners = [row["owner"]]
+    owners = [shape.get("first", row["owner"])]
     if shape["kind"] == "pair":
         owners.append(shape.get("other"))
     for name in owners:
@@ -211,6 +254,10 @@ def _surface_selection(row, ids, centers, nodes, cells, domains, markers, surfac
         if len(shared):
             boundaries = [shared]
             basis = "shared_mesh_surface"
+            row["pair_components"] = _interface_components(nodes, shared.view(cells.dtype).reshape(-1, 3), shape)
+            row["pair_component_basis"] = "shared_triangles"
+        elif shape.get("shared_only"):
+            return None, "no_shared_surface"
         elif "thickness" in shape or "center" in shape:
             basis = "mesh_surface_gap"
         else:
@@ -223,6 +270,11 @@ def _surface_selection(row, ids, centers, nodes, cells, domains, markers, surfac
         faces = keys.view(cells.dtype).reshape(-1, 3)
         keep = _within_surface(nodes, faces, points, cKDTree(points), thickness)
         ids = ids[keep]
+    if basis == "mesh_surface_gap" and "center" in shape:
+        row["pair_components"] = _component_count(cells[ids])
+        row["pair_component_basis"] = "gap_tet4_centroids"
+    if shape["kind"] == "pair" and "center" in shape and row["pair_components"] != 1:
+        return None, "ambiguous_pair_anchor" if row["pair_components"] else "lost_pair_anchor"
     return ids, basis
 
 
@@ -235,7 +287,9 @@ def _probe(shape, h):
         return None
     center = np.asarray(shape["center"], dtype=float)
     radius = shape.get("radius", h)
-    if kind in {"ball", "point", "pair"}:
+    if kind == "pair":
+        return center, radius, lambda d: np.linalg.norm(d, axis=1) < radius
+    if kind in {"ball", "point"}:
         return center, radius, lambda d: np.linalg.norm(d, axis=1) <= radius
     if kind == "box":
         half = np.asarray(shape["size"]) / 2.
@@ -401,6 +455,8 @@ def _comparison(a, b, tolerances):
             x.get("status") == y.get("status") == "measured"
             and x.get("metric") == y.get("metric") == "tet4_longest_edge"
             and old.get("resolved_target") == new.get("resolved_target")
+            and old.get("pair_components") == new.get("pair_components")
+            and old.get("pair_component_basis") == new.get("pair_component_basis")
             and x.get("basis") == y.get("basis")
         )
         hits.append(dict(

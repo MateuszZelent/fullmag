@@ -1,0 +1,638 @@
+{
+  "document": {
+    "path": "docs/physics/woodpile-geometry.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Woodpile wymaga zgodnej domeny FEM."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Woodpile wymaga zgodnej domeny FEM."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-woodpile-position",
+      "symbols": [
+        "sym-0",
+        "sym-1",
+        "sym-2",
+        "sym-3",
+        "sym-4",
+        "sym-5",
+        "sym-6",
+        "sym-7",
+        "sym-8",
+        "sym-9",
+        "sym-10",
+        "sym-11",
+        "sym-13"
+      ],
+      "sources": [
+        "WoodpileSpec",
+        "penetration_series",
+        "woodpilePenetrationSeries"
+      ]
+    },
+    {
+      "id": "eq-woodpile-crossing",
+      "symbols": [
+        "sym-9",
+        "sym-12",
+        "sym-13",
+        "sym-15",
+        "sym-16"
+      ],
+      "sources": [
+        "WoodpileSpec",
+        "penetration_series",
+        "woodpilePenetrationSeries"
+      ]
+    },
+    {
+      "id": "eq-woodpile-offset",
+      "symbols": [
+        "sym-12",
+        "sym-13",
+        "sym-17",
+        "sym-18",
+        "sym-19",
+        "sym-20",
+        "sym-21"
+      ],
+      "sources": [
+        "normal_profile"
+      ]
+    },
+    {
+      "id": "eq-woodpile-shell",
+      "symbols": [
+        "sym-22",
+        "sym-23",
+        "sym-24",
+        "sym-25"
+      ],
+      "sources": [
+        "add_woodpile_to_occ",
+        "woodpile_to_trimesh"
+      ]
+    },
+    {
+      "id": "eq-woodpile-intensity",
+      "symbols": [
+        "sym-26",
+        "sym-27",
+        "sym-28"
+      ],
+      "sources": [
+        "response_signal",
+        "response_evidence"
+      ]
+    },
+    {
+      "id": "eq-woodpile-convergence",
+      "symbols": [
+        "sym-29",
+        "sym-30",
+        "sym-31",
+        "sym-32",
+        "sym-33",
+        "sym-34",
+        "sym-35",
+        "sym-36",
+        "sym-37",
+        "sym-38",
+        "sym-39"
+      ],
+      "sources": [
+        "integrate_p1",
+        "run_native"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "sym-0",
+      "latex": "N",
+      "meaning": "Liczba warstw",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-1",
+      "latex": "M",
+      "meaning": "Liczba prętów w warstwie",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-2",
+      "latex": "k",
+      "meaning": "Indeks warstwy od zera",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-3",
+      "latex": "i",
+      "meaning": "Indeks pręta od zera",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-4",
+      "latex": "z_k",
+      "meaning": "Wysokość osi warstwy",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-5",
+      "latex": "u_{ki}",
+      "meaning": "Położenie poprzeczne osi",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-6",
+      "latex": "a",
+      "meaning": "Okres w płaszczyźnie",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-7",
+      "latex": "\\delta",
+      "meaning": "Przesunięcie poprzeczne",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-8",
+      "latex": "\\mathbf{1}",
+      "meaning": "Wskaźnik spełnienia warunku",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-9",
+      "latex": "s",
+      "meaning": "Pionowy odstęp kolejnych osi",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-10",
+      "latex": "a_z",
+      "meaning": "Okres czterech warstw",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-11",
+      "latex": "p",
+      "meaning": "Przenikanie obrysów zewnętrznych",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-12",
+      "latex": "r",
+      "meaning": "Półoś pozioma i głębokość zakończenia",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-13",
+      "latex": "h",
+      "meaning": "Półoś pionowa",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-14",
+      "latex": "L",
+      "meaning": "Długość wraz z zakończeniami",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-15",
+      "latex": "w",
+      "meaning": "Szerokość części wspólnej",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-16",
+      "latex": "S",
+      "meaning": "Pole części wspólnej",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "sym-17",
+      "latex": "t",
+      "meaning": "Grubość powłoki",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-18",
+      "latex": "\\theta",
+      "meaning": "Kąt parametryczny południka",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
+      "id": "sym-19",
+      "latex": "\\mathbf{q}",
+      "meaning": "Promień poziomy i wysokość południka zewnętrznego",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-20",
+      "latex": "\\mathbf{v}",
+      "meaning": "Nienormalizowana normalna",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "sym-21",
+      "latex": "\\mathbf{q}_t",
+      "meaning": "Promień poziomy i wysokość południka wewnętrznego",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-22",
+      "latex": "j",
+      "meaning": "Tożsamość pręta w obrębie obiektu",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-23",
+      "latex": "B_j",
+      "meaning": "Objętość pręta zewnętrznego jako zbiór punktów",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-24",
+      "latex": "C_j",
+      "meaning": "Objętość rdzenia jako zbiór punktów",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-25",
+      "latex": "\\Omega",
+      "meaning": "Domena powłoki jako zbiór punktów",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-26",
+      "latex": "m_z",
+      "meaning": "Zespolona składowa dynamiczna magnetyzacji znormalizowanej do nasycenia",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-27",
+      "latex": "D",
+      "meaning": "Obszar całkowania w niklu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-28",
+      "latex": "I_D",
+      "meaning": "Sygnał rezonansowy bez normalizacji do maksimum",
+      "si_unit": "\\mathrm{m^6}"
+    },
+    {
+      "id": "sym-29",
+      "latex": "x",
+      "meaning": "Współrzędna wzdłuż dolnych prętów",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-30",
+      "latex": "\\lambda",
+      "meaning": "Długość fali spirali testowej",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "sym-31",
+      "latex": "\\mathbf m",
+      "meaning": "Zredukowana magnetyzacja początkowa",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-32",
+      "latex": "\\mathbf m_h",
+      "meaning": "Interpolant liniowy magnetyzacji na siatce",
+      "si_unit": "1"
+    },
+    {
+      "id": "sym-33",
+      "latex": "A",
+      "meaning": "Stała wymiany",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "sym-34",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "sym-35",
+      "latex": "V",
+      "meaning": "Objętość magnetyczna kuponu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-36",
+      "latex": "W",
+      "meaning": "Część magnetyczna w oknie centralnym",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "sym-37",
+      "latex": "E_h",
+      "meaning": "Energia wymiany na siatce",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "sym-38",
+      "latex": "\\boldsymbol\\mu_h",
+      "meaning": "Moment magnetyczny kuponu",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "sym-39",
+      "latex": "\\overline{\\mathbf m}_W",
+      "meaning": "Średnia zredukowana magnetyzacja w oknie",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "Woodpile",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class Woodpile",
+      "responsibility": "publiczna klasa i zapis do IR"
+    },
+    {
+      "id": "WoodpileApiTests",
+      "path": "packages/fullmag-py/tests/test_woodpile_geometry.py",
+      "symbol": "class WoodpileApiTests",
+      "responsibility": "odczyt, eksport i odmowa FDM"
+    },
+    {
+      "id": "WoodpileSpec",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "class WoodpileSpec",
+      "responsibility": "położenia, identyfikatory i przekroje"
+    },
+    {
+      "id": "penetration_series",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "penetration_series",
+      "responsibility": "przebieg zmian topologii i powiązań"
+    },
+    {
+      "id": "woodpilePenetrationSeries",
+      "path": "apps/control-room/src/shared/domain/mesh/woodpileSeries.ts",
+      "symbol": "woodpilePenetrationSeries",
+      "responsibility": "liczności i ponowne przypisanie w podglądzie"
+    },
+    {
+      "id": "normal_profile",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "normal_profile",
+      "responsibility": "profil i odsunięcie"
+    },
+    {
+      "id": "add_woodpile_to_occ",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "add_woodpile_to_occ",
+      "responsibility": "objętości FEM i własność"
+    },
+    {
+      "id": "woodpile_to_trimesh",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "woodpile_to_trimesh",
+      "responsibility": "aproksymacja podglądu"
+    },
+    {
+      "id": "WoodpileGeometryTests",
+      "path": "packages/fullmag-py/tests/test_woodpile_geometry.py",
+      "symbol": "class WoodpileGeometryTests",
+      "responsibility": "regresje położenia i grubości"
+    },
+    {
+      "id": "WoodpileOccTests",
+      "path": "packages/fullmag-py/tests/test_woodpile_geometry.py",
+      "symbol": "class WoodpileOccTests",
+      "responsibility": "pomiary w OCC, wymagają Gmsh"
+    },
+    {
+      "id": "validate_parameters",
+      "path": "crates/fullmag-ir/src/woodpile.rs",
+      "symbol": "validate_parameters",
+      "responsibility": "parametry i wymiary IR"
+    },
+    {
+      "id": "validate_topology",
+      "path": "crates/fullmag-ir/src/woodpile.rs",
+      "symbol": "validate_topology",
+      "responsibility": "kontakt i odmowy"
+    },
+    {
+      "id": "bounds",
+      "path": "crates/fullmag-ir/src/woodpile.rs",
+      "symbol": "bounds",
+      "responsibility": "obwiednia w IR"
+    },
+    {
+      "id": "validate_geometry_node_depth",
+      "path": "crates/fullmag-authoring/src/geometry.rs",
+      "symbol": "validate_geometry_node_depth",
+      "responsibility": "walidacja szkicu CAD"
+    },
+    {
+      "id": "scene_geometry_entry",
+      "path": "crates/fullmag-api/src/router_v2/handlers/simulation/commands.rs",
+      "symbol": "scene_geometry_entry",
+      "responsibility": "wpis geometrii Build"
+    },
+    {
+      "id": "resolve_auto_backend",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "resolve_auto_backend",
+      "responsibility": "wybór FEM dla trybu auto"
+    },
+    {
+      "id": "woodpile_ir_preserves_flat_canonical_parameters_and_validates_contact",
+      "path": "crates/fullmag-ir/tests/woodpile_geometry.rs",
+      "symbol": "woodpile_ir_preserves_flat_canonical_parameters_and_validates_contact",
+      "responsibility": "walidacja kontraktu Rust"
+    },
+    {
+      "id": "analyze",
+      "path": "tests/fem_woodpile_validation/qualify.py",
+      "symbol": "analyze",
+      "responsibility": "pomiary na elementach Tet4 i sondach"
+    },
+    {
+      "id": "audit_stl",
+      "path": "tests/fem_woodpile_validation/reference.py",
+      "symbol": "audit_stl",
+      "responsibility": "kontrola skali, powłok i położeń zakończeń STL"
+    },
+    {
+      "id": "r3_script",
+      "path": "tests/fem_woodpile_validation/reference.py",
+      "symbol": "r3_script",
+      "responsibility": "statyka i odpowiedź liniowa rekonstrukcji"
+    },
+    {
+      "id": "response_signal",
+      "path": "tests/fem_woodpile_validation/reference.py",
+      "symbol": "response_signal",
+      "responsibility": "całkowanie koherentne na elementach Tet4"
+    },
+    {
+      "id": "integrate_p1",
+      "path": "tests/fem_woodpile_validation/convergence.py",
+      "symbol": "integrate_p1",
+      "responsibility": "całkowanie energii i momentu na siatce solvera"
+    },
+    {
+      "id": "run_native",
+      "path": "tests/fem_woodpile_validation/convergence.py",
+      "symbol": "run_native",
+      "responsibility": "wiązanie generacji z planem i pomiar statyczny"
+    },
+    {
+      "id": "equilibrium_evidence",
+      "path": "tests/fem_woodpile_validation/r3.py",
+      "symbol": "equilibrium_evidence",
+      "responsibility": "zgodność momentu siły, stanu i certyfikatu po relaksacji"
+    },
+    {
+      "id": "response_evidence",
+      "path": "tests/fem_woodpile_validation/r3.py",
+      "symbol": "response_evidence",
+      "responsibility": "kontrola punktu RF i odczyt zespolonego pola kartezjańskiego"
+    }
+  ],
+  "public_api": {
+    "owner": "fm.Woodpile",
+    "parameters": [
+      {
+        "python": "fm.Woodpile.layers",
+        "type": "int",
+        "default": "2",
+        "si_unit": "1",
+        "validation": "dodatnia",
+        "meaning": "liczba warstw",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].layers"
+      },
+      {
+        "python": "fm.Woodpile.rods_per_layer",
+        "type": "int",
+        "default": "3",
+        "si_unit": "1",
+        "validation": "dodatnia",
+        "meaning": "liczba prętów",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].rods_per_layer"
+      },
+      {
+        "python": "fm.Woodpile.length",
+        "type": "float",
+        "default": "3e-7",
+        "si_unit": "\\mathrm{m}",
+        "validation": "powyżej podwójnego promienia",
+        "meaning": "długość",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].length"
+      },
+      {
+        "python": "fm.Woodpile.radius",
+        "type": "float",
+        "default": "3e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "dodatnia",
+        "meaning": "półoś pozioma",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].radius"
+      },
+      {
+        "python": "fm.Woodpile.half_height",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "dodatnia",
+        "meaning": "półoś pionowa",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].half_height"
+      },
+      {
+        "python": "fm.Woodpile.pitch",
+        "type": "float",
+        "default": "9e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "dodatnia, odstęp w warstwie",
+        "meaning": "okres poziomy",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].pitch"
+      },
+      {
+        "python": "fm.Woodpile.axis_spacing",
+        "type": "float",
+        "default": "1.8e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "dodatnia",
+        "meaning": "odległość osi",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].axis_spacing"
+      },
+      {
+        "python": "fm.Woodpile.shell_thickness",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "zero lub regularne odsunięcie",
+        "meaning": "grubość Ni",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].shell_thickness"
+      },
+      {
+        "python": "fm.Woodpile.stagger",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "skończona",
+        "meaning": "przesunięcie",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].stagger"
+      },
+      {
+        "python": "fm.Woodpile.mode",
+        "type": "str",
+        "default": "union",
+        "si_unit": "1",
+        "validation": "union, separate, partition",
+        "meaning": "własność",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].mode"
+      },
+      {
+        "python": "fm.Woodpile.name",
+        "type": "str",
+        "default": "woodpile",
+        "si_unit": "1",
+        "validation": "niepusta",
+        "meaning": "nazwa geometrii",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].name"
+      }
+    ]
+  }
+}

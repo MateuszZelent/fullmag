@@ -1709,6 +1709,9 @@ def _configure_mesh_size_fields(
             except ValueError as exc:
                 _mark_field(config, status="rejected", reason=str(exc))
                 raise
+            if fid is None:
+                _mark_field(config, status="skipped", reason="not_adjacent")
+                continue
             field_ids.append(fid)
             _mark_field(config, status="applied", field_id=fid)
             continue

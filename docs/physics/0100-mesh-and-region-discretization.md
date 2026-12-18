@@ -77,6 +77,34 @@ topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
 lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
 Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 
+### Kotwica pary i wybór materiałów
+
+Dla celu `pair` z kotwicą środek $c$ i promień $r>0$ wyznaczają kulę
+w metrach, opcjonalnie w układzie właściciela. Po zbudowaniu siatki Tet4,
+przed publikacją, sprawdzamy liczbę składowych wewnątrz kuli. Na wspólnej
+granicy dwa trójkąty łączymy tylko przez krawędź przecinającą wnętrze kuli.
+Sam wspólny punkt i styczność do kuli nie wystarczają. Bez wspólnej granicy
+wybieramy czworościany o centroidzie $x$ wewnątrz kuli spełniające
+$\max(d(x,S_A),d(x,S_B))\leq t$, gdzie $S_A,S_B$ to granice obiektów,
+a $t$ to `thickness` lub domyślnie lokalne `hmax`. Spójność wymaga wspólnej
+ściany. Jest to test dyskretny zależny od rozdzielczości szczeliny.
+Brak, wiele składowych lub nieobsługiwana topologia blokują publikację
+i wymagają ponownego wskazania miejsca albo zmiany rozdzielczości.
+
+`body.mesh.material_pairs(other, id="ab", name="A/B", hmax=2e-9, exclude=["g7"])`
+wybiera przypisany materiał obiektu i drugi materiał magnetyczny.
+W Pythonie materiał lokalny identyfikuje ta sama instancja, a opublikowany
+rodzina i wersja. Inspector korzysta z referencji materiałów sceny. Operacja
+rozwija aktualne pary całych obiektów do oddzielnych reguł `pair` z polami
+`first_id`, `other_id` oraz `shared_only=true`. Wszystkie reguły należą do
+jednej polityki. Po zmianie składu materiałów należy powtórzyć wybór.
+Lista `exclude` zawiera identyfikatory jawnie pominiętych obiektów.
+Granice ziaren wewnątrz pojedynczego obiektu wymagają oddzielnych regionów.
+Brak wspólnej powierzchni oznaczamy jako `not_adjacent` bez pola przez
+powietrze. Rozwinięcie nie zmienia materiałów ani markerów. Koszt liczby
+kandydatów rośnie z iloczynem liczebności obu zbiorów. Jedna operacja
+obsługuje maksymalnie 4096 par przed sprawdzeniem ich sąsiedztwa.
+
 ### Przekrój i sonda w gotowej siatce
 
 Dla elementów Tet4 przekrój jest wielokątem o wierzchołkach w punktach
@@ -158,6 +186,12 @@ z tetrami nie potwierdza dokładnej liczby warstw w siatce przeciąganej.
 
 | Python | Type | Default | SI unit | Validation / explicit error | Meaning | Backend support | ProblemIR destination | Source |
 |---|---|---|---|---|---|---|---|---|
+| `GeometryMeshHandle.material_pairs.other` | `Material` | required | $1$ | Drugi przypisany materiał magnetyczny. | Druga grupa obiektów. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target.other_id` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
+| `GeometryMeshHandle.material_pairs.id` | `str` | required | $1$ | Niepusty prefiks, wynikowe ID unikalne. | Tożsamość generowanych reguł. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
+| `GeometryMeshHandle.material_pairs.name` | `str` | required | $1$ | Niepusta nazwa. | Etykieta z identyfikatorami obu obiektów. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
+| `GeometryMeshHandle.material_pairs.hmax` | `float` | required | $\mathrm{m}$ | Skończone i dodatnie. | Docelowy rozmiar elementów. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
+| `GeometryMeshHandle.material_pairs.transition` | `float` | 0 | $\mathrm{m}$ | Skończone i nieujemne. | Zasięg przejścia. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
+| `GeometryMeshHandle.material_pairs.exclude` | `Sequence[str]` | () | $1$ | Unikalne ID obiektów, co najmniej jedna para po wykluczeniach. | Pominięte obiekty przed rozwinięciem. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
 | `GeometryMeshHandle.local_rule.id` | `str` | required | $1$ | Nonempty and unique on the owner. | Immutable rule identity. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.name` | `str` | required | $1$ | Nonempty. | Editable label. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.target` | `Mapping` | required | SI | Selector must resolve unambiguously. | Object, region, shape, pair or crossing. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
@@ -593,6 +627,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 |---|---|---|---|---|---|
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
+| local-material-selection | `packages/fullmag-py/src/fullmag/world.py` | `material_pairs` | Rozwinięcie wyboru materiałów do par obiektów | FEM CPU/GPU | `test_local_mesh_rules.py` |
+| local-pair-components | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `_interface_components` | Spójność wspólnej granicy po ograniczeniu kulą | FEM CPU/GPU | `test_mesh_diagnostics.py` |
 | local-field-selection | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `resolve_local_rules` | Resolve each stable selector | FEM CPU/GPU | `test_local_mesh_rules.py` |
 | local-field-installation | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `install_local_zone` | Apply the SI target in Gmsh working units | FEM CPU/GPU | `tests/fem_woodpile_validation/qualify.py` |
 | Public API | `packages/fullmag-py/src/fullmag/world.py` | `class StudyMeshHandle` | `save`, `load`, `save_or_load`, `export`, `import_` | FEM CPU/GPU | `test_mesh_persistence.py` |

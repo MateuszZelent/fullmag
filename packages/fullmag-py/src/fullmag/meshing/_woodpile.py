@@ -7,9 +7,10 @@ preview use the same normal-offset meridian and the same Boolean ordering.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 import math
 from numbers import Integral, Real
+import re
 from typing import Any, Literal
 
 Point = tuple[float, float, float]
@@ -119,6 +120,94 @@ class WoodpileSpec:
             return "tangent"
         return "overlap" if self.penetration > 0 else "gap"
 
+    def _crossing_width(self) -> float:
+        if self.contact_state != "overlap":
+            return 0.0
+        ratio = self.axis_spacing / (2 * self.half_height)
+        return 2 * self.radius * math.sqrt((1 - ratio) * (1 + ratio))
+
+    def _selected_crossings(self, rule: Mapping[str, Any]) -> int | None:
+        """Count by index range, without allocating the Cartesian product."""
+        target = rule["target"]
+        layer = target.get("layer")
+        if layer is not None and layer >= self.layers - 1:
+            return None
+        single = target["kind"] == "crossing"
+        ids = set(rule.get("exclude", [])) | set(rule.get("overrides", {}))
+        if single:
+            ids.add(target["hit_id"])
+        for hit_id in ids:
+            match = re.fullmatch(r"L([0-9]+):R([0-9]+)/L([0-9]+):R([0-9]+)", hit_id)
+            if not match or any(len(part) > 4 for part in match.groups()):
+                return None
+            first, a, second, b = map(int, match.groups())
+            if (hit_id != f"L{first}:R{a}/L{second}:R{b}" or first + 1 != second
+                    or second >= self.layers or max(a, b) >= self.rods_per_layer
+                    or (layer is not None and layer != first)
+                    or (single and hit_id != target["hit_id"])):
+                return None
+        pairs = self.layers - 1 if layer is None else 1
+        return (1 if single else pairs * self.rods_per_layer**2) - len(rule.get("exclude", []))
+
+    def penetration_series(
+        self, depths_m: Sequence[float], *, size_fields: Sequence[Mapping[str, Any]] = (),
+    ) -> tuple[dict[str, Any], ...]:
+        """Preview signed outer penetrations (m) in order, preserving authored bindings.
+
+        Each row separates geometric crossings, positive outer overlaps and
+        enabled crossing-rule hits after exclusions. Width and area are per
+        crossing. The valid flag covers geometry only. No CAD or mesh is built.
+        """
+        from ._local_rules import validate_rule
+
+        if self.layers < 2:
+            raise ValueError("woodpile penetration series requires at least two layers")
+        if not isinstance(depths_m, Sequence) or isinstance(depths_m, (str, bytes)) or not depths_m:
+            raise ValueError("woodpile depths_m must be a nonempty sequence")
+        selectors = {}
+        seen = set()
+        for field in size_fields:
+            if not isinstance(field, Mapping):
+                raise ValueError("expected an object size field descriptor")
+            if field.get("kind") != "LocalRule":
+                continue
+            rule = field.get("params")
+            validate_rule(rule)
+            key = rule["id"]
+            if key in seen:
+                raise ValueError(f"duplicate local mesh rule {key}")
+            seen.add(key)
+            target = rule["target"]
+            if rule["enabled"] and target["kind"] in ("crossing", "layers"):
+                selectors[key] = (target.get("state"), self._selected_crossings(rule))
+
+        count = (self.layers - 1) * self.rods_per_layer**2
+        rows = []
+        for value in depths_m:
+            depth = _finite("penetration", value)
+            spec = replace(self, axis_spacing=2 * self.half_height - depth)
+            reason = None
+            try:
+                spec.validate_topology()
+            except ValueError as error:
+                reason = str(error)
+            state = spec.contact_state
+            width = spec._crossing_width()
+            missing, rebind, hits = [], [], {}
+            for key, (pinned, selected) in selectors.items():
+                if selected is None:
+                    missing.append(key)
+                elif pinned != state:
+                    rebind.append(key)
+                hits[key] = selected if selected is not None and pinned == state else 0
+            rows.append(dict(
+                penetration_m=depth, axis_spacing_m=spec.axis_spacing, state=state,
+                crossings=count, overlaps=count if state == "overlap" else 0,
+                width_m=width, area_m2=width**2, valid=reason is None, reason=reason,
+                rule_hits=hits, rebind_rule_ids=rebind, missing_rule_ids=missing,
+            ))
+        return tuple(rows)
+
     def rods(self) -> tuple[WoodpileRod, ...]:
         rods = []
         for layer in range(self.layers):
@@ -134,10 +223,7 @@ class WoodpileSpec:
     def crossings(self) -> tuple[WoodpileCrossing, ...]:
         """Every adjacent-layer pair, including gaps and zero-area tangencies."""
         state = self.contact_state
-        width = 0.0
-        if state == "overlap":
-            ratio = self.axis_spacing / (2 * self.half_height)
-            width = 2 * self.radius * math.sqrt((1 - ratio) * (1 + ratio))
+        width = self._crossing_width()
         rods = self.rods()
         n = self.rods_per_layer
         hits = []

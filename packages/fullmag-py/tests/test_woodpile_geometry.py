@@ -164,6 +164,61 @@ class WoodpileApiTests(unittest.TestCase):
         fm.reset()
         self.addCleanup(fm.reset)
 
+    def test_penetration_series_keeps_initial_binding_and_blocks_topology_changes(self):
+        import fullmag as fm
+        from fullmag.meshing._local_rules import resolve_local_rules
+
+        study = fm.study("woodpile-series")
+        study.engine("fem")
+        obj = study.geometry(fm.Woodpile(), name="bars", object_id="stack")
+        target = {"kind": "layers"}
+        study.objects.mesh.by_id("stack").local_rule(
+            id="j", name="Joints", hmax=2e-9, target=target,
+            exclude=["L0:R0/L1:R0"], overrides={"L0:R2/L1:R2": 1e-9},
+        )
+        self.assertEqual(target, {"kind": "layers"})
+        field, = obj._mesh_spec.size_fields
+        self.assertEqual(field["params"]["target"]["state"], "overlap")
+        spec = fm.WoodpileSpec()
+        rows = spec.penetration_series([-NM, 0, NM, 2 * NM, -NM, 2 * NM], size_fields=[field])
+        self.assertEqual([r["state"] for r in rows[:3]], ["gap", "tangent", "overlap"])
+        self.assertEqual([r["crossings"] for r in rows], [9] * 6)
+        self.assertEqual([r["overlaps"] for r in rows], [0, 0, 9, 9, 0, 9])
+        self.assertEqual([r["rule_hits"]["j"] for r in rows], [0, 0, 8, 8, 0, 8])
+        self.assertEqual([r["valid"] for r in rows], [True, False, True, True, True, True])
+        self.assertEqual(rows[1]["rebind_rule_ids"], ["j"])
+        self.assertIn("tangent", rows[1]["reason"])
+        self.assertAlmostEqual(rows[3]["area_m2"] / NM**2, 684)
+        self.assertEqual(rows[3], rows[-1])
+        self.assertEqual(field["params"]["target"]["state"], "overlap")
+        self.assertEqual(field["params"]["overrides"], {"L0:R2/L1:R2": 1e-9})
+        self.assertEqual(spec, fm.Woodpile().spec)
+        with self.assertRaisesRegex(ValueError, "topology changed"):
+            list(resolve_local_rules(
+                [{"geometry": "bars", "size_fields": [field]}],
+                [fm.Woodpile(name="bars", axis_spacing=rows[0]["axis_spacing_m"])], 5e-9,
+            ))
+
+    def test_penetration_series_reports_lost_selections_and_shell_singularities(self):
+        import fullmag as fm
+        rule = {"kind": "LocalRule", "params": {
+            "id": "removed", "name": "Removed layer", "frame": "object", "enabled": True,
+            "hmax": 1e-9, "transition": 0.0, "target": {"kind": "layers", "layer": 2, "state": "overlap"},
+        }}
+        row, = fm.WoodpileSpec().penetration_series([2e-9], size_fields=[rule])
+        self.assertEqual(row["missing_rule_ids"], ["removed"])
+        self.assertFalse(row["rebind_rule_ids"])
+        shell, = _nickel().penetration_series([60e-9])
+        self.assertFalse(shell["valid"])
+        self.assertIn("inner cores", shell["reason"])
+        for depths in [[], [False], [math.nan], [math.inf], [20e-9]]:
+            with self.subTest(depths=depths), self.assertRaises(ValueError):
+                fm.WoodpileSpec().penetration_series(depths)
+        with self.assertRaises(ValueError):
+            fm.WoodpileSpec(layers=1).penetration_series([1e-9])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            fm.WoodpileSpec().penetration_series([2e-9], size_fields=[rule, rule])
+
     def test_public_shape_roundtrip_through_remesh_and_render(self):
         import fullmag as fm
         from fullmag.meshing._gmsh_occ import is_occ_compatible

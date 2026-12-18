@@ -1965,6 +1965,75 @@
         "build_fn"
       ]
     },
+    "GeometryMeshHandle.material_pairs": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.material_pairs",
+      "name": "material_pairs",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "Material | MagnetoelasticMaterial | PublishedMaterialVersion",
+          "control": "material_ref",
+          "kind": "positional_or_keyword",
+          "meaning": "Other parameter for GeometryMeshHandle.material_pairs (Material | MagnetoelasticMaterial | PublishedMaterialVersion).",
+          "name": "other",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for GeometryMeshHandle.material_pairs (str).",
+          "name": "id",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "alias_of": "maximum_element_size",
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Maximum finite-element mesh edge length in meters.",
+          "name": "hmax",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Transition parameter for GeometryMeshHandle.material_pairs (float).",
+          "name": "transition",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "Sequence[str]",
+          "control": "string_list",
+          "default": [],
+          "default_repr": "()",
+          "kind": "keyword_only",
+          "meaning": "Exclude parameter for GeometryMeshHandle.material_pairs (Sequence[str]).",
+          "name": "exclude",
+          "required": false
+        }
+      ],
+      "summary": "Expand current whole-object material assignments into explicit interface rules.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "GeometryMeshHandle.optimize": {
       "domain": "mesh_workflow",
       "id": "GeometryMeshHandle.optimize",
@@ -55362,6 +55431,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "8e5598344351ee62a7854d461a40cb2bc6eccd8870598178aae44dedde9a8dc6",
+  "schema_sha256": "1de4451b5738a221f05898fbc2cfa342161f9e9200e279c5950af4a01c29a5b5",
   "schema_version": "dsl_schema.v1"
 }

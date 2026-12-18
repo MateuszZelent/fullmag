@@ -87,6 +87,12 @@ def validate_rule(rule: Mapping[str, Any]) -> None:
     for selector, key in (("region", "region_id"), ("pair", "other_id"), ("crossing", "hit_id")):
         if selector == kind and (not isinstance(target.get(key), str) or not target[key].strip()):
             raise ValueError(f"{kind} requires {key}")
+    if "first_id" in target or "shared_only" in target:
+        first = target.get("first_id")
+        if (kind != "pair" or not isinstance(first, str) or not first.strip()
+                or first == target["other_id"] or target.get("shared_only") is not True
+                or "center" in target):
+            raise ValueError("material pair needs two distinct objects and an unanchored shared interface")
     exclude = rule.get("exclude", [])
     overrides = rule.get("overrides", {})
     if not isinstance(exclude, list) or not all(isinstance(k, str) for k in exclude) or (
@@ -141,10 +147,16 @@ def _hits(target: dict, body: Any, owner: str, others: dict, regions: Sequence[d
         shape.setdefault("axis", [0., 0., 1.])
         yield target["region_id"], shape, region.get("frame", "object"), owner
     elif kind == "pair":
+        first = [owner]
+        if "first_id" in target:
+            first = [name for name, ids in others.items() if target["first_id"] in ids]
+            if len(first) != 1:
+                raise ValueError("missing or ambiguous first object, rebind pair")
         names = [name for name, ids in others.items() if target["other_id"] in ids]
-        if len(names) != 1 or names[0] == owner:
+        if len(names) != 1 or names == first:
             raise ValueError("missing or ambiguous second object, rebind pair")
-        yield target["other_id"], {**target, "other": names[0]}, None, None
+        physical = {"first": first[0]} if "first_id" in target else {}
+        yield target["other_id"], {**target, **physical, "other": names[0]}, None, None
     elif kind in ("crossing", "layers", "caps", "wall"):
         spec = getattr(body, "spec", None)
         if not isinstance(spec, WoodpileSpec):
@@ -324,13 +336,17 @@ def install_local_zone(gmsh, config, scale, volumes, surfaces):
         if kind == "wall":
             d = f"Max(0,F{distance(owner)}-{shape['thickness'] * scale:.17g})"
         elif kind == "pair":
-            a, b = owner, shape["other"]
+            a, b = shape.get("first", owner), shape["other"]
+            if not (surfaces or {}).get(a) or not (surfaces or {}).get(b):
+                raise ValueError(f"missing mesh surfaces for {a} or {b}, rebind pair")
             shared = sorted(set((surfaces or {}).get(a, ())) & set((surfaces or {}).get(b, ())))
             if shared:
                 pair = field.add("Distance")
                 field.setNumbers(pair, "SurfacesList", shared)
                 field.setNumber(pair, "Sampling", 32)
                 proximity = f"F{pair}"
+            elif shape.get("shared_only"):
+                return None
             elif "center" in shape or "thickness" in shape:
                 proximity = f"Max(F{distance(a)},F{distance(b)})"
             else:

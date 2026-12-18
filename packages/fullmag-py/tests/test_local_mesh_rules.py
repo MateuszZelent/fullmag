@@ -19,6 +19,98 @@ def plan(*fields, **policy):
 
 
 class LocalRules(unittest.TestCase):
+    def test_material_pair_roundtrip_exports_individual_rules_with_both_object_ids(self):
+        import fullmag as fm
+        from fullmag.runtime.script_builder import render_loaded_problem_as_script
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "grains.py"
+            path.write_text("""import fullmag as fm
+study = fm.study("material-interfaces")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.objects.mesh.defaults(maximum_element_size=2e-9, order=1)
+a = fm.Material(name="Py", Ms=8e5, A=1e-11, alpha=.01)
+b = fm.Material(name="Fe", Ms=9e5, A=1e-11, alpha=.01)
+left = study.geometry(fm.Box(4e-9,4e-9,4e-9),name="left",object_id="a-1")
+right = study.geometry(fm.Box(4e-9,4e-9,4e-9).translate((4e-9,0,0)),name="right",object_id="b-7")
+left.material = a
+right.material = b
+left.m = fm.texture.uniform(1,0,0)
+right.m = fm.texture.uniform(1,0,0)
+left.mesh.material_pairs(b,id="py-fe",name="Interfaces",hmax=1e-9)
+""", encoding="utf-8")
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            script = render_loaded_problem_as_script(loaded)
+            self.assertIn(".mesh.local_rule(", script)
+            self.assertNotIn(".material_pairs(", script)
+            path.write_text(script, encoding="utf-8")
+            restored = fm.load_problem_from_script(path, lightweight_assets=True)
+            def policy(problem):
+                return problem.runtime_metadata["mesh_workflow"]["per_geometry"][0]["size_fields"]
+            self.assertEqual(policy(loaded.problem), policy(restored.problem))
+            self.assertEqual(policy(restored.problem)[0]["params"]["target"], {
+                "kind":"pair", "first_id":"a-1", "other_id":"b-7", "shared_only":True,
+            })
+
+    def test_material_pair_expansion_is_explicit_atomic_and_excludes_only_selected_grains(self):
+        import fullmag as fm
+        with fm.execution_context():
+            study = fm.study("grains")
+            study.engine("fem")
+            a = fm.Material(name="a", Ms=8e5, A=1e-11, alpha=.01)
+            b = fm.Material(name="b", Ms=9e5, A=1e-11, alpha=.01)
+            objects = []
+            for i, material in enumerate([a, a, b, b]):
+                body = study.geometry(fm.Box(4e-9, 4e-9, 4e-9), name=f"grain{i}", object_id=f"obj{i}")
+                body.material = material
+                objects.append(body)
+            mesh = objects[0].mesh
+            with self.assertRaisesRegex(ValueError, "exclude"):
+                mesh.material_pairs(b, id="ab", name="Grains", hmax=1e-9, exclude=["lost"])
+            self.assertEqual(objects[0]._mesh_spec.size_fields, [])
+            mesh.material_pairs(b, id="ab", name="Grains", hmax=1e-9, exclude=["obj2"])
+            fields = objects[0]._mesh_spec.size_fields
+            self.assertEqual(len(fields), 2)
+            self.assertEqual([f["params"]["target"] for f in fields], [
+                {"kind":"pair", "first_id":first, "other_id":"obj3", "shared_only":True}
+                for first in ("obj0", "obj1")
+            ])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                mesh.material_pairs(b, id="ab", name="Grains", hmax=1e-9)
+            self.assertEqual(len(fields), 2)
+            self.assertEqual([obj.material for obj in objects], [a, a, b, b])
+            self.assertEqual(objects[1]._mesh_spec.size_fields, [])
+
+    def test_material_pairs_install_only_actual_shared_surfaces_for_the_physical_pair(self):
+        from unittest.mock import MagicMock
+        from fullmag.meshing._gmsh_fields import _configure_mesh_size_fields
+        from fullmag.meshing._local_rules import resolve_local_rules
+        shapes = [Box(size=(1e-8,)*3, name=name) for name in ("policy", "g1", "g2")]
+        entries = [{"geometry":g.geometry_name, "object_id":f"id-{g.geometry_name}"} for g in shapes]
+        entries[0]["size_fields"] = [rule(target={
+            "kind":"pair", "first_id":"id-g1", "other_id":"id-g2", "shared_only":True})]
+        installed, = resolve_local_rules(entries, shapes, 4e-9)
+        self.assertEqual(installed["resolved_target"]["first"], "g1")
+        for common in (True, False):
+            gmsh = MagicMock()
+            fields = [dict(installed)]
+            _configure_mesh_size_fields(gmsh, fields, hscale=1e6,
+                component_surface_tags={"policy":[42], "g1":[5], "g2":[42, 5 if common else 9]})
+            if common:
+                self.assertEqual(fields[0]["_gmsh_status"], "applied")
+                self.assertEqual(gmsh.model.mesh.field.setNumbers.call_args.args[2], [5])
+            else:
+                self.assertEqual(fields[0]["_gmsh_reason"], "not_adjacent")
+                self.assertEqual(fields[0]["_gmsh_status"], "skipped")
+                gmsh.model.mesh.field.add.assert_not_called()
+        entries[0]["size_fields"][0]["params"]["target"]["first_id"] = "missing"
+        with self.assertRaisesRegex(ValueError, "first object"):
+            list(resolve_local_rules(entries, shapes, 4e-9))
+
     def test_field_guided_point_requires_complete_measurement_provenance(self):
         origin = dict(generation_id="g", field_revision="s1", part_id="part",
                       metric="max_neighbor_angle", angle_rad=1.5, edge_length_m=3e-9)

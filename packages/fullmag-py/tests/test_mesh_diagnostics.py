@@ -38,6 +38,99 @@ def _hit(hit_id="crossing", x=0., **kwargs):
 
 
 class MeshDiagnosticsTests(unittest.TestCase):
+    def test_angle_proposal_uses_one_part_and_refuses_unmatched_undefined_or_uniform_fields(self):
+        from fullmag.meshing._local_rules import validate_rule
+        mesh = _mesh()
+        values = np.tile([1., 0., 0.], (9, 1))
+        values[1] = [-1., 0., 0.]
+        values[5:] = 0.0  # Air is outside the chosen part.
+        meta = dict(id="wall", marker=1, part_id="part-a", field_revision="f1",
+                    generation_id="g1", field_generation_id="g1",
+                    topology_hash="mesh-a", field_topology_hash="mesh-a")
+        row = diagnostics.suggest_magnetization_angle(mesh, values, **meta)
+        validate_rule(row)
+        np.testing.assert_allclose(row["target"]["center"], [.5e-9, 0., 0.])
+        self.assertEqual(row["field_origin"]["angle_rad"], math.pi)
+        self.assertEqual(row["hmax"], .5e-9)
+        for key in ["field_generation_id", "field_topology_hash"]:
+            with self.assertRaisesRegex(ValueError, "identity"):
+                diagnostics.suggest_magnetization_angle(mesh, values, **{**meta, key: "stale"})
+        for value in (0., 1., math.nan):
+            values[1, 0] = value
+            with self.assertRaises(ValueError):
+                diagnostics.suggest_magnetization_angle(mesh, values, **meta)
+
+    def test_quality_proposal_matches_world_box_and_threshold_order(self):
+        from fullmag.meshing._local_rules import validate_rule
+        mesh = _mesh()
+        centroid = mesh.nodes[mesh.elements[0]].mean(axis=0).tolist()
+        ranking = [dict(element_index=0, centroid=centroid)]
+        metrics = dict(gamma=dict(min=.07), sicn=dict(p05=.09), edge_length=dict(mean=2e-9))
+        mesh.statistics_ir = lambda name: {"global": metrics, "worst_elements_by_metric":
+                                           {"gamma": ranking, "sicn": ranking}}
+        def proposal():
+            return diagnostics.suggest_quality(mesh, id="quality", generation_id="g1")
+        row = proposal()
+        validate_rule(row)
+        self.assertEqual(row["origin"]["metric"], "gamma")
+        self.assertEqual(row["target"]["size"], [8e-9]*3)
+        self.assertEqual(row["hmax"], 1e-9)
+        self.assertEqual(row["frame"], "world")
+        metrics["gamma"]["min"] = .08
+        self.assertEqual(proposal()["origin"]["metric"], "sicn")
+        ranking[0]["centroid"] = [0., 0., 0.]
+        with self.assertRaisesRegex(ValueError, "centroid"):
+            proposal()
+        metrics["sicn"]["p05"] = .1
+        self.assertIsNone(proposal())
+        metrics["gamma"] = None
+        with self.assertRaisesRegex(ValueError, "statistics"):
+            proposal()
+
+    def test_pair_anchor_uses_connected_clipped_interfaces_and_rejects_lost_selection(self):
+        import fullmag as fm
+        from fullmag.meshing._gmsh_types import MeshOptions
+        from fullmag.meshing.mesh_build_report import _build_shared_domain_build_report
+
+        mesh = _mesh()
+        mesh.nodes = np.vstack([mesh.nodes[:5], mesh.nodes[:5] + [4e-9, 0., 0.]])
+        mesh.elements = np.vstack([mesh.elements[:2], mesh.elements[:2] + 5])
+        mesh.element_markers = np.array([1, 2, 1, 2])
+        mesh.cell_types = np.array(["tet4"] * 4)
+        markers = [{"geometry_name": "geom", "marker": 1}, {"geometry_name": "right", "marker": 2}]
+        def build(x, radius):
+            target = dict(kind="pair", other="right", center=[x, 0., 0.], radius=radius)
+            field = dict(_hit("pair"), kind="LocalZone", resolved_target=target, _gmsh_status="applied")
+            return _build_shared_domain_build_report(
+                [fm.Box(10e-9, 10e-9, 10e-9, name=name) for name in ("geom", "right")],
+                fm.FEM(order=1, hmax=1e-9), airbox=None, mesh_workflow={}, per_object_recipes=None,
+                size_fields=[field], region_markers=markers, build_mode="conformal_occ",
+                fallbacks_triggered=[], mesh_options=MeshOptions(), realized_mesh=mesh,
+            ).size_fields_realized[0]
+        for x in (0., 4e-9):
+            row = build(x, 1.1e-9)
+            self.assertEqual(row["pair_components"], 1)
+            self.assertEqual(row["measurement"]["count"], 2)
+        with self.assertRaisesRegex(ValueError, "2 components.*rebind"):
+            build(2e-9, 4e-9)
+        with self.assertRaisesRegex(ValueError, "0 components.*rebind"):
+            build(2e-9, .25e-9)
+
+    def test_gap_anchor_components_use_shared_faces_not_corner_contact(self):
+        mesh = _mesh()
+        mesh.element_markers = np.array([1, 0, 2])
+        markers = [{"geometry_name": "geom", "marker": 1}, {"geometry_name": "right", "marker": 2}]
+        pair = dict(_hit("pair"), resolved_target={
+            "kind": "pair", "other": "right", "thickness": 5e-9, "center": [0., 0., 0.], "radius": 6e-9,
+        })
+        row, = diagnostics.measure_hits(mesh, [pair], region_markers=markers)
+        self.assertEqual(row["pair_components"], 2)
+        self.assertEqual(row["measurement"]["reason"], "ambiguous_pair_anchor")
+        pair["resolved_target"]["radius"] = 1e-9
+        row, = diagnostics.measure_hits(mesh, [pair], region_markers=markers)
+        self.assertEqual(row["pair_components"], 1)
+        self.assertEqual(row["measurement"]["count"], 2)
+
     def test_surface_distance_obeys_common_face_wall_owner_and_pair_gap(self):
         mesh = _mesh()
         mesh.element_markers = np.array([1, 2, 0])

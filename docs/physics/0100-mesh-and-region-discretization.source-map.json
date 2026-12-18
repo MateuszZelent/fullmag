@@ -478,6 +478,18 @@
       "evidence_status": "source tests; no new solver/PBC qualification"
     },
     {
+      "id": "local-material-selection",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "material_pairs",
+      "responsibility": "Rozwinięcie wyboru materiałów do par obiektów."
+    },
+    {
+      "id": "local-pair-components",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "_interface_components",
+      "responsibility": "Spójność wspólnej granicy po ograniczeniu kulą."
+    },
+    {
       "id": "local-field-selection",
       "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
       "symbol": "resolve_local_rules",
@@ -648,6 +660,72 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "normalized to geometry_assets.fem_domain_mesh_asset.mesh.nodes in metres",
         "source": "packages/fullmag-py/src/fullmag/meshing/persistence.py::import_comsol_mesh"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.other",
+        "type": "Material",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Drugi przypisany materiał magnetyczny.",
+        "meaning": "Druga grupa obiektów.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target.other_id",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.id",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Niepusty prefiks, wynikowe ID unikalne.",
+        "meaning": "Tożsamość generowanych reguł.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Niepusta nazwa.",
+        "meaning": "Etykieta z identyfikatorami obu obiektów.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.hmax",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Docelowy rozmiar elementów.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.transition",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Skończone i nieujemne.",
+        "meaning": "Zasięg przejścia.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
+      },
+      {
+        "python": "GeometryMeshHandle.material_pairs.exclude",
+        "type": "Sequence[str]",
+        "default": "()",
+        "si_unit": "1",
+        "validation": "Unikalne ID obiektów, co najmniej jedna para po wykluczeniach.",
+        "meaning": "Pominięte obiekty przed rozwinięciem.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs"
       },
       {
         "python": "GeometryMeshHandle.local_rule.id",
