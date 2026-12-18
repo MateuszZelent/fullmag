@@ -48,8 +48,8 @@ const CHECKOUT_CLAIM_TIMEOUT_MS = 8 * HOUR_MS;
 // Cold CUDA dependencies can take over nine hours before the launcher's two
 // four-hour publication phases (source sync and Make) have even started.
 const MANAGED_CHECKOUT_TIMEOUT_MS = (12 + 4 + 4) * HOUR_MS;
-// Cold Next.js dev compilation of `/workspace` can take ~2.5-5 min on a fresh slot.
-const MAX_FRONTEND_WARMUP_MS = 6 * 60 * 1000;
+// Cold Next.js dev compilation of `/workspace` can take ~2.5-10+ min on a fresh slot under load.
+const MAX_FRONTEND_WARMUP_MS = 15 * 60 * 1000;
 
 export interface ProvisionedTargetResult {
   readonly targetUrl: string;
@@ -146,6 +146,7 @@ export interface AttemptExecutionContext {
     targetCommit?: string | null;
     nodeId?: string | null;
     stageKey?: AttemptStageKey;
+    timeoutS?: number;
   }) => Promise<RepoSuiteExecutionResult>;
   readonly executeFullmagBackendPython?: (options: {
     checkoutId: string;
@@ -953,10 +954,12 @@ export class WorkerRunnerLoop {
           needs_frontend: false,
           mode: "repo_suite",
           repo_suite_key: options.repoSuiteKey,
+          timeout_s: options.timeoutS ?? assignment.timeout_s,
         });
 
+        let pollMs = 350;
         while (!abortController.signal.aborted) {
-          const state = await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
+          const state = await readManagedJob(job.job_id);
           if (state.status === "failed") {
             throw new Error(state.error || `Izolowany zestaw '${options.repoSuiteKey}' zakończył się błędem.`);
           }
@@ -975,7 +978,8 @@ export class WorkerRunnerLoop {
               cases: Array.isArray(evt.cases) ? (evt.cases as AttemptTestCaseInput[]) : [],
             };
           }
-          await new Promise((r) => setTimeout(r, 350));
+          await new Promise((r) => setTimeout(r, pollMs));
+          pollMs = Math.min(5_000, Math.round(pollMs * 1.5));
         }
         throw new Error("Anulowano lub przekroczono czas oczekiwania na wykonanie zestawu repo.");
       };

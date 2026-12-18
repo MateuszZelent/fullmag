@@ -532,7 +532,7 @@ export default {
 `.trimStart();
 }
 
-export const DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS = 6 * 60 * 1000;
+export const DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS = 15_000;
 const DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS = 2_000;
 
@@ -1564,6 +1564,7 @@ export default class TestLabLiveReporter {
       TESTLAB_TARGET_OBSERVER_URL: apiTargetUrl,
       TESTLAB_WEBGL_PROFILE: webglProfile,
       TESTLAB_ASSERTION_TIMEOUT_MS: String(Math.min(15_000, assignment.timeout_s * 500)),
+      TESTLAB_SCENARIO_TIMEOUT_MS: String(assignment.timeout_s * 1000),
       ...(assignment.allocated_gpu?.model
         ? { TESTLAB_ALLOCATED_GPU_MODEL: assignment.allocated_gpu.model }
         : {}),

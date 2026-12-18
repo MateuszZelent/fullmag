@@ -17,6 +17,9 @@ import {
 import {
   captureStageBaseline,
   checkSceneRevisionBarrier,
+  DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS,
+  DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS,
+  resolveComputeBarrierTimeoutMs,
   resolveStageApiBaseUrl,
   waitForApiV2Barrier,
   type StageExecutionContext,
@@ -2624,4 +2627,42 @@ test("src/stages/ and all testlab/workers/*/src/ files contain zero waitForTimeo
       else process.env[k] = v;
     }
   }
+});
+
+test("resolveComputeBarrierTimeoutMs scales mesh/simulation barriers with scenario timeout_s while preserving explicit overrides", () => {
+  assert.equal(DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS, 10 * 60 * 1000);
+  assert.equal(DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS, 60 * 60 * 1000);
+
+  // Explicit barrier timeout_ms wins over everything
+  assert.equal(
+    resolveComputeBarrierTimeoutMs(45_000, 1500, DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS, {
+      TESTLAB_SCENARIO_TIMEOUT_MS: "14400000",
+    }),
+    45_000,
+  );
+  // Explicit ctx.defaultBarrierTimeoutMs (unit tests) wins over env
+  assert.equal(
+    resolveComputeBarrierTimeoutMs(undefined, 1500, DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS, {
+      TESTLAB_SCENARIO_TIMEOUT_MS: "14400000",
+    }),
+    1500,
+  );
+  // Live Playwright runs inherit multi-hour TESTLAB_SCENARIO_TIMEOUT_MS
+  assert.equal(
+    resolveComputeBarrierTimeoutMs(undefined, undefined, DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS, {
+      TESTLAB_SCENARIO_TIMEOUT_MS: "14400000",
+    }),
+    14_400_000,
+  );
+  // Missing/invalid env falls back to realistic compute barrier defaults
+  assert.equal(
+    resolveComputeBarrierTimeoutMs(undefined, undefined, DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS, {}),
+    DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS,
+  );
+  assert.equal(
+    resolveComputeBarrierTimeoutMs(undefined, undefined, DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS, {
+      TESTLAB_SCENARIO_TIMEOUT_MS: "invalid",
+    }),
+    DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS,
+  );
 });

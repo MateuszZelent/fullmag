@@ -10804,9 +10804,9 @@ export class TestLabStore {
         ? input.max_actions
         : 25;
     const timeoutS =
-      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 3600
+      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 14_400
         ? input.timeout_s
-        : 600;
+        : 1800;
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()

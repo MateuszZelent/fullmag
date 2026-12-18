@@ -921,7 +921,7 @@ export function inferStageBarriers(
       const reqRec = asRecord(act.requestBody);
       const cmdKind = typeof reqRec?.kind === "string" ? reqRec.kind.toLowerCase() : "";
       if (cmdKind === "mesh_build" || cmdKind === "fdm_grid_refresh") {
-        putBarrier({ kind: "mesh_build_completed", timeout_ms: 60_000 });
+        putBarrier({ kind: "mesh_build_completed" });
       } else if (cmdKind === "close") {
         putBarrier({ kind: "project_lifecycle_state", expect_no_session: true });
       } else if (
@@ -936,7 +936,6 @@ export function inferStageBarriers(
         putBarrier({
           kind: "simulation_run_completed",
           command_kind: cmdKind,
-          timeout_ms: 180_000,
         });
       }
     }
@@ -975,10 +974,10 @@ export function inferStageBarriers(
     } else if (loc.strategy === "action_id" || loc.strategy === "command_id") {
       const id = loc.strategy === "action_id" ? loc.action_id : loc.command_id;
       if (/^meshing\.(?:build|remesh|refresh)/i.test(id)) {
-        putBarrier({ kind: "mesh_build_completed", timeout_ms: 60_000 });
+        putBarrier({ kind: "mesh_build_completed" });
         putBarrier({ kind: "field_revision_rendered" });
       } else if (/^simulation\.(?:run|start|relax|solve)\b/i.test(id)) {
-        putBarrier({ kind: "simulation_run_completed", timeout_ms: 180_000 });
+        putBarrier({ kind: "simulation_run_completed" });
         putBarrier({ kind: "field_revision_rendered" });
       } else if (/^(?:start\.new|project\.new|project\.open)/i.test(id)) {
         putBarrier({ kind: "project_lifecycle_state" });
