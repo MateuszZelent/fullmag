@@ -332,6 +332,14 @@ RUN git clone --no-hardlinks /tmp/build/libCEED /tmp/build/libCEED-cpu && \
     make -C /tmp/build/libCEED-cpu CUDA_DIR= ROCM_DIR= SYCL_DIR= MAGMA_DIR= \
       install prefix=/opt/fullmag-mfem-cpu
 
+# GCC 11 also crashes during SRA on the host-only dgtrace integrator.
+# Configure the workaround here so CPU changes preserve the CUDA build.
+RUN test -s /tmp/build/mfem/CMakeLists.txt && \
+    printf '%s\n' '' \
+      'if(NOT MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")' \
+      '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-tree-sra>")' \
+      'endif()' >> /tmp/build/mfem/CMakeLists.txt
+
 # The CPU FEM client is compiled with the host C++ compiler. Keep its MFEM
 # headers and library in a separate, CUDA-free prefix so SparseMatrix has the
 # same layout on both sides of the ABI. The GPU installation above is intact.

@@ -29,7 +29,7 @@ def run_instructions():
 
 class MfemCudaFastCompileTests(unittest.TestCase):
     def test_gcc11_workaround_covers_both_ices_only_for_mfem_cuda_host_code(self):
-        fixes = [cmd for cmd in run_instructions() if "-fno-tree-sra" in cmd]
+        fixes = [cmd for cmd in run_instructions() if "-Xcompiler=-fno-tree-sra" in cmd]
         self.assertEqual(len(fixes), 1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -46,6 +46,24 @@ class MfemCudaFastCompileTests(unittest.TestCase):
                 "project(mfem)", "",
                 'if(MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")',
                 '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-tree-sra>")',
+                'endif()',
+            ])
+
+    def test_gcc11_cpu_sra_workaround_is_private_to_the_cpu_mfem_target(self):
+        commands = run_instructions()
+        fixes = [cmd for cmd in commands if "-fno-tree-sra" in cmd and "-Xcompiler" not in cmd]
+        self.assertEqual(len(fixes), 1)
+        cpu = next(c for c in commands if "cmake -S /tmp/build/mfem -B /tmp/build/mfem/build-cpu " in c)
+        self.assertEqual(commands.index(fixes[0]) + 1, commands.index(cpu))
+        with tempfile.TemporaryDirectory() as directory:
+            cmake = Path(directory) / "CMakeLists.txt"
+            cmake.write_text("project(mfem)\n")
+            cmd = fixes[0].replace("/tmp/build/mfem", shlex.quote(directory))
+            subprocess.run(["bash", "-ec", cmd], check=True, timeout=10)
+            self.assertEqual(cmake.read_text().splitlines(), [
+                "project(mfem)", "",
+                'if(NOT MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")',
+                '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-tree-sra>")',
                 'endif()',
             ])
 
