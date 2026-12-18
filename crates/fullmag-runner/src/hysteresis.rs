@@ -3878,6 +3878,10 @@ fn execute_settle_step_at_field(
     match backend_plan {
         BackendPlanIR::Fdm(fdm) => {
             let mut mutated_fdm = fdm.clone();
+            if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
+                mutated_fdm.material.damping = alpha;
+                mutated_fdm.material.alpha_field = None;
+            }
             mutated_fdm.initial_magnetization = initial_magnetization.to_vec();
             mutated_fdm.external_field = Some(H_ext);
             mutated_fdm.relaxation = Some(control);
@@ -9188,6 +9192,36 @@ mod tests {
 
         assert_eq!(metrics.loop_closure_summary.status, "closed");
         assert_eq!(metrics.metric_statuses["loop_area"].status, "available");
+    }
+
+    #[test]
+    fn fdm_settle_uses_step_damping_instead_of_material_damping() {
+        let run = |material_alpha: f64, step_alpha: f64| {
+            let mut problem = minimal_fdm_hysteresis_problem();
+            problem.materials[0].damping = material_alpha;
+            let StudyIR::Hysteresis {
+                settle_pipeline: Some(SettlePipelineIR::Sequence { steps }),
+                ..
+            } = &mut problem.study else {
+                panic!("expected a hysteresis sequence");
+            };
+            let SettleStepIR::Relax { alpha, timestep_s, .. } = &mut steps[0] else {
+                panic!("expected a relaxation step");
+            };
+            *alpha = step_alpha;
+            *timestep_s = Some(1.0e-12);
+            let dir = tempfile::tempdir().unwrap();
+            let result = crate::run_problem_with_callback(&problem, 0.0, dir.path(), 1, |_| {
+                StepAction::Continue
+            })
+            .unwrap();
+            assert_eq!(problem.materials[0].damping, material_alpha);
+            result.final_magnetization[0][2]
+        };
+        let reference = run(1.0, 1.0);
+        assert!(reference > 0.0);
+        assert_eq!(run(1.0e-4, 1.0), reference);
+        assert!(run(1.0, 0.01) < reference);
     }
 
     #[test]

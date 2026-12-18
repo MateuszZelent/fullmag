@@ -530,7 +530,7 @@
       "id": "runner-settle",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "execute_settle_step_at_field",
-      "responsibility": "Per-lane field injection: overwrite the plan external_field with H_i and run the settle step."
+      "responsibility": "Apply the field and the step damping to the local plan before dispatch."
     },
     {
       "id": "runner-probe",

@@ -179,6 +179,12 @@ millitesla with the same convention; $1$ nT is `1e-6` mT.
 ### 3.3 Settle Pipeline and Retry Semantics
 - Each hysteresis field point owns a settle pipeline made of relaxation,
   minimization, or dynamics-settle steps.
+- On a single FDM grid, `RelaxStep.alpha` (default 1) and
+  `DynamicsSettleStep.damping` specify a positive, finite, dimensionless
+  damping for that attempt. The runner applies the value from `SettleStepIR`
+  to a copy of the material and clears its cellwise damping field. The next
+  stage starts with the original material. A direct minimizer has no LLG time
+  derivative. CUDA reuse requires the same damping and cellwise field mode.
 - Each settle step may define an explicit fixed `timestep_s` in seconds. When
   present, the runtime must pass it to the backend for that algorithm attempt
   and disable backend adaptive stepping for the attempt. When omitted, the
@@ -584,6 +590,12 @@ $\mathbf{H}_{\text{ext}, i}$; this is why the sweep replaces `b_ext`.
   inconsistent with the snapshot sample axis.
 
 ### 5.2 Cross-Backend Checks
+
+For single-grid FDM, compare two materials with different damping at the same
+`RelaxStep(alpha=1)` and fixed step size. The final vectors must agree. Change
+the step damping alone and check that the transient changes. See
+`fdm_settle_uses_step_damping_instead_of_material_damping`.
+
 - Matching coercivity and remanence between FDM and FEM solver references.
 
 ### 5.3 Bias-Field Evidence
@@ -713,7 +725,7 @@ The full mapping of equations, symbols, parameters, and lanes is in
 | `crates/fullmag-runner/src/hysteresis.rs` | `hysteresis_bias_h_apm` | Read bias_field_mT from the study and convert it to A/m. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `field_mT_to_h_apm` | Convert mu0 H in mT to H in A/m. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `hysteresis_field_axis` | Resolve u_H from orientation or direction (default +z). |
-| `crates/fullmag-runner/src/hysteresis.rs` | `execute_settle_step_at_field` | Per-lane field injection: overwrite the plan external_field with H_i and run the settle step. |
+| `crates/fullmag-runner/src/hysteresis.rs` | `execute_settle_step_at_field` | Apply the field and the step damping to the local plan before dispatch. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_saturation_probe` | Auto-saturation probe points with the bias applied. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_angular_family_variant` | Angular-family variant sweeps. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_adaptive_refinement` | Adaptive refinement points with the bias applied. |
