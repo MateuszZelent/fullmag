@@ -263,7 +263,7 @@ pub async fn get_mesh_semantics(
             ))
         })?;
     let shared_domain_config =
-        serde_json::to_value(&scene.study.shared_domain_mesh).map_err(|error| {
+        serde_json::to_value(scene.study.authored_shared_domain_mesh()).map_err(|error| {
             ApiError::internal(format!(
                 "failed to serialize shared-domain mesh semantics config: {error}"
             ))
@@ -305,8 +305,7 @@ pub async fn get_mesh_semantics(
             .as_ref()
             .map(|workspace| MeshBuildDiagnosticsResource {
                 mesh_quality_summary: workspace.get("mesh_quality_summary").cloned(),
-                mesh_statistics: workspace_mesh_statistics(workspace, snapshot.fem_mesh.as_deref())
-                    .cloned(),
+                mesh_statistics: workspace_mesh_statistics(workspace, snapshot.fem_mesh.as_deref()),
                 last_build_summary: workspace.get("last_build_summary").cloned(),
                 mesh_pipeline_status: workspace.get("mesh_pipeline_status").cloned(),
                 last_build_error: workspace
@@ -534,6 +533,37 @@ fn mesh_build_policy_diff(mesh_workspace: &Value) -> Option<Vec<MeshBuildPolicyD
     .and_then(|value| serde_json::from_value(value).ok())
 }
 
+/// An attached IR report belongs to its topology. A workspace projection
+/// needs its own publication identity before it can stand in for that report.
+/// Projects saved before the live mesh was persisted can still expose their
+/// standalone historical report, without a current generation identifier.
+fn workspace_describes_displayed_mesh(snapshot: &SessionStateResponse, workspace: &Value) -> bool {
+    let Some(mesh) = snapshot.fem_mesh.as_deref() else { return true };
+    let Some(generation) = mesh.generation_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    let summary = &workspace["last_build_summary"];
+    let mut matched = false;
+    for document in [
+        workspace, summary, &workspace["mesh_summary"], &workspace["shared_domain_build_report"],
+        &summary["shared_domain_build_report"], &workspace["shared_domain_report"],
+        &workspace["shared_domain_report"]["shared_domain_build_report"],
+        &workspace["size_fields_realized"], &workspace["realized_size_fields"],
+        &summary["size_fields_realized"], &summary["realized_size_fields"],
+    ] {
+        for key in ["generation_id", "mesh_generation_id"] {
+            if let Some(value) = document.get(key).filter(|v| !v.is_null()) {
+                if value.as_str() != Some(generation) {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+    }
+    matched && workspace["geometry_input_binding"]["generation_id"]
+        .as_str().is_none_or(|id| id == generation)
+}
+
 fn typed_shared_domain_build_report(
     snapshot: &SessionStateResponse,
     mesh_workspace: &Value,
@@ -542,6 +572,9 @@ fn typed_shared_domain_build_report(
     // it. Older workspace metadata must not hide a conflicting certificate.
     if let Some(report) = snapshot.fem_mesh.as_ref().and_then(|mesh| mesh.build_report.as_ref()) {
         return typed_shared_domain_build_report_from_ir(snapshot, report);
+    }
+    if !workspace_describes_displayed_mesh(snapshot, mesh_workspace) {
+        return None;
     }
     let value = first_workspace_value(
         mesh_workspace,
@@ -937,7 +970,7 @@ pub async fn get_mesh_shared_domain_config(
     let (snapshot, request_context) = current_snapshot_with_context(&state).await?;
     let scene = current_scene_document(&snapshot)?;
     let config = json_object_map(
-        serde_json::to_value(&scene.study.shared_domain_mesh).map_err(|error| {
+        serde_json::to_value(scene.study.authored_shared_domain_mesh()).map_err(|error| {
             ApiError::internal(format!(
                 "failed to serialize shared-domain mesh config: {error}"
             ))
@@ -1012,15 +1045,23 @@ pub async fn get_mesh_shared_domain_report(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<MeshSharedDomainReportResource>, ApiError> {
     let snapshot = current_snapshot(&state).await?;
-    let mesh_workspace = current_mesh_workspace(&snapshot)?;
+    let workspace = current_mesh_workspace(&snapshot)?;
+    let mesh_workspace = if workspace_describes_displayed_mesh(&snapshot, workspace) {
+        workspace
+    } else {
+        &Value::Null
+    };
+    let mut build = typed_shared_domain_build_report(&snapshot, workspace);
+    let fields = projected_size_fields(&snapshot, workspace, build.as_mut());
     let mut report = json!({
+        "mesh_generation_id": snapshot.fem_mesh.as_ref().and_then(|mesh| mesh.generation_id.as_deref()),
         "mesh_summary": mesh_workspace.get("mesh_summary").cloned().unwrap_or(Value::Null),
-        "mesh_statistics": workspace_mesh_statistics(mesh_workspace, snapshot.fem_mesh.as_deref()).cloned().unwrap_or(Value::Null),
+        "mesh_statistics": workspace_mesh_statistics(mesh_workspace, snapshot.fem_mesh.as_deref()).unwrap_or(Value::Null),
         "mesh_cost_report": mesh_workspace.get("mesh_cost_report").cloned().unwrap_or(Value::Null),
         "mesh_pipeline_status": mesh_workspace.get("mesh_pipeline_status").cloned().unwrap_or(Value::Null),
         "last_build_summary": mesh_workspace.get("last_build_summary").cloned().unwrap_or(Value::Null),
     });
-    if let Some(build_report) = typed_shared_domain_build_report(&snapshot, mesh_workspace) {
+    if let Some(build_report) = build {
         if let Some(automatic) = build_report
             .operation_statuses
             .iter()
@@ -1034,6 +1075,12 @@ pub async fn get_mesh_shared_domain_report(
         {
             target.extend(fields);
         }
+    }
+    if fields.source.as_deref() == Some("unavailable") {
+        report["size_fields_unavailable_reason"] = json!(fields.reason);
+    } else {
+        // Explicit zero survives the typed report's skip_serializing_if.
+        report["size_fields_realized"] = json!(fields.fields);
     }
     Ok(Json(MeshSharedDomainReportResource {
         revision: snapshot.mesh_revision,
@@ -1627,8 +1674,84 @@ pub async fn get_mesh_realized_size_fields(
 ) -> Result<Json<MeshRealizedSizeFieldsResource>, ApiError> {
     let snapshot = current_snapshot(&state).await?;
     let mesh_workspace = current_mesh_workspace(&snapshot)?;
-    let realized_size_fields = normalize_realized_size_fields_payload(first_workspace_value(
-        mesh_workspace,
+    let mesh_generation_id = snapshot.fem_mesh.as_ref().and_then(|mesh| mesh.generation_id.clone());
+    let binding = &mesh_workspace["geometry_input_binding"];
+    let input_sha256 = mesh_generation_id.as_ref()
+        .filter(|id| binding["generation_id"].as_str() == Some(id.as_str()))
+        .and_then(|_| binding["input_sha256"].as_str())
+        .map(str::to_owned);
+    Ok(Json(MeshRealizedSizeFieldsResource {
+        revision: snapshot.mesh_revision,
+        mesh_generation_id,
+        input_sha256,
+        realized_size_fields: current_size_fields(&snapshot, mesh_workspace),
+    }))
+}
+
+fn unavailable_size_fields(reason: &str) -> MeshRealizedSizeFieldsPayload {
+    MeshRealizedSizeFieldsPayload {
+        source: Some("unavailable".into()),
+        reason: Some(reason.into()),
+        fields: Vec::new(),
+    }
+}
+
+fn current_size_fields(
+    snapshot: &SessionStateResponse,
+    workspace: &Value,
+) -> MeshRealizedSizeFieldsPayload {
+    let mut report = typed_shared_domain_build_report(snapshot, workspace);
+    projected_size_fields(snapshot, workspace, report.as_mut())
+}
+
+fn projected_size_fields(
+    snapshot: &SessionStateResponse,
+    workspace: &Value,
+    report: Option<&mut MeshSharedDomainBuildReportResource>,
+) -> MeshRealizedSizeFieldsPayload {
+    let mesh = snapshot.fem_mesh.as_deref();
+    let current_report = mesh.and_then(|mesh| mesh.build_report.as_ref()).is_some();
+    let generation = mesh.and_then(|mesh| mesh.generation_id.as_deref());
+    let summary = &workspace["last_build_summary"];
+    let recorded_generation = summary["mesh_generation_id"].as_str();
+    let bound = workspace_describes_displayed_mesh(snapshot, workspace);
+    if !bound && !current_report {
+        return unavailable_size_fields("No size field report is bound to the displayed mesh generation.");
+    }
+
+    // Use the same projection as the shared-domain report. Empty IR vectors
+    // also represent missing metadata in older projects. Require explicit
+    // evidence of zero from this generation before displaying a zero count.
+    let workspace_report = [
+        &workspace["shared_domain_build_report"],
+        &summary["shared_domain_build_report"],
+        &workspace["shared_domain_report"]["shared_domain_build_report"],
+    ]
+    .into_iter()
+    .find(|report| !report.is_null());
+    if let Some(report) = report {
+        let explicit_zero = if current_report {
+            bound && generation.is_some() && generation == recorded_generation
+                && summary["size_field_count"].as_u64() == Some(0)
+        } else {
+            workspace_report
+                .and_then(|raw| raw["size_fields_realized"].as_array())
+                .is_some_and(Vec::is_empty)
+        };
+        if !report.size_fields_realized.is_empty() || explicit_zero {
+            return MeshRealizedSizeFieldsPayload {
+                source: Some("shared_domain_build_report".into()),
+                reason: None,
+                fields: std::mem::take(&mut report.size_fields_realized),
+            };
+        }
+    }
+    if current_report || workspace_report.is_some_and(|raw| raw.get("size_fields_realized").is_some()) {
+        return unavailable_size_fields("The current build has no verifiable size field report.");
+    }
+
+    normalize_realized_size_fields_payload(first_workspace_value(
+        workspace,
         &[
             &["size_fields_realized"],
             &["realized_size_fields"],
@@ -1637,63 +1760,40 @@ pub async fn get_mesh_realized_size_fields(
             &["shared_domain_report", "size_fields_realized"],
             &["shared_domain_report", "realized_size_fields"],
         ],
-    ));
-    Ok(Json(MeshRealizedSizeFieldsResource {
-        revision: snapshot.mesh_revision,
-        realized_size_fields,
-    }))
+    ))
 }
 
 fn normalize_realized_size_fields_payload(raw: Option<Value>) -> MeshRealizedSizeFieldsPayload {
     let Some(value) = raw else {
-        return MeshRealizedSizeFieldsPayload {
-            source: Some("unavailable".to_string()),
-            reason: Some(
-                "size_fields_realized is missing from the current mesh workspace/build report"
-                    .to_string(),
-            ),
-            fields: Vec::new(),
-        };
+        return unavailable_size_fields("The current mesh has no recorded size field report.");
     };
-
-    match value {
-        Value::Array(fields) => MeshRealizedSizeFieldsPayload {
-            source: None,
-            reason: None,
-            fields: fields
-                .into_iter()
-                .filter_map(realized_size_field_from_value)
-                .collect(),
+    let source = value.get("source").and_then(Value::as_str).map(str::to_owned);
+    let reason = value.get("reason").and_then(Value::as_str).map(str::to_owned);
+    if source.as_deref() == Some("unavailable") {
+        return unavailable_size_fields(reason.as_deref().unwrap_or("Size field report unavailable."));
+    }
+    let entries = match value {
+        Value::Array(entries) => entries,
+        Value::Object(mut object) => match object.remove("fields") {
+            Some(Value::Array(entries)) => entries,
+            Some(entry) => vec![entry],
+            None => vec![Value::Object(object)],
         },
-        Value::Object(mut object) => {
-            let fields_value = object.remove("fields");
-            let fields = match fields_value {
-                Some(Value::Array(fields)) => fields
-                    .into_iter()
-                    .filter_map(realized_size_field_from_value)
-                    .collect(),
-                Some(field) => realized_size_field_from_value(field).into_iter().collect(),
-                None => realized_size_field_from_value(Value::Object(object.clone()))
-                    .into_iter()
-                    .collect(),
-            };
-            MeshRealizedSizeFieldsPayload {
-                source: object
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                reason: object
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                fields,
-            }
-        }
-        _ => MeshRealizedSizeFieldsPayload {
-            source: Some("unavailable".to_string()),
-            reason: Some("size_fields_realized has an unsupported payload shape".to_string()),
-            fields: Vec::new(),
-        },
+        _ => return unavailable_size_fields("The size field report has an unsupported format."),
+    };
+    let Some(fields) = entries
+        .into_iter()
+        .map(realized_size_field_from_value)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return unavailable_size_fields("The size field report contains an invalid entry.");
+    };
+    MeshRealizedSizeFieldsPayload {
+        // Empty vectors are omitted by the v2 serializer. Retain the source
+        // so an explicit empty list remains distinguishable from missing data.
+        source: if fields.is_empty() { Some("workspace".into()) } else { source },
+        reason,
+        fields,
     }
 }
 
@@ -1724,6 +1824,17 @@ fn realized_size_field_from_value(value: Value) -> Option<MeshRealizedSizeFieldR
         .and_then(|value| value.as_i64());
     let params = object.remove("params");
     Some(MeshRealizedSizeFieldResource {
+        origin: serde_json::from_value(object.remove("origin").unwrap_or(Value::Null)).ok()?,
+        field_origin: serde_json::from_value(object.remove("field_origin").unwrap_or(Value::Null)).ok()?,
+        resolved_target: object.remove("resolved_target"),
+        owner_object_id: object.remove("owner_object_id").and_then(string_from_value),
+        rule_id: object.remove("rule_id").and_then(string_from_value),
+        rule_name: object.remove("rule_name").and_then(string_from_value),
+        hit_id: object.remove("hit_id").and_then(string_from_value),
+        pair_components: serde_json::from_value(object.remove("pair_components").unwrap_or(Value::Null)).ok()?,
+        pair_component_basis: serde_json::from_value(object.remove("pair_component_basis").unwrap_or(Value::Null)).ok()?,
+        measurement: serde_json::from_value(object.remove("measurement").unwrap_or(Value::Null)).ok()?,
+        coverage: serde_json::from_value(object.remove("coverage").unwrap_or(Value::Null)).ok()?,
         kind,
         status,
         source,
@@ -2634,6 +2745,7 @@ pub async fn get_mesh_object_config(
         (status = 200, description = "Committed per-object mesh config", body = MeshObjectConfigResource),
         (status = 400, description = "Invalid per-object mesh config payload"),
         (status = 404, description = "No active workspace or object"),
+        (status = 409, description = "Object mesh policy changed since the draft revision"),
     ),
     tag = "meshing"
 )]
@@ -2665,9 +2777,36 @@ pub async fn replace_mesh_object_config(
         .ok_or_else(|| ApiError::not_found(format!("object not found: {object_id}")))?;
     object.object_mesh = config.clone();
     object.mesh_override = config.clone();
-    let committed =
-        crate::commit_current_live_scene_document_for_context(&state, &request_context, scene)
-            .await?;
+    if config.as_ref().is_some_and(|policy| {
+        policy.size_fields.iter().any(|field| field.kind == "LocalRule")
+    }) {
+        fullmag_authoring::validate_scene_document_for_authoring(&scene)
+            .map_err(|error| ApiError::bad_request(format!("invalid object mesh policy: {error}")))?;
+    }
+
+    // Hydration above can acquire the transition guard. Pin the revision only
+    // afterwards and keep the guard through commit and response publication.
+    let transition = state.current_live_session_transition.lock().await;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    if let Some(expected) = req.expected_revision {
+        let current = state.current_live_state.read().await;
+        let revision = current.as_ref().ok_or_else(crate::missing_current_live_workspace_error)?.mesh_revision;
+        if revision != expected {
+            return Err(ApiError::conflict_with_code(
+                "object_mesh_policy_stale_revision",
+                format!("Object mesh policy changed since revision {expected} (current {revision}). Review the saved policy before applying."),
+            ));
+        }
+    }
+    let committed = crate::commit_current_live_scene_document_for_context_under_transition_lock(
+        &state,
+        &request_context,
+        scene,
+        &transition,
+    ).await?;
+    let revision = state.current_live_state.read().await.as_ref()
+        .ok_or_else(crate::missing_current_live_workspace_error)?.mesh_revision;
+    drop(transition);
     let object = committed
         .objects
         .iter()
@@ -2679,7 +2818,6 @@ pub async fn replace_mesh_object_config(
         "effective committed object mesh config",
     )?);
     let config = optional_json_object_map(config_state, "committed object mesh config")?;
-    let revision = current_snapshot_with_context(&state).await?.0.mesh_revision;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(Json(MeshObjectConfigResource {
         revision,
@@ -2815,6 +2953,67 @@ pub async fn get_mesh_region_quality(
     }))
 }
 
+/// Keep the object resource small. Large crossing lists and measurements are
+/// available on the shared-domain resource, keyed by owner and generation.
+fn object_size_field_summary(
+    snapshot: &SessionStateResponse,
+    scene: &SceneDocument,
+    workspace: &Value,
+    object_id: &str,
+) -> Value {
+    let generation = snapshot.fem_mesh.as_ref().and_then(|mesh| mesh.generation_id.as_deref());
+    let Some(id) = generation.filter(|id| !id.trim().is_empty()) else {
+        return json!({"status":"unavailable","reason":"No published mesh generation."});
+    };
+    let fields = current_size_fields(snapshot, workspace);
+    if fields.source.as_deref() == Some("unavailable") {
+        return json!({"status":"unavailable","mesh_generation_id":id,"reason":fields.reason});
+    }
+    let current = bound_mesh_is_current(snapshot, scene).unwrap_or_else(|| {
+        workspace_describes_displayed_mesh(snapshot, workspace)
+            && recorded_mesh_source_revision(workspace) == Some(scene.revision)
+    });
+    if !current {
+        return json!({"status":"stale","mesh_generation_id":id});
+    }
+    let mut reported = 0usize;
+    let mut hits = 0usize;
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut rejected = 0usize;
+    let mut requested = 0usize;
+    let mut missing_owner = false;
+    for field in &fields.fields {
+        let owner = field.owner_object_id.as_deref().or_else(|| {
+            let source = field.source.as_deref()?;
+            source.strip_prefix("object:").or_else(|| source.strip_prefix("object_mesh:"))
+        });
+        let Some(owner) = owner else {
+            missing_owner |= field.rule_id.is_some();
+            continue;
+        };
+        if owner != object_id { continue; }
+        reported += 1;
+        if field.hit_id.is_some() { hits += 1; }
+        match field.status.as_str() {
+            "applied" if field.applied != Some(false) => applied += 1,
+            "skipped" | "ignored" => skipped += 1,
+            "rejected" => rejected += 1,
+            "requested" => requested += 1,
+            _ => {}
+        }
+    }
+    if reported == 0 && missing_owner {
+        return json!({"status":"unavailable","mesh_generation_id":id,
+            "reason":"The report does not identify the owner of all local rules."});
+    }
+    json!({
+        "status":"current", "mesh_generation_id":id,
+        "reported":reported, "hits":hits, "applied":applied, "skipped":skipped,
+        "rejected":rejected, "requested":requested
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/meshing/meshes/objects/{object_id}/size-field",
@@ -2838,12 +3037,14 @@ pub async fn get_mesh_object_size_field(
         .iter()
         .find(|entry| entry.id == object_id)
         .ok_or_else(|| ApiError::not_found(format!("object not found: {object_id}")))?;
-    let size_field = current_object_mesh_config(object).map(|config| {
-        json!({
-            "size_fields": config.size_fields,
-            "operations": config.operations,
-        })
-    });
+    let config = current_object_mesh_config(object);
+    let workspace = current_mesh_workspace(&snapshot)?;
+    let size_field = (config.is_some() || snapshot.fem_mesh.is_some()).then(|| json!({
+        // Legacy keys remain the saved authoring intent, even for disabled rules.
+        "size_fields": config.map(|policy| policy.size_fields.as_slice()).unwrap_or_default(),
+        "operations": config.map(|policy| policy.operations.as_slice()).unwrap_or_default(),
+        "realization_summary": object_size_field_summary(&snapshot, scene, workspace, &object_id),
+    }));
     Ok(Json(MeshObjectSizeFieldResource {
         revision: snapshot.mesh_revision,
         object_id,
@@ -3150,6 +3351,32 @@ pub async fn replace_mesh_interface_config(
     }))
 }
 
+/// An interface ID survives policy edits. Only the exact saved definition
+/// or a validated current input binding can connect a row to today's policy.
+fn interface_policy_matches_build(
+    snapshot: &SessionStateResponse,
+    scene: &SceneDocument,
+    workspace: &Value,
+    entry: &SceneMeshInterface,
+) -> bool {
+    if let Some(matches) = bound_mesh_is_current(snapshot, scene) {
+        return matches;
+    }
+    if !workspace_describes_displayed_mesh(snapshot, workspace) {
+        return false;
+    }
+    if let Some(saved) = workspace.pointer("/last_build_summary/canonical_policy_snapshot/mesh_interfaces") {
+        let Some(entries) = saved.as_array() else { return false };
+        let mut matching = entries.iter().filter(|item| {
+            item["interface_id"].as_str() == Some(entry.interface_id.as_str())
+        });
+        return matching.next().is_some_and(|item| {
+            serde_json::from_value::<SceneMeshInterface>(item.clone()).as_ref().ok() == Some(entry)
+        }) && matching.next().is_none();
+    }
+    recorded_mesh_source_revision(workspace) == Some(scene.revision)
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/meshing/meshes/interfaces/{interface_id}/report",
@@ -3168,17 +3395,50 @@ pub async fn get_mesh_interface_report(
 ) -> Result<Json<MeshInterfaceReportResource>, ApiError> {
     let snapshot = current_snapshot(&state).await?;
     let scene = current_scene_document(&snapshot)?;
+    let workspace = current_mesh_workspace(&snapshot)?;
     let report = scene
         .study
         .mesh_interfaces
         .iter()
         .find(|entry| entry.interface_id == interface_id)
         .map(|entry| {
+            let rule_id = format!("interface-{}", entry.interface_id);
+            let mesh = snapshot.fem_mesh.as_deref();
+            let generation = mesh.and_then(|mesh| mesh.generation_id.as_deref());
+            let mut fields = if generation.is_some_and(|id| !id.trim().is_empty()) {
+                current_size_fields(&snapshot, workspace)
+            } else {
+                unavailable_size_fields("No size field report is bound to this mesh generation.")
+            };
+            fields.fields.retain(|field| {
+                field.rule_id.as_deref() == Some(rule_id.as_str())
+                    && field.owner_object_id.as_deref().is_none_or(|id| id == entry.owner_a)
+                    && field.hit_id.as_deref().is_none_or(|id| id == entry.owner_b)
+            });
+            let stale_policy = !fields.fields.is_empty() &&
+                !interface_policy_matches_build(&snapshot, scene, workspace, entry);
+            if stale_policy {
+                fields.fields.clear();
+            }
+            let (status, reason) = match fields.fields.as_slice() {
+                [] if stale_policy => ("out_of_date", Some("The saved interface policy does not match a confirmed build. Rebuild to verify it.")),
+                [] if fields.source.as_deref() == Some("unavailable") => {
+                    ("unavailable", fields.reason.as_deref())
+                }
+                [] => ("not_reported", Some("The current report has no row for this interface.")),
+                [field] => (field.status.as_str(), field.reason.as_deref()),
+                _ => ("ambiguous", Some("Multiple size fields match this interface.")),
+            };
             json!({
                 "interface_id": entry.interface_id,
                 "owner_a": entry.owner_a,
                 "owner_b": entry.owner_b,
                 "config": entry.config,
+                "mesh_generation_id": generation,
+                "rule_id": rule_id,
+                "realization_status": status,
+                "realization_reason": reason,
+                "size_fields_realized": fields.fields,
             })
         });
     Ok(Json(MeshInterfaceReportResource {
@@ -3295,23 +3555,25 @@ fn first_workspace_u128(root: &Value, paths: &[&[&str]]) -> Option<u128> {
     })
 }
 
-fn workspace_mesh_statistics<'a>(
-    mesh_workspace: &'a Value,
-    mesh: Option<&'a FemMeshPayload>,
-) -> Option<&'a Value> {
-    // Accepted preparation publishes its evidence with the canonical mesh,
-    // independently of the optional interactive workspace diagnostics.
-    mesh.and_then(|mesh| mesh.build_report.as_ref())
+fn workspace_mesh_statistics(workspace: &Value, mesh: Option<&FemMeshPayload>) -> Option<Value> {
+    let attached = mesh.and_then(|m| m.build_report.as_ref())
         .and_then(|report| report.mesh_statistics.as_ref())
-        .filter(|value| !value.is_null())
-        .or_else(|| {
-            workspace_value_at(mesh_workspace, &["mesh_statistics"])
-                .filter(|value| !value.is_null())
-        })
-        .or_else(|| {
-            workspace_value_at(mesh_workspace, &["last_build_summary", "mesh_statistics"])
-                .filter(|value| !value.is_null())
-        })
+        .filter(|value| !value.is_null());
+    let mut stats = attached
+        .or_else(|| workspace_value_at(workspace, &["mesh_statistics"]).filter(|v| v.is_object()))
+        .or_else(|| workspace_value_at(workspace, &["last_build_summary", "mesh_statistics"])
+            .filter(|v| v.is_object()))?
+        .clone();
+    // Only the report carried by this very topology can inherit its identity.
+    // Workspace fallbacks need the generation stored by their original publisher.
+    if let Some(current) = mesh.and_then(|m| m.generation_id.as_deref()) {
+        match stats.get("generation_id").and_then(Value::as_str) {
+            Some(id) if id != current => return None,
+            None if attached.is_some() && stats.is_object() => stats["generation_id"] = json!(current),
+            _ => {}
+        }
+    }
+    Some(stats)
 }
 
 fn derive_mesh_quality_gates(snapshot: &SessionStateResponse, mesh_workspace: &Value) -> Value {
@@ -3351,7 +3613,7 @@ fn derive_mesh_quality_gates(snapshot: &SessionStateResponse, mesh_workspace: &V
             }
         ],
         "mesh_quality_summary": mesh_workspace.get("mesh_quality_summary").cloned().unwrap_or(Value::Null),
-        "mesh_statistics": workspace_mesh_statistics(mesh_workspace, snapshot.fem_mesh.as_deref()).cloned().unwrap_or(Value::Null)
+        "mesh_statistics": workspace_mesh_statistics(mesh_workspace, snapshot.fem_mesh.as_deref()).unwrap_or(Value::Null)
     })
 }
 
@@ -3528,7 +3790,7 @@ fn scoped_mesh_statistics(
             || kind.is_some_and(|kind| scope_kind(scope) == Some(kind))
     })?;
     let mut projection = serde_json::Map::new();
-    for key in ["mesh_name", "quality_source"] {
+    for key in ["mesh_name", "quality_source", "generation_id"] {
         if let Some(value) = mesh_statistics.get(key) {
             projection.insert(key.to_string(), value.clone());
         }
@@ -5867,9 +6129,8 @@ mod tests {
         assert_eq!(size_histogram_bins(&[1e-27, 1e-27], 3).len(), 1);
     }
 
-    #[test]
-    fn shared_domain_manifest_counts_are_global_topology_counts() {
-        let mesh = FemMeshPayload {
+    fn mesh_for_size_field_tests() -> FemMeshPayload {
+        FemMeshPayload {
             mesh_name: "counts-test".to_string(),
             mesh_id: "counts-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 5],
@@ -5890,7 +6151,430 @@ mod tests {
             generation_id: Some("counts-generation".to_string()),
             per_domain_quality: Default::default(),
             build_report: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_match_current_report_over_legacy_workspace() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.build_report = Some(serde_json::from_value(json!({
+            "build_mode": "shared_domain",
+            "size_fields_realized": [
+                {"kind":"Box", "status":"requested"},
+                {
+                    "kind":"Box", "status":"applied", "gmsh_field_id":4,
+                    "rule_id":"r1", "rule_name":"Joint", "hit_id":"L0:R0/L1:R1",
+                    "owner_object_id":"bars",
+                    "field_origin":{"generation_id":"previous", "part_id":"bars-1",
+                        "field_revision":"8", "metric":"max_neighbor_angle",
+                        "angle_rad":0.23, "edge_length_m":5e-9},
+                    "resolved_target":{"kind":"ball", "center":[0,0,0], "radius":2e-9},
+                    "coverage":{
+                        "expected":1, "found":1, "excluded":0, "applied":1,
+                        "measured":1, "unmeasured":0, "complete":true
+                    },
+                    "measurement":{
+                        "metric":"tet4_longest_edge", "status":"measured", "count":2,
+                        "basis":"cell_centroid", "weak_count":1,
+                        "magnetic_count":2, "air_count":0, "median_m":1e-9,
+                        "p95_m":1.5e-9, "max_m":2e-9, "min_mean_ratio":0.08,
+                        "invalid_count":0, "weak_groups_truncated":false,
+                        "weak_groups":[{"count":1, "center_m":[0,0,0], "size_m":[1e-9,1e-9,1e-9],
+                            "min_mean_ratio":0.08, "invalid_count":0}]
+                    }
+                },
+                {"kind":"LocalZone", "status":"applied", "rule_id":"interface", "hit_id":"b",
+                    "resolved_target":{"kind":"pair","other_id":"b"},
+                    "pair_components":2, "pair_component_basis":"shared_triangles"},
+                {"kind":"Box", "status":"ignored", "reason":"no recovered component volumes"},
+                {"kind":"Box", "status":"rejected", "reason":"invalid owner"}
+            ]
+        })).unwrap());
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.fem_mesh = Some(mesh.into());
+            snapshot.mesh_revision = 27;
+            snapshot.mesh_workspace = Some(json!({
+                "size_fields_realized": [{"kind":"StaleBox", "applied":true}],
+                "geometry_input_binding": {"generation_id":"counts-generation", "input_sha256":"input-one"}
+            }).into());
+        }
+
+        let Json(report) = get_mesh_shared_domain_report(State(state.clone())).await.unwrap();
+        let Json(result) = get_mesh_realized_size_fields(State(state)).await.unwrap();
+        assert_eq!(result.revision, 27);
+        assert_eq!(result.mesh_generation_id.as_deref(), Some("counts-generation"));
+        assert_eq!(result.input_sha256.as_deref(), Some("input-one"));
+        assert_eq!(result.revision, report.revision);
+        let fields = result.realized_size_fields.fields;
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[2].pair_components, Some(2));
+        assert_eq!(fields[2].pair_component_basis.as_deref(), Some("shared_triangles"));
+        assert!(fields[0].pair_components.is_none());
+        assert_eq!(fields[1].owner_object_id.as_deref(), Some("bars"));
+        assert_eq!(fields[1].field_origin.as_ref().unwrap().field_revision, "8");
+        assert_eq!(fields[1].rule_id.as_deref(), Some("r1"));
+        assert_eq!(fields[1].hit_id.as_deref(), Some("L0:R0/L1:R1"));
+        assert!(fields[1].coverage.as_ref().unwrap().complete);
+        let measurement = fields[1].measurement.as_ref().unwrap();
+        assert_eq!(measurement.p95_m, Some(1.5e-9));
+        assert_eq!(measurement.weak_count, Some(1));
+        assert_eq!(measurement.basis.as_deref(), Some("cell_centroid"));
+        assert_eq!(fields[1].resolved_target.as_ref().unwrap()["kind"], "ball");
+        assert_eq!(measurement.weak_groups[0].center_m, [0.0; 3]);
+        assert_eq!(serde_json::to_value(fields).unwrap(), report.report.unwrap()["size_fields_realized"]);
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_distinguish_missing_and_explicit_empty_evidence() {
+        let legacy = normalize_realized_size_fields_payload(Some(json!([{
+            "kind":"LocalZone", "status":"applied",
+            "pair_components":1, "pair_component_basis":"gap_tet4_centroids"
+        }])));
+        assert_eq!(legacy.fields[0].pair_components, Some(1));
+        assert_eq!(legacy.fields[0].pair_component_basis.as_deref(), Some("gap_tet4_centroids"));
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        for (workspace, available) in [
+            (json!({}), false),
+            (json!({"shared_domain_build_report":{"build_mode":"legacy"}}), false),
+            (json!({"shared_domain_build_report":{"build_mode":"manual","size_fields_realized":[]}}), true),
+            (json!({"last_build_summary":{"size_fields_realized":[]}}), true),
+            (json!({"size_fields_realized":{"unexpected":true}}), false),
+            (json!({"size_fields_realized":[{"status":"applied"}]}), false),
+        ] {
+            state.current_live_state.write().await.as_mut().unwrap().mesh_workspace =
+                Some(workspace.clone().into());
+            let Json(response) = get_mesh_realized_size_fields(State(state.clone())).await.unwrap();
+            let payload = response.realized_size_fields;
+            assert!(payload.fields.is_empty());
+            assert_eq!(payload.source.as_deref() == Some("unavailable"), !available, "{workspace}");
+            assert!(payload.source.is_some(), "empty fields are omitted on the wire: {workspace}");
+        }
+    }
+
+    #[test]
+    fn mesh_realized_size_fields_preserve_legacy_status_and_empty_list_evidence() {
+        let legacy = normalize_realized_size_fields_payload(Some(json!({
+            "source": "legacy",
+            "fields": [{"kind":"Box", "applied":true}, {"kind":"Ball"}],
+        })));
+        assert_eq!(legacy.source.as_deref(), Some("legacy"));
+        assert_eq!(legacy.fields[0].status, "applied");
+        assert_eq!(legacy.fields[1].status, "requested");
+        let empty = normalize_realized_size_fields_payload(Some(json!({
+            "source": "legacy", "fields": []
+        })));
+        assert_eq!(empty.source.as_deref(), Some("workspace"));
+        assert!(empty.fields.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_never_relabel_an_unbound_workspace_as_the_displayed_mesh() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let old = json!([{"kind":"LocalZone","status":"applied","owner_object_id":"body"}]);
+        for (generation, local, expected) in [
+            (json!("older"), Value::Null, false),
+            (Value::Null, Value::Null, false),
+            (json!("counts-generation"), json!("older"), false),
+            (json!("counts-generation"), Value::Null, true),
+        ] {
+            let workspace = json!({
+                "last_build_summary":{"mesh_generation_id":generation, "size_fields_realized":old},
+                "shared_domain_build_report":{
+                    "build_mode":"manual", "generation_id":local, "size_fields_realized":old
+                },
+                "size_fields_realized":old
+            });
+            {
+                let mut guard = state.current_live_state.write().await;
+                let snapshot = guard.as_mut().unwrap();
+                snapshot.fem_mesh = Some(mesh_for_size_field_tests().into());
+                snapshot.mesh_workspace = Some(workspace.into());
+            }
+            let Json(fields) = get_mesh_realized_size_fields(State(state.clone())).await.unwrap();
+            let Json(shared) = get_mesh_shared_domain_report(State(state.clone())).await.unwrap();
+            let report = shared.report.unwrap();
+            assert_eq!(fields.mesh_generation_id.as_deref(), Some("counts-generation"));
+            assert_eq!(report["mesh_generation_id"], "counts-generation");
+            if expected {
+                assert_eq!(fields.realized_size_fields.fields.len(), 1);
+                assert_eq!(report["size_fields_realized"], old);
+            } else {
+                assert_eq!(fields.realized_size_fields.source.as_deref(), Some("unavailable"));
+                assert!(fields.realized_size_fields.fields.is_empty());
+                assert!(report.get("size_fields_realized").is_none());
+                assert!(report["last_build_summary"].is_null());
+                assert!(report["size_fields_unavailable_reason"].is_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_preserve_a_confirmed_flat_report_in_both_endpoints() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        for rows in [json!([]), json!([{"kind":"Box","status":"requested"}])] {
+            {
+                let mut guard = state.current_live_state.write().await;
+                let snapshot = guard.as_mut().unwrap();
+                snapshot.fem_mesh = Some(mesh_for_size_field_tests().into());
+                snapshot.mesh_workspace = Some(json!({
+                    "mesh_summary":{"generation_id":"counts-generation"},
+                    "size_fields_realized": rows,
+                }).into());
+            }
+            let Json(fields) = get_mesh_realized_size_fields(State(state.clone())).await.unwrap();
+            let Json(shared) = get_mesh_shared_domain_report(State(state.clone())).await.unwrap();
+            assert_ne!(fields.realized_size_fields.source.as_deref(), Some("unavailable"));
+            assert_eq!(shared.report.unwrap()["size_fields_realized"],
+                       serde_json::to_value(fields.realized_size_fields.fields).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_do_not_apply_old_interface_evidence_after_put() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut scene = crate::router_v2::tests::sample_scene_document();
+        let interface = "object:body|air";
+        let initial: SceneMeshInterface = serde_json::from_value(json!({
+            "interface_id":interface, "owner_a":"object:body", "owner_b":"air",
+            "config":{"mode":"custom","interface_hmax":"2e-9"}
+        })).unwrap();
+        scene.study.mesh_interfaces.push(initial.clone());
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.build_report = Some(serde_json::from_value(json!({
+            "build_mode":"manual",
+            "size_fields_realized":[{
+                "kind":"LocalZone", "rule_id":"interface-object:body|air", "owner_object_id":"object:body",
+                "hit_id":"air", "status":"applied", "params":{"SizeMin":2e-9}
+            }]
+        })).unwrap());
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.fem_mesh = Some(mesh.into());
+            snapshot.mesh_workspace = Some(json!({
+                "last_build_summary":{"mesh_generation_id":"counts-generation",
+                    "source_scene_revision":scene.revision,
+                    "canonical_policy_snapshot":{"mesh_interfaces":[initial]}}
+            }).into());
+            snapshot.scene_document = Some(scene);
+        }
+        let read = || get_mesh_interface_report(State(state.clone()), Path(interface.into()));
+        let Json(before) = read().await.unwrap();
+        assert_eq!(before.report.unwrap()["realization_status"], "applied");
+        let Json(_) = replace_mesh_interface_config(
+            State(state.clone()), Path(interface.into()), Json(MeshInterfaceConfigReplaceRequest {
+                config: Some(json!({"mode":"custom", "interface_hmax":"1e-9"})),
+                owner_a: None, owner_b: None,
+            })
+        ).await.unwrap();
+        let Json(after) = read().await.unwrap();
+        let report = after.report.unwrap();
+        assert_eq!(report["config"]["interface_hmax"], "1e-9");
+        assert_ne!(report["realization_status"], "applied");
+        assert!(report["realization_reason"].is_string());
+        assert_eq!(report["size_fields_realized"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_separate_object_intent_from_owner_scoped_build_counts() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut scene = crate::router_v2::tests::sample_scene_document();
+        let body = scene.objects.iter_mut().find(|object| object.id == "body").unwrap();
+        body.object_mesh = Some(serde_json::from_value(json!({
+            "mode":"custom", "size_fields":[
+                {"kind":"LocalRule","params":{"id":"off","enabled":false}},
+                {"kind":"LocalRule","params":{"id":"layers","enabled":true}}
+            ]
+        })).unwrap());
+        let mut rows = vec![
+            json!({"kind":"LocalRule","owner_object_id":"body","rule_id":"off",
+                "status":"skipped","reason":"disabled"}),
+            json!({"kind":"LocalZone","owner_object_id":"another","status":"applied"})
+        ];
+        for i in 0..9 {
+            rows.push(json!({"kind":"LocalZone","owner_object_id":"body","rule_id":"layers",
+                "hit_id":format!("L0:R{}/L1:R{}",i/3,i%3),
+                "status": if i == 0 { "skipped" } else { "applied" }
+            }));
+        }
+        for available in [true, false] {
+            let mut mesh = mesh_for_size_field_tests();
+            if available {
+                mesh.build_report = Some(serde_json::from_value(json!({
+                    "build_mode":"manual","size_fields_realized":rows
+                })).unwrap());
+            }
+            {
+                let mut guard = state.current_live_state.write().await;
+                let snapshot = guard.as_mut().unwrap();
+                snapshot.fem_mesh = Some(mesh.into());
+                snapshot.mesh_workspace = Some(json!({
+                    "last_build_summary":{"mesh_generation_id":"counts-generation",
+                        "source_scene_revision":scene.revision}
+                }).into());
+                snapshot.scene_document = Some(scene.clone());
+            }
+            let Json(resource) = get_mesh_object_size_field(State(state.clone()), Path("body".into())).await.unwrap();
+            let data = resource.size_field.unwrap();
+            assert_eq!(data["size_fields"].as_array().unwrap().len(), 2);
+            let summary = &data["realization_summary"];
+            if available {
+                assert_eq!(summary["mesh_generation_id"], "counts-generation");
+                assert_eq!(summary["reported"], 10);
+                assert_eq!(summary["hits"], 9);
+                assert_eq!(summary["applied"], 8);
+                assert_eq!(summary["skipped"], 2);
+            } else {
+                assert_eq!(summary["status"], "unavailable");
+                assert!(summary.get("applied").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_require_same_generation_for_zero_count() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.build_report = Some(serde_json::from_value(json!({"build_mode":"manual"})).unwrap());
+        state.current_live_state.write().await.as_mut().unwrap().fem_mesh = Some(mesh.into());
+        for (generation, available) in [("older", false), ("counts-generation", true)] {
+            let workspace = json!({
+                "last_build_summary": {"mesh_generation_id": generation, "size_field_count": 0},
+                "size_fields_realized": [{"kind":"StaleBox", "applied":true}]
+            });
+            state.current_live_state.write().await.as_mut().unwrap().mesh_workspace =
+                Some(workspace.into());
+            let Json(response) = get_mesh_realized_size_fields(State(state.clone())).await.unwrap();
+            let payload = response.realized_size_fields;
+            assert!(payload.fields.is_empty());
+            assert_eq!(payload.source.as_deref() == Some("unavailable"), !available);
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_bind_interface_to_current_pair_and_generation() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut scene = SceneDocument::default();
+        scene.study.mesh_interfaces.push(SceneMeshInterface {
+            interface_id: "bars|tip".into(),
+            owner_a: "bars".into(),
+            owner_b: "tip".into(),
+            config: Default::default(),
+        });
+        let policy = json!({"mesh_interfaces":scene.study.mesh_interfaces});
+        let fields = json!([
+            {"kind":"Pair", "rule_id":"interface-bars|tip", "status":"applied",
+             "owner_object_id":"bars", "hit_id":"tip", "gmsh_field_id":17},
+            {"kind":"Pair", "rule_id":"interface-bars|tip", "status":"ignored",
+             "owner_object_id":"other", "hit_id":"tip"},
+            {"kind":"Pair", "rule_id":"interface-bars|tip", "status":"skipped",
+             "owner_object_id":"bars", "hit_id":"other"},
+            {"kind":"Pair", "rule_id":"interface-bars|elsewhere", "status":"requested"}
+        ]);
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.build_report = Some(serde_json::from_value(json!({
+            "build_mode":"shared_domain", "size_fields_realized":fields
+        })).unwrap());
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.scene_document = Some(scene);
+            snapshot.fem_mesh = Some(mesh.into());
+            snapshot.mesh_workspace = Some(json!({
+                "last_build_summary":{"mesh_generation_id":"counts-generation","canonical_policy_snapshot":policy},
+                "size_fields_realized":[{"kind":"StaleBox","applied":true}]
+            }).into());
+        }
+        let Json(resource) = get_mesh_interface_report(
+            State(state.clone()), Path("bars|tip".into())
+        ).await.unwrap();
+        let report = resource.report.unwrap();
+        assert_eq!(report["mesh_generation_id"], "counts-generation");
+        assert_eq!(report["rule_id"], "interface-bars|tip");
+        assert_eq!(report["realization_status"], "applied");
+        assert_eq!(report["size_fields_realized"], json!([fields[0]]));
+        assert!(report["config"].is_object());
+
+        for (generation, rows, expected) in [
+            (json!("old"), fields.clone(), "unavailable"),
+            (Value::Null, fields.clone(), "unavailable"),
+            (json!("counts-generation"), json!([]), "not_reported"),
+            (json!("counts-generation"), fields.clone(), "applied"),
+        ] {
+            {
+                let mut guard = state.current_live_state.write().await;
+                let snapshot = guard.as_mut().unwrap();
+                snapshot.fem_mesh = Some(mesh_for_size_field_tests().into());
+                snapshot.mesh_workspace = Some(json!({
+                    "last_build_summary":{"mesh_generation_id":generation,"canonical_policy_snapshot":policy},
+                    "size_fields_realized":rows
+                }).into());
+            }
+            let Json(resource) = get_mesh_interface_report(
+                State(state.clone()), Path("bars|tip".into())
+            ).await.unwrap();
+            let report = resource.report.unwrap();
+            assert_eq!(report["realization_status"], expected);
+            if expected != "applied" {
+                assert_eq!(report["size_fields_realized"], json!([]));
+                assert!(report["realization_reason"].is_string());
+            }
+        }
+        let Json(missing) = get_mesh_interface_report(
+            State(state), Path("missing".into())
+        ).await.unwrap();
+        assert!(missing.report.is_none());
+    }
+
+    #[tokio::test]
+    async fn mesh_realized_size_fields_reject_stale_and_invalid_policy_without_retiring_mesh() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.scene_document = Some(crate::router_v2::tests::sample_scene_document());
+            snapshot.mesh_revision = 7;
+        }
+        let replace = |body: Value| {
+            replace_mesh_object_config(
+                State(state.clone()),
+                Path("body".into()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
         };
+        let Json(committed) = replace(json!({
+            "expected_revision":7, "config":{"mode":"custom", "hmax":"2e-9"}
+        })).await.unwrap();
+        assert!(committed.revision > 7);
+        let before = {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.fem_mesh = Some(mesh_for_size_field_tests().into());
+            snapshot.scene_document.clone()
+        };
+        let stale = replace(json!({"expected_revision":7,"config":null})).await.unwrap_err();
+        assert_eq!(stale.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(stale.code.as_deref(), Some("object_mesh_policy_stale_revision"));
+        let invalid = replace(json!({
+            "expected_revision":committed.revision,
+            "config":{"size_fields":[{"kind":"LocalRule","params":false}]}
+        })).await.unwrap_err();
+        assert_eq!(invalid.status, axum::http::StatusCode::BAD_REQUEST);
+        let snapshot = current_snapshot(&state).await.unwrap();
+        assert_eq!(snapshot.mesh_revision, committed.revision);
+        assert_eq!(snapshot.scene_document, before);
+        assert_eq!(
+            snapshot.fem_mesh.as_ref().unwrap().generation_id.as_deref(),
+            Some("counts-generation")
+        );
+    }
+
+    #[test]
+    fn shared_domain_manifest_counts_are_global_topology_counts() {
+        let mesh = mesh_for_size_field_tests();
         assert_eq!(
             mesh_topology_counts(&mesh),
             MeshTopologyCountsResource {

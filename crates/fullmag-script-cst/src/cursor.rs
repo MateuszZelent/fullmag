@@ -1156,6 +1156,7 @@ fn is_probable_dsl_callee(
             | "scale"
             | "mesh"
             | "size_field"
+            | "local_rule"
             | "add_relax"
             | "add_run"
             | "add_minimize"
@@ -1169,7 +1170,7 @@ fn is_probable_dsl_callee(
 fn infer_call_domain(callee: &str, leaf_name: &str) -> &'static str {
     if callee.contains(".stages.") || leaf_name.starts_with("add_") {
         "stages"
-    } else if callee.contains(".mesh") || leaf_name == "build_domain_mesh" {
+    } else if callee.contains(".mesh") || matches!(leaf_name, "build_domain_mesh" | "local_rule") {
         "mesh"
     } else if callee.contains(".texture.") {
         "initial_state"
@@ -1181,6 +1182,7 @@ fn infer_call_domain(callee: &str, leaf_name: &str) -> &'static str {
             | "Cone"
             | "Torus"
             | "ArchWaveguide"
+            | "Woodpile"
             | "PolygonPrism"
             | "geometry"
             | "geometry_object"

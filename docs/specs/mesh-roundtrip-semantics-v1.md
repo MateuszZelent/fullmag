@@ -1,7 +1,7 @@
 # Mesh Round-Trip Semantics v1
 
 Status: canonical  
-Updated: 2026-07-30
+Updated: 2026-12-18
 
 ## 1. Vocabulary
 
@@ -33,6 +33,37 @@ Render controls can affect what is displayed in viewport only; they are not allo
 - `per_object_mesh_config` is the source of truth for object-level mesh overrides.
 
 Manual outer-domain policy must contain finite positive size; optional center retains the existing origin convention. Accepted `study.universe_mesh` takes precedence over a retained `scene.universe` projection. An authored body outside manual bounds blocks mesh build and solver run until bounds or placement are corrected; authoring edits remain allowed. Automatic policy may remain geometry-dependent before the first object. It does not require an executing engine. See [ADR 0053](../adr/0053-authoring-method-and-first-run-domain.md) for model method versus run resolution and readiness ownership.
+
+#### Object-owned size rules
+
+The canonical Python writer emits `study.objects.mesh.by_id(object_id).local_rule(...)`
+or its equivalent on the object handle. The corresponding record in
+`runtime_metadata.mesh_workflow.per_geometry[].size_fields[]` has
+`kind="LocalRule"`. Its `params` contain `id`, `name`, `enabled`, `frame`,
+`target`, `hmax` and `transition`. All coordinates and lengths use metres.
+`exclude` lists hit IDs and `overrides` maps included hits to positive sizes.
+`origin` records an element from one mesh generation. `field_origin` records
+a static magnetization angle and its field revision. These origins are
+mutually exclusive. Legacy size fields retain their type, parameters and order.
+
+A `woodpile` geometry stores counts `layers` and `rods_per_layer`, axial
+`length`, transverse `radius` and `half_height`, `pitch`, `axis_spacing`,
+`shell_thickness`, `stagger` and `mode`. A crossed pair uses a zero-based
+ID such as `L0:R1/L1:R1` and a pinned `gap`, `tangent` or `overlap` state.
+For a hollow stack the selector also pins `inner_state` to the state of
+the two offset cores. Solids omit this key. An inner tangency is singular
+even if the outer surfaces overlap. The signed spacing sweep reports
+both states and requires renewed binding after either changes.
+Losing an index, a referenced object or region, or changing the state blocks
+application until the selector is rebound or disabled. Imported surfaces
+have no parametric instance history.
+
+The realized report belongs to one generation. Each hit has its own status,
+resolved spatial target and measurement availability. Compare geometry,
+owner and target support before comparing size distributions. A changed
+generation alone proves neither local refinement nor solver convergence.
+See [ADR 0027](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md)
+and [geometry-only builds](../adr/0074-geometry-only-mesh-build.md).
 
 ### 3.2 Derived solver level
 

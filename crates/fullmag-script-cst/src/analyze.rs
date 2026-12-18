@@ -1204,6 +1204,7 @@ fn classify_handle_assignment(
                     | "PolygonPrism"
                     | "SinWaveguide"
                     | "ArchWaveguide"
+                    | "Woodpile"
                     | "ImportedGeometry"
             ))
     {

@@ -5875,6 +5875,10 @@ fn object_region_owner_bounds(object: &SceneObject) -> Option<ObjectRegionOwnerB
     let params = object.geometry.geometry_params.as_object()?;
     let center = value_vec3(params.get("center")).unwrap_or([0.0, 0.0, 0.0]);
     let size = match object.geometry.geometry_kind.as_str() {
+        "Woodpile" | "woodpile" => {
+            let (min, max) = fullmag_authoring::derive_scene_geometry_bounds(&object.geometry)?;
+            return owner_bounds_from_min_max(Some(min), Some(max));
+        }
         "Box" => value_vec3(params.get("size")),
         "Cylinder" => {
             let radius = value_f64(params.get("radius"))?;

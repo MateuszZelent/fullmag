@@ -419,6 +419,21 @@ fn validate_scene_document_with_mode(
     }
     let mut geometry_keys = std::collections::BTreeSet::new();
     for object in &scene.objects {
+        if matches!(object.geometry.geometry_kind.as_str(), "Woodpile" | "woodpile") {
+            let invalid = |message: String| {
+                SceneDocumentValidationError::new(format!("object '{}': {message}", object.id))
+            };
+            let spec = fullmag_ir::WoodpileSpecIR::from_parameters(&object.geometry.geometry_params)
+                .map_err(&invalid)?;
+            if require_solve_refs {
+                spec.validate_topology().map_err(&invalid)?;
+                if scene.study.requested_backend.eq_ignore_ascii_case("fdm")
+                    || scene.study.requested_backend.eq_ignore_ascii_case("hybrid")
+                {
+                    return Err(invalid("Woodpile requires FEM execution".into()));
+                }
+            }
+        }
         let key = object.geometry.geometry_name.clone().unwrap_or_else(|| {
             if object.role == "magnet" {
                 format!("{}_geom", crate::adapters::builder_geometry_name_for_object(object))
@@ -471,6 +486,10 @@ fn validate_scene_document_with_mode(
                 object.id
             )));
         }
+        crate::local_mesh_rules::validate_object_rules(scene, object, require_solve_refs, fdm_lane)
+            .map_err(|message| SceneDocumentValidationError::new(format!(
+                "object '{}'.object_mesh: {message}", object.id
+            )))?;
         if let Some(mesh) = object.object_mesh.as_ref() {
             validate_requested_layered_mesh(
                 &format!("object '{}'.object_mesh", object.id),
@@ -7033,6 +7052,10 @@ fn object_region_owner_bounds(geometry: &crate::SceneGeometry) -> Option<ObjectR
     let kind = geometry.geometry_kind.trim().to_ascii_lowercase();
     let center = vec3_param(params, "center").unwrap_or([0.0, 0.0, 0.0]);
     let size = match kind.as_str() {
+        "woodpile" => {
+            let (min, max) = crate::derive_scene_geometry_bounds(geometry)?;
+            return owner_bounds_from_min_max(min, max);
+        }
         "box" => vec3_param(params, "size").or_else(|| vec3_param(params, "dimensions")),
         "cylinder" => {
             let radius = number_param(params, "radius")?;

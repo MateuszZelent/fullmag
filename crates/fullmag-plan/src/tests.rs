@@ -3333,6 +3333,44 @@ fn fdm_fft_policy_problem(fft_backend: &str) -> ProblemIR {
 }
 
 #[test]
+fn local_rule_cannot_be_silently_discarded_by_fdm_or_auto() {
+    let mut problem = ProblemIR::bootstrap_example();
+    problem.problem_meta.runtime_metadata.insert("mesh_workflow".into(), serde_json::json!({
+        "per_geometry": [{
+            "geometry": problem.geometry.entries[0].name(),
+            "size_fields": [{"kind": "LocalRule", "params": {
+                "id":"refinement", "name":"Refine", "enabled":true, "frame":"object",
+                "hmax":1e-9, "transition":0.0, "target":{"kind":"object"}
+            }}]
+        }]
+    }));
+    problem.backend_policy.requested_backend = BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), BackendTarget::Fem);
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    let err = plan(&problem).expect_err("FDM cannot realize local size fields");
+    assert!(err.reasons.iter().any(|reason| reason.contains("LocalRule")));
+}
+
+#[test]
+fn woodpile_auto_requires_fem_and_explicit_fdm_rejects_transformed_stack() {
+    let mut problem = ProblemIR::bootstrap_example();
+    let name = problem.geometry.entries[0].name().to_owned();
+    problem.geometry.entries[0] = fullmag_ir::GeometryEntryIR::Translate {
+        name,
+        by: [1e-8, 0.0, 0.0],
+        base: Box::new(fullmag_ir::GeometryEntryIR::Woodpile {
+            name: "stack".into(),
+            spec: fullmag_ir::WoodpileSpecIR::default(),
+        }),
+    };
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), fullmag_ir::BackendTarget::Fem);
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+    let error = plan(&problem).expect_err("woodpile has no FDM realization");
+    assert!(error.reasons.iter().any(|reason| reason.contains("Woodpile")));
+}
+
+#[test]
 fn fdm_fft_request_reaches_the_executable_plan_without_resolution_drift() {
     let planned = plan(&fdm_fft_policy_problem("rustfft"))
         .expect("qualified RustFFT request should plan for CPU FDM");

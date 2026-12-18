@@ -722,7 +722,8 @@ pub(crate) fn extract_static_bindings_from_sites(
             .handle_var
             .as_deref()
             .and_then(|v| symbols.resolve_handle_entity(v, site.span.start))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| local_rule_owner(site.node, source));
 
         match site.kind {
             CstSiteKind::AttrAssignment => {
@@ -766,6 +767,11 @@ pub(crate) fn extract_static_bindings_from_sites(
                 let Some(arg_list) = site.node.child_by_field_name("arguments") else {
                     continue;
                 };
+                // Multiple named rules on the same body must remain independently editable.
+                let rule_prefix = (site.leaf_name == "local_rule")
+                    .then(|| extract_call_string_kwarg(site.node, source, &["id"]))
+                    .flatten()
+                    .map(|id| format!("local_rule.{id}"));
                 let prefix = cmd_spec
                     .map(|c| {
                         if !c.domain.is_empty() {
@@ -789,14 +795,18 @@ pub(crate) fn extract_static_bindings_from_sites(
                                 continue;
                             };
                             let kw = node_text(name_node, source);
-                            let field_path = cmd_spec
-                                .and_then(|c| {
-                                    c.params
-                                        .iter()
-                                        .find(|p| p.name == kw)
-                                        .and_then(|p| p.scene_field.clone())
-                                })
-                                .unwrap_or_else(|| format!("{prefix}.{kw}"));
+                            let field_path = if let Some(prefix) = &rule_prefix {
+                                format!("{prefix}.{kw}")
+                            } else {
+                                cmd_spec
+                                    .and_then(|c| {
+                                        c.params
+                                            .iter()
+                                            .find(|p| p.name == kw)
+                                            .and_then(|p| p.scene_field.clone())
+                                    })
+                                    .unwrap_or_else(|| format!("{prefix}.{kw}"))
+                            };
                             let value_span =
                                 ByteRange::new(val_node.start_byte(), val_node.end_byte());
                             let editability =
@@ -936,6 +946,7 @@ pub(crate) fn is_probable_dsl_call(
             | "scale"
             | "mesh"
             | "size_field"
+            | "local_rule"
             | "add_relax"
             | "add_run"
             | "add_minimize"
@@ -980,6 +991,27 @@ pub(crate) fn is_stage_creation_call(site: &CstSite<'_>) -> bool {
                 | "add_stage"
                 | "add_load_state"
         )
+}
+
+/// Canonical exports use `study.objects.mesh.by_id("…").local_rule(…)`.
+pub(crate) fn local_rule_owner(call: Node<'_>, source: &str) -> Option<String> {
+    let method = call.child_by_field_name("function")?;
+    if node_text(method.child_by_field_name("attribute")?, source) != "local_rule" {
+        return None;
+    }
+    let receiver = method.child_by_field_name("object")?;
+    let callee = receiver.child_by_field_name("function")?;
+    if !crate::option_a::compact_dotted_text(callee, source).ends_with(".objects.mesh.by_id") {
+        return None;
+    }
+    let args = receiver.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut values = args.named_children(&mut cursor).filter(|child| child.kind() != "comment");
+    let literal = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    parse_python_string_node(literal, source)
 }
 
 pub(crate) fn extract_call_string_kwarg(

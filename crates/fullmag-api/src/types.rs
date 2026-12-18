@@ -3274,6 +3274,7 @@ mod tests {
                 adaptive_max_passes: 5,
                 adaptive_error_tolerance: String::new(),
                 order: None,
+                periodic_pair_ids: Vec::new(),
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,

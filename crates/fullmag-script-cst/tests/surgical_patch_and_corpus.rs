@@ -125,6 +125,66 @@ fn find_line_number(source: &str, needle: &str) -> usize {
 }
 
 #[test]
+fn local_rule_canonical_by_id_keeps_independent_owners_and_detects_rebinding() {
+    let src = concat!(
+        "import fullmag as fm\nstudy = fm.study('rules')\n",
+        "study.objects.mesh.by_id('alpha').local_rule(id='q', name='A', hmax=6e-9, target={'kind': 'object'})\n",
+        "study.objects.mesh.by_id('bravo').local_rule(id='q', name='B', hmax=4e-9, target={'kind': 'object'})\n",
+    );
+    let analysis = analyze_script(src, None, &DslSchema::default(), None);
+    let patch = |source: &str| compute_surgical_patch(
+        source, &[ScenePatchOp::UpdateValue {
+            scope: "base".into(),
+            entity_id: Some("bravo".into()),
+            field_path: "local_rule.q.hmax".into(),
+            value: json!(2e-9),
+            const_strategy: ConstEditStrategy::Protect,
+            force_override: false,
+        }], &analysis.bindings, PatchMode::RebaseCheck, &[], &NoopFragmentProvider,
+    );
+    let edited = patch(src);
+    assert_eq!(edited.applied_ops, 1, "{:?}", edited.unpatchable);
+    let output = edited.patched_source.unwrap();
+    assert!(output.contains("name='A', hmax=6e-9"));
+    assert!(!output.contains("name='B', hmax=4e-9"));
+    assert_eq!(patch(&src.replace("'bravo'", "'delta'")).applied_ops, 0);
+}
+
+#[test]
+fn local_rule_cst_edits_the_selected_id_and_rejects_stale_bindings() {
+    let src = concat!(
+        "import fullmag as fm\nstudy = fm.study('rules')\n",
+        "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name='film')\n",
+        "film.mesh.local_rule(id='first', name='A', hmax=6e-9, target={'kind': 'object'})\n",
+        "film.mesh.local_rule(id='other', name='B', hmax=4e-9, target={'kind': 'object'})  # keep\n",
+    );
+    let analysis = analyze_script(src, None, &DslSchema::default(), None);
+    let binding = analysis.bindings.iter()
+        .find(|b| b.field_path == "local_rule.other.hmax").unwrap();
+    let patch = |source: &str| compute_surgical_patch(
+        source, &[ScenePatchOp::UpdateValue {
+            scope: binding.scope.clone(),
+            entity_id: binding.entity_id.clone(),
+            field_path: binding.field_path.clone(),
+            value: json!(2e-9),
+            const_strategy: ConstEditStrategy::Protect,
+            force_override: false,
+        }], &analysis.bindings, PatchMode::RebaseCheck, &[], &NoopFragmentProvider,
+    );
+    let edited = patch(src);
+    assert_eq!(edited.applied_ops, 1, "{:?}", edited.unpatchable);
+    let restored = edited.patched_source.unwrap();
+    assert!(restored.contains("id='first', name='A', hmax=6e-9"));
+    assert!(restored.contains("  # keep"));
+    let updated = analyze_script(&restored, None, &DslSchema::default(), None);
+    let target = updated.bindings.iter().find(|b| b.field_path == "local_rule.other.hmax").unwrap();
+    assert_eq!(target.evaluated_value, Some(json!(2e-9)));
+    let stale = patch(&src.replace("'other'", "'third'"));
+    assert_eq!(stale.applied_ops, 0);
+    assert!(!stale.rebase_safe || !stale.unpatchable.is_empty());
+}
+
+#[test]
 fn format_preservation_quotes_numbers_unit_scaled_comments_crlf_and_bom() {
     // 1. CRLF script with single quotes, scientific notation, underscore ints, unit scaling,
     // inline comments, and `;`-separated statements.

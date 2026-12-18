@@ -227,6 +227,9 @@ FFT availability. A missing planner snapshot makes all entries `stale`.
 | Capability | FEM CPU | FEM GPU | FDM CPU/GPU | Evidence |
 |---|---|---|---|---|
 | `mesh.automatic` | Implemented for isolated Poisson Dirichlet and dipolar Robin | Same host preparation before native GPU solve | Unsupported | Unit and Gmsh checks. Device execution and accuracy are qualified per case. |
+| Automatic Tet4 with local sizing | Inherited/projected box, cylinder or sphere sizing on magnetic bodies. Conformal subdivision and regional material or texture overrides reject before sampling. | Same host preparation | Unsupported | Preparation only. Combined device accuracy unqualified. |
+| Named `LocalRule` targets | Stable owner, region and pair references. Lost references block mesh generation until rebound or disabled. Tet4 centroid diagnostics are separate from field application. | Same host preparation | Both FDM devices and hybrid reject. Backend `auto` requires FEM. | Authoring and preparation contract. No evidence of solver convergence follows from field application. |
+| Parametric [Woodpile](../physics/woodpile-geometry.md) | Generated OCC geometry, explicit union, partition or separate rods. Singular contacts reject before meshing. | Same geometry and host preparation | Both FDM devices and hybrid reject, including transformed stacks. Backend `auto` requires FEM. | Preview capability. Numerical and device qualification remain separate. |
 
 The opt-in policy covers airbox extent, local air sizing and magnetic-body
 sizing. [Scientific contract](../physics/fem-field-guided-meshing.md)
