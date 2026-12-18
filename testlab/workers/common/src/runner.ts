@@ -42,7 +42,99 @@ import type {
 import type { WorkerProtocolClient } from "./index.js";
 
 const CLEANUP_TIMEOUT_MS = 20_000;
-const CLEANUP_READ_TIMEOUT_MS = 3_000;
+const CLEANUP_MAX_TIMEOUT_MS = 180_000;
+const CLEANUP_READ_TIMEOUT_MS = 5_000;
+const TRANSIENT_HUB_RETRY_ATTEMPTS = 3;
+const COMPLETE_ATTEMPT_RETRY_ATTEMPTS = 4;
+const TRANSIENT_HUB_RETRY_BASE_DELAY_MS = 1_500;
+
+const TRANSIENT_UPLOAD_MESSAGES = new Set([
+  "Artifact upload timed out.",
+  "Artifact upload closed without a response.",
+  "Incomplete artifact upload response.",
+]);
+const TRANSIENT_SOCKET_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function isTransientHubError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if ("status" in error && typeof (error as { status?: unknown }).status === "number") {
+    const status = (error as { status: number }).status;
+    return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  }
+  const errName = (error as { name?: unknown }).name;
+  if (errName === "TimeoutError") {
+    return true;
+  }
+  if (
+    error instanceof TypeError &&
+    (error.message === "fetch failed" || error.message === "terminated")
+  ) {
+    return true;
+  }
+  if (error instanceof Error && TRANSIENT_UPLOAD_MESSAGES.has(error.message)) {
+    return true;
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && TRANSIENT_SOCKET_CODES.has(code)) {
+    return true;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const causeCode = (cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && TRANSIENT_SOCKET_CODES.has(causeCode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function retryTransientHubOp<T>(
+  fn: () => Promise<T>,
+  options: {
+    readonly attempts?: number;
+    readonly baseDelayMs?: number;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<T> {
+  const attempts = Math.max(1, Math.trunc(options.attempts ?? TRANSIENT_HUB_RETRY_ATTEMPTS));
+  const baseDelayMs = Math.max(10, Math.trunc(options.baseDelayMs ?? TRANSIENT_HUB_RETRY_BASE_DELAY_MS));
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (options.signal?.aborted || attempt >= attempts || !isTransientHubError(error)) {
+        throw error;
+      }
+      const delayMs = baseDelayMs * 2 ** (attempt - 1);
+      await new Promise<void>((resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          reject(options.signal?.reason ?? new Error("Operation aborted"));
+        };
+        timer = setTimeout(() => {
+          options.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delayMs);
+        if (options.signal) {
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    }
+  }
+  throw lastError;
+}
 const HOUR_MS = 60 * 60 * 1000;
 const CHECKOUT_CLAIM_TIMEOUT_MS = 8 * HOUR_MS;
 // Cold CUDA dependencies can take over nine hours before the launcher's two
@@ -167,6 +259,7 @@ export interface AttemptExecutionContext {
     attachedNetwork?: string | null;
     attachedContainer?: string | null;
     stageKey?: AttemptStageKey;
+    timeoutMs?: number;
   }) => Promise<void>;
   readonly uploadArtifact: (
     relativePath: string,
@@ -606,12 +699,16 @@ export class WorkerRunnerLoop {
       }
 
       const emitEvent = async (event: WorkerEventInput): Promise<void> => {
-        await this.options.client.postEvents(assignment.attempt_id, {
-          worker_id: this.options.workerId,
-          lease_token: assignment.lease_token,
-          lease_generation: assignment.lease_generation,
-          events: [event],
-        });
+        await retryTransientHubOp(
+          () =>
+            this.options.client.postEvents(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              lease_token: assignment.lease_token,
+              lease_generation: assignment.lease_generation,
+              events: [event],
+            }),
+          { attempts: TRANSIENT_HUB_RETRY_ATTEMPTS, signal: abortController.signal },
+        );
       };
 
       const uploadArtifact = async (
@@ -621,15 +718,19 @@ export class WorkerRunnerLoop {
         producer: "worker" | "observer" = "worker",
       ): Promise<AttemptArtifactRecord> => {
         const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
-        return await this.options.client.uploadArtifact(assignment.attempt_id, {
-          worker_id: this.options.workerId,
-          lease_token: assignment.lease_token,
-          lease_generation: assignment.lease_generation,
-          relative_path: relativePath,
-          content_type: contentType ?? guessContentType(relativePath),
-          content_base64: buf.toString("base64"),
-          producer,
-        });
+        return await retryTransientHubOp(
+          () =>
+            this.options.client.uploadArtifact(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              lease_token: assignment.lease_token,
+              lease_generation: assignment.lease_generation,
+              relative_path: relativePath,
+              content_type: contentType ?? guessContentType(relativePath),
+              content_base64: buf.toString("base64"),
+              producer,
+            }),
+          { attempts: TRANSIENT_HUB_RETRY_ATTEMPTS },
+        );
       };
 
       const LEGACY_BASE64_FALLBACK_MAX_BYTES = 4 * 1024 * 1024;
@@ -641,16 +742,20 @@ export class WorkerRunnerLoop {
         producer: "worker" | "observer" = "worker",
       ): Promise<AttemptArtifactRecord> => {
         try {
-          return await this.options.client.uploadArtifactStream({
-            attemptId: assignment.attempt_id,
-            workerId: this.options.workerId,
-            leaseToken: assignment.lease_token,
-            leaseGeneration: assignment.lease_generation,
-            relativePath,
-            filePath: sourcePath,
-            contentType: contentType ?? guessContentType(relativePath),
-            role: producer,
-          });
+          return await retryTransientHubOp(
+            () =>
+              this.options.client.uploadArtifactStream({
+                attemptId: assignment.attempt_id,
+                workerId: this.options.workerId,
+                leaseToken: assignment.lease_token,
+                leaseGeneration: assignment.lease_generation,
+                relativePath,
+                filePath: sourcePath,
+                contentType: contentType ?? guessContentType(relativePath),
+                role: producer,
+              }),
+            { attempts: TRANSIENT_HUB_RETRY_ATTEMPTS },
+          );
         } catch (err) {
           const status =
             err && typeof err === "object" && "status" in err
@@ -746,18 +851,22 @@ export class WorkerRunnerLoop {
         options = {},
       ) => {
         await flushLogs();
-        await this.options.client.updateStage(assignment.attempt_id, {
-          worker_id: this.options.workerId,
-          lease_token: assignment.lease_token,
-          lease_generation: assignment.lease_generation,
-          stage_key: stageKey,
-          status,
-          title: options.title,
-          position: options.position,
-          summary: options.summary,
-          target_commit: options.targetCommit,
-          target_software_version: options.targetSoftwareVersion,
-        });
+        await retryTransientHubOp(
+          () =>
+            this.options.client.updateStage(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              lease_token: assignment.lease_token,
+              lease_generation: assignment.lease_generation,
+              stage_key: stageKey,
+              status,
+              title: options.title,
+              position: options.position,
+              summary: options.summary,
+              target_commit: options.targetCommit,
+              target_software_version: options.targetSoftwareVersion,
+            }),
+          { attempts: TRANSIENT_HUB_RETRY_ATTEMPTS },
+        );
       };
 
       const pushLiveFrame: AttemptExecutionContext["pushLiveFrame"] = async (frame) => {
@@ -1118,8 +1227,12 @@ export class WorkerRunnerLoop {
         async (options) => {
           // Cleanup is independent of cancellation. Bound the HTTP calls themselves,
           // including a status read interrupted by disconnection from the slot network.
-          const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
-          const budget = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
+          const effectiveTimeoutMs =
+            typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+              ? Math.max(1_000, Math.min(CLEANUP_MAX_TIMEOUT_MS, Math.trunc(options.timeoutMs)))
+              : CLEANUP_TIMEOUT_MS;
+          const deadline = Date.now() + effectiveTimeoutMs;
+          const budget = AbortSignal.timeout(effectiveTimeoutMs);
           try {
             // A lost submission may already have taken effect. Never resubmit it.
             const job = await this.options.client.requestProvision(assignment.attempt_id, {
@@ -1208,58 +1321,75 @@ export class WorkerRunnerLoop {
       clearInterval(hbTimer);
       clearTimeout(timeoutTimer);
 
-      await this.options.client.completeAttempt(assignment.attempt_id, {
-        worker_id: this.options.workerId,
-        lease_token: assignment.lease_token,
-        lease_generation: assignment.lease_generation,
-        status: cancelled ? "cancelled" : outcome.status,
-        verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : outcome.verdict,
-        verify_artifacts: outcome.verifyArtifacts ?? true,
-        solver_completed: outcome.solverCompleted,
-        solver_exit_code: outcome.solverExitCode,
-        target_confirmed_stopped: outcome.targetConfirmedStopped,
-        resolved_profile: outcome.resolvedProfile,
-        target_software_version: outcome.targetSoftwareVersion,
-        executed_commit_sha: outcome.executedCommitSha,
-        executed_commit_date: outcome.executedCommitDate,
-        build_identity: outcome.buildIdentity,
-        resolved_lane: outcome.resolvedLane,
-        resolved_solver_spec: outcome.resolvedSolverSpec,
-        fidelity_status: outcome.fidelityStatus,
-        fidelity_checks: outcome.fidelityChecks,
-        unsupported_reason: outcome.unsupportedReason,
-        target_execution_id:
-          outcome.targetExecutionId !== undefined
-            ? outcome.targetExecutionId
-            : (currentTargetExecutionId ?? null),
-        execution_node_id:
-          outcome.executionNodeId ?? assignment.allocated_node_id ?? this.effectiveNodeId,
-        confirmed_gpu_uuid: outcome.confirmedGpuUuid ?? null,
-        confirmed_gpu_model: outcome.confirmedGpuModel ?? null,
-        solver_duration_ms: outcome.solverDurationMs,
-        evidence: outcome.evidence,
-        cases: outcome.cases,
-        telemetry: outcome.telemetry,
-        ...(outcome.stagesProvenance !== undefined || outcome.stages_provenance !== undefined
-          ? { stages_provenance: outcome.stagesProvenance ?? outcome.stages_provenance }
-          : {}),
-        ...(outcome.femGpuReceipt !== undefined || outcome.fem_gpu_receipt !== undefined
-          ? { fem_gpu_receipt: outcome.femGpuReceipt ?? outcome.fem_gpu_receipt }
-          : {}),
-        ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
-          ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
-          : {}),
-        ...(outcome.functionalVerdict !== undefined || outcome.functional_verdict !== undefined
-          ? { functional_verdict: outcome.functionalVerdict ?? outcome.functional_verdict }
-          : {}),
-        ...(outcome.visualHygiene !== undefined || outcome.visual_hygiene !== undefined
-          ? { visual_hygiene: outcome.visualHygiene ?? outcome.visual_hygiene }
-          : {}),
-        ...(outcome.guardianSummary !== undefined || outcome.guardian_summary !== undefined
-          ? { guardian_summary: outcome.guardianSummary ?? outcome.guardian_summary }
-          : {}),
-        message: outcome.message,
-      });
+      try {
+        await retryTransientHubOp(
+          () =>
+            this.options.client.completeAttempt(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              lease_token: assignment.lease_token,
+              lease_generation: assignment.lease_generation,
+              status: cancelled ? "cancelled" : outcome.status,
+              verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : outcome.verdict,
+              verify_artifacts: outcome.verifyArtifacts ?? true,
+              solver_completed: outcome.solverCompleted,
+              solver_exit_code: outcome.solverExitCode,
+              target_confirmed_stopped: outcome.targetConfirmedStopped,
+              resolved_profile: outcome.resolvedProfile,
+              target_software_version: outcome.targetSoftwareVersion,
+              executed_commit_sha: outcome.executedCommitSha,
+              executed_commit_date: outcome.executedCommitDate,
+              build_identity: outcome.buildIdentity,
+              resolved_lane: outcome.resolvedLane,
+              resolved_solver_spec: outcome.resolvedSolverSpec,
+              fidelity_status: outcome.fidelityStatus,
+              fidelity_checks: outcome.fidelityChecks,
+              unsupported_reason: outcome.unsupportedReason,
+              target_execution_id:
+                outcome.targetExecutionId !== undefined
+                  ? outcome.targetExecutionId
+                  : (currentTargetExecutionId ?? null),
+              execution_node_id:
+                outcome.executionNodeId ?? assignment.allocated_node_id ?? this.effectiveNodeId,
+              confirmed_gpu_uuid: outcome.confirmedGpuUuid ?? null,
+              confirmed_gpu_model: outcome.confirmedGpuModel ?? null,
+              solver_duration_ms: outcome.solverDurationMs,
+              evidence: outcome.evidence,
+              cases: outcome.cases,
+              telemetry: outcome.telemetry,
+              ...(outcome.stagesProvenance !== undefined || outcome.stages_provenance !== undefined
+                ? { stages_provenance: outcome.stagesProvenance ?? outcome.stages_provenance }
+                : {}),
+              ...(outcome.femGpuReceipt !== undefined || outcome.fem_gpu_receipt !== undefined
+                ? { fem_gpu_receipt: outcome.femGpuReceipt ?? outcome.fem_gpu_receipt }
+                : {}),
+              ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
+                ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
+                : {}),
+              ...(outcome.functionalVerdict !== undefined || outcome.functional_verdict !== undefined
+                ? { functional_verdict: outcome.functionalVerdict ?? outcome.functional_verdict }
+                : {}),
+              ...(outcome.visualHygiene !== undefined || outcome.visual_hygiene !== undefined
+                ? { visual_hygiene: outcome.visualHygiene ?? outcome.visual_hygiene }
+                : {}),
+              ...(outcome.guardianSummary !== undefined || outcome.guardian_summary !== undefined
+                ? { guardian_summary: outcome.guardianSummary ?? outcome.guardian_summary }
+                : {}),
+              message: outcome.message,
+            }),
+          { attempts: COMPLETE_ATTEMPT_RETRY_ATTEMPTS, baseDelayMs: 2_000 },
+        );
+      } catch (completeErr) {
+        // Never fall through to the executor exception handler and overwrite a finished
+        // outcome (e.g. verdict='passed') with a synthetic infra_error completion.
+        this.log({
+          event: "testlab.worker.complete_attempt_failed",
+          workerId: this.options.workerId,
+          attemptId: assignment.attempt_id,
+          status: cancelled ? "cancelled" : outcome.status,
+          verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : (outcome.verdict ?? null),
+          error: completeErr instanceof Error ? completeErr.message : String(completeErr),
+        });
+      }
     } catch (error) {
       clearInterval(hbTimer);
       clearTimeout(timeoutTimer);
@@ -1273,18 +1403,22 @@ export class WorkerRunnerLoop {
       });
 
       try {
-        await this.options.client.completeAttempt(assignment.attempt_id, {
-          worker_id: this.options.workerId,
-          lease_token: assignment.lease_token,
-          lease_generation: assignment.lease_generation,
-          status: cancelled ? "cancelled" : "failed",
-          verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : "infra_error",
-          verify_artifacts: true,
-          target_confirmed_stopped: false,
-          target_execution_id: currentTargetExecutionId ?? null,
-          execution_node_id: assignment.allocated_node_id ?? this.effectiveNodeId,
-          message: `Błąd wykonawcy ${this.options.workerId}: ${errMsg}`,
-        });
+        await retryTransientHubOp(
+          () =>
+            this.options.client.completeAttempt(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              lease_token: assignment.lease_token,
+              lease_generation: assignment.lease_generation,
+              status: cancelled ? "cancelled" : "failed",
+              verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : "infra_error",
+              verify_artifacts: true,
+              target_confirmed_stopped: false,
+              target_execution_id: currentTargetExecutionId ?? null,
+              execution_node_id: assignment.allocated_node_id ?? this.effectiveNodeId,
+              message: `Błąd wykonawcy ${this.options.workerId}: ${errMsg}`,
+            }),
+          { attempts: COMPLETE_ATTEMPT_RETRY_ATTEMPTS, baseDelayMs: 2_000 },
+        );
       } catch {
         // Portal may already have reconciled the attempt.
       }
