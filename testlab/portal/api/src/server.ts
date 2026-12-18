@@ -1,5 +1,15 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { PassThrough, Transform } from "node:stream";
@@ -368,6 +378,8 @@ const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "video/webm",
+  "video/mp4",
   "text/plain",
   "application/json",
   "application/x-ndjson",
@@ -376,6 +388,75 @@ const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
   "application/yaml",
   "text/yaml",
 ]);
+
+export type ParsedByteRange =
+  | { readonly kind: "ignore" }
+  | { readonly kind: "unsatisfiable" }
+  | { readonly kind: "range"; readonly start: number; readonly end: number };
+
+export function parseSingleByteRange(rangeHeader: string, totalSize: number): ParsedByteRange {
+  const trimmed = rangeHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) {
+    return { kind: "ignore" };
+  }
+  const spec = trimmed.slice("bytes=".length).trim();
+  // RFC 9110: multi-range requests may be answered with a full 200 OK representation.
+  if (!spec || spec.includes(",")) {
+    return spec.includes(",") ? { kind: "ignore" } : { kind: "unsatisfiable" };
+  }
+  if (!Number.isInteger(totalSize) || totalSize <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) {
+    return { kind: "unsatisfiable" };
+  }
+  const startStr = match[1] ?? "";
+  const endStr = match[2] ?? "";
+  if (!startStr && !endStr) {
+    return { kind: "unsatisfiable" };
+  }
+  if (!startStr) {
+    // Suffix byte range: bytes=-N (RFC 9110: suffix longer than totalSize serves entire file)
+    let suffixBig: bigint;
+    try {
+      suffixBig = BigInt(endStr);
+    } catch {
+      return { kind: "unsatisfiable" };
+    }
+    if (suffixBig <= 0n) {
+      return { kind: "unsatisfiable" };
+    }
+    const totalBig = BigInt(totalSize);
+    const start = suffixBig >= totalBig ? 0 : Number(totalBig - suffixBig);
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+  let startBig: bigint;
+  try {
+    startBig = BigInt(startStr);
+  } catch {
+    return { kind: "unsatisfiable" };
+  }
+  const totalBig = BigInt(totalSize);
+  if (startBig < 0n || startBig >= totalBig) {
+    return { kind: "unsatisfiable" };
+  }
+  const start = Number(startBig);
+  if (!endStr) {
+    return { kind: "range", start, end: totalSize - 1 };
+  }
+  let rawEndBig: bigint;
+  try {
+    rawEndBig = BigInt(endStr);
+  } catch {
+    return { kind: "unsatisfiable" };
+  }
+  if (rawEndBig < startBig) {
+    return { kind: "unsatisfiable" };
+  }
+  const clampedEnd = rawEndBig >= totalBig ? totalSize - 1 : Number(rawEndBig);
+  return { kind: "range", start, end: clampedEnd };
+}
 
 function safeSecretEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -1337,7 +1418,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
           const isWorkerReadOnlyReferenceRoute =
-            method === "GET" &&
+            (method === "GET" || method === "HEAD") &&
             (/^\/api\/studies\/[^/]+\/oracle-reference$/.test(pathname) ||
               pathname === "/api/runs" ||
               /^\/api\/runs\/[^/]+$/.test(pathname) ||
@@ -1355,6 +1436,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const isUiRecorderRoute = pathname.startsWith("/api/ui-recorder/");
           const isViewerReadRoute =
             method === "GET" ||
+            method === "HEAD" ||
             (method === "POST" &&
               (pathname === "/api/runs/check-cache" ||
                 pathname === "/api/remote/resolve" ||
@@ -3129,32 +3211,123 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           }
 
           const attemptArtifactFileMatch = pathname.match(/^\/api\/attempts\/([^/]+)\/artifacts\/(.+)$/);
-          if (method === "GET" && attemptArtifactFileMatch) {
-            const file = store.readAttemptArtifactFile(
+          if ((method === "GET" || method === "HEAD") && attemptArtifactFileMatch) {
+            const file = store.resolveAttemptArtifactFilePath(
               attemptArtifactFileMatch[1]!,
               attemptArtifactFileMatch[2]!,
             );
+            const sendArtifactNotFound = () => {
+              if (method === "HEAD") {
+                res.writeHead(404, {
+                  ...buildSecurityHeaders({ isHttps }),
+                  "Cache-Control": "no-store",
+                });
+                res.end();
+              } else {
+                sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              }
+            };
             if (!file) {
-              sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
+              sendArtifactNotFound();
               return;
             }
-            const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
-            const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
-            const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
-            const downloadName = sanitizeDownloadFilename(file.record.relative_path);
-            res.writeHead(200, {
-              ...buildSecurityHeaders({ isHttps }),
-              "Content-Security-Policy": "sandbox; default-src 'none'",
-              "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
-              ...(isSafeInline
-                ? {}
-                : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
-              "Content-Length": file.content.length,
-              "Cache-Control": "no-store",
-              ETag: `"${file.record.sha256}"`,
-            });
-            res.end(file.content);
-            return;
+            // Open the file descriptor BEFORE sending response headers so sizeBytes matches the
+            // exact opened inode and ENOENT/EACCES races return clean 404/500 instead of broken headers.
+            let fd: number | null = null;
+            try {
+              let openedSizeBytes: number;
+              try {
+                fd = openSync(file.fullPath, "r");
+                const fdStat = fstatSync(fd);
+                if (!fdStat.isFile()) {
+                  sendArtifactNotFound();
+                  return;
+                }
+                openedSizeBytes = fdStat.size;
+              } catch (openErr) {
+                const errCode = (openErr as NodeJS.ErrnoException | null)?.code;
+                if (errCode === "ENOENT" || errCode === "ENOTDIR") {
+                  sendArtifactNotFound();
+                  return;
+                }
+                throw openErr;
+              }
+
+              const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
+              const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
+              const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
+              const downloadName = sanitizeDownloadFilename(file.record.relative_path);
+              const commonHeaders: Record<string, string | number> = {
+                ...buildSecurityHeaders({ isHttps }),
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+                "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
+                ...(isSafeInline
+                  ? {}
+                  : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                ETag: `"${file.record.sha256}"`,
+              };
+
+              const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+              let statusCode = 200;
+              let start = 0;
+              let end = Math.max(0, openedSizeBytes - 1);
+              let contentLength = openedSizeBytes;
+              if (rangeHeader) {
+                const parsedRange = parseSingleByteRange(rangeHeader, openedSizeBytes);
+                if (parsedRange.kind === "unsatisfiable") {
+                  res.writeHead(416, {
+                    ...buildSecurityHeaders({ isHttps }),
+                    "Content-Security-Policy": "sandbox; default-src 'none'",
+                    "Content-Range": `bytes */${openedSizeBytes}`,
+                    "Content-Length": 0,
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "no-store",
+                  });
+                  res.end();
+                  return;
+                }
+                if (parsedRange.kind === "range") {
+                  statusCode = 206;
+                  start = parsedRange.start;
+                  end = parsedRange.end;
+                  contentLength = end - start + 1;
+                  commonHeaders["Content-Range"] = `bytes ${start}-${end}/${openedSizeBytes}`;
+                }
+              }
+              commonHeaders["Content-Length"] = contentLength;
+              res.writeHead(statusCode, commonHeaders);
+              if (method === "HEAD" || contentLength === 0) {
+                res.end();
+                return;
+              }
+              const streamFd = fd;
+              const stream = createReadStream(
+                "",
+                statusCode === 206
+                  ? { fd: streamFd, autoClose: true, start, end }
+                  : { fd: streamFd, autoClose: true },
+              );
+              // Ownership of streamFd has transferred to ReadStream (autoClose: true).
+              fd = null;
+              stream.on("error", () => {
+                res.destroy();
+              });
+              res.on("close", () => {
+                stream.destroy();
+              });
+              stream.pipe(res);
+              return;
+            } finally {
+              if (fd !== null) {
+                try {
+                  closeSync(fd);
+                } catch {
+                  // Ignore close error on cleanup.
+                }
+              }
+            }
           }
 
           // Queue & runs

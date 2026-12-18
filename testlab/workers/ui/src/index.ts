@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import {
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -489,6 +491,36 @@ export function selectUiTargetObserverAdapter(options: {
   });
 }
 
+export type UiVideoRecordingMode = "on" | "retain-on-failure" | "off";
+
+export const DEFAULT_UI_VIDEO_SIZE = { width: 960, height: 540 } as const;
+export const DEFAULT_UI_VIDEO_FPS = 8;
+export const DEFAULT_UI_VIDEO_CRF = 38;
+export const DEFAULT_UI_VIDEO_MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const DEFAULT_UI_VIDEO_COMPRESS_MIN_BYTES = 32 * 1024;
+const DEFAULT_UI_VIDEO_COMPRESS_TIMEOUT_MS = 90_000;
+
+export function resolveUiVideoMode(
+  env: NodeJS.ProcessEnv = process.env,
+): UiVideoRecordingMode {
+  const raw = (env.TESTLAB_UI_VIDEO_MODE ?? "").trim().toLowerCase();
+  if (raw === "off" || raw === "0" || raw === "false") return "off";
+  if (raw === "retain-on-failure") return "retain-on-failure";
+  return "on";
+}
+
+function resolveBoundedIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(parsed)));
+}
+
 export function buildPlaywrightConfigSource(options: {
   readonly packageDir: string;
   readonly timeoutMs: number;
@@ -497,8 +529,16 @@ export function buildPlaywrightConfigSource(options: {
   readonly liveReporterPath: string;
   readonly browserBaseUrl: string;
   readonly webglProfile?: WebGlProfile;
+  readonly videoMode?: UiVideoRecordingMode;
+  readonly videoSize?: { readonly width: number; readonly height: number };
 }): string {
   const chromiumArgs = buildWebGlChromiumArgs(options.webglProfile ?? "swiftshader");
+  const videoMode = options.videoMode ?? resolveUiVideoMode();
+  const videoSize = options.videoSize ?? DEFAULT_UI_VIDEO_SIZE;
+  const videoConfig =
+    videoMode === "off"
+      ? `"off"`
+      : `{ mode: ${JSON.stringify(videoMode)}, size: { width: ${Math.max(320, Math.trunc(videoSize.width))}, height: ${Math.max(180, Math.trunc(videoSize.height))} } }`;
   return `
 export default {
   testDir: ${JSON.stringify(options.packageDir)},
@@ -517,6 +557,7 @@ export default {
     headless: true,
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
+    video: ${videoConfig},
     viewport: { width: 1920, height: 1080 },
     launchOptions: {
       args: ${JSON.stringify(chromiumArgs)}
@@ -793,6 +834,7 @@ export interface PlaywrightUiExecutorOptions {
 export interface CollectedPlaywrightGuardianOutcome {
   readonly traceArtifactPath: string | null;
   readonly traceArtifactSha: string | null;
+  readonly videoArtifactPath: string | null;
   readonly guardianReport: GuardianReport | null;
   readonly guardianSummary: Record<string, unknown> | null;
   readonly visualHygiene: VisualHygieneVerdict;
@@ -988,6 +1030,288 @@ export function buildCompactGuardianSummary(
   };
 }
 
+export interface CompressedVideoResult {
+  readonly filePath: string;
+  readonly compressed: boolean;
+  readonly originalBytes: number;
+  readonly finalBytes: number;
+  readonly durationMs: number;
+  readonly reason?: string;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findPlaywrightFfmpegBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  extraRoots: readonly string[] = [],
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const explicit = (env.TESTLAB_FFMPEG_BIN ?? "").trim();
+  if (explicit && isRegularFile(explicit)) {
+    return explicit;
+  }
+
+  const platformRoots: string[] = [];
+  if (platform === "win32") {
+    const localAppData = (env.LOCALAPPDATA ?? "").trim();
+    if (localAppData) {
+      platformRoots.push(path.join(localAppData, "ms-playwright"));
+    }
+    platformRoots.push(path.join(os.homedir(), "AppData", "Local", "ms-playwright"));
+  } else if (platform === "darwin") {
+    platformRoots.push(path.join(os.homedir(), "Library", "Caches", "ms-playwright"));
+  } else {
+    platformRoots.push("/ms-playwright", path.join(os.homedir(), ".cache", "ms-playwright"));
+  }
+
+  const candidateRoots = Array.from(
+    new Set(
+      [...extraRoots, env.PLAYWRIGHT_BROWSERS_PATH, ...platformRoots]
+        .map((p) => (p ?? "").trim())
+        .filter(Boolean),
+    ),
+  );
+  const binNames =
+    platform === "win32"
+      ? ["ffmpeg-win64.exe", "ffmpeg.exe", "ffmpeg"]
+      : platform === "darwin"
+        ? ["ffmpeg-mac", "ffmpeg"]
+        : ["ffmpeg-linux", "ffmpeg"];
+
+  for (const root of candidateRoots) {
+    if (!existsSync(root)) continue;
+    try {
+      const dirs = readdirSync(root, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.startsWith("ffmpeg-"))
+        .map((e) => e.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const dir of dirs) {
+        for (const binName of binNames) {
+          const full = path.join(root, dir, binName);
+          if (isRegularFile(full)) return full;
+        }
+      }
+    } catch {
+      // Continue scanning fallback roots.
+    }
+  }
+  return null;
+}
+
+export async function compressPlaywrightVideo(options: {
+  readonly inputPath: string;
+  readonly outputPath: string;
+  readonly ffmpegBin?: string | null;
+  readonly fps?: number;
+  readonly crf?: number;
+  readonly timeoutMs?: number;
+  readonly minBytesToCompress?: number;
+  readonly signal?: AbortSignal;
+}): Promise<CompressedVideoResult> {
+  const startedAt = Date.now();
+  const originalBytes = isRegularFile(options.inputPath) ? statSync(options.inputPath).size : 0;
+  const minBytes = options.minBytesToCompress ?? DEFAULT_UI_VIDEO_COMPRESS_MIN_BYTES;
+  if (originalBytes <= 0 || originalBytes < minBytes) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "below_threshold",
+    };
+  }
+  if (options.signal?.aborted) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "aborted",
+    };
+  }
+
+  const ffmpegBin =
+    options.ffmpegBin !== undefined ? options.ffmpegBin : findPlaywrightFfmpegBinary();
+  if (!ffmpegBin) {
+    return {
+      filePath: options.inputPath,
+      compressed: false,
+      originalBytes,
+      finalBytes: originalBytes,
+      durationMs: Date.now() - startedAt,
+      reason: "ffmpeg_unavailable",
+    };
+  }
+
+  const fps = Math.max(
+    2,
+    Math.min(
+      30,
+      Math.trunc(
+        options.fps ??
+          resolveBoundedIntEnv(process.env.TESTLAB_UI_VIDEO_FPS, DEFAULT_UI_VIDEO_FPS, 2, 30),
+      ),
+    ),
+  );
+  const crf = Math.max(
+    24,
+    Math.min(
+      50,
+      Math.trunc(
+        options.crf ??
+          resolveBoundedIntEnv(process.env.TESTLAB_UI_VIDEO_CRF, DEFAULT_UI_VIDEO_CRF, 24, 50),
+      ),
+    ),
+  );
+  const timeoutMs = Math.max(200, Math.trunc(options.timeoutMs ?? DEFAULT_UI_VIDEO_COMPRESS_TIMEOUT_MS));
+
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    options.inputPath,
+    "-an",
+    "-r",
+    String(fps),
+    "-c:v",
+    "libvpx-vp9",
+    "-tune-content",
+    "screen",
+    "-crf",
+    String(crf),
+    "-b:v",
+    "0",
+    "-deadline",
+    "good",
+    "-cpu-used",
+    "5",
+    "-row-mt",
+    "1",
+    "-pix_fmt",
+    "yuv420p",
+    "-f",
+    "webm",
+    options.outputPath,
+  ];
+
+  const exitResult = await new Promise<{ ok: boolean; reason?: string }>((resolve) => {
+    let settled = false;
+    let terminatedReason: string | null = null;
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardEscapeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const child = spawn(ffmpegBin, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    const stderrChunks: Buffer[] = [];
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrChunks.length < 16) stderrChunks.push(chunk);
+    });
+
+    const cleanupTimers = () => {
+      clearTimeout(timeoutTimer);
+      if (sigkillTimer !== undefined) clearTimeout(sigkillTimer);
+      if (hardEscapeTimer !== undefined) clearTimeout(hardEscapeTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (res: { ok: boolean; reason?: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(res);
+    };
+
+    const terminateChild = (reason: string) => {
+      if (terminatedReason !== null || settled) return;
+      terminatedReason = reason;
+      killProcessGroup(child.pid, "SIGTERM");
+      // Wait for child close before resolving so outputPath unlink never races an active ffmpeg writer.
+      sigkillTimer = setTimeout(() => {
+        killProcessGroup(child.pid, "SIGKILL");
+      }, 1_500);
+      sigkillTimer.unref();
+      hardEscapeTimer = setTimeout(() => {
+        finish({ ok: false, reason });
+      }, 4_000);
+      hardEscapeTimer.unref();
+    };
+
+    const onAbort = () => terminateChild("aborted");
+    const timeoutTimer = setTimeout(() => terminateChild("timeout"), timeoutMs);
+    timeoutTimer.unref();
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    child.on("error", (err) => finish({ ok: false, reason: err.message }));
+    child.on("close", (code) => {
+      if (terminatedReason !== null) {
+        finish({ ok: false, reason: terminatedReason });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true });
+      } else {
+        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim().slice(0, 160);
+        finish({ ok: false, reason: stderr || `exit_${String(code)}` });
+      }
+    });
+  });
+
+  if (exitResult.ok && isRegularFile(options.outputPath)) {
+    const compressedBytes = statSync(options.outputPath).size;
+    if (compressedBytes > 0 && compressedBytes < originalBytes) {
+      return {
+        filePath: options.outputPath,
+        compressed: true,
+        originalBytes,
+        finalBytes: compressedBytes,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  try {
+    if (existsSync(options.outputPath)) {
+      rmSync(options.outputPath, { force: true });
+    }
+  } catch {
+    // Best-effort cleanup of unused compressed output.
+  }
+
+  return {
+    filePath: options.inputPath,
+    compressed: false,
+    originalBytes,
+    finalBytes: originalBytes,
+    durationMs: Date.now() - startedAt,
+    reason: exitResult.ok ? "not_smaller" : exitResult.reason,
+  };
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
 export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options: {
   readonly pwOutputDir: string;
   readonly pwReportPath: string;
@@ -995,13 +1319,28 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
   readonly uploadFile: AttemptExecutionContext["uploadFile"];
   readonly uploadArtifact: AttemptExecutionContext["uploadArtifact"];
   readonly appendLog?: AttemptExecutionContext["appendLog"];
+  readonly ffmpegBin?: string | null;
+  readonly maxVideoUploadBytes?: number;
+  readonly minBytesToCompress?: number;
+  readonly signal?: AbortSignal;
+  readonly skipVideoCompression?: boolean;
 }): Promise<CollectedPlaywrightGuardianOutcome> {
   let traceArtifactPath: string | null = null;
   let traceArtifactSha: string | null = null;
+  let videoArtifactPath: string | null = null;
   const pwFiles = [...walkFiles(options.pwOutputDir)].sort((a, b) => a.localeCompare(b));
   const parsedGuardianReports: GuardianReport[] = [];
   const uploadedGuardianPngNames = new Set<string>();
   let screenshotIdx = 0;
+  let videoIdx = 0;
+  const maxVideoUploadBytes =
+    options.maxVideoUploadBytes ??
+    resolveBoundedIntEnv(
+      process.env.TESTLAB_UI_VIDEO_MAX_BYTES,
+      DEFAULT_UI_VIDEO_MAX_UPLOAD_BYTES,
+      1024 * 1024,
+      128 * 1024 * 1024,
+    );
 
   for (const fullFile of pwFiles) {
     const origBase = path.basename(fullFile);
@@ -1014,6 +1353,86 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
       } catch (traceErr) {
         const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
         options.appendLog?.("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
+      }
+    } else if (base.endsWith(".webm")) {
+      videoIdx += 1;
+      const targetRelPath = videoIdx === 1 ? "recording.webm" : `recordings/recording-${videoIdx}.webm`;
+      const compressedTempPath = path.join(
+        os.tmpdir(),
+        `fmv-vp9-${process.pid}-${randomUUID()}.webm`,
+      );
+      try {
+        const rawBytes = isRegularFile(fullFile) ? statSync(fullFile).size : 0;
+        const comp: CompressedVideoResult = options.skipVideoCompression
+          ? {
+              filePath: fullFile,
+              compressed: false,
+              originalBytes: rawBytes,
+              finalBytes: rawBytes,
+              durationMs: 0,
+              reason: "skipped_after_abort",
+            }
+          : await compressPlaywrightVideo({
+              inputPath: fullFile,
+              outputPath: compressedTempPath,
+              ffmpegBin: options.ffmpegBin,
+              minBytesToCompress: options.minBytesToCompress,
+              signal: options.signal,
+            });
+        if (comp.finalBytes <= 0) {
+          options.appendLog?.(
+            "execution",
+            `Ostrzeżenie: pominięto puste nagranie wideo (${origBase}).`,
+            "stderr",
+          );
+        } else if (comp.finalBytes > maxVideoUploadBytes) {
+          options.appendLog?.(
+            "execution",
+            `Ostrzeżenie: nagranie ${targetRelPath} przekracza limit ${formatCompactBytes(maxVideoUploadBytes)} (${formatCompactBytes(comp.finalBytes)}); pominięto upload.`,
+            "stderr",
+          );
+        } else {
+          const uploaded = await options.uploadFile(targetRelPath, comp.filePath, "video/webm", "observer");
+          if (!videoArtifactPath) {
+            videoArtifactPath = uploaded.relative_path;
+          }
+          if (comp.compressed) {
+            const savedPct = Math.max(
+              0,
+              Math.round((1 - comp.finalBytes / Math.max(1, comp.originalBytes)) * 100),
+            );
+            options.appendLog?.(
+              "execution",
+              `Nagranie testu zapisano jako ${targetRelPath} (VP9 screen, ${formatCompactBytes(comp.originalBytes)} → ${formatCompactBytes(comp.finalBytes)}, -${savedPct}%, ${(comp.durationMs / 1000).toFixed(1)} s).`,
+              "system",
+            );
+          } else {
+            const reasonNote =
+              comp.reason && comp.reason !== "below_threshold"
+                ? ` — użyto oryginalnego WebM (${comp.reason})`
+                : "";
+            options.appendLog?.(
+              "execution",
+              `Nagranie testu zapisano jako ${targetRelPath} (${formatCompactBytes(comp.finalBytes)}${reasonNote}).`,
+              "system",
+            );
+          }
+        }
+      } catch (videoErr) {
+        const msg = videoErr instanceof Error ? videoErr.message : String(videoErr);
+        options.appendLog?.(
+          "execution",
+          `Ostrzeżenie: pominięto upload nagrania ${targetRelPath} (${msg}).`,
+          "stderr",
+        );
+      } finally {
+        try {
+          if (existsSync(compressedTempPath)) {
+            rmSync(compressedTempPath, { force: true });
+          }
+        } catch {
+          // Best-effort temp cleanup.
+        }
       }
     } else if (base === "guardian-report.json") {
       try {
@@ -1090,6 +1509,7 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
   return {
     traceArtifactPath,
     traceArtifactSha,
+    videoArtifactPath,
     guardianReport: mergedReport,
     guardianSummary,
     visualHygiene,
@@ -1764,7 +2184,7 @@ export default class TestLabLiveReporter {
       await ctx.uploadFile("playwright-report.json", pwReportPath, "application/json; charset=utf-8", "observer");
     }
 
-    // Collect trace.zip, GuardianSuite reports/heatmaps, and failure screenshots produced by Playwright
+    // Collect trace.zip, compressed recording.webm, GuardianSuite reports/heatmaps, and failure screenshots
     const collectedGuardian = await collectPlaywrightOutputArtifactsAndGuardianVerdict({
       pwOutputDir,
       pwReportPath,
@@ -1772,10 +2192,13 @@ export default class TestLabLiveReporter {
       uploadFile: ctx.uploadFile,
       uploadArtifact: ctx.uploadArtifact,
       appendLog: ctx.appendLog,
+      signal: ctx.signal,
+      skipVideoCompression: ctx.isCancelled() || ctx.isTimedOut(),
     });
     const {
       traceArtifactPath,
       traceArtifactSha,
+      videoArtifactPath,
       guardianSummary,
       visualHygiene,
       functionalVerdict,
@@ -1863,11 +2286,12 @@ export default class TestLabLiveReporter {
       await ctx.emitEvent({
         level: exitCode === 0 ? "info" : "warn",
         event_type: "ui.playwright_finished",
-        message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
+        message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, wideo=${videoArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
         payload: {
           exit_code: exitCode,
           observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
           trace_artifact: traceArtifactPath,
+          video_artifact: videoArtifactPath,
           target_execution_id: targetExecutionId,
         },
       });
