@@ -13,7 +13,7 @@ import {
   Server,
   Square,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import {
@@ -83,7 +83,7 @@ function statusVariant(state: string): "default" | "success" | "warning" | "dang
 function explainReadiness(reason: string): string {
   switch (reason) {
     case "RUNNER_IMAGE_VERIFYING":
-      return "The PCSS image check is still in progress. Check availability again in a few minutes.";
+      return "The PCSS image check is still in progress. Availability will update automatically.";
     case "RUNNER_IMAGE_UNQUALIFIED_OR_UNAVAILABLE":
       return "No verified Fullmag runner image is available for this partition. Choose another partition or ask a MicroLab administrator to verify the image.";
     case "RUNNER_PROFILE_IN_USE":
@@ -91,7 +91,7 @@ function explainReadiness(reason: string): string {
     case "RUNNER_DISABLED":
       return "MicroLab is not accepting shared runner reservations.";
     case "RUNNER_WORKER_OR_STORAGE_UNAVAILABLE":
-      return "MicroLab cannot reach the PCSS worker or storage. Check availability again later.";
+      return "MicroLab cannot reach the PCSS worker or storage. Retrying automatically.";
     case "RUNNER_SCRATCH_QUOTA":
       return "There is not enough free space in project scratch for a new runner.";
     case "RUNNER_SCRATCH_UNAVAILABLE":
@@ -134,7 +134,6 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   const [confirmation, setConfirmation] = useState<RunnerReceipt | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [checking, setChecking] = useState(false);
-  const probe = useRef<AbortController | null>(null);
   const [checked, setChecked] = useState<{ key: string; at: number } | null>(null);
   const [releaseTarget, setReleaseTarget] = useState<RunnerSummary | null>(null);
   const [openDetails, setOpenDetails] = useState<ReadonlySet<string>>(() => new Set());
@@ -148,13 +147,16 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   const selectedPartition = preferences.partition && partitions.includes(preferences.partition)
     ? preferences.partition
     : null;
-  const readinessKey = preferences.project != null && selectedPartition
-    ? `${preferences.project}:${selectedPartition}`
+  const selectedProjectId = selectedProject?.id;
+  const readinessKey = selectedProjectId != null && selectedPartition
+    ? `${accountId}:${selectedProjectId}:${selectedPartition}`
     : null;
+  const reservationPending = runners.submitting || Boolean(runners.pendingReservation);
+  const { checkReadiness } = runners;
   const verifyingImage = checking && runners.readiness?.project_id === preferences.project &&
     runners.readiness?.partition === selectedPartition && isRunnerImageVerifying(runners.readiness);
   const readinessFresh = Boolean(
-    readinessKey && checked?.key === readinessKey && nowMs - checked.at < 90_000 &&
+    !reservationPending && readinessKey && checked?.key === readinessKey && nowMs - checked.at < 90_000 &&
     runners.readiness?.project_id === preferences.project &&
     runners.readiness.partition === selectedPartition,
   );
@@ -194,11 +196,40 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     return () => window.clearTimeout(timer);
   }, [checked]);
 
-  useEffect(() => () => probe.current?.abort(), [readinessKey, runners.checkReadiness]);
+  useEffect(() => {
+    if (!readinessKey || selectedProjectId == null || !selectedPartition || reservationPending) return;
+
+    const projectId = selectedProjectId;
+    const partition = selectedPartition;
+    const key = readinessKey;
+    const controller = new AbortController();
+    let retryTimer: number | undefined;
+    async function check() {
+      if (controller.signal.aborted) return;
+      setChecking(true);
+      const result = await checkReadiness(projectId, partition, controller.signal);
+      if (controller.signal.aborted) return;
+      setChecked(result ? { key, at: Date.now() } : null);
+      setChecking(false);
+      // Refresh qualified availability before it expires. Retry transient
+      // failures and a released runner without requiring user interaction.
+      retryTimer = window.setTimeout(() => void check(), result?.can_reserve ? 60_000 : 15_000);
+    }
+    void Promise.resolve().then(() => {
+      if (controller.signal.aborted) return;
+      setChecked(null);
+      return check();
+    });
+    return () => {
+      controller.abort();
+      window.clearTimeout(retryTimer);
+    };
+  }, [readinessKey, selectedProjectId, selectedPartition, reservationPending, checkReadiness]);
 
   function update(patch: Partial<RunnerPreferences>) {
     const next = { ...preferences, ...patch };
     setConfirmation(null);
+    if (next.project !== preferences.project || next.partition !== preferences.partition) setChecked(null);
     setPreferences(next);
     // Empty number inputs produce NaN. Preserve the last saved settings until
     // the user finishes editing, especially because 0 disables idle release.
@@ -207,28 +238,10 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     setAttempted(false);
   }
 
-  async function checkReadiness() {
-    if (!readinessKey || validation) {
-      setAttempted(true);
-      return;
-    }
-    setConfirmation(null);
-    setChecking(true);
-    setChecked(null);
-    probe.current?.abort();
-    const controller = new AbortController();
-    probe.current = controller;
-    const result = await runners.checkReadiness(preferences.project!, selectedPartition!, controller.signal);
-    if (probe.current !== controller) return;
-    if (result && !controller.signal.aborted) setChecked({ key: readinessKey, at: Date.now() });
-    probe.current = null;
-    setChecking(false);
-  }
-
   async function reserve(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAttempted(true);
-    if (validation || !readinessFresh || !runners.readiness?.can_reserve || runners.pendingReservation) return;
+    if (validation || !readinessFresh || !runners.readiness?.can_reserve || runners.readiness.existing_runner_id || reservationPending) return;
     const receipt = await runners.reserve({
       project_id: preferences.project!,
       partition: selectedPartition!,
@@ -399,17 +412,13 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 </div>
 
                 {(attempted || readinessFresh) && validation && <p className="fm-runner-validation" id={`${id}-validation`} role="alert">{validation}</p>}
-                {attempted && !readinessFresh && readinessKey && !validation && <p className="fm-runner-validation" role="alert">Check the current project and partition before reserving a node.</p>}
-                {verifyingImage && (
+                {checking && !reservationPending && !readinessFresh && readinessKey && (
                   <div className="fm-runner-readiness" role="status">
                     <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={15} />
-                    <div>
-                      <strong>Verifying the Fullmag image on PCSS</strong>
-                      <p>This can take several minutes. Availability updates automatically. No resources are reserved yet.</p>
-                    </div>
+                    <div><strong>{verifyingImage ? "Verifying the Fullmag image on PCSS" : "Checking availability…"}</strong></div>
                   </div>
                 )}
-                {readinessFresh && !validation && runners.readiness && (
+                {readinessFresh && runners.readiness && (
                   <div className={`fm-runner-readiness ${runners.readiness.can_reserve ? "is-ready" : "is-blocked"}`} role="status">
                     {runners.readiness.can_reserve ? <Check aria-hidden="true" size={15} /> : <AlertTriangle aria-hidden="true" size={15} />}
                     <div>
@@ -440,10 +449,6 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 )}
 
                 <div className="fm-runner-form__actions">
-                  <Button disabled={checking || runners.submitting} onClick={() => void checkReadiness()} type="button" variant="secondary">
-                    {checking ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Check aria-hidden="true" size={14} />}
-                    Check availability
-                  </Button>
                   <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || Boolean(validation) || !readinessFresh || !runners.readiness?.can_reserve || Boolean(runners.readiness.existing_runner_id)} type="submit" variant="primary">
                     {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Server aria-hidden="true" size={14} />}
                     Reserve runner
