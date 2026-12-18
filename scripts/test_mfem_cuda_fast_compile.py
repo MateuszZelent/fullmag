@@ -28,14 +28,15 @@ def run_instructions():
 
 
 class MfemCudaFastCompileTests(unittest.TestCase):
-    def test_gcc11_workaround_is_limited_to_one_mfem_cuda_translation_unit(self):
+    def test_gcc11_workaround_covers_both_ices_only_for_mfem_cuda_host_code(self):
         fixes = [cmd for cmd in run_instructions() if "-fno-tree-sra" in cmd]
         self.assertEqual(len(fixes), 1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            unit = root / "fem/integ/bilininteg_vecdiv_pa.cpp"
-            unit.parent.mkdir(parents=True)
-            unit.touch()
+            for stem in ("bilininteg_vecdiv_pa", "nonlininteg_vecconvection_pa"):
+                unit = root / f"fem/integ/{stem}.cpp"
+                unit.parent.mkdir(parents=True, exist_ok=True)
+                unit.touch()
             original = "project(mfem)\n"
             cmake = root / "CMakeLists.txt"
             cmake.write_text(original)
@@ -44,7 +45,7 @@ class MfemCudaFastCompileTests(unittest.TestCase):
             self.assertEqual(cmake.read_text().splitlines(), [
                 "project(mfem)", "",
                 'if(MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")',
-                '  set_property(SOURCE fem/integ/bilininteg_vecdiv_pa.cpp APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=-fno-tree-sra")',
+                '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-tree-sra>")',
                 'endif()',
             ])
 
