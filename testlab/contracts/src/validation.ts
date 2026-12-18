@@ -1840,7 +1840,7 @@ export function validateUiStagesManifest(
   return validateUiStagesFields(manifest, { skipHeaderChecks: false });
 }
 
-export const MAX_SCENARIO_TIMEOUT_S = 86_400;
+export const MAX_SCENARIO_TIMEOUT_S = 259_200;
 export const VALID_SCENARIO_MODES: readonly ScenarioMode[] = ["solver_headless", "ui"];
 export const VALID_UI_SCOPES: readonly UiScope[] = ["interface_only", "interface_and_solver"];
 export const VALID_TEST_LEVELS: readonly TestLevel[] = [

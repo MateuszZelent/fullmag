@@ -15,9 +15,11 @@ import {
   confirmSolverResult,
   createPortalClient,
   createProvisionerDispatcher,
+  resolveSlotIdleTtlMs,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
+  DEFAULT_IDLE_TTL_MS,
   SlotPoolManager,
   defaultDiskProbe,
   defaultExecCommand,
@@ -1748,5 +1750,15 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       () => hungClient("/api/provisioner/slots/sync", {}),
       (err: unknown) => err instanceof Error && err.name === "TimeoutError",
     );
+  });
+
+  it("defaults warm slot idle TTL to 8 hours and parses bounded env overrides cleanly", () => {
+    assert.equal(DEFAULT_IDLE_TTL_MS, 8 * 60 * 60 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({}), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "14400" }), 14_400_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "10" }), 60_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "9999999" }), 7 * 24 * 3600 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "not-a-number" }), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ idleTtlMs: 90_000, envIdleTtlS: "3600" }), 90_000);
   });
 });
