@@ -412,6 +412,12 @@
       "responsibility": "objętości FEM i własność"
     },
     {
+      "id": "woodpile_fragment_rows",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
+      "symbol": "_woodpile_fragment_rows",
+      "responsibility": "własność komórek po przecięciu z Airboxem"
+    },
+    {
       "id": "woodpile_to_trimesh",
       "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
       "symbol": "woodpile_to_trimesh",

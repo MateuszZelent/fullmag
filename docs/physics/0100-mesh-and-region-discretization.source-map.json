@@ -478,6 +478,18 @@
       "evidence_status": "source tests; no new solver/PBC qualification"
     },
     {
+      "id": "region-world-shape",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_region_geometry.py",
+      "symbol": "world_region_shape",
+      "responsibility": "Wspólna rama regionu dla pól i OCC."
+    },
+    {
+      "id": "region-cylinder-field",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py",
+      "symbol": "_finite_cylinder_field",
+      "responsibility": "Dwie pokrywy cylindra dla obu limitów."
+    },
+    {
       "id": "local-material-selection",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "material_pairs",

@@ -853,6 +853,8 @@ def _add_geometry_to_occ(
     gmsh: Any,
     geometry: Geometry,
     scale: float = 1.0,
+    *,
+    woodpile_owners: dict[int, str] | None = None,
 ) -> list[tuple[int, int]]:
     """Add a geometry primitive to the Gmsh OCC kernel.
 
@@ -940,7 +942,7 @@ def _add_geometry_to_occ(
         return add_sin_waveguide_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, Woodpile):
         from ._woodpile import add_woodpile_to_occ
-        return add_woodpile_to_occ(gmsh, geometry.spec, scale=scale)
+        return add_woodpile_to_occ(gmsh, geometry.spec, scale=scale, owners=woodpile_owners)
     if isinstance(geometry, WrinkleShell):
         return add_wrinkle_shell_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, ANTENNA_LAYOUT_TYPES):
@@ -972,12 +974,16 @@ def _add_geometry_to_occ(
             return result
         return list(a_minus_b) + list(b_minus_a)
     if isinstance(geometry, Translate):
-        inner_tags = _add_geometry_to_occ(gmsh, geometry.geometry, scale=scale)
+        inner_tags = _add_geometry_to_occ(
+            gmsh, geometry.geometry, scale=scale, woodpile_owners=woodpile_owners,
+        )
         ox, oy, oz = [d * scale for d in geometry.offset]
         gmsh.model.occ.translate(inner_tags, ox, oy, oz)
         return inner_tags
     if isinstance(geometry, Transform):
-        inner_tags = _add_geometry_to_occ(gmsh, geometry.child, scale=scale)
+        inner_tags = _add_geometry_to_occ(
+            gmsh, geometry.child, scale=scale, woodpile_owners=woodpile_owners,
+        )
         px, py, pz = (c * scale for c in geometry.pivot)
         tx, ty, tz = (c * scale for c in geometry.translation)
         sx, sy, sz = geometry.scale

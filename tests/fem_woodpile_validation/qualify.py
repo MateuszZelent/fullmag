@@ -104,6 +104,8 @@ def coupon_study(case, *, device="cpu", magnetization=None):
             target = {"kind": "caps", "radius": case.spec.half_height}
         else:
             target = {"kind": kind, "state": "overlap", "radius": (215 if shell else 20) * NM}
+            if shell and kind == "layers":
+                target["inner_state"] = "overlap"
             if kind == "crossing":
                 target["hit_id"] = CENTER
         study.objects.mesh.by_id("sample").local_rule(
@@ -131,10 +133,22 @@ def field_coverage(case, rows):
     active = {f.get("hit_id") for f in fields if f["status"] == "applied"}
     excluded = {f.get("hit_id") for f in fields if f["status"] == "skipped" and f.get("reason") == "excluded"}
     expected = case.active()
+    measured = set()
+    for row in fields:
+        hit = row.get("hit_id")
+        if (row.get("coverage") or {}).get("complete") is not True:
+            continue
+        if row.get("rule_id") != ("caps" if hit and hit.endswith(("/1", "/-1")) else "joints"):
+            continue
+        sample = row.get("measurement") or {}
+        if ((hit in excluded and sample.get("status") == "excluded") or
+                (hit in active and sample.get("status") == "measured" and (sample.get("count") or 0) > 0)):
+            measured.add(hit)
     complete = (rows is not None and active == expected and excluded == set(case.exclude)
-                and len(fields) == len(expected) + len(case.exclude))
+                and measured == active | excluded and len(fields) == len(expected) + len(case.exclude))
     return dict(expected=len(expected) + len(case.exclude), applied=len(active),
                 excluded=len(excluded), missing=sorted(expected - active),
+                unverified=sorted((active | excluded) - measured),
                 complete=complete, fields=fields)
 
 
@@ -229,6 +243,37 @@ def face_components(cells):
     return int(connected_components(graph, directed=False, return_labels=False))
 
 
+def _inner_crossing_radius(spec):
+    """Invert the normal offset at the height halfway between the rod axes."""
+    if spec.inner_state != "overlap":
+        raise ValueError("the Ni crossing probe requires connected inner cores")
+    lo, hi = 0., math.pi / 2
+    for _ in range(60):
+        theta = (lo + hi) / 2
+        if normal_profile(spec, theta, inner=True)[1] < spec.axis_spacing / 2:
+            lo = theta
+        else:
+            hi = theta
+    return normal_profile(spec, (lo + hi) / 2, inner=True)[0]
+
+
+def _cap_statistics(spec, spatial, data, markers):
+    caps = {}
+    for rod in spec.rods():
+        axis = 0 if rod.axis == "x" else 1
+        for sign in (-1, 1):
+            center = np.array(rod.center)
+            center[axis] += sign * spec.straight_half_length
+            ids = np.asarray(spatial.query_ball_point(center, max(spec.radius, spec.half_height)), dtype=int)
+            delta = data["centers"][ids] - center
+            # Keep only the outward half-ellipsoid of this rod, even for tall caps.
+            inside = ((delta[:, 0]**2 + delta[:, 1]**2) / spec.radius**2
+                      + (delta[:, 2] / spec.half_height)**2 <= 1.)
+            keep = inside & (sign * delta[:, axis] >= 0.) & (markers[ids] == 1)
+            caps[f"{rod.id}/{sign}"] = _stats(data, ids[keep])
+    return caps
+
+
 def analyze(case, nodes, cells, markers):
     from scipy.spatial import cKDTree
     from fullmag.meshing._mesh_features import _AABBTree
@@ -249,6 +294,7 @@ def analyze(case, nodes, cells, markers):
     shell = bool(case.spec.shell_thickness)
     inner_radius = (200 if shell else 12) * NM
     outer_radius = (315 if shell else 30) * NM
+    inner_width_half = _inner_crossing_radius(case.spec) if shell else 0.
     zones = {}
     for hit in case.spec.crossings():
         center = np.asarray(hit.center)
@@ -264,6 +310,8 @@ def analyze(case, nodes, cells, markers):
         # All four diagonals exit both strips at the same absolute coordinate.
         errors = [abs(parts[0][1] / math.sqrt(2) - hit.width / 2)
                   for parts in spans if len(parts) == 1]
+        inner_errors = [abs(parts[0][0] / math.sqrt(2) - inner_width_half)
+                        for parts in spans if len(parts) == 1]
         zones[hit.id] = dict(
             center_m=hit.center, analytical_area_m2=hit.area, state=hit.state,
             core=_stats(data, ids[magnetic & (radial <= inner_radius)]),
@@ -271,6 +319,8 @@ def analyze(case, nodes, cells, markers):
             transition=_stats(data, ids[magnetic & (radial > (215 if shell else 20) * NM)]),
             air=_stats(data, ids[~magnetic]), diagonals=probes,
             contour_error_m=max(errors) if len(errors) == 4 else None,
+            analytical_inner_radius_m=inner_width_half if shell else None,
+            inner_contour_error_m=max(inner_errors) if shell and len(inner_errors) == 4 else None,
             membrane=bool(shell and any(parts and parts[0][0] <= 1e-12 for parts in spans)),
         )
 
@@ -282,6 +332,7 @@ def analyze(case, nodes, cells, markers):
             thickness = spans[0][1] - spans[0][0] if len(spans) == 1 else None
             row["thickness_m"] = thickness
             row["outer_error_m"] = abs(spans[0][0] - case.spec.shell_thickness) if len(spans) == 1 else None
+            row["inner_error_m"] = abs(spans[0][1] - 2 * case.spec.shell_thickness) if len(spans) == 1 else None
             wall[line["name"]] = row
     volumes = data["signed_volume_m3"]
     return dict(
@@ -292,7 +343,7 @@ def analyze(case, nodes, cells, markers):
         air_components=face_components(cells[markers == 0]),
         inverted_or_degenerate=int(np.count_nonzero(volumes <= 0)),
         unmeasured_hits=sum(not row["core"]["count"] for row in zones.values()),
-        zones=zones, shell_profiles=wall,
+        zones=zones, shell_profiles=wall, caps=_cap_statistics(case.spec, spatial, data, markers),
     )
 
 
@@ -362,19 +413,44 @@ def mesh_violations(case, measurements, coverage):
         limits.append("missing or partitioned nonmagnetic cavity")
     if measurements["unmeasured_hits"]:
         limits.append("missing_core_samples")
+    shell = bool(case.spec.shell_thickness)
+    expected_hits = {hit.id for hit in case.spec.crossings()}
+    if set(measurements["zones"]) != expected_hits:
+        limits.append("missing or unexpected crossing zones")
     for hit, row in measurements["zones"].items():
         if row["membrane"]:
             limits.append(f"{hit}: internal membrane")
+        if row["state"] != case.spec.contact_state or len(row["diagonals"]) != 4:
+            limits.append(f"{hit}: missing diagonals or stale topology")
+        for area in ("core", "rim", "transition", "air"):
+            if area == "rim" and row["state"] == "gap":
+                continue  # There is no contact rim in the gap case.
+            if not row.get(area, {}).get("count"):
+                limits.append(f"{hit}: missing {area} samples")
         if row["state"] == "gap":
             if any(probe["intervals_m"] for probe in row["diagonals"]):
                 limits.append(f"{hit}: material in air gap")
-        elif row["contour_error_m"] is None or row["contour_error_m"] > (
-            case.local if hit in case.active() else case.hmax
-        ):
-            limits.append(f"{hit}: contour outside tolerance")
+        else:
+            tolerance = case.local if hit in case.active() else case.hmax
+            for key in (("contour_error_m", "inner_contour_error_m") if shell else ("contour_error_m",)):
+                if row.get(key) is None or not 0 <= row[key] <= tolerance:
+                    limits.append(f"{hit}: {key} outside tolerance")
+    expected_caps = {f"{rod.id}/{sign}" for rod in case.spec.rods() for sign in (-1, 1)}
+    if set(measurements["caps"]) != expected_caps:
+        limits.append("missing or unexpected cap zones")
+    for name, cap in measurements["caps"].items():
+        if not cap.get("count"):
+            limits.append(f"{name}: missing cap samples")
+    expected_profiles = {line["name"] for line in profile_lines(case.spec)} if shell else set()
+    if set(measurements["shell_profiles"]) != expected_profiles:
+        limits.append("missing or unexpected wall profiles")
     for name, line in measurements["shell_profiles"].items():
-        if line["thickness_m"] is None or abs(line["thickness_m"] - case.spec.shell_thickness) > .1 * case.spec.shell_thickness:
+        tolerance = .1 * case.spec.shell_thickness
+        if line["thickness_m"] is None or not abs(line["thickness_m"] - case.spec.shell_thickness) <= tolerance:
             limits.append(f"{name}: wall thickness outside 10%")
+        for key in ("outer_error_m", "inner_error_m"):
+            if line.get(key) is None or not 0 <= line[key] <= tolerance:
+                limits.append(f"{name}: {key} outside 10% of wall thickness")
     return limits
 
 

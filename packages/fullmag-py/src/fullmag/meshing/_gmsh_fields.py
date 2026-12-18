@@ -1253,6 +1253,39 @@ def _add_component_restricted_rectangular_perimeter_field(
     return restricted
 
 
+def _finite_cylinder_field(
+    gmsh: Any,
+    *,
+    center: Sequence[float],
+    axis: Sequence[float],
+    radius: float,
+    height: float,
+    vin: float,
+    vout: float,
+) -> int:
+    """Intersect opposed axial cuts. All dimensions are in Gmsh model units."""
+    if len(axis) != 3 or len(center) != 3:
+        raise ValueError("cylinder field requires a 3D center and axis")
+    norm = math.hypot(*axis)
+    if not all(math.isfinite(v) and v > 0. for v in (norm, radius, height)):
+        raise ValueError("cylinder field requires finite positive radius, height and axis length")
+    direction = [height * (value / norm) for value in axis]
+    fields = gmsh.model.mesh.field
+    caps = []
+    for sign in (1, -1):
+        cylinder = fields.add("Cylinder")
+        for key, value in (("VIn", vin), ("VOut", vout), ("Radius", radius)):
+            fields.setNumber(cylinder, key, value)
+        for key, coord, extent in zip("XYZ", center, direction):
+            fields.setNumber(cylinder, key + "Center", coord - sign * extent / 2)
+            fields.setNumber(cylinder, key + "Axis", sign * extent)
+        caps.append(cylinder)
+    # Upper targets have a large neutral outside value, lower limits have zero.
+    result = fields.add("Max" if vout > vin else "Min")
+    fields.setNumbers(result, "FieldsList", caps)
+    return result
+
+
 def _add_component_restricted_cylinder_field(
     gmsh: Any,
     *,
@@ -1265,6 +1298,7 @@ def _add_component_restricted_cylinder_field(
     zcenter: float,
     component_volume_tags: dict[str, list[int]] | None,
     axis: Sequence[float] = (0.0, 0.0, 1.0),
+    height: float | None = None,
     hscale: float = 1.0,
 ) -> int | None:
     volume_tags = _component_volume_tags_for_geometry(geometry_name, component_volume_tags)
@@ -1274,16 +1308,20 @@ def _add_component_restricted_cylinder_field(
         )
         return None
 
-    field_id = gmsh.model.mesh.field.add("Cylinder")
-    gmsh.model.mesh.field.setNumber(field_id, "VIn", float(vin) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "VOut", float(vout) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "Radius", float(radius) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "XCenter", float(xcenter) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "YCenter", float(ycenter) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "ZCenter", float(zcenter) * hscale)
-    gmsh.model.mesh.field.setNumber(field_id, "XAxis", float(axis[0]))
-    gmsh.model.mesh.field.setNumber(field_id, "YAxis", float(axis[1]))
-    gmsh.model.mesh.field.setNumber(field_id, "ZAxis", float(axis[2]))
+    center = [v * hscale for v in (xcenter, ycenter, zcenter)]
+    if height is not None:
+        field_id = _finite_cylinder_field(
+            gmsh, center=center, axis=axis, radius=radius * hscale,
+            height=height * hscale, vin=vin * hscale, vout=vout * hscale,
+        )
+    else:
+        # Legacy radial fields have no finite region height.
+        field_id = gmsh.model.mesh.field.add("Cylinder")
+        for key, value in (("VIn", vin), ("VOut", vout), ("Radius", radius)):
+            gmsh.model.mesh.field.setNumber(field_id, key, value * hscale)
+        for key, coord, component in zip("XYZ", center, axis):
+            gmsh.model.mesh.field.setNumber(field_id, key + "Center", coord)
+            gmsh.model.mesh.field.setNumber(field_id, key + "Axis", float(component))
 
     restricted = gmsh.model.mesh.field.add("Restrict")
     gmsh.model.mesh.field.setNumber(restricted, "InField", field_id)
@@ -1634,36 +1672,11 @@ def _configure_mesh_size_fields(
                     shape_field, f"{name}Max", center[axis] + half_size
                 )
         elif shape_kind == "cylinder":
-            axis = [float(value) for value in params.get("Axis", [0.0, 0.0, 1.0])]
-            if len(axis) != 3:
-                raise ValueError("mesh_lower_bound_shape_unsupported: cylinder axis must be 3D")
-            axis_norm = math.sqrt(sum(value * value for value in axis))
-            if axis_norm <= 0.0:
-                raise ValueError("mesh_lower_bound_shape_unsupported: cylinder axis is zero")
-            axis_unit = [value / axis_norm for value in axis]
-            height = float(params["Height"]) * hscale
-            half_axis = [0.5 * height * value for value in axis_unit]
-            bottom_center = [center[index] - half_axis[index] for index in range(3)]
-            top_center = [center[index] + half_axis[index] for index in range(3)]
-            cylinder_fields: list[int] = []
-            for origin, direction in (
-                (bottom_center, axis_unit),
-                (top_center, [-value for value in axis_unit]),
-            ):
-                cylinder = gmsh.model.mesh.field.add("Cylinder")
-                gmsh.model.mesh.field.setNumber(cylinder, "VIn", size)
-                gmsh.model.mesh.field.setNumber(cylinder, "VOut", 0.0)
-                gmsh.model.mesh.field.setNumber(
-                    cylinder, "Radius", float(params["Radius"]) * hscale
-                )
-                gmsh.model.mesh.field.setNumber(cylinder, "XCenter", origin[0])
-                gmsh.model.mesh.field.setNumber(cylinder, "YCenter", origin[1])
-                gmsh.model.mesh.field.setNumber(cylinder, "ZCenter", origin[2])
-                for axis_name, value in zip(("XAxis", "YAxis", "ZAxis"), direction):
-                    gmsh.model.mesh.field.setNumber(cylinder, axis_name, value * height)
-                cylinder_fields.append(cylinder)
-            shape_field = gmsh.model.mesh.field.add("Min")
-            gmsh.model.mesh.field.setNumbers(shape_field, "FieldsList", cylinder_fields)
+            shape_field = _finite_cylinder_field(
+                gmsh, center=center, axis=params.get("Axis", (0., 0., 1.)),
+                radius=float(params["Radius"]) * hscale, height=float(params["Height"]) * hscale,
+                vin=size, vout=0.,
+            )
         elif shape_kind == "sphere":
             shape_field = gmsh.model.mesh.field.add("Ball")
             gmsh.model.mesh.field.setNumber(shape_field, "VIn", size)
@@ -1813,6 +1826,7 @@ def _configure_mesh_size_fields(
                 zcenter=float(params.get("ZCenter", 0.0)),
                 component_volume_tags=component_volume_tags,
                 axis=params.get("Axis", (0.0, 0.0, 1.0)),
+                height=float(params["Height"]) if "Height" in params else None,
                 hscale=hscale,
             )
             if fid is not None:

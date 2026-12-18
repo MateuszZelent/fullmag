@@ -132,7 +132,7 @@ body.mesh(maximum_element_size={config.hmax!r}, order=1)
 '''
     for kind in config.targets:
         target = (dict(kind="caps", radius=config.spec.half_height) if kind == "caps" else
-                  dict(kind="layers", state="overlap", radius=215e-9))
+                  dict(kind="layers", state="overlap", inner_state="overlap", radius=215e-9))
         rule = "caps" if kind == "caps" else "joints"
         text += (f'study.objects.mesh.by_id("sample").local_rule(id="{rule}", name="{kind}", '
                  f'hmax={config.local!r}, target={target!r}, transition=100e-9)\n')

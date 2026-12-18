@@ -120,6 +120,15 @@ class WoodpileSpec:
             return "tangent"
         return "overlap" if self.penetration > 0 else "gap"
 
+    @property
+    def inner_state(self) -> Literal["gap", "tangent", "overlap"] | None:
+        if not self.shell_thickness:
+            return None
+        diameter = 2 * (self.half_height - self.shell_thickness)
+        if math.isclose(self.axis_spacing, diameter, rel_tol=1e-14):
+            return "tangent"
+        return "overlap" if self.axis_spacing < diameter else "gap"
+
     def _crossing_width(self) -> float:
         if self.contact_state != "overlap":
             return 0.0
@@ -179,7 +188,7 @@ class WoodpileSpec:
             seen.add(key)
             target = rule["target"]
             if rule["enabled"] and target["kind"] in ("crossing", "layers"):
-                selectors[key] = (target.get("state"), self._selected_crossings(rule))
+                selectors[key] = ((target.get("state"), target.get("inner_state")), self._selected_crossings(rule))
 
         count = (self.layers - 1) * self.rods_per_layer**2
         rows = []
@@ -194,14 +203,15 @@ class WoodpileSpec:
             state = spec.contact_state
             width = spec._crossing_width()
             missing, rebind, hits = [], [], {}
+            contact = (state, spec.inner_state)
             for key, (pinned, selected) in selectors.items():
                 if selected is None:
                     missing.append(key)
-                elif pinned != state:
+                elif pinned != contact:
                     rebind.append(key)
-                hits[key] = selected if selected is not None and pinned == state else 0
+                hits[key] = selected if selected is not None and pinned == contact else 0
             rows.append(dict(
-                penetration_m=depth, axis_spacing_m=spec.axis_spacing, state=state,
+                penetration_m=depth, axis_spacing_m=spec.axis_spacing, state=state, inner_state=spec.inner_state,
                 crossings=count, overlaps=count if state == "overlap" else 0,
                 width_m=width, area_m2=width**2, valid=reason is None, reason=reason,
                 rule_hits=hits, rebind_rule_ids=rebind, missing_rule_ids=missing,

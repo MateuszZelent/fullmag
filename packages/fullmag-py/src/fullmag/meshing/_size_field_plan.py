@@ -17,7 +17,7 @@ Component-aware path (when Gmsh has volume-tag identity):
   - ``EdgeDistanceThreshold`` — refine near component boundary curves
   - ``CornerDistanceThreshold`` — refine near component boundary curve endpoints
   - ``ComponentRestrictedBox`` — refine inside a named component sub-box
-  - ``ComponentRestrictedCylinder`` — refine inside a named component radial disk
+  - ``ComponentRestrictedCylinder`` — cylindrical refinement, finite for region policies
 
 Bounds-based fallback (concatenated-STL or unknown topology):
   - ``Box`` — set size inside an axis-aligned bounding box
@@ -37,6 +37,7 @@ from fullmag.model.domain_frame import geometry_bounds
 from fullmag.model.geometry import ArchWaveguide, Box, Geometry, Translate
 
 from .gmsh_bridge import MeshOptions
+from ._region_geometry import world_region_shape
 
 from ._mesh_targets import (
     _MESH_GEOMETRY_POLICY_KEYS,
@@ -1337,7 +1338,6 @@ def _build_field_stack(
     # Layer 5: Region-owned mesh policies
     region_fields = []
     if object_regions:
-        from fullmag.model.domain_frame import geometry_bounds
         for region_index, region in enumerate(object_regions):
             if not region.get("enabled", True):
                 continue
@@ -1374,30 +1374,9 @@ def _build_field_stack(
             if r_trans is not None:
                 r_trans = float(r_trans)
 
-            shape = region.get("shape", {})
-            kind = shape.get("kind")
-            if not kind:
-                continue
-
-            if kind not in ("box", "cylinder", "sphere"):
-                emit_progress(
-                    f"Gmsh: warning - region '{region.get('name')}' has unsupported shape kind '{kind}'; "
-                    "skipping region mesh policy"
-                )
-                continue
-
-            bounds = geometry_bounds(geometry, source_root=None)
-            if bounds is None or bounds[0] is None or bounds[1] is None:
-                continue
-            g_min, g_max = bounds
-            owner_center = [0.5 * (g_min[i] + g_max[i]) for i in range(3)]
-
-            frame = region.get("frame", "object")
-            raw_center = shape.get("center", [0.0, 0.0, 0.0])
-            if frame == "object":
-                region_center = [float(raw_center[i]) + owner_center[i] for i in range(3)]
-            else:
-                region_center = [float(raw_center[i]) for i in range(3)]
+            shape = world_region_shape(region, geometry)
+            kind = shape["kind"]
+            region_center = shape["center"]
 
             owner_override = (
                 override_by_name.get(resolved_owner, {})
@@ -1488,6 +1467,7 @@ def _build_field_stack(
                             "VIn": r_hmax,
                             "VOut": float(_NO_OP_FIELD_SIZE),
                             "Radius": radius,
+                            "Height": height,
                             "XCenter": float(region_center[0]),
                             "YCenter": float(region_center[1]),
                             "ZCenter": float(region_center[2]),
@@ -1804,27 +1784,8 @@ def _build_scoped_lower_bound_fields(
                 f"region='{region_id}' shape_kind='{kind}'"
             )
 
-        bounds = geometry_bounds(geometry, source_root=None)
-        if bounds is None or bounds[0] is None or bounds[1] is None:
-            raise ValueError(
-                "mesh_lower_bound_owner_binding_missing: "
-                f"region='{region_id}' owner='{owner}' has no recoverable geometry bounds"
-            )
-        g_min, g_max = bounds
-        owner_center = [0.5 * (g_min[axis] + g_max[axis]) for axis in range(3)]
-        frame = region.get("frame", "object")
-        raw_center = shape.get("center", [0.0, 0.0, 0.0])
-        if not isinstance(raw_center, (list, tuple)) or len(raw_center) != 3:
-            raise ValueError(
-                "mesh_lower_bound_shape_unsupported: "
-                f"region='{region_id}' center must have three coordinates"
-            )
-        center = [
-            float(raw_center[axis]) + owner_center[axis]
-            if frame == "object"
-            else float(raw_center[axis])
-            for axis in range(3)
-        ]
+        shape = world_region_shape(region, geometry)
+        center = shape["center"]
         params: dict[str, object] = {
             "GeometryName": geometry.geometry_name,
             "RegionId": region_id,
@@ -1834,25 +1795,12 @@ def _build_scoped_lower_bound_fields(
             "Source": "region_mesh_policy",
         }
         if kind == "box":
-            size = shape.get("size")
-            if not isinstance(size, (list, tuple)) or len(size) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: "
-                    f"region='{region_id}' box size must have three coordinates"
-                )
-            params["Size"] = [float(value) for value in size]
-        elif kind == "cylinder":
-            params["Radius"] = float(shape.get("radius"))
-            params["Height"] = float(shape.get("height"))
-            axis = shape.get("axis", [0.0, 0.0, 1.0])
-            if not isinstance(axis, (list, tuple)) or len(axis) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: "
-                    f"region='{region_id}' cylinder axis must have three coordinates"
-                )
-            params["Axis"] = [float(value) for value in axis]
+            params["Size"] = shape["size"]
         else:
-            params["Radius"] = float(shape.get("radius"))
+            params["Radius"] = shape["radius"]
+            if kind == "cylinder":
+                params["Height"] = shape["height"]
+                params["Axis"] = shape["axis"]
 
         lower_bounds.append(
             {

@@ -329,6 +329,110 @@ study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_
             _contains(fm.Woodpile(), axis, axis, axis)
 
 
+class WoodpileOwnershipTests(unittest.TestCase):
+    def test_fragment_descendants_keep_exactly_one_owner_and_all_ordinal_ranges(self):
+        from fullmag.meshing._gmsh_occ import _woodpile_descendants, _woodpile_fragment_rows
+        children = [[(3, 5), (3, 8), (2, 1)], [(3, 9)]]
+        owners = _woodpile_descendants("sample", [(3, 2), (3, 3)], {2: "L0:R0", 3: "L1:R0"}, children)
+        rows = _woodpile_fragment_rows(owners, {8: (0, 1, 2), 5: (1, 2, 1), 9: (3, 1, 1)})
+        self.assertEqual({row["volume_tag"]: row["rod_id"] for row in rows},
+                         {5: "L0:R0", 8: "L0:R0", 9: "L1:R0"})
+        self.assertEqual({(row["global_ordinal_start"], row["cell_count"], row["marker"]) for row in rows},
+                         {(0, 1, 2), (1, 2, 1), (3, 1, 1)})
+        for bad in (children[:1], [[], children[1]], [children[0], [(3, 5)]]):
+            with self.assertRaisesRegex(ValueError, "woodpile"):
+                _woodpile_descendants("sample", [(3, 2), (3, 3)], {2: "L0:R0", 3: "L1:R0"}, bad)
+        for missing in ({}, {8: (0, 1, 2), 5: (1, 2, 1), 9: (3, 0, 1)}):
+            with self.assertRaisesRegex(ValueError, "woodpile"):
+                _woodpile_fragment_rows(owners, missing)
+
+    def test_automatic_report_uses_the_same_rod_owner_as_manual_build(self):
+        from fullmag.meshing.geometry_mesh_build import _remap_report_geometry_owners
+
+        fragment = dict(kind="woodpile_fragment", rod_id="L0:R0", geometry_name="sample", cell_count=4)
+        boundary = dict(kind="boundary", resolved_tags=[7])
+        _, report = _remap_report_geometry_owners(
+            [], {"selector_resolution": [boundary, fragment]}, {"sample": "magnet-42"})
+        other, rod = report["selector_resolution"]
+        self.assertEqual(other, boundary)
+        self.assertEqual(rod, {**fragment, "geometry_name": "magnet-42", "owner_object_id": "magnet-42"})
+        self.assertEqual(fragment["geometry_name"], "sample")
+
+    def test_extraction_records_volume_ranges_without_per_element_quality(self):
+        from unittest.mock import Mock
+        from fullmag.meshing._gmsh_extraction import _extract_mesh_data
+
+        gmsh = Mock()
+        model = gmsh.model
+        model.getPhysicalGroups.side_effect = lambda dim: [(dim, 7)] if dim == 3 else [(dim, 2)]
+        model.getPhysicalName.return_value = "sample"
+        model.getEntitiesForPhysicalGroup.side_effect = lambda dim, tag: [91, 13] if dim == 3 else [20]
+        xyz = np.vstack(([0., 0., 0.], np.eye(3), [0., 0., -1.]))
+        model.mesh.getNodes.return_value = (np.arange(1, 6), xyz.ravel(), [])
+        model.mesh.getElementProperties.side_effect = lambda et: (
+            ("Tetrahedron 4", 3, 1, 4, [], 4) if et == 4 else ("Triangle 3", 2, 1, 3, [], 3)
+        )
+
+        def blocks(dim, tag=None):
+            if dim == 2:
+                return [2], [np.arange(6)], [np.array([1, 2, 4, 2, 3, 4, 3, 1, 4,
+                                                        1, 5, 2, 2, 5, 3, 3, 5, 1])]
+            return [4], [np.array([tag or 1])], [np.array([1, 2, 3, 4] if tag == 91 else [1, 3, 2, 5])]
+
+        model.mesh.getElements.side_effect = blocks
+        ranges = {}
+        mesh = _extract_mesh_data(gmsh, has_physical_groups=True, volume_cell_ranges=ranges)
+        self.assertEqual(mesh.cell_global_ordinals.tolist(), [0, 1])
+        self.assertEqual(ranges, {91: (0, 1, 7), 13: (1, 1, 7)})
+        self.assertEqual(mesh.elements.tolist(), [[0, 1, 2, 3], [0, 2, 1, 4]])
+        model.getEntitiesForPhysicalGroup.side_effect = lambda dim, tag: [91, 91]
+        with self.assertRaisesRegex(ValueError, "multiple physical groups"):
+            _extract_mesh_data(gmsh, has_physical_groups=True, volume_cell_ranges={})
+
+    def test_partition_cannot_fall_back_to_stl_or_single_geometry_without_provenance(self):
+        from unittest.mock import patch
+        import fullmag as fm
+        from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+        from fullmag.model.discretization import FEM
+
+        universe = dict(mode="manual", size=[600e-9, 600e-9, 200e-9], airbox_hmax=30e-9)
+        for direct in (True, False):
+            with patch("fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ",
+                       side_effect=ValueError("broken fragment map")) as occ, patch(
+                    "fullmag.meshing.asset_pipeline._import_trimesh",
+                    side_effect=AssertionError("partition reached STL")):
+                with self.assertRaisesRegex(ValueError, "broken fragment map"):
+                    realize_fem_domain_mesh_asset_from_components_with_report(
+                        [fm.Woodpile(mode="partition")], FEM(order=1, maximum_element_size=5e-9),
+                        study_universe=universe, mesh_workflow={"single_geometry_occ_direct": direct})
+                occ.assert_called_once()
+
+    def test_partition_report_tracks_all_magnetic_cells_after_airbox(self):
+        try:
+            import gmsh  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        import fullmag as fm
+        from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+        from fullmag.model.discretization import FEM
+
+        geometry = fm.Woodpile(mode="partition", rods_per_layer=1, length=120e-9)
+        mesh, _, report = realize_fem_domain_mesh_asset_from_components_with_report(
+            [geometry], FEM(order=1, maximum_element_size=5e-9),
+            study_universe=dict(mode="manual", size=[250e-9]*3, airbox_hmax=25e-9),
+            geometry_object_ids={geometry.geometry_name: "magnet-42"})
+        fragments = [row for row in report.to_dict()["selector_resolution"]
+                     if row.get("kind") == "woodpile_fragment"]
+        self.assertEqual({row["rod_id"] for row in fragments}, {"L0:R0", "L1:R0"})
+        self.assertEqual({row["geometry_name"] for row in fragments}, {geometry.geometry_name})
+        self.assertEqual({row["owner_object_id"] for row in fragments}, {"magnet-42"})
+        ids = []
+        for row in fragments:
+            start = row["global_ordinal_start"]
+            ids.extend(range(start, start + row["cell_count"]))
+        self.assertEqual(sorted(ids), sorted(mesh.cell_global_ordinals[mesh.element_markers != 0].tolist()))
+
+
 class WoodpileOccTests(unittest.TestCase):
     def setUp(self):
         try:

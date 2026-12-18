@@ -35,6 +35,7 @@ from fullmag.model.geometry import (
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
+from ._region_geometry import world_region_shape
 from ._gmsh_infra import _quality_volumes_in_si
 from ._airbox_feature_fields import add_airbox_feature_fields
 from ._airbox_grading import (
@@ -187,6 +188,57 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
     return True
 
 
+def _requires_rod_provenance(geometry: Geometry) -> bool:
+    """Only transforms keep the rod IDs and the original OCC volume handles."""
+    if isinstance(geometry, Woodpile):
+        return geometry.mode in ("partition", "separate")
+    if isinstance(geometry, Translate):
+        return _requires_rod_provenance(geometry.geometry)
+    if isinstance(geometry, Transform):
+        return _requires_rod_provenance(geometry.child)
+    if isinstance(geometry, (SlicePlane, Array3D)):
+        children = (geometry.child,)
+    elif isinstance(geometry, (Intersection, Union)):
+        children = (geometry.a, geometry.b)
+    elif isinstance(geometry, Difference):
+        children = (geometry.base, geometry.tool)
+    elif isinstance(geometry, Xor):
+        children = (geometry.left, geometry.right)
+    else:
+        return False
+    if any(_requires_rod_provenance(child) for child in children):
+        raise ValueError("woodpile rod ownership cannot be preserved through nested CSG or arrays")
+    return False
+
+
+def _woodpile_descendants(name, inputs, owners, children):
+    """Propagate the magnetic operand map through the shared Airbox fragment."""
+    if len(inputs) != len(children) or set(owners) != {tag for dim, tag in inputs if dim == 3}:
+        raise ValueError(f"woodpile '{name}' lost OCC fragment ownership")
+    descendants = {}
+    for (_, source), group in zip(inputs, children, strict=True):
+        volumes = {int(tag) for dim, tag in group if dim == 3}
+        if not volumes:
+            raise ValueError(f"woodpile '{name}' lost volume {source} in Airbox fragmentation")
+        for volume in volumes:
+            if volume in descendants:
+                raise ValueError(f"woodpile '{name}' has ambiguous ownership of volume {volume}")
+            descendants[volume] = (name, owners[source])
+    return descendants
+
+
+def _woodpile_fragment_rows(owners, volume_cell_ranges):
+    """Link one OCC fragment to its stable ordinal range, independent of solver packing."""
+    rows = []
+    for volume, (name, rod_id) in sorted(owners.items()):
+        start, count, marker = volume_cell_ranges.get(volume, (0, 0, 0))
+        if count <= 0 or marker <= 0:
+            raise ValueError(f"woodpile '{name}' rod {rod_id} has no magnetic cells in volume {volume}")
+        rows.append(dict(kind="woodpile_fragment", geometry_name=name, rod_id=rod_id,
+                         volume_tag=volume, marker=marker, global_ordinal_start=start, cell_count=count))
+    return rows
+
+
 def _contains_boolean_csg(geometry: Geometry) -> bool:
     if isinstance(geometry, Translate):
         return _contains_boolean_csg(geometry.geometry)
@@ -197,15 +249,6 @@ def _contains_boolean_csg(geometry: Geometry) -> bool:
     return False
 
 
-def _geometry_translation(geometry: Geometry) -> tuple[float, float, float]:
-    if isinstance(geometry, Translate):
-        nested = _geometry_translation(geometry.geometry)
-        return (
-            nested[0] + geometry.offset[0],
-            nested[1] + geometry.offset[1],
-            nested[2] + geometry.offset[2],
-        )
-    return (0.0, 0.0, 0.0)
 
 
 def _dimtags_bounding_box(
@@ -481,25 +524,11 @@ def _add_conformal_region_to_occ(
     *,
     scale: float,
 ) -> tuple[int, int]:
-    shape = region.get("shape")
-    if not isinstance(shape, dict):
-        raise ValueError("conformal object region requires a shape mapping")
-    center_value = shape.get("center", [0.0, 0.0, 0.0])
-    if not isinstance(center_value, (list, tuple)) or len(center_value) != 3:
-        raise ValueError("conformal object region shape.center must contain three values")
-    center = tuple(float(value) for value in center_value)
-    if region.get("frame", "object") == "object":
-        translation = _geometry_translation(owner_geometry)
-        center = tuple(center[index] + translation[index] for index in range(3))
-    center_scaled = tuple(value * scale for value in center)
+    shape = world_region_shape(region, owner_geometry)
+    center_scaled = tuple(value * scale for value in shape["center"])
     kind = shape.get("kind")
     if kind == "box":
-        size_value = shape.get("size")
-        if not isinstance(size_value, (list, tuple)) or len(size_value) != 3:
-            raise ValueError("conformal box region requires shape.size with three values")
-        size = tuple(float(value) * scale for value in size_value)
-        if min(size) <= 0.0:
-            raise ValueError("conformal box region dimensions must be positive")
+        size = tuple(value * scale for value in shape["size"])
         tag = gmsh.model.occ.addBox(  # type: ignore[attr-defined]
             center_scaled[0] - size[0] / 2.0,
             center_scaled[1] - size[1] / 2.0,
@@ -510,18 +539,9 @@ def _add_conformal_region_to_occ(
         )
         return (3, int(tag))
     if kind == "cylinder":
-        radius = float(shape.get("radius", 0.0)) * scale
-        height = float(shape.get("height", 0.0)) * scale
-        axis_value = shape.get("axis", [0.0, 0.0, 1.0])
-        if not isinstance(axis_value, (list, tuple)) or len(axis_value) != 3:
-            raise ValueError("conformal cylinder region axis must contain three values")
-        axis = tuple(float(value) for value in axis_value)
-        axis_norm = math.sqrt(sum(value * value for value in axis))
-        if radius <= 0.0 or height <= 0.0 or axis_norm <= 0.0:
-            raise ValueError(
-                "conformal cylinder region requires positive radius/height and non-zero axis"
-            )
-        unit = tuple(value / axis_norm for value in axis)
+        radius = shape["radius"] * scale
+        height = shape["height"] * scale
+        unit = shape["axis"]
         base = tuple(
             center_scaled[index] - 0.5 * height * unit[index]
             for index in range(3)
@@ -591,8 +611,15 @@ def generate_shared_domain_mesh_via_occ(
         magnetic_tags: list[tuple[int, int]] = []
         magnetic_tags_by_geometry: dict[str, list[tuple[int, int]]] = {}
 
+        rod_inputs: dict[str, dict[int, str]] = {}
         for geom in geometries:
-            comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
+            if _requires_rod_provenance(geom):
+                rod_inputs[geom.geometry_name] = {}
+                comp_tags = _add_geometry_to_occ(
+                    gmsh, geom, scale=SCALE, woodpile_owners=rod_inputs[geom.geometry_name],
+                )
+            else:
+                comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
             comp_volume_tags = [(dim, tag) for dim, tag in comp_tags if dim == 3]
             if not comp_volume_tags:
                 raise RuntimeError(
@@ -702,8 +729,10 @@ def generate_shared_domain_mesh_via_occ(
         all_magnetic_vols: list[int] = []
         result_map_index = len(outer_dimtags)
 
+        rod_fragments: dict[int, tuple[str, str]] = {}
         for geom in geometries:
             comp_vols: list[int] = []
+            input_start = result_map_index
             for _dimtag in magnetic_tags_by_geometry[geom.geometry_name]:
                 if result_map_index >= len(result_map):
                     raise RuntimeError("OCC fragment returned an incomplete input map")
@@ -716,6 +745,14 @@ def generate_shared_domain_mesh_via_occ(
                 raise RuntimeError(
                     f"OCC fragment produced no magnetic volumes for '{geom.geometry_name}'"
                 )
+            if geom.geometry_name in rod_inputs:
+                descendants = _woodpile_descendants(
+                    geom.geometry_name, magnetic_tags_by_geometry[geom.geometry_name],
+                    rod_inputs[geom.geometry_name], result_map[input_start:result_map_index],
+                )
+                if descendants.keys() & rod_fragments.keys():
+                    raise ValueError("woodpile volume is shared between magnetic owners")
+                rod_fragments.update(descendants)
             component_volume_tags[geom.geometry_name] = comp_vols
             all_magnetic_vols.extend(comp_vols)
 
@@ -757,6 +794,10 @@ def generate_shared_domain_mesh_via_occ(
                     )
 
         magnetic_volume_set = set(all_magnetic_vols)
+        if rod_fragments:
+            for name, volumes in component_volume_tags.items():
+                if any(tag in rod_fragments and rod_fragments[tag][0] != name for tag in volumes):
+                    raise ValueError("woodpile fragment is shared between magnetic owners")
         air_vols = sorted(
             {
                 tag
@@ -1058,8 +1099,10 @@ def generate_shared_domain_mesh_via_occ(
             if opts.compute_quality
             else (None, None)
         )
+        volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
         mesh = _extract_mesh_data(
             gmsh,
+            **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments else {}),
             quality=quality,
             has_physical_groups=True,
             per_domain_quality=_pdq,
@@ -1089,7 +1132,10 @@ def generate_shared_domain_mesh_via_occ(
             interface_surface_tags=interface_list,
             outer_boundary_surface_tags=gamma_out,
             object_region_marker_tags=object_region_marker_tags,
-            selector_resolution=report.selector_resolution,
+            selector_resolution=[
+                *report.selector_resolution,
+                *_woodpile_fragment_rows(rod_fragments, volume_cell_ranges),
+            ],
             boundary_layer_result=report.boundary_layer_result,
             orphan_entities=orphan_entities,
             algorithm_3d_requested=report.algorithm_3d_requested,

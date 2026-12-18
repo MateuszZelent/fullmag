@@ -49,19 +49,26 @@ do interpretacji w raporcie zadania.
 - Porównujemy medianę i percentyl 95 najdłuższej krawędzi każdego Tet4,
   według położenia jego środka ciężkości. Rdzeń ma promień 12 nm w kuponie
   oraz 200 nm w R. Obrzeże to otoczenie krawędzi kwadratu przecięcia.
-  Osobno mierzymy pas przejścia i powietrze. Brak danych ma wartość `null`.
+  Osobno mierzymy pas przejścia, powietrze i każdą zewnętrzną półelipsoidę
+  zakończenia pręta. Dla szczeliny nie istnieje obrzeże styku. Brak próbek
+  w którejkolwiek wymaganej strefie uniemożliwia zaliczenie próby.
 - Dla AB mediana w środkowym węźle ma zmaleć o co najmniej 20%. Dopuszczalna
   zmiana w każdym z ośmiu pozostałych wynosi 15%. Każde wykluczenie wymaga
-  potwierdzenia w raporcie. Samo zgłoszenie pola nie zalicza trafienia.
+  potwierdzenia w raporcie. Dla każdego trafienia wymagamy `coverage.complete`
+  oraz `measurement.status` równego `measured` z niezerową liczbą próbek
+  albo `excluded` dla jawnego wyłączenia.
 - Sondy w czterech kierunkach przekątnych sprawdzają wklęsły kontur przy
   skrzyżowaniu. W każdej wymagamy jednego przedziału w materiale oraz
   odchylenia współrzędnej naroża najwyżej o docelowy lokalny rozmiar elementu.
+  Dla Ni mierzymy początek i koniec przedziału względem osobnych obrysów
+  wewnętrznego i zewnętrznego. Reguła warstw przypina `inner_state="overlap"`.
   W szczelinie oczekujemy zera przedziałów. W środku połączonego rdzenia
   nie może wystąpić nikiel. Pełne połączenie wymaga wspólnych trójkątnych
   ścian. Dla R oczekujemy jednej spójnej objętości Ni i dwóch składowych
   niemagnetycznych, wewnętrznej i zewnętrznej.
 - Na każdym pręcie R mierzymy grubość po trzech normalnych odcinka prostego
-  i trzech normalnych każdego zakończenia. Tolerancja wynosi ±3 nm. Liczba
+  i trzech normalnych każdego zakończenia. Tolerancja wynosi ±3 nm osobno
+  dla grubości i dla położenia każdej z obu granic powłoki. Liczba
   przeciętych tetów nie oznacza liczby warstw. Próbki nie pokrywają całej
   powierzchni. Liczba węzłów P1 nie uwzględnia eliminacji więzów solvera.
 - Weryfikujemy znak objętości elementu oddzielnie od miary jakości

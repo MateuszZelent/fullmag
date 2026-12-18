@@ -21,6 +21,24 @@ def plan(*fields, **policy):
 
 
 class LocalRules(unittest.TestCase):
+    def test_shell_inner_contact_is_pinned_independently_of_outer_overlap(self):
+        import fullmag as fm
+        from fullmag.meshing._local_rules import bind_contact_state
+        def shell(spacing):
+            return fm.Woodpile(name="Ni", length=4.31e-6, rods_per_layer=1, radius=125e-9,
+                               half_height=350e-9, shell_thickness=30e-9, axis_spacing=spacing)
+        body = shell(630e-9)
+        selection = rule(target=dict(kind="layers"))
+        selection["params"] = bind_contact_state(selection["params"], body)
+        self.assertEqual(selection["params"]["target"]["inner_state"], "overlap")
+        series = body.spec.penetration_series([70e-9, 60e-9, 50e-9], size_fields=[selection])
+        self.assertEqual([x["inner_state"] for x in series], ["overlap", "tangent", "gap"])
+        self.assertEqual([x["rule_hits"]["q1"] for x in series], [1, 0, 0])
+        self.assertEqual(series[2]["rebind_rule_ids"], ["q1"])
+        with self.assertRaisesRegex(ValueError, "rebind"):
+            _build_field_stack([shell(650e-9)], default_hmax=5e-9,
+                per_geometry=[{"geometry": "Ni", "size_fields": [selection]}])
+
     def test_resolved_measurement_support_includes_size_dependent_defaults(self):
         for target, key in ((dict(kind="point", center=[0.]*3), "radius"),
                             (dict(kind="surface", center=[0.]*3, radius=5e-9, axis=[0.,0.,1.]), "thickness"),

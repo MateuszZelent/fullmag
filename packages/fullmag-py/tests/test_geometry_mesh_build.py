@@ -82,6 +82,174 @@ class GeometryMeshBuildTests(unittest.TestCase):
             self.assertEqual(fields[0]["Center"], [-6e-8, 0.0, 0.0])
             self.assertEqual(fields[0]["VIn"], target)
 
+    def test_rotated_region_shape_agrees_in_build_auto_compute_and_conformal_occ(self):
+        import numpy as np
+        from unittest.mock import Mock
+        from fullmag.meshing._gmsh_fields import _configure_mesh_size_fields
+        from fullmag.meshing._gmsh_occ import _add_conformal_region_to_occ
+        from fullmag.meshing._local_rules import resolve_local_rules
+        from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+        from fullmag.model import BackendTarget
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+        transform = {
+            "translation": [3e-9, 1e-9, 2e-9], "pivot": [1e-9, 0., 0.],
+            "rotation_quat": [0., 0., 2**-.5, 2**-.5], "scale": [1., 1., 1.],
+        }
+        for height_nm in (4, 8):
+            auto = self._automatic_payload()
+            scene = auto["automatic_scene"]
+            owner = scene["objects"][0]
+            oid = owner["id"]
+            owner["geometry"]["geometry_params"]["transform"] = transform
+            region = {
+                "name": "core", "frame": "object", "owner_object": oid, "region_id": "stable-core",
+                "shape": {"kind": "cylinder", "height": height_nm * 1e-9, "radius": 1e-9,
+                          "center": [3e-9, 0., 0.], "axis": [2., 0., 0.]},
+                "mesh_policy": {"maximum_element_size": 1e-9, "minimum_element_size": 5e-10},
+            }
+            owner["regions"] = [region]
+            ordinary = _payload(
+                geometries=[{"kind": "transform", "name": oid, **transform,
+                             "child": {"kind": "sphere", "name": "s", "radius": 12e-9}}],
+                geometry_object_ids={oid: oid}, mesh_options={},
+                object_regions=[dict(region, owner_geometry_name=oid, realization_policy="conformal")],
+            )
+            for mode in ("Build", "Auto", "Compute"):
+                with self.subTest(mode=mode, height_nm=height_nm):
+                    module = "geometry_mesh_build" if mode == "Build" else "asset_pipeline"
+                    with patch("fullmag.model.problem._fem_mesh_cache_dir", return_value=None), patch(
+                        f"fullmag.meshing.{module}.realize_fem_domain_mesh_asset_from_components_with_report",
+                        side_effect=InterruptedError,
+                    ) as build, self.assertRaises(InterruptedError):
+                        if mode == "Compute":
+                            doc = deepcopy(_sanitize_automatic_scene_document(scene))
+                            del doc["study"]["automatic_mesh"]
+                            doc["study"]["shared_domain_mesh"] = {"maximum_element_size": "9e-9"}
+                            doc["objects"][0]["regions"][0]["realization_policy"] = "conformal"
+                            loaded = materialize_loaded_problem(doc, lightweight_assets=True, include_authored_stages=False)
+                            loaded.problem.to_ir(requested_backend=BackendTarget.FEM)
+                        else:
+                            build_geometry_only_mesh(ordinary if mode == "Build" else auto)
+                    bodies = build.call_args.args[0]
+                    kwargs = build.call_args.kwargs
+                    options = _mesh_options_from_runtime_metadata(
+                        kwargs["mesh_workflow"], geometries=bodies, default_hmax=1e-8,
+                        object_regions=kwargs["object_regions"],
+                    )
+                    upper, = [f for f in options.size_fields if f["params"].get("RegionId")]
+                    lower, = [f for f in options.lower_bound_fields if f["params"].get("RegionId")]
+                    p = upper["params"]
+                    center = [p[k+"Center"] for k in "XYZ"]
+                    np.testing.assert_allclose(center, [4e-9, 3e-9, 2e-9], atol=1e-22)
+                    np.testing.assert_allclose(p["Axis"], [0., 1., 0.], atol=1e-14)
+                    self.assertEqual(p["Height"], height_nm * 1e-9)
+                    np.testing.assert_allclose(lower["params"]["Center"], center)
+                    np.testing.assert_allclose(lower["params"]["Axis"], p["Axis"])
+                    selection = {"kind": "LocalRule", "params": {
+                        "id": "core", "name": "Core", "enabled": True, "frame": "world",
+                        "hmax": 1e-9, "transition": 0., "target": {"kind": "region", "region_id": "stable-core"},
+                    }}
+                    selected, = resolve_local_rules(
+                        [{"geometry": bodies[0].geometry_name, "size_fields": [selection]}],
+                        bodies, 1e-8, kwargs["object_regions"],
+                    )
+                    target = selected["resolved_target"]
+                    np.testing.assert_allclose(target["center"], center)
+                    np.testing.assert_allclose(target["axis"], p["Axis"])
+                    self.assertEqual(target["height"], p["Height"])
+                    gmsh = Mock()
+                    gmsh.model.occ.addCylinder.return_value = 31
+                    if mode != "Auto":
+                        _add_conformal_region_to_occ(gmsh, kwargs["object_regions"][0], bodies[0], scale=1e9)
+                        np.testing.assert_allclose(gmsh.model.occ.addCylinder.call_args.args,
+                            [4., 3. - height_nm / 2, 2., 0., height_nm, 0., 1.], atol=1e-13)
+                    api = gmsh.model.mesh.field
+                    api.add.side_effect = iter(range(1, 30))
+                    _configure_mesh_size_fields(
+                        gmsh, [upper], hscale=1e9, component_volume_tags={p["GeometryName"]: [3]},
+                        lower_bound_fields=[lower],
+                    )
+                    kinds = {i: call.args[0] for i, call in enumerate(api.add.call_args_list, 1)}
+                    nums = {(i, key): v for (i, key, v), _ in api.setNumber.call_args_list}
+                    groups = {i: ids for (i, key, ids), _ in api.setNumbers.call_args_list if key == "FieldsList"}
+                    # The same two end planes bound the upper and lower fields.
+                    for op in ("Max", "Min"):
+                        ids, = [ids for i, ids in groups.items()
+                                if kinds[i] == op and all(kinds[j] == "Cylinder" for j in ids)]
+                        self.assertEqual(len(ids), 2)
+                        for i, sign in zip(ids, [1, -1]):
+                            self.assertAlmostEqual(nums[i, "YCenter"], 3. - sign * height_nm / 2)
+                            self.assertAlmostEqual(nums[i, "YAxis"], sign * height_nm)
+
+    def test_region_frame_rotates_box_dimensions_and_rejects_unsupported_transforms(self):
+        from fullmag.meshing._size_field_plan import _build_field_stack
+        from fullmag.model.geometry import Box, Transform
+        from math import cos, sin, pi
+
+        def limits(angle, *, scale=(1., 1., 1.), frame="object"):
+            body = Transform(Box(size=(8., 8., 8.)), name="body", scale=scale,
+                             rotation_quat=(0., 0., sin(angle / 2), cos(angle / 2)))
+            region = {"frame": frame, "owner_object": "body", "region_id": "part",
+                      "shape": {"kind": "box", "center": [1., 0., 0.], "size": [2., 3., 1.]},
+                      "mesh_policy": {"maximum_element_size": .2, "transition_distance": .1}}
+            result = _build_field_stack([body], default_hmax=1., per_geometry=[], object_regions=[region])
+            return next(f["params"] for f in result if f["params"].get("RegionId") == "part")
+
+        self.assertEqual(limits(pi / 2)["Size"], [3., 2., 1.])
+        self.assertEqual(limits(pi / 4, frame="world")["Center"], [1., 0., 0.])
+        with self.assertRaisesRegex(ValueError, "rotated box"):
+            limits(pi / 4)
+        with self.assertRaisesRegex(ValueError, "scale"):
+            limits(0., scale=(1., 2., 1.))
+
+    def test_region_cache_contract_invalidates_old_geometry_only_for_active_mesh_regions(self):
+        import fullmag as fm
+        from fullmag.model.problem import _fem_shared_domain_cache_document
+
+        def document(regions):
+            _, doc = _fem_shared_domain_cache_document(
+                [fm.Box(size=(1., 1., 1.), name="owner")], fm.FEM(order=1, hmax=.1),
+                study_universe=None, mesh_workflow=None, per_object_recipes=None, object_regions=regions,
+            )
+            return doc
+
+        policy = {"mesh_policy": {"maximum_element_size": .05}}
+        for regions in ([], [{}], [dict(policy, enabled=False)]):
+            self.assertNotIn("region_field_geometry", document(regions))
+        for regions in ([policy], [{"realization_policy": "conformal"}]):
+            self.assertEqual(document(regions)["region_field_geometry"], "rigid_finite.v1")
+
+    def test_conformal_rotated_cylinder_marker_is_bounded_by_its_two_world_caps(self):
+        import numpy as np
+
+        body = {"kind": "transform", "name": "owner",
+                "child": {"kind": "sphere", "name": "core", "radius": 35e-9},
+                "rotation_quat": [0., 0., 2**-.5, 2**-.5], "translation": [3e-9, 0., 0.],
+                "scale": [1., 1., 1.], "pivot": [0., 0., 0.]}
+        region = {
+            "owner_object": "owner", "owner_geometry_name": "owner", "region_id": "owner:core",
+            "frame": "object", "realization_policy": "conformal",
+            "shape": {"kind": "cylinder", "height": 18e-9, "radius": 4e-9,
+                      "center": [9e-9, 0., 0.], "axis": [1., 0., 0.]},
+            "mesh_policy": {"maximum_element_size": 2.5e-9},
+        }
+        result = build_geometry_only_mesh(_payload(
+            geometries=[body], geometry_object_ids={"owner": "owner"}, object_regions=[region],
+            mesh_options={}, hmax=1e-8,
+            declared_universe={"mode": "manual", "size": [1.2e-7] * 3, "center": [0.] * 3},
+        ))
+        marker, = result["object_region_markers"]
+        mesh = result["mesh"]
+        cells = mesh["cells"]
+        offsets = cells["offsets"]
+        indices = {v for i, label in enumerate(mesh["element_markers"]) if label == marker["marker"]
+                   for v in cells["nodes"][offsets[i]:offsets[i+1]]}
+        self.assertTrue(indices)
+        vertices = np.asarray(mesh["nodes"])[sorted(indices)] * 1e9
+        np.testing.assert_allclose([vertices[:, 1].min(), vertices[:, 1].max()], [0., 18.], atol=1e-4)
+        self.assertLessEqual(np.hypot(vertices[:, 0] - 3., vertices[:, 2]).max(), 4.0001)
+
     def test_geometry_only_conformal_region_publishes_a_populated_marker(self) -> None:
         region = {
             "owner_object": "sphere-left",

@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from qualify import CASES, analyze, author, compare, field_coverage, profile_lines, summarize_cells
+from qualify import CASES, analyze, author, compare, field_coverage, mesh_violations, profile_lines, summarize_cells
 
 
 class QualificationTests(unittest.TestCase):
@@ -35,6 +35,9 @@ class QualificationTests(unittest.TestCase):
             active = {field["hit_id"] for field in stack
                       if field.get("rule_id") and field.get("_gmsh_status") != "skipped"}
             self.assertEqual(active, case.active())
+            if name == "R2-both":
+                joints = [field for field in stack if field.get("rule_id") == "joints"]
+                self.assertTrue(all(f["resolved_target"]["inner_state"] == "overlap" for f in joints))
         for name in ("F-gap", "F-tangent"):
             case = CASES[name]
             shape, workflow, _ = author(case)
@@ -43,11 +46,16 @@ class QualificationTests(unittest.TestCase):
 
     def test_counts_only_realized_hits_and_reports_missing(self):
         case = CASES["D8"]
-        rows = [{"rule_id": "joints", "hit_id": hit, "status": "applied"} for hit in case.active()]
+        rows = [dict(rule_id="joints", hit_id=hit, status="applied", coverage={"complete": True},
+                     measurement={"status": "measured", "count": 1}) for hit in case.active()]
         self.assertEqual(field_coverage(case, rows)["applied"], 8)
         self.assertFalse(field_coverage(case, rows)["complete"])
-        rows.append({"rule_id": "joints", "hit_id": "L0:R0/L1:R0", "status": "skipped", "reason": "excluded"})
+        rows.append(dict(rule_id="joints", hit_id="L0:R0/L1:R0", status="skipped", reason="excluded",
+                         coverage={"complete": True}, measurement={"status": "excluded"}))
         self.assertTrue(field_coverage(case, rows)["complete"])
+        for change in (dict(coverage={"complete": False}), dict(measurement={"status": "unmeasured"}),
+                       dict(measurement={"status": "measured", "count": 0}), dict(coverage=None)):
+            self.assertFalse(field_coverage(case, [{**rows[0], **change}, *rows[1:]])["complete"])
         rows[0]["status"] = "requested"
         self.assertFalse(field_coverage(case, rows)["complete"])
         self.assertEqual(field_coverage(case, rows)["applied"], 7)
@@ -82,6 +90,17 @@ class QualificationTests(unittest.TestCase):
                 self.assertFalse(stack.contains(line["end"]))
                 self.assertTrue(stack.contains((line["inner"] + line["outer"]) / 2))
 
+    def test_inner_crossing_radius_is_the_boundary_of_the_combined_cavity(self):
+        from qualify import _inner_crossing_radius
+        for key in ("R1", "R2-both"):
+            spec = CASES[key].spec
+            radius = _inner_crossing_radius(spec)
+            for hit in spec.crossings():
+                point = np.asarray(hit.center)
+                direction = np.array([1., -1., 0.])
+                self.assertFalse(spec.contains(point + (radius - 1e-10) * direction))
+                self.assertTrue(spec.contains(point + (radius + 1e-10) * direction))
+
     def test_solid_connectivity_requires_a_complete_shared_face(self):
         from qualify import face_components
 
@@ -91,6 +110,34 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(face_components(cells[:0]), 0)
         with self.assertRaisesRegex(ValueError, "non-manifold"):
             face_components(np.vstack((cells, [3, 0, 1, 11])))
+
+    def test_missing_zones_and_shifted_inner_wall_fail_even_for_correct_thickness(self):
+        import copy
+        case = CASES["R1"]
+        hit, = case.spec.crossings()
+        measured = dict(count=1, median_m=1e-8, p95_m=2e-8, min_mean_ratio=.5)
+        zone = dict(membrane=False, state="overlap", core=measured, rim=measured, transition=measured,
+                    air=measured, contour_error_m=0., inner_contour_error_m=0.,
+                    diagonals=[{"intervals_m": [[1e-7, 1.4e-7]]} for _ in range(4)])
+        profiles = {p["name"]: dict(thickness_m=case.spec.shell_thickness,
+                                     outer_error_m=0., inner_error_m=0.) for p in profile_lines(case.spec)}
+        data = dict(inverted_or_degenerate=0, magnetic_components=1, air_components=2,
+                    unmeasured_hits=0, zones={hit.id: zone}, shell_profiles=profiles,
+                    caps={f"{r.id}/{sign}": measured for r in case.spec.rods() for sign in (-1, 1)})
+        self.assertFalse(mesh_violations(case, data, {"complete": True}))
+        for path, invalid in ((("zones", hit.id, "rim"), {"count": 0}),
+                              (("zones", hit.id, "transition"), {"count": 0}),
+                              (("zones", hit.id, "inner_contour_error_m"), 11e-9),
+                              (("shell_profiles", "L0:R0/1", "inner_error_m"), 5e-9),
+                              (("shell_profiles", "L0:R0/1", "outer_error_m"), 5e-9),
+                              (("caps",), {}), (("shell_profiles",), {}), (("zones",), {})):
+            bad = copy.deepcopy(data)
+            row = bad
+            for key in path[:-1]:
+                row = row[key]
+            row[path[-1]] = invalid
+            with self.subTest(path=path):
+                self.assertTrue(mesh_violations(case, bad, {"complete": True}))
 
     def test_cap_normals_include_curved_quadrants_on_each_end(self):
         for key in ("R1", "R2-both"):

@@ -82,6 +82,9 @@ def validate_rule(rule: Mapping[str, Any]) -> None:
             raise ValueError(f"invalid {key}")
     if target.get("zone", "core") not in ("core", "rim", "air"):
         raise ValueError("unknown crossing zone")
+    if "inner_state" in target and (kind not in ("crossing", "layers") or
+                                    target["inner_state"] not in ("overlap", "tangent", "gap")):
+        raise ValueError("invalid inner contact state")
     if target.get("state", "gap") not in ("overlap", "tangent", "gap"):
         raise ValueError("unknown crossing state")
     for selector, key in (("region", "region_id"), ("pair", "other_id"), ("crossing", "hit_id")):
@@ -126,7 +129,10 @@ def bind_contact_state(rule: dict, body: Any) -> dict:
     spec = getattr(_frame(body)[0], "spec", None)
     if not isinstance(spec, WoodpileSpec):
         raise ValueError("crossing rules require a parametric woodpile")
-    return {**rule, "target": {**target, "state": spec.contact_state}}
+    bound = {**target, "state": spec.contact_state}
+    if spec.inner_state is not None:
+        bound.setdefault("inner_state", spec.inner_state)
+    return {**rule, "target": bound}
 
 
 def _hits(target: dict, body: Any, owner: str, others: dict, regions: Sequence[dict]):
@@ -176,7 +182,8 @@ def _hits(target: dict, body: Any, owner: str, others: dict, regions: Sequence[d
                     yield f"{rod.id}/{sign}", dict(kind="ball", center=center,
                         radius=target.get("radius", max(spec.radius, spec.half_height))), "object", None
         else:
-            if target.get("state") != spec.contact_state:
+            if (target.get("state") != spec.contact_state or
+                    target.get("inner_state") != spec.inner_state):
                 raise ValueError("crossing topology changed, rebind mesh rule")
             for hit in spec.crossings():
                 if kind == "crossing" and hit.id != target["hit_id"]:
@@ -187,7 +194,7 @@ def _hits(target: dict, body: Any, owner: str, others: dict, regions: Sequence[d
                 zone = target.get("zone", "core")
                 yield hit.id, dict(kind="rim" if zone == "rim" else "ball",
                     center=hit.center, radius=radius, thickness=target.get("thickness", radius / 4),
-                    state=hit.state, width=hit.width), "object", "__fullmag_airbox__" if zone == "air" else None
+                    state=hit.state, inner_state=spec.inner_state, width=hit.width), "object", "__fullmag_airbox__" if zone == "air" else None
     else:
         yield owner, target, None, owner if kind == "object" else None
 

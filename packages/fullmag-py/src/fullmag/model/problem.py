@@ -163,6 +163,20 @@ def _fem_verified_source_snapshot_sha256() -> str | None:
     return raw if _SHA256_RE.fullmatch(raw) is not None else None
 
 
+def _region_geometry_cache_contract(
+    regions: Sequence[Mapping[str, object]] | None,
+) -> dict[str, str]:
+    # Older regional meshes could ignore rotations and cylinder end caps.
+    # Keep unrelated cache entries valid, including material-only regions.
+    if any(
+        region.get("enabled", True)
+        and (region.get("mesh_policy") is not None or region.get("realization_policy") == "conformal")
+        for region in regions or ()
+    ):
+        return {"region_field_geometry": "rigid_finite.v1"}
+    return {}
+
+
 def _fem_resolved_mesh_policy_sha256(
     hints: FEM,
     *,
@@ -199,6 +213,7 @@ def _fem_resolved_mesh_policy_sha256(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "gmsh_version": MIXED_SHARED_GMSH_VERSION,
         "gmsh_threads": 1,
         "repair_algorithm_id": MIXED_REPAIR_ALGORITHM,
@@ -939,6 +954,7 @@ def _fem_shared_domain_cache_document(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "geometry_object_ids": {
             str(name): str(oid)
             for name, oid in sorted((geometry_object_ids or {}).items())
@@ -2001,6 +2017,7 @@ def _geometry_asset_cache_key(
             for name, recipe in (per_object_recipes or {}).items()
         }
         payload["object_regions"] = list(object_regions or [])
+        payload.update(_region_geometry_cache_contract(object_regions))
     return json.dumps(payload, sort_keys=True)
 
 

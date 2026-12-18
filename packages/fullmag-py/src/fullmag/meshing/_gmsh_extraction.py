@@ -964,6 +964,7 @@ def _extract_mesh_data(
     periodic_pair_specs: list[dict[str, object]] | None = None,
     provisional_interface_markers: set[int] | None = None,
     boundary_role_markers: tuple[int, int] | None = None,
+    volume_cell_ranges: dict[int, tuple[int, int, int]] | None = None,
 ) -> MeshData:
     emit_progress("Gmsh: extracting mesh data")
     node_tags, coords, _ = gmsh.model.mesh.getNodes()
@@ -1003,6 +1004,7 @@ def _extract_mesh_data(
             )
             entities = gmsh.model.getEntitiesForPhysicalGroup(3, phys_tag)
             for entity in entities:
+                ordinal_start = len(cell_types)
                 elem_types, elem_tags, node_ids = gmsh.model.mesh.getElements(3, entity)
                 for etype, tags, nids in zip(elem_types, elem_tags, node_ids):
                     num_nodes, kind = _gmsh_element_properties(
@@ -1036,6 +1038,13 @@ def _extract_mesh_data(
                         np.asarray(tags, dtype=np.int64).reshape(-1)
                     )
                     cell_node_offset += block_count * num_nodes
+                if volume_cell_ranges is not None:
+                    # MeshData assigns global ordinals in this exact extraction order.
+                    if int(entity) in volume_cell_ranges:
+                        raise ValueError(f"OCC volume {entity} belongs to multiple physical groups")
+                    volume_cell_ranges[int(entity)] = (
+                        ordinal_start, len(cell_types) - ordinal_start, int(semantic_marker),
+                    )
 
         facet_types: list[str] = []
         facet_offset_blocks: list[NDArray[np.int64]] = []

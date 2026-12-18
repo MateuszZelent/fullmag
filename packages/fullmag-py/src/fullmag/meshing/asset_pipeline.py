@@ -3230,6 +3230,13 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     _validate_declared_mesh_operations(mesh_workflow)
     _validate_per_object_recipe_operations(per_object_recipes)
     frozen_payload = _validate_domain_mesh_workflow(mesh_workflow)
+    from ._gmsh_occ import _requires_rod_provenance
+
+    rod_provenance = {g.geometry_name for g in geometries if _requires_rod_provenance(g)}
+    if rod_provenance and len({g.geometry_name for g in geometries}) != len(geometries):
+        raise ValueError("woodpile rod ownership requires distinct geometry names")
+    if rod_provenance and frozen_payload is not None:
+        raise ValueError("woodpile rod ownership is unavailable in a frozen magnetic submesh")
 
     airbox = _study_universe_airbox_options(geometries, study_universe)
     if airbox is None:
@@ -3639,7 +3646,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     ):
         single_geometry_occ_direct = (
             len(geometries) == 1 and _imported_source(geometries[0]) is None
-            and not conformal_object_regions
+            and not conformal_object_regions and not rod_provenance
         )
 
     bounds_by_name: dict[str, tuple] = {}
@@ -3650,6 +3657,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         from ._gmsh_occ import is_occ_compatible
 
         conformal_occ_direct = is_occ_compatible(geometries)
+        if rod_provenance and not conformal_occ_direct:
+            raise ValueError("woodpile rod ownership requires conformal OCC for all geometries")
         if conformal_object_regions and not conformal_occ_direct:
             raise ValueError(
                 "automatic conformal object-region meshing requires OCC-compatible "
@@ -4478,7 +4487,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 except Exception as primary_exc:
                     if isinstance(primary_exc, StlTopologyError):
                         raise
-                    if conformal_object_regions:
+                    if conformal_object_regions or rod_provenance:
                         raise
                     initial_primary_error = primary_exc
                     component_fallback_error: Exception | None = None
@@ -4805,6 +4814,19 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             classified_mesh,
             region_markers,
         )
+        resolutions = result.selector_resolution if result is not None else []
+        if rod_provenance:
+            fragments = [row for row in resolutions if row.get("kind") == "woodpile_fragment"]
+            if {row["geometry_name"] for row in fragments} != rod_provenance:
+                raise ValueError("woodpile fragment provenance is missing from the OCC build")
+            for row in fragments:
+                name = str(row["geometry_name"])
+                row["owner_object_id"] = (geometry_object_ids or {}).get(name, name)
+                start, count = int(row["global_ordinal_start"]), int(row["cell_count"])
+                markers = assigned_markers[start:start + count]
+                if len(markers) != count or not count or not markers[0] or np.any(markers != markers[0]):
+                    raise ValueError(f"woodpile '{name}' lost its fragment marker during classification")
+                row["marker"] = int(markers[0])
         report = _build_shared_domain_build_report(
             geometries,
             hints,
@@ -4821,7 +4843,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             geometry_object_ids=geometry_object_ids,
             object_regions=object_regions,
             object_region_markers=object_region_markers,
-            selector_resolution=result.selector_resolution if result is not None else [],
+            selector_resolution=resolutions,
             boundary_layer_result=result.boundary_layer_result if result is not None else None,
             orphan_entities=result.orphan_entities if result is not None else [],
             algorithm_3d_requested=(

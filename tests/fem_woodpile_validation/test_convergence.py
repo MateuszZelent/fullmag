@@ -122,6 +122,8 @@ class ConvergenceTests(unittest.TestCase):
         m = np.stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)), axis=1)
         report = {"size_fields_realized": [{"rule_id": "joints", "hit_id": "L0:R1/L1:R1",
                                             "status": "applied", "owner_object_id": "sample",
+                                            "measurement": {"status": "measured", "count": 1},
+                                            "coverage": {"complete": True},
                                             "params": {"SizeMin": 2e-9, "SizeMax": 5e-9, "Transition": 1e-8},
                                             "resolved_target": {"kind": "ball", "center": [0., 0., 0.],
                                                                 "radius": 2e-8, "state": "overlap"}}]}

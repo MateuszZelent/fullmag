@@ -77,6 +77,28 @@ topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
 lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
 Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 
+### Położenie i wysokość regionu FEM
+
+Dla regionu w ramie `object` środek w metrach przechodzi przez te same
+złożone obroty wokół zadanych punktów i przesunięcia co bryła właściciela.
+Kierunek osi przechodzi tylko przez obroty i jest normalizowany. W ramie
+`world` środek i kierunek pozostają w układzie świata. Warstwy Build, Auto
+i Compute używają tej samej geometrii do ograniczeń rozmiaru i zgodnego CAD.
+Skalowanie ramy lokalnej wymaga ponownego zdefiniowania regionu. Prostopadłościan
+po obrocie zachowującym równoległość do osi ma odpowiednio przestawione wymiary.
+Gdy obrót ustawia ściany ukośnie do osi świata, ta ścieżka odmawia realizacji.
+
+Cylinder o promieniu $r$ i pełnej wysokości $H$ obejmuje punkty w odległości
+promieniowej do $r$ i odległości osiowej od środka do $H/2$ (wszystkie w m).
+Brak przejścia zachowuje obie pokrywy. Przecięcie dwóch przeciwnie skierowanych
+pól [Cylinder w Gmsh](https://gmsh.info/doc/texinfo/gmsh.html#Specifying-mesh-element-sizes)
+realizuje ten sam zakres dla górnej i dolnej granicy rozmiaru. Poza zakresem
+wartością neutralną dolnej granicy jest zero, a górnej bardzo duży rozmiar.
+Zgodny podział CAD zaczyna się na jednej pokrywie i biegnie wzdłuż osi o $H$.
+Wpis `region_field_geometry = rigid_finite.v1` w identyfikatorze wejścia
+unieważnia wcześniejsze wyniki budowy z aktywnym polem lub zgodnym regionem
+CAD. Sceny bez takich regionów zachowują dotychczasowe klucze pamięci podręcznej.
+
 ### Dziedziczenie rozmiaru i periodyczność
 
 W trybie `inherit` obiekt zachowuje lokalne pola rozmiaru. Nieaktywne limity
@@ -660,6 +682,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 |---|---|---|---|---|---|
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
+| region-world-shape | `packages/fullmag-py/src/fullmag/meshing/_region_geometry.py` | `world_region_shape` | Wspólna rama regionu dla pól i OCC | FEM CPU/GPU | `test_geometry_mesh_build.py` |
+| region-cylinder-field | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_finite_cylinder_field` | Dwie pokrywy cylindra dla obu limitów | FEM CPU/GPU | `test_geometry_mesh_build.py` |
 | local-material-selection | `packages/fullmag-py/src/fullmag/world.py` | `material_pairs` | Rozwinięcie wyboru materiałów do par obiektów | FEM CPU/GPU | `test_local_mesh_rules.py` |
 | local-pair-components | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `_interface_components` | Spójność wspólnej granicy po ograniczeniu kulą | FEM CPU/GPU | `test_mesh_diagnostics.py` |
 | local-field-selection | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `resolve_local_rules` | Resolve each stable selector | FEM CPU/GPU | `test_local_mesh_rules.py` |

@@ -234,6 +234,14 @@ dopuszczalność geometrii do budowy. Dla jednowarstwowego układu seria nie ma
 zastosowania. Nieprawidłowe dane, w tym niedodatnia odległość osi, powodują
 `ValueError`.
 
+Dla powłoki zapisujemy również `inner_state`. Wnętrza są rozdzielone,
+styczne albo połączone w zależności od położenia rozstawu osi względem
+podwojonej różnicy półwysokości i grubości powłoki. Dla półwysokości
+350 nm i ścianki 30 nm granica wynosi 640 nm, chociaż zewnętrzne
+powierzchnie pozostają połączone aż do 700 nm. Zmiana któregokolwiek
+stanu wymaga ponownego przypisania reguły. Dla pełnych prętów pole
+wewnętrznego styku w selektorze pozostaje nieobecne.
+
 Dla włączonych reguł `crossing` i `layers` słownik `rule_hits` podaje liczbę
 trafień po wyłączeniach dla każdego identyfikatora osobno. Nakładające się
 reguły mogą obejmować tę samą parę. Lista `rebind_rule_ids` wskazuje reguły
@@ -325,6 +333,18 @@ trybu, identyfikatorów, wersji generatora, zrealizowanej topologii i skrótu
 siatki w dowodzie budowy. Samo odtworzenie parametrów nie potwierdza
 ani siatki użytej w Compute, ani statusu kwalifikacji.
 
+W trybach `partition` i `separate` objętości potomne po przecięciu z Airboxem
+dziedziczą właściciela z mapy operandów OCC. Każdy zachowany fragment ma
+dokładnie jednego właściciela. Wspólny marker materiału zapewnia tę samą
+fizykę na prętach jednego obiektu. Pochodzenie każdego elementu w raporcie
+Build i Compute określają wpisy `selector_resolution` rodzaju `woodpile_fragment`.
+Para `owner_object_id`, `rod_id` wskazuje pręt. Zakres od `global_ordinal_start`
+włącznie do `global_ordinal_start + cell_count` wyłącznie wiąże go z komórkami
+również po zmianie kolejności przez planer. Numer `volume_tag` obowiązuje
+tylko w danej realizacji OCC. Niejednoznaczna mapa, utrata pręta i pusta
+objętość przerywają budowę. Niedozwolone są zastąpienie takiej siatki unią STL
+oraz użycie ścieżek CSG lub zamrożonej siatki bez zachowania mapy prętów.
+
 (validation)=
 ## 10. Kryteria sprawdzenia
 
@@ -349,6 +369,15 @@ odstępu warstw. Progi służą do wykrycia błędu skali i orientacji. W R1–R
 na odsłoniętej ściance wymagamy grubości 30 ± 3 nm. To próg regresji
 geometrycznej, równy jednej dziesiątej grubości. Wyniki węzłów i pomiary
 wklęsłości zapisujemy niezależnie od grubości swobodnych ścianek.
+Dla każdego skrzyżowania powłoki z połączonymi wnętrzami wyznaczamy
+promień wewnętrzny w połowie odległości osi przez odwrócenie monotonicznej
+wysokości południka odsuniętego po normalnej. Na czterech przekątnych
+porównujemy obie granice pasma Ni z tym promieniem i promieniem zewnętrznym.
+Dopuszczamy błąd każdej współrzędnej do lokalnego celu siatki.
+Na odsłoniętych ściankach i zakończeniach kontrolujemy również położenie obu
+granic wzdłuż normalnej z tolerancją 3 nm. Brak próbki rdzenia, obrzeża,
+strefy przejścia, zakończenia, brak pomiaru trafienia lub niekompletne
+pokrycie reguły uniemożliwia zaliczenie próby.
 
 W C przyjmujemy wstępnie 13 pJ/m, 800 kA/m i długość fali 300 nm.
 Na trzech siatkach B, C1 i C0.5 zmieniamy tylko cel środkowego węzła.
@@ -428,6 +457,7 @@ nie można stwierdzić zgodności rekonstrukcji z modelem publikacji.
 | `apps/control-room/src/shared/domain/mesh/woodpileSeries.ts` | `woodpilePenetrationSeries` | liczności i ponowne przypisanie w podglądzie |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `normal_profile` | profil i odsunięcie |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `add_woodpile_to_occ` | objętości FEM i własność |
+| `packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py` | `_woodpile_fragment_rows` | własność komórek po przecięciu z Airboxem |
 | `packages/fullmag-py/src/fullmag/meshing/_woodpile.py` | `woodpile_to_trimesh` | aproksymacja podglądu |
 | `packages/fullmag-py/tests/test_woodpile_geometry.py` | `class WoodpileGeometryTests` | regresje położenia i grubości |
 | `packages/fullmag-py/tests/test_woodpile_geometry.py` | `class WoodpileOccTests` | pomiary w OCC, wymagają Gmsh |

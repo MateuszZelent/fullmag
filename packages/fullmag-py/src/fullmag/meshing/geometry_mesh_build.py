@@ -237,6 +237,16 @@ def _remap_report_geometry_owners(
                     remapped_entry[key] = owner_by_geometry_name.get(raw_name, raw_name)
             remapped_object_markers.append(remapped_entry)
         updated_report["object_region_markers"] = remapped_object_markers
+    resolutions = updated_report.get("selector_resolution")
+    if isinstance(resolutions, list):
+        remapped = []
+        for entry in resolutions:
+            if isinstance(entry, Mapping) and entry.get("kind") == "woodpile_fragment":
+                name = str(entry["geometry_name"])
+                owner = owner_by_geometry_name.get(name, entry.get("owner_object_id", name))
+                entry = {**entry, "geometry_name": owner, "owner_object_id": owner}
+            remapped.append(entry)
+        updated_report["selector_resolution"] = remapped
     per_object_targets = updated_report.get("effective_per_object_targets")
     if isinstance(per_object_targets, Mapping):
         updated_report["effective_per_object_targets"] = {
