@@ -1415,6 +1415,121 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                     inspector_ack=change != "unrequested", inspector_ack_source_sha256=sources,
                 )
 
+    def test_woodpile_compose_is_standalone_and_attests_its_exact_command_and_sources(self):
+        qa = self.qa
+        identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
+                    "project_id": "fullmag", "worktree_id": "fixture", "checkout_kind": "worktree", "source_root": str(ROOT)}
+        sources = {key: "a" * 64 for key in qa.WOODPILE_SOURCES}
+        document = qa._compose_document(
+            ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180,
+            woodpile=True, woodpile_source_sha256=sources,
+        )
+        service = document["services"]["browser-qa"]
+        self.assertEqual(service["command"], [
+            "node", "/state/development/workspace/apps/control-room/scripts/check-woodpile-browser.mjs",
+        ])
+        self.assertEqual(service["environment"]["CONTROL_ROOM_BROWSER_QA_SCENARIO"], "woodpile")
+        self.assertEqual(json.loads(service["environment"]["CONTROL_ROOM_WOODPILE_SOURCE_SHA256"]), sources)
+        self.assertTrue(all(mount["read_only"] for mount in service["volumes"]))
+        for options in ({"inspector_ack": True}, {"airbox_inspector": True}, {"canvas_only": False}, {"expect_run_performance": True},
+                        {"saved_playback_item_id": "123"}, {"expect_planar_airbox": True}):
+            with self.subTest(options=options), self.assertRaises(qa.BuildControlError):
+                qa._compose_document(
+                    ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180,
+                    woodpile=True, woodpile_source_sha256=sources, **options,
+                )
+        helper = {
+            "Image": "sha256:" + "c" * 64,
+            "Config": {
+                "User": "65532:65532", "Cmd": service["command"],
+                "Env": [f"{key}={value}" for key, value in service["environment"].items()],
+                "Labels": {**qa.source_labels(identity), "com.docker.compose.project": identity["project_name"],
+                           "com.docker.compose.service": "browser-qa"},
+            },
+            "HostConfig": {
+                "GroupAdd": qa._script_bind_groups(ROOT), "ReadonlyRootfs": True,
+                "NetworkMode": identity["network_name"], "PortBindings": None,
+                "Tmpfs": {"/tmp": "rw,nosuid,nodev,size=256m"}, "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"], "ExtraHosts": None,
+            },
+            "State": {"Running": False, "ExitCode": 0},
+            "NetworkSettings": {"Networks": {identity["network_name"]: {}}, "Ports": {}},
+            "Mounts": [
+                {"Type": "volume", "Name": "fullmag-frontend-state", "Destination": "/state/development", "RW": False},
+                {"Type": "bind", "Source": str(ROOT / "apps/control-room/scripts"),
+                 "Destination": "/state/development/workspace/apps/control-room/scripts", "RW": False},
+            ],
+        }
+        control = SimpleNamespace(project=identity["project_name"])
+        qa._validate_browser_helper(helper, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
+                                    woodpile=True, woodpile_source_sha256=sources)
+        for change in ("command", "source", "unrequested"):
+            altered = deepcopy(helper)
+            if change == "command":
+                altered["Config"]["Cmd"][-1] = "/tmp/untrusted.mjs"
+            if change == "source":
+                altered["Config"]["Env"].append("CONTROL_ROOM_WOODPILE_SOURCE_SHA256={}")
+            with self.subTest(change=change), self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._validate_browser_helper(
+                    altered, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
+                    woodpile=change != "unrequested", woodpile_source_sha256=sources,
+                )
+
+    def test_woodpile_rejects_mixed_cli_profiles_before_docker_and_pins_only_the_browser_sources(self):
+        qa = self.qa
+        for other in (["--inspector-ack"], ["--canvas-only"], ["--study-stage-rerun", "study"]):
+            with self.subTest(other=other), self.assertRaisesRegex(qa.BuildControlError, "--woodpile"):
+                qa.main(["--repo-root", str(ROOT), "--woodpile", *other])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in qa.WOODPILE_SOURCES.values():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            initial = qa._woodpile_source_sha256(root)
+            self.assertEqual(set(initial), {"runner", "loopback_proxy"})
+            path.write_bytes(b"edited")
+            self.assertNotEqual(initial, qa._woodpile_source_sha256(root))
+            path.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            with self.assertRaises(qa.BuildControlError):
+                qa._woodpile_source_sha256(root)
+
+    def test_woodpile_proof_requires_selection_build_comparison_and_rendered_geometry(self):
+        qa = self.qa
+        sources = {key: "a" * 64 for key in qa.WOODPILE_SOURCES}
+        session = dict(name="woodpile_mesh_qa", session_id="s", session_epoch="e", request_scope_epoch="r")
+        result = dict(
+            schema=qa.WOODPILE_RESULT_SCHEMA, scenario="woodpile", state="passed", failure=None,
+            public_url="http://127.0.0.1:3242", probe_url="http://frontend:8080",
+            browser_gpu_mode="swiftshader-webgl-requested", playwright_version=qa.PLAYWRIGHT_VERSION,
+            source_sha256_before=sources, source_sha256_after=sources,
+            session=session, session_after=session, object_id="woodpile-coupon",
+            canvas=dict(visible=True, context_lost=False, width=1200, height=800),
+            selection=dict(hit_id="L0:R1/L1:R1"), rule=dict(id="q", hmax_m=2e-9),
+            build=dict(generation=2, applied_hits=1),
+            comparison=dict(before_sha256="b" * 64, after_sha256="c" * 64, passed=True),
+            errors=[], violations=[],
+        )
+
+        def parse(value):
+            return qa._parse_woodpile_result(json.dumps(value).encode(), result["public_url"], result["probe_url"], sources)
+
+        self.assertEqual(parse(result), result)
+        for key, fields in [
+            ("canvas", dict(visible=False)), ("canvas", dict(width=0)), ("canvas", dict(context_lost=True)),
+            ("selection", dict(hit_id="L0:R0/L1:R0")), ("rule", dict(hmax_m=5e-9)),
+            ("session_after", dict(session_epoch="different")), ("session", dict(name="unrelated")),
+            ("source_sha256_after", dict(runner="b" * 64)), ("build", dict(generation=False)),
+            ("build", dict(applied_hits=0)), ("comparison", dict(after_sha256="b" * 64)),
+            ("comparison", dict(passed=False)),
+        ]:
+            with self.subTest(key=key, fields=fields), self.assertRaises(qa.BuildControlError):
+                parse({**result, key: {**result[key], **fields}})
+        for key, value in (("state", "failed"), ("object_id", "foreign"), ("errors", ["failed"]),
+                           ("violations", ["legacy"]), ("failure", "failed"), ("build", None)):
+            with self.subTest(key=key), self.assertRaises(qa.BuildControlError):
+                parse({**result, key: value})
+
     def test_inspector_ack_validator_requires_restoration_and_nonvacuous_bounded_proof(self):
         qa = self.qa
         sources = {key: "a" * 64 for key in qa.INSPECTOR_ACK_SOURCES}
