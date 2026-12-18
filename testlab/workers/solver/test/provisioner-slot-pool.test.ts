@@ -13,9 +13,11 @@ import { TestLabStore } from "@testlab/orchestration";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
 import {
   createProvisionerDispatcher,
+  resolveSlotIdleTtlMs,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
+  DEFAULT_IDLE_TTL_MS,
   SlotPoolManager,
   defaultDiskProbe,
   defaultExecCommand,
@@ -1632,5 +1634,15 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("defaults warm slot idle TTL to 8 hours and parses bounded env overrides cleanly", () => {
+    assert.equal(DEFAULT_IDLE_TTL_MS, 8 * 60 * 60 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({}), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "14400" }), 14_400_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "10" }), 60_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "9999999" }), 7 * 24 * 3600 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "not-a-number" }), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ idleTtlMs: 90_000, envIdleTtlS: "3600" }), 90_000);
   });
 });

@@ -68,7 +68,7 @@
     "timeout_s": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 86400
+      "maximum": 259200
     },
     "webgl_profile": {
       "type": "string",

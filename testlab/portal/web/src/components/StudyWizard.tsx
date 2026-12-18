@@ -284,7 +284,7 @@ export function StudyWizard(props: StudyWizardProps) {
       const input: ScenarioDraftInput = {
         scenario_id: id, title: draft.title.trim() || id, goal: draft.goal.trim() || "Badanie fizyczne FullMagValid v3",
         mode: "solver_headless", target: "fullmag-solver",
-        profile: hasGpu ? "fullmag-solver-gpu" : "fullmag-solver-cpu", timeout_s: 600,
+        profile: hasGpu ? "fullmag-solver-gpu" : "fullmag-solver-cpu", timeout_s: 3600,
         test_level: "physics_validation", purposes: ["parity", "convergence", "regression"],
         product_area: hasFem ? "fem" : "fdm", evidence_tier: "runtime_solver", execution_adapter: "fullmag_solver",
         source_kind: draft.kind, study_family: draft.family, default_variants: variants,

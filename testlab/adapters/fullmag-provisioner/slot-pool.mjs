@@ -19,7 +19,7 @@ import path from "node:path";
 
 export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
 export const DEFAULT_MAX_USED_PCT = 90;
-export const DEFAULT_IDLE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+export const DEFAULT_IDLE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
 export const DEFAULT_RELEASE_PROBE_RETRIES = 3;
 export const DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS = 2_500;
 
@@ -447,7 +447,7 @@ export class SlotPoolManager {
   }
 
   /**
-   * Evicts any `warm_idle` slots whose idle duration has exceeded `idleTtlMs` (default 45m).
+   * Evicts any `warm_idle` slots whose idle duration has exceeded `idleTtlMs` (default 8h).
    *
    * @returns {Promise<import("@testlab/contracts").ProvisionSlotRecord[]>}
    */

@@ -180,6 +180,7 @@ const LEGACY_PROVISION_PAYLOAD_KEYS = [
   "repo_suite_key",
   "repo_suite_command",
   "repo_suite_image",
+  "repo_suite_timeout_s",
   "exec_payload",
   "ephemeral_dir",
   "backend_container",
@@ -4323,6 +4324,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               needs_frontend?: boolean;
               mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
               repo_suite_key?: string | null;
+              timeout_s?: number;
               exec_payload?: {
                 script_rel_path?: string;
                 files?: Array<{ path?: string; content_base64?: string }>;
@@ -4361,6 +4363,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             let repoSuiteKey: string | null = null;
             let repoSuiteCommand: readonly string[] | null = null;
             let repoSuiteImage: string | null = null;
+            let repoSuiteTimeoutS: number | null = null;
             if (provMode === "repo_suite") {
               repoSuiteKey = body.repo_suite_key?.trim() || null;
               const catalogEntry = repoSuiteKey ? catalogByRepoSuiteKey.get(repoSuiteKey) : undefined;
@@ -4371,6 +4374,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               }
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
+              const explicitSuiteTimeout =
+                typeof body.timeout_s === "number" && Number.isFinite(body.timeout_s) && body.timeout_s > 0
+                  ? body.timeout_s
+                  : null;
+              const catalogSuiteTimeout =
+                typeof catalogEntry.timeout_s === "number" &&
+                Number.isFinite(catalogEntry.timeout_s) &&
+                catalogEntry.timeout_s > 0
+                  ? catalogEntry.timeout_s
+                  : null;
+              const effectiveSuiteTimeout = explicitSuiteTimeout ?? catalogSuiteTimeout ?? 1800;
+              repoSuiteTimeoutS = Math.min(
+                MAX_SCENARIO_TIMEOUT_S,
+                Math.max(1, Math.round(effectiveSuiteTimeout)),
+              );
             }
             // Server-owned container/workspace enforcement: never trust worker-supplied container/network/path targets.
             // Both cleanup and exec_solver are bound strictly to exact resources recorded in SQLite for this attempt.
@@ -4447,6 +4465,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   repo_suite_key: null,
                   repo_suite_command: null,
                   repo_suite_image: null,
+                  repo_suite_timeout_s: null,
                   exec_payload: null,
                   ephemeral_dir: null,
                   backend_container: null,
@@ -4489,6 +4508,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 repo_suite_key: repoSuiteKey,
                 repo_suite_command: repoSuiteCommand,
                 repo_suite_image: repoSuiteImage,
+                repo_suite_timeout_s: repoSuiteTimeoutS,
                 exec_payload: execPayload,
                 ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
                 backend_container: usesRecordedTarget ? (recordedProvision?.backend_container ?? null) : null,

@@ -383,12 +383,12 @@ test("an unpinned UI checkout does not retry pre-admission offline replies", asy
   assert.equal(offline.verdict, "infra_error");
 });
 
-test("cold UI frontend warmup gets a bounded 6-minute window without consuming Stage 3 test timeout", async (t) => {
+test("cold UI frontend warmup gets a bounded 15-minute window without consuming Stage 3 test timeout", async (t) => {
   const ok = await run(t, {
     mode: "ui",
     timeoutSeconds: 120,
     buildMs: 100,
-    warmupMs: 3 * minute,
+    warmupMs: 10 * minute,
     executeMs: 120_000 - 1,
   });
   assert.equal(ok.verdict, "passed");
@@ -400,19 +400,19 @@ test("Stage 3 UI execution still times out at declared timeout_s after frontend 
     mode: "ui",
     timeoutSeconds: 120,
     buildMs: 100,
-    warmupMs: 3 * minute,
+    warmupMs: 10 * minute,
     executeMs: 120_000,
   });
   assert.equal(stage3Over.verdict, "timed_out");
   assert.equal(stage3Over.cause, "ATTEMPT_TIMED_OUT");
 });
 
-test("UI frontend warmup caps at 6 minutes", async (t) => {
+test("UI frontend warmup caps at 15 minutes", async (t) => {
   const warmupOver = await run(t, {
     mode: "ui",
     timeoutSeconds: 120,
     buildMs: 100,
-    warmupMs: 6 * minute,
+    warmupMs: 15 * minute,
   });
   assert.equal(warmupOver.verdict, "timed_out");
   assert.equal(warmupOver.cause, "FRONTEND_WARMUP_TIMED_OUT");
@@ -423,7 +423,7 @@ test("UI frontend warmup budget cannot be claimed twice", async (t) => {
     mode: "ui",
     timeoutSeconds: 120,
     buildMs: 100,
-    warmupMs: 3 * minute,
+    warmupMs: 10 * minute,
     repeatWarmup: true,
   });
   assert.equal(repeated.verdict, "timed_out");
@@ -435,10 +435,20 @@ test("solver headless mode cannot claim the UI frontend warmup budget", async (t
     mode: "solver_headless",
     timeoutSeconds: 120,
     buildMs: 100,
-    warmupMs: 3 * minute,
+    warmupMs: 10 * minute,
   });
   assert.equal(solverNoWarmup.verdict, "timed_out");
   assert.equal(solverNoWarmup.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("72-hour multi-day solver run receives its full timeout_s budget after a cold build", async (t) => {
+  const ok72h = await run(t, {
+    buildMs: 135 * minute,
+    timeoutSeconds: 259_200,
+    executeMs: 72 * 60 * minute - 1,
+  });
+  assert.equal(ok72h.verdict, "passed");
+  assert.equal(ok72h.starts, 1);
 });
 
 test("WorkerProtocolClient enforces a bounded per-request timeout on hung fetch sockets", async (t) => {
@@ -531,6 +541,76 @@ test("readManagedJob retries transient WorkerProtocolClient TimeoutError without
     },
   });
   assert.equal(await loop.runOnce(), true);
+  assert.equal(getCalls, 2);
+  assert.equal(completedVerdict, "passed");
+});
+
+test("runRepoSuite forwards timeout_s and retries transient provision-job reads", async () => {
+  let sentTimeoutS: number | undefined;
+  let getCalls = 0;
+  let completedVerdict = "";
+  const client = {
+    claimNext: async () => ({
+      attempt_id: "att-repo-suite",
+      mode: "solver_headless" as const,
+      timeout_s: 7200,
+      execution_adapter: "fullmag_solver",
+      requested_solver_spec: null,
+      requested_commit_sha: commit,
+      target_checkout: "master",
+      environment: { capabilities: ["repo-suite"] },
+    }),
+    heartbeat: async () => ({ cancel_requested: false }),
+    fetchPackage: async () => ({ files: {} }),
+    postEvents: async () => [],
+    appendLogs: async () => [],
+    requestProvision: async (_attemptId: string, body: { timeout_s?: number }) => {
+      sentTimeoutS = body.timeout_s;
+      return { job_id: "job-suite", status: "pending" };
+    },
+    getProvisionJob: async () => {
+      getCalls += 1;
+      if (getCalls === 1) {
+        throw Object.assign(new Error("transient 502"), { status: 502 });
+      }
+      return {
+        job_id: "job-suite",
+        status: "ready",
+        result: {
+          checkout_id: "master",
+          branch: "master",
+          commit_sha: commit,
+          dirty: false,
+          exit_code: 0,
+          duration_ms: 42,
+          cases: [],
+        },
+      };
+    },
+    completeAttempt: async (_id: string, body: { verdict?: string }) => {
+      completedVerdict = body.verdict ?? "";
+      return {} as never;
+    },
+  };
+  const loop = new WorkerRunnerLoop({
+    client: client as never,
+    workerId: "w-suite",
+    workerType: "runner-solver",
+    capabilities: [],
+    supportedModes: ["solver_headless"],
+    logger: () => {},
+    executor: async (ctx) => {
+      const res = await ctx.runRepoSuite({
+        checkoutId: "master",
+        repoSuiteKey: "python-contracts",
+        timeoutS: 7200,
+      });
+      assert.equal(res.exitCode, 0);
+      return { status: "completed", verdict: "passed", solverCompleted: true, solverExitCode: 0 };
+    },
+  });
+  assert.equal(await loop.runOnce(), true);
+  assert.equal(sentTimeoutS, 7200);
   assert.equal(getCalls, 2);
   assert.equal(completedVerdict, "passed");
 });

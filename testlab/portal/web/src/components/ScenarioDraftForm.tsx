@@ -404,9 +404,9 @@ export function ScenarioDraftForm(props: ScenarioDraftFormProps) {
             <NumericDraftInput
               id="tl-draft-timeout"
               className="tl-input tl-input--mono"
-              value={Number.isFinite(Number(state.timeout_s)) && state.timeout_s.trim() ? Number(state.timeout_s) : 600}
+              value={Number.isFinite(Number(state.timeout_s)) && state.timeout_s.trim() ? Number(state.timeout_s) : 3600}
               min={1}
-              max={86400}
+              max={259200}
               integer
               onCommit={(next) => props.onChange({ ...state, timeout_s: String(next) })}
             />

@@ -76,6 +76,38 @@ const TERMINAL_COMMAND_STATUSES: ReadonlySet<string> = new Set([
   "cancelled",
 ]);
 
+export const DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS = 10 * 60 * 1000;
+export const DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS = 60 * 60 * 1000;
+const LONG_COMPUTE_BARRIER_MAX_POLL_INTERVAL_MS = 2_000;
+
+export function resolveComputeBarrierTimeoutMs(
+  barrierTimeoutMs: number | undefined,
+  defaultBarrierTimeoutMs: number | undefined,
+  fallbackDefaultMs: number,
+  env: Readonly<Record<string, string | undefined>> | undefined = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env,
+): number {
+  if (typeof barrierTimeoutMs === "number" && Number.isFinite(barrierTimeoutMs) && barrierTimeoutMs > 0) {
+    return barrierTimeoutMs;
+  }
+  if (
+    typeof defaultBarrierTimeoutMs === "number" &&
+    Number.isFinite(defaultBarrierTimeoutMs) &&
+    defaultBarrierTimeoutMs > 0
+  ) {
+    return defaultBarrierTimeoutMs;
+  }
+  const rawScenarioMs = env?.TESTLAB_SCENARIO_TIMEOUT_MS;
+  if (typeof rawScenarioMs === "string" && rawScenarioMs.trim().length > 0) {
+    const parsed = Number(rawScenarioMs);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.trunc(parsed);
+    }
+  }
+  return fallbackDefaultMs;
+}
+
 export interface SceneRevisionBarrierCheckInput {
   readonly baselineRevision: number | null | undefined;
   readonly observedRevision: number | null | undefined;
@@ -365,11 +397,13 @@ export async function waitForAnimationFrames(
 async function pollUntilDeadline(options: {
   readonly timeoutMs: number;
   readonly pollIntervalMs: number;
+  readonly maxPollIntervalMs?: number;
   readonly timeoutMessage: () => string;
   readonly check: () => Promise<boolean>;
 }): Promise<void> {
   const deadline = Date.now() + Math.max(25, options.timeoutMs);
-  const interval = Math.max(5, options.pollIntervalMs);
+  let interval = Math.max(5, options.pollIntervalMs);
+  const maxInterval = Math.max(interval, options.maxPollIntervalMs ?? interval);
 
   while (true) {
     const satisfied = await options.check();
@@ -384,6 +418,9 @@ async function pollUntilDeadline(options: {
     await new Promise<void>((resolve) => {
       setTimeout(resolve, waitSlice);
     });
+    if (interval < maxInterval) {
+      interval = Math.min(maxInterval, Math.round(interval * 1.35));
+    }
   }
 }
 
@@ -843,13 +880,21 @@ export async function waitForApiV2Barrier(
             "BARRIER_CONFIG_ERROR(mesh_build_completed): apiBaseUrl could not be resolved.",
           );
         }
-        const timeoutMs = barrier.timeout_ms ?? ctx.defaultBarrierTimeoutMs ?? 60_000;
+        const timeoutMs = resolveComputeBarrierTimeoutMs(
+          barrier.timeout_ms,
+          ctx.defaultBarrierTimeoutMs,
+          DEFAULT_MESH_BUILD_BARRIER_TIMEOUT_MS,
+        );
         const baselineMeshRev = ctx.baseline?.meshBuildRevision ?? 0;
         const baselineKey = ctx.baseline?.latestMeshSuccessKey ?? null;
 
         await pollUntilDeadline({
           timeoutMs,
           pollIntervalMs,
+          maxPollIntervalMs:
+            ctx.pollIntervalMs !== undefined
+              ? pollIntervalMs
+              : LONG_COMPUTE_BARRIER_MAX_POLL_INTERVAL_MS,
           timeoutMessage: () =>
             `BARRIER_TIMEOUT(mesh_build_completed): mesh build did not complete and publish a new revision within ${timeoutMs} ms.`,
           check: async () => {
@@ -934,7 +979,11 @@ export async function waitForApiV2Barrier(
             "BARRIER_CONFIG_ERROR(simulation_run_completed): apiBaseUrl could not be resolved.",
           );
         }
-        const timeoutMs = barrier.timeout_ms ?? ctx.defaultBarrierTimeoutMs ?? 180_000;
+        const timeoutMs = resolveComputeBarrierTimeoutMs(
+          barrier.timeout_ms,
+          ctx.defaultBarrierTimeoutMs,
+          DEFAULT_SIMULATION_RUN_BARRIER_TIMEOUT_MS,
+        );
         const baselineCompletedCmds = ctx.baseline?.completedCommandIds ?? new Set<string>();
         const baselineRunId = ctx.baseline?.activeRunId ?? null;
         const baselineRunStatus = ctx.baseline?.activeRunStatus ?? null;
@@ -948,6 +997,10 @@ export async function waitForApiV2Barrier(
         await pollUntilDeadline({
           timeoutMs,
           pollIntervalMs,
+          maxPollIntervalMs:
+            ctx.pollIntervalMs !== undefined
+              ? pollIntervalMs
+              : LONG_COMPUTE_BARRIER_MAX_POLL_INTERVAL_MS,
           timeoutMessage: () =>
             `BARRIER_TIMEOUT(simulation_run_completed): simulation command/run did not reach 'completed' within ${timeoutMs} ms ` +
             `(command=${String(trackedCommandId)}, run=${String(trackedRunId)}).`,
