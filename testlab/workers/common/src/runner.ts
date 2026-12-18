@@ -48,6 +48,8 @@ const CHECKOUT_CLAIM_TIMEOUT_MS = 8 * HOUR_MS;
 // Cold CUDA dependencies can take over nine hours before the launcher's two
 // four-hour publication phases (source sync and Make) have even started.
 const MANAGED_CHECKOUT_TIMEOUT_MS = (12 + 4 + 4) * HOUR_MS;
+// Cold Next.js dev compilation of `/workspace` can take ~2.5-5 min on a fresh slot.
+const MAX_FRONTEND_WARMUP_MS = 6 * 60 * 1000;
 
 export interface ProvisionedTargetResult {
   readonly targetUrl: string;
@@ -154,6 +156,10 @@ export interface AttemptExecutionContext {
     timeoutS: number;
   }) => Promise<BackendPythonExecResult>;
   readonly fetchFullmagBuildIdentity: (apiBaseUrl: string) => Promise<BuildIdentitySnapshot | null>;
+  readonly runWithWarmupBudget?: <T>(
+    fn: (warmupSignal: AbortSignal) => Promise<T>,
+    maxWarmupMs?: number,
+  ) => Promise<T>;
   readonly cleanupFullmagEphemeralDir: (options: {
     checkoutId: string;
     backendContainer?: string | null;
@@ -579,6 +585,7 @@ export class WorkerRunnerLoop {
     };
     let timeoutTimer = startTimeout((assignment.timeout_s + (needsProvisionBudget ? 1200 : 0)) * 1000);
     let checkoutBudgetUsed = false;
+    let warmupBudgetUsed = false;
     let claimTimer: ReturnType<typeof setTimeout> | undefined;
 
     const hbTimer = setInterval(() => {
@@ -793,9 +800,11 @@ export class WorkerRunnerLoop {
           } catch (error) {
             signal.throwIfAborted();
             const status = error instanceof Error && "status" in error ? error.status : null;
+            const isTimeoutError = error instanceof Error && error.name === "TimeoutError";
             const transient = typeof status === "number"
               ? [408, 429, 502, 503, 504].includes(status)
               : readTimeout.aborted ||
+                isTimeoutError ||
                 (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message));
             if (!transient || performance.now() + delayMs >= deadline) throw error;
             await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -1076,6 +1085,34 @@ export class WorkerRunnerLoop {
         }
       };
 
+      const runWithWarmupBudget: NonNullable<AttemptExecutionContext["runWithWarmupBudget"]> = async (
+        fn,
+        maxWarmupMs = MAX_FRONTEND_WARMUP_MS,
+      ) => {
+        abortController.signal.throwIfAborted();
+        if (assignment.mode !== "ui" || warmupBudgetUsed) {
+          return await fn(abortController.signal);
+        }
+        warmupBudgetUsed = true;
+        const boundedMs = Math.max(
+          5_000,
+          Math.min(
+            MAX_FRONTEND_WARMUP_MS,
+            Number.isFinite(maxWarmupMs) ? Math.trunc(maxWarmupMs) : MAX_FRONTEND_WARMUP_MS,
+          ),
+        );
+        clearTimeout(timeoutTimer);
+        timeoutTimer = startTimeout(boundedMs, "FRONTEND_WARMUP_TIMED_OUT");
+        try {
+          return await fn(abortController.signal);
+        } finally {
+          if (!abortController.signal.aborted) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = startTimeout(assignment.timeout_s * 1000);
+          }
+        }
+      };
+
       // Unconditional cleanup runs even when the attempt aborted/timed out/failed.
       const cleanupFullmagEphemeralDir: AttemptExecutionContext["cleanupFullmagEphemeralDir"] =
         async (options) => {
@@ -1100,7 +1137,8 @@ export class WorkerRunnerLoop {
                 .catch((error: unknown) => {
                   const disconnected = error instanceof TypeError &&
                     (error.message === "fetch failed" || error.message === "terminated");
-                  if (signal.aborted || disconnected) return null;
+                  const isTimeoutError = error instanceof Error && error.name === "TimeoutError";
+                  if (signal.aborted || disconnected || isTimeoutError) return null;
                   throw error;
                 });
               if (state && state.job_id !== job.job_id) {
@@ -1139,6 +1177,7 @@ export class WorkerRunnerLoop {
         runRepoSuite,
         executeFullmagBackendPython,
         fetchFullmagBuildIdentity,
+        runWithWarmupBudget,
         cleanupFullmagEphemeralDir,
         uploadArtifact,
         uploadFile,

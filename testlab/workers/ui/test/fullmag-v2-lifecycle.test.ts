@@ -25,6 +25,7 @@ import {
   buildPlaywrightConfigSource,
   NeutralMockUiTargetObserverAdapter,
   selectUiTargetObserverAdapter,
+  warmUpFrontendRoute,
 } from "../dist/index.js";
 
 function readRequestBody(req: http.IncomingMessage): Promise<string> {
@@ -1320,6 +1321,134 @@ test("Fix Round 1: FullmagV2UiTargetObserverAdapter ignores pre-existing Stage 0
     assert.equal(gpuLink.confirmedGpuModel, "NVIDIA RTX A6000");
     assert.equal(gpuLink.telemetrySummary?.vram_peak_bytes, 2048 * 1024 * 1024);
     assert.equal(gpuLink.telemetrySummary?.gpu_avg_util_pct, 91);
+  } finally {
+    srv.close();
+  }
+});
+
+test("warmUpFrontendRoute warms slow /workspace compiles with progress, falls back on 404, retries transient 503, and fails fast on 403", async () => {
+  let mode: "slow_workspace" | "fallback_home" | "transient_503" | "forbidden_403" = "slow_workspace";
+  let workspaceHits = 0;
+  let homeHits = 0;
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/workspace") {
+      workspaceHits += 1;
+      if (mode === "slow_workspace") {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "text/html" });
+          res.end("<html><body>Control Room Workspace</body></html>");
+        }, 70);
+        return;
+      }
+      if (mode === "fallback_home") {
+        res.writeHead(404).end("not found");
+        return;
+      }
+      if (mode === "transient_503") {
+        if (workspaceHits === 1) {
+          res.writeHead(503).end("booting");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" }).end("<html>ok</html>");
+        return;
+      }
+      if (mode === "forbidden_403") {
+        res.writeHead(403).end("forbidden");
+        return;
+      }
+    }
+    if (req.url === "/home") {
+      homeHits += 1;
+      res.writeHead(200, { "content-type": "text/html" }).end("<html>home</html>");
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+  try {
+    // 1. Slow /workspace compile invokes onProgress and completes cleanly
+    const progressCalls: Array<{ elapsedMs: number; route: string }> = [];
+    const slowRes = await warmUpFrontendRoute(baseUrl, {
+      timeoutMs: 2_000,
+      progressIntervalMs: 25,
+      onProgress: (elapsedMs, route) => progressCalls.push({ elapsedMs, route }),
+    });
+    assert.equal(slowRes.route, "/workspace");
+    assert.equal(slowRes.status, 200);
+    assert.equal(slowRes.attempts, 1);
+    assert.ok(progressCalls.length >= 1 && progressCalls[0]?.route === "/workspace");
+
+    // 2. 404 on /workspace falls back to /home
+    mode = "fallback_home";
+    workspaceHits = 0;
+    homeHits = 0;
+    const fallbackRes = await warmUpFrontendRoute(baseUrl, { timeoutMs: 2_000, progressIntervalMs: 0 });
+    assert.equal(fallbackRes.route, "/home");
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(workspaceHits, 1);
+    assert.equal(homeHits, 1);
+
+    // 3. Transient 503 retries and recovers
+    mode = "transient_503";
+    workspaceHits = 0;
+    const retryRes = await warmUpFrontendRoute(baseUrl, {
+      timeoutMs: 2_000,
+      retryDelayMs: 20,
+      progressIntervalMs: 0,
+    });
+    assert.equal(retryRes.route, "/workspace");
+    assert.equal(retryRes.status, 200);
+    assert.equal(workspaceHits, 2);
+
+    // 4. Non-retryable 403 fails immediately in 1 attempt
+    mode = "forbidden_403";
+    workspaceHits = 0;
+    await assert.rejects(
+      () => warmUpFrontendRoute(baseUrl, { timeoutMs: 2_000, retryDelayMs: 20, progressIntervalMs: 0 }),
+      /HTTP 403/,
+    );
+    assert.equal(workspaceHits, 1);
+
+    // 5. Invalid or credentialed URL fails immediately without retrying
+    const tBad = Date.now();
+    await assert.rejects(
+      () => warmUpFrontendRoute("http://user:pass@127.0.0.1:8080", { timeoutMs: 5_000, retryDelayMs: 200 }),
+      /poświadczeń/,
+    );
+    await assert.rejects(
+      () => warmUpFrontendRoute("ftp://127.0.0.1:8080", { timeoutMs: 5_000, retryDelayMs: 200 }),
+      /HTTP\(S\)/,
+    );
+    assert.ok(Date.now() - tBad < 500);
+
+    // 6. Slow trickling SSR response hits wall-clock TimeoutError / FRONTEND_WARMUP_TIMED_OUT
+    const slowSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.write("<html>");
+      const trickle = setInterval(() => {
+        if (!res.destroyed) res.write(" ");
+      }, 15);
+      res.once("close", () => clearInterval(trickle));
+    });
+    await new Promise<void>((resolve) => slowSrv.listen(0, "127.0.0.1", resolve));
+    const slowAddr = slowSrv.address();
+    const slowUrl = `http://127.0.0.1:${typeof slowAddr === "object" && slowAddr ? slowAddr.port : 0}`;
+    try {
+      await assert.rejects(
+        () => warmUpFrontendRoute(slowUrl, { timeoutMs: 90, retryDelayMs: 20, progressIntervalMs: 0 }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.name === "TimeoutError" &&
+          (err as { code?: unknown }).code === "FRONTEND_WARMUP_TIMED_OUT",
+      );
+    } finally {
+      slowSrv.closeAllConnections();
+      slowSrv.close();
+    }
   } finally {
     srv.close();
   }

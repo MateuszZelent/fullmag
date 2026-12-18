@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
+import { WorkerProtocolClient } from "@testlab/worker-common";
 import { WorkerRunnerLoop, type AttemptExecutionContext } from "../../common/src/runner.ts";
 
 const commit = "b".repeat(40);
@@ -25,6 +26,8 @@ async function run(t: TestContext, options: {
   backendOnly?: boolean;
   readFailures?: (number | "fetch")[];
   admissionFailures?: ("offline" | "proxy" | "lost" | "fetch")[];
+  warmupMs?: number;
+  repeatWarmup?: boolean;
 }) {
   t.mock.timers.enable({ apis: options.cancelDuringBuild ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   let polls = 0;
@@ -106,6 +109,16 @@ async function run(t: TestContext, options: {
         await ctx.provisionFullmagCheckout(checkout);
         result.afterBuild = true;
         if (options.repeat) await ctx.provisionFullmagCheckout(checkout);
+      }
+      if (options.warmupMs !== undefined && ctx.runWithWarmupBudget) {
+        await ctx.runWithWarmupBudget(async () => {
+          t.mock.timers.tick(options.warmupMs!);
+        });
+        if (options.repeatWarmup) {
+          await ctx.runWithWarmupBudget(async () => {
+            t.mock.timers.tick(options.warmupMs!);
+          });
+        }
       }
       result.starts++;
       t.mock.timers.tick(options.executeMs ?? 0);
@@ -368,4 +381,156 @@ test("an unpinned UI checkout does not retry pre-admission offline replies", asy
   const offline = await run(t, { mode: "ui", unpinned: true, timeoutSeconds: 240, admissionFailures: ["offline"] });
   assert.equal(offline.requests, 1);
   assert.equal(offline.verdict, "infra_error");
+});
+
+test("cold UI frontend warmup gets a bounded 6-minute window without consuming Stage 3 test timeout", async (t) => {
+  const ok = await run(t, {
+    mode: "ui",
+    timeoutSeconds: 120,
+    buildMs: 100,
+    warmupMs: 3 * minute,
+    executeMs: 120_000 - 1,
+  });
+  assert.equal(ok.verdict, "passed");
+  assert.equal(ok.starts, 1);
+});
+
+test("Stage 3 UI execution still times out at declared timeout_s after frontend warmup", async (t) => {
+  const stage3Over = await run(t, {
+    mode: "ui",
+    timeoutSeconds: 120,
+    buildMs: 100,
+    warmupMs: 3 * minute,
+    executeMs: 120_000,
+  });
+  assert.equal(stage3Over.verdict, "timed_out");
+  assert.equal(stage3Over.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("UI frontend warmup caps at 6 minutes", async (t) => {
+  const warmupOver = await run(t, {
+    mode: "ui",
+    timeoutSeconds: 120,
+    buildMs: 100,
+    warmupMs: 6 * minute,
+  });
+  assert.equal(warmupOver.verdict, "timed_out");
+  assert.equal(warmupOver.cause, "FRONTEND_WARMUP_TIMED_OUT");
+});
+
+test("UI frontend warmup budget cannot be claimed twice", async (t) => {
+  const repeated = await run(t, {
+    mode: "ui",
+    timeoutSeconds: 120,
+    buildMs: 100,
+    warmupMs: 3 * minute,
+    repeatWarmup: true,
+  });
+  assert.equal(repeated.verdict, "timed_out");
+  assert.equal(repeated.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("solver headless mode cannot claim the UI frontend warmup budget", async (t) => {
+  const solverNoWarmup = await run(t, {
+    mode: "solver_headless",
+    timeoutSeconds: 120,
+    buildMs: 100,
+    warmupMs: 3 * minute,
+  });
+  assert.equal(solverNoWarmup.verdict, "timed_out");
+  assert.equal(solverNoWarmup.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("WorkerProtocolClient enforces a bounded per-request timeout on hung fetch sockets", async (t) => {
+  t.mock.method(globalThis, "fetch", (_url: string, init?: RequestInit) => {
+    assert.ok(init?.signal, "requestJson must pass a bounded AbortSignal to fetch");
+    return new Promise<never>((_resolve, reject) => {
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const client = new WorkerProtocolClient({
+    baseUrl: "https://hub.invalid",
+    requestTimeoutMs: 40,
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () =>
+      client.appendLogs("att-hung", {
+        worker_id: "w-1",
+        lease_token: "tok",
+        lease_generation: 1,
+        lines: [{ stage_key: "execution", stream: "stdout", line: "hi", created_at: new Date().toISOString() }],
+      }),
+    /timed out after 40 ms/,
+  );
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+test("readManagedJob retries transient WorkerProtocolClient TimeoutError without failing a managed checkout", async (t) => {
+  let getCalls = 0;
+  t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url.endsWith("/provision")) {
+      return Promise.resolve(Response.json({ job: { job_id: "job-real", status: "pending" } }));
+    }
+    if (init?.method === "GET" && url.endsWith("/provision/job-real")) {
+      getCalls += 1;
+      if (getCalls === 1) {
+        return new Promise<never>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+        });
+      }
+      return Promise.resolve(
+        Response.json({
+          job: {
+            job_id: "job-real",
+            status: "ready",
+            result: { backend_api_url: "http://backend", target_url: "http://frontend" },
+          },
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({}));
+  });
+
+  let completedVerdict = "";
+  const client = Object.assign(
+    new WorkerProtocolClient({ baseUrl: "https://hub.invalid", requestTimeoutMs: 30 }),
+    {
+      claimNext: async () => ({
+        attempt_id: "att-real-timeout",
+        mode: "ui" as const,
+        timeout_s: 120,
+        execution_adapter: "playwright_ui",
+        requested_solver_spec: null,
+        requested_commit_sha: commit,
+        target_checkout: "master",
+        environment: { capabilities: ["fullmag-checkout-provision"] },
+      }),
+      heartbeat: async () => ({ cancel_requested: false }),
+      fetchPackage: async () => ({ files: {} }),
+      postEvents: async () => [],
+      appendLogs: async () => [],
+      completeAttempt: async (_id: string, body: { verdict?: string }) => {
+        completedVerdict = body.verdict ?? "";
+        return {} as never;
+      },
+    },
+  );
+
+  const loop = new WorkerRunnerLoop({
+    client: client as never,
+    workerId: "w-real",
+    workerType: "runner-ui",
+    capabilities: [],
+    supportedModes: ["ui"],
+    logger: () => {},
+    executor: async (ctx) => {
+      const target = await ctx.provisionFullmagCheckout({ checkoutId: "master", needsFrontend: true });
+      assert.equal(target.targetUrl, "http://frontend");
+      return { status: "completed", verdict: "passed" };
+    },
+  });
+  assert.equal(await loop.runOnce(), true);
+  assert.equal(getCalls, 2);
+  assert.equal(completedVerdict, "passed");
 });

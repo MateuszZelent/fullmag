@@ -646,7 +646,7 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
       stateFile: path.join(tmpDir, "network-attachments.json"),
       dockerExec: async (args: string[]) => {
         if (args[0] === "network" && args[1] === "connect") {
-          attachedPairs.push(`${args[3]}@${args[2]}`);
+          attachedPairs.push(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "disconnect") {
           detachedPairs.push(`${args[args.length - 1]}@${args[args.length - 2]}`);
         }
@@ -1217,7 +1217,7 @@ test("Regression: closing a Mode B UI recorder session while build_up is 'claime
       stateFile: path.join(tmpDir, "network-attachments.json"),
       dockerExec: async (args: string[]) => {
         if (args[0] === "network" && args[1] === "connect") {
-          attachedPairs.push(`${args[3]}@${args[2]}`);
+          attachedPairs.push(`${args[args.length - 1]}@${args[args.length - 2]}`);
         } else if (args[0] === "network" && args[1] === "disconnect") {
           detachedPairs.push(`${args[args.length - 1]}@${args[args.length - 2]}`);
         }
