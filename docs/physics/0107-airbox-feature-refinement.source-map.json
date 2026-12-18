@@ -377,7 +377,7 @@
     },
     {
       "id": "script-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_geometry.py",
       "symbol": "_universe_feature_refinement_kwargs",
       "responsibility": "Exports the controls as study.universe.mesh keywords.",
       "evidence_status": "contract-test"

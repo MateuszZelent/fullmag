@@ -377,7 +377,7 @@ Rust side `UniverseStateWire` validates the authored state and
 | Eq. eq-air-gap-count | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_resolve_narrow_region_count` | FEM | same | contract test |
 | Curvature sampling | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_sample_surface_curvature_radius` | FEM CPU | same | interpreted Gmsh regression |
 | Unsupported routes | `packages/fullmag-py/src/fullmag/meshing/_airbox_feature_fields.py` | `require_no_airbox_feature_refinement` | FEM | same | contract test |
-| Script export | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_universe_feature_refinement_kwargs` | FEM | same | contract test |
+| Script export | `packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_geometry.py` | `_universe_feature_refinement_kwargs` | FEM | same | contract test |
 | Realized refinement | `packages/fullmag-py/tests/test_airbox_feature_refinement.py` | `class GmshRealizationTests` | FEM CPU | itself | interpreted Gmsh regression |
 | Authored state | `crates/fullmag-authoring/src/universe_state.rs` | `UniverseStateWire` | FEM | unit tests in the same file | written; production code checked by `cargo check` |
 | Canonical policy | `crates/fullmag-ir/src/mesh_policy.rs` | `FemAirboxMeshPolicyIR` | FEM | `crates/fullmag-ir/tests/physics_object_ir.rs` | written; production code checked by `cargo check` |
