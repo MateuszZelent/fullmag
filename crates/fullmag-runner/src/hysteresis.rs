@@ -220,6 +220,10 @@ pub struct HysteresisMetrics {
     pub convergence_quality_summary: HysteresisConvergenceQualitySummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub electrical_metrics: Option<HysteresisElectricalMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_field_mT: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_field_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +315,12 @@ pub struct HysteresisSettleTraceEntry {
     pub protocol_role: Option<String>,
     pub field_value_mT: f64,
     pub step_index: usize,
+    /// Local solver step at the end of this attempt, before sweep renumbering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_steps: Option<u64>,
+    /// Includes backend setup. Excludes the subsequent point snapshot write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_wall_time_ns: Option<u64>,
     pub algorithm_id: String,
     pub method: String,
     pub status: String,
@@ -510,8 +520,41 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
 ) -> Result<RunResult, RunError> {
+    run_planned_hysteresis_with_live_cadence(
+        problem,
+        plan,
+        fem_mesh_identity,
+        until_seconds,
+        output_dir,
+        &crate::LiveFieldCadence::every_n_steps(field_every_n),
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        stage_id,
+        on_step,
+    )
+}
+
+/// As `run_planned_hysteresis_with_live_preview`, but keeps the wall-clock
+/// gate of the caller's cadence for every settle step of every point.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_planned_hysteresis_with_live_cadence(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    fem_mesh_identity: Option<&crate::types::StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    field_cadence: &crate::LiveFieldCadence,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    stage_id: Option<&str>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+) -> Result<RunResult, RunError> {
     crate::validate_execution_plan_mechanics_support(plan)?;
     let mut backend_session = HysteresisBackendSession::new();
+    backend_session.live_field_min_interval = field_cadence.min_interval();
+    let field_every_n = field_cadence.every_n();
     run_planned_hysteresis_with_live_preview_and_session(
         problem,
         plan,
@@ -780,6 +823,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let mut preparation_field_mT =
         hysteresis_preparation_field_mT(initial_protocol, saturation.as_ref(), &sweep_values_mT);
     let averaging = hysteresis_averaging_context(&plan.backend_plan);
+    let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
 
     if matches!(
         initial_protocol.as_str(),
@@ -829,11 +873,11 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             &fem_mesh_generation_id,
             problem,
             &current_m,
-            [
-                preparation_field_Apm * u_H[0],
-                preparation_field_Apm * u_H[1],
-                preparation_field_Apm * u_H[2],
-            ],
+            hysteresis_applied_field(
+                preparation_field_Apm,
+                u_H,
+                resolved_bias.bias_h_apm,
+            ),
             Some(HysteresisProgressContext {
                 point_idx: None,
                 field_m_t: preparation_field_mT,
@@ -894,7 +938,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     if !stop_after_saturation_probe {
         for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
             let H_Apm = field_mT_to_h_apm(H_mT);
-            let H_ext = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
+            let H_ext = hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm);
             let field_vector_A_per_m = H_ext;
             let planned_entry = sweep_plan.get(point_idx);
             let index_metadata = planned_entry
@@ -977,7 +1021,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     field_every_n,
                     display_selection,
                     interrupt_requested,
-                    initial_snapshot,
+                    initial_snapshot && point_idx == 0,
                     on_step,
                     &mut performance,
                     backend_session,
@@ -1166,6 +1210,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 dc_bias_current,
                 resolved_circuit_id.as_deref(),
             );
+            attach_hysteresis_bias_provenance(&mut partial_metrics, resolved_bias);
             write_hysteresis_progress_artifacts(
                 output_dir,
                 &hysteresis_points,
@@ -1175,10 +1220,16 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 stage_id,
             )?;
 
+            let published_step = steps_stats
+                .last()
+                .map(|step| step.step)
+                .unwrap_or(global_step_count);
             (*on_step)(StepUpdate {
                 coupled_checkpoint: None,
                 stats: StepStats {
-                    step: global_step_count,
+                    step: published_step,
+                    magnetization_source_step: Some(published_step),
+                    magnetization_source_revision: Some(published_step),
                     mx: m_avg[0],
                     my: m_avg[1],
                     mz: m_avg[2],
@@ -1187,7 +1238,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 },
                 grid: hysteresis_magnetization_grid(plan, &current_m),
                 fem_mesh_generation_id: fem_mesh_generation_id.clone(),
-                magnetization: if settled_on_persistent_mtj && field_every_n == u64::MAX {
+                magnetization: if field_every_n == u64::MAX {
                     None
                 } else {
                     Some(current_m.iter().flat_map(|v| v.iter().copied()).collect())
@@ -1228,6 +1279,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         dc_bias_current,
         resolved_circuit_id.as_deref(),
     );
+    attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
 
     annotate_hysteresis_points_for_artifact(&mut hysteresis_points, stage_id);
     if let Some(states) = major_point_states.as_mut() {
@@ -1350,6 +1402,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     dc_bias_current,
                     resolved_circuit_id.as_deref(),
                 );
+                attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
                 write_hysteresis_json_artifact(output_dir, "hysteresis_metrics.json", &metrics)?;
             }
             append_stage_steps(&mut steps_stats, &mut global_step_count, adaptive_run.steps);
@@ -2250,7 +2303,14 @@ fn append_stage_steps(
     steps: Vec<StepStats>,
 ) {
     for mut step in steps {
-        step.step = *global_step_count;
+        let global_step = *global_step_count;
+        step.step = global_step;
+        if step.magnetization_source_step.is_some() {
+            step.magnetization_source_step = Some(global_step);
+        }
+        if step.magnetization_source_revision.is_some() {
+            step.magnetization_source_revision = Some(global_step);
+        }
         target.push(step);
         *global_step_count += 1;
     }
@@ -2286,12 +2346,13 @@ fn run_hysteresis_saturation_probe(
         .enumerate()
     {
         let H_Apm = field_mT_to_h_apm(field_value_mT);
+        let resolved_bias = resolve_hysteresis_bias(problem, backend_plan);
         let solve_res = run_settle_at_field_with_session(
             backend_plan,
             fem_mesh_generation_id,
             problem,
             &current_m,
-            [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]],
+            hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm),
             Some(HysteresisProgressContext {
                 point_idx: None,
                 field_m_t: field_value_mT,
@@ -3432,6 +3493,7 @@ fn run_settle_at_field_with_session_and_vortex(
                 }
                 SettleStepIR::Minimize { .. } => pipeline_common_alpha,
             };
+            let solve_start = std::time::Instant::now();
             let mut executed_run = execute_settle_step_at_field(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -3454,6 +3516,7 @@ fn run_settle_at_field_with_session_and_vortex(
                 backend_session,
                 terminal_vortex,
             )?;
+            let solve_wall_time_ns = solve_start.elapsed().as_nanos() as u64;
             if executed_run
                 .result
                 .steps
@@ -3473,7 +3536,7 @@ fn run_settle_at_field_with_session_and_vortex(
             merge_hysteresis_execution_provenance(&mut final_provenance, &executed_run.provenance);
             let settle_status = settle_status_for_step(&step, &executed_run.result);
             if let Some(progress) = hysteresis_progress.as_ref() {
-                trace.push(settle_trace_entry(
+                let mut entry = settle_trace_entry(
                     progress.point_idx,
                     Some(progress.point_role),
                     progress.field_m_t,
@@ -3485,7 +3548,9 @@ fn run_settle_at_field_with_session_and_vortex(
                     Some(resolved_timestep),
                     executed_run.result.completion.as_ref(),
                     executed_run.result.steps.last(),
-                ));
+                );
+                entry.solve_wall_time_ns = Some(solve_wall_time_ns);
+                trace.push(entry);
             }
             if settle_status != "non_converged"
                 || settle_step_on_non_convergence(&step) != "retry_with_smaller_dt"
@@ -3747,6 +3812,10 @@ struct HysteresisBackendSessionStats {
     fdm_cuda_reuse_count: usize,
     fdm_cuda_magnetization_upload_count: usize,
     fdm_cuda_magnetization_upload_skipped_count: usize,
+    fdm_multilayer_cuda_create_count: usize,
+    fdm_multilayer_cuda_reuse_count: usize,
+    fdm_multilayer_cuda_magnetization_upload_count: usize,
+    fdm_multilayer_cuda_magnetization_upload_skipped_count: usize,
     fem_native_create_count: usize,
     fem_native_reuse_count: usize,
     fem_native_magnetization_upload_count: usize,
@@ -3756,15 +3825,24 @@ struct HysteresisBackendSessionStats {
 struct HysteresisBackendSession {
     #[cfg(feature = "cuda")]
     fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession,
+    #[cfg(feature = "cuda")]
+    fdm_multilayer_cuda: crate::fdm::gpu::cuda::multilayer::PersistentCudaMultilayerSession,
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     fem_native: crate::native_fem::PersistentNativeFemSession,
+    /// Wall-clock gate of the caller's live cadence. Every settle step keeps
+    /// it, so a fast minimizer does not copy the full field on each iteration.
+    live_field_min_interval: std::time::Duration,
 }
 
 impl HysteresisBackendSession {
     fn new() -> Self {
         Self {
+            live_field_min_interval: std::time::Duration::ZERO,
             #[cfg(feature = "cuda")]
             fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession::new(),
+            #[cfg(feature = "cuda")]
+            fdm_multilayer_cuda:
+                crate::fdm::gpu::cuda::multilayer::PersistentCudaMultilayerSession::new(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             fem_native: crate::native_fem::PersistentNativeFemSession::new(),
         }
@@ -3772,7 +3850,10 @@ impl HysteresisBackendSession {
 
     fn clear_fdm(&mut self) {
         #[cfg(feature = "cuda")]
-        self.fdm_cuda.clear();
+        {
+            self.fdm_cuda.clear();
+            self.fdm_multilayer_cuda.clear();
+        }
     }
 
     fn clear_fem(&mut self) {
@@ -3791,6 +3872,12 @@ impl HysteresisBackendSession {
             stats.fdm_cuda_magnetization_upload_count = fdm.magnetization_upload_count;
             stats.fdm_cuda_magnetization_upload_skipped_count =
                 fdm.magnetization_upload_skipped_count;
+            let ml = self.fdm_multilayer_cuda.stats();
+            stats.fdm_multilayer_cuda_create_count = ml.create_count;
+            stats.fdm_multilayer_cuda_reuse_count = ml.reuse_count;
+            stats.fdm_multilayer_cuda_magnetization_upload_count = ml.magnetization_upload_count;
+            stats.fdm_multilayer_cuda_magnetization_upload_skipped_count =
+                ml.magnetization_upload_skipped_count;
         }
         #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
         {
@@ -3827,10 +3914,14 @@ fn execute_settle_step_at_field(
     terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     performance.begin_hysteresis_segment();
-    let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);
+    let _ = display_selection;
     match backend_plan {
         BackendPlanIR::Fdm(fdm) => {
             let mut mutated_fdm = fdm.clone();
+            if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
+                mutated_fdm.material.damping = alpha;
+                mutated_fdm.material.alpha_field = None;
+            }
             mutated_fdm.initial_magnetization = initial_magnetization.to_vec();
             mutated_fdm.external_field = Some(H_ext);
             mutated_fdm.relaxation = Some(control);
@@ -3850,20 +3941,28 @@ fn execute_settle_step_at_field(
             let grid = [fdm.grid.cells[0], fdm.grid.cells[1], fdm.grid.cells[2]];
             let live = LiveStepConsumer {
                 grid,
-                field_cadence: crate::LiveFieldCadence::every_n_steps(field_every_n),
+                field_cadence: crate::LiveFieldCadence::new(
+                    field_every_n,
+                    backend_session.live_field_min_interval,
+                )
+                .without_full_catalog(),
                 initial_snapshot,
-                display_selection: live_display_selection,
+                display_selection: None,
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
             let requested_device =
                 crate::solver_runtime::selection::requested_registry_device_for_fdm(problem);
+            let has_dynamic_field_drive = mutated_fdm
+                .field_drives
+                .iter()
+                .any(|drive| !matches!(drive.waveform, fullmag_ir::TimeDependenceIR::Constant));
             let mut executed = match resolution.engine {
                 #[cfg(feature = "cuda")]
                 dispatch::FdmEngine::CudaFdm
                     if mutated_fdm.spin_transport_plans.is_empty()
                         && mutated_fdm.fdm_gpu_charge_transports.is_empty()
-                        && mutated_fdm.field_drives.is_empty() =>
+                        && !has_dynamic_field_drive =>
                 {
                     if let Some(vt) = terminal_vortex {
                         backend_session.fdm_cuda.execute_cuda_fdm_with_terminal_vortex(
@@ -3960,9 +4059,13 @@ fn execute_settle_step_at_field(
             let grid = [mutated_fem.initial_magnetization.len() as u32, 1, 1];
             let live = LiveStepConsumer {
                 grid,
-                field_cadence: crate::LiveFieldCadence::every_n_steps(field_every_n),
+                field_cadence: crate::LiveFieldCadence::new(
+                    field_every_n,
+                    backend_session.live_field_min_interval,
+                )
+                .without_full_catalog(),
                 initial_snapshot,
-                display_selection: live_display_selection,
+                display_selection: None,
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
@@ -4074,16 +4177,10 @@ fn execute_settle_step_at_field(
                     ),
                 });
             }
-            if let Some((_, _, _, step_ir)) = hysteresis_progress {
-                let alpha_override = match step_ir {
-                    SettleStepIR::Relax { alpha, .. } => Some(*alpha),
-                    SettleStepIR::DynamicsSettle { damping, .. } => Some(*damping),
-                    SettleStepIR::Minimize { .. } => None,
-                };
-                if let Some(alpha) = alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
-                    for layer in &mut mutated_ml.layers {
-                        layer.material.damping = alpha;
-                    }
+            if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
+                for layer in &mut mutated_ml.layers {
+                    layer.material.damping = alpha;
+                    layer.material.alpha_field = None;
                 }
             }
             if let Some(ref mut circ) = mutated_ml.mtj_circuit {
@@ -4108,7 +4205,8 @@ fn execute_settle_step_at_field(
                 mutated_ml.fixed_timestep = Some(dt);
             }
             let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
-            backend_session.clear_fdm();
+            #[cfg(feature = "cuda")]
+            backend_session.fdm_cuda.clear();
             let mut live_on_step = |update: StepUpdate| {
                 performance.observe_hysteresis_numeric(&update);
                 let update = annotate_hysteresis_live_update(update, hysteresis_progress);
@@ -4125,19 +4223,34 @@ fn execute_settle_step_at_field(
             } else {
                 &[]
             };
-            let mut executed = dispatch::execute_fdm_multilayer(
-                resolution.engine,
-                &mutated_ml,
-                until_seconds,
-                multilayer_outputs,
-                Some((
-                    &grid,
-                    crate::LiveFieldCadence::every_n_steps(field_every_n),
-                    None,
-                    &mut live_on_step,
-                )),
-                None,
-            )?;
+            let live_cadence = crate::LiveFieldCadence::new(
+                field_every_n,
+                backend_session.live_field_min_interval,
+            )
+            .without_full_catalog();
+            let mut executed = match resolution.engine {
+                #[cfg(feature = "cuda")]
+                dispatch::FdmEngine::CudaFdm => backend_session
+                    .fdm_multilayer_cuda
+                    .execute_cuda_fdm_multilayer(
+                        &mutated_ml,
+                        until_seconds,
+                        multilayer_outputs,
+                        Some((&grid, live_cadence, None, &mut live_on_step)),
+                        None,
+                    )?,
+                engine => {
+                    backend_session.clear_fdm();
+                    dispatch::execute_fdm_multilayer(
+                        engine,
+                        &mutated_ml,
+                        until_seconds,
+                        multilayer_outputs,
+                        Some((&grid, live_cadence, None, &mut live_on_step)),
+                        None,
+                    )?
+                }
+            };
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             Ok(executed)
         }
@@ -4189,6 +4302,15 @@ fn annotate_hysteresis_live_update(
     let Some((point_idx, H_mT, settle_idx, step)) = hysteresis_progress else {
         return update;
     };
+    // Inner settle solvers emit their own local terminal flags and local-step
+    // derived field catalogs (`eden_total`, `H_demag`, etc.). Those belong to
+    // the sub-solve, not the outer hysteresis stage timeline: forwarding them
+    // prematurely marks the stage finished and leaves orphaned derived fields
+    // whose local `source_step` does not match the outer stage scalar timeline.
+    update.finished = false;
+    update.terminal_field_snapshot = false;
+    update.preview_field = None;
+    update.cached_preview_fields = None;
     update.hysteresis_field_m_t.get_or_insert(H_mT);
     if let Some(point_idx) = point_idx {
         update
@@ -4533,6 +4655,8 @@ fn settle_trace_entry(
         protocol_role: protocol_role.map(str::to_string),
         field_value_mT,
         step_index,
+        solver_steps: stats.map(|stats| stats.step),
+        solve_wall_time_ns: None,
         algorithm_id: format!(
             "settle_step_{:03}_{}",
             step_index,
@@ -4670,9 +4794,16 @@ fn hysteresis_progress_update(
     magnetization: Option<&[[f64; 3]]>,
     stats: Option<&StepStats>,
 ) -> StepUpdate {
+    let mut stats = stats.cloned().unwrap_or_default();
+    if stats.magnetization_source_step.is_some() {
+        stats.magnetization_source_step = Some(stats.step);
+    }
+    if stats.magnetization_source_revision.is_some() {
+        stats.magnetization_source_revision = Some(stats.step);
+    }
     StepUpdate {
         coupled_checkpoint: None,
-        stats: stats.cloned().unwrap_or_default(),
+        stats,
         grid: hysteresis_progress_grid(backend_plan, magnetization),
         fem_mesh_generation_id: fem_mesh_generation_id.clone(),
         magnetization: magnetization
@@ -5147,6 +5278,66 @@ fn fem_prism6_nodal_volumes(nodes: &[[f64; 3]], elem_nodes: &[u32]) -> Option<[f
     Some(lumped)
 }
 
+fn fem_hex8_nodal_volumes(nodes: &[[f64; 3]], elem_nodes: &[u32]) -> Option<[f64; 8]> {
+    if elem_nodes.len() != 8 {
+        return None;
+    }
+    let mut coords = [[0.0_f64; 3]; 8];
+    for i in 0..8 {
+        coords[i] = *nodes.get(elem_nodes[i] as usize)?;
+    }
+    // 2x2x2 Gauss-Legendre rule on [-1, 1]^3 with canonical Hex8 vertex ordering:
+    // 0:(-,-,-), 1:(+,-,-), 2:(+,+,-), 3:(-,+,-),
+    // 4:(-,-,+), 5:(+,-,+), 6:(+,+,+), 7:(-,+,+).
+    const G: f64 = 0.577_350_269_189_625_7; // 1 / sqrt(3)
+    const GP: [f64; 2] = [-G, G];
+    const SIGNS: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+
+    let mut lumped = [0.0_f64; 8];
+    for &xi in &GP {
+        for &eta in &GP {
+            for &zeta in &GP {
+                let mut phi = [0.0_f64; 8];
+                let mut jac = [[0.0_f64; 3]; 3];
+                for k in 0..8 {
+                    let [sx, sy, sz] = SIGNS[k];
+                    let fx = 1.0 + sx * xi;
+                    let fy = 1.0 + sy * eta;
+                    let fz = 1.0 + sz * zeta;
+                    phi[k] = 0.125 * fx * fy * fz;
+                    let dphi = [
+                        0.125 * sx * fy * fz,
+                        0.125 * fx * sy * fz,
+                        0.125 * fx * fy * sz,
+                    ];
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            jac[row][col] += coords[k][row] * dphi[col];
+                        }
+                    }
+                }
+                let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+                    - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+                    + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+                let dvol = det.abs();
+                for k in 0..8 {
+                    lumped[k] += dvol * phi[k];
+                }
+            }
+        }
+    }
+    Some(lumped)
+}
+
 fn fem_accumulate_cell_nodal_moment_weights(
     nodes: &[[f64; 3]],
     cell_type: fullmag_ir::FemCellTypeIR,
@@ -5201,7 +5392,15 @@ fn fem_accumulate_cell_nodal_moment_weights(
             }
             Some(())
         }
-        fullmag_ir::FemCellTypeIR::Hex8 => None,
+        fullmag_ir::FemCellTypeIR::Hex8 => {
+            let lumped = fem_hex8_nodal_volumes(nodes, elem_nodes)?;
+            for (&nid, &vol_i) in elem_nodes.iter().zip(lumped.iter()) {
+                if vol_i > 0.0 && vol_i.is_finite() {
+                    *weights.get_mut(nid as usize)? += ms * vol_i;
+                }
+            }
+            Some(())
+        }
     }
 }
 
@@ -6150,6 +6349,69 @@ fn field_mT_to_h_apm(field_mT: f64) -> f64 {
     field_mT * 1.0e-3 / MU0_H_PER_M
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ResolvedHysteresisBias {
+    bias_h_apm: Option<[f64; 3]>,
+    bias_field_mT: Option<[f64; 3]>,
+    source: Option<&'static str>,
+}
+
+/// Resolve the constant bias field H_bias (A/m) for a Hysteresis stage.
+///
+/// Resolve the constant bias field for a hysteresis stage.
+///
+/// Precedence (docs/physics/0930-hysteresis-sweep-semantics.md, section 2.1):
+/// 1. Any uniform `b_ext` / `EnergyTermIR::Zeeman` authored earlier in the
+///    script applies to non-hysteresis stages before/after the sweep and is
+///    intentionally ignored during the hysteresis sweep itself, where each
+///    point defines its own swept field `h_i u_H`.
+/// 2. A constant bias offset `H_bias` is added if and only if the hysteresis
+///    stage explicitly specifies `bias_field_mT`.
+fn resolve_hysteresis_bias(
+    problem: &ProblemIR,
+    _backend_plan: &BackendPlanIR,
+) -> ResolvedHysteresisBias {
+    if let StudyIR::Hysteresis {
+        bias_field_mT: Some(bias_mT),
+        ..
+    } = &problem.study
+    {
+        if bias_mT.iter().all(|c| *c == 0.0) {
+            return ResolvedHysteresisBias {
+                bias_h_apm: None,
+                bias_field_mT: Some([0.0, 0.0, 0.0]),
+                source: Some("explicit_bias_field_mT"),
+            };
+        }
+        return ResolvedHysteresisBias {
+            bias_h_apm: Some(bias_mT.map(field_mT_to_h_apm)),
+            bias_field_mT: Some(*bias_mT),
+            source: Some("explicit_bias_field_mT"),
+        };
+    }
+
+    ResolvedHysteresisBias::default()
+}
+
+fn attach_hysteresis_bias_provenance(
+    metrics: &mut HysteresisMetrics,
+    resolved_bias: ResolvedHysteresisBias,
+) {
+    metrics.bias_field_mT = resolved_bias.bias_field_mT;
+    metrics.bias_field_source = resolved_bias.source.map(str::to_string);
+}
+
+/// Applied field of one sweep point: H_i = H_bias + h_i u_H
+/// (docs/physics/0930-hysteresis-sweep-semantics.md, section 2.1).
+/// Without a bias the result is exactly h_i u_H, as before the bias existed.
+fn hysteresis_applied_field(h_apm: f64, u_H: [f64; 3], bias_h_apm: Option<[f64; 3]>) -> [f64; 3] {
+    let swept = [h_apm * u_H[0], h_apm * u_H[1], h_apm * u_H[2]];
+    match bias_h_apm {
+        Some(bias) => [bias[0] + swept[0], bias[1] + swept[1], bias[2] + swept[2]],
+        None => swept,
+    }
+}
+
 fn materialize_settle_steps(pipeline: Option<&SettlePipelineIR>) -> Vec<PlannedSettleStep> {
     match pipeline {
         Some(SettlePipelineIR::Sequence { steps }) => steps
@@ -6507,6 +6769,7 @@ fn run_hysteresis_angular_family_variant(
         .unwrap_or(active_measurement_axis);
     let u_meas = hysteresis_measurement_axis(measurement_axis, u_H, plan)?;
     let averaging = hysteresis_averaging_context(&plan.backend_plan);
+    let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
     let mut current_m = initial_m.to_vec();
     let mut points = Vec::new();
     let mut settle_trace = Vec::new();
@@ -6517,7 +6780,8 @@ fn run_hysteresis_angular_family_variant(
 
     for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
         let H_Apm = field_mT_to_h_apm(H_mT);
-        let field_vector_A_per_m = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
+        let field_vector_A_per_m =
+            hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm);
         let point_run = run_settle_at_field_with_session(
             &plan.backend_plan,
             fem_mesh_generation_id,
@@ -6668,13 +6932,14 @@ fn run_hysteresis_angular_family_variant(
         });
     }
 
-    let metrics = calculate_metrics_with_weighting(
+    let mut metrics = calculate_metrics_with_weighting(
         &points,
         "angular_family_variant",
         None,
         None,
         &averaging.weighting,
     );
+    attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
     annotate_hysteresis_points_for_artifact(&mut points, stage_id);
     write_hysteresis_progress_artifacts(
         &variant_dir,
@@ -6825,7 +7090,9 @@ fn run_hysteresis_adaptive_refinement(
             let point_id = next_point_id;
             next_point_id += 1;
             let field_Apm = field_mT_to_h_apm(candidate.field_value_mT);
-            let field_vector_A_per_m = [field_Apm * u_H[0], field_Apm * u_H[1], field_Apm * u_H[2]];
+            let resolved_bias = resolve_hysteresis_bias(problem, backend_plan);
+            let field_vector_A_per_m =
+                hysteresis_applied_field(field_Apm, u_H, resolved_bias.bias_h_apm);
             let solve_res = run_settle_at_field_with_session(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -7030,11 +7297,9 @@ fn run_hysteresis_minor_loops(
         let loop_id = format!("minor_loop_{:03}", idx + 1);
         let reversal_field_mT = configured.reversal_mT;
         let reversal_field_Apm = field_mT_to_h_apm(reversal_field_mT);
-        let reversal_field_vector_A_per_m = [
-            reversal_field_Apm * u_H[0],
-            reversal_field_Apm * u_H[1],
-            reversal_field_Apm * u_H[2],
-        ];
+        let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
+        let reversal_field_vector_A_per_m =
+            hysteresis_applied_field(reversal_field_Apm, u_H, resolved_bias.bias_h_apm);
         let (reversal_magnetization, reversal_point, mut settle_trace) =
             if same_field_value(parent.point.field_value_mT, reversal_field_mT) {
                 let mut point = parent.point.clone();
@@ -7193,11 +7458,8 @@ fn run_hysteresis_minor_loops(
             let point_id = target_index + 1;
             let is_return_point = target_index + 1 == target_fields_mT.len();
             let target_field_Apm = field_mT_to_h_apm(target_field_mT);
-            let field_vector_A_per_m = [
-                target_field_Apm * u_H[0],
-                target_field_Apm * u_H[1],
-                target_field_Apm * u_H[2],
-            ];
+            let field_vector_A_per_m =
+                hysteresis_applied_field(target_field_Apm, u_H, resolved_bias.bias_h_apm);
             let solve_res = run_settle_at_field_with_session(
                 &plan.backend_plan,
                 fem_mesh_generation_id,
@@ -7696,6 +7958,8 @@ fn calculate_metrics_with_weighting(
         warnings,
         convergence_quality_summary,
         electrical_metrics: None,
+        bias_field_mT: None,
+        bias_field_source: None,
     }
 }
 
@@ -8280,6 +8544,8 @@ mod tests {
             per_layer_magnetization: false,
             dc_bias_current: 0.0,
             circuit_id: None,
+            bias_field_mT: None,
+            dynamics: None,
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -8733,6 +8999,73 @@ mod tests {
         assert_eq!(saturation.hysteresis_field_m_t, Some(300.0));
         assert_eq!(saturation.hysteresis_point_index, None);
         assert_eq!(saturation.hysteresis_settle_step_index, Some(0));
+
+        let inner_terminal = StepUpdate {
+            coupled_checkpoint: None,
+            stats: StepStats {
+                step: 200,
+                ..StepStats::default()
+            },
+            grid: [4, 1, 1],
+            fem_mesh_generation_id: None,
+            magnetization: Some(vec![1.0, 0.0, 0.0]),
+            preview_field: Some(crate::types::LivePreviewField {
+                config_revision: 0,
+                source_step: 200,
+                source_time_seconds: Some(2.0e-11),
+                source_revision: 200,
+                materialized_at_unix_ms: 0,
+                materialization_wall_time_ns: 0,
+                quantity: "eden_total".to_string(),
+                unit: "J/m^3".to_string(),
+                spatial_kind: "mesh".to_string(),
+                quantity_domain: "magnetic_only".to_string(),
+                preview_grid: [4, 1, 1],
+                original_grid: [4, 1, 1],
+                vector_field_values: vec![1.0],
+                x_chosen_size: 4,
+                y_chosen_size: 1,
+                applied_x_chosen_size: 4,
+                applied_y_chosen_size: 1,
+                applied_layer_stride: 1,
+                auto_downscaled: false,
+                auto_downscale_message: None,
+                active_mask: None,
+            }),
+            cached_preview_fields: Some(Vec::new()),
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: true,
+            finished: true,
+            magnetization_carrier: None,
+        };
+        let sanitized =
+            annotate_hysteresis_live_update(inner_terminal, Some((Some(0), 100.0, 1, &step)));
+        assert!(!sanitized.finished);
+        assert!(!sanitized.terminal_field_snapshot);
+        assert!(sanitized.preview_field.is_none());
+        assert!(sanitized.cached_preview_fields.is_none());
+
+        let mut target = Vec::new();
+        let mut global_step = 150u64;
+        append_stage_steps(
+            &mut target,
+            &mut global_step,
+            vec![StepStats {
+                step: 20,
+                magnetization_source_step: Some(20),
+                magnetization_source_revision: Some(20),
+                ..StepStats::default()
+            }],
+        );
+        assert_eq!(global_step, 151);
+        assert_eq!(target[0].step, 150);
+        assert_eq!(target[0].magnetization_source_step, Some(150));
+        assert_eq!(target[0].magnetization_source_revision, Some(150));
     }
 
     #[test]
@@ -9114,6 +9447,36 @@ mod tests {
 
         assert_eq!(metrics.loop_closure_summary.status, "closed");
         assert_eq!(metrics.metric_statuses["loop_area"].status, "available");
+    }
+
+    #[test]
+    fn fdm_settle_uses_step_damping_instead_of_material_damping() {
+        let run = |material_alpha: f64, step_alpha: f64| {
+            let mut problem = minimal_fdm_hysteresis_problem();
+            problem.materials[0].damping = material_alpha;
+            let StudyIR::Hysteresis {
+                settle_pipeline: Some(SettlePipelineIR::Sequence { steps }),
+                ..
+            } = &mut problem.study else {
+                panic!("expected a hysteresis sequence");
+            };
+            let SettleStepIR::Relax { alpha, timestep_s, .. } = &mut steps[0] else {
+                panic!("expected a relaxation step");
+            };
+            *alpha = step_alpha;
+            *timestep_s = Some(1.0e-12);
+            let dir = tempfile::tempdir().unwrap();
+            let result = crate::run_problem_with_callback(&problem, 0.0, dir.path(), 1, |_| {
+                StepAction::Continue
+            })
+            .unwrap();
+            assert_eq!(problem.materials[0].damping, material_alpha);
+            result.final_magnetization[0][2]
+        };
+        let reference = run(1.0, 1.0);
+        assert!(reference > 0.0);
+        assert_eq!(run(1.0e-4, 1.0), reference);
+        assert!(run(1.0, 0.01) < reference);
     }
 
     #[test]
@@ -10929,6 +11292,7 @@ mod tests {
             retry_max_attempts: None,
         };
         let stats = StepStats {
+            step: 200,
             max_torque_Apm: 7.0,
             e_total: -3.5,
             ..StepStats::default()
@@ -10961,6 +11325,8 @@ mod tests {
         assert_eq!(entry.protocol_role.as_deref(), Some("major"));
         assert_eq!(entry.field_value_mT, -25.0);
         assert_eq!(entry.step_index, 1);
+        assert_eq!(entry.solver_steps, Some(200));
+        assert_eq!(entry.solve_wall_time_ns, None);
         assert_eq!(entry.algorithm_id, "settle_step_001_minimize");
         assert_eq!(entry.method, "projected_gradient_bb");
         assert_eq!(entry.status, "non_converged");
@@ -12014,6 +12380,8 @@ mod tests {
             protocol_role: Some("major".to_string()),
             field_value_mT: 25.0,
             step_index: 0,
+            solver_steps: Some(12),
+            solve_wall_time_ns: Some(3456),
             algorithm_id: "relax:0".to_string(),
             method: "llg_overdamped".to_string(),
             status: "Completed".to_string(),
@@ -12069,7 +12437,12 @@ mod tests {
             "zarr_v2_json_fallback",
         );
         assert!(output_dir.join("hysteresis_metrics.json").exists());
-        assert!(output_dir.join("hysteresis_settle_trace.json").exists());
+        let trace: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output_dir.join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trace[0]["solver_steps"], 12);
+        assert_eq!(trace[0]["solve_wall_time_ns"], 3456);
 
         std::fs::remove_dir_all(output_dir)
             .expect("temporary artifact directory should be removed");
@@ -12665,13 +13038,18 @@ mod tests {
     }
 
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-    fn assert_fem_hysteresis_persistent_reuse_and_parity(device: &str) {
+    fn fem_hysteresis_runtime_lock() -> std::sync::MutexGuard<'static, ()> {
         // MFEM Device / HYPRE runtime configuration is process-global, so
         // serialize CPU and GPU native FEM hysteresis tests under parallel cargo test.
         static FEM_HYSTERESIS_RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _runtime_guard = FEM_HYSTERESIS_RUNTIME_LOCK
+        FEM_HYSTERESIS_RUNTIME_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    fn assert_fem_hysteresis_persistent_reuse_and_parity(device: &str) {
+        let _runtime_guard = fem_hysteresis_runtime_lock();
         let field_values = vec![150.0, 50.0, -50.0, -150.0];
         let pipeline = two_step_mixed_settle_pipeline();
         let problem = minimal_fem_hysteresis_problem(device, field_values.clone(), pipeline.clone());
@@ -13258,5 +13636,633 @@ mod tests {
         );
         assert_eq!(open_metrics.loop_closure_summary.status, "open");
         assert_eq!(open_metrics.loop_area, 0.0);
+    }
+
+    #[test]
+    fn hysteresis_ignores_prior_b_ext_unless_explicit_bias_field_mT_is_authored() {
+        // 1. Prior Zeeman b_ext is ignored during the hysteresis sweep: applied field is pure h_i u_H.
+        let mut ignored = minimal_fdm_hysteresis_problem();
+        ignored.energy_terms.push(fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.05, 0.0, 0.0],
+        });
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            direction,
+            orientation,
+            initial_protocol,
+            bias_field_mT,
+            ..
+        } = &mut ignored.study
+        {
+            *field_min_mT = None;
+            *field_max_mT = None;
+            *field_step_mT = None;
+            *field_values_mT = Some(vec![10.0, -10.0]);
+            *direction = Some([0.0, 1.0, 0.0]);
+            *orientation = None;
+            *initial_protocol = "as_authored".to_string();
+            *bias_field_mT = None;
+        }
+        let plan_ignored = fullmag_plan::plan(&ignored).expect("plan hysteresis with prior b_ext");
+        let out_ignored = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&ignored, &plan_ignored, 1.0e-12, out_ignored.path(), None)
+            .expect("run hysteresis ignoring prior b_ext");
+        let points_ignored: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_ignored.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_ignored: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_ignored.path().join("hysteresis_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_ignored.bias_field_mT, None);
+        assert_eq!(metrics_ignored.bias_field_source, None);
+        let fv0 = points_ignored[0]
+            .field_vector_A_per_m
+            .expect("field_vector_A_per_m recorded");
+        assert!(fv0[0].abs() < 1e-12);
+        assert!((fv0[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!(fv0[2].abs() < 1e-12);
+
+        // 2. Explicit bias_field_mT adds a constant global bias while still ignoring prior b_ext.
+        let mut explicit = ignored.clone();
+        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut explicit.study {
+            *bias_field_mT = Some([0.0, 0.0, 5.0]);
+        }
+        let plan_explicit = fullmag_plan::plan(&explicit).expect("plan explicit bias");
+        let out_explicit = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&explicit, &plan_explicit, 1.0e-12, out_explicit.path(), None)
+            .expect("run explicit bias hysteresis");
+        let points_explicit: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_explicit.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_explicit: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_explicit.path().join("hysteresis_metrics.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_explicit.bias_field_mT, Some([0.0, 0.0, 5.0]));
+        assert_eq!(
+            metrics_explicit.bias_field_source.as_deref(),
+            Some("explicit_bias_field_mT")
+        );
+        let fv_ex = points_explicit[0].field_vector_A_per_m.unwrap();
+        assert!(fv_ex[0].abs() < 1e-12);
+        assert!((fv_ex[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!((fv_ex[2] - field_mT_to_h_apm(5.0)).abs() < 1e-6);
+
+        // 3. Explicit zero bias_field_mT=[0,0,0] applies zero bias cleanly.
+        let mut zeroed = ignored.clone();
+        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut zeroed.study {
+            *bias_field_mT = Some([0.0, 0.0, 0.0]);
+        }
+        let plan_zeroed = fullmag_plan::plan(&zeroed).expect("plan zeroed bias");
+        let out_zeroed = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&zeroed, &plan_zeroed, 1.0e-12, out_zeroed.path(), None)
+            .expect("run zeroed bias hysteresis");
+        let points_zeroed: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_zeroed.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_zeroed: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_zeroed.path().join("hysteresis_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_zeroed.bias_field_mT, Some([0.0, 0.0, 0.0]));
+        assert_eq!(
+            metrics_zeroed.bias_field_source.as_deref(),
+            Some("explicit_bias_field_mT")
+        );
+        let fv_zero = points_zeroed[0].field_vector_A_per_m.unwrap();
+        assert!(fv_zero[0].abs() < 1e-12);
+        assert!((fv_zero[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!(fv_zero[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn hysteresis_inherits_study_dynamics_timestep_and_gamma() {
+        let mut problem = minimal_fdm_hysteresis_problem();
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            initial_protocol,
+            dynamics,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_min_mT = None;
+            *field_max_mT = None;
+            *field_step_mT = None;
+            *field_values_mT = Some(vec![10.0, -10.0]);
+            *initial_protocol = "as_authored".to_string();
+            *dynamics = Some(fullmag_ir::DynamicsIR::Llg {
+                gyromagnetic_ratio: 2.35e5,
+                integrator: "rk4".to_string(),
+                fixed_timestep: Some(2.5e-13),
+                adaptive_timestep: None,
+                field_refresh: None,
+                mechanics: None,
+            });
+            *settle_pipeline = Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1e-3,
+                    max_steps: 20,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            });
+        }
+        let plan = fullmag_plan::plan(&problem).expect("plan hysteresis with dynamics");
+        let BackendPlanIR::Fdm(ref fdm) = plan.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        assert_eq!(fdm.fixed_timestep, Some(2.5e-13));
+        assert_eq!(fdm.integrator, Some(fullmag_ir::IntegratorChoice::Rk4));
+        assert!((fdm.gyromagnetic_ratio - 2.35e5).abs() < 1e-9);
+
+        let out = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&problem, &plan, 1.0e-12, out.path(), None)
+            .expect("run hysteresis with dynamics");
+        let trace: Vec<HysteresisSettleTraceEntry> = serde_json::from_str(
+            &std::fs::read_to_string(out.path().join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!trace.is_empty());
+        assert_eq!(trace[0].resolved_timestep_s, Some(2.5e-13));
+    }
+
+    #[test]
+    fn hysteresis_fem_hex8_lumped_nodal_moment_weights_exact() {
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [2.0, 0.0, 4.0],
+            [2.0, 3.0, 4.0],
+            [0.0, 3.0, 4.0],
+        ];
+        let elem = [0u32, 1, 2, 3, 4, 5, 6, 7];
+        let mut weights = vec![0.0_f64; 8];
+        fem_accumulate_cell_nodal_moment_weights(
+            &nodes,
+            fullmag_ir::FemCellTypeIR::Hex8,
+            &elem,
+            100.0,
+            &mut weights,
+        )
+        .expect("Hex8 lumped weights must be supported");
+        let total: f64 = weights.iter().sum();
+        // Volume = 2 * 3 * 4 = 24, Ms = 100 -> total moment = 2400, 300 per node.
+        assert!((total - 2400.0).abs() < 1e-9, "got total={total}");
+        for w in weights {
+            assert!((w - 300.0).abs() < 1e-9, "got node weight={w}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fdm_hysteresis_multi_damping_pipeline_reuses_single_backend_with_parity() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            return;
+        }
+        let field_values = vec![100.0, 0.0, -100.0];
+        let pipeline = SettlePipelineIR::Sequence {
+            steps: vec![
+                SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1.0e-6,
+                    max_steps: 3,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "run_next_algorithm".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+                SettleStepIR::DynamicsSettle {
+                    method: "heun_dynamics_settle".to_string(),
+                    damping: 0.05,
+                    max_steps: 3,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+            ],
+        };
+        let mut problem = minimal_fdm_hysteresis_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "gpu", "precision": "double"}),
+        );
+        problem.geometry = fullmag_ir::GeometryIR {
+            entries: vec![fullmag_ir::GeometryEntryIR::Box {
+                name: "cell".to_string(),
+                size: [8.0e-9, 8.0e-9, 2.0e-9],
+            }],
+        };
+        problem.magnets[0].initial_magnetization =
+            Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [0.6, 0.2, 0.774_596_669_241_483_4],
+            });
+        problem.energy_terms = vec![
+            fullmag_ir::EnergyTermIR::Exchange,
+            fullmag_ir::EnergyTermIR::Demag {
+                realization: Default::default(),
+            },
+        ];
+        if let StudyIR::Hysteresis {
+            field_values_mT,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_values_mT = Some(field_values.clone());
+            *settle_pipeline = Some(pipeline.clone());
+        }
+
+        let plan = fullmag_plan::plan(&problem).expect("plan multi-damping CUDA FDM hysteresis");
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        let persistent_result = run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("multi-damping persistent CUDA FDM hysteresis should succeed");
+
+        let stats = session.stats();
+        assert_eq!(stats.fdm_cuda_create_count, 1);
+        assert_eq!(stats.fdm_cuda_reuse_count, 5);
+        assert_eq!(stats.fdm_cuda_magnetization_upload_count, 1);
+        assert_eq!(stats.fdm_cuda_magnetization_upload_skipped_count, 5);
+
+        let BackendPlanIR::Fdm(ref fdm_plan) = plan.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        let mut ref_m = fdm_plan.initial_magnetization.clone();
+        for (idx, field_mT) in field_values.iter().copied().enumerate() {
+            let mut ref_perf = crate::run_performance_integration::PerformanceSession::disabled();
+            let mut ref_on_step = |_| StepAction::Continue;
+            let ref_run = run_settle_at_field(
+                &plan.backend_plan,
+                &None,
+                &problem,
+                &ref_m,
+                [0.0, 0.0, field_mT_to_h_apm(field_mT)],
+                Some(HysteresisProgressContext {
+                    point_idx: Some(idx),
+                    field_m_t: field_mT,
+                    point_role: "major",
+                    branch_id: None,
+                }),
+                Some(&pipeline),
+                0.0,
+                u64::MAX,
+                &display,
+                None,
+                false,
+                &mut ref_on_step,
+                &mut ref_perf,
+            )
+            .expect("fresh multi-damping reference settle should succeed");
+            ref_m = ref_run.executed_run.result.final_magnetization;
+        }
+        assert!(
+            max_vec3_diff(&persistent_result.final_magnetization, &ref_m) < 1.0e-11,
+            "multi-damping persistent CUDA FDM must match fresh trajectory"
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fdm_multilayer_hysteresis_reuses_persistent_backend_with_exact_parity() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            return;
+        }
+        let field_values = vec![120.0, 0.0, -120.0];
+        let pipeline = two_step_mixed_settle_pipeline();
+        let mut problem = minimal_fdm_hysteresis_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "gpu", "precision": "double"}),
+        );
+        problem.geometry = fullmag_ir::GeometryIR {
+            entries: vec![
+                fullmag_ir::GeometryEntryIR::Transform {
+                    name: "bottom".to_string(),
+                    translation: [0.0, 0.0, 0.0],
+                    rotation_quat: [1.0, 0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    pivot: [0.0, 0.0, 0.0],
+                    child: Box::new(fullmag_ir::GeometryEntryIR::Box {
+                        name: "bottom_box".to_string(),
+                        size: [8.0e-9, 8.0e-9, 2.0e-9],
+                    }),
+                },
+                fullmag_ir::GeometryEntryIR::Transform {
+                    name: "top".to_string(),
+                    translation: [0.0, 0.0, 4.0e-9],
+                    rotation_quat: [1.0, 0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    pivot: [0.0, 0.0, 0.0],
+                    child: Box::new(fullmag_ir::GeometryEntryIR::Box {
+                        name: "top_box".to_string(),
+                        size: [8.0e-9, 8.0e-9, 2.0e-9],
+                    }),
+                },
+            ],
+        };
+        problem.regions = vec![
+            fullmag_ir::RegionIR {
+                name: "bottom".to_string(),
+                geometry: "bottom".to_string(),
+            },
+            fullmag_ir::RegionIR {
+                name: "top".to_string(),
+                geometry: "top".to_string(),
+            },
+        ];
+        let mut mat_bottom = problem.materials[0].clone();
+        mat_bottom.name = "PyBottom".to_string();
+        mat_bottom.damping = 0.02;
+        let mut mat_top = problem.materials[0].clone();
+        mat_top.name = "PyTop".to_string();
+        mat_top.damping = 0.05;
+        problem.materials = vec![mat_bottom, mat_top];
+        problem.magnets = vec![
+            fullmag_ir::MagnetIR {
+                object_id: Some("bottom".to_string()),
+                name: "bottom".to_string(),
+                region: "bottom".to_string(),
+                material: "PyBottom".to_string(),
+                absorbing_boundary: None,
+                initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                    value: [0.6, 0.2, 0.774_596_669_241_483_4],
+                }),
+            },
+            fullmag_ir::MagnetIR {
+                object_id: Some("top".to_string()),
+                name: "top".to_string(),
+                region: "top".to_string(),
+                material: "PyTop".to_string(),
+                absorbing_boundary: None,
+                initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                    value: [-0.4, 0.5, 0.768_114_574_786_860_8],
+                }),
+            },
+        ];
+        problem.energy_terms = vec![
+            fullmag_ir::EnergyTermIR::Exchange,
+            fullmag_ir::EnergyTermIR::Demag {
+                realization: Default::default(),
+            },
+        ];
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: Some(fullmag_ir::FdmHintsIR {
+                cell: [2.0e-9, 2.0e-9, 2.0e-9],
+                default_cell: Some([2.0e-9, 2.0e-9, 2.0e-9]),
+                per_magnet: None,
+                demag: Some(fullmag_ir::FdmDemagHintsIR {
+                    strategy: "auto".to_string(),
+                    mode: "three_d".to_string(),
+                    fft_backend: "auto".to_string(),
+                    common_cells: None,
+                    common_cells_xy: None,
+                    common_cell_size: Some([2.0e-9, 2.0e-9, 2.0e-9]),
+                }),
+                boundary_correction: None,
+                boundary_phi_floor: None,
+                boundary_delta_min: None,
+                projection_policy: None,
+            }),
+            fem: None,
+            hybrid: None,
+        });
+        if let StudyIR::Hysteresis {
+            field_values_mT,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_values_mT = Some(field_values.clone());
+            *settle_pipeline = Some(pipeline.clone());
+        }
+
+        let plan = fullmag_plan::plan(&problem).expect("plan CUDA multilayer FDM hysteresis");
+        assert!(
+            matches!(plan.backend_plan, BackendPlanIR::FdmMultilayer(_)),
+            "expected FdmMultilayer plan"
+        );
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        let persistent_result = run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("persistent CUDA multilayer FDM hysteresis should succeed");
+
+        let stats = session.stats();
+        assert_eq!(
+            stats.fdm_multilayer_cuda_create_count, 1,
+            "multilayer CUDA backend must be created once across the entire sweep"
+        );
+        assert_eq!(
+            stats.fdm_multilayer_cuda_reuse_count, 5,
+            "all subsequent multilayer points and PG-BB/LLG steps must reuse the handle"
+        );
+        assert_eq!(
+            stats.fdm_multilayer_cuda_magnetization_upload_count, 1,
+            "continuous multilayer sweep must not re-upload resident magnetization"
+        );
+        assert_eq!(
+            stats.fdm_multilayer_cuda_magnetization_upload_skipped_count, 5,
+            "every reused multilayer step continuing from resident m must skip H2D upload"
+        );
+
+        let BackendPlanIR::FdmMultilayer(ref ml_plan) = plan.backend_plan else {
+            panic!("expected FdmMultilayer plan");
+        };
+        let mut ref_m: Vec<[f64; 3]> = ml_plan
+            .layers
+            .iter()
+            .flat_map(|l| l.initial_magnetization.iter().copied())
+            .collect();
+        for (idx, field_mT) in field_values.iter().copied().enumerate() {
+            let mut ref_perf = crate::run_performance_integration::PerformanceSession::disabled();
+            let mut ref_on_step = |_| StepAction::Continue;
+            let ref_run = run_settle_at_field(
+                &plan.backend_plan,
+                &None,
+                &problem,
+                &ref_m,
+                [0.0, 0.0, field_mT_to_h_apm(field_mT)],
+                Some(HysteresisProgressContext {
+                    point_idx: Some(idx),
+                    field_m_t: field_mT,
+                    point_role: "major",
+                    branch_id: None,
+                }),
+                Some(&pipeline),
+                0.0,
+                u64::MAX,
+                &display,
+                None,
+                false,
+                &mut ref_on_step,
+                &mut ref_perf,
+            )
+            .expect("fresh multilayer reference settle should succeed");
+            ref_m = ref_run.executed_run.result.final_magnetization;
+        }
+        assert!(
+            max_vec3_diff(&persistent_result.final_magnetization, &ref_m) < 1.0e-10,
+            "persistent CUDA multilayer hysteresis must match fresh trajectory"
+        );
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn fem_gpu_hysteresis_with_preconditioner_and_multi_damping_reuses_single_backend() {
+        let _runtime_guard = fem_hysteresis_runtime_lock();
+        let field_values = vec![120.0, -120.0];
+        let pipeline = SettlePipelineIR::Sequence {
+            steps: vec![
+                SettleStepIR::Minimize {
+                    method: "projected_gradient_bb".to_string(),
+                    torque_tolerance: 1.0e-6,
+                    energy_tolerance: 1.0e-24,
+                    max_steps: 3,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "run_next_algorithm".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+                SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1.0e-6,
+                    max_steps: 2,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "run_next_algorithm".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+                SettleStepIR::DynamicsSettle {
+                    method: "heun_dynamics_settle".to_string(),
+                    damping: 0.05,
+                    max_steps: 2,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+            ],
+        };
+        let mut problem = minimal_fem_hysteresis_problem("gpu", field_values, pipeline);
+        if let Some(fem_hints) = problem
+            .backend_policy
+            .discretization_hints
+            .as_mut()
+            .and_then(|h| h.fem.as_mut())
+        {
+            fem_hints.gpu_bb_preconditioner = Some(fullmag_ir::FemGpuBbPreconditionerIR::Auto);
+        }
+        let plan = fullmag_plan::plan(&problem)
+            .expect("FEM GPU hysteresis with gpu_bb_preconditioner and PG-BB step should plan");
+        let BackendPlanIR::Fem(ref fem_plan) = plan.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let stage_asset = crate::types::StageFemMeshAsset::build_from_fem_plan(fem_plan);
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            Some(&stage_asset.identity),
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("FEM GPU hysteresis with preconditioner + fallback LLG + dynamics settle should succeed");
+
+        let stats = session.stats();
+        assert_eq!(
+            stats.fem_native_create_count, 1,
+            "FEM GPU backend must be created once across PG-BB + LLG + multi-damping steps"
+        );
+        assert_eq!(
+            stats.fem_native_reuse_count, 5,
+            "all subsequent FEM GPU steps must reuse the same persistent handle"
+        );
+        assert_eq!(stats.fem_native_magnetization_upload_count, 1);
+        assert_eq!(stats.fem_native_magnetization_upload_skipped_count, 5);
     }
 }

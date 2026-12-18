@@ -8,6 +8,7 @@
 #include "gpu/cuda/state/runtime_coefficients_upload.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -311,6 +312,39 @@ bool gpu_runtime_coefficients_upload(
     (void)periodic_representative_nodes_len;
     (void)audit;
     error = "FemGpuState was marked allocated but fullmag_fem was built without CUDA runtime support";
+    return false;
+#endif
+}
+
+bool gpu_runtime_coefficients_update_uniform_alpha(
+    const FemGpuLifecycleDeviceState &lifecycle,
+    FemGpuMaterialDeviceState &materials,
+    double uniform_alpha,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (!lifecycle.allocated || lifecycle.node_count == 0u || materials.alpha == nullptr) {
+        return true;
+    }
+    if (!std::isfinite(uniform_alpha) || uniform_alpha <= 0.0) {
+        error = "gpu_runtime_coefficients_update_uniform_alpha requires finite positive alpha";
+        return false;
+    }
+#if FULLMAG_HAS_CUDA_RUNTIME
+    const size_t node_count = static_cast<size_t>(lifecycle.node_count);
+    const size_t double_bytes = node_count * sizeof(double);
+    const std::vector<double> alpha_values(node_count, uniform_alpha);
+    if (!cuda_ok(
+            cudaMemcpy(materials.alpha, alpha_values.data(), double_bytes, cudaMemcpyHostToDevice),
+            "cudaMemcpy FemGpuState uniform alpha host->device",
+            error)) {
+        return false;
+    }
+    record_host_to_device(audit, static_cast<uint64_t>(double_bytes));
+    return true;
+#else
+    (void)audit;
+    error = "gpu_runtime_coefficients_update_uniform_alpha requires FULLMAG_HAS_CUDA_RUNTIME=1";
     return false;
 #endif
 }

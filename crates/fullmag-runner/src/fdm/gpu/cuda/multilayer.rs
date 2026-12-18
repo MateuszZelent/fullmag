@@ -514,6 +514,214 @@ fn cuda_multilayer_kernel_admission_model(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PersistentCudaMultilayerSessionStats {
+    pub(crate) create_count: usize,
+    pub(crate) reuse_count: usize,
+    pub(crate) magnetization_upload_count: usize,
+    pub(crate) magnetization_upload_skipped_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CudaMultilayerSessionKey {
+    cuda_device_index: Option<u32>,
+    structural_digest: [u8; 32],
+}
+
+impl CudaMultilayerSessionKey {
+    fn from_plan(
+        cuda_device_index: Option<u32>,
+        plan: &FdmMultilayerPlanIR,
+    ) -> Result<Self, RunError> {
+        use std::io::Write;
+        let mut normalized = plan.clone();
+        normalized.external_field = None;
+        normalized.relaxation = None;
+        normalized.fixed_timestep = None;
+        for layer in &mut normalized.layers {
+            layer.initial_magnetization.clear();
+            if layer.material.alpha_field.is_none() {
+                layer.material.damping = 0.0;
+            }
+        }
+        let mut digest = Sha256::new();
+        {
+            let mut writer = std::io::BufWriter::new(&mut digest);
+            serde_json::to_writer(&mut writer, &normalized).map_err(|error| RunError {
+                message: format!(
+                    "Cannot identify persistent CUDA multilayer session configuration: {error}"
+                ),
+            })?;
+            writer.flush().map_err(|error| RunError {
+                message: format!(
+                    "Cannot finish persistent CUDA multilayer session digest: {error}"
+                ),
+            })?;
+        }
+        Ok(Self {
+            cuda_device_index,
+            structural_digest: digest.finalize().into(),
+        })
+    }
+}
+
+pub(crate) struct PersistentCudaMultilayerSession {
+    backend: Option<NativeFdmBackend>,
+    key: Option<CudaMultilayerSessionKey>,
+    resident_magnetization: Option<Vec<[f64; 3]>>,
+    stats: PersistentCudaMultilayerSessionStats,
+}
+
+impl PersistentCudaMultilayerSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            backend: None,
+            key: None,
+            resident_magnetization: None,
+            stats: PersistentCudaMultilayerSessionStats::default(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.backend = None;
+        self.key = None;
+        self.resident_magnetization = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PersistentCudaMultilayerSessionStats {
+        self.stats
+    }
+
+    fn is_eligible(
+        plan: &FdmMultilayerPlanIR,
+        outputs: &[OutputIR],
+        artifact_writer: &Option<ArtifactPipelineSender>,
+    ) -> bool {
+        plan.mtj_circuit.is_none()
+            && plan.tier2_spin_transport.is_none()
+            && plan.frozen_spins.is_none()
+            && plan.temperature.unwrap_or(0.0) <= 0.0
+            && plan.thermal_seed_config.is_none()
+            && plan.elastodynamics.is_none()
+            && outputs.is_empty()
+            && artifact_writer.is_none()
+    }
+
+    pub(super) fn acquire_backend(
+        &mut self,
+        plan: &FdmMultilayerPlanIR,
+        outputs: &[OutputIR],
+        artifact_writer: &Option<ArtifactPipelineSender>,
+    ) -> Result<(NativeFdmBackend, Option<CudaMultilayerSessionKey>, bool), RunError> {
+        let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
+        crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
+        if !Self::is_eligible(plan, outputs, artifact_writer) {
+            self.clear();
+            return Ok((NativeFdmBackend::create_multilayer_v2(plan)?, None, false));
+        }
+        let key = CudaMultilayerSessionKey::from_plan(cuda_device_index, plan)?;
+        let existing_backend = if self.key.as_ref() == Some(&key) {
+            self.backend.take()
+        } else {
+            self.clear();
+            None
+        };
+        if let Some(mut backend) = existing_backend {
+            let resident = self.resident_magnetization.take();
+            self.key = None;
+            backend.reconfigure_multilayer_hysteresis_stage(plan)?;
+            let matches_resident = resident.as_deref().is_some_and(|cached| {
+                let mut offset = 0usize;
+                for layer in &plan.layers {
+                    let len = layer.initial_magnetization.len();
+                    if cached.get(offset..offset + len)
+                        != Some(layer.initial_magnetization.as_slice())
+                    {
+                        return false;
+                    }
+                    offset += len;
+                }
+                offset == cached.len()
+            });
+            let reused_without_upload = if matches_resident {
+                self.stats.magnetization_upload_skipped_count += 1;
+                true
+            } else {
+                for (layer_idx, layer) in plan.layers.iter().enumerate() {
+                    match plan.precision {
+                        ExecutionPrecision::Double => {
+                            backend.upload_layer_magnetization(
+                                layer_idx as u32,
+                                &layer.initial_magnetization,
+                            )?;
+                        }
+                        ExecutionPrecision::Single => {
+                            let f32_m: Vec<[f32; 3]> = layer
+                                .initial_magnetization
+                                .iter()
+                                .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                                .collect();
+                            backend.upload_layer_magnetization_f32(layer_idx as u32, &f32_m)?;
+                        }
+                    }
+                }
+                self.stats.magnetization_upload_count += 1;
+                false
+            };
+            self.stats.reuse_count += 1;
+            Ok((backend, Some(key), reused_without_upload))
+        } else {
+            self.clear();
+            let backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+            self.stats.create_count += 1;
+            self.stats.magnetization_upload_count += 1;
+            Ok((backend, Some(key), false))
+        }
+    }
+
+    pub(super) fn release_backend(
+        &mut self,
+        key: Option<CudaMultilayerSessionKey>,
+        backend: NativeFdmBackend,
+        status: RunStatus,
+        final_magnetization: &[[f64; 3]],
+    ) {
+        if status == RunStatus::Completed {
+            if let Some(key) = key {
+                self.backend = Some(backend);
+                self.key = Some(key);
+                self.resident_magnetization = Some(final_magnetization.to_vec());
+                return;
+            }
+        }
+        self.clear();
+    }
+
+    pub(crate) fn execute_cuda_fdm_multilayer(
+        &mut self,
+        plan: &FdmMultilayerPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        live: Option<(
+            &[u32; 3],
+            crate::LiveFieldCadence,
+            Option<&serde_json::Value>,
+            &mut dyn FnMut(StepUpdate) -> StepAction,
+        )>,
+        artifact_writer: Option<ArtifactPipelineSender>,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_multilayer_with_session(
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+            Some(self),
+        )
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn execute_cuda_fdm_multilayer(
     plan: &FdmMultilayerPlanIR,
@@ -529,6 +737,24 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
     outputs: &[OutputIR],
     live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
+) -> Result<ExecutedRun, RunError> {
+    execute_cuda_fdm_multilayer_with_session(
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        None,
+    )
+}
+
+fn execute_cuda_fdm_multilayer_with_session(
+    plan: &FdmMultilayerPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
 ) -> Result<ExecutedRun, RunError> {
     if live.is_some() {
         crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
@@ -546,6 +772,7 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             outputs,
             live,
             artifact_writer,
+            persistent_session,
         );
     }
     if plan
@@ -585,7 +812,11 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             outputs,
             live,
             artifact_writer,
+            persistent_session,
         );
+    }
+    if let Some(session) = persistent_session.as_deref_mut() {
+        session.clear();
     }
     if plan_requires_v2_device_resident_multilayer(plan) {
         return Err(RunError {
@@ -1946,13 +2177,19 @@ fn execute_native_device_resident_cuda_multilayer(
     outputs: &[OutputIR],
     mut live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
+    mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
 ) -> Result<ExecutedRun, RunError> {
     validate_device_resident_cuda_multilayer_lane(plan)?;
     let (contexts, _) = build_contexts_and_states(
         plan,
         llg_overdamped_uses_pure_damping(plan.relaxation.as_ref()),
     )?;
-    let mut backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+    let (mut backend, persistent_key, reused_without_upload) =
+        if let Some(session) = persistent_session.as_deref_mut() {
+            session.acquire_backend(plan, outputs, &artifact_writer)?
+        } else {
+            (NativeFdmBackend::create_multilayer_v2(plan)?, None, false)
+        };
     let device_info = backend.device_info().ok();
     let mut stage_telemetry = None;
     let scalar_bytes = match plan.precision {
@@ -1963,8 +2200,10 @@ fn execute_native_device_resident_cuda_multilayer(
         plan.layers.len(),
         scalar_bytes,
     );
-    for layer in &plan.layers {
-        transfer_counters.record_setup_h2d_vector(layer.initial_magnetization.len());
+    if !reused_without_upload {
+        for layer in &plan.layers {
+            transfer_counters.record_setup_h2d_vector(layer.initial_magnetization.len());
+        }
     }
     let provenance = device_resident_multilayer_provenance(
         plan,
@@ -2466,6 +2705,10 @@ fn execute_native_device_resident_cuda_multilayer(
                 crate::fdm::cpu::multilayer_tier2_driver::MTJ_TIER2_FINAL_ARTIFACT_PATH.to_string(),
             bytes: payload,
         });
+    }
+
+    if let Some(session) = persistent_session {
+        session.release_backend(persistent_key, backend, status, &final_magnetization);
     }
 
     Ok(ExecutedRun {

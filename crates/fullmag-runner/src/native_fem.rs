@@ -5351,7 +5351,7 @@ impl NativeFemBackend {
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
-            Self::create_backend_with_options(plan, false, false)
+            Self::create_backend_with_options(plan, false, false, false)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5363,17 +5363,31 @@ impl NativeFemBackend {
             }
             let mut cpu_plan = plan.clone();
             cpu_plan.mfem_device_string = Some("cpu".to_string());
-            Self::create_backend_with_options(&cpu_plan, false, false)
+            Self::create_backend_with_options(&cpu_plan, false, false, false)
         }
     }
 
-    pub fn create_with_initial_effective_field(
+    pub(crate) fn create_with_initial_effective_field(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
             Self::create_backend_with_initial_effective_field(plan, eager_initial_effective_field)
+        }
+        #[cfg(not(feature = "fem-gpu"))]
+        {
+            Self::create_cpu_with_initial_effective_field(plan, eager_initial_effective_field)
+        }
+    }
+
+    pub(crate) fn create_persistent_hysteresis_with_initial_effective_field(
+        plan: &fullmag_ir::FemPlanIR,
+        eager_initial_effective_field: bool,
+    ) -> Result<Self, RunError> {
+        #[cfg(feature = "fem-gpu")]
+        {
+            Self::create_backend_with_options(plan, eager_initial_effective_field, true, true)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5401,13 +5415,14 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
-        Self::create_backend_with_options(plan, eager_initial_effective_field, true)
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true, false)
     }
 
     fn create_backend_with_options(
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
         configure_time_domain_mechanics: bool,
+        allow_dormant_gpu_bb_preconditioner: bool,
     ) -> Result<Self, RunError> {
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
@@ -5419,6 +5434,9 @@ impl NativeFemBackend {
             && (!native_fem_plan_requests_gpu_mfem_device(plan)
                 || !plan.relaxation.as_ref().is_some_and(|control| {
                     control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                        || (allow_dormant_gpu_bb_preconditioner
+                            && control.algorithm
+                                == fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped)
                 }))
         {
             return Err(RunError {
@@ -10070,6 +10088,14 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    pub(crate) fn set_uniform_damping(&mut self, alpha: f64) -> Result<(), RunError> {
+        let rc = unsafe { ffi::fullmag_fem_backend_set_uniform_damping_v1(self.handle, alpha) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM set_uniform_damping failed"));
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn apply_demag_tangent(&mut self, delta_m: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, RunError> {
         let delta_m_flat = delta_m
@@ -11886,7 +11912,6 @@ struct NativeFemSessionKey {
     mfem_device_string: Option<String>,
     gpu_device_index: Option<i32>,
     gpu_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
-    preconditioned_algorithm_is_pgbb: bool,
     integrator: fullmag_ir::IntegratorChoice,
     fe_order: u32,
     node_count: usize,
@@ -11950,10 +11975,6 @@ impl NativeFemSessionKey {
             mfem_device_string: plan.mfem_device_string.clone(),
             gpu_device_index: plan.gpu_device_index,
             gpu_bb_preconditioner: plan.gpu_bb_preconditioner,
-            preconditioned_algorithm_is_pgbb: plan.gpu_bb_preconditioner.is_some()
-                && plan.relaxation.as_ref().is_some_and(|control| {
-                    control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
-                }),
             integrator: plan
                 .integrator
                 .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
@@ -11967,7 +11988,11 @@ impl NativeFemSessionKey {
             use_consistent_mass: plan.use_consistent_mass,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
-            alpha_bits: plan.material.damping.to_bits(),
+            alpha_bits: if plan.material.alpha_field.is_some() {
+                plan.material.damping.to_bits()
+            } else {
+                0
+            },
             alpha_field_hash: {
                 let mut h: u64 = 0xcbf29ce484222325;
                 if let Some(alpha_field) = plan.material.alpha_field.as_ref() {
@@ -12312,7 +12337,11 @@ impl PersistentNativeFemSession {
         if runtime_plan.gpu_bb_preconditioner.is_some()
             && (!native_fem_plan_requests_gpu_mfem_device(&runtime_plan)
                 || !runtime_plan.relaxation.as_ref().is_some_and(|control| {
-                    control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                    matches!(
+                        control.algorithm,
+                        fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                            | fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped
+                    )
                 }))
         {
             return Err(RunError {
@@ -12375,6 +12404,9 @@ impl PersistentNativeFemSession {
             let resident = self.resident_magnetization.take();
             self.key = None;
             backend.reconfigure_hysteresis_stage(&runtime_plan)?;
+            if runtime_plan.material.alpha_field.is_none() {
+                backend.set_uniform_damping(runtime_plan.material.damping)?;
+            }
             let needs_upload =
                 resident.as_deref() != Some(runtime_plan.initial_magnetization.as_slice());
             if needs_upload {
@@ -12397,7 +12429,7 @@ impl PersistentNativeFemSession {
                     )?
                 }
                 crate::dispatch::FemEngine::NativeGpu => {
-                    NativeFemBackend::create_with_initial_effective_field(
+                    NativeFemBackend::create_persistent_hysteresis_with_initial_effective_field(
                         &runtime_plan,
                         eager_initial_effective_field,
                     )?

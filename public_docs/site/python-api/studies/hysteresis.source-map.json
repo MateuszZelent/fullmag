@@ -1,55 +1,112 @@
 {
   "document": {
     "path": "public_docs/site/python-api/studies/hysteresis.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "cd615260c06721e63293da2b877113efdbffcfc1"
   },
   "backend_matrix": [
-    {"solver": "FEM", "device": "CPU", "status": "documented"},
-    {"solver": "FEM", "device": "GPU", "status": "documented"},
-    {"solver": "FDM", "device": "CPU", "status": "documented"},
-    {"solver": "FDM", "device": "GPU", "status": "documented"}
+    {"solver": "FEM", "device": "CPU", "status": "runtime_verified_smoke"},
+    {"solver": "FEM", "device": "GPU", "status": "runtime_verified_smoke"},
+    {"solver": "FDM", "device": "CPU", "status": "runtime_verified_smoke"},
+    {"solver": "FDM", "device": "GPU", "status": "runtime_verified_smoke"}
   ],
-  "equations": [],
-  "symbols": [],
+  "equations": [
+    {
+      "id": "public-hysteresis-applied-field",
+      "symbols": ["H_ext_i", "H_bias", "h_i", "u_H", "i"],
+      "sources": ["source-1", "source-2", "source-4", "source-5"],
+      "evidence_status": "Runtime-verified across FDM CPU, FDM GPU (FP32/FP64), FEM CPU, and FEM GPU on NVIDIA GeForce RTX 4080 SUPER."
+    },
+    {
+      "id": "public-hysteresis-moment-average",
+      "symbols": ["m_avg", "Ms", "m", "r", "dV"],
+      "sources": ["source-7"],
+      "evidence_status": "Runtime-verified for FDM cell weights and FEM Tet4/Hex8 lumped nodal moment weights."
+    }
+  ],
+  "symbols": [
+    {"id": "H_ext_i", "latex": "$\\mathbf{H}_{\\text{ext}, i}$", "meaning": "External magnetic field vector applied at sweep point $i$", "si_unit": "$\\text{A/m}$"},
+    {"id": "H_bias", "latex": "$\\mathbf{H}_{\\text{bias}}$", "meaning": "Optional constant laboratory-frame bias field of the stage", "si_unit": "$\\text{A/m}$"},
+    {"id": "h_i", "latex": "$h_i$", "meaning": "Swept magnetic field amplitude at step $i$", "si_unit": "$\\text{A/m}$"},
+    {"id": "u_H", "latex": "$\\mathbf{u}_H$", "meaning": "Unit direction vector of the swept magnetic field", "si_unit": "$1$"},
+    {"id": "i", "latex": "$i$", "meaning": "Sweep point index", "si_unit": "$1$"},
+    {"id": "mu0", "latex": "$\\mu_0$", "meaning": "Vacuum permeability ($4\\pi \\times 10^{-7}$)", "si_unit": "$\\text{H/m}$"},
+    {"id": "Ms", "latex": "$M_s$", "meaning": "Saturation magnetization", "si_unit": "$\\text{A/m}$"},
+    {"id": "m", "latex": "$\\mathbf{m}$", "meaning": "Normalized local magnetization vector", "si_unit": "$1$"},
+    {"id": "m_avg", "latex": "$\\langle \\mathbf{m} \\rangle$", "meaning": "Moment-weighted volume average of $\\mathbf{m}$", "si_unit": "$1$"},
+    {"id": "r", "latex": "$\\mathbf{r}$", "meaning": "Position vector", "si_unit": "$\\text{m}$"},
+    {"id": "dV", "latex": "$dV$", "meaning": "Volume element", "si_unit": "$\\text{m}^3$"}
+  ],
   "sources": [
     {
       "id": "source-1",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class Hysteresis",
-      "responsibility": "Hysteresis study schedule, settle, and storage lowering."
+      "responsibility": "Hysteresis study schedule, bias_field_mT, dynamics, settle, and storage lowering."
     },
     {
       "id": "source-2",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "add_hysteresis_sweep",
       "responsibility": "Stage-first hysteresis sweep entrypoint on StudyStagesBuilder."
+    },
+    {
+      "id": "source-3",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_hysteresis_branch",
+      "responsibility": "Explicit branch builder replacing and restoring prior b_ext."
+    },
+    {
+      "id": "source-4",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "resolve_hysteresis_bias",
+      "responsibility": "Resolve explicit bias_field_mT while ignoring prior b_ext during the sweep."
+    },
+    {
+      "id": "source-5",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "hysteresis_applied_field",
+      "responsibility": "Evaluate applied field H_ext,i = H_bias + h_i u_H."
+    },
+    {
+      "id": "source-6",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisBackendSession",
+      "responsibility": "Cross-lane persistent session owner avoiding rebuilds across sweep points and settle steps."
+    },
+    {
+      "id": "source-7",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "fem_accumulate_cell_nodal_moment_weights",
+      "responsibility": "Lumped nodal moment weights for Tet4 and 2x2x2 Gauss-Legendre Hex8 FEM cells."
     }
   ],
   "public_api": {
     "parameters": [
-      {"python": "Hysteresis.outputs", "type": "`Sequence[TimeOutputSpec]`", "default": "`required`", "si_unit": "1", "validation": "Field/scalar outputs", "meaning": "Per-point sampling", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`sampling.outputs`"},
-      {"python": "Hysteresis.field_min_mT", "type": "`float | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Finite; required for a uniform sweep", "meaning": "Lower uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_min_mT`"},
-      {"python": "Hysteresis.field_max_mT", "type": "`float | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Finite; required for a uniform sweep", "meaning": "Upper uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_max_mT`"},
-      {"python": "Hysteresis.field_step_mT", "type": "`float | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Finite and nonzero; required for a uniform sweep", "meaning": "Uniform-sweep field increment", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_step_mT`"},
-      {"python": "Hysteresis.field_values_mT", "type": "`Sequence[float] | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Non-empty, finite", "meaning": "Explicit field-point schedule", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_values_mT`"},
-      {"python": "Hysteresis.direction", "type": "`tuple[float, float, float] | None`", "default": "`None`", "si_unit": "1", "validation": "Non-zero length-3 vector", "meaning": "Field sweep direction", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`direction`"},
-      {"python": "Hysteresis.orientation", "type": "`FieldOrientation | None`", "default": "`None`", "si_unit": "1", "validation": "Validated `FieldOrientation`", "meaning": "Structured field-axis orientation", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`orientation`"},
-      {"python": "Hysteresis.measurement_axis", "type": "`str | MeasurementAxis`", "default": "`\"field_axis\"`", "si_unit": "1", "validation": "`field_axis`, `sample_normal`, `easy_axis`, or `MeasurementAxis`", "meaning": "Projection axis for the loop", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`measurement_axis`"},
-      {"python": "Hysteresis.angular_family", "type": "`HysteresisAngularFamily | None`", "default": "`None`", "si_unit": "1", "validation": "Non-empty sequence of `HysteresisAngularVariant`", "meaning": "Multi-angle family of hysteresis loops", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`angular_family`"},
-      {"python": "Hysteresis.initial_protocol", "type": "`str`", "default": "`\"positive_saturation\"`", "si_unit": "1", "validation": "`as_authored`, `zero_field_relaxed`, `positive_saturation`, `negative_saturation`, or `checkpoint`", "meaning": "Initial-state preparation", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`initial_protocol`"},
-      {"python": "Hysteresis.initial_state_ref", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "Non-empty checkpoint reference when `initial_protocol=\"checkpoint\"`", "meaning": "Saved checkpoint reference for initial state", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`initial_state_ref`"},
-      {"python": "Hysteresis.saturation", "type": "`SaturationProbe | None`", "default": "`None`", "si_unit": "mixed", "validation": "Validated `SaturationProbe` thresholds and failure policy", "meaning": "Automatic saturation verification probe", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`saturation`"},
-      {"python": "Hysteresis.branch_mode", "type": "`str`", "default": "`\"major_loop\"`", "si_unit": "1", "validation": "`major_loop`, `major_with_minor_loops`, `virgin_curve`, `virgin_then_major_loop`", "meaning": "Loop topology", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`branch_mode`"},
-      {"python": "Hysteresis.settle_pipeline", "type": "`SettlePipeline | SettleTree | None`", "default": "`None`", "si_unit": "mixed", "validation": "At least one step; `run_next_algorithm` needs a successor", "meaning": "Per-point settle program", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`settle_pipeline`"},
-      {"python": "Hysteresis.storage", "type": "`HysteresisStorage | None`", "default": "`None`", "si_unit": "mixed", "validation": "Valid magnetization storage mode", "meaning": "Storage policy", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`storage`"},
-      {"python": "Hysteresis.field_schedule", "type": "`PiecewiseFieldSchedule | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Non-empty `FieldSegment` sequence", "meaning": "Piecewise multi-resolution field schedule", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_schedule`"},
-      {"python": "Hysteresis.schedule_refinements", "type": "`Sequence[FieldWindow] | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Validated `FieldWindow` list", "meaning": "Local static field-grid refinement windows", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`schedule_refinements`"},
-      {"python": "Hysteresis.adaptive_refinement", "type": "`AdaptiveRefinement | None`", "default": "`None`", "si_unit": "mixed", "validation": "Positive pass/insertion limits and step bounds", "meaning": "Adaptive susceptibility/coercivity refinement", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`adaptive_refinement`"},
-      {"python": "Hysteresis.record_electrical", "type": "`bool`", "default": "`False`", "si_unit": "1", "validation": "Boolean", "meaning": "Record electrical observables at field points", "backend_support": "MTJ studies", "problem_ir": "`record_electrical`"},
-      {"python": "Hysteresis.per_layer_magnetization", "type": "`bool`", "default": "`False`", "si_unit": "1", "validation": "Boolean", "meaning": "Record magnetization for each layer", "backend_support": "MTJ studies", "problem_ir": "`per_layer_magnetization`"},
-      {"python": "Hysteresis.dc_bias_current", "type": "`float`", "default": "`0.0`", "si_unit": "\\mathrm{A}", "validation": "Finite", "meaning": "DC bias current during the sweep", "backend_support": "MTJ studies", "problem_ir": "`dc_bias_current`"},
-      {"python": "Hysteresis.circuit_id", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "Nonempty when set", "meaning": "Select an external circuit", "backend_support": "MTJ studies", "problem_ir": "`circuit_id`"},
-      {"python": "Hysteresis.minor_loops", "type": "`Sequence[MinorLoop] | None`", "default": "`None`", "si_unit": "\\mathrm{mT}", "validation": "Required/validated reversal loops when `branch_mode=\"major_with_minor_loops\"`", "meaning": "Minor/recoil reversal loop specifications", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`minor_loops`"}
+      {"python": "Hysteresis.outputs", "type": "`Sequence[TimeOutputSpec]`", "default": "`required`", "si_unit": "$1$", "validation": "Field/scalar outputs", "meaning": "Per-point sampling", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`sampling.outputs`"},
+      {"python": "Hysteresis.field_min_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite; required for a uniform sweep", "meaning": "Lower uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_min_mT`"},
+      {"python": "Hysteresis.field_max_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite; required for a uniform sweep", "meaning": "Upper uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_max_mT`"},
+      {"python": "Hysteresis.field_step_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite and nonzero; required for a uniform sweep", "meaning": "Uniform-sweep field increment", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_step_mT`"},
+      {"python": "Hysteresis.field_values_mT", "type": "`Sequence[float] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Non-empty, finite", "meaning": "Explicit field-point schedule", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_values_mT`"},
+      {"python": "Hysteresis.direction", "type": "`tuple[float, float, float] | None`", "default": "`None`", "si_unit": "$1$", "validation": "Non-zero length-3 vector", "meaning": "Field sweep direction", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`direction`"},
+      {"python": "Hysteresis.orientation", "type": "`FieldOrientation | None`", "default": "`None`", "si_unit": "$1$", "validation": "Validated `FieldOrientation`", "meaning": "Structured field-axis orientation", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`orientation`"},
+      {"python": "Hysteresis.measurement_axis", "type": "`str | MeasurementAxis`", "default": "`\"field_axis\"`", "si_unit": "$1$", "validation": "`field_axis`, `sample_normal`, `easy_axis`, or `MeasurementAxis`", "meaning": "Projection axis for the loop", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`measurement_axis`"},
+      {"python": "Hysteresis.angular_family", "type": "`HysteresisAngularFamily | None`", "default": "`None`", "si_unit": "$1$", "validation": "Non-empty sequence of `HysteresisAngularVariant`", "meaning": "Multi-angle family of hysteresis loops", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`angular_family`"},
+      {"python": "Hysteresis.initial_protocol", "type": "`str`", "default": "`\"positive_saturation\"`", "si_unit": "$1$", "validation": "`as_authored`, `zero_field_relaxed`, `positive_saturation`, `negative_saturation`, or `checkpoint`", "meaning": "Initial-state preparation", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`initial_protocol`"},
+      {"python": "Hysteresis.initial_state_ref", "type": "`str | None`", "default": "`None`", "si_unit": "$1$", "validation": "Non-empty checkpoint reference when `initial_protocol=\"checkpoint\"`", "meaning": "Saved checkpoint reference for initial state", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`initial_state_ref`"},
+      {"python": "Hysteresis.saturation", "type": "`SaturationProbe | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Validated `SaturationProbe` thresholds and failure policy", "meaning": "Automatic saturation verification probe", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`saturation`"},
+      {"python": "Hysteresis.branch_mode", "type": "`str`", "default": "`\"major_loop\"`", "si_unit": "$1$", "validation": "`major_loop`, `major_with_minor_loops`, `virgin_curve`, `virgin_then_major_loop`", "meaning": "Loop topology", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`branch_mode`"},
+      {"python": "Hysteresis.settle_pipeline", "type": "`SettlePipeline | SettleTree | None`", "default": "`None`", "si_unit": "$1$", "validation": "At least one step; `run_next_algorithm` needs a successor", "meaning": "Per-point settle program", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`settle_pipeline`"},
+      {"python": "Hysteresis.storage", "type": "`HysteresisStorage | None`", "default": "`None`", "si_unit": "$1$", "validation": "Valid magnetization storage mode", "meaning": "Storage policy", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`storage`"},
+      {"python": "Hysteresis.field_schedule", "type": "`PiecewiseFieldSchedule | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Non-empty `FieldSegment` sequence", "meaning": "Piecewise multi-resolution field schedule", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_schedule`"},
+      {"python": "Hysteresis.schedule_refinements", "type": "`Sequence[FieldWindow] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Validated `FieldWindow` list", "meaning": "Local static field-grid refinement windows", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`schedule_refinements`"},
+      {"python": "Hysteresis.adaptive_refinement", "type": "`AdaptiveRefinement | None`", "default": "`None`", "si_unit": "$1$", "validation": "Positive pass/insertion limits and step bounds", "meaning": "Adaptive susceptibility/coercivity refinement", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`adaptive_refinement`"},
+      {"python": "Hysteresis.minor_loops", "type": "`Sequence[MinorLoop] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Required/validated reversal loops when `branch_mode=\"major_with_minor_loops\"`", "meaning": "Minor/recoil reversal loop specifications", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`minor_loops`"},
+      {"python": "Hysteresis.record_electrical", "type": "`bool`", "default": "`False`", "si_unit": "$1$", "validation": "Boolean", "meaning": "Record electrical observables at field points", "backend_support": "MTJ studies", "problem_ir": "`record_electrical`"},
+      {"python": "Hysteresis.per_layer_magnetization", "type": "`bool`", "default": "`False`", "si_unit": "$1$", "validation": "Boolean", "meaning": "Record magnetization for each layer", "backend_support": "MTJ studies", "problem_ir": "`per_layer_magnetization`"},
+      {"python": "Hysteresis.dc_bias_current", "type": "`float`", "default": "`0.0`", "si_unit": "$\\text{A}$", "validation": "Finite", "meaning": "DC bias current during the sweep", "backend_support": "MTJ studies", "problem_ir": "`dc_bias_current`"},
+      {"python": "Hysteresis.circuit_id", "type": "`str | None`", "default": "`None`", "si_unit": "$1$", "validation": "Nonempty when set", "meaning": "Select an external circuit", "backend_support": "MTJ studies", "problem_ir": "`circuit_id`"},
+      {"python": "Hysteresis.bias_field_mT", "type": "`tuple[float, float, float] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Exactly 3 finite values; fixed laboratory-frame vector", "meaning": "Constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every sweep point", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`bias_field_mT`"},
+      {"python": "Hysteresis.dynamics", "type": "`MagneticDynamics | None`", "default": "`None`", "si_unit": "$1$", "validation": "LLG dynamics only (LLB rejected)", "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`dynamics`"}
     ]
   }
 }

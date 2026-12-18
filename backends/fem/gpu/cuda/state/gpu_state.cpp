@@ -631,6 +631,30 @@ bool gpu_state_upload_runtime_coefficients(
     return uploaded;
 }
 
+bool gpu_state_update_uniform_alpha(
+    FemGpuState &state,
+    double uniform_alpha,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (!state.lifecycle.allocated) {
+        return true;
+    }
+    if (!gpu_runtime_coefficients_update_uniform_alpha(
+            state.lifecycle,
+            state.materials,
+            uniform_alpha,
+            audit,
+            error)) {
+        return false;
+    }
+    gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    state.fields.h_therm_cache_valid = false;
+    state.rk.fsal_valid = false;
+    invalidate_rk_endpoint(state);
+    return true;
+}
+
 bool gpu_state_upload_ms_weighted_node_volumes(
     FemGpuState &state,
     const double *ms_weighted_node_volumes,

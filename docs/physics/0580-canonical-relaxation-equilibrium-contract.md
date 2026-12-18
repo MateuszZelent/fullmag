@@ -220,25 +220,22 @@ has units `J A/m`, so `lambda * phi'(0)` is in joules. A line search that
 compares joules with an unweighted vector dot product is dimensionally invalid.
 It is a derivative oracle, not the final floating-point acceptance quantity.
 
-For every direct-minimizer lane, the strict acceptance threshold uses the
-representable chord of the actual normalized trial state:
+Direct minimizers use the representable chord of the normalized trial.
+For the ambient field form the increment is
 
-\[
+```{math}
+:label: representable-chord-armijo
+
 s_i^{\mathrm{fp}}=m_{1,i}^{\mathrm{fp}}-m_{0,i}^{\mathrm{fp}},
 \qquad
 \Delta E_{\mathrm{lin,chord}}
 =-\mu_0\sum_i M_{s,i}V_i
 H_{\mathrm{eff},i}(m_0)\cdot s_i^{\mathrm{fp}}.
-\]
+```
 
-The chord increment must be finite and strictly negative. The Armijo decision
-is then
-
-\[
-E_{\mathrm{trial}}
-\le E_{\mathrm{previous}}
- +c_1\Delta E_{\mathrm{lin,chord}}+\varepsilon_E.
-\]
+For the FP32 tangent form see section 3.1.1. The increment must be finite
+and strictly negative. The energy bound is
+$E_{\mathrm{trial}}\le E_{\mathrm{previous}}+c_1\Delta E_{\mathrm{lin,chord}}+\varepsilon_E$.
 
 This prevents a normalized floating-point retraction from being judged by an
 unrepresentable `lambda * phi'(0)` product. FDM currently obtains the left-hand
@@ -344,16 +341,16 @@ for a lane, that lane rejects Oersted during relaxation.
 | Symbol | Meaning | SI unit |
 |---|---|---|
 | `m` | unit magnetization direction | `1` |
-| `Ms` | saturation magnetization | `A/m` |
-| `H_eff` | conservative effective field | `A/m` |
-| `mu0` | vacuum permeability | `N/A^2` |
+| $M_{s,i}$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $H_{\mathrm{eff},i}$ | conservative effective field | $\mathrm{A\,m^{-1}}$ |
+| $\mu_0$ | vacuum permeability | $\mathrm{N\,A^{-2}}$ |
 | `gamma` | gyromagnetic ratio used with `H` | `m/(A s)` |
 | `alpha` | Gilbert damping | `1` |
 | $E$ | total conservative energy | $\mathrm{J}$ |
 | `g` | tangent field gradient | `A/m` |
 | `p` | direct-minimizer search direction | `A/m` |
 | `lambda` ($\lambda$) | direct-minimizer line-search step | $\mathrm{m\,A^{-1}}$ |
-| `V_i` | nodal/cell integration weight | `m^3` |
+| $V_i$ | nodal/cell integration weight | $\mathrm{m^3}$ |
 | `max_torque_Apm` | maximum field equilibrium residual | `A/m` |
 | $T_{\max}^{A/m}$ | maximum field equilibrium residual used by the torque stop criterion | $\mathrm{A\,m^{-1}}$ |
 | `max_torque_T` | `mu0` times field residual | `T` |
@@ -365,7 +362,7 @@ for a lane, that lane rejects Oersted during relaxation.
 | `E_previous` ($E_{\mathrm{previous}}$) | last accepted energy | $\mathrm{J}$ |
 | `c_1` ($c_1$) | Armijo coefficient | $1$ |
 | `phi_prime` ($\phi'(0)$) | physical-metric directional energy derivative | $\mathrm{J\,A\,m^{-1}}$ |
-| `s_i^{\mathrm{fp}}` | representable trial chord at cell/node `i` | $1$ |
+| $s_i^{\mathrm{fp}}$ | representable normalized trial chord at cell/node `i` | $1$ |
 | `Delta E_lin_chord` ($\Delta E_{\mathrm{lin,chord}}$) | first-order energy increment along the stored trial chord | $\mathrm{J}$ |
 | $\mathcal C_{\mathrm T}$ | satisfied configured torque stop criterion, including its required fresh accepted-state confirmation samples | $1$ |
 | $\mathcal C_{\mathrm E}$ | satisfied configured energy-plateau stop criterion | $1$ |
@@ -439,12 +436,10 @@ E_{\\mathrm{trial}}
  + \\varepsilon_{E,\\mathrm{single}}(E_{\\mathrm{previous}}).
 ```
 
-Here
-`$\\Delta E_{\\mathrm{lin,chord}}=-\\mu_0\\sum_i M_{s,i}V_i
-\\boldsymbol{H}_{\\mathrm{eff},i}\\cdot\\boldsymbol{s}^{\\mathrm{fp}}_i$` is
-computed from the actual stored trial. The analytic directional derivative
-`$\\phi'(0)$` remains a finite-descent and diagnostic quantity; it is not
-substituted for the chord in the acceptance decision.
+The resident FP32 kernel pairs the actual stored chord with the old
+tangent gradient. Within the budget, `resident_bb_trial_accepted` also
+checks the transported gradient secant as described in `0500`, section 2.7.
+The analytic directional derivative remains a descent guard.
 
 The budget has unit `J`, is applied only to the internal trial decision, and
 does not modify the reported energy, torque, or stop threshold. CUDA double and
@@ -971,6 +966,8 @@ from the current runs.
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoAcceptance` / `projected_gradient_armijo_accepts_with_tolerance` | Applies precision-aware Armijo acceptance. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `cudaDirectMinimizer` / `execute_direct_minimizer` | Executes the CUDA FDM direct-minimizer loop. |
 | `backends/fdm/gpu/cuda/runtime/telemetry.cu` | `nativeF32Energy` / `context_fill_current_stats` | Publishes FP32-state energy reductions as joules. |
+| `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordIncrement` / `representable_chord_energy_linear_increment` | Computes the increment from the stored chord. |
+| `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordRegression` / `armijo_uses_representable_retraction_chord` | Checks the stored chord against the analytic step. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoRegression` / `single_precision_armijo_uses_bounded_energy_roundoff_budget` | Guards single-vs-double acceptance semantics. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class RelaxStop` | Validates optional public torque and energy thresholds and lowers present values into canonical stop fields. |
 | `crates/fullmag-runner/src/relaxation/convergence.rs` | `relaxation_stop_criteria_satisfied` | Rust implementation owner that must be aligned with the canonical user-enabled torque-or-energy predicate. |

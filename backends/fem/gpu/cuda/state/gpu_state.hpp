@@ -239,6 +239,12 @@ bool gpu_state_upload_runtime_coefficients(
     TransferAudit &audit,
     std::string &error);
 
+bool gpu_state_update_uniform_alpha(
+    FemGpuState &state,
+    double uniform_alpha,
+    TransferAudit &audit,
+    std::string &error);
+
 /* Upload the variational Ms-weighted nodal magnetic moments W_i = sum_e Ms_e int_e N_i dV. */
 bool gpu_state_upload_ms_weighted_node_volumes(
     FemGpuState &state,

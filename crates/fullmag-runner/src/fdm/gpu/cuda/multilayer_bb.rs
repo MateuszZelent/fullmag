@@ -28,6 +28,7 @@ use super::{
     cuda_multilayer_kernel_admission_model, emit_multilayer_terminal_step_updates,
     make_multilayer_live_step_update, same_time, snapshot_native_multilayer_observables,
     validate_cuda_multilayer_execution_contract, DeviceResidentMultilayerTransferCounters,
+    PersistentCudaMultilayerSession,
 };
 
 const LIVE_FIELD_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -44,6 +45,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     outputs: &[OutputIR],
     mut live: Option<LiveStepCallback<'_, '_, '_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
+    mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
 ) -> Result<ExecutedRun, RunError> {
     if plan.temperature.is_some_and(|t| t > 0.0) {
         return Err(RunError {
@@ -87,7 +89,12 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                 .into(),
         })?;
     let (contexts, _) = build_contexts_and_states(plan, false)?;
-    let mut backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+    let (mut backend, persistent_key, reused_without_upload) =
+        if let Some(session) = persistent_session.as_deref_mut() {
+            session.acquire_backend(plan, outputs, &artifact_writer)?
+        } else {
+            (NativeFdmBackend::create_multilayer_v2(plan)?, None, false)
+        };
     if plan
         .elastodynamics
         .as_ref()
@@ -100,8 +107,10 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         plan.layers.len(),
         std::mem::size_of::<f64>(),
     );
-    for layer in &plan.layers {
-        transfer_counters.record_setup_h2d_vector(layer.initial_magnetization.len());
+    if !reused_without_upload {
+        for layer in &plan.layers {
+            transfer_counters.record_setup_h2d_vector(layer.initial_magnetization.len());
+        }
     }
 
     let mut stage_telemetry = None;
@@ -555,6 +564,14 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     }
     artifacts.replace_provenance_synchronously(final_prov)?;
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    if let Some(session) = persistent_session {
+        session.release_backend(
+            persistent_key,
+            backend.into_inner(),
+            status,
+            &final_magnetization,
+        );
+    }
     Ok(ExecutedRun {
         result: RunResult {
             status,

@@ -6927,6 +6927,62 @@ int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
     return FULLMAG_FEM_OK;
 }
 
+int fullmag_fem_backend_set_uniform_damping_v1(
+    fullmag_fem_backend *handle,
+    double alpha)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_uniform_damping_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!std::isfinite(alpha) || alpha <= 0.0) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_set_uniform_damping_v1 requires finite positive alpha");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    auto &ctx = handle->context;
+    if (fullmag::fem::gpu_execution_receipt_attempt_active(
+            ctx.gpu_state.execution_receipt)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_set_uniform_damping_v1 cannot update damping during an active GPU step attempt");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!ctx.material_fields.alpha_field.empty()) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_set_uniform_damping_v1 is unsupported when per-node alpha_field is present");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ctx.material_fields.material.damping == alpha) {
+        handle->last_error.clear();
+        fullmag_fem_clear_global_error();
+        return FULLMAG_FEM_OK;
+    }
+    const double saved_damping = ctx.material_fields.material.damping;
+    ctx.material_fields.material.damping = alpha;
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        std::string error;
+        if (!fullmag::fem::gpu_state_update_uniform_alpha(
+                ctx.gpu_state.device,
+                alpha,
+                ctx.transfer_audit.audit,
+                error)) {
+            ctx.material_fields.material.damping = saved_damping;
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+    }
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.relaxation.cached_current_stats_valid = false;
+    ctx.gpu_state.device.fields.accepted_observables_valid = false;
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
 int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request)

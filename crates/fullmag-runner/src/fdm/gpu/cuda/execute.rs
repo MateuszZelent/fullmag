@@ -195,7 +195,8 @@ fn save_cuda_llg_step_checkpoint(
 use crate::types::{
     ExecutionProvenance, FdmGpuEndpointCacheTelemetry, FdmGpuObservationPolicyProvenance,
     LiveFieldMaterializationState, LiveFieldMaterializationStatus, LivePreviewField,
-    LivePreviewRequest, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
+    LivePreviewRequest, PersistentCudaFdmSessionStats, RunResult, RunStatus, StepAction, StepStats,
+    StepUpdate,
 };
 #[cfg(feature = "cuda")]
 use crate::{
@@ -1735,15 +1736,6 @@ fn execute_pure_elastic_fdm_gpu(
 }
 
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PersistentCudaFdmSessionStats {
-    pub(crate) create_count: usize,
-    pub(crate) reuse_count: usize,
-    pub(crate) magnetization_upload_count: usize,
-    pub(crate) magnetization_upload_skipped_count: usize,
-}
-
-#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CudaFdmSessionKey {
     requested_backend: fullmag_ir::BackendTarget,
@@ -1760,6 +1752,7 @@ struct CudaFdmSessionKey {
     ms_bits: u64,
     a_bits: u64,
     alpha_bits: u64,
+    has_alpha_field: bool,
     gamma_bits: u64,
     ku1_bits: Option<u64>,
     kc1_bits: Option<u64>,
@@ -1807,7 +1800,12 @@ impl CudaFdmSessionKey {
             use_adaptive_batch,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
-            alpha_bits: plan.material.damping.to_bits(),
+            alpha_bits: if plan.material.alpha_field.is_some() {
+                plan.material.damping.to_bits()
+            } else {
+                0
+            },
+            has_alpha_field: plan.material.alpha_field.is_some(),
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
             kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
@@ -2266,11 +2264,15 @@ fn execute_cuda_fdm_impl(
             session.clear();
             None
         };
+        let setup_start = Instant::now();
         if let Some(mut backend) = existing_backend {
             let resident = session.resident_magnetization.take();
             session.key = None;
             session.configured_vortex_key = None;
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
+            if plan.material.alpha_field.is_none() {
+                backend.set_uniform_damping(plan.material.damping)?;
+            }
             let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&plan.initial_magnetization)?;
@@ -2280,12 +2282,14 @@ fn execute_cuda_fdm_impl(
                 reused_without_upload = true;
             }
             session.stats.reuse_count += 1;
+            session.stats.reuse_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             backend
         } else {
             session.clear();
             configured_vortex_key = None;
             let backend = create_backend()?;
             session.stats.create_count += 1;
+            session.stats.create_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             session.stats.magnetization_upload_count += 1;
             backend
         }
@@ -3659,7 +3663,7 @@ fn execute_cuda_fdm_impl(
         Some(&mut artifacts),
         Ok(()),
     )?;
-    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, mut provenance) = artifacts.finish();
     if let Some(context) = terminal.as_mut() {
         (context.drain_writer)()?;
     }
@@ -3723,6 +3727,9 @@ fn execute_cuda_fdm_impl(
     }
 
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        if let Some(receipt) = provenance.fdm_gpu_execution_receipt.as_mut() {
+            receipt.persistent_session = Some(session.stats);
+        }
         session.backend = Some(backend);
         session.key = Some(key);
         session.configured_vortex_key = configured_vortex_key;

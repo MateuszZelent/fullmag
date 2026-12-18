@@ -5556,6 +5556,77 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn set_uniform_damping(&mut self, alpha: f64) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_set_uniform_damping_v1(self.handle as *mut _, alpha)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("set_uniform_damping failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_multilayer_layer_damping(&mut self, alphas: &[f64]) -> Result<(), RunError> {
+        let layer_count = u32::try_from(alphas.len()).map_err(|_| RunError {
+            message: "multilayer layer damping count overflow".to_string(),
+        })?;
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+                self.handle as *mut _,
+                alphas.as_ptr(),
+                layer_count,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("set_multilayer_layer_damping failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconfigure_multilayer_hysteresis_stage(
+        &mut self,
+        plan: &fullmag_ir::FdmMultilayerPlanIR,
+    ) -> Result<(), RunError> {
+        let disable_precession = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
+        let dt_seconds = plan.fixed_timestep.unwrap_or(0.0);
+        let time_policy = native_time_policy(None)?;
+        let config = ffi::fullmag_fdm_hysteresis_stage_config_v1 {
+            abi_version: ffi::FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_hysteresis_stage_config_v1>() as u32,
+            has_external_field: i32::from(plan.external_field.is_some()),
+            disable_precession: i32::from(disable_precession),
+            has_time_policy: 1,
+            reserved0: 0,
+            external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
+            dt_seconds,
+            time_policy,
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+                self.handle as *mut _,
+                &config,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("reconfigure_multilayer_hysteresis_stage failed"));
+        }
+        if plan
+            .layers
+            .iter()
+            .all(|layer| layer.material.alpha_field.is_none())
+        {
+            let alphas: Vec<f64> = plan
+                .layers
+                .iter()
+                .map(|layer| layer.material.damping)
+                .collect();
+            self.set_multilayer_layer_damping(&alphas)?;
+        }
+        self.precession_enabled = !disable_precession;
+        self.adaptive_timestep_enabled = false;
+        Ok(())
+    }
+
     pub fn upload_magnetization_f32(&mut self, magnetization: &[[f32; 3]]) -> Result<(), RunError> {
         let flat = flatten_vectors_f32(magnetization);
         let rc = unsafe {

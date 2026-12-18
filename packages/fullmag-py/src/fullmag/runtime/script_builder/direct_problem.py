@@ -2828,6 +2828,9 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
             kwargs["dc_bias_current"] = dc_bias
     if stage.get("circuit_id") not in (None, ""):
         kwargs["circuit_id"] = str(stage["circuit_id"])
+    bias_field = stage.get("bias_field_mT")
+    if isinstance(bias_field, Sequence) and not isinstance(bias_field, (str, bytes)):
+        kwargs["bias_field_mT"] = tuple(float(component) for component in bias_field)
     return kwargs
 
 
@@ -4012,13 +4015,14 @@ def _apply_stage(
             kind=kind,
             rendered_fields={
                 "field_unit_provenance", "integrator", "fixed_timestep",
-                "demag_interval_s", "gamma", "g", "field_min_mT", "field_max_mT",
+                "adaptive_timestep", "demag_interval_s", "gamma", "g",
+                "field_min_mT", "field_max_mT",
                 "field_step_mT", "field_values_mT", "direction", "measurement_axis",
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
-                "dc_bias_current", "circuit_id",
+                "dc_bias_current", "circuit_id", "bias_field_mT",
             },
         )
         if stage_id is not None and not stage_id.startswith("hysteresis-"):
