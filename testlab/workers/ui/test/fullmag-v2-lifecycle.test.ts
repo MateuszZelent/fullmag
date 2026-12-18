@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -24,6 +24,7 @@ import { FullmagV2UiTargetObserverAdapter } from "../dist/fullmag-v2-observer.js
 import {
   buildPlaywrightConfigSource,
   NeutralMockUiTargetObserverAdapter,
+  PlaywrightUiExecutor,
   selectUiTargetObserverAdapter,
   warmUpFrontendRoute,
 } from "../dist/index.js";
@@ -1451,6 +1452,108 @@ test("warmUpFrontendRoute warms slow /workspace compiles with progress, falls ba
     }
   } finally {
     srv.close();
+  }
+});
+
+test("PlaywrightUiExecutor releases provisioned slot in outer finally when Stage 2 throws unexpectedly", async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), "testlab-ui-outer-cleanup-"));
+  const packageDir = path.join(workDir, "pkg");
+  mkdirSync(packageDir, { recursive: true });
+  writeFileSync(path.join(packageDir, "scenario.spec.ts"), "export {};\n", "utf8");
+
+  const cleanupCalls: Array<Record<string, unknown>> = [];
+  const executor = new PlaywrightUiExecutor({});
+  try {
+    const fakeCtx = {
+      assignment: {
+        attempt_id: "att_outer_cleanup",
+        run_id: "run_outer_cleanup",
+        scenario_id: "fem-test",
+        version_id: "fem-test@v2",
+        mode: "ui",
+        ui_scope: "interface_only",
+        timeout_s: 60,
+        target_checkout: "master",
+        provision_mode: "reuse_or_build",
+        requested_commit_sha: "7".repeat(40),
+        environment: {
+          environment_id: "env-fullmag-ui",
+          target_key: "fullmag-control-room",
+          target_url: "http://127.0.0.1:8080",
+          capabilities: ["fullmag-checkout-provision"],
+        },
+        manifest: { target: "fullmag-control-room" },
+      },
+      workDir,
+      packageDir,
+      outputDir: path.join(workDir, "out"),
+      signal: new AbortController().signal,
+      isCancelled: () => false,
+      isTimedOut: () => false,
+      setTargetExecutionId: async () => {},
+      emitEvent: async () => {},
+      updateStage: async (stageKey: string) => {
+        if (stageKey === "readiness") {
+          throw new Error("Simulated Stage 2 Hub failure");
+        }
+      },
+      appendLog: () => {},
+      appendLogs: async () => {},
+      flushLogs: async () => {},
+      pushLiveFrame: async () => {},
+      provisionFullmagCheckout: async () => ({
+        targetUrl: "http://192.168.96.3:8080",
+        backendApiUrl: "http://192.168.96.2:8081",
+        hostUrl: null,
+        checkoutId: "valid-slot-1",
+        branch: "master",
+        commitSha: "7".repeat(40),
+        commitDate: null,
+        dirty: false,
+        sourceSnapshotSha256: null,
+        composeProject: "fullmag-worktree-valid-slot-1-abc",
+        reusedRunningGroup: true,
+        backendContainer: "fullmag-worktree-valid-slot-1-abc-backend-1",
+        ephemeralDir: "/tmp/testlab-ephemeral-att_outer_cleanup",
+        resultsDir: "/tmp/testlab-ephemeral-att_outer_cleanup/results",
+        tempDir: "/tmp/testlab-ephemeral-att_outer_cleanup/temp",
+        attachedNetwork: "fullmag-worktree-valid-slot-1-abc_fullmag",
+        attachedContainer: "fullmagvalid-remote-runner-runner-ui-1",
+      }),
+      fetchFullmagBuildIdentity: async () => null,
+      cleanupFullmagEphemeralDir: async (opts: Record<string, unknown>) => {
+        cleanupCalls.push(opts);
+      },
+      uploadArtifact: async () => ({}) as never,
+      uploadFile: async () => ({}) as never,
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    await assert.rejects(() => executor.executeAttempt(fakeCtx), /Simulated Stage 2 Hub failure/);
+    assert.equal(cleanupCalls.length, 1);
+    assert.equal(cleanupCalls[0]?.checkoutId, "valid-slot-1");
+    assert.equal(cleanupCalls[0]?.attachedNetwork, "fullmag-worktree-valid-slot-1-abc_fullmag");
+    assert.equal(cleanupCalls[0]?.timeoutMs, 120_000);
+
+    // Also verify a Stage 1 post-provision updateStage("checkout_build", "completed") failure
+    // still triggers outer finally cleanup instead of leaking the newly acquired slot.
+    cleanupCalls.length = 0;
+    const stage1FailCtx = {
+      ...fakeCtx,
+      updateStage: async (stageKey: string, status: string) => {
+        if (stageKey === "checkout_build" && status === "completed") {
+          throw new Error("Simulated Stage 1 completed updateStage failure");
+        }
+      },
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    const stage1Result = await executor.executeAttempt(stage1FailCtx);
+    assert.equal(stage1Result.status, "failed");
+    assert.equal(stage1Result.verdict, "infra_error");
+    assert.equal(cleanupCalls.length, 1);
+    assert.equal(cleanupCalls[0]?.checkoutId, "valid-slot-1");
+    assert.equal(cleanupCalls[0]?.timeoutMs, 120_000);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });
 
