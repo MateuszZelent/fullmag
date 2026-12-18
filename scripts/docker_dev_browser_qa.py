@@ -3138,6 +3138,15 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
             or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
         raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
+    project = payload.get("project")
+    if (not isinstance(project, dict) or project.get("reopened") is not True
+            or not isinstance(project.get("project_id"), str) or not project["project_id"].strip()
+            or type(project.get("revision")) is not int or project["revision"] <= 0
+            or project.get("rule_id") != rule["id"]
+            or project.get("archive_sha256") != project.get("source_hash")
+            or any(not isinstance(project.get(k), str) or not SHA256_RE.fullmatch(project[k])
+                   for k in ("archive_sha256", "source_hash"))):
+        raise BuildControlError("Woodpile portable project round trip is incomplete")
     images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
     stages = {"before", "draft", "comparison", "reopened"}
     if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):

@@ -48,6 +48,40 @@ async function get(path, session = result.session) {
   return response.json();
 }
 
+// Use only the portable project byte endpoints. No server path, user archive,
+// session replacement or solve is needed to validate a project round trip.
+async function reopenProject(saved) {
+  const post = async (suffix, data) => {
+    const response = await page.request.post(new URL("/v2/persistence/projects" + suffix, proxy.origin).href,
+      { data, timeout: Math.min(60_000, budget()), maxRetries: 0 });
+    assert(response.ok(), "Project " + suffix + " HTTP " + response.status());
+    return response.json();
+  };
+  const scene = await get(root + "/model/scene");
+  assert.equal(scene.version, "scene.v2");
+  assert.deepEqual(scene.objects.map(o => o.id), [objectId]);
+  const blank = await post("", { name: "Woodpile coupon QA" });
+  const display_name = "woodpile-qa.fms";
+  const authored = await post("/authoring", {
+    display_name, archive_base64: blank.archive_base64, expected_project_id: blank.project_id,
+    expected_revision: blank.revision, scene_document: scene,
+  });
+  const opened = await post("/open", { display_name, archive_base64: authored.archive_base64 });
+  assert.equal(opened.project_id, blank.project_id);
+  assert.equal(opened.revision, authored.revision);
+  assert(opened.revision > blank.revision && opened.source_hash);
+  const archiveHash = sha(Buffer.from(authored.archive_base64, "base64"));
+  assert.equal(opened.source_hash.replace(/^sha256:/, ""), archiveHash);
+  const reopened = opened.authoring_scene_document;
+  assert.deepEqual(reopened.objects.map(o => o.id), [objectId]);
+  assert.deepEqual(reopened.objects[0].geometry, scene.objects[0].geometry);
+  const rules = reopened.objects[0].object_mesh.size_fields.filter(f => f.kind === "LocalRule");
+  assert.deepEqual(rules.map(f => f.params), saved);
+  return { project_id: opened.project_id, revision: opened.revision, reopened: true,
+    archive_sha256: archiveHash,
+    source_hash: opened.source_hash.replace(/^sha256:/, ""), rule_id: rules[0].params.id };
+}
+
 async function fixture() {
   const { session, solver, lifecycle } = await get(root + "/status", null);
   assert.equal(session.name, "woodpile_mesh_qa");
@@ -303,6 +337,8 @@ async function run() {
   await capture("comparison");
   assert.notEqual(digest(current), digest(baseline));
   result.comparison = { before_sha256: digest(baseline), after_sha256: digest(current), passed: true };
+  phase = "portable project reopen";
+  result.project = await reopenProject(saved);
   phase = "reopen";
   await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
   await openMesh();

@@ -1510,6 +1510,8 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             policy=dict(conflict_status=409, draft_preserved=True, readback_after_loss=True, writes=2),
             recovery=dict(submitted=2, command_id="cmd", body_sha256="d"*64, matched_intent=True, identical=True),
             cancelled_before_submit=True,
+            project=dict(project_id="fixture", revision=2, archive_sha256="e"*64, source_hash="e"*64,
+                         rule_id="q", reopened=True),
             canvas_after=dict(visible=True, context_lost=False, width=1200, height=800),
             images_sha256={k:hashlib.sha256(bytes.fromhex("ffd8ff")+k.encode()+bytes.fromhex("ffd9")).hexdigest()
                            for k in ("before","draft","comparison","reopened")},
@@ -1530,6 +1532,9 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             ("source_sha256_after", dict(runner="b" * 64)), ("build", dict(generation=False)),
             ("build", dict(applied_hits=0)), ("comparison", dict(after_sha256="b" * 64)),
             ("selection", dict(method="list-only")),
+            ("project", dict(reopened=False)), ("project", dict(rule_id="other")),
+            ("project", dict(source_hash="")), ("project", dict(archive_sha256="bad")),
+            ("project", dict(source_hash="f"*64)),
             ("build", dict(count=0)), ("build", dict(median_m=-1)),
             ("policy", dict(readback_after_loss=False)), ("recovery", dict(matched_intent=False)), ("recovery", dict(submitted=1)),
             ("recovery", dict(identical=False)),
