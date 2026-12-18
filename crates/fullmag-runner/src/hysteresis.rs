@@ -1021,7 +1021,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     field_every_n,
                     display_selection,
                     interrupt_requested,
-                    initial_snapshot,
+                    initial_snapshot && point_idx == 0,
                     on_step,
                     &mut performance,
                     backend_session,
@@ -3901,7 +3901,7 @@ fn execute_settle_step_at_field(
     terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
     performance.begin_hysteresis_segment();
-    let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);
+    let _ = display_selection;
     match backend_plan {
         BackendPlanIR::Fdm(fdm) => {
             let mut mutated_fdm = fdm.clone();
@@ -3931,9 +3931,10 @@ fn execute_settle_step_at_field(
                 field_cadence: crate::LiveFieldCadence::new(
                     field_every_n,
                     backend_session.live_field_min_interval,
-                ),
+                )
+                .without_full_catalog(),
                 initial_snapshot,
-                display_selection: live_display_selection,
+                display_selection: None,
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
@@ -4048,9 +4049,10 @@ fn execute_settle_step_at_field(
                 field_cadence: crate::LiveFieldCadence::new(
                     field_every_n,
                     backend_session.live_field_min_interval,
-                ),
+                )
+                .without_full_catalog(),
                 initial_snapshot,
-                display_selection: live_display_selection,
+                display_selection: None,
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
@@ -4211,7 +4213,8 @@ fn execute_settle_step_at_field(
             let live_cadence = crate::LiveFieldCadence::new(
                 field_every_n,
                 backend_session.live_field_min_interval,
-            );
+            )
+            .without_full_catalog();
             let mut executed = match resolution.engine {
                 #[cfg(feature = "cuda")]
                 dispatch::FdmEngine::CudaFdm => backend_session
@@ -4286,6 +4289,15 @@ fn annotate_hysteresis_live_update(
     let Some((point_idx, H_mT, settle_idx, step)) = hysteresis_progress else {
         return update;
     };
+    // Inner settle solvers emit their own local terminal flags and local-step
+    // derived field catalogs (`eden_total`, `H_demag`, etc.). Those belong to
+    // the sub-solve, not the outer hysteresis stage timeline: forwarding them
+    // prematurely marks the stage finished and leaves orphaned derived fields
+    // whose local `source_step` does not match the outer stage scalar timeline.
+    update.finished = false;
+    update.terminal_field_snapshot = false;
+    update.preview_field = None;
+    update.cached_preview_fields = None;
     update.hysteresis_field_m_t.get_or_insert(H_mT);
     if let Some(point_idx) = point_idx {
         update
@@ -9003,6 +9015,56 @@ mod tests {
         assert_eq!(saturation.hysteresis_field_m_t, Some(300.0));
         assert_eq!(saturation.hysteresis_point_index, None);
         assert_eq!(saturation.hysteresis_settle_step_index, Some(0));
+
+        let inner_terminal = StepUpdate {
+            coupled_checkpoint: None,
+            stats: StepStats {
+                step: 200,
+                ..StepStats::default()
+            },
+            grid: [4, 1, 1],
+            fem_mesh_generation_id: None,
+            magnetization: Some(vec![1.0, 0.0, 0.0]),
+            preview_field: Some(crate::types::LivePreviewField {
+                config_revision: 0,
+                source_step: 200,
+                source_time_seconds: Some(2.0e-11),
+                source_revision: 200,
+                materialized_at_unix_ms: 0,
+                materialization_wall_time_ns: 0,
+                quantity: "eden_total".to_string(),
+                unit: "J/m^3".to_string(),
+                spatial_kind: "mesh".to_string(),
+                quantity_domain: "magnetic_only".to_string(),
+                preview_grid: [4, 1, 1],
+                original_grid: [4, 1, 1],
+                vector_field_values: vec![1.0],
+                x_chosen_size: 4,
+                y_chosen_size: 1,
+                applied_x_chosen_size: 4,
+                applied_y_chosen_size: 1,
+                applied_layer_stride: 1,
+                auto_downscaled: false,
+                auto_downscale_message: None,
+                active_mask: None,
+            }),
+            cached_preview_fields: Some(Vec::new()),
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: true,
+            finished: true,
+            magnetization_carrier: None,
+        };
+        let sanitized =
+            annotate_hysteresis_live_update(inner_terminal, Some((Some(0), 100.0, 1, &step)));
+        assert!(!sanitized.finished);
+        assert!(!sanitized.terminal_field_snapshot);
+        assert!(sanitized.preview_field.is_none());
+        assert!(sanitized.cached_preview_fields.is_none());
     }
 
     #[test]
