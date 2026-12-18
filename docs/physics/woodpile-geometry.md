@@ -391,6 +391,14 @@ Progi wykrywają niestabilność pomiaru przy dalszym zagęszczaniu. Zgodność
 nie dowodzi zbieżności rozwiązania równowagowego ani wystarczającej
 rozdzielczości poza oknem. Wyniki CPU i GPU kwalifikujemy oddzielnie.
 
+W E porównujemy lokalne 2 nm z B z globalnymi 2 nm w materiale przy tym
+samym Airboxie. Dla tej samej spirali i tego samego urządzenia sprawdzamy
+różnice tych samych czterech obserwabli z progami jak w C. Wartością
+odniesienia jest E. Osobno raportujemy ilorazy B/E liczby węzłów, czasu
+całej próby i szczytu RSS. Dwie różne siatki i pomiar na obu są niezbędne,
+aby ocenić porównywalność. Przekroczenie budżetu E pozostawia porównanie
+bez wyniku. Nie zmienia oceny zbieżności trzech poziomów lokalnych.
+
 W R3 przyjmujemy dla niklu 400 kA/m i 8 pJ/m, zgodnie z sekcją
 *Micromagnetic Simulations*. Liczbę 193,6 GHz/T interpretujemy jako
 współczynnik częstości kołowej w rad/(s T). Mnożymy ją przez przenikalność

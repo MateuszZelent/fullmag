@@ -744,7 +744,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
 
         report = {"schema": "woodpile.convergence.v1", "device": "gpu",
                   "trials": {key: {"status": "measured", "native": {"device": "gpu"}}
-                             for key in ("B", "C1", "C0.5")}, "comparison": {"passed": True}}
+                             for key in ("B", "C1", "C0.5", "E")}, "comparison": {"passed": True},
+                  "global_control": {"comparable": False}}
         def output():
             return ("WOODPILE_CONVERGENCE " + json.dumps(report) + "\n").encode()
 
@@ -752,6 +753,14 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertEqual(authoring._convergence_report(gpu, output()), report)
         with self.assertRaises(authoring.BuildControlError):
             authoring._convergence_report("woodpile-convergence-cpu", output())
+        global_trial = report["trials"].pop("E")
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report(gpu, output())
+        report["trials"]["E"] = {"status": "budget_exceeded"}
+        report["global_control"]["comparable"] = None
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+        report["trials"]["E"] = global_trial
+        report["global_control"]["comparable"] = False
         report["trials"]["C1"]["native"]["device"] = "cpu"
         with self.assertRaises(authoring.BuildControlError):
             authoring._convergence_report(gpu, output())

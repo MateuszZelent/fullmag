@@ -230,10 +230,14 @@ def _convergence_report(scope, stdout):
     trials = report.get('trials', {})
     passed = report.get('comparison', {}).get('passed')
     if (report.get('schema') != 'woodpile.convergence.v1' or report.get('device') != device
-            or set(trials) != {'B', 'C1', 'C0.5'} or type(passed) is not bool
+            or set(trials) != {'B', 'C1', 'C0.5', 'E'} or type(passed) is not bool
+            or 'comparable' not in report.get('global_control', {})
+            or (report['global_control']['comparable'] is not None
+                and (type(report['global_control']['comparable']) is not bool
+                     or any(trials[k].get('status') != 'measured' for k in ('B', 'E'))))
             or any(t.get('native', {}).get('device') != device for t in trials.values()
                    if t.get('status') == 'measured')
-            or (passed and any(t.get('status') != 'measured' for t in trials.values()))):
+            or (passed and any(trials[k].get('status') != 'measured' for k in ('B', 'C1', 'C0.5')))):
         raise BuildControlError('Woodpile convergence report does not match the requested device or levels')
     return report
 
@@ -273,7 +277,7 @@ def _check_timeout(scope, command):
     if scope in WOODPILE_R3:
         return 600 + 120
     if scope in WOODPILE_CONVERGENCE:
-        return 3 * 600 + 120
+        return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
     if scope in ('static-field-probes', 'woodpile-rust-contracts') and '/root/.cargo/bin/cargo' in command:

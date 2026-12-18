@@ -1,4 +1,4 @@
-"""Case C. Strict native exchange probe on the three local mesh levels."""
+"""Cases C and E. Strict native exchange probe on three local levels and a global control."""
 
 from __future__ import annotations
 
@@ -191,6 +191,15 @@ def assess(case, device, asset, metadata, result):
     identity = match_mesh(asset["mesh"], mesh)
     for report in (asset["build_report"], plan["mesh_build_report"]):
         coverage = field_coverage(case, report["size_fields_realized"])
+        if case == CASES["E"]:
+            targets = report.get("effective_per_object_targets") or {}
+            air = report.get("effective_airbox_target") or {}
+            if (not coverage["complete"] or coverage["fields"] or len(targets) != 1
+                    or not math.isclose(next(iter(targets.values())).get("hmax") or 0., case.hmax)
+                    or not math.isclose(air.get("hmax") or 0., 30 * NM)):
+                raise ValueError("the global control must use 2 nm in the body and 30 nm in air without local rules")
+            zone, params = None, {"body_hmax_m": case.hmax, "airbox_hmax_m": air["hmax"]}
+            continue
         if not coverage["complete"] or coverage["applied"] != 1:
             raise ValueError("the central refinement was not applied")
         rule, = coverage["fields"]
@@ -285,23 +294,35 @@ def run_native(case, *, device, directory):
                 prepare_s=prepared - started, native_and_output_s=elapsed)
 
 
+def differences(candidate, reference):
+    changes = {}
+    for key, absolute in ABSOLUTE.items():
+        value = np.asarray(reference[key])
+        delta = float(np.linalg.norm(value - candidate[key]))
+        magnitude = float(np.linalg.norm(value))
+        tolerance = absolute + RELATIVE * magnitude
+        changes[key] = dict(absolute=delta, relative=delta / magnitude if magnitude else None,
+                            tolerance=tolerance, passed=delta <= tolerance)
+    return changes
+
+
+def compare_global(local, control):
+    if any(row["status"] != "measured" for row in (local, control)):
+        return dict(comparable=None, reason="unmeasured local or global control")
+    if local["topology_sha256"] == control["topology_sha256"]:
+        return dict(comparable=None, reason="local and global meshes must be distinct")
+    changes = differences(local, control)
+    return dict(comparable=all(v["passed"] for v in changes.values()), changes=changes,
+                cost_B_over_E={k: local[k] / control[k] for k in ("nodes", "elapsed_s", "peak_rss_bytes")})
+
+
 def convergence(rows):
     if any(rows[k].get("status") != "measured" for k in LEVELS):
         return dict(passed=False, reason="unmeasured level")
     if (len({rows[k]["topology_sha256"] for k in LEVELS}) != 3
             or not rows["B"]["median_edge_m"] > rows["C1"]["median_edge_m"] > rows["C0.5"]["median_edge_m"]):
         return dict(passed=False, reason="three distinct and progressively finer meshes required")
-    pairs = {}
-    for previous, fine in zip(LEVELS, LEVELS[1:]):
-        changes = {}
-        for key, absolute in ABSOLUTE.items():
-            value = np.asarray(rows[fine][key])
-            delta = float(np.linalg.norm(value - rows[previous][key]))
-            magnitude = float(np.linalg.norm(value))
-            tolerance = absolute + RELATIVE * magnitude
-            changes[key] = dict(absolute=delta, relative=delta / magnitude if magnitude else None,
-                                tolerance=tolerance, passed=delta <= tolerance)
-        pairs[fine] = changes
+    pairs = {fine: differences(rows[previous], rows[fine]) for previous, fine in zip(LEVELS, LEVELS[1:])}
     return dict(pairs=pairs, passed=all(v["passed"] for v in pairs[LEVELS[-1]].values()))
 
 
@@ -310,16 +331,18 @@ def main():
     parser.add_argument("--device", required=True, choices=["cpu", "gpu"])
     device = parser.parse_args().device
     trials = {}
-    for key in LEVELS:
+    for key in (*LEVELS, "E"):
         # Keep cleanup in the supervisor even if it must terminate the measured child.
         with tempfile.TemporaryDirectory(prefix="woodpile-static-") as directory:
             trials[key] = bounded_trial(key, 600, 4096 * 1024**2, measurement=run_native,
                                         device=device, directory=directory)
     comparison = convergence(trials)
+    control = compare_global(trials["B"], trials["E"])
     report = dict(schema="woodpile.convergence.v1", device=device, trials=trials, comparison=comparison,
-                  absolute_tolerances=ABSOLUTE, relative_tolerance=RELATIVE, wavelength_m=WAVELENGTH)
+                  global_control=control, absolute_tolerances=ABSOLUTE, relative_tolerance=RELATIVE, wavelength_m=WAVELENGTH)
     print("WOODPILE_CONVERGENCE " + json.dumps(report, allow_nan=False), flush=True)
-    return 0 if comparison["passed"] else 1
+    global_checked = control["comparable"] is not None or trials["E"]["status"] == "budget_exceeded"
+    return 0 if comparison["passed"] and global_checked else 1
 
 
 if __name__ == "__main__":

@@ -87,7 +87,11 @@ just docker-dev-control-checks "$PWD" woodpile-convergence-gpu
 just docker-dev-control-checks "$PWD" static-field-probes
 ```
 
-Dwie pierwsze próby uruchamiają `convergence.py` dla B, C1 i C0.5. Każdy
+Dwie pierwsze próby uruchamiają `convergence.py` dla B, C1, C0.5 i E.
+Pole `global_control` porównuje B z E, w tym koszt B/E dla liczby węzłów,
+czasu i szczytu RSS. Wartość `comparable: false` oznacza zmierzoną różnicę
+powyżej progu, a `null` brak podstaw do porównania. Limit E nie unieważnia
+odrębnego wyniku zbieżności lokalnej. Każdy
 poziom ma ten sam budżet co próba siatkowania. Wymagamy trzech różnych
 siatek i malejącej mediany najdłuższej krawędzi w oknie środkowym.
 Pole początkowe to spirala w XY o długości fali 300 nm, jedyną energią

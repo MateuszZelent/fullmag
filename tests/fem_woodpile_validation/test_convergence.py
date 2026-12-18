@@ -141,6 +141,18 @@ class ConvergenceTests(unittest.TestCase):
         result = dict(status="completed", final_magnetization=m.tolist(), resolved_output_storage=storage,
                       steps=[dict(step=0, time=0., dt=0., e_ex=expected)])
         self.assertEqual(assess(CASES["B"], "cpu", asset, meta, result)["run_id"], "test-run")
+        with self.assertRaises(ValueError):
+            assess(CASES["E"], "cpu", asset, meta, result)
+        global_asset = dict(asset, build_report={
+            "size_fields_realized": [], "effective_per_object_targets": {"sample": {"hmax": 2e-9}},
+            "effective_airbox_target": {"hmax": 30e-9},
+        })
+        global_meta = copy.deepcopy(meta)
+        global_meta["execution_plan"]["backend_plan"]["mesh_build_report"] = global_asset["build_report"]
+        self.assertIsNone(assess(CASES["E"], "cpu", global_asset, global_meta, result)["applied_target"])
+        global_asset["build_report"]["effective_per_object_targets"]["sample"]["hmax"] = 5e-9
+        with self.assertRaisesRegex(ValueError, "global"):
+            assess(CASES["E"], "cpu", global_asset, global_meta, result)
         with self.assertRaisesRegex(ValueError, "target"):
             assess(CASES["C1"], "cpu", asset, meta, result)
         for bad in (dict(resolved_output_storage={"run_id": "foreign"}), dict(steps=[]),
@@ -163,6 +175,20 @@ class ConvergenceTests(unittest.TestCase):
         self.assertAlmostEqual(result["window_m3"] / volume, 1.)
         with self.assertRaises(ValueError):
             integrate_p1(nodes, cells[:, [0, 2, 1, 3]], m)
+
+    def test_global_control_is_separate_from_local_convergence(self):
+        from convergence import compare_global
+
+        local = dict(status="measured", energy_j=2e-18, moment_a_m2=[0., 0., 0.],
+                     reduced_moment=[0., 0., 0.], mean_m_window=[1., 0., 0.],
+                     nodes=10, elapsed_s=3., peak_rss_bytes=200, topology_sha256="b"*64)
+        shared = dict(local, nodes=20, elapsed_s=4., peak_rss_bytes=160, topology_sha256="e"*64)
+        result = compare_global(local, shared)
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["cost_B_over_E"], dict(nodes=.5, elapsed_s=.75, peak_rss_bytes=1.25))
+        self.assertFalse(compare_global(local, dict(shared, energy_j=2.2e-18))["comparable"])
+        self.assertIsNone(compare_global(local, {"status": "budget_exceeded"})["comparable"])
+        self.assertIsNone(compare_global(local, local)["comparable"])
 
     def test_two_finest_levels_must_agree_and_three_meshes_must_be_distinct(self):
         measured = dict(status="measured", energy_j=2e-18, moment_a_m2=[0., 0., 0.],
