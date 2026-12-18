@@ -28,6 +28,26 @@ def run_instructions():
 
 
 class MfemCudaFastCompileTests(unittest.TestCase):
+    def test_gcc11_workaround_is_limited_to_one_mfem_cuda_translation_unit(self):
+        fixes = [cmd for cmd in run_instructions() if "-fno-tree-sra" in cmd]
+        self.assertEqual(len(fixes), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = root / "fem/integ/bilininteg_vecdiv_pa.cpp"
+            unit.parent.mkdir(parents=True)
+            unit.touch()
+            original = "project(mfem)\n"
+            cmake = root / "CMakeLists.txt"
+            cmake.write_text(original)
+            cmd = fixes[0].replace("/tmp/build/mfem", shlex.quote(directory))
+            subprocess.run(["bash", "-ec", cmd], check=True, timeout=10)
+            self.assertEqual(cmake.read_text().splitlines(), [
+                "project(mfem)", "",
+                'if(MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")',
+                '  set_property(SOURCE fem/integ/bilininteg_vecdiv_pa.cpp APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=-fno-tree-sra")',
+                'endif()',
+            ])
+
     def configure(self, level, *, supported=True, help_fails=False):
         command = next(value for value in run_instructions()
                        if "cmake -S /tmp/build/mfem -B /tmp/build/mfem/build " in value)

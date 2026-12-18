@@ -259,6 +259,14 @@ RUN set -eu; \
 # MFEM installation uses PETSc or SLEPc (MFEM_USE_PETSC/SLEPC stay off), so
 # both MFEM prefixes are built before PETSc: a PETSc/SLEPc configuration
 # change then reuses the cached MFEM CUDA layer, which is the slowest step.
+# GCC 11 ICEs in the GIMPLE SRA pass on NVCC's generated vecdiv host code.
+# Retain the release profile and device optimizations for this source.
+RUN test -f /tmp/build/mfem/fem/integ/bilininteg_vecdiv_pa.cpp && \
+    printf '%s\n' '' \
+      'if(MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")' \
+      '  set_property(SOURCE fem/integ/bilininteg_vecdiv_pa.cpp APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=-fno-tree-sra")' \
+      'endif()' >> /tmp/build/mfem/CMakeLists.txt
+
 ARG FULLMAG_MFEM_BUILD_JOBS=1
 # Opt-in DEV tradeoff: faster MFEM GPU compilation may reduce kernel performance.
 # Keep 0 compatible with the default/release CUDA toolchain.
