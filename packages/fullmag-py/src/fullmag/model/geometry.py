@@ -445,9 +445,14 @@ def _apply_unit_scale(
     scale: ImportedGeometryScale,
     unit_scale: float,
 ) -> ImportedGeometryScale:
-    if isinstance(scale, (int, float)):
+    if isinstance(scale, (str, bytes, bool)):
+        raise TypeError("scale must be a positive number or 3-vector")
+    if isinstance(scale, Real):
         return float(scale) * unit_scale
-    return tuple(float(component) * unit_scale for component in scale)
+    components = tuple(scale)
+    if len(components) != 3 or any(isinstance(v, bool) or not isinstance(v, Real) for v in components):
+        raise ValueError("scale must be a positive number or 3-vector")
+    return tuple(float(component) * unit_scale for component in components)
 
 
 def _normalize_import_volume(volume: ImportedGeometryVolume | None) -> ImportedGeometryVolume:
@@ -475,7 +480,7 @@ class ImportedGeometry(_GeometryOps):
         object.__setattr__(self, "units", normalized_units)
         object.__setattr__(self, "volume", _normalize_import_volume(self.volume))
         effective_scale = _apply_unit_scale(self.scale, unit_scale)
-        if isinstance(self.scale, (int, float)):
+        if isinstance(effective_scale, float):
             object.__setattr__(self, "scale", require_positive(float(effective_scale), "scale"))
         else:
             normalized_scale = as_vector3(effective_scale, "scale")

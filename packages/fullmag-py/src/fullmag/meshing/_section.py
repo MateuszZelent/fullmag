@@ -1,0 +1,101 @@
+"""Static views of published Tet4 meshes. No remeshing or material inference."""
+from __future__ import annotations
+
+from itertools import combinations
+from typing import Any
+
+import numpy as np
+
+
+def _batches(mesh):
+    if np.any(np.asarray(mesh.cell_types) != "tet4"):
+        raise ValueError("Section and probe require Tet4 cells")
+    nodes = np.asarray(mesh.nodes)
+    cells = np.asarray(mesh.elements)
+    markers = np.asarray(mesh.element_markers)
+    if (nodes.ndim != 2 or nodes.shape[1] != 3 or cells.shape != (len(markers), 4)
+            or len(mesh.cell_types) != len(markers) or cells.dtype.kind not in "ui"):
+        raise ValueError("Inconsistent Tet4 data or markers")
+    for first in range(0, len(cells), 32768):
+        batch = cells[first:first + 32768]
+        if batch.min() < 0 or batch.max() >= len(nodes):
+            raise ValueError("Invalid Tet4 connectivity")
+        xyz = np.asarray(nodes[batch], dtype=np.float64)
+        if not np.all(np.isfinite(xyz)):
+            raise ValueError("Nonfinite mesh coordinate")
+        yield xyz, markers[first:first + len(batch)]
+
+
+def section_mesh(mesh: Any, *, axis: int, offset: float) -> dict:
+    """Return world-space edge segments in m, plus a marker and edge count per cut cell."""
+    if type(axis) is not int or axis not in range(3) or not np.isfinite(offset):
+        raise ValueError("Expected axis 0, 1 or 2 and a finite offset in metres")
+    lines, counts, regions = [], [], []
+    u, v = (axis + 1) % 3, (axis + 2) % 3
+    for xyz, markers in _batches(mesh):
+        d = xyz[:, :, axis] - offset
+        for i in np.flatnonzero((d.min(axis=1) <= 0) & (d.max(axis=1) >= 0)):
+            p = list(xyz[i, d[i] == 0])
+            for a, b in combinations(range(4), 2):
+                if d[i, a] * d[i, b] < 0:
+                    t = d[i, a] / (d[i, a] - d[i, b])
+                    point = (1-t) * xyz[i, a] + t * xyz[i, b]
+                    point[axis] = offset
+                    p.append(point)
+            if len(p) < 3:
+                continue
+            center = np.mean(p, axis=0)
+            p.sort(key=lambda q: np.arctan2(q[v]-center[v], q[u]-center[u]))
+            lines.extend(zip(p, p[1:]+p[:1]))
+            counts.append(len(p))
+            regions.append(int(markers[i]))
+    return dict(lines_m=np.asarray(lines, dtype=float).reshape(-1, 2, 3),
+                edge_counts=counts, markers=regions)
+
+
+def line_probe(mesh: Any, *, start, end) -> list[dict]:
+    """Ordered runs on a finite SI segment. A None marker denotes outside the mesh."""
+    a, b = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    if a.shape != (3,) or b.shape != (3,) or not np.all(np.isfinite([a,b])):
+        raise ValueError("Expected finite 3D endpoints in metres")
+    length = float(np.linalg.norm(b-a))
+    if not length:
+        raise ValueError("Probe endpoints must be distinct")
+    epsilon = 1e-10
+    intervals = []
+    for xyz, markers in _batches(mesh):
+        keep = np.all((xyz.min(axis=1) <= np.maximum(a,b))
+                      & (xyz.max(axis=1) >= np.minimum(a,b)), axis=1)
+        p = xyz[keep]
+        if not len(p):
+            continue
+        try:
+            # One solve per cell for both endpoint barycentric coordinates.
+            points = np.linalg.solve((p[:, 1:] - p[:, :1]).transpose(0,2,1),
+                                     (np.array([a,b]) - p[:, :1]).transpose(0,2,1))
+        except np.linalg.LinAlgError as error:
+            raise ValueError("Degenerate element on probe") from error
+        weights = np.concatenate((points, 1-points.sum(axis=1,keepdims=True)), axis=1)
+        w0 = weights[:,:,0]
+        delta = weights[:,:,1] - w0
+        parallel = np.abs(delta) <= epsilon
+        t = np.divide(-w0, delta, out=np.zeros_like(w0), where=~parallel)
+        lo = np.maximum(0, np.where(delta > epsilon, t, 0).max(axis=1))
+        hi = np.minimum(1, np.where(delta < -epsilon, t, 1).min(axis=1))
+        valid = (hi-lo > epsilon) & ~np.any(parallel & (w0 < -epsilon), axis=1)
+        intervals.extend(zip(lo[valid].tolist(),hi[valid].tolist(),markers[keep][valid].tolist()))
+    runs: list[dict] = []
+    cursor = 0.
+    for lo, hi, marker in sorted(intervals):
+        if lo < cursor - epsilon:
+            raise ValueError("Probe is ambiguous on a shared face or overlapping cells. Move it slightly.")
+        if lo > cursor + epsilon:
+            runs.append(dict(marker=None, length_m=(lo-cursor)*length, cells=0))
+        if not runs or runs[-1]["marker"] != marker:
+            runs.append(dict(marker=int(marker), length_m=0., cells=0))
+        runs[-1]["length_m"] += (hi-lo)*length
+        runs[-1]["cells"] += 1
+        cursor = hi
+    if cursor < 1-epsilon:
+        runs.append(dict(marker=None, length_m=(1-cursor)*length, cells=0))
+    return runs

@@ -411,6 +411,20 @@
       "evidence_status": "planned_contract"
     },
     {
+      "id": "stl-shell-inspection",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "inspect_stl",
+      "responsibility": "Inspect scaled source geometry, nesting and material volume before meshing.",
+      "backend": "FEM geometry input"
+    },
+    {
+      "id": "stl-shell-inspection-test",
+      "path": "packages/fullmag-py/tests/test_stl_inspection.py",
+      "symbol": "test_scaled_bounds_exact_nesting_no_implicit_coating",
+      "responsibility": "Test anisotropic scaling and a cavity without assuming coating thickness.",
+      "backend": "FEM geometry input"
+    },
+    {
       "id": "stl-shell-classifier",
       "path": "packages/fullmag-py/src/fullmag/meshing/_stl_shells.py",
       "symbol": "classify_closed_shells",
@@ -474,6 +488,20 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
       "symbol": "install_local_zone",
       "responsibility": "Apply the current Gmsh distance and threshold fields."
+    },
+    {
+      "id": "local-section_mesh",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "section_mesh",
+      "responsibility": "World-space plane intersections for Tet4 cells.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "local-line_probe",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "line_probe",
+      "responsibility": "Ordered positive-length intervals by marker.",
+      "backend": "FEM CPU/GPU"
     }
   ],
   "public_api": {
@@ -741,6 +769,72 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
         "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "fm.mesh_diagnostics.section_mesh.mesh",
+        "type": "Tet4 mesh",
+        "default": "required",
+        "si_unit": "SI",
+        "validation": "Complete Tet4 connectivity.",
+        "meaning": "Published mesh in world coordinates.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh"
+      },
+      {
+        "python": "fm.mesh_diagnostics.section_mesh.axis",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "0, 1 or 2.",
+        "meaning": "Axis normal to the plane.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh"
+      },
+      {
+        "python": "fm.mesh_diagnostics.section_mesh.offset",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite.",
+        "meaning": "Coordinate of the plane.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh"
+      },
+      {
+        "python": "fm.mesh_diagnostics.line_probe.mesh",
+        "type": "Tet4 mesh",
+        "default": "required",
+        "si_unit": "SI",
+        "validation": "Complete Tet4 connectivity and cell markers.",
+        "meaning": "Published mesh in world coordinates.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe"
+      },
+      {
+        "python": "fm.mesh_diagnostics.line_probe.start",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Three finite coordinates.",
+        "meaning": "First endpoint.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe"
+      },
+      {
+        "python": "fm.mesh_diagnostics.line_probe.end",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and distinct from start.",
+        "meaning": "Last endpoint.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe"
       }
     ]
   }

@@ -14,11 +14,31 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
+from .meshing._section import line_probe, section_mesh
+
+__all__ = ["section_mesh", "line_probe", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
 
 _CHUNK = 32768
 _SCHEMA = "fullmag.mesh-convergence.v1"
 _Row = dict[str, Any]
+
+
+def inspect_stl(geometry: Any, *, source_root: str | Path | None = None) -> _Row:
+    """Inspect one imported STL in metres, without repairing geometry or invoking Gmsh.
+
+    Use ImportedGeometry(units=..., scale=...) to declare the source coordinates.
+    A closed outer surface alone does not establish a coating thickness.
+    Open, intersecting and ambiguous shell boundaries raise ValueError.
+    """
+    from .model.geometry import ImportedGeometry
+    from .meshing._stl_shells import stl_summary
+    from .meshing.surface_assets import _load_stl_triangles, _resolve_surface_asset_path
+
+    if not isinstance(geometry, ImportedGeometry) or Path(geometry.source).suffix.lower() != ".stl":
+        raise ValueError("inspect_stl requires an ImportedGeometry with an STL source")
+    path = _resolve_surface_asset_path(geometry.source, source_root=source_root)
+    triangles = _load_stl_triangles(path) * geometry.scale
+    return stl_summary(triangles, geometry.scale, owner=geometry.geometry_name)
 
 
 def _cell_metrics(xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

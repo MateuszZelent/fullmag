@@ -30,6 +30,7 @@ from fullmag.model.geometry import (
 )
 
 from ._gmsh_stl_shells import StlTopologyError
+from ._stl_shells import stl_summary
 from .gmsh_bridge import (
     ALGO_3D_DELAUNAY,
     ALGO_3D_FRONTAL,
@@ -64,7 +65,9 @@ from ._gmsh_swept import (
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
 from ._gmsh_types import MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
-from .surface_assets import _geometry_to_trimesh, _import_trimesh, build_surface_preview_payload
+from .surface_assets import (
+    _geometry_to_trimesh, _import_trimesh, _imported_source, build_surface_preview_payload,
+)
 from .voxelization import VoxelMaskData, voxelize_geometry
 
 
@@ -184,6 +187,7 @@ def _quality_reports_for_final_mixed_markers(
 
 # PR 2: target resolution extracted into _mesh_targets
 from ._mesh_targets import (
+    MeshOperationStatus,
     ResolvedAirboxTarget,
     ResolvedObjectPreviewTarget,
     ResolvedSharedDomainTargets,
@@ -281,9 +285,7 @@ def _reject_anonymous_import_fallback(geometries: Sequence[Geometry], error: Exc
     if len(geometries) <= 1:
         return
     for geometry in geometries:
-        while isinstance(geometry, Translate):
-            geometry = geometry.geometry
-        if isinstance(geometry, ImportedGeometry):
+        if _imported_source(geometry) is not None:
             raise StlTopologyError(
                 'Cannot fall back to concatenated STL: exact imported '
                 'source-component ownership would be lost'
@@ -3636,7 +3638,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         and bool(mesh_workflow.get("single_geometry_occ_direct")) is True
     ):
         single_geometry_occ_direct = (
-            len(geometries) == 1 and not isinstance(geometries[0], ImportedGeometry)
+            len(geometries) == 1 and _imported_source(geometries[0]) is None
             and not conformal_object_regions
         )
 
@@ -3655,6 +3657,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             )
     with tempfile.TemporaryDirectory(prefix="fullmag-fem-domain-components-") as tmp_dir:
         component_descriptors: list[ComponentDescriptor] = []
+        stl_measurements: list[MeshOperationStatus] = []
         trimesh_module: object | None = None
 
         def _prepare_component_descriptors() -> object:
@@ -3677,7 +3680,30 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                         ),
                     ),
                 )
-                comp_mesh = _sanitize_surface_mesh_for_stl_export(comp_mesh)
+                source = _imported_source(geometry)
+                if source is None:
+                    comp_mesh = _sanitize_surface_mesh_for_stl_export(comp_mesh)
+                else:
+                    if source.volume == "surface":
+                        raise StlTopologyError(
+                            "ImportedGeometry(volume='surface') is a surface_preview_mesh "
+                            "with solver_eligible=False. Use volume='full' for FEM."
+                        )
+                    try:
+                        details = stl_summary(
+                            np.asarray(comp_mesh.triangles), source.scale,
+                            owner=geometry.geometry_name, limit=32,
+                        )
+                    except ValueError as exc:
+                        raise StlTopologyError(
+                            f"Invalid closed STL shell topology for '{geometry.geometry_name}': {exc}"
+                        ) from exc
+                    stl_measurements.append(MeshOperationStatus(
+                        kind="stl_shells",
+                        scope=(geometry_object_ids or {}).get(geometry.geometry_name, geometry.geometry_name),
+                        requested=True, status="applied", actual_method="closed_shell_containment",
+                        details=details,
+                    ))
                 verts = np.asarray(comp_mesh.vertices)
                 b_min = tuple(float(v) for v in verts.min(axis=0))
                 b_max = tuple(float(v) for v in verts.max(axis=0))
@@ -3698,7 +3724,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             try:
                 _prepare_component_descriptors()
             except Exception as exc:
-                if len(geometries) == 1 and not isinstance(geometries[0], ImportedGeometry):
+                if len(geometries) == 1 and _imported_source(geometries[0]) is None:
                     single_geometry_occ_direct = True
                     fallbacks_triggered.append("component_surface_prep_failed")
                     emit_progress(
@@ -4809,6 +4835,10 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             ),
             magnetic_submesh_signatures=magnetic_submesh_signatures,
         )
+        if stl_measurements:
+            report = _dc_replace(
+                report, operation_statuses=[*report.operation_statuses, *stl_measurements],
+            )
         if classified_mesh.mixed_layer_topology_certificate is not None:
             certificate_payload = classified_mesh.mixed_layer_topology_certificate.to_dict()
             schema_version = certificate_payload.get("schema_version")

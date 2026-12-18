@@ -248,7 +248,7 @@ def load_surface_asset(
             bounds_max=tuple(float(value) for value in maxs),
         )
 
-    mesh = trimesh.load_mesh(path, force="mesh")
+    mesh = _imported_geometry_to_trimesh(ImportedGeometry(str(path)), trimesh)
     bounds = mesh.bounds
     return SurfaceAsset(
         path=path,
@@ -275,7 +275,7 @@ def build_surface_preview_payload(geometry: Geometry) -> dict[str, object] | Non
     if hasattr(mesh, "merge_vertices"):
         # The closed manifold already has shared nodes. The default 1e-8 m
         # merge tolerance can collapse distinct vertices of a nanoscale shell.
-        if not contains_woodpile(geometry):
+        if not contains_woodpile(geometry) and _imported_source(geometry) is None:
             mesh.merge_vertices()
 
     vertices = getattr(mesh, "vertices", None)
@@ -1465,6 +1465,12 @@ def _through_thickness_layer_heights(
     return [value / total for value in raw]
 
 
+def _imported_source(geometry: Geometry) -> ImportedGeometry | None:
+    while isinstance(geometry, (Translate, Transform)):
+        geometry = geometry.geometry if isinstance(geometry, Translate) else geometry.child
+    return geometry if isinstance(geometry, ImportedGeometry) else None
+
+
 def _imported_geometry_to_trimesh(geometry: ImportedGeometry, trimesh: Any) -> Any:
     source = Path(geometry.source)
     if source.suffix.lower() != ".stl":
@@ -1472,11 +1478,12 @@ def _imported_geometry_to_trimesh(geometry: ImportedGeometry, trimesh: Any) -> A
             "surface preview currently supports ImportedGeometry when the source is STL"
         )
 
-    mesh = trimesh.load_mesh(source, force="mesh")
-    mesh = mesh.copy()
-    scale = geometry.scale
-    if isinstance(scale, (int, float)):
-        mesh.apply_scale(float(scale))
-    else:
-        mesh.vertices *= scale
-    return mesh
+    # Tolerance welding or deduplication before validation can hide an open
+    # seam, erase a nanoscale cavity or silently repair a duplicated facet.
+    triangles = _load_stl_triangles(source)
+    if not len(triangles) or not np.isfinite(triangles).all():
+        raise ValueError("STL requires a nonempty array of finite triangles")
+    points, indices = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
+    return trimesh.Trimesh(
+        vertices=points * geometry.scale, faces=indices.reshape(-1, 3), process=False,
+    )

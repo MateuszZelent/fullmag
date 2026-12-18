@@ -77,6 +77,23 @@ topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
 lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
 Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 
+### Przekrój i sonda w gotowej siatce
+
+Dla elementów Tet4 przekrój jest wielokątem o wierzchołkach w punktach
+przecięcia krawędzi z płaszczyzną. Pomijamy punkt lub odcinek o zerowym
+polu. Na ścianie wspólnej obie komórki mogą dać ten sam trójkąt. Liczba
+przeciętych komórek służy do porównania rozdzielczości, bez sumowania pól.
+
+Sonda światowa o zadanym początku i końcu ogranicza parametr odcinka do
+przedziału od zera do jedności. W każdym tetraedrze przecina go z czterema
+przedziałami nieujemnych współrzędnych barycentrycznych, które są liniowe
+wzdłuż sondy. Długość dodatniego przecięcia to długość sondy pomnożona przez
+rozpiętość uzyskanego przedziału. Łączymy przyległe odcinki o tym samym
+markerze. Luka poza domeną jest oznaczona osobno. Współliniowość ze ścianą
+dwóch komórek o dodatniej długości przecięcia wymaga przesunięcia sondy.
+Marker zero oznacza powietrze we wspólnej domenie Fullmaga. Liczba przecięć
+z tetrami nie potwierdza dokładnej liczby warstw w siatce przeciąganej.
+
 (symbols-and-si-units)=
 ## 3. Symbols and SI units
 
@@ -152,6 +169,12 @@ Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 | `GeometryMeshHandle.local_rule.overrides` | `Mapping` | None | $\mathrm{m}$ | Positive finite values on included hits. | Size by hit ID. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.origin` | `Mapping` | None | $1$ | Generation, element index and quality metric. | Evidence for a static quality rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.field_origin` | `Mapping` | None | SI | Generation, revision, part, angle and edge length. | Evidence for a static angle rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `fm.mesh_diagnostics.section_mesh.mesh` | `Tet4 mesh` | required | SI | Complete Tet4 connectivity. | Published mesh in world coordinates. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh` |
+| `fm.mesh_diagnostics.section_mesh.axis` | `int` | required | $1$ | 0, 1 or 2. | Axis normal to the plane. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh` |
+| `fm.mesh_diagnostics.section_mesh.offset` | `float` | required | $\mathrm{m}$ | Finite. | Coordinate of the plane. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::section_mesh` |
+| `fm.mesh_diagnostics.line_probe.mesh` | `Tet4 mesh` | required | SI | Complete Tet4 connectivity and cell markers. | Published mesh in world coordinates. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
+| `fm.mesh_diagnostics.line_probe.start` | `Sequence[float]` | required | $\mathrm{m}$ | Three finite coordinates. | First endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
+| `fm.mesh_diagnostics.line_probe.end` | `Sequence[float]` | required | $\mathrm{m}$ | Finite and distinct from start. | Last endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
 | `study.mesh.save.path` | `str \| Path` | required | $1$ | otherwise `ValueError`; must end in `.fullmag-mesh` and resolve to a strictly valid shared-domain FEM mesh. | Native artifact destination. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::save_mesh_artifact` |
 | `study.mesh.load.path` | `str \| Path` | required | $1$ | Schema, digests, authoring fingerprint, topology fingerprint, markers, and certificates must validate. | Native artifact source. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::load_mesh_artifact` |
 | `study.mesh.load.expected_sha256` | `str \| None` | `None` | $1$ | When provided, 64 lowercase hexadecimal characters must match the full archive. A canonical reference must resolve beneath the script directory. | Opt into canonical transport of the exact native archive. | FEM CPU/GPU | `study.fem_domain_mesh.sha256` | `packages/fullmag-py/src/fullmag/world.py::StudyMeshHandle.load` |
@@ -411,6 +434,34 @@ pozostaje podglądem, bez objętościowego solvera FEM. Żądany mesh size i SI
 pozostają w authoringu, a rzeczywiste objętości, topologia i markery w raporcie
 oraz `geometry_assets.fem_domain_mesh_asset`.
 
+Przed siatkowaniem można przeprowadzić kontrolę źródła w Pythonie.
+
+```python
+import fullmag as fm
+
+part = fm.ImportedGeometry("sample.stl", units="nm", scale=1.0, name="sample")
+evidence = fm.mesh_diagnostics.inspect_stl(part)
+print(evidence["extent_m"], evidence["cavity_count"])
+```
+
+Współrzędne źródła mnożymy przez skalę każdej osi wyrażoną w metrach na
+jednostkę pliku. Zgodność całych krawędzi wyznacza składowe bez tolerancyjnego
+scalania wierzchołków. Identyczne trójkąty, także odwrócone, powodują odmowę
+przed naprawą lub generowaniem siatki. Klasyfikator sprawdza zamknięcie,
+przecięcia i zagnieżdżenie. Liczba wnęk obejmuje granice o nieparzystej
+głębokości. Objętość w m³ wynika z parzystości zagnieżdżenia. Pojedynczy
+obrys nie dowodzi istnienia powłoki materiałowej o zadanej grubości.
+Sprawdzenie zamknięcia nie zmienia trybu podglądu `volume="surface"`.
+
+W raporcie budowy `operation_statuses` wpis `stl_shells` ma zakres
+niezmiennego ID obiektu. Metryki dotyczą całego źródła, a lista pierwszych
+32 granic służy do prezentacji. Pełne wyniki można odczytać z funkcji
+`inspect_stl`. Na obiekcie importowanym wybieramy strefy ręczne, np.
+`target={"kind": "box", "center": [0., 0., 0.], "size": [2e-8] * 3}`
+w metodzie `mesh.local_rule`. STL nie przechowuje historii CAD, parametrów
+przenikania ani stabilnych identyfikatorów prętów. Selekcje parametryczne
+wymagają geometrii Woodpile. Zagęszczenie nie odtworzy utraconego detalu.
+
 Dla komponentów STL z typowanymi liczbowymi polami rozmiaru importer
 skaluje współrzędne robocze z metrów do mikrometrów przed klasyfikacją
 powierzchni. Parametry rozmiaru, airbox i selektory używają tego samego
@@ -540,6 +591,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 
 | Claim | Path | Stable symbol | Responsibility | Lane | Evidence |
 |---|---|---|---|---|---|
+| local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
+| local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-field-selection | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `resolve_local_rules` | Resolve each stable selector | FEM CPU/GPU | `test_local_mesh_rules.py` |
 | local-field-installation | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `install_local_zone` | Apply the SI target in Gmsh working units | FEM CPU/GPU | `tests/fem_woodpile_validation/qualify.py` |
 | Public API | `packages/fullmag-py/src/fullmag/world.py` | `class StudyMeshHandle` | `save`, `load`, `save_or_load`, `export`, `import_` | FEM CPU/GPU | `test_mesh_persistence.py` |
@@ -559,6 +612,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 
 | Semantyka powłok STL | `docs/physics/0100-mesh-and-region-discretization.md` | `DOC-ANCHOR:stl-shell-domain-contract` | Zachowanie wnęk, orientacji i partycji materiał/powietrze | FEM CPU/GPU | source contract; managed runtime NOT VERIFIED |
 | Klasyfikacja powłok STL | `packages/fullmag-py/src/fullmag/meshing/_stl_shells.py` | `classify_closed_shells` | Manifold, BVH/SAT, objętości ze znakiem i zawieranie | FEM geometry input | 23 source tests; actual BuckyBall source analysis |
+| Inspekcja STL | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `inspect_stl` | Skala SI, zagnieżdżenie, wnęki i objętość | FEM geometry input | source contract |
+| Kontrola importu | `packages/fullmag-py/tests/test_stl_inspection.py` | `test_scaled_bounds_exact_nesting_no_implicit_coating` | Skala trójosiowa i wnęka bez założenia powłoki | FEM geometry input | source test |
 | Wnętrze powłoki | `packages/fullmag-py/src/fullmag/meshing/_stl_shells.py` | `_winding` | Suma zorientowanych kątów bryłowych | FEM geometry input | Concave-parent and nesting source tests |
 | Materiał z wnękami | `packages/fullmag-py/src/fullmag/meshing/_gmsh_stl_shells.py` | `material_shell_volumes` | Zewnętrzna pętla i bezpośrednie otwory, owner z element IDs | FEM geometry input | Generic Gmsh cube-domain diagnostics; managed runtime NOT VERIFIED |
 | Współrzędne robocze STL | `packages/fullmag-py/src/fullmag/meshing/_gmsh_generators.py` | `_stl_work_coordinate_scale` | Typowane pola liczbowe w mikrometrach; surowe wyrażenia i dolne polityki w SI | FEM CPU/GPU geometry input | source tests; managed BuckyBall NOT VERIFIED |
