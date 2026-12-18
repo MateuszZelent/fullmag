@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import copy
+import math
 from typing import cast
 
 from fullmag.model.antenna import RegionalFieldDrive
-from fullmag.model.dynamics import AdaptiveTimestep
+from fullmag.model.dynamics import AdaptiveTimestep, DEFAULT_GAMMA
 from fullmag.model.eigen import KPath, serialize_k_sampling
 from fullmag.model.outputs import SaveDispersion
 from fullmag.model.study import (
@@ -534,7 +535,31 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     study = stage.problem.study
     if study is None:
         return {"kind": "unknown", "entrypoint_kind": stage.entrypoint_kind}
-    if isinstance(study, (Hysteresis, IvSweep, BiasCurrentSweep, RfFrequencySweep)):
+    if isinstance(study, Hysteresis):
+        payload = {
+            **study.to_ir(),
+            "entrypoint_kind": stage.entrypoint_kind,
+        }
+        payload.pop("dynamics", None)
+        if study.dynamics is not None:
+            payload.update(
+                {
+                    "integrator": study.dynamics.integrator,
+                    "fixed_timestep": _text_number(study.dynamics.fixed_timestep),
+                    "adaptive_timestep": _stage_adaptive_timestep_draft(
+                        study.dynamics.adaptive_timestep
+                    ),
+                    "demag_interval_s": _text_number(
+                        study.dynamics.field_refresh.demag_interval_s
+                        if study.dynamics.field_refresh is not None
+                        else None
+                    ),
+                }
+            )
+            if not math.isclose(study.dynamics.gamma, DEFAULT_GAMMA):
+                payload["gamma"] = _text_number(study.dynamics.gamma)
+        return payload
+    if isinstance(study, (IvSweep, BiasCurrentSweep, RfFrequencySweep)):
         return {
             **study.to_ir(),
             "entrypoint_kind": stage.entrypoint_kind,

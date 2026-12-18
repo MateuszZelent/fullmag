@@ -543,7 +543,13 @@ pub(crate) fn planned_study_controls(
             fullmag_ir::StudyIR::FrequencyResponse { .. } => unreachable!(
                 "frequency response is a direct harmonic solve and has no time integrator"
             ),
-            fullmag_ir::StudyIR::Hysteresis { .. } => Some(IntegratorChoice::Heun),
+            fullmag_ir::StudyIR::Hysteresis { .. } => Some(
+                if dynamics.is_some_and(|d| d.adaptive_timestep().is_some()) {
+                    IntegratorChoice::Rk23
+                } else {
+                    IntegratorChoice::Heun
+                },
+            ),
             fullmag_ir::StudyIR::IvSweep { .. } => Some(IntegratorChoice::Heun),
             fullmag_ir::StudyIR::BiasCurrentSweep { .. }
             | fullmag_ir::StudyIR::RfFrequencySweep { .. } => Some(IntegratorChoice::Rk45),

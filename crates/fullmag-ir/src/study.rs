@@ -2612,6 +2612,8 @@ pub enum StudyIR {
         /// H_i = H_bias + h_i u_H (docs/physics/0930-hysteresis-sweep-semantics.md).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bias_field_mT: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamics: Option<DynamicsIR>,
         sampling: SamplingIR,
     },
     IvSweep {
@@ -2910,8 +2912,10 @@ impl StudyIR {
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
-            StudyIR::Hysteresis { .. }
-            | StudyIR::IvSweep { .. }
+            StudyIR::Hysteresis { dynamics, .. } => {
+                Some(dynamics.as_ref().unwrap_or_else(|| get_default_dynamics()))
+            }
+            StudyIR::IvSweep { .. }
             | StudyIR::BiasCurrentSweep { .. }
             | StudyIR::RfFrequencySweep { .. } => Some(get_default_dynamics()),
             StudyIR::FieldOnly { .. } => None,

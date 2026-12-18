@@ -4015,7 +4015,8 @@ def _apply_stage(
             kind=kind,
             rendered_fields={
                 "field_unit_provenance", "integrator", "fixed_timestep",
-                "demag_interval_s", "gamma", "g", "field_min_mT", "field_max_mT",
+                "adaptive_timestep", "demag_interval_s", "gamma", "g",
+                "field_min_mT", "field_max_mT",
                 "field_step_mT", "field_values_mT", "direction", "measurement_axis",
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",

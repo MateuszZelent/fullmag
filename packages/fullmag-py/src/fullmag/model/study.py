@@ -4123,6 +4123,7 @@ class Hysteresis:
     circuit_id: str | None = None
     # Constant mu0*H_bias in mT added to every point: H_i = H_bias + h_i u_H.
     bias_field_mT: tuple[float, float, float] | None = None
+    dynamics: MagneticDynamics | None = None
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -4211,9 +4212,11 @@ class Hysteresis:
                 "bias_field_mT",
                 _normalize_finite_vec3(self.bias_field_mT, "bias_field_mT"),
             )
-            if self.angular_family is not None:
-                # The bias frame of a rotating sweep axis is not defined yet.
-                raise ValueError("bias_field_mT is not supported with angular_family")
+        if self.dynamics is not None:
+            if isinstance(self.dynamics, LLBDynamics):
+                raise ValueError("Hysteresis does not support LLB dynamics; use LLG dynamics")
+            if not isinstance(self.dynamics, LLG):
+                raise TypeError("dynamics must be LLG or None")
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -4268,6 +4271,8 @@ class Hysteresis:
             payload["circuit_id"] = self.circuit_id
         if self.bias_field_mT is not None:
             payload["bias_field_mT"] = list(self.bias_field_mT)
+        if self.dynamics is not None:
+            payload["dynamics"] = self.dynamics.to_ir()
         if self._table_autosave is not None:
             payload["sampling"]["table_autosave"] = self._table_autosave.to_ir()
         return payload

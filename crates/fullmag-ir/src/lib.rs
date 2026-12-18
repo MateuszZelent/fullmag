@@ -5135,21 +5135,25 @@ match &study {
         dc_bias_current,
         circuit_id,
         bias_field_mT,
+        dynamics,
         ..
     } => {
+        if let Some(dynamics) = dynamics {
+            if dynamics.is_llb() {
+                errors.push(
+                    "study.stages[].hysteresis does not support LLB dynamics; use LLG dynamics"
+                        .to_string(),
+                );
+            } else {
+                validate_study_dynamics(dynamics, &mut errors);
+            }
+        }
         if !dc_bias_current.is_finite() {
             errors.push("study.stages[].hysteresis.dc_bias_current must be finite".to_string());
         }
         if bias_field_mT.as_ref().is_some_and(|bias| !vector_is_finite(bias)) {
             errors.push(
                 "study.stages[].hysteresis.bias_field_mT must contain finite values".to_string(),
-            );
-        }
-        if bias_field_mT.is_some() && angular_family.is_some() {
-            // The bias frame of a rotating sweep axis is not defined yet.
-            errors.push(
-                "study.stages[].hysteresis.bias_field_mT is not supported with angular_family"
-                    .to_string(),
             );
         }
         if circuit_id

@@ -7556,25 +7556,17 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         """Add a canonical hysteresis sweep stage.
 
-        The stage applies ``H_i = H_bias + h_i u_H`` at every point; the sweep
-        field replaces a uniform ``b_ext``. ``bias_field_mT`` is the constant
-        ``mu0 H_bias`` in mT, for example ``(0, 0, 1e-6)`` for ``B_z = 1 nT``.
+        The stage applies ``H_i = H_bias + h_i u_H`` at every point. When
+        ``bias_field_mT`` is omitted, any nonzero uniform ``study.b_ext(...)``
+        active in the script is inherited as ``H_bias = B_ext / mu_0``. Passing
+        ``bias_field_mT=(bx, by, bz)`` in mT explicitly sets ``mu_0 H_bias`` and
+        overrides any active ``study.b_ext(...)`` (pass ``(0.0, 0.0, 0.0)`` to
+        suppress an inherited ``b_ext``). Solver settings configured via
+        ``study.solver(...)`` before this stage are also inherited for damped
+        LLG / dynamics settle steps.
         """
         from fullmag.model.study import Hysteresis, SaveField, SaveScalar
         s = _state
-        if (
-            bias_field_mT is None
-            and s._b_ext is not None
-            and any(component != 0.0 for component in s._b_ext)
-        ):
-            # The runner replaces the uniform field at every point (H_i = H_bias + h_i u_H).
-            warnings.warn(
-                "add_hysteresis_sweep(): the sweep field replaces the active b_ext "
-                f"{tuple(s._b_ext)} T at every point; pass a constant part as "
-                "bias_field_mT=(bx, by, bz) in mT",
-                UserWarning,
-                stacklevel=2,
-            )
         outputs = s._outputs if s._outputs else [
             SaveField(field="m", every=1e-12),
             SaveScalar(scalar="E_total", every=1e-12),
@@ -7735,28 +7727,37 @@ class StudyStagesBuilder:
         )
 
         settle_stop = settle if settle is not None else RelaxStop()
-        for point_index, magnitude_t in enumerate(values):
-            b_ext(
-                magnitude_t * direction_unit[0],
-                magnitude_t * direction_unit[1],
-                magnitude_t * direction_unit[2],
-            )
-            if isinstance(timestep, AdaptiveTimestep):
-                self.add_relax(
-                    algorithm="llg_overdamped",
-                    adaptive_timestep=timestep,
-                    stop=settle_stop,
+        previous_b_ext = _state._b_ext
+        base_b_ext = (
+            (float(previous_b_ext[0]), float(previous_b_ext[1]), float(previous_b_ext[2]))
+            if previous_b_ext is not None
+            else (0.0, 0.0, 0.0)
+        )
+        try:
+            for point_index, magnitude_t in enumerate(values):
+                b_ext(
+                    base_b_ext[0] + magnitude_t * direction_unit[0],
+                    base_b_ext[1] + magnitude_t * direction_unit[1],
+                    base_b_ext[2] + magnitude_t * direction_unit[2],
                 )
-            else:
-                self.add_relax(
-                    algorithm="llg_overdamped",
-                    dt=timestep,
-                    stop=settle_stop,
-                )
-            if save_state:
-                self.add_save_state(
-                    artifact_name=f"hysteresis_branch_point_{point_index + 1:03d}"
-                )
+                if isinstance(timestep, AdaptiveTimestep):
+                    self.add_relax(
+                        algorithm="llg_overdamped",
+                        adaptive_timestep=timestep,
+                        stop=settle_stop,
+                    )
+                else:
+                    self.add_relax(
+                        algorithm="llg_overdamped",
+                        dt=timestep,
+                        stop=settle_stop,
+                    )
+                if save_state:
+                    self.add_save_state(
+                        artifact_name=f"hysteresis_branch_point_{point_index + 1:03d}"
+                    )
+        finally:
+            _state._b_ext = previous_b_ext
         return self
 
 
@@ -13798,7 +13799,18 @@ def _build_problem(
     elif study_kind == "antenna_field_solve":
         study = AntennaFieldSolve()
     elif study_kind == "hysteresis":
-        study = hysteresis_spec
+        if hysteresis_spec.dynamics is not None:
+            study = hysteresis_spec
+        elif s._llb_dynamics is not None or (
+            s._adaptive_timestep_policy is not None
+            or s._fixed_timestep is not None
+            or (s._integrator is not None and s._integrator != "auto")
+            or (s._gamma is not None and not math.isclose(s._gamma, DEFAULT_GAMMA))
+            or s._demag_interval_s is not None
+        ):
+            study = replace(hysteresis_spec, dynamics=dynamics)
+        else:
+            study = hysteresis_spec
     elif study_kind in {"iv_sweep", "bias_current_sweep", "rf_frequency_sweep"}:
         study = mtj_stage_spec
     else:

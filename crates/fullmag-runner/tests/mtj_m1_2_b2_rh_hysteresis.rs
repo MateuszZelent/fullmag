@@ -429,6 +429,7 @@ fn b2_vortex_mtj_problem(
         dc_bias_current: dc_bias_current_a,
         circuit_id: Some(circuit_id),
         bias_field_mT: None,
+        dynamics: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

@@ -913,13 +913,6 @@ def _render_stages(
         active_field = _render_external_field_change(
             lines, active_field, stage_fields.get(index, base_field), surface,
         )
-        if isinstance(study, Hysteresis):
-            if not is_study_surface:
-                raise ValueError("canonical hysteresis rewrite requires the study API surface")
-            lines.append(
-                f"study.stages.add_hysteresis_sweep({', '.join(_render_hysteresis_stage_args(study))})"
-            )
-            continue
         if isinstance(study, IvSweep):
             if not is_study_surface:
                 raise ValueError("canonical iv_sweep rewrite requires the study API surface")
@@ -951,8 +944,7 @@ def _render_stages(
             if stage_dynamics is not None:
                 dynamics_signature = stage_dynamics.to_ir()
                 stage_had_distinct_script_solver = (
-                    base_dynamics_signature is not None
-                    and dynamics_signature != base_dynamics_signature
+                    base_dynamics_signature != dynamics_signature
                 )
                 timestep_policy_keys = (
                     "fixed_timestep",
@@ -1069,6 +1061,20 @@ def _render_stages(
                     and active_solver_call != reset_solver_call
                 ):
                     _emit_solver_transition(reset_solver_call)
+            elif (
+                isinstance(study, Hysteresis)
+                and active_solver_call is not None
+                and active_solver_call != reset_solver_call
+            ):
+                _emit_solver_transition(reset_solver_call)
+
+        if isinstance(study, Hysteresis):
+            if not is_study_surface:
+                raise ValueError("canonical hysteresis rewrite requires the study API surface")
+            lines.append(
+                f"study.stages.add_hysteresis_sweep({', '.join(_render_hysteresis_stage_args(study))})"
+            )
+            continue
 
         if isinstance(study, NonlinearAutoOscillator):
             _validate_orbit_regime_fields(stage_override, regime="auto_oscillator")
@@ -4882,7 +4888,8 @@ def _render_scene_stage_bootstrap(
             kind=kind,
             rendered_fields={
                 "field_unit_provenance", "integrator", "fixed_timestep",
-                "demag_interval_s", "gamma", "g", "field_min_mT", "field_max_mT",
+                "adaptive_timestep", "demag_interval_s", "gamma", "g",
+                "field_min_mT", "field_max_mT",
                 "field_step_mT", "field_values_mT", "direction", "measurement_axis",
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",

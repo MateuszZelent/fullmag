@@ -15656,6 +15656,24 @@
           "problem_ir": "`circuit_id`",
           "required": false,
           "validation": "Nonempty when set"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Bias field mt parameter for Hysteresis (tuple[float, float, float] | None).",
+          "name": "bias_field_mT",
+          "required": false
+        },
+        {
+          "annotation": "MagneticDynamics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for Hysteresis (MagneticDynamics | None).",
+          "name": "dynamics",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag Hysteresis model object.",
@@ -51104,6 +51122,15 @@
           "meaning": "Circuit id parameter for study.stages.add_hysteresis_sweep (str | None).",
           "name": "circuit_id",
           "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Bias field mt parameter for study.stages.add_hysteresis_sweep (tuple[float, float, float] | None).",
+          "name": "bias_field_mT",
+          "required": false
         }
       ],
       "summary": "Add a canonical hysteresis sweep stage.",
@@ -55092,6 +55119,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "894ff9ba1ab47e5f7138ad416e83248e683d17e0c93f811eed37c966d4b18a94",
+  "schema_sha256": "567d5f8e51909d4efb6f4cb6bccf15aac4259cc977beb1a78020eefa1369a84f",
   "schema_version": "dsl_schema.v1"
 }

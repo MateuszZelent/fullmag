@@ -220,6 +220,10 @@ pub struct HysteresisMetrics {
     pub convergence_quality_summary: HysteresisConvergenceQualitySummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub electrical_metrics: Option<HysteresisElectricalMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_field_mT: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_field_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +823,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let mut preparation_field_mT =
         hysteresis_preparation_field_mT(initial_protocol, saturation.as_ref(), &sweep_values_mT);
     let averaging = hysteresis_averaging_context(&plan.backend_plan);
+    let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
 
     if matches!(
         initial_protocol.as_str(),
@@ -871,7 +876,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             hysteresis_applied_field(
                 preparation_field_Apm,
                 u_H,
-                hysteresis_bias_h_apm(problem),
+                resolved_bias.bias_h_apm,
             ),
             Some(HysteresisProgressContext {
                 point_idx: None,
@@ -933,7 +938,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     if !stop_after_saturation_probe {
         for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
             let H_Apm = field_mT_to_h_apm(H_mT);
-            let H_ext = hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem));
+            let H_ext = hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm);
             let field_vector_A_per_m = H_ext;
             let planned_entry = sweep_plan.get(point_idx);
             let index_metadata = planned_entry
@@ -1205,6 +1210,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 dc_bias_current,
                 resolved_circuit_id.as_deref(),
             );
+            attach_hysteresis_bias_provenance(&mut partial_metrics, resolved_bias);
             write_hysteresis_progress_artifacts(
                 output_dir,
                 &hysteresis_points,
@@ -1226,7 +1232,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 },
                 grid: hysteresis_magnetization_grid(plan, &current_m),
                 fem_mesh_generation_id: fem_mesh_generation_id.clone(),
-                magnetization: if settled_on_persistent_mtj && field_every_n == u64::MAX {
+                magnetization: if field_every_n == u64::MAX {
                     None
                 } else {
                     Some(current_m.iter().flat_map(|v| v.iter().copied()).collect())
@@ -1267,6 +1273,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         dc_bias_current,
         resolved_circuit_id.as_deref(),
     );
+    attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
 
     annotate_hysteresis_points_for_artifact(&mut hysteresis_points, stage_id);
     if let Some(states) = major_point_states.as_mut() {
@@ -1389,6 +1396,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     dc_bias_current,
                     resolved_circuit_id.as_deref(),
                 );
+                attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
                 write_hysteresis_json_artifact(output_dir, "hysteresis_metrics.json", &metrics)?;
             }
             append_stage_steps(&mut steps_stats, &mut global_step_count, adaptive_run.steps);
@@ -2325,12 +2333,13 @@ fn run_hysteresis_saturation_probe(
         .enumerate()
     {
         let H_Apm = field_mT_to_h_apm(field_value_mT);
+        let resolved_bias = resolve_hysteresis_bias(problem, backend_plan);
         let solve_res = run_settle_at_field_with_session(
             backend_plan,
             fem_mesh_generation_id,
             problem,
             &current_m,
-            hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem)),
+            hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm),
             Some(HysteresisProgressContext {
                 point_idx: None,
                 field_m_t: field_value_mT,
@@ -4131,16 +4140,10 @@ fn execute_settle_step_at_field(
                     ),
                 });
             }
-            if let Some((_, _, _, step_ir)) = hysteresis_progress {
-                let alpha_override = match step_ir {
-                    SettleStepIR::Relax { alpha, .. } => Some(*alpha),
-                    SettleStepIR::DynamicsSettle { damping, .. } => Some(*damping),
-                    SettleStepIR::Minimize { .. } => None,
-                };
-                if let Some(alpha) = alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
-                    for layer in &mut mutated_ml.layers {
-                        layer.material.damping = alpha;
-                    }
+            if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
+                for layer in &mut mutated_ml.layers {
+                    layer.material.damping = alpha;
+                    layer.material.alpha_field = None;
                 }
             }
             if let Some(ref mut circ) = mutated_ml.mtj_circuit {
@@ -5206,6 +5209,66 @@ fn fem_prism6_nodal_volumes(nodes: &[[f64; 3]], elem_nodes: &[u32]) -> Option<[f
     Some(lumped)
 }
 
+fn fem_hex8_nodal_volumes(nodes: &[[f64; 3]], elem_nodes: &[u32]) -> Option<[f64; 8]> {
+    if elem_nodes.len() != 8 {
+        return None;
+    }
+    let mut coords = [[0.0_f64; 3]; 8];
+    for i in 0..8 {
+        coords[i] = *nodes.get(elem_nodes[i] as usize)?;
+    }
+    // 2x2x2 Gauss-Legendre rule on [-1, 1]^3 with canonical Hex8 vertex ordering:
+    // 0:(-,-,-), 1:(+,-,-), 2:(+,+,-), 3:(-,+,-),
+    // 4:(-,-,+), 5:(+,-,+), 6:(+,+,+), 7:(-,+,+).
+    const G: f64 = 0.577_350_269_189_625_7; // 1 / sqrt(3)
+    const GP: [f64; 2] = [-G, G];
+    const SIGNS: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+
+    let mut lumped = [0.0_f64; 8];
+    for &xi in &GP {
+        for &eta in &GP {
+            for &zeta in &GP {
+                let mut phi = [0.0_f64; 8];
+                let mut jac = [[0.0_f64; 3]; 3];
+                for k in 0..8 {
+                    let [sx, sy, sz] = SIGNS[k];
+                    let fx = 1.0 + sx * xi;
+                    let fy = 1.0 + sy * eta;
+                    let fz = 1.0 + sz * zeta;
+                    phi[k] = 0.125 * fx * fy * fz;
+                    let dphi = [
+                        0.125 * sx * fy * fz,
+                        0.125 * fx * sy * fz,
+                        0.125 * fx * fy * sz,
+                    ];
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            jac[row][col] += coords[k][row] * dphi[col];
+                        }
+                    }
+                }
+                let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+                    - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+                    + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+                let dvol = det.abs();
+                for k in 0..8 {
+                    lumped[k] += dvol * phi[k];
+                }
+            }
+        }
+    }
+    Some(lumped)
+}
+
 fn fem_accumulate_cell_nodal_moment_weights(
     nodes: &[[f64; 3]],
     cell_type: fullmag_ir::FemCellTypeIR,
@@ -5260,7 +5323,15 @@ fn fem_accumulate_cell_nodal_moment_weights(
             }
             Some(())
         }
-        fullmag_ir::FemCellTypeIR::Hex8 => None,
+        fullmag_ir::FemCellTypeIR::Hex8 => {
+            let lumped = fem_hex8_nodal_volumes(nodes, elem_nodes)?;
+            for (&nid, &vol_i) in elem_nodes.iter().zip(lumped.iter()) {
+                if vol_i > 0.0 && vol_i.is_finite() {
+                    *weights.get_mut(nid as usize)? += ms * vol_i;
+                }
+            }
+            Some(())
+        }
     }
 }
 
@@ -6209,15 +6280,92 @@ fn field_mT_to_h_apm(field_mT: f64) -> f64 {
     field_mT * 1.0e-3 / MU0_H_PER_M
 }
 
-/// Constant bias H_bias (A/m) of a Hysteresis stage, if authored.
-fn hysteresis_bias_h_apm(problem: &ProblemIR) -> Option<[f64; 3]> {
-    match &problem.study {
-        StudyIR::Hysteresis {
-            bias_field_mT: Some(bias_mT),
-            ..
-        } => Some(bias_mT.map(field_mT_to_h_apm)),
-        _ => None,
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ResolvedHysteresisBias {
+    bias_h_apm: Option<[f64; 3]>,
+    bias_field_mT: Option<[f64; 3]>,
+    source: Option<&'static str>,
+}
+
+/// Resolve the constant bias field H_bias (A/m) for a Hysteresis stage.
+///
+/// Precedence (docs/physics/0930-hysteresis-sweep-semantics.md, section 2.1):
+/// 1. Explicit `StudyIR::Hysteresis.bias_field_mT` overrides any inherited uniform
+///    `b_ext` / `EnergyTermIR::Zeeman` (passing `[0, 0, 0]` explicitly suppresses
+///    an active `b_ext`).
+/// 2. Otherwise, any nonzero uniform `EnergyTermIR::Zeeman` (or planned
+///    `external_field`) authored earlier in the script is inherited as
+///    `H_bias = B_ext / mu_0`.
+/// 3. If neither is nonzero, no bias is applied (`None`).
+fn resolve_hysteresis_bias(
+    problem: &ProblemIR,
+    backend_plan: &BackendPlanIR,
+) -> ResolvedHysteresisBias {
+    if let StudyIR::Hysteresis {
+        bias_field_mT: Some(bias_mT),
+        ..
+    } = &problem.study
+    {
+        if bias_mT.iter().all(|c| *c == 0.0) {
+            return ResolvedHysteresisBias {
+                bias_h_apm: None,
+                bias_field_mT: Some([0.0, 0.0, 0.0]),
+                source: Some("explicit_zero_override"),
+            };
+        }
+        return ResolvedHysteresisBias {
+            bias_h_apm: Some(bias_mT.map(field_mT_to_h_apm)),
+            bias_field_mT: Some(*bias_mT),
+            source: Some("explicit_bias_field_mT"),
+        };
     }
+
+    if let Some(b_t) = problem.energy_terms.iter().find_map(|term| match term {
+        fullmag_ir::EnergyTermIR::Zeeman { b } => Some(*b),
+        _ => None,
+    }) {
+        if b_t.iter().any(|c| *c != 0.0) {
+            return ResolvedHysteresisBias {
+                bias_h_apm: Some([
+                    b_t[0] / MU0_H_PER_M,
+                    b_t[1] / MU0_H_PER_M,
+                    b_t[2] / MU0_H_PER_M,
+                ]),
+                bias_field_mT: Some([b_t[0] * 1.0e3, b_t[1] * 1.0e3, b_t[2] * 1.0e3]),
+                source: Some("inherited_b_ext"),
+            };
+        }
+    }
+
+    let plan_external_field = match backend_plan {
+        BackendPlanIR::Fdm(fdm) => fdm.external_field,
+        BackendPlanIR::FdmMultilayer(ml) => ml.external_field,
+        BackendPlanIR::Fem(fem) => fem.external_field,
+        _ => None,
+    };
+    if let Some(h_apm) = plan_external_field {
+        if h_apm.iter().any(|c| *c != 0.0) {
+            return ResolvedHysteresisBias {
+                bias_h_apm: Some(h_apm),
+                bias_field_mT: Some([
+                    h_apm[0] * MU0_H_PER_M * 1.0e3,
+                    h_apm[1] * MU0_H_PER_M * 1.0e3,
+                    h_apm[2] * MU0_H_PER_M * 1.0e3,
+                ]),
+                source: Some("inherited_b_ext"),
+            };
+        }
+    }
+
+    ResolvedHysteresisBias::default()
+}
+
+fn attach_hysteresis_bias_provenance(
+    metrics: &mut HysteresisMetrics,
+    resolved_bias: ResolvedHysteresisBias,
+) {
+    metrics.bias_field_mT = resolved_bias.bias_field_mT;
+    metrics.bias_field_source = resolved_bias.source.map(str::to_string);
 }
 
 /// Applied field of one sweep point: H_i = H_bias + h_i u_H
@@ -6588,6 +6736,7 @@ fn run_hysteresis_angular_family_variant(
         .unwrap_or(active_measurement_axis);
     let u_meas = hysteresis_measurement_axis(measurement_axis, u_H, plan)?;
     let averaging = hysteresis_averaging_context(&plan.backend_plan);
+    let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
     let mut current_m = initial_m.to_vec();
     let mut points = Vec::new();
     let mut settle_trace = Vec::new();
@@ -6599,7 +6748,7 @@ fn run_hysteresis_angular_family_variant(
     for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
         let H_Apm = field_mT_to_h_apm(H_mT);
         let field_vector_A_per_m =
-            hysteresis_applied_field(H_Apm, u_H, hysteresis_bias_h_apm(problem));
+            hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm);
         let point_run = run_settle_at_field_with_session(
             &plan.backend_plan,
             fem_mesh_generation_id,
@@ -6750,13 +6899,14 @@ fn run_hysteresis_angular_family_variant(
         });
     }
 
-    let metrics = calculate_metrics_with_weighting(
+    let mut metrics = calculate_metrics_with_weighting(
         &points,
         "angular_family_variant",
         None,
         None,
         &averaging.weighting,
     );
+    attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
     annotate_hysteresis_points_for_artifact(&mut points, stage_id);
     write_hysteresis_progress_artifacts(
         &variant_dir,
@@ -6907,8 +7057,9 @@ fn run_hysteresis_adaptive_refinement(
             let point_id = next_point_id;
             next_point_id += 1;
             let field_Apm = field_mT_to_h_apm(candidate.field_value_mT);
+            let resolved_bias = resolve_hysteresis_bias(problem, backend_plan);
             let field_vector_A_per_m =
-                hysteresis_applied_field(field_Apm, u_H, hysteresis_bias_h_apm(problem));
+                hysteresis_applied_field(field_Apm, u_H, resolved_bias.bias_h_apm);
             let solve_res = run_settle_at_field_with_session(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -7113,8 +7264,9 @@ fn run_hysteresis_minor_loops(
         let loop_id = format!("minor_loop_{:03}", idx + 1);
         let reversal_field_mT = configured.reversal_mT;
         let reversal_field_Apm = field_mT_to_h_apm(reversal_field_mT);
+        let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
         let reversal_field_vector_A_per_m =
-            hysteresis_applied_field(reversal_field_Apm, u_H, hysteresis_bias_h_apm(problem));
+            hysteresis_applied_field(reversal_field_Apm, u_H, resolved_bias.bias_h_apm);
         let (reversal_magnetization, reversal_point, mut settle_trace) =
             if same_field_value(parent.point.field_value_mT, reversal_field_mT) {
                 let mut point = parent.point.clone();
@@ -7274,7 +7426,7 @@ fn run_hysteresis_minor_loops(
             let is_return_point = target_index + 1 == target_fields_mT.len();
             let target_field_Apm = field_mT_to_h_apm(target_field_mT);
             let field_vector_A_per_m =
-                hysteresis_applied_field(target_field_Apm, u_H, hysteresis_bias_h_apm(problem));
+                hysteresis_applied_field(target_field_Apm, u_H, resolved_bias.bias_h_apm);
             let solve_res = run_settle_at_field_with_session(
                 &plan.backend_plan,
                 fem_mesh_generation_id,
@@ -7773,6 +7925,8 @@ fn calculate_metrics_with_weighting(
         warnings,
         convergence_quality_summary,
         electrical_metrics: None,
+        bias_field_mT: None,
+        bias_field_source: None,
     }
 }
 
@@ -8358,6 +8512,7 @@ mod tests {
             dc_bias_current: 0.0,
             circuit_id: None,
             bias_field_mT: None,
+            dynamics: None,
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -13376,5 +13531,206 @@ mod tests {
         );
         assert_eq!(open_metrics.loop_closure_summary.status, "open");
         assert_eq!(open_metrics.loop_area, 0.0);
+    }
+
+    #[test]
+    fn hysteresis_inherits_b_ext_supports_override_zero_suppression_and_angular_bias() {
+        // 1. Inherited b_ext (50 mT along x) + sweep along y -> H_i = (50 mT / mu0, h_i, 0).
+        let mut inherited = minimal_fdm_hysteresis_problem();
+        inherited.energy_terms.push(fullmag_ir::EnergyTermIR::Zeeman {
+            b: [0.05, 0.0, 0.0],
+        });
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            direction,
+            orientation,
+            initial_protocol,
+            bias_field_mT,
+            ..
+        } = &mut inherited.study
+        {
+            *field_min_mT = None;
+            *field_max_mT = None;
+            *field_step_mT = None;
+            *field_values_mT = Some(vec![10.0, -10.0]);
+            *direction = Some([0.0, 1.0, 0.0]);
+            *orientation = None;
+            *initial_protocol = "as_authored".to_string();
+            *bias_field_mT = None;
+        }
+        let plan_inherited = fullmag_plan::plan(&inherited).expect("plan inherited b_ext");
+        let out_inherited = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&inherited, &plan_inherited, 1.0e-12, out_inherited.path(), None)
+            .expect("run inherited b_ext hysteresis");
+        let points_inherited: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_inherited.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_inherited: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_inherited.path().join("hysteresis_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_inherited.bias_field_mT, Some([50.0, 0.0, 0.0]));
+        assert_eq!(
+            metrics_inherited.bias_field_source.as_deref(),
+            Some("inherited_b_ext")
+        );
+        let fv0 = points_inherited[0]
+            .field_vector_A_per_m
+            .expect("field_vector_A_per_m recorded");
+        assert!((fv0[0] - field_mT_to_h_apm(50.0)).abs() < 1e-6);
+        assert!((fv0[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!(fv0[2].abs() < 1e-12);
+
+        // 2. Explicit bias_field_mT overrides inherited b_ext.
+        let mut overridden = inherited.clone();
+        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut overridden.study {
+            *bias_field_mT = Some([0.0, 0.0, 5.0]);
+        }
+        let plan_overridden = fullmag_plan::plan(&overridden).expect("plan overridden bias");
+        let out_overridden = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&overridden, &plan_overridden, 1.0e-12, out_overridden.path(), None)
+            .expect("run overridden bias hysteresis");
+        let points_overridden: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_overridden.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_overridden: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_overridden.path().join("hysteresis_metrics.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_overridden.bias_field_mT, Some([0.0, 0.0, 5.0]));
+        assert_eq!(
+            metrics_overridden.bias_field_source.as_deref(),
+            Some("explicit_bias_field_mT")
+        );
+        let fv_ov = points_overridden[0].field_vector_A_per_m.unwrap();
+        assert!(fv_ov[0].abs() < 1e-12);
+        assert!((fv_ov[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!((fv_ov[2] - field_mT_to_h_apm(5.0)).abs() < 1e-6);
+
+        // 3. Explicit zero bias_field_mT=[0,0,0] suppresses inherited b_ext.
+        let mut zeroed = inherited.clone();
+        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut zeroed.study {
+            *bias_field_mT = Some([0.0, 0.0, 0.0]);
+        }
+        let plan_zeroed = fullmag_plan::plan(&zeroed).expect("plan zeroed bias");
+        let out_zeroed = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&zeroed, &plan_zeroed, 1.0e-12, out_zeroed.path(), None)
+            .expect("run zeroed bias hysteresis");
+        let points_zeroed: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_zeroed.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics_zeroed: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_zeroed.path().join("hysteresis_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metrics_zeroed.bias_field_mT, Some([0.0, 0.0, 0.0]));
+        assert_eq!(
+            metrics_zeroed.bias_field_source.as_deref(),
+            Some("explicit_zero_override")
+        );
+        let fv_zero = points_zeroed[0].field_vector_A_per_m.unwrap();
+        assert!(fv_zero[0].abs() < 1e-12);
+        assert!((fv_zero[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!(fv_zero[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn hysteresis_inherits_study_dynamics_timestep_and_gamma() {
+        let mut problem = minimal_fdm_hysteresis_problem();
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            initial_protocol,
+            dynamics,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_min_mT = None;
+            *field_max_mT = None;
+            *field_step_mT = None;
+            *field_values_mT = Some(vec![10.0, -10.0]);
+            *initial_protocol = "as_authored".to_string();
+            *dynamics = Some(fullmag_ir::DynamicsIR::Llg {
+                gyromagnetic_ratio: 2.35e5,
+                integrator: "rk4".to_string(),
+                fixed_timestep: Some(2.5e-13),
+                adaptive_timestep: None,
+                field_refresh: None,
+                mechanics: None,
+            });
+            *settle_pipeline = Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1e-3,
+                    max_steps: 20,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            });
+        }
+        let plan = fullmag_plan::plan(&problem).expect("plan hysteresis with dynamics");
+        let BackendPlanIR::Fdm(ref fdm) = plan.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        assert_eq!(fdm.fixed_timestep, Some(2.5e-13));
+        assert_eq!(fdm.integrator, Some(fullmag_ir::IntegratorChoice::Rk4));
+        assert!((fdm.gyromagnetic_ratio - 2.35e5).abs() < 1e-9);
+
+        let out = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&problem, &plan, 1.0e-12, out.path(), None)
+            .expect("run hysteresis with dynamics");
+        let trace: Vec<HysteresisSettleTraceEntry> = serde_json::from_str(
+            &std::fs::read_to_string(out.path().join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!trace.is_empty());
+        assert_eq!(trace[0].resolved_timestep_s, Some(2.5e-13));
+    }
+
+    #[test]
+    fn hysteresis_fem_hex8_lumped_nodal_moment_weights_exact() {
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [2.0, 0.0, 4.0],
+            [2.0, 3.0, 4.0],
+            [0.0, 3.0, 4.0],
+        ];
+        let elem = [0u32, 1, 2, 3, 4, 5, 6, 7];
+        let mut weights = vec![0.0_f64; 8];
+        fem_accumulate_cell_nodal_moment_weights(
+            &nodes,
+            fullmag_ir::FemCellTypeIR::Hex8,
+            &elem,
+            100.0,
+            &mut weights,
+        )
+        .expect("Hex8 lumped weights must be supported");
+        let total: f64 = weights.iter().sum();
+        // Volume = 2 * 3 * 4 = 24, Ms = 100 -> total moment = 2400, 300 per node.
+        assert!((total - 2400.0).abs() < 1e-9, "got total={total}");
+        for w in weights {
+            assert!((w - 300.0).abs() < 1e-9, "got node weight={w}");
+        }
     }
 }
