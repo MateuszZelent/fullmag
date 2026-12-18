@@ -3287,6 +3287,9 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             build_mode="frozen_magnetic_submesh_merge",
             fallbacks_triggered=[],
             mesh_options=mesh_options,
+            realized_mesh=merged_mesh,
+            geometry_object_ids=geometry_object_ids,
+            object_regions=object_regions,
             magnetic_submesh_signatures=frozen_payload.magnetic_submesh_signatures,
         )
         emit_progress_event(
@@ -4788,6 +4791,10 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             build_mode=build_mode,
             fallbacks_triggered=fallbacks_triggered,
             mesh_options=mesh_options,
+            realized_mesh=classified_mesh,
+            geometry_object_ids=geometry_object_ids,
+            object_regions=object_regions,
+            object_region_markers=object_region_markers,
             selector_resolution=result.selector_resolution if result is not None else [],
             boundary_layer_result=result.boundary_layer_result if result is not None else None,
             orphan_entities=result.orphan_entities if result is not None else [],
@@ -4826,19 +4833,6 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                     classified_mesh.pure_prism_topology_certificate
                 ),
                 degraded=False,
-            )
-        if object_regions is not None:
-            report = _dc_replace(
-                report,
-                object_region_markers=object_region_markers,
-                authored_regions_count=max(
-                    report.authored_regions_count,
-                    len(object_regions),
-                ),
-                realized_regions_count=max(
-                    report.realized_regions_count,
-                    len(object_region_markers),
-                ),
             )
         emit_progress_event(
             {

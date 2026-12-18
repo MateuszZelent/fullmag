@@ -87,6 +87,20 @@
         "stl-shell-material-volumes",
         "stl-shell-domain-contract"
       ]
+    },
+    {
+      "id": "eq-local-transition",
+      "symbols": [
+        "h_S",
+        "h_0",
+        "background_b",
+        "d_zone",
+        "transition_t"
+      ],
+      "sources": [
+        "local-field-selection",
+        "local-field-installation"
+      ]
     }
   ],
   "symbols": [
@@ -257,6 +271,36 @@
       "latex": "\\operatorname{parent}(j)",
       "meaning": "Bezpośrednia powłoka nadrzędna",
       "si_unit": "1"
+    },
+    {
+      "id": "h_S",
+      "latex": "h_S",
+      "meaning": "Local upper constraint",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "h_0",
+      "latex": "h_0",
+      "meaning": "Target size in the selected zone",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "background_b",
+      "latex": "b",
+      "meaning": "Bulk target size",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "d_zone",
+      "latex": "d",
+      "meaning": "Distance from the selected zone",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "transition_t",
+      "latex": "t",
+      "meaning": "Transition width",
+      "si_unit": "\\mathrm{m}"
     }
   ],
   "sources": [
@@ -418,6 +462,18 @@
       "responsibility": "Derive closed outward temporary STL from exterior volume-cell faces, including periodic cuts, without altering the frozen mesh",
       "backend": "FEM CPU/GPU geometry input",
       "evidence_status": "source tests; no new solver/PBC qualification"
+    },
+    {
+      "id": "local-field-selection",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "resolve_local_rules",
+      "responsibility": "Resolve the stable target and its SI dimensions."
+    },
+    {
+      "id": "local-field-installation",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "install_local_zone",
+      "responsibility": "Apply the current Gmsh distance and threshold fields."
     }
   ],
   "public_api": {
@@ -564,6 +620,127 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "normalized to geometry_assets.fem_domain_mesh_asset.mesh.nodes in metres",
         "source": "packages/fullmag-py/src/fullmag/meshing/persistence.py::import_comsol_mesh"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.id",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Nonempty and unique on the owner.",
+        "meaning": "Immutable rule identity.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Nonempty.",
+        "meaning": "Editable label.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.target",
+        "type": "Mapping",
+        "default": "required",
+        "si_unit": "SI",
+        "validation": "Selector must resolve unambiguously.",
+        "meaning": "Object, region, shape, pair or crossing.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.hmax",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and positive.",
+        "meaning": "Maximum target size.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.transition",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and nonnegative.",
+        "meaning": "Transition to the background.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.frame",
+        "type": "str",
+        "default": "object",
+        "si_unit": "1",
+        "validation": "world or object.",
+        "meaning": "Frame of manual coordinates.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "Boolean.",
+        "meaning": "Whether to apply the rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.exclude",
+        "type": "Sequence[str]",
+        "default": "()",
+        "si_unit": "1",
+        "validation": "Unique resolved hit IDs.",
+        "meaning": "Exceptions for this rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.overrides",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Positive finite values on included hits.",
+        "meaning": "Size by hit ID.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.origin",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Generation, element index and quality metric.",
+        "meaning": "Evidence for a static quality rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.field_origin",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "SI",
+        "validation": "Generation, revision, part, angle and edge length.",
+        "meaning": "Evidence for a static angle rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
       }
     ]
   }

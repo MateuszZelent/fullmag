@@ -40,6 +40,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -963,6 +964,8 @@ def _export_geometry_descriptor_without_name(
                 "z0": geom.z0,
             },
         }
+    if isinstance(geom, Woodpile):
+        return {"geometry_kind": "Woodpile", "geometry_params": geom.spec.to_dict()}
     if isinstance(geom, WrinkleShell):
         return {
             "geometry_kind": "WrinkleShell",

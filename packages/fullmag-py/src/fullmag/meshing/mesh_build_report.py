@@ -17,7 +17,7 @@ from ._gmsh_swept import (
     _supports_scoped_layer_partitioned_box,
     classify_sweepability,
 )
-from ._gmsh_types import AirboxOptions, MeshOptions, resolve_mesh_size_controls
+from ._gmsh_types import AirboxOptions, MeshData, MeshOptions, resolve_mesh_size_controls
 from ._mesh_targets import (
     MeshOperationStatus,
     ResolvedSharedObjectTarget,
@@ -49,6 +49,10 @@ def _build_shared_domain_build_report(
     algorithm_3d_requested: int | None = None,
     algorithm_3d_effective: int | None = None,
     algorithm_3d_fallback_reason: str | None = None,
+    realized_mesh: MeshData | None = None,
+    geometry_object_ids: Mapping[str, str] | None = None,
+    object_regions: list[dict[str, object]] | None = None,
+    object_region_markers: list[dict[str, object]] | None = None,
 ) -> SharedDomainBuildReport:
     resolved = resolve_shared_domain_targets(
         geometries, hints,
@@ -132,28 +136,11 @@ def _build_shared_domain_build_report(
         airbox=airbox,
         operation_statuses=operation_statuses,
     )
-    authored_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
-        raw_mesh_opts = mesh_workflow.get("mesh_options")
-        if isinstance(raw_mesh_opts, Mapping):
-            patch = raw_mesh_opts.get("scene_problem_patch")
-            if isinstance(patch, Mapping):
-                object_regions = patch.get("object_regions")
-                if isinstance(object_regions, list):
-                    for region in object_regions:
-                        if not region.get("enabled", True):
-                            continue
-                        mesh_policy = region.get("mesh_policy")
-                        if not mesh_policy or not any(
-                            mesh_policy.get(key) is not None
-                            for key in (
-                                "maximum_element_size",
-                                "minimum_element_size",
-                                "hmin",
-                            )
-                        ):
-                            continue
-                        authored_regions_count += 1
+    # Match the field planner's precedence for scene patches and explicit Build/Compute input.
+    raw_mesh_opts = (mesh_workflow or {}).get("mesh_options")
+    patch = raw_mesh_opts.get("scene_problem_patch") if isinstance(raw_mesh_opts, Mapping) else None
+    patched_regions = patch.get("object_regions") if isinstance(patch, Mapping) else None
+    regions = patched_regions or object_regions or []
 
     region_outcomes: dict[str, dict[str, bool]] = {}
     for role, descriptors in (
@@ -173,48 +160,46 @@ def _build_shared_domain_build_report(
                 field_desc.get("_gmsh_status") == "applied"
             )
 
-    realized_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
-        raw_mesh_opts = mesh_workflow.get("mesh_options")
-        patch = raw_mesh_opts.get("scene_problem_patch") if isinstance(raw_mesh_opts, Mapping) else None
-        object_regions = patch.get("object_regions") if isinstance(patch, Mapping) else None
-        if isinstance(object_regions, list):
-            for index, region in enumerate(object_regions):
-                if not isinstance(region, Mapping) or not region.get("enabled", True):
-                    continue
-                mesh_policy = region.get("mesh_policy")
-                if not isinstance(mesh_policy, Mapping):
-                    continue
-                has_upper = mesh_policy.get("maximum_element_size") is not None
-                has_lower = any(
-                    mesh_policy.get(key) is not None
-                    for key in ("minimum_element_size", "hmin")
-                )
-                if not (has_upper or has_lower):
-                    continue
-                owner = region.get("owner_object")
-                region_id = str(
-                    region.get("region_id")
-                    or region.get("name")
-                    or f"{owner}:{index}"
-                )
-                outcomes = region_outcomes.get(region_id, {})
-                if (
-                    (not has_upper or outcomes.get("upper_target", False))
-                    and (not has_lower or outcomes.get("lower_bound", False))
-                ):
-                    realized_regions_count += 1
+    authored_regions_count = realized_regions_count = 0
+    marked_regions = {item["geometry_name"] for item in object_region_markers or []}
+    for index, region in enumerate(regions):
+        if not isinstance(region, Mapping) or not region.get("enabled", True):
+            continue
+        policy = region.get("mesh_policy") or {}
+        upper = policy.get("maximum_element_size") is not None
+        lower = any(policy.get(key) is not None for key in ("minimum_element_size", "hmin"))
+        conformal = region.get("realization_policy") == "conformal"
+        if not (upper or lower or conformal):
+            continue
+        authored_regions_count += 1
+        region_id = str(region.get("region_id") or region.get("name") or f"{region.get('owner_object')}:{index}")
+        outcomes = region_outcomes.get(region_id, {})
+        if (
+            (not upper or outcomes.get("upper_target", False))
+            and (not lower or outcomes.get("lower_bound", False))
+            and (not conformal or region_id in marked_regions)
+        ):
+            realized_regions_count += 1
 
     size_fields_realized = _realized_size_field_report(
         size_fields,
         lower_bound_fields=lower_bound_fields,
     )
+    if realized_mesh is not None and any(row.get("rule_id") for row in size_fields_realized):
+        from ..mesh_diagnostics import measure_hits
+
+        size_fields_realized = measure_hits(
+            realized_mesh, size_fields_realized, geometry_object_ids=geometry_object_ids,
+            region_markers=region_markers, object_region_markers=object_region_markers or [],
+            object_regions=regions,
+        )
     return SharedDomainBuildReport(
         build_mode=build_mode,
         fallbacks_triggered=list(fallbacks_triggered),
         effective_airbox_target=resolved.airbox,
         effective_per_object_targets=per_object_targets,
         region_markers=[dict(region) for region in region_markers],
+        object_region_markers=list(object_region_markers or []),
         used_size_field_kinds=_unique_size_field_kinds(
             [*(size_fields or []), *(lower_bound_fields or [])]
         ),
@@ -264,6 +249,11 @@ def _realized_size_field_report(
         realized.append(
             {
                 "id": field_id,
+                **{key: field_desc[key] for key in (
+                    "rule_id", "rule_name", "hit_id", "owner", "resolved_target",
+                    "origin", "field_origin", "owner_object_id",
+                    "expected_hits", "excluded_hits", "restriction",
+                ) if key in field_desc},
                 "role": role,
                 "kind": kind,
                 "target": str(target) if target is not None else None,

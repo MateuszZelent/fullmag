@@ -2380,6 +2380,10 @@ def _apply_mesh_workflow(
     if not isinstance(sanitized_mesh, Mapping):
         return False
 
+    fields = sanitized_mesh.get("size_fields") or []
+    has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
+    if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2392,10 +2396,12 @@ def _apply_mesh_workflow(
     raw_mode = sanitized_mesh.get("mode")
     build_requested = bool(sanitized_mesh.get("build_requested", False))
     if isinstance(raw_mode, str) and raw_mode.strip().lower() == "inherit":
-        if build_requested:
-            mesh_handle.build()
-            return True
-        return False
+        # Inheritance applies to the background, independently of local fields.
+        if not fields:
+            if build_requested:
+                mesh_handle.build()
+            return build_requested
+        sanitized_mesh = {"size_fields": fields}
 
     kwargs = _extract_filtered_mesh_kwargs(
         sanitized_mesh,

@@ -2,7 +2,7 @@
 
 - Status: implemented for FEM linear-mesh persistence, COMSOL MPHTXT v4, and Gmsh 4.1 interchange
 - Owners: Fullmag core
-- Last updated: 2026-09-12
+- Last updated: 2026-12-18
 - Related specs: `docs/specs/mesh-roundtrip-semantics-v1.md`, `docs/specs/geometry-policy-v0.md`, `docs/specs/material-assignment-and-spatial-fields-v0.md`
 - Governing ADR: `docs/adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md`
 
@@ -49,12 +49,45 @@ $h_\kappa=\kappa R$ aktywnym wyłącznie przez jawną politykę; nie zmienia
 maximum, minimum ani growth. Konflikt lower $>$ upper w tej samej strefie
 blokuje budowę przed Gmsh.
 
+### Reguła lokalna i przedział przejścia
+
+Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
+albo obiektu. Niech $d$ będzie nieujemną odległością od $S$ w metrach, $h_0$
+lokalnym maksimum, $b$ rozmiarem tła i $t$ szerokością przejścia w metrach.
+Wewnątrz obowiązuje $h_0$. Dla $0<d<t$ wkład do ograniczeń górnych wynosi
+
+```{math}
+:label: eq-local-transition
+h_S = h_0+(\max(b,h_0)-h_0)d/t .
+```
+
+Poza zasięgiem wkład jest neutralny.
+Przy $t=0$ granica jest skokowa. Wynikające długości krawędzi mierzy się po
+budowie, ponieważ pole rozmiaru jest celem generatora. Korekta jakości
+wykorzystuje sześcian wokół centroidu, o boku $4\bar l$ i celu $\bar l/2$,
+gdzie $\bar l$ to średnia długość krawędzi. Wybór elementu zachowuje numer
+wyłącznie w pochodzeniu propozycji. Współrzędne reguły pozostają w metrach.
+
+Wpis `LocalRule` w `per_geometry.size_fields` przenosi tożsamość reguły,
+nazwę, układ, selektor, wyłączenia, rozmiar i przejście. DSL i Inspector
+zachowują go przy eksporcie. Każda realizacja rozwiązuje selektor względem
+bieżącej geometrii przed publikacją. Brak lub zmiana rodzaju połączenia
+wymagają naprawy celu. Porównać wejście generatora, rozmiary lokalne i
+topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
+lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
+Kwalifikacja wykonania i zbieżności pozostaje otwarta.
+
 (symbols-and-si-units)=
 ## 3. Symbols and SI units
 
 | Symbol | Meaning | SI unit |
 |---|---|---|
 | $\mathbf{x}_i$ | Coordinate of mesh node i | $\mathrm{m}$ |
+| $h_S$ | Local upper constraint | $\mathrm{m}$ |
+| $h_0$ | Target size in the selected zone | $\mathrm{m}$ |
+| $b$ | Bulk target size | $\mathrm{m}$ |
+| $d$ | Distance from the selected zone | $\mathrm{m}$ |
+| $t$ | Transition width | $\mathrm{m}$ |
 | $m_e$ | Canonical Fullmag volume marker of element $e$ | $1$ |
 | $b_f$ | Canonical Fullmag boundary marker of facet $f$ | $1$ |
 | $g_e$ | Immutable Fullmag global ordinal of element $e$ inside one native mesh identity | $1$ |
@@ -108,6 +141,17 @@ blokuje budowę przed Gmsh.
 
 | Python | Type | Default | SI unit | Validation / explicit error | Meaning | Backend support | ProblemIR destination | Source |
 |---|---|---|---|---|---|---|---|---|
+| `GeometryMeshHandle.local_rule.id` | `str` | required | $1$ | Nonempty and unique on the owner. | Immutable rule identity. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.name` | `str` | required | $1$ | Nonempty. | Editable label. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.target` | `Mapping` | required | SI | Selector must resolve unambiguously. | Object, region, shape, pair or crossing. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.hmax` | `float` | required | $\mathrm{m}$ | Finite and positive. | Maximum target size. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.transition` | `float` | 0 | $\mathrm{m}$ | Finite and nonnegative. | Transition to the background. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.frame` | `str` | object | $1$ | world or object. | Frame of manual coordinates. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.enabled` | `bool` | True | $1$ | Boolean. | Whether to apply the rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.exclude` | `Sequence[str]` | () | $1$ | Unique resolved hit IDs. | Exceptions for this rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.overrides` | `Mapping` | None | $\mathrm{m}$ | Positive finite values on included hits. | Size by hit ID. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.origin` | `Mapping` | None | $1$ | Generation, element index and quality metric. | Evidence for a static quality rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.field_origin` | `Mapping` | None | SI | Generation, revision, part, angle and edge length. | Evidence for a static angle rule. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `study.mesh.save.path` | `str \| Path` | required | $1$ | otherwise `ValueError`; must end in `.fullmag-mesh` and resolve to a strictly valid shared-domain FEM mesh. | Native artifact destination. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::save_mesh_artifact` |
 | `study.mesh.load.path` | `str \| Path` | required | $1$ | Schema, digests, authoring fingerprint, topology fingerprint, markers, and certificates must validate. | Native artifact source. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::load_mesh_artifact` |
 | `study.mesh.load.expected_sha256` | `str \| None` | `None` | $1$ | When provided, 64 lowercase hexadecimal characters must match the full archive. A canonical reference must resolve beneath the script directory. | Opt into canonical transport of the exact native archive. | FEM CPU/GPU | `study.fem_domain_mesh.sha256` | `packages/fullmag-py/src/fullmag/world.py::StudyMeshHandle.load` |
@@ -496,6 +540,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 
 | Claim | Path | Stable symbol | Responsibility | Lane | Evidence |
 |---|---|---|---|---|---|
+| local-field-selection | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `resolve_local_rules` | Resolve each stable selector | FEM CPU/GPU | `test_local_mesh_rules.py` |
+| local-field-installation | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `install_local_zone` | Apply the SI target in Gmsh working units | FEM CPU/GPU | `tests/fem_woodpile_validation/qualify.py` |
 | Public API | `packages/fullmag-py/src/fullmag/world.py` | `class StudyMeshHandle` | `save`, `load`, `save_or_load`, `export`, `import_` | FEM CPU/GPU | `test_mesh_persistence.py` |
 | Native artifact | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `save_mesh_artifact` | Atomic container writer | FEM CPU/GPU | Native round-trip and corruption tests |
 | Native validation | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `load_mesh_artifact` | Digest, fingerprint, topology, and semantic validation | FEM CPU/GPU | Mismatch/corruption tests |

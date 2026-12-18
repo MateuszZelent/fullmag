@@ -12,6 +12,7 @@ Input (``--payload-json <path>`` or stdin JSON)::
     {
       "geometries": [GeometryEntryIR, ...],      # geometry name == object_id
       "geometry_object_ids": {name: object_id},
+      "object_regions": [...],                  # ordinary Build, mesh inputs only
       "declared_universe": {...},                # scene universe policy
       "hmax": float | null,                      # body maximum element size
       "order": int,
@@ -99,6 +100,42 @@ def _validated_payload(payload: Mapping[str, Any]) -> tuple[list[Any], Mapping[s
     order = int(payload.get("order") or 1)
     geometries = [_geometry_from_ir(entry) for entry in raw_geometries]
     return geometries, universe, float(hmax), order
+
+
+def _validated_object_regions(
+    payload: Mapping[str, Any], geometries: list[Any],
+) -> list[dict[str, Any]]:
+    from ..model.structure import ObjectRegion
+
+    regions = payload.get("object_regions", [])
+    if not isinstance(regions, list):
+        raise GeometryMeshBuildError("object_regions must be a list.")
+    owners = {geometry.geometry_name for geometry in geometries}
+    seen: set[str] = set()
+    for region in regions:
+        if not isinstance(region, dict):
+            raise GeometryMeshBuildError("Each object region must be a mapping.")
+        region_id = region.get("region_id")
+        if not isinstance(region_id, str) or not region_id.strip() or region_id in seen:
+            raise GeometryMeshBuildError(f"Missing or duplicate mesh region ID: {region_id!r}.")
+        seen.add(region_id)
+        owner = region.get("owner_object")
+        if not isinstance(owner, str) or owner not in owners or region.get("owner_geometry_name") != owner:
+            raise GeometryMeshBuildError(f"Mesh region {region_id!r} has no matching owner geometry.")
+        policy = region.get("mesh_policy")
+        if not region.get("enabled", True) or policy is None:
+            continue
+        shape = region.get("shape")
+        if not isinstance(policy, Mapping) or not isinstance(shape, Mapping):
+            raise GeometryMeshBuildError(f"Mesh region {region_id!r} requires a shape and a policy mapping.")
+        if policy and shape.get("kind") not in {"box", "cylinder", "sphere"}:
+            raise GeometryMeshBuildError(f"Mesh region {region_id!r} cannot size shape {shape.get('kind')!r}.")
+        # Match the public Python validator without materializing a study or any physics.
+        try:
+            ObjectRegion(owner, region_id, dict(shape), region_id=region_id).mesh(**policy)
+        except (ValueError, TypeError) as exc:
+            raise GeometryMeshBuildError(f"Mesh region {region_id!r}: {exc}") from exc
+    return regions
 
 
 def _validate_automatic_scene_inputs(scene: Mapping[str, Any]) -> None:
@@ -358,6 +395,13 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         geometries, universe, hmax, order = _validated_payload(payload)
         per_geometry = mesh_options.get("per_geometry")
         raw_object_ids = payload.get("geometry_object_ids")
+        if payload.get("mesh_interfaces"):
+            from ._local_rules import with_interface_fields
+            policies = {g.geometry_name: None for g in geometries}
+            policies.update({p["geometry"]: p for p in per_geometry or ()})
+            resolved = with_interface_fields(policies, payload["mesh_interfaces"])
+            per_geometry = [dict(p, geometry=owner, object_id=owner) for owner, p in resolved.items() if p]
+            mesh_options["per_geometry"] = per_geometry
         mesh_data, region_markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
             geometries,
             FEM(order=order, maximum_element_size=hmax),
@@ -367,6 +411,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
             },
             geometry_object_ids=dict(raw_object_ids) if isinstance(raw_object_ids, Mapping) else None,
+            object_regions=_validated_object_regions(payload, geometries),
         )
         report_payload = report.to_dict()
         build_mode = report.build_mode
@@ -445,7 +490,7 @@ def _geometry_shapes(entries, owner_ids):
     """Compare geometry by stable owner and physical parameters."""
     def shape(entry):
         kind = entry["kind"]
-        if kind not in {"box", "cylinder", "ellipsoid", "sphere", "sin_waveguide", "arch_waveguide", "wrinkle_shell", "translate"}:
+        if kind not in {"box", "cylinder", "ellipsoid", "sphere", "sin_waveguide", "arch_waveguide", "wrinkle_shell", "woodpile", "translate"}:
             raise ValueError("geometry requires its native materialization")
         result = {key: value for key, value in entry.items() if key != "name"}
         if kind == "translate":
@@ -471,7 +516,8 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
     )
 
     try:
-        if payload.get("automatic_scene") is not None:
+        if (payload.get("automatic_scene") is not None or payload.get("object_regions")
+                or payload.get("mesh_interfaces")):
             return False
         geometries, universe, hmax, order = _validated_payload(payload)
         build_shapes = _geometry_shapes(payload["geometries"], payload["geometry_object_ids"])
@@ -510,6 +556,8 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
         if build_resolved[0].mesh_strategy not in (None, "auto", "free_tetrahedral"):
             return False
         for recipe in recipes:
+            if recipe.get("object_regions"):
+                return False
             workflow = recipe["mesh_workflow"]
             if not isinstance(workflow, Mapping) or not _ordinary_shared_workflow(workflow):
                 return False

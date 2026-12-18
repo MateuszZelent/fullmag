@@ -1,0 +1,462 @@
+"""Bounded mesh-only experiments for docs/physics/woodpile-geometry.md.
+
+Run inside the selected managed backend, with an explicit report destination.
+Each trial runs in a fresh process. Timings include Python preparation. Solver
+physics and device qualification are separate gates, never inferred here.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import math
+import multiprocessing
+from pathlib import Path
+import resource
+import sys
+import time
+
+import numpy as np
+
+from fullmag.meshing._woodpile import WoodpileSpec, normal_profile
+
+NM = 1e-9
+CENTER = "L0:R1/L1:R1"
+CORNER = "L0:R0/L1:R0"
+
+
+@dataclass(frozen=True)
+class Case:
+    spec: WoodpileSpec
+    hmax: float
+    local: float | None = None
+    targets: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    stale: bool = False
+
+    def active(self):
+        hits = set()
+        if "crossing" in self.targets:
+            hits.add(CENTER)
+        if "layers" in self.targets:
+            hits.update(hit.id for hit in self.spec.crossings())
+        if "caps" in self.targets:
+            hits.update(f"{rod.id}/{sign}" for rod in self.spec.rods() for sign in (-1, 1))
+        return hits.difference(self.exclude)
+
+
+def _cases():
+    coupon = WoodpileSpec()
+    result = {}
+    for p in (2, 0.5, 1, 4):
+        spec = replace(coupon, axis_spacing=(20 - p) * NM)
+        prefix = "" if p == 2 else f"F{p}-"
+        result[prefix + "A"] = Case(spec, 5 * NM)
+        for key, local in (("B", 2), ("C1", 1), ("C0.5", .5)):
+            result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",))
+    result["D9"] = Case(coupon, 5 * NM, 2 * NM, ("layers",))
+    result["D8"] = replace(result["D9"], exclude=(CORNER,))
+    result["D256"] = replace(result["D9"], spec=replace(coupon, rods_per_layer=16, length=1.6e-6))
+    result["D289"] = replace(result["D9"], spec=replace(coupon, rods_per_layer=17, length=1.7e-6))
+    result["E"] = Case(coupon, 2 * NM)
+    for name, distance in (("F-gap", 22), ("F-tangent", 20)):
+        result[name] = replace(result["B"], spec=replace(coupon, axis_spacing=distance * NM), stale=True)
+    result["F-gap-mesh"] = Case(replace(coupon, axis_spacing=22 * NM), 5 * NM)
+    shell = WoodpileSpec(
+        layers=2, rods_per_layer=1, length=4.31e-6, radius=125 * NM, half_height=350 * NM,
+        pitch=1e-6, axis_spacing=math.sqrt(2) * 1e-6 / 4, shell_thickness=30 * NM,
+    )
+    result["R1"] = Case(shell, 30 * NM, 10 * NM, ("layers",))
+    stack = replace(shell, layers=8, rods_per_layer=3, stagger=.5e-6)
+    result["R2-base"] = Case(stack, 60 * NM)
+    result["R2-global"] = Case(stack, 30 * NM)
+    for key, targets in (("joints", ("layers",)), ("caps", ("caps",)), ("both", ("layers", "caps"))):
+        result["R2-" + key] = Case(stack, 60 * NM, 30 * NM, targets)
+    return result
+
+
+CASES = _cases()
+
+
+def author(case):
+    """Use the editable study DSL and its canonical lowering, including owner aliases."""
+    import fullmag as fm
+    from fullmag.meshing.remesh_cli import _geometry_from_ir
+
+    fm.reset()
+    study = fm.study("woodpile-qualification")
+    study.engine("fem")
+    study.device("cpu", precision="double")
+    study.mode("strict")
+    shell = bool(case.spec.shell_thickness)
+    width = max(600 * NM, 1.5 * case.spec.length)
+    study.universe(mode="manual", size=(width, width, 5e-6 if shell else 200 * NM))
+    study.universe.mesh(maximum_element_size=(300 if shell else 30) * NM)
+    body = study.geometry(fm.Woodpile(**case.spec.to_dict()), name="sample")
+    # These are inert authoring values. No magnetic field or energy is computed.
+    body.Ms = 800e3
+    body.Aex = 13e-12
+    body.alpha = .02
+    body.m = fm.init.UniformMagnetization((1., 0., 0.))
+    body.mesh(maximum_element_size=case.hmax)
+    for kind in case.targets:
+        if kind == "caps":
+            target = {"kind": "caps", "radius": case.spec.half_height}
+        else:
+            target = {"kind": kind, "state": "overlap", "radius": (215 if shell else 20) * NM}
+            if kind == "crossing":
+                target["hit_id"] = CENTER
+        study.objects.mesh.by_id("sample").local_rule(
+            id="caps" if kind == "caps" else "joints", name=kind, hmax=case.local,
+            target=target, transition=(100 if shell else 10) * NM,
+            exclude=case.exclude if kind == "layers" else (),
+        )
+    study.exchange()
+    study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+    ir = study.to_ir(include_geometry_assets=False)
+    meta = ir["problem_meta"]["runtime_metadata"]
+    return _geometry_from_ir(ir["geometry"]["entries"][0]), meta["mesh_workflow"], meta["study_universe"]
+
+
+def field_coverage(case, rows):
+    fields = [row for row in rows or [] if row.get("rule_id")]
+    active = {f.get("hit_id") for f in fields if f["status"] == "applied"}
+    excluded = {f.get("hit_id") for f in fields if f["status"] == "skipped" and f.get("reason") == "excluded"}
+    expected = case.active()
+    complete = (rows is not None and active == expected and excluded == set(case.exclude)
+                and len(fields) == len(expected) + len(case.exclude))
+    return dict(expected=len(expected) + len(case.exclude), applied=len(active),
+                excluded=len(excluded), missing=sorted(expected - active),
+                complete=complete, fields=fields)
+
+
+def summarize_cells(nodes, cells):
+    """Signed orientation and tetrahedral mean ratio, one for a regular tetrahedron."""
+    result = {key: np.empty(len(cells)) for key in ("signed_volume_m3", "mean_ratio", "max_edge_m")}
+    result["centers"] = np.empty((len(cells), 3))
+    for start in range(0, len(cells), 65536):
+        span = slice(start, start + 65536)
+        xyz = nodes[cells[span]]
+        volume = np.linalg.det(xyz[:, 1:] - xyz[:, :1]) / 6
+        lengths2 = np.stack([
+            np.sum((xyz[:, i] - xyz[:, j])**2, axis=1)
+            for i in range(4) for j in range(i)
+        ])
+        result["centers"][span] = xyz.mean(axis=1)
+        result["signed_volume_m3"][span] = volume
+        result["max_edge_m"][span] = np.sqrt(lengths2.max(axis=0))
+        result["mean_ratio"][span] = (
+            12 * np.cbrt(3 * np.abs(volume))**2 / np.maximum(lengths2.sum(axis=0), np.finfo(float).tiny)
+        )
+    return result
+
+
+def _stats(data, ids):
+    edges = data["max_edge_m"][ids]
+    return dict(count=int(edges.size),
+                median_m=float(np.median(edges)) if edges.size else None,
+                p95_m=float(np.percentile(edges, 95)) if edges.size else None,
+                min_mean_ratio=float(data["mean_ratio"][ids].min()) if edges.size else None)
+
+
+def _probe(start, end, nodes, cells, markers, tree):
+    from fullmag.meshing._mesh_features import _merged_intervals, _segment_tet_intervals
+
+    ids, low, high = _segment_tet_intervals(start, end, cells, nodes, markers, 1, tree)
+    length = float(np.linalg.norm(end - start))
+    spans = _merged_intervals(low, high, tolerance=1e-8)
+    return dict(tetrahedra=len(ids), intervals_m=[[a * length, b * length] for a, b in spans],
+                maximum_chord_m=float((high - low).max() * length) if len(ids) else None)
+
+
+def profile_lines(spec):
+    """Exposed straight-wall normals and axial cap probes, both sides of each shell."""
+    t = spec.shell_thickness
+    for rod in spec.rods():
+        along = np.array([1., 0., 0.]) if rod.axis == "x" else np.array([0., 1., 0.])
+        across = np.array([-along[1], along[0], 0.])
+        center = np.asarray(rod.center)
+        for sign in (-1, 1):
+            outer = center + along * sign * spec.length / 2
+            normal = along * sign
+            yield dict(name=f"{rod.id}/{sign}", start=outer + normal * t, end=outer - normal * 2 * t,
+                       outer=outer, inner=outer - normal * t)
+            tip_center = center + normal * spec.straight_half_length
+            for theta in (-.7, .7):
+                rho, z = normal_profile(spec, theta)
+                inner_rho, inner_z = normal_profile(spec, theta, inner=True)
+                direction = math.cos(theta) * normal + math.sin(theta) * across
+                outer = tip_center + direction * rho + [0., 0., z]
+                inner = tip_center + direction * inner_rho + [0., 0., inner_z]
+                yield dict(name=f"{rod.id}/{sign}/arc/{theta}", start=2 * outer - inner,
+                           end=2 * inner - outer, outer=outer, inner=inner)
+        # Between the last crossing and the cap. The rod rays are not occluded here.
+        for theta in (-1.0, 0., .7):
+            rho, z = normal_profile(spec, theta)
+            inner_rho, inner_z = normal_profile(spec, theta, inner=True)
+            anchor = center + along * (spec.straight_half_length - 1.5 * spec.radius)
+            outer = anchor + across * rho + [0., 0., z]
+            inner = anchor + across * inner_rho + [0., 0., inner_z]
+            yield dict(name=f"{rod.id}/wall/{theta}", start=2 * outer - inner, end=2 * inner - outer,
+                       outer=outer, inner=inner)
+
+
+def face_components(cells):
+    """Face connectivity of one phase. Point contacts never join the two components."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    if not len(cells):
+        return 0
+    faces = cells[:, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]].reshape(-1, 3)
+    faces.sort(axis=1)
+    order = np.lexsort(faces.T)
+    ordered = faces[order]
+    equal = np.all(ordered[1:] == ordered[:-1], axis=1)
+    if np.any(equal[1:] & equal[:-1]):
+        raise ValueError("non-manifold tetrahedral face")
+    rows = order[:-1][equal] // 4
+    cols = order[1:][equal] // 4
+    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(cells), len(cells)))
+    return int(connected_components(graph, directed=False, return_labels=False))
+
+
+def analyze(case, nodes, cells, markers):
+    from scipy.spatial import cKDTree
+    from fullmag.meshing._mesh_features import _AABBTree
+
+    data = summarize_cells(nodes, cells)
+    body = np.flatnonzero(markers == 1)
+    if not len(body) or not np.any(markers == 0) or not np.isin(markers, [0, 1]).all():
+        raise ValueError("qualification requires exactly one magnetic marker and air")
+    centers = data["centers"]
+    spatial = cKDTree(centers)
+    body_cells = cells[body]
+    wall_tree = _AABBTree(np.min(nodes[body_cells], axis=1), np.max(nodes[body_cells], axis=1))
+    body_markers = np.ones(len(body), dtype=np.int32)
+
+    def trace(start, end):
+        return _probe(start, end, nodes, body_cells, body_markers, wall_tree)
+
+    shell = bool(case.spec.shell_thickness)
+    inner_radius = (200 if shell else 12) * NM
+    outer_radius = (315 if shell else 30) * NM
+    zones = {}
+    for hit in case.spec.crossings():
+        center = np.asarray(hit.center)
+        ids = np.asarray(spatial.query_ball_point(center, outer_radius), dtype=int)
+        delta = centers[ids] - center
+        radial = np.linalg.norm(delta, axis=1)
+        magnetic = markers[ids] == 1
+        rim = ((np.abs(np.max(np.abs(delta[:, :2]), axis=1) - hit.width / 2) <= (35 if shell else 4) * NM)
+               & (np.abs(delta[:, 2]) <= (45 if shell else 3) * NM))
+        probes = [trace(center, center + np.array([x, y, 0.]) * case.spec.radius * 1.2)
+                  for x, y in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
+        spans = [probe["intervals_m"] for probe in probes]
+        # All four diagonals exit both strips at the same absolute coordinate.
+        errors = [abs(parts[0][1] / math.sqrt(2) - hit.width / 2)
+                  for parts in spans if len(parts) == 1]
+        zones[hit.id] = dict(
+            center_m=hit.center, analytical_area_m2=hit.area, state=hit.state,
+            core=_stats(data, ids[magnetic & (radial <= inner_radius)]),
+            rim=_stats(data, ids[magnetic & rim]),
+            transition=_stats(data, ids[magnetic & (radial > (215 if shell else 20) * NM)]),
+            air=_stats(data, ids[~magnetic]), diagonals=probes,
+            contour_error_m=max(errors) if len(errors) == 4 else None,
+            membrane=bool(shell and any(parts and parts[0][0] <= 1e-12 for parts in spans)),
+        )
+
+    wall = {}
+    if shell:
+        for line in profile_lines(case.spec):
+            row = trace(line["start"], line["end"])
+            spans = row["intervals_m"]
+            thickness = spans[0][1] - spans[0][0] if len(spans) == 1 else None
+            row["thickness_m"] = thickness
+            row["outer_error_m"] = abs(spans[0][0] - case.spec.shell_thickness) if len(spans) == 1 else None
+            wall[line["name"]] = row
+    volumes = data["signed_volume_m3"]
+    return dict(
+        nodes=len(nodes), scalar_p1_dofs=len(nodes), magnetic_p1_nodes=len(np.unique(body_cells)),
+        magnetic=_stats(data, body), air=_stats(data, np.flatnonzero(markers == 0)),
+        magnetic_volume_m3=float(np.abs(volumes[body]).sum()),
+        magnetic_components=face_components(body_cells),
+        air_components=face_components(cells[markers == 0]),
+        inverted_or_degenerate=int(np.count_nonzero(volumes <= 0)),
+        unmeasured_hits=sum(not row["core"]["count"] for row in zones.values()),
+        zones=zones, shell_profiles=wall,
+    )
+
+
+def compare(baseline, candidate):
+    ratios = {}
+    for key, reference in baseline.items():
+        a = reference["core"]["median_m"]
+        b = candidate.get(key, {}).get("core", {}).get("median_m")
+        ratios[key] = b / a if a and b else None
+    passed = (len(ratios) == 9 and ratios.get(CENTER) is not None and ratios[CENTER] <= .8
+              and all(value is not None and abs(value - 1) <= .15
+                      for key, value in ratios.items() if key != CENTER))
+    return {"median_ratios": ratios, "pass": passed}
+
+
+def run_case(case):
+    from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+    from fullmag.meshing._size_field_plan import _build_field_stack
+    from fullmag.model.discretization import FEM
+
+    shape, workflow, universe = author(case)
+    if case.stale:
+        try:
+            _build_field_stack([shape], default_hmax=case.hmax, per_geometry=workflow["per_geometry"])
+        except ValueError as exc:
+            if "topology changed" not in str(exc):
+                raise
+            return {"status": "expected_rejection", "reason": str(exc)}
+        raise AssertionError("an overlap rule was silently reused after topology change")
+    import gmsh
+
+    started = time.monotonic()
+    mesh, markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
+        [shape], FEM(order=1, maximum_element_size=case.hmax),
+        study_universe=universe, mesh_workflow=workflow,
+        geometry_object_ids={shape.geometry_name: "sample"},
+    )
+    build_seconds = time.monotonic() - started
+    if not np.all(np.asarray(mesh.cell_types) == "tet4"):
+        raise ValueError("the qualification probe requires linear tetrahedra")
+    material = [row["marker"] for row in markers if row["geometry_name"] in (shape.geometry_name, "sample")]
+    if len(material) != 1 or material[0] <= 0 or not np.isin(mesh.element_markers, [0, material[0]]).all():
+        raise ValueError("ambiguous magnetic or air ownership")
+    marker = (mesh.element_markers == material[0]).astype(np.int32)
+    measurements = analyze(case, mesh.nodes, mesh.elements, marker)
+    coverage = field_coverage(case, report.size_fields_realized)
+    topology = hashlib.sha256()
+    for array in (mesh.nodes, mesh.elements, mesh.element_markers):
+        topology.update(np.ascontiguousarray(array).view(np.uint8))
+    limits = []
+    if not coverage["complete"]:
+        limits.append("field_report_incomplete")
+    if measurements["inverted_or_degenerate"]:
+        limits.append("invalid_tetrahedra")
+    expected_bodies = len(case.spec.rods()) if case.spec.contact_state == "gap" else 1
+    if measurements["magnetic_components"] != expected_bodies:
+        limits.append("disconnected magnetic material or unintended bridge")
+    if measurements["air_components"] != (2 if case.spec.shell_thickness else 1):
+        limits.append("missing or partitioned nonmagnetic cavity")
+    if measurements["unmeasured_hits"]:
+        limits.append("missing_core_samples")
+    for hit, row in measurements["zones"].items():
+        if row["membrane"]:
+            limits.append(f"{hit}: internal membrane")
+        if row["state"] == "gap":
+            if any(probe["intervals_m"] for probe in row["diagonals"]):
+                limits.append(f"{hit}: material in air gap")
+        elif row["contour_error_m"] is None or row["contour_error_m"] > (
+            case.local if hit in case.active() else case.hmax
+        ):
+            limits.append(f"{hit}: contour outside tolerance")
+    for name, line in measurements["shell_profiles"].items():
+        if line["thickness_m"] is None or abs(line["thickness_m"] - case.spec.shell_thickness) > .1 * case.spec.shell_thickness:
+            limits.append(f"{name}: wall thickness outside 10%")
+    return dict(status="measured" if not limits else "failed", violations=limits,
+                gmsh_version=gmsh.__version__, build_seconds=build_seconds,
+                topology_sha256=topology.hexdigest(), build_mode=report.build_mode,
+                fallbacks=report.fallbacks_triggered, fields=coverage, **measurements)
+
+
+def _worker(connection, name):
+    try:
+        try:
+            result = run_case(CASES[name])
+        except Exception as exc:
+            result = dict(status="error", reason=f"{type(exc).__name__}: {exc}")
+        result["peak_rss_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+        connection.send(result)
+    finally:
+        connection.close()
+
+
+def bounded_trial(name, seconds, memory_bytes):
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_worker, args=(writer, name))
+    started = time.monotonic()
+    worker.start()
+    writer.close()
+    sampled_peak = 0
+    try:
+        while not reader.poll(.1):
+            try:
+                status = Path(f"/proc/{worker.pid}/status").read_text()
+            except FileNotFoundError:
+                break
+            for line in status.splitlines():
+                if line.startswith("VmHWM:"):
+                    sampled_peak = max(sampled_peak, int(line.split()[1]) * 1024)
+            if time.monotonic() - started > seconds or sampled_peak > memory_bytes:
+                break
+        if reader.poll():
+            try:
+                result = reader.recv()
+            except EOFError:
+                result = dict(status="error", reason="worker exited without a report")
+        else:
+            result = dict(status="budget_exceeded")
+    finally:
+        reader.close()
+        worker.join(timeout=.5)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(timeout=3)
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+    duration = time.monotonic() - started
+    peak = max(sampled_peak, result.get("peak_rss_bytes", 0))
+    if duration > seconds or peak > memory_bytes:
+        result["status"] = "budget_exceeded"
+    elif worker.exitcode != 0 and result["status"] != "budget_exceeded":
+        result.update(status="error", reason=f"worker exited with code {worker.exitcode}")
+    case = CASES[name]
+    return dict(**{**result, "peak_rss_bytes": peak}, elapsed_s=duration, exit_code=worker.exitcode,
+                geometry=case.spec.to_dict(), hmax_m=case.hmax, local_m=case.local,
+                expected_active=sorted(case.active()), excluded=list(case.exclude))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", nargs="+", choices=list(CASES), default=["A", "B"])
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--memory-mib", type=int, default=4096)
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux") or not Path("/proc/self/status").exists():
+        parser.error("Linux backend with procfs required for memory accounting")
+    if not (0 < args.seconds <= 600 and 0 < args.memory_mib <= 4096):
+        parser.error("per-case budget must not exceed 600 seconds or 4096 MiB")
+    to_stdout = args.output == Path('-')
+    if not to_stdout and args.output.exists():
+        parser.error("choose a new report name to preserve existing evidence")
+    trials = {}
+    report = dict(schema="woodpile.mesh-qualification.v1", solver_status="NOT VERIFIED",
+                  seconds=args.seconds, memory_mib=args.memory_mib, trials=trials)
+    for name in dict.fromkeys(args.case):
+        trials[name] = bounded_trial(name, args.seconds, args.memory_mib * 1024**2)
+        print(f"{name} {trials[name]['status']}", flush=True)
+        if all("zones" in trials.get(k, {}) for k in ("A", "B")):
+            report["locality"] = compare(trials["A"]["zones"], trials["B"]["zones"])
+        if not to_stdout:
+            temp = args.output.with_suffix(args.output.suffix + ".partial")
+            temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            temp.replace(args.output)
+    if to_stdout:
+        print("WOODPILE_REPORT " + json.dumps(report, allow_nan=False, separators=(",", ":")), flush=True)
+    return int(any(t["status"] not in ("measured", "expected_rejection") for t in trials.values())
+               or not report.get("locality", {}).get("pass", True))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

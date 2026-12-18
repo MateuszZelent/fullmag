@@ -1063,6 +1063,8 @@ def _build_manual_hotspot_fields(
             continue
         for sf in extra:
             if isinstance(sf, dict) and "kind" in sf:
+                if sf.get("kind") == "LocalRule":
+                    continue  # resolved below with the complete owner roster
                 if sf.get("kind") == "ObjectCoreRelaxation":
                     fields.extend(_expand_object_core_relaxation(entry, sf))
                 else:
@@ -1321,7 +1323,12 @@ def _build_field_stack(
         fields.extend(perimeter_fields)
 
     # Layer 4: Manual hotspot fields
+    from ._local_rules import resolve_local_rules
+
     hotspot_fields = _build_manual_hotspot_fields(scoped_per_geometry)
+    hotspot_fields.extend(resolve_local_rules(
+        scoped_per_geometry, geometries, default_hmax, object_regions,
+    ))
     if hotspot_fields:
         fields.extend(hotspot_fields)
 

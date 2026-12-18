@@ -30,6 +30,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -146,6 +147,7 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
                 PolygonPrism,
                 ArchWaveguide,
                 SinWaveguide,
+                Woodpile,
                 WrinkleShell,
                 *ANTENNA_LAYOUT_TYPES,
             ),
@@ -985,8 +987,10 @@ def generate_shared_domain_mesh_via_occ(
             airbox_lower_bound_field_ids.extend(clamp_min_fields)
         size_field_volumes = component_volume_tags
         if any(
-            field.get("automatic") is True
-            and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+            field.get("restriction") == AUTOMATIC_AIR_OWNER or (
+                field.get("automatic") is True
+                and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+            )
             for field in opts.size_fields
         ):
             if not air_vols or AUTOMATIC_AIR_OWNER in component_volume_tags:

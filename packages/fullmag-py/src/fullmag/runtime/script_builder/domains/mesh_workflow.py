@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import keyword
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -734,10 +735,16 @@ def _render_mesh_size_fields(target_var: str, mesh_config: dict[str, object]) ->
         params = _normalize_mapping(field_map.get("params"))
         if not isinstance(kind, str) or not params:
             continue
+        if any(not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key)
+               for key in params):
+            raise ValueError("Invalid size field keyword")
         rendered_params = ", ".join(
             f"{key}={_py_literal(value)}" for key, value in sorted(params.items())
         )
-        lines.append(f"{target_var}.mesh.size_field({_py_repr(kind)}, {rendered_params})")
+        if kind == "LocalRule":
+            lines.append(f"{target_var}.mesh.local_rule({rendered_params})")
+        else:
+            lines.append(f"{target_var}.mesh.size_field({_py_repr(kind)}, {rendered_params})")
     return lines
 
 

@@ -1,0 +1,328 @@
+"""Analytical and optional CAD regressions for the woodpile generator."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import math
+import unittest
+
+import numpy as np
+
+from fullmag.meshing._woodpile import (
+    WoodpileSpec,
+    add_woodpile_to_occ,
+    normal_profile,
+    woodpile_to_trimesh,
+)
+
+NM = 1e-9
+
+
+def _nickel(**overrides):
+    options = dict(
+        layers=2, rods_per_layer=1, length=4.31e-6,
+        radius=125 * NM, half_height=350 * NM, pitch=1e-6,
+        axis_spacing=math.sqrt(2) * 1e-6 / 4, shell_thickness=30 * NM,
+    )
+    return WoodpileSpec(**{**options, **overrides})
+
+
+def _volume(spec):
+    return math.pi * spec.radius * spec.half_height * (spec.length - 2 * spec.radius) + (
+        4 * math.pi * spec.radius**2 * spec.half_height / 3
+    )
+
+
+class WoodpileGeometryTests(unittest.TestCase):
+    def test_roundtrip_stable_identity_and_exact_bounds(self):
+        spec = WoodpileSpec()
+        self.assertEqual(WoodpileSpec.from_mapping(spec.to_dict()), spec)
+        self.assertEqual(len(spec.rods()), 6)
+        self.assertEqual(spec.rods()[0].axis, "x")
+        self.assertEqual(spec.rods()[3].axis, "y")
+        np.testing.assert_allclose(np.array(spec.bounds()) / NM, [[-150, -150, -19], [150, 150, 19]])
+        hits = spec.crossings()
+        self.assertEqual(len(hits), 9)
+        self.assertEqual(hits[4].id, "L0:R1/L1:R1")
+        self.assertEqual(hits[4].center, (0.0, 0.0, 0.0))
+        moved = replace(spec, pitch=95 * NM).crossings()
+        self.assertEqual([x.id for x in hits], [x.id for x in moved])
+        self.assertNotEqual(hits[0].center, moved[0].center)
+
+    def test_enumerate_every_pair_independently_of_probe_budget(self):
+        grid = WoodpileSpec(length=1.6e-6, rods_per_layer=16)
+        self.assertEqual(len({p.id for p in grid.crossings()}), 256)
+        reference = _nickel(layers=8, rods_per_layer=3, stagger=0.5e-6)
+        self.assertEqual(len(reference.crossings()), 63)
+        self.assertAlmostEqual(reference.vertical_period / 1e-6, math.sqrt(2))
+        np.testing.assert_allclose(np.array(reference.rods()[7].center)[:2] / NM, [0, 500])
+
+    def test_cross_section_oracle_and_topology_changes(self):
+        for penetration, expected in ((-1, 0), (0, 0), (0.5, 177.75), (1, 351), (2, 684), (4, 1296)):
+            spec = WoodpileSpec(axis_spacing=(20 - penetration) * NM)
+            hit = spec.crossings()[4]
+            self.assertAlmostEqual(spec.penetration / NM, penetration)
+            self.assertEqual(hit.state, "overlap" if penetration > 0 else "gap" if penetration < 0 else "tangent")
+            self.assertAlmostEqual(hit.area / NM**2, expected, delta=1e-8)
+            self.assertAlmostEqual(hit.width**2 / NM**2, expected, delta=1e-8)
+
+    def test_offset_is_orthogonal_and_constant_on_the_whole_meridian(self):
+        spec = _nickel()
+        theta = np.linspace(-math.pi / 2, math.pi / 2, 257)
+        outside = np.asarray([normal_profile(spec, u) for u in theta])
+        inside = np.asarray([normal_profile(spec, u, inner=True) for u in theta])
+        tangent = np.column_stack((-spec.radius * np.sin(theta), spec.half_height * np.cos(theta)))
+        delta = outside - inside
+        np.testing.assert_allclose(np.linalg.norm(delta, axis=1), spec.shell_thickness, atol=0, rtol=1e-12)
+        np.testing.assert_allclose(
+            np.sum(delta * tangent, axis=1) / (spec.shell_thickness * spec.half_height),
+            0, atol=1e-12,
+        )
+        self.assertTrue(np.all(np.diff(inside[:, 1]) > 0))
+        self.assertGreater(abs(inside[192, 0] - (spec.radius - spec.shell_thickness) / math.sqrt(2)), NM)
+
+    def test_material_occupancy_excludes_internal_partitions(self):
+        spec = _nickel()
+        bottom = -spec.axis_spacing / 2
+        self.assertFalse(spec.contains((0, 0, 0)))
+        self.assertFalse(spec.contains((0, 0, bottom + spec.half_height - 10 * NM)))
+        self.assertTrue(spec.contains((0, 0, bottom - spec.half_height + 10 * NM)))
+        self.assertTrue(spec.contains((spec.length / 2 - 10 * NM, 0, bottom)))
+        self.assertFalse(spec.contains((spec.length / 2 - 40 * NM, 0, bottom)))
+        self.assertFalse(spec.contains((spec.length / 2 + NM, 0, bottom)))
+        self.assertTrue(WoodpileSpec().contains((0, 0, 0)))
+
+    def test_reject_invalid_geometry_or_loss_of_identity(self):
+        for change in (
+            {"layers": True}, {"layers": 1.5}, {"rods_per_layer": 0},
+            {"radius": float("inf")}, {"half_height": 0}, {"length": 60 * NM},
+            {"shell_thickness": -NM}, {"shell_thickness": 4 * NM},
+            {"axis_spacing": 0}, {"stagger": float("nan")}, {"mode": "guess"},
+            {"pitch": 59 * NM}, {"rods_per_layer": 7},
+            {"layers": 2501, "rods_per_layer": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                WoodpileSpec(**change)
+        with self.assertRaises(ValueError):
+            WoodpileSpec.from_mapping({"unrecognized": True})
+        with self.assertRaisesRegex(ValueError, "tangen"):
+            add_woodpile_to_occ(None, WoodpileSpec(axis_spacing=20 * NM))
+        with self.assertRaisesRegex(ValueError, "separate"):
+            add_woodpile_to_occ(None, WoodpileSpec(mode="separate"))
+
+    def test_interpolated_cross_section_tangents_follow_both_half_arcs(self):
+        from fullmag.meshing._woodpile import _capsule_occ
+
+        # Interpolation tangents at each pole must follow the sampled arc.
+        # A reversed lower half otherwise curls back near the capsule seam.
+        class Capture:
+            def __init__(self):
+                self.points = []
+                self.arcs = []
+
+            def addPoint(self, *xyz):
+                self.points.append(np.asarray(xyz))
+                return len(self.points) - 1
+
+            def addSpline(self, tags, *, tangents):
+                self.arcs.append((np.asarray(self.points)[tags], np.reshape(tangents, (2, 3))))
+                return len(self.arcs)
+
+            def addWire(self, tags, **kwargs):
+                raise StopIteration
+
+            def extrude(self, *args):
+                raise AssertionError("unexpected extrusion")
+
+        capture = Capture()
+        with self.assertRaises(StopIteration):
+            _capsule_occ(capture, _nickel(), 1e6, inner=True)
+        self.assertEqual(len(capture.arcs), 2)
+        for points, tangents in capture.arcs:
+            self.assertGreater((points[1] - points[0]) @ tangents[0], 0)
+            self.assertGreater((points[-1] - points[-2]) @ tangents[1], 0)
+
+    def test_viewport_surface_is_closed_and_scaled_to_si(self):
+        try:
+            import trimesh  # noqa: F401
+            import manifold3d  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        solid = WoodpileSpec(layers=1, rods_per_layer=1)
+        preview = woodpile_to_trimesh(solid)
+        self.assertTrue(preview.is_volume)
+        self.assertAlmostEqual(preview.volume / _volume(solid), 1.0, delta=0.02)
+        np.testing.assert_allclose(preview.bounds, solid.bounds(), rtol=1e-6, atol=1e-14)
+        shell = woodpile_to_trimesh(_nickel())
+        self.assertTrue(shell.is_volume)
+        self.assertEqual(len(shell.split(only_watertight=False)), 2)
+
+
+class WoodpileApiTests(unittest.TestCase):
+    def setUp(self):
+        import fullmag as fm
+        fm.reset()
+        self.addCleanup(fm.reset)
+
+    def test_public_shape_roundtrip_through_remesh_and_render(self):
+        import fullmag as fm
+        from fullmag.meshing._gmsh_occ import is_occ_compatible
+        from fullmag.meshing.remesh_cli import _geometry_from_ir
+        from fullmag.model.domain_frame import geometry_bounds
+        from fullmag.runtime.script_builder.domains.geometry_materials import render_geometry_spec
+        from fullmag.runtime.script_builder.extractors.extract_geometry import _export_geometry_descriptor
+
+        spec = _nickel()
+        shape = fm.Woodpile(**spec.to_dict(), name="Ni")
+        self.assertEqual(shape.to_ir(), {"kind": "woodpile", "name": "Ni", **spec.to_dict()})
+        self.assertEqual(_geometry_from_ir(shape.to_ir()), shape)
+        self.assertTrue(is_occ_compatible([shape]))
+        self.assertEqual(geometry_bounds(shape), spec.bounds())
+        descriptor = _export_geometry_descriptor(shape, flatten_translation=True)
+        expr = render_geometry_spec(descriptor["geometry_kind"], descriptor["geometry_params"], name="Ni")
+        self.assertIn("fm.Woodpile(", expr)
+        self.assertEqual(eval(expr, {"fm": fm, "__builtins__": {}}).to_ir(), shape.to_ir())
+
+    def test_study_to_ir_preserves_parameters_under_rename(self):
+        import fullmag as fm
+
+        study = fm.study("woodpile-geometry")
+        study.engine("fem")
+        study.device("cpu", precision="double")
+        study.mode("strict")
+        study.universe(mode="manual", size=(600e-9, 600e-9, 200e-9))
+        body = study.geometry(fm.Woodpile(name="crossings"), name="sample")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.alpha = 0.02
+        body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+        body.mesh(maximum_element_size=5e-9)
+        study.exchange()
+        study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+        ir = study.to_ir(include_geometry_assets=False)
+        entry = ir["geometry"]["entries"][0]
+        self.assertEqual(entry["kind"], "woodpile")
+        for key, value in WoodpileSpec().to_dict().items():
+            self.assertEqual(entry[key], value)
+
+    def test_editable_script_roundtrip_for_translated_shell(self):
+        import fullmag as fm
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fullmag.runtime.script_builder import render_loaded_problem_as_script
+
+        source = """
+import fullmag as fm
+fm.reset()
+study = fm.study("woodpile-roundtrip")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.universe(mode="manual", size=(6e-6, 6e-6, 3e-6))
+rod = fm.Woodpile(rods_per_layer=1, length=4.31e-6, radius=125e-9, half_height=350e-9,
+                  axis_spacing=3.535533905932738e-7, shell_thickness=30e-9, name="coat")
+body = study.geometry(rod.translate((10e-9, 0.0, 0.0)), name="sample")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.02
+body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+body.mesh(maximum_element_size=5e-9)
+study.exchange()
+study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+"""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "woodpile.py"
+            path.write_text(source)
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            script = render_loaded_problem_as_script(loaded)
+            self.assertIn("fm.Woodpile(", script)
+            self.assertIn("shell_thickness=", script)
+            path.write_text(script)
+            restored = fm.load_problem_from_script(path, lightweight_assets=True)
+            self.assertEqual(restored.problem.magnets[0].geometry.to_ir(), loaded.problem.magnets[0].geometry.to_ir())
+
+    def test_lightweight_fdm_rejects_transformed_woodpile(self):
+        import fullmag as fm
+
+        study = fm.study("woodpile-fdm")
+        study.engine("fdm")
+        study.device("cpu", precision="double")
+        study.mode("strict")
+        study.universe(mode="manual", size=(600e-9, 600e-9, 200e-9))
+        study.universe.mesh(cell_size=(5e-9, 5e-9, 5e-9))
+        body = study.geometry(fm.Woodpile().translate((10e-9, 0, 0)), name="sample")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.alpha = 0.02
+        body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+        study.exchange()
+        study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+        with self.assertRaisesRegex(ValueError, "requires FEM"):
+            study.to_ir(include_geometry_assets=False)
+
+    def test_fdm_grid_rejects_woodpile(self):
+        import fullmag as fm
+        from fullmag.meshing.voxelization import _contains
+        axis = np.zeros((1, 1, 1))
+        with self.assertRaisesRegex(ValueError, "requires FEM"):
+            _contains(fm.Woodpile(), axis, axis, axis)
+
+
+class WoodpileOccTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import gmsh
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        self.gmsh = gmsh
+        gmsh.initialize()
+        self.addCleanup(gmsh.finalize)
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("woodpile_cad")
+
+    def _build(self, spec, owners=None):
+        tags = add_woodpile_to_occ(self.gmsh, spec, scale=1e6, owners=owners)
+        self.gmsh.model.occ.synchronize()
+        self.assertEqual(set(tags), set(self.gmsh.model.getEntities(3)))
+        return tags
+
+    def test_capsule_volume_includes_both_caps(self):
+        spec = WoodpileSpec(layers=1, rods_per_layer=1)
+        tags = self._build(spec)
+        self.assertEqual(len(tags), 1)
+        volume = self.gmsh.model.occ.getMass(*tags[0])
+        self.assertAlmostEqual(volume * 1e-18 / _volume(spec), 1.0, delta=1e-4)
+
+    def test_connected_shell_has_no_internal_membrane(self):
+        spec = _nickel()
+        tags = self._build(spec)
+        self.assertEqual(len(tags), 1)
+        bottom = -spec.axis_spacing / 2
+        for z, expected in ((0, 0), (bottom + spec.half_height - 10 * NM, 0),
+                            (bottom - spec.half_height + 10 * NM, 1)):
+            self.assertEqual(self.gmsh.model.isInside(*tags[0], [0, 0, z * 1e6]), expected)
+        self.gmsh.option.setNumber("Mesh.MeshSizeMax", 0.1)
+        self.gmsh.model.mesh.generate(3)
+        self.assertGreater(len(self.gmsh.model.mesh.getElements(3)[1][0]), 0)
+
+    def test_partition_has_unique_owners_and_conserves_union_volume(self):
+        spec = WoodpileSpec(rods_per_layer=1)
+        volume = sum(self.gmsh.model.occ.getMass(*tag) for tag in self._build(spec))
+        self.gmsh.clear()
+        self.gmsh.model.add("woodpile_partition")
+        owners = {}
+        tags = self._build(replace(spec, mode="partition"), owners)
+        self.assertEqual(set(owners), {tag for _, tag in tags})
+        self.assertEqual(set(owners.values()), {"L0:R0", "L1:R0"})
+        partition_volume = sum(self.gmsh.model.occ.getMass(*tag) for tag in tags)
+        self.assertAlmostEqual(partition_volume / volume, 1, delta=1e-4)
+
+    def test_separated_rods_are_distinct_volumes(self):
+        owners = {}
+        tags = self._build(WoodpileSpec(rods_per_layer=1, mode="separate", axis_spacing=24e-9), owners)
+        self.assertEqual(len(tags), 2)
+        self.assertEqual(set(owners.values()), {"L0:R0", "L1:R0"})
+
+
+if __name__ == "__main__":
+    unittest.main()

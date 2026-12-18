@@ -32,6 +32,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -421,6 +422,7 @@ def generate_mesh(
             Ellipse,
             ArchWaveguide,
             SinWaveguide,
+            Woodpile,
             WrinkleShell,
             *ANTENNA_LAYOUT_TYPES,
         ),
@@ -936,6 +938,9 @@ def _add_geometry_to_occ(
         return add_arch_waveguide_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, SinWaveguide):
         return add_sin_waveguide_to_occ(gmsh, geometry, scale=scale)
+    if isinstance(geometry, Woodpile):
+        from ._woodpile import add_woodpile_to_occ
+        return add_woodpile_to_occ(gmsh, geometry.spec, scale=scale)
     if isinstance(geometry, WrinkleShell):
         return add_wrinkle_shell_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, ANTENNA_LAYOUT_TYPES):

@@ -1149,12 +1149,31 @@ def build_geometry_assets_for_request(
             or (mesh_workflow or {}).get("domain_mesh_source")
             or (mesh_workflow or {}).get("frozen_magnetic_submesh_source")
             or (mesh_workflow or {}).get("operations")
-            or object_regions
         ):
             raise ValueError(
-                "automatic FEM mesh requires generated CAD geometry without pinned meshes, "
-                "explicit remeshing operations, or separately processed object regions"
+                "automatic FEM mesh requires generated CAD geometry without pinned meshes "
+                "or explicit remeshing operations"
             )
+        # The pilot samples one magnetic source per body marker. Sizing-only
+        # regions retain that marker and use the same fields on every trial.
+        for region in object_regions or ():
+            if not region.get("enabled", True):
+                continue
+            region_id = region.get("region_id")
+            if region.get("realization_policy") == "conformal":
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} requires a separate conformal "
+                    "marker. Use manual meshing for conformal regions."
+                )
+            if region.get("material_overrides") or region.get("texture_override"):
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} changes the magnetic source. "
+                    "Use manual meshing for regional material or texture overrides."
+                )
+            if region.get("mesh_policy") and region["shape"].get("kind") not in {"box", "cylinder", "sphere"}:
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} needs a box, cylinder or sphere for local sizing."
+                )
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
@@ -1230,7 +1249,11 @@ def build_geometry_assets_for_request(
                         {"geometry_name": geometry_name, "marker": marker}
                     )
 
-    if discretization.fdm is not None and not _airbox_estimate_only:
+    from fullmag.model.geometry import contains_woodpile
+    woodpile_fem = any(contains_woodpile(item) for item in geometries)
+    if woodpile_fem and (fdm_only or requested_backend == BackendTarget.HYBRID):
+        raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
+    if discretization.fdm is not None and not _airbox_estimate_only and not woodpile_fem:
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1261,7 +1284,7 @@ def build_geometry_assets_for_request(
             requested_backend == BackendTarget.AUTO
             and discretization.fem is not None
             and (discretization.fem.mesh is not None or bool(explicit_object_sources)
-                 or _automatic_mesh_inputs is not None)
+                 or _automatic_mesh_inputs is not None or woodpile_fem)
         )
     )
 
@@ -4126,6 +4149,13 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        if runtime.backend_target in {BackendTarget.FDM, BackendTarget.HYBRID} or (
+            runtime.backend_target == BackendTarget.AUTO
+            and discretization is not None and discretization.fdm is not None and discretization.fem is None
+        ):
+            from fullmag.model.geometry import contains_woodpile
+            if any(contains_woodpile(geometry) for geometry in geometries):
+                raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
         if discretization is not None and discretization.fem is not None and discretization.fem.gpu_bb_preconditioner is not None:
             effective_device_is_gpu = (
                 runtime_device_override == "gpu"

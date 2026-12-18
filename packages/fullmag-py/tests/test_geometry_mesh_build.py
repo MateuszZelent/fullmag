@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from fullmag.meshing.geometry_mesh_build import (
     GEOMETRY_MESH_BUILD_SCHEMA,
@@ -45,6 +46,75 @@ def _payload(**overrides: object) -> dict[str, object]:
 
 
 class GeometryMeshBuildTests(unittest.TestCase):
+    def test_region_policy_reaches_the_size_field_planner_with_stable_ownership(self) -> None:
+        from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+
+        region = {
+            "owner_object": "sphere-left",
+            "owner_geometry_name": "sphere-left",
+            "region_id": "sphere-left:core",
+            "frame": "object",
+            "shape": {"kind": "sphere", "center": [0.0, 0.0, 0.0], "radius": 1e-8},
+            "mesh_policy": {"maximum_element_size": 5e-9, "transition_distance": 2e-9},
+        }
+        payload = _payload(object_regions=[region])
+        for target in (5e-9, 4e-9):
+            region["mesh_policy"]["maximum_element_size"] = target
+            with patch(
+                "fullmag.meshing.geometry_mesh_build.realize_fem_domain_mesh_asset_from_components_with_report",
+                side_effect=InterruptedError,
+            ) as build, self.assertRaises(InterruptedError):
+                build_geometry_only_mesh(payload)
+            geometries, hints = build.call_args.args
+            options = _mesh_options_from_runtime_metadata(
+                build.call_args.kwargs["mesh_workflow"],
+                geometries=geometries,
+                default_hmax=hints.hmax,
+                object_regions=build.call_args.kwargs.get("object_regions"),
+            )
+            fields = [
+                f["params"] for f in options.size_fields
+                if f["params"].get("Source") == "region_mesh_policy"
+            ]
+            self.assertEqual(len(fields), 1)
+            self.assertEqual(fields[0]["GeometryName"], "sphere-left")
+            self.assertEqual(fields[0]["RegionId"], "sphere-left:core")
+            self.assertEqual(fields[0]["Center"], [-6e-8, 0.0, 0.0])
+            self.assertEqual(fields[0]["VIn"], target)
+
+    def test_geometry_only_conformal_region_publishes_a_populated_marker(self) -> None:
+        region = {
+            "owner_object": "sphere-left",
+            "owner_geometry_name": "sphere-left",
+            "region_id": "sphere-left:core",
+            "frame": "object",
+            "realization_policy": "conformal",
+            "shape": {"kind": "box", "center": [0.0, 0.0, 0.0], "size": [2e-8] * 3},
+            "mesh_policy": {"maximum_element_size": 5e-9},
+        }
+        result = build_geometry_only_mesh(_payload(object_regions=[region]))
+        markers = result["object_region_markers"]
+        self.assertEqual([m["geometry_name"] for m in markers], ["sphere-left:core"])
+        self.assertIn(markers[0]["marker"], result["mesh"]["element_markers"])
+
+    def test_geometry_only_rejects_misbound_or_invalid_region_before_generation(self) -> None:
+        region = {
+            "owner_object": "sphere-left", "owner_geometry_name": "sphere-left",
+            "region_id": "left:core", "shape": {"kind": "sphere", "radius": 1e-8},
+        }
+        for regions, reason in (
+            ([region, region], "duplicate"),
+            ([dict(region, owner_geometry_name="sphere-right")], "matching owner"),
+            ([dict(region, mesh_policy={"maximum_element_size": 0.0})], "maximum_element_size"),
+            ([dict(region, mesh_policy={"minimum_element_size": 2e-9, "maximum_element_size": 1e-9})], "minimum_element_size"),
+            ([dict(region, mesh_policy={"maximum_element_size": 1e-9}, shape={"kind": "csg"})], "csg"),
+        ):
+            with self.subTest(reason=reason), patch(
+                "fullmag.meshing.geometry_mesh_build.realize_fem_domain_mesh_asset_from_components_with_report",
+            ) as build, self.assertRaisesRegex(GeometryMeshBuildError, reason):
+                build_geometry_only_mesh(_payload(object_regions=regions))
+            build.assert_not_called()
+
     def test_two_spheres_mesh_without_physics_in_mesh_ir_layout(self) -> None:
         result = build_geometry_only_mesh(_payload())
 
@@ -85,6 +155,11 @@ class GeometryMeshBuildTests(unittest.TestCase):
             },
         }
         self.assertTrue(matches_solver_geometry_reuse(payload, [recipe, deepcopy(recipe)]))
+        interface = dict(interface_id="ab", owner_a="sphere-left", owner_b="sphere-right",
+                         config={"interface_hmax":"1e-9"})
+        self.assertFalse(matches_solver_geometry_reuse(dict(payload, mesh_interfaces=[interface]), [recipe]))
+        with_regions = dict(payload, object_regions=[{"region_id": "sphere-left:core"}])
+        self.assertFalse(matches_solver_geometry_reuse(with_regions, [recipe]))
         # Build Mesh serializes ScriptBuilderPerGeometryMeshState, including
         # the form's unset text inputs. The solver exports sparse recipes.
         inherited = {
@@ -151,7 +226,7 @@ class GeometryMeshBuildTests(unittest.TestCase):
         }
         self.assertFalse(matches_solver_geometry_reuse(payload, [recipe]))
 
-    def test_automatic_scene_builds_shared_domain_mesh_without_explicit_hmax(self) -> None:
+    def _automatic_payload(self):
         object_id = "new-sphere-mxos2ioz"
         automatic_scene = {
             "version": "scene.v2",
@@ -243,7 +318,7 @@ class GeometryMeshBuildTests(unittest.TestCase):
                 },
             },
         }
-        payload = _payload(
+        return _payload(
             geometries=[{"kind": "sphere", "name": object_id, "radius": 1.2e-8}],
             geometry_object_ids={object_id: object_id},
             declared_universe=automatic_scene["universe"],
@@ -252,6 +327,87 @@ class GeometryMeshBuildTests(unittest.TestCase):
             automatic_scene=automatic_scene,
         )
 
+    def test_interface_fields_reach_build_and_automatic_compute_by_identity(self):
+        from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+
+        def interface(a, b):
+            return [dict(owner_a=a, owner_b=b, interface_id="ab",
+                         config={"interface_hmax":"2e-9", "interface_thickness":"4e-9"})]
+
+        auto = self._automatic_payload()
+        scene = auto["automatic_scene"]
+        original = scene["objects"][0]
+        other = dict(deepcopy(original), id="second", name="Second")
+        scene["objects"].append(other)
+        scene["study"]["automatic_mesh"]["body_object_ids"].append(other["id"])
+        scene["study"]["mesh_interfaces"] = interface(original["id"], other["id"])
+        basic = _payload(mesh_interfaces=interface("sphere-left", "sphere-right"))
+        for payload, module, owner, peer in (
+            (auto, "asset_pipeline", original["id"], other["id"]),
+            (basic, "geometry_mesh_build", "sphere-left", "sphere-right"),
+        ):
+            with self.subTest(module=module), patch(
+                "fullmag.model.problem._fem_mesh_cache_dir", return_value=None
+            ), patch(
+                f"fullmag.meshing.{module}.realize_fem_domain_mesh_asset_from_components_with_report",
+                side_effect=InterruptedError,
+            ) as build, self.assertRaises(InterruptedError):
+                build_geometry_only_mesh(payload)
+            options = _mesh_options_from_runtime_metadata(
+                build.call_args.kwargs["mesh_workflow"], geometries=build.call_args.args[0],
+                default_hmax=1e-8,
+            )
+            row, = [f for f in options.size_fields if f.get("rule_id") == "interface-ab"]
+            self.assertEqual(row["owner_object_id"], owner)
+            self.assertEqual(row["resolved_target"]["other_id"], peer)
+            self.assertEqual(row["params"]["SizeMin"], 2e-9)
+
+    def test_automatic_preparation_keeps_region_and_forced_owner_fields(self) -> None:
+        payload = self._automatic_payload()
+        scene = payload["automatic_scene"]
+        owner = scene["objects"][0]
+        scene["study"]["automatic_mesh"]["forced_body_object_ids"] = [owner["id"]]
+        local_field = {"kind": "Ball", "params": {"Radius": 3e-9, "VIn": 1e-9, "VOut": 1e-8}}
+        owner["object_mesh"] = {"mode": "custom", "size_fields": [local_field]}
+        owner["regions"] = [{
+            "name": "core", "region_id": "stable-core", "owner_object": owner["id"],
+            "shape": {"kind": "sphere", "radius": 5e-9, "center": [0.0, 0.0, 0.0]},
+            "mesh_policy": {"maximum_element_size": 1e-9},
+        }]
+        with patch("fullmag.model.problem._fem_mesh_cache_dir", return_value=None), patch(
+            "fullmag.meshing.asset_pipeline.realize_fem_domain_mesh_asset_from_components_with_report",
+            side_effect=InterruptedError,
+        ) as build, self.assertRaises(InterruptedError):
+            build_geometry_only_mesh(payload)
+        kwargs = build.call_args.kwargs
+        region, = kwargs["object_regions"]
+        self.assertEqual(region["region_id"], "stable-core")
+        self.assertEqual(region["mesh_policy"]["maximum_element_size"], 1e-9)
+        self.assertEqual(kwargs["geometry_object_ids"][region["owner_geometry_name"]], owner["id"])
+        entry, = kwargs["mesh_workflow"]["per_geometry"]
+        self.assertEqual(entry["size_fields"], [local_field])
+
+        from fullmag.model import BackendTarget
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+        loaded = materialize_loaded_problem(
+            _sanitize_automatic_scene_document(scene), lightweight_assets=True, include_authored_stages=False,
+        )
+        with patch("fullmag.model.problem._fem_mesh_cache_dir", return_value=None), patch(
+            "fullmag.meshing.asset_pipeline.realize_fem_domain_mesh_asset_from_components_with_report",
+            side_effect=InterruptedError,
+        ) as compute, self.assertRaises(InterruptedError):
+            loaded.problem.to_ir(requested_backend=BackendTarget.FEM)
+        self.assertEqual(compute.call_args.kwargs["object_regions"], kwargs["object_regions"])
+        self.assertEqual(compute.call_args.kwargs["mesh_workflow"]["per_geometry"], [entry])
+
+        owner["regions"][0]["realization_policy"] = "conformal"
+        with self.assertRaisesRegex(GeometryMeshBuildError, "stable-core.*conformal"):
+            build_geometry_only_mesh(payload)
+
+    def test_automatic_scene_builds_shared_domain_mesh_without_explicit_hmax(self) -> None:
+        payload = self._automatic_payload()
+        object_id = payload["automatic_scene"]["objects"][0]["id"]
         result = build_geometry_only_mesh(payload)
 
         self.assertEqual(result["schema"], GEOMETRY_MESH_BUILD_SCHEMA)

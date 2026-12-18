@@ -2,7 +2,7 @@
 
 """Public embedded Python DSL for Fullmag."""
 
-from . import couplings, export3d, fields, init, select, shapes, units
+from . import couplings, export3d, fields, init, mesh_diagnostics, select, shapes, units
 from .units import GHz, MHz, T, mT, mm, nm, ns, ps, um
 from .model.mask_function import mask, time
 from .model.space_time import space_time
@@ -288,6 +288,7 @@ from .model import (
     SincPulse,
     SincEnvelope,
     SinWaveguide,
+    Woodpile,
     WrinkleShell,
     Sinusoidal,
     StaticFieldMap,
@@ -664,6 +665,7 @@ _provenance.install_provenance_constructor_hooks(
         (PolygonPrism, "geometry"),
         (SinWaveguide, "geometry"),
         (ArchWaveguide, "geometry"),
+        (Woodpile, "geometry"),
         (WrinkleShell, "geometry"),
         (ImportedGeometry, "geometry"),
         (Translate, "geometry.translate"),
@@ -1039,6 +1041,7 @@ __all__ = [
     "SincPulse",
     "SincEnvelope",
     "SinWaveguide",
+    "Woodpile",
     "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",
@@ -1109,6 +1112,7 @@ __all__ = [
     "couplings",
     "disk",
     "export3d",
+    "mesh_diagnostics",
     "export_stl",
     "fields",
     "generate_mesh",

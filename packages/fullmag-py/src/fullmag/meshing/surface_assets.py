@@ -32,8 +32,10 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
+    contains_woodpile,
     rotation_matrix_from_quaternion,
 )
 
@@ -271,7 +273,10 @@ def build_surface_preview_payload(geometry: Geometry) -> dict[str, object] | Non
     if hasattr(mesh, "remove_unreferenced_vertices"):
         mesh.remove_unreferenced_vertices()
     if hasattr(mesh, "merge_vertices"):
-        mesh.merge_vertices()
+        # The closed manifold already has shared nodes. The default 1e-8 m
+        # merge tolerance can collapse distinct vertices of a nanoscale shell.
+        if not contains_woodpile(geometry):
+            mesh.merge_vertices()
 
     vertices = getattr(mesh, "vertices", None)
     faces = getattr(mesh, "faces", None)
@@ -364,6 +369,8 @@ def export_geometry_to_stl(
     trimesh = _import_trimesh()
     if isinstance(geometry, Box):
         mesh = trimesh.creation.box(extents=geometry.size)
+    elif contains_woodpile(geometry):
+        mesh = _geometry_to_trimesh(geometry, trimesh, cylinder_sections)
     elif isinstance(geometry, ANTENNA_LAYOUT_TYPES):
         mesh = _antenna_layout_to_trimesh(geometry, trimesh)
     elif isinstance(geometry, Cylinder):
@@ -544,6 +551,9 @@ def _geometry_to_trimesh(
             through_thickness_element_ratio=through_thickness_element_ratio,
             through_thickness_symmetric=through_thickness_symmetric,
         )
+    if isinstance(geometry, Woodpile):
+        from ._woodpile import woodpile_to_trimesh
+        return woodpile_to_trimesh(geometry.spec)
     if isinstance(geometry, WrinkleShell):
         return _wrinkle_shell_to_trimesh(
             geometry,

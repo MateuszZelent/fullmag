@@ -1697,6 +1697,21 @@ def _configure_mesh_size_fields(
         return scoped_field
 
     for config in fields:
+        if config.get("kind") == "LocalRule":
+            if config.get("_gmsh_status") == "skipped" and config.get("rule_id"):
+                continue
+            raise ValueError("unresolved local mesh rule requires an object owner")
+        if config.get("kind") == "LocalZone":
+            from ._local_rules import install_local_zone
+
+            try:
+                fid = install_local_zone(gmsh, config, hscale, component_volume_tags, component_surface_tags)
+            except ValueError as exc:
+                _mark_field(config, status="rejected", reason=str(exc))
+                raise
+            field_ids.append(fid)
+            _mark_field(config, status="applied", field_id=fid)
+            continue
         validate_size_field_config(config)
         kind = config["kind"]
         params = config.get("params", {})

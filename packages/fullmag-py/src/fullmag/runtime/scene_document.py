@@ -1935,6 +1935,15 @@ def build_builder_from_scene_document(
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})
+    if study.get("mesh_interfaces"):
+        from fullmag.meshing._local_rules import with_interface_fields
+        policies = with_interface_fields(
+            {g["object_id"]: g.get("mesh") for g in geometries if g["role"] == "magnet"},
+            study["mesh_interfaces"],
+        )
+        for geometry in geometries:
+            if geometry["object_id"] in policies:
+                geometry["mesh"] = policies[geometry["object_id"]]
     execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
     _validate_stage_execution_intent(study.get("stages"), study.get("study_pipeline"))
     output_storage = study.get("output_storage")
