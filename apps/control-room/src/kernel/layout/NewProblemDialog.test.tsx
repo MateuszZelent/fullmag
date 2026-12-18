@@ -33,6 +33,8 @@ import {
   pendingDomainSetupNavigation,
   pendingDomainSetupNavigationTarget,
 } from "./domainSetupNavigation";
+import { homeView } from "./homeView";
+import { resetLocalViewStateForTests } from "./localViewState";
 import { NewProblemDialog } from "./NewProblemDialog";
 import {
   clearPendingTabSessionReplacement,
@@ -117,6 +119,7 @@ vi.mock("@/shared/ui/Select", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+  resetLocalViewStateForTests();
   clearPendingTabSessionReplacement();
   testMockState.identity = null;
   testMockState.sessions = null;
@@ -1185,6 +1188,43 @@ describe("NewProblemDialog", () => {
           replace_current: false,
         }),
       );
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("closes an open local Home overlay once a new simulation creation is accepted", async () => {
+    const create = vi.fn(async () => createResponse(2, "session-from-home"));
+    homeView.open("home");
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      expect(homeView.isOpen()).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(homeView.isOpen()).toBe(false);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("keeps Home open when simulation creation fails before acknowledgement", async () => {
+    const create = vi.fn(async () => {
+      throw new Error("backend busy");
+    });
+    homeView.open("home");
+    const { body, dispose } = await mountDialog({ create });
+
+    try {
+      expect(homeView.isOpen()).toBe(true);
+      await act(async () => submitDialog(body));
+      await settle();
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(homeView.isOpen()).toBe(true);
+      expect(body.textContent).toContain("backend busy");
     } finally {
       await dispose();
     }
