@@ -177,9 +177,14 @@ absent only the $0.05\,h_\mathrm{air}$ floor applies.
   single body (for example the inside of a U) is one wall, so its own
   re-entrant gap is not detected; the object-level control covers the body
   interior.
-- The pairwise construction costs $N(N-1)/2$ distance sums per evaluation
-  point. More than $32$ walls is rejected with a clear error instead of
-  silently degrading.
+- Number the $N$ walls from zero. For each of the $\lceil\log_2 N\rceil$
+  bit positions, divide the walls by that bit and add the two distances
+  to the corresponding unions of surfaces. Every distinct pair differs
+  in at least one bit and no pair on the same wall crosses a split.
+  The minimum of the sums therefore equals the pairwise minimum for the
+  same sampled surfaces. The field graph uses two distance queries per bit.
+  This removes the 32-wall limit. Complete coverage of wall pairs does
+  not prove exact surface distances or through-gap element counts.
 - The magnetic-air interface is shared by both sides, so `Restrict`
   includes it: the interface triangulation, and with it the outermost body
   elements, follows the finer air target. Body interior targets are not

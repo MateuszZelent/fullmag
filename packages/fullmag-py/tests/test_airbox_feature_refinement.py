@@ -76,6 +76,36 @@ def _universe_ir(**mesh_kwargs: object) -> dict[str, object]:
     ]
 
 
+class GapCoverageTests(unittest.TestCase):
+    def test_grouped_distances_cover_every_distinct_wall_pair(self):
+        from fullmag.meshing._airbox_feature_fields import _wall_partitions
+        from itertools import combinations
+
+        for n in (2, 3, 32, 33, 257):
+            walls = [[2*i, 2*i+1] for i in range(n)]
+            parts = list(_wall_partitions(walls))
+            self.assertEqual(len(parts), (n-1).bit_length())
+            seen = set()
+            for left, right in parts:
+                self.assertFalse(set(left).intersection(right))
+                self.assertEqual(sorted(left + right), list(range(2*n)))
+                self.assertTrue(all((a in left) == (b in left) for a, b in walls))
+                seen.update(tuple(sorted((a//2,b//2))) for a in left for b in right)
+            self.assertEqual(seen, set(combinations(range(n), 2)))
+
+    def test_gap_generation_uses_logarithmic_distance_fields_above_32(self):
+        from fullmag.meshing._airbox_feature_fields import _add_air_gap_field
+        from unittest.mock import MagicMock
+        gmsh = MagicMock()
+        gmsh.model.mesh.field.add.side_effect = iter(range(1, 200))
+        _, report = _add_air_gap_field(gmsh, narrow_region_resolution=0.5,
+            walls=[[i] for i in range(1, 258)], air_volume_tags=[300], size_min=1., size_max=10.)
+        self.assertEqual(report["wall_count"], 257)
+        self.assertEqual(report["covered_pairs"], 32896)
+        adds = gmsh.model.mesh.field.add.call_args_list
+        self.assertEqual(sum(call.args == ("Distance",) for call in adds), 18)
+
+
 class PublicApiTests(unittest.TestCase):
     def test_controls_reach_study_universe_ir(self) -> None:
         universe = _universe_ir(
