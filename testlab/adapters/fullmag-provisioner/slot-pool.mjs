@@ -20,8 +20,8 @@ import path from "node:path";
 export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
 export const DEFAULT_MAX_USED_PCT = 90;
 export const DEFAULT_IDLE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
-export const DEFAULT_RELEASE_PROBE_RETRIES = 3;
-export const DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS = 2_500;
+export const DEFAULT_RELEASE_PROBE_RETRIES = 4;
+export const DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS = 4_000;
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const MAX_CAPTURE_CHARS = 256 * 1024;
@@ -731,7 +731,13 @@ export class SlotPoolManager {
       }
     }
 
-    let probe = { cleanGit: false, backendCommitSha: null, frontendHttpOk: false };
+    let probe = {
+      cleanGit: false,
+      dirtyGit: undefined,
+      backendCommitSha: null,
+      frontendHttpOk: false,
+      diagnostics: null,
+    };
     let healthyAfterRun = false;
     for (let attempt = 1; attempt <= this.releaseProbeRetries; attempt += 1) {
       probe = await this.#safeCheckReadiness({
@@ -747,20 +753,58 @@ export class SlotPoolManager {
         typeof probe.backendCommitSha === "string" &&
         probe.backendCommitSha.trim().length > 0 &&
         !commitMatches;
+      // Only break out of retries when git status deterministically proved dirty files
+      // (or a custom checkReadiness callback returned cleanGit=false without dirtyGit).
+      // Transient `git status` timeouts under heavy host I/O must retry instead of evicting
+      // a healthy warm slot on attempt 1.
+      const deterministicDirty =
+        typeof probe.dirtyGit === "boolean" ? probe.dirtyGit : !probe.cleanGit;
       healthyAfterRun =
         probe.cleanGit === true &&
         commitMatches &&
         (!slot.frontendReady || probe.frontendHttpOk === true);
-      if (healthyAfterRun || !probe.cleanGit || deterministicMismatch) {
+      if (healthyAfterRun || deterministicDirty || deterministicMismatch) {
         break;
       }
+      console.warn(
+        JSON.stringify({
+          event: "testlab.slot_pool.release_probe_retry",
+          slot_id: slot.slotId,
+          attempt,
+          max_attempts: this.releaseProbeRetries,
+          clean_git: probe.cleanGit,
+          dirty_git: probe.dirtyGit ?? null,
+          backend_commit_sha: probe.backendCommitSha,
+          expected_commit_sha: slot.currentCommitSha,
+          frontend_ready_required: slot.frontendReady,
+          frontend_http_ok: probe.frontendHttpOk,
+          diagnostics: probe.diagnostics ?? null,
+        }),
+      );
       if (attempt < this.releaseProbeRetries && this.releaseProbeRetryDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, this.releaseProbeRetryDelayMs));
       }
     }
 
     if (!healthyAfterRun) {
-      const reason = !probe.cleanGit ? "dirty_worktree_after_attempt" : "container_unhealthy_after_attempt";
+      const reason =
+        probe.dirtyGit === true || (probe.dirtyGit === undefined && !probe.cleanGit)
+          ? "dirty_worktree_after_attempt"
+          : "container_unhealthy_after_attempt";
+      console.warn(
+        JSON.stringify({
+          event: "testlab.slot_pool.evicting_after_release",
+          slot_id: slot.slotId,
+          reason,
+          clean_git: probe.cleanGit,
+          dirty_git: probe.dirtyGit ?? null,
+          backend_commit_sha: probe.backendCommitSha,
+          expected_commit_sha: slot.currentCommitSha,
+          frontend_ready_required: slot.frontendReady,
+          frontend_http_ok: probe.frontendHttpOk,
+          diagnostics: probe.diagnostics ?? null,
+        }),
+      );
       return this.#evictSlotInternal(slot, reason);
     }
 
@@ -1176,17 +1220,21 @@ export class SlotPoolManager {
       });
       return {
         cleanGit: Boolean(res?.cleanGit),
+        ...(typeof res?.dirtyGit === "boolean" ? { dirtyGit: res.dirtyGit } : {}),
         backendCommitSha: typeof res?.backendCommitSha === "string" ? res.backendCommitSha : null,
         frontendHttpOk: Boolean(res?.frontendHttpOk),
         backendApiUrl: typeof res?.backendApiUrl === "string" ? res.backendApiUrl : undefined,
         frontendUrl:
           typeof res?.frontendUrl === "string" || res?.frontendUrl === null ? res.frontendUrl : undefined,
+        diagnostics: res?.diagnostics ?? null,
       };
-    } catch {
+    } catch (err) {
       return {
         cleanGit: false,
+        dirtyGit: false,
         backendCommitSha: null,
         frontendHttpOk: false,
+        diagnostics: { error: err instanceof Error ? err.message : String(err) },
       };
     }
   }
@@ -1194,22 +1242,27 @@ export class SlotPoolManager {
   async #defaultCheckReadiness({ worktreePath, composeProject, commitSha, needsUi }) {
     const statusRes = await this.execCommand("git", ["-C", worktreePath, "status", "--porcelain"], {
       cwd: this.mainRepo,
-      timeoutMs: 8000,
+      timeoutMs: 25_000,
     });
     const headRes = await this.execCommand("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
       cwd: this.mainRepo,
-      timeoutMs: 8000,
+      timeoutMs: 25_000,
     });
+    const expectedSha = String(commitSha || "").toLowerCase();
+    const actualHead = headRes.exitCode === 0 ? headRes.stdout.trim().toLowerCase() : null;
     const cleanGit =
       statusRes.exitCode === 0 &&
       statusRes.stdout.trim().length === 0 &&
       headRes.exitCode === 0 &&
-      headRes.stdout.trim().toLowerCase() === String(commitSha || "").toLowerCase();
+      actualHead === expectedSha;
+    const dirtyGit =
+      (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) ||
+      (headRes.exitCode === 0 && actualHead !== expectedSha);
 
     const backendContainer = `${composeProject}-backend-1`;
     const pyBackendProbe = [
       "import json, urllib.request",
-      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=10) as resp:',
+      'with urllib.request.urlopen("http://127.0.0.1:8081/v2/platform/openapi.json", timeout=20) as resp:',
       "    doc = json.loads(resp.read())",
       'ident = doc.get("x-fullmag-build-identity") or (doc.get("info") or {}).get("x-fullmag-build-identity") or {}',
       'print(ident.get("git_commit", ""))',
@@ -1217,7 +1270,7 @@ export class SlotPoolManager {
     const backendProbe = await this.execCommand(
       "docker",
       ["exec", backendContainer, "python3", "-c", pyBackendProbe],
-      { cwd: this.mainRepo, timeoutMs: 15_000 },
+      { cwd: this.mainRepo, timeoutMs: 25_000 },
     );
     const backendCommitSha =
       backendProbe.exitCode === 0 && backendProbe.stdout.trim()
@@ -1225,6 +1278,8 @@ export class SlotPoolManager {
         : null;
 
     let frontendHttpOk = false;
+    let feProbeExit = null;
+    let feProbeStatus = null;
     if (needsUi) {
       const frontendContainer = `${composeProject}-frontend-1`;
       // Do not follow the `/` -> `/workspace` redirect here: following it triggers cold Next.js
@@ -1245,14 +1300,25 @@ export class SlotPoolManager {
         ["exec", frontendContainer, "/usr/local/bin/python3", "-c", pyFrontendProbe],
         { cwd: this.mainRepo, timeoutMs: 35_000 },
       );
+      feProbeExit = feProbe.exitCode;
       const status = Number(feProbe.stdout.trim());
+      feProbeStatus = Number.isFinite(status) ? status : null;
       frontendHttpOk = feProbe.exitCode === 0 && status >= 200 && status < 400;
     }
 
     return {
       cleanGit,
+      dirtyGit,
       backendCommitSha,
       frontendHttpOk,
+      diagnostics: {
+        git_status_exit: statusRes.exitCode,
+        git_head_exit: headRes.exitCode,
+        backend_probe_exit: backendProbe.exitCode,
+        backend_probe_stderr: backendProbe.exitCode === 0 ? null : backendProbe.stderr.trim().slice(0, 240) || null,
+        frontend_probe_exit: feProbeExit,
+        frontend_probe_status: feProbeStatus,
+      },
     };
   }
 

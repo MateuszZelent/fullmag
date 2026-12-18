@@ -606,9 +606,27 @@ async function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID)
   return checkouts;
 }
 
-function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl = globalThis.fetch } = {}) {
+export function createPortalClient({
+  portalUrl = PORTAL_URL,
+  token = TOKEN,
+  fetchImpl = globalThis.fetch,
+  defaultTimeoutMs = 30_000,
+} = {}) {
   const baseUrl = String(portalUrl).replace(/\/+$/, "");
-  return async function portalRequest(route, body, { signal } = {}) {
+  return async function portalRequest(route, body, { signal, timeoutMs } = {}) {
+    const explicitTimeoutMs =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.trunc(timeoutMs)
+        : null;
+    // When caller supplies its own AbortSignal without an explicit timeoutMs (e.g.
+    // confirmSolverResult's 60s AbortSignal.timeout), honor it without imposing a shorter default.
+    const effectiveTimeoutMs = explicitTimeoutMs ?? (signal ? 0 : defaultTimeoutMs);
+    const timeoutSignal =
+      effectiveTimeoutMs > 0 ? AbortSignal.timeout(effectiveTimeoutMs) : null;
+    const combinedSignal =
+      signal && timeoutSignal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal ?? undefined);
     const res = await fetchImpl(`${baseUrl}${route}`, {
       method: "POST",
       headers: {
@@ -617,7 +635,7 @@ function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl =
         Accept: "application/json",
       },
       body: JSON.stringify(body ?? {}),
-      ...(signal ? { signal } : {}),
+      ...(combinedSignal ? { signal: combinedSignal } : {}),
     });
     if (res.status === 204) return { status: 204, data: null };
     const text = await res.text();
@@ -1567,7 +1585,11 @@ export async function confirmSolverResult(portalRequest, jobId, body) {
     } catch (error) {
       if (error instanceof SyntaxError && Number.isInteger(error.status)) {
         response = { status: error.status };
-      } else if (signal.aborted || (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))) {
+      } else if (
+        signal.aborted ||
+        (error && typeof error === "object" && error.name === "TimeoutError") ||
+        (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))
+      ) {
         reason = "brak odpowiedzi";
       } else {
         reason = "nieprawidłowa odpowiedź";
@@ -2330,10 +2352,14 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const syncSlotsToHub = (slots) =>
     withSlotSyncLock(async () => {
       if (!Array.isArray(slots) || slots.length === 0) return;
-      await portalRequest("/api/provisioner/slots/sync", {
-        node_id: nodeId,
-        slots,
-      }).catch(() => {});
+      await portalRequest(
+        "/api/provisioner/slots/sync",
+        {
+          node_id: nodeId,
+          slots,
+        },
+        { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
+      ).catch(() => {});
     });
 
   const configuredMaxSlots = Number(config.maxSlots ?? process.env.FULLMAG_PROVISIONER_MAX_SLOTS ?? 2);
@@ -2458,6 +2484,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
 
       try {
         const claimStartedAt = Date.now();
+        const claimTimeoutMs = Math.max(30_000, (Number(loopWaitMs) || 0) + 15_000);
         const claimed = await portalRequest(
           "/api/provisioner/claim",
           {
@@ -2467,7 +2494,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
             wait_ms: loopWaitMs,
             lease_ttl_s: leaseTtlS,
           },
-          { signal },
+          { ...(signal ? { signal } : {}), timeoutMs: claimTimeoutMs },
         );
 
         if (signal?.aborted) break;

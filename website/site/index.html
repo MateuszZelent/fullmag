@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="FullMag is an open-source computational micromagnetics framework with finite-difference and finite-element engines, Python and Control Room."
+    />
+    <meta name="theme-color" content="#101619" />
+    <meta
+      property="og:title"
+      content="FullMag — Computational micromagnetics"
+    />
+    <meta
+      property="og:description"
+      content="Model magnetic materials, resolve their dynamics and explore their modes in Python and Control Room."
+    />
+    <meta property="og:type" content="website" />
+    <meta
+      property="og:image"
+      content="https://fullmag.mzelent.pl/assets/workspace.png"
+    />
+    <link rel="canonical" href="https://fullmag.mzelent.pl/" />
+    <link rel="icon" href="assets/logo.png" type="image/png" />
+    <link rel="stylesheet" href="styles.css" />
+    <title>FullMag — Computational micromagnetics</title>
+    <script defer src="main.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="header" id="top">
+      <div class="shell header-inner">
+        <a class="brand" href="#top" aria-label="FullMag home"
+          ><img src="assets/logo.png" alt="" width="36" height="36" /><span
+            >FullMag<span class="brand-period">.</span></span
+          ></a
+        >
+        <button
+          class="menu-toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="navigation"
+        >
+          Menu
+        </button>
+        <nav id="navigation" aria-label="Main navigation">
+          <a href="#engines">Technology</a>
+          <a href="#workspace">Control Room</a>
+          <a href="#showcase">Research</a>
+          <a href="@@DOCS_BASE@@/">Documentation ↗</a>
+        </nav>
+        <a class="button button-small header-action" href="#get-started"
+          >Get started <span aria-hidden="true">↗</span></a
+        >
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero shell" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <div class="hero-kicker">
+            <span class="signal"></span> Open-source computational
+            micromagnetics
+          </div>
+          <h1 id="hero-title">See magnetism<br />in <em>motion.</em></h1>
+          <p>
+            Model magnetic materials, resolve their dynamics and explore their
+            collective excitations. One framework for finite differences, finite
+            elements, Python and visual experimentation.
+          </p>
+          <div class="actions">
+            <a class="button" href="#get-started"
+              >Start simulating <span aria-hidden="true">↗</span></a
+            >
+            <a class="text-link" href="#showcase"
+              >Explore the science <span aria-hidden="true">↓</span></a
+            >
+          </div>
+          <div class="hero-meta">
+            <span>Developed at RPTU &amp; AMU Poznań</span
+            ><a href="https://github.com/MateuszZelent/fullmag"
+              >View GitHub ↗</a
+            >
+          </div>
+        </div>
+        <figure class="hero-visual" aria-labelledby="field-title">
+          <div class="field-frame">
+            <div class="field-top">
+              <div>
+                <span class="field-overline">Magnetization field</span
+                ><strong id="field-title">Skyrmion</strong>
+              </div>
+              <span class="field-chip">Analytic illustration</span>
+            </div>
+            <canvas
+              id="field"
+              role="img"
+              aria-label="Interactive projection of a normalized magnetic texture on a thin film"
+            ></canvas>
+            <div class="field-bottom">
+              <div class="field-legend">
+                <span>m<sub>z</sub></span
+                ><i></i><span>−1</span><span class="legend-spacer"></span
+                ><span>+1</span>
+              </div>
+              <span class="field-hint">Drag or use arrow keys to orbit</span>
+            </div>
+          </div>
+          <div class="field-controls" aria-label="Magnetic texture controls">
+            <div class="segmented" role="group" aria-label="Texture">
+              <button type="button" data-texture="skyrmion" aria-pressed="true">
+                Skyrmion
+              </button>
+              <button type="button" data-texture="vortex" aria-pressed="false">
+                Vortex
+              </button>
+              <button type="button" data-texture="wave" aria-pressed="false">
+                Spin wave
+              </button>
+            </div>
+            <button
+              type="button"
+              id="motion"
+              class="motion-control"
+              aria-pressed="true"
+            >
+              Pause motion
+            </button>
+            <button type="button" id="reset-view" class="motion-control">
+              Reset view
+            </button>
+          </div>
+          <figcaption>
+            Explore idealized unit-vector fields, with documented FullMag
+            results below.
+          </figcaption>
+          <noscript
+            ><p>Enable JavaScript to explore magnetic textures.</p></noscript
+          >
+        </figure>
+      </section>
+      <div class="tech-rail">
+        <div class="shell rail-inner">
+          <span>From model to magnetic dynamics</span>
+          <div><b>FDM</b><small>finite differences</small></div>
+          <div><b>FEM</b><small>finite elements</small></div>
+          <div><b>CPU / CUDA</b><small>execution backends</small></div>
+          <div><b>Python</b><small>reproducible workflows</small></div>
+        </div>
+      </div>
+      <section class="section shell" id="engines">
+        <div class="section-heading">
+          <h2>Choose the physics.<br />Choose the method.</h2>
+          <p>
+            Use a regular grid for fast FFT-based magnetic calculations, or a
+            mesh that conforms to complex boundaries and curved geometry.
+          </p>
+        </div>
+        <div class="engine-grid">
+          <article class="engine-panel engine-fdm">
+            <div class="engine-copy">
+              <span class="engine-index">FDM</span>
+              <h3>Finite differences</h3>
+              <p>
+                Regular grids for films, waveguides and multilayers, with
+                FFT-based demagnetization.
+              </p>
+              <a
+                class="text-link"
+                href="@@DOCS_BASE@@/getting-started/first-fdm-simulation.html"
+                >First FDM simulation ↗</a
+              >
+            </div>
+            <div class="engine-art fdm-art" aria-hidden="true">
+              <div class="fdm-plane"></div>
+              <div class="fdm-plane fdm-plane-mid"></div>
+              <div class="fdm-plane fdm-plane-top"></div>
+            </div>
+          </article>
+          <article class="engine-panel engine-fem">
+            <div class="engine-copy">
+              <span class="engine-index">FEM</span>
+              <h3>Finite elements</h3>
+              <p>
+                Conforming meshes, local refinement, open boundaries and
+                magnetic eigenmode studies.
+              </p>
+              <a
+                class="text-link"
+                href="@@DOCS_BASE@@/getting-started/first-fem-simulation.html"
+                >First FEM simulation ↗</a
+              >
+            </div>
+            <img
+              class="engine-image"
+              src="assets/fem-mesh.png"
+              alt="FullMag finite-element mesh and airbox in Control Room"
+              loading="lazy"
+            />
+          </article>
+        </div>
+        <p class="section-footnote">
+          Supported interactions, precision and devices depend on the selected
+          study.
+          <a href="@@DOCS_BASE@@/architecture/planner-and-capabilities.html"
+            >View capability matrix ↗</a
+          >
+        </p>
+      </section>
+      <section class="workspace" id="workspace">
+        <div class="shell section">
+          <div class="section-heading">
+            <div>
+              <span class="section-label">Control Room</span>
+              <h2>From geometry<br />to discovery.</h2>
+            </div>
+            <div>
+              <p>
+                Build your structure, configure magnetic interactions, launch a
+                study and inspect fields, time series or spectra in a single
+                workspace.
+              </p>
+              <a
+                class="text-link"
+                href="@@DOCS_BASE@@/frontend/control-room/index.html"
+                >Explore Control Room ↗</a
+              >
+            </div>
+          </div>
+          <figure class="workspace-shot">
+            <div class="window-top">
+              <span><i></i><i></i><i></i></span
+              ><span>FullMag / Control Room</span><span>Workspace</span>
+            </div>
+            <img
+              src="assets/workspace.png"
+              alt="FullMag Control Room showing the model tree, simulation viewport, inspector and telemetry"
+              width="3200"
+              height="2000"
+              loading="lazy"
+            />
+          </figure>
+          <div class="workflow-line">
+            <span>Geometry &amp; materials</span><span>Physics &amp; mesh</span
+            ><span>Study stages</span><span>Fields &amp; spectra</span>
+          </div>
+        </div>
+      </section>
+      <section class="section shell" id="showcase">
+        <div class="section-heading">
+          <div>
+            <span class="section-label">Explore the science</span>
+            <h2>Patterns hidden<br />in the field.</h2>
+          </div>
+          <p>
+            From equilibrium textures to spin waves and resonances. Explore
+            documented examples, the model behind each study and the results
+            they produce.
+          </p>
+        </div>
+        <div class="showcase-grid">
+          <article class="showcase-card featured">
+            <a href="@@DOCS_BASE@@/tutorials/eigensolve.html"
+              ><img
+                src="assets/eigenmode.png"
+                alt="Spatial profile of a magnetic eigenmode in FullMag"
+                loading="lazy"
+              />
+              <div class="showcase-content">
+                <span>Eigenmodes</span>
+                <h3>Resolve the resonances.</h3>
+                <p>Find frequencies and mode profiles around an equilibrium.</p>
+                <span class="card-link">Explore eigensolve ↗</span>
+              </div></a
+            >
+          </article>
+          <article class="showcase-card">
+            <a
+              href="@@DOCS_BASE@@/tutorials/control-room-spin-wave-dispersion.html"
+              ><img
+                src="assets/dispersion.png"
+                alt="Spin-wave dispersion and FMR spectrum in FullMag"
+                loading="lazy"
+              />
+              <div class="showcase-content">
+                <span>Spin waves</span>
+                <h3>Trace the dispersion.</h3>
+                <p>Follow collective excitations in magnetic waveguides.</p>
+                <span class="card-link">Explore spin waves ↗</span>
+              </div></a
+            >
+          </article>
+          <article class="showcase-card">
+            <a href="@@DOCS_BASE@@/python-api/studies/hysteresis.html"
+              ><img
+                src="assets/hysteresis.png"
+                alt="Magnetic hysteresis loop and playback within Control Room"
+                loading="lazy"
+              />
+              <div class="showcase-content">
+                <span>Hysteresis</span>
+                <h3>Follow magnetic history.</h3>
+                <p>Investigate switching and field-dependent states.</p>
+                <span class="card-link">Explore hysteresis ↗</span>
+              </div></a
+            >
+          </article>
+        </div>
+        <div class="science-links">
+          <a href="@@DOCS_BASE@@/physics/index.html"
+            >Physics &amp; interactions ↗</a
+          ><a href="@@DOCS_BASE@@/numerical-methods/index.html"
+            >Numerical methods ↗</a
+          ><a href="@@DOCS_BASE@@/validation/index.html"
+            >Validation &amp; benchmarks ↗</a
+          >
+        </div>
+      </section>
+      <section class="code-section" id="python">
+        <div class="shell code-grid section">
+          <div>
+            <span class="section-label">Python API</span>
+            <h2>Your model.<br />In code.</h2>
+            <p>
+              Describe a study with a readable script. The same model can be
+              edited in Python, opened in Control Room and saved with its
+              execution settings.
+            </p>
+            <a class="text-link" href="@@DOCS_BASE@@/python-api/index.html"
+              >Read the Python API ↗</a
+            >
+          </div>
+          <div class="code-window">
+            <div class="code-toolbar">
+              <span>film.py</span
+              ><button type="button" data-copy="python-example">
+                Copy code
+              </button>
+            </div>
+            <pre><code id="python-example"><span class="syntax-comment"># A Permalloy film, ready for relaxation</span>
+<span class="syntax-keyword">import</span> fullmag <span class="syntax-keyword">as</span> fm
+
+study = fm.study(<span class="syntax-string">"film"</span>)
+study.engine(<span class="syntax-string">"fdm"</span>)
+study.device(<span class="syntax-string">"cpu"</span>, precision=<span class="syntax-string">"double"</span>)
+study.mode(<span class="syntax-string">"strict"</span>)
+study.cell(<span class="syntax-number">5e-9</span>, <span class="syntax-number">5e-9</span>, <span class="syntax-number">10e-9</span>)
+
+film = study.geometry(
+    fm.Box(<span class="syntax-number">200e-9</span>, <span class="syntax-number">100e-9</span>, <span class="syntax-number">10e-9</span>), name=<span class="syntax-string">"film"</span>
+)
+film.Ms = <span class="syntax-number">800e3</span>
+film.Aex = <span class="syntax-number">13e-12</span>
+film.alpha = <span class="syntax-number">0.1</span>
+film.m = fm.texture.uniform(<span class="syntax-number">1</span>, <span class="syntax-number">0.1</span>, <span class="syntax-number">0</span>)
+
+study.exchange()
+study.demag()
+study.stages.add_relax(
+    algorithm=<span class="syntax-string">"projected_gradient_bb"</span>,
+    tolT=<span class="syntax-number">1e-5</span>, max_steps=<span class="syntax-number">2000</span>,
+)
+print(study.to_ir()[<span class="syntax-string">"study"</span>][<span class="syntax-string">"kind"</span>])</code></pre>
+            <div class="code-caption">
+              A study definition using SI units. Run it with a matching FullMag
+              runtime.
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="section shell start-section" id="get-started">
+        <div>
+          <h2>Start your next<br />magnetic study.</h2>
+          <p>
+            Explore the getting-started guide for available runtimes,
+            installation instructions and your first simulation.
+          </p>
+        </div>
+        <div class="start-actions">
+          <div class="install-command">
+            <code id="install-command">python -m pip install fullmag</code
+            ><button type="button" data-copy="install-command">Copy</button>
+          </div>
+          <div class="actions">
+            <a
+              class="button"
+              href="@@DOCS_BASE@@/getting-started/installation.html"
+              >Installation guide ↗</a
+            ><a
+              class="text-link"
+              href="https://github.com/MateuszZelent/fullmag/releases"
+              >GitHub releases ↗</a
+            >
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="footer">
+      <div class="shell footer-grid">
+        <div>
+          <a class="brand" href="#top"
+            ><img src="assets/logo.png" alt="" width="36" height="36" /><span
+              >FullMag<span class="brand-period">.</span></span
+            ></a
+          >
+          <p>
+            Open-source computational micromagnetics developed by researchers at
+            RPTU Kaiserslautern-Landau and Adam Mickiewicz University in Poznań.
+          </p>
+        </div>
+        <div>
+          <h3>Project</h3>
+          <a href="https://github.com/MateuszZelent/fullmag">GitHub</a
+          ><a href="https://pypi.org/project/fullmag/">PyPI</a
+          ><a href="https://doi.org/10.5281/zenodo.24697660"
+            >Cite FullMag (DOI)</a
+          ><a
+            href="https://github.com/MateuszZelent/fullmag/blob/master/LICENSE"
+            >License</a
+          >
+        </div>
+        <div>
+          <h3>Authors</h3>
+          <p>
+            Mateusz Zelent<br />Mateusz Gołębiewski<br />Uladzislau Makartsou<br />Philipp
+            Pirro
+          </p>
+          <a href="@@DOCS_BASE@@/acknowledgements/index.html"
+            >Acknowledgements ↗</a
+          >
+        </div>
+      </div>
+      <div class="shell funding">
+        <div class="funding-brand">
+          <img
+            src="assets/eu-emblem.svg"
+            alt="European Union emblem"
+            width="54"
+            height="36"
+          />
+          <div>
+            <strong>Funded by the European Union</strong
+            ><span
+              >Horizon Europe · Marie Skłodowska-Curie Actions · Grant 101208951
+              (CNMA)</span
+            >
+          </div>
+        </div>
+        <p>
+          Views and opinions expressed are however those of the author(s) only
+          and do not necessarily reflect those of the European Union or the
+          European Research Executive Agency (REA). Neither the European Union
+          nor the granting authority can be held responsible for them.
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

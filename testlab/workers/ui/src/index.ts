@@ -574,6 +574,7 @@ export default {
 }
 
 export const DEFAULT_FRONTEND_WARMUP_TIMEOUT_MS = 15 * 60 * 1000;
+const UI_CLEANUP_TIMEOUT_MS = 120_000;
 const DEFAULT_FRONTEND_WARMUP_PROGRESS_INTERVAL_MS = 15_000;
 const DEFAULT_FRONTEND_WARMUP_RETRY_DELAY_MS = 2_000;
 
@@ -1594,6 +1595,7 @@ export class PlaywrightUiExecutor {
           attachedNetwork: targetNetwork,
           attachedContainer: targetRunnerContainer,
           stageKey: "execution",
+          timeoutMs: UI_CLEANUP_TIMEOUT_MS,
         });
       } catch (cleanupErr) {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
@@ -1610,6 +1612,8 @@ export class PlaywrightUiExecutor {
       Boolean(assignment.target_checkout) ||
       assignment.environment.capabilities.includes("fullmag-checkout-provision");
 
+    let loopbackProxy: LoopbackTargetProxy | null = null;
+    try {
     if (wantsFullmagProvision && !this.overrideTargetUrl) {
       const checkoutId = assignment.target_checkout || "master";
       const provMode =
@@ -1929,7 +1933,7 @@ export default class TestLabLiveReporter {
 
     // Start local 127.0.0.1 loopback HTTP+WS proxy when target is a Docker bridge IP so Next.js
     // `allowedDevOrigins` and Chromium Secure Context (`crypto.subtle`, WebGL, HMR, WS) work natively.
-    const loopbackProxy = await startLoopbackTargetProxy(targetUrl);
+    loopbackProxy = await startLoopbackTargetProxy(targetUrl);
     const browserBaseUrl = loopbackProxy ? loopbackProxy.baseUrl : targetUrl;
     if (loopbackProxy) {
       ctx.appendLog(
@@ -1957,16 +1961,25 @@ export default class TestLabLiveReporter {
       `Uruchamianie Playwright Chromium (test=${assignment.scenario_id}, baseURL=${targetUrl}, zakres=${assignment.ui_scope})...`,
       "system",
     );
-    await ctx.emitEvent({
-      event_type: "ui.playwright_started",
-      message: `Uruchomiono Playwright Chromium dla ${assignment.version_id} przeciwko ${targetUrl} (zakres=${assignment.ui_scope}).`,
-      payload: {
-        target_url: targetUrl,
-        ui_scope: assignment.ui_scope,
-        session_id: sessionId,
-        target_software_version: effectiveSoftwareVersion,
-      },
-    });
+    try {
+      await ctx.emitEvent({
+        event_type: "ui.playwright_started",
+        message: `Uruchomiono Playwright Chromium dla ${assignment.version_id} przeciwko ${targetUrl} (zakres=${assignment.ui_scope}).`,
+        payload: {
+          target_url: targetUrl,
+          ui_scope: assignment.ui_scope,
+          session_id: sessionId,
+          target_software_version: effectiveSoftwareVersion,
+        },
+      });
+    } catch (evtErr) {
+      const detail = evtErr instanceof Error ? evtErr.message : String(evtErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się wysłać zdarzenia ui.playwright_started (kontynuuję test): ${detail}`,
+        "system",
+      );
+    }
 
     // Stripped environment: never expose TESTLAB_WORKER_TOKEN or portal credentials to spec code.
     const childEnv: NodeJS.ProcessEnv = {
@@ -2137,7 +2150,9 @@ export default class TestLabLiveReporter {
       drainLiveActions();
       pollLiveFrame();
       if (loopbackProxy) {
-        await loopbackProxy.close().catch(() => {});
+        const proxyToClose = loopbackProxy;
+        loopbackProxy = null;
+        await proxyToClose.close().catch(() => {});
       }
       // ALWAYS remove the Fullmag isolated test directory on disk, regardless of pass/fail/abort.
       await cleanupEphemeralIfAllocated();
@@ -2267,34 +2282,52 @@ export default class TestLabLiveReporter {
       telemetrySummary = linked.telemetrySummary;
     }
 
-    await ctx.emitEvent({
-      level: exitCode === 0 ? "info" : "warn",
-      event_type: "ui.playwright_finished",
-      message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, wideo=${videoArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
-      payload: {
-        exit_code: exitCode,
-        observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
-        trace_artifact: traceArtifactPath,
-        video_artifact: videoArtifactPath,
-        target_execution_id: targetExecutionId,
-      },
-    });
+    try {
+      await ctx.emitEvent({
+        level: exitCode === 0 ? "info" : "warn",
+        event_type: "ui.playwright_finished",
+        message: `Zakończono Playwright Chromium (exit=${String(exitCode)}, zaobserwowanych asercji=${evidence.length}, trace=${traceArtifactPath ? "tak" : "nie"}, wideo=${videoArtifactPath ? "tak" : "nie"}, target_execution_id=${targetExecutionId ?? "brak"}).`,
+        payload: {
+          exit_code: exitCode,
+          observed_assertions: evidence.map((e) => ({ id: e.assertion_id, passed: e.passed })),
+          trace_artifact: traceArtifactPath,
+          video_artifact: videoArtifactPath,
+          target_execution_id: targetExecutionId,
+        },
+      });
+    } catch (evtErr) {
+      const detail = evtErr instanceof Error ? evtErr.message : String(evtErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się wysłać zdarzenia ui.playwright_finished (kontynuuję raportowanie wyniku): ${detail}`,
+        "system",
+      );
+    }
 
     const ok = exitCode === 0;
     const executionSucceeded = ok || onlyGuardianSoftCheckFailed;
-    await ctx.updateStage(
-      "execution",
-      ctx.isCancelled() ? "cancelled" : executionSucceeded ? "completed" : "failed",
-      {
-        summary: ctx.isCancelled()
-          ? "Anulowano przez operatora"
-          : ok
-            ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji, visual_hygiene=${visualHygiene})`
-            : onlyGuardianSoftCheckFailed
-              ? `Kroki funkcjonalne UI ukończone; GuardianSuite zgłosił naruszenia wizualne (visual_hygiene=${visualHygiene})`
-              : `Playwright zakończony błędem (exit=${String(exitCode)})`,
-      },
-    );
+    try {
+      await ctx.updateStage(
+        "execution",
+        ctx.isCancelled() ? "cancelled" : executionSucceeded ? "completed" : "failed",
+        {
+          summary: ctx.isCancelled()
+            ? "Anulowano przez operatora"
+            : ok
+              ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji, visual_hygiene=${visualHygiene})`
+              : onlyGuardianSoftCheckFailed
+                ? `Kroki funkcjonalne UI ukończone; GuardianSuite zgłosił naruszenia wizualne (visual_hygiene=${visualHygiene})`
+                : `Playwright zakończony błędem (exit=${String(exitCode)})`,
+        },
+      );
+    } catch (stageErr) {
+      const detail = stageErr instanceof Error ? stageErr.message : String(stageErr);
+      ctx.appendLog(
+        "execution",
+        `[WARN] Nie udało się zaktualizować końcowego statusu etapu execution (kontynuuję finalizację próby): ${detail}`,
+        "system",
+      );
+    }
 
     if (ctx.isCancelled()) {
       return {
@@ -2358,6 +2391,14 @@ export default class TestLabLiveReporter {
           ? `Test funkcjonalny UI ukończony, lecz GuardianSuite zgłosił defekty wizualne (visual_hygiene=${visualHygiene}).`
           : `Test Playwright zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
     };
+    } finally {
+      if (loopbackProxy) {
+        const proxyToClose = loopbackProxy;
+        loopbackProxy = null;
+        await proxyToClose.close().catch(() => {});
+      }
+      await cleanupEphemeralIfAllocated();
+    }
   }
 }
 
