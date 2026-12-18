@@ -327,6 +327,89 @@ class GeometryMeshBuildTests(unittest.TestCase):
             automatic_scene=automatic_scene,
         )
 
+    def test_periodic_mesh_pairs_survive_compute_export_and_scene_extraction(self):
+        import fullmag as fm
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fullmag.runtime.script_builder import render_scene_document_as_script
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+        from fullmag.runtime.script_builder.extractors.extract_geometry import _export_global_mesh_state
+
+        scene = _sanitize_automatic_scene_document(self._automatic_payload()["automatic_scene"])
+        study = scene["study"]
+        del study["automatic_mesh"]
+        study["pbc"] = {"axes": ["periodic", "open", "periodic"], "demag": "open"}
+        for key, pairs in (("pbc", ["x_faces", "z_faces"]), ("mesh_defaults", ["y_faces"]),
+                           ("shared_domain_mesh", ["x_faces"])):
+            with self.subTest(key=key):
+                if key != "pbc":
+                    study.setdefault(key, {})["periodic_pair_ids"] = pairs
+                direct = materialize_loaded_problem(scene, lightweight_assets=True, include_authored_stages=False)
+                script = render_scene_document_as_script(scene)
+                with TemporaryDirectory() as root:
+                    path = Path(root) / "periodic.py"
+                    path.write_text(script, encoding="utf-8")
+                    exported = fm.load_problem_from_script(path, lightweight_assets=True)
+                for problem in (direct.problem, exported.problem):
+                    options = problem.runtime_metadata["mesh_workflow"]["mesh_options"]
+                    self.assertEqual(options.get("periodic_pair_ids"), pairs)
+                    mesh_state = _export_global_mesh_state(problem)
+                    if key == "pbc":
+                        # Changing the axes later must not resurrect stale derived pairs.
+                        self.assertNotIn("periodic_pair_ids", mesh_state)
+                    else:
+                        self.assertEqual(mesh_state.get("periodic_pair_ids"), pairs)
+
+    def test_automatic_scene_keeps_explicit_mesh_pairs_and_rejects_physical_pbc(self):
+        payload = self._automatic_payload()
+        study = payload["automatic_scene"]["study"]
+        study["mesh_defaults"] = {"periodic_pair_ids": ["x_faces"]}
+        with patch("fullmag.model.problem._fem_mesh_cache_dir", return_value=None), patch(
+            "fullmag.meshing.asset_pipeline.realize_fem_domain_mesh_asset_from_components_with_report",
+            side_effect=InterruptedError,
+        ) as build, self.assertRaises(InterruptedError):
+            build_geometry_only_mesh(payload)
+        options = build.call_args.kwargs["mesh_workflow"]["mesh_options"]
+        self.assertEqual(options["periodic_pair_ids"], ["x_faces"])
+        study["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+        with self.assertRaisesRegex(GeometryMeshBuildError, "isolated open geometries"):
+            build_geometry_only_mesh(payload)
+
+    def test_inherited_background_exports_local_and_interface_rules_without_inactive_sizes(self):
+        import fullmag as fm
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fullmag.runtime.script_builder import render_scene_document_as_script
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+        scene = _sanitize_automatic_scene_document(self._automatic_payload()["automatic_scene"])
+        owner = scene["objects"][0]
+        peer = dict(deepcopy(owner), id="stable-peer", name="Second")
+        scene["objects"].append(peer)
+        scene["study"]["automatic_mesh"]["body_object_ids"].append(peer["id"])
+        scene["study"]["mesh_interfaces"] = [{
+            "owner_a": owner["id"], "owner_b": peer["id"], "interface_id": "ab",
+            "config": {"interface_hmax": "2e-9", "interface_thickness": "4e-9"},
+        }]
+        owner["object_mesh"] = {
+            "mode": "inherit", "maximum_element_size": "7e-9",
+            "size_fields": [{"kind": "LocalRule", "params": {
+                "id": "local", "name": "Tip", "frame": "object", "enabled": True,
+                "hmax": 1e-9, "transition": 2e-9, "target": {"kind": "point", "center": [0., 0., 0.]},
+            }}],
+        }
+        loaded = materialize_loaded_problem(scene, lightweight_assets=True, include_authored_stages=False)
+        script = render_scene_document_as_script(scene)
+        self.assertEqual(script.count(".mesh.local_rule("), 2)
+        self.assertNotIn("maximum_element_size=7e-09", script)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "inherited.py"
+            path.write_text(script, encoding="utf-8")
+            restored = fm.load_problem_from_script(path, lightweight_assets=True)
+        def fields(problem):
+            return problem.runtime_metadata["mesh_workflow"]["per_geometry"][0]["size_fields"]
+        self.assertEqual(fields(restored.problem), fields(loaded.problem))
+
     def test_interface_fields_reach_build_and_automatic_compute_by_identity(self):
         from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
 
@@ -341,7 +424,10 @@ class GeometryMeshBuildTests(unittest.TestCase):
         scene["objects"].append(other)
         scene["study"]["automatic_mesh"]["body_object_ids"].append(other["id"])
         scene["study"]["mesh_interfaces"] = interface(original["id"], other["id"])
-        basic = _payload(mesh_interfaces=interface("sphere-left", "sphere-right"))
+        basic = _payload(
+            mesh_interfaces=interface("sphere-left", "sphere-right"),
+            mesh_options={"hmin": 1e-9, "optimize": "Netgen", "compute_quality": True},
+        )
         for payload, module, owner, peer in (
             (auto, "asset_pipeline", original["id"], other["id"]),
             (basic, "geometry_mesh_build", "sphere-left", "sphere-right"),

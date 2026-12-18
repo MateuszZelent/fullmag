@@ -2125,6 +2125,11 @@ def build_builder_from_scene_document(
         "excitation_analysis": excitation_analysis,
     }
     builder.update(execution_intent)
+    defaults = study.get("mesh_defaults")
+    mesh = builder["mesh"]
+    if isinstance(defaults, Mapping) and isinstance(mesh, Mapping):
+        if not mesh.get("periodic_pair_ids") and defaults.get("periodic_pair_ids"):
+            builder["mesh"] = {**mesh, "periodic_pair_ids": defaults["periodic_pair_ids"]}
     if "shared_domain_mesh_source" in study:
         from fullmag.runtime.domain_mesh_source import validate_scene_domain_marker_owners
         source = validate_scene_domain_marker_owners(study["shared_domain_mesh_source"], scene.get("objects") or [])

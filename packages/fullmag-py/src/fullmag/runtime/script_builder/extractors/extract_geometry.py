@@ -392,6 +392,14 @@ def _export_global_mesh_state(problem: Problem) -> dict[str, object]:
             _number_or_none(adaptive_mesh.get("error_tolerance"))
         ),
     }
+    pairs = mesh_options.get("periodic_pair_ids") or default_mesh.get("periodic_pair_ids")
+    if isinstance(fem, FEM) and isinstance(pairs, (list, tuple)) and pairs:
+        from fullmag.world import _periodic_pair_ids_for_axes
+
+        axes = getattr(problem.pbc, "axes", problem.pbc)
+        implied = _periodic_pair_ids_for_axes(axes) if axes else []
+        if list(pairs) != implied:
+            mesh_state["periodic_pair_ids"] = list(pairs)
     for key in ("algorithm_2d", "algorithm_3d", "compute_quality", "per_element_quality"):
         if key not in mesh_options:
             mesh_state.pop(key, None)

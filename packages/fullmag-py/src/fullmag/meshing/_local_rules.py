@@ -274,6 +274,93 @@ def resolve_local_rules(entries, geometries, default_hmax, regions=()):
                         SizeMin=h, SizeMax=max(h, background), Transition=transition))
 
 
+def _support(shape, params):
+    center = np.asarray(shape["center"], dtype=float)
+    radius = shape.get("radius", params.get("SizeMin", params.get("VIn")))
+    kind = shape["kind"]
+    if kind == "edge":
+        end = np.asarray(shape["end"], dtype=float)
+        half = np.abs(center - end) / 2 + radius
+        center = (center + end) / 2
+    elif kind in ("box", "rim"):
+        if kind == "rim":
+            tube = shape["thickness"]
+            half = [radius + tube, radius + tube, tube]
+        else:
+            half = np.asarray(shape["size"]) / 2
+        half = np.abs(shape["rotation"]) @ half
+    elif kind in ("surface", "cylinder"):
+        axis = np.abs(shape["axis"])
+        height = shape.get("height", shape.get("thickness", params["SizeMin"]))
+        half = radius * np.sqrt(np.maximum(0., 1 - axis**2)) + height / 2 * axis
+    else:
+        half = np.full(3, radius)
+    return center, half + params.get("Transition", 0.)
+
+
+def periodic_images(fields, pair_ids, bounds):
+    """Expand spatial targets at identified faces, preserving one report row per image."""
+    from collections import Counter
+    from itertools import product
+    from ._gmsh_occ import _axis_from_periodic_pair_id
+
+    axes = {_axis_from_periodic_pair_id(pair) for pair in pair_ids}
+    if None in axes:
+        raise ValueError("Periodic local rules require axis-aligned x_faces, y_faces or z_faces")
+    if bounds is None:
+        raise ValueError("Periodic local rules require rectangular domain bounds")
+    lo, hi = np.asarray(bounds, dtype=float)
+    period = hi - lo
+    if not np.all(np.isfinite(period) & (period > 0.)):
+        raise ValueError("Invalid periodic domain span")
+    extras = Counter()
+    result = []
+    for field in fields:
+        result.append(field)
+        shape = field.get("resolved_target") or {}
+        if "center" not in shape or not field.get("rule_id") or field.get("_gmsh_status") == "skipped":
+            continue
+        params = field["params"]
+        center, half = _support(shape, params)
+        shifts = []
+        for i in range(3):
+            if i not in axes:
+                shifts.append((0,))
+                continue
+            start = math.ceil((lo[i] - center[i] - half[i]) / period[i])
+            stop = math.floor((hi[i] - center[i] + half[i]) / period[i])
+            if start > 0 or stop < 0:
+                raise ValueError("Rebind periodic target outside the current unit cell")
+            if stop - start > 2:
+                raise ValueError("Local zone spans multiple periods, reduce its reach or use a bulk policy")
+            shifts.append(range(start, stop + 1))
+        for index in product(*shifts):
+            if not any(index):
+                continue
+            if shape["kind"] == "pair":
+                raise ValueError("Rebind anchored periodic pairs to explicit interface components")
+            delta = period * index
+            image = dict(shape)
+            for key in ("center", "end"):
+                if key in shape:
+                    image[key] = (np.asarray(shape[key]) + delta).tolist()
+            translated = dict(params)
+            if field["kind"] == "Box":
+                for axis, offset in zip("XYZ", delta):
+                    for suffix in ("Min", "Max"):
+                        translated[axis + suffix] += float(offset)
+            else:
+                translated["Shape"] = image
+            suffix = ",".join(map(str, index))
+            result.append(dict(field, hit_id=f"{field['hit_id']}@P[{suffix}]",
+                               params=translated, resolved_target=image))
+            extras[field["owner"], field["rule_id"]] += 1
+    for field in result:
+        if field.get("expected_hits"):
+            field["expected_hits"] += extras[field["owner"], field["rule_id"]]
+    return result
+
+
 def _distance_expression(shape: dict, scale: float, h: float) -> str:
     """Construct Gmsh expressions only from validated finite numbers."""
     kind = shape["kind"]

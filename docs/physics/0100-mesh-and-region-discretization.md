@@ -77,6 +77,39 @@ topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
 lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
 Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 
+### Dziedziczenie rozmiaru i periodyczność
+
+W trybie `inherit` obiekt zachowuje lokalne pola rozmiaru. Nieaktywne limity
+rozmiaru obiektu pozostają w zapisie ustawień, a generator FEM pobiera limity
+z domeny wspólnej. Build i Compute stosują tę samą kolejność wyboru par ścian.
+Pierwszeństwo ma niepusta lista `shared_domain_mesh.periodic_pair_ids`, następnie
+`mesh_defaults.periodic_pair_ids`. Gdy obu brak, osie okresowe `study.pbc`
+wyznaczają odpowiednie pary `x_faces`, `y_faces`, `z_faces`. Pary wyprowadzone
+z osi są obliczane ponownie po zmianie PBC. Wybór par siatki nie zmienia
+warunków fizycznych ani modelu pola odmagnesowania. Tryb automatyczny
+odrzuca fizyczne PBC, ponieważ jego estymator zakłada układ izolowany.
+Przy odczycie sceny dowiązania zgodności `hmax`, `hmin`, `growth_rate` są
+używane tylko wtedy, gdy odpowiadające im `maximum_element_size`,
+`minimum_element_size`, `maximum_element_growth_rate` pozostają puste.
+
+### Translational images of local zones
+
+Explicit axis-aligned FEM periodic pairs require the same size target on
+corresponding faces. A finite local zone contributes a translated copy at
+each opposite face touched by its support, including the transition width.
+Translations at a corner compose. Their integer period offsets appear in
+the resolved hit IDs as `@P[dx,dy,dz]`. The physical period is the extent of
+the rectangular domain on that axis in metres. Compute these copies after
+transforming the object to world coordinates. An oblique or curved target
+uses a conservative world bounding box for candidate images and its original
+distance function to evaluate each copy. An image without cell centroids has
+no local measurement. Component-wide fields continue to use their selected
+CAD entities. A point-anchored object pair that would require a distinct
+periodic interface needs a new binding. Pair IDs remain explicit. A repeated
+geometric pattern alone introduces no boundary condition. The geometric
+node/face certificate remains a separate requirement. A swept extrusion with
+fixed layering cannot honor these local three-dimensional targets.
+
 ### Kotwica pary i wybór materiałów
 
 Dla celu `pair` z kotwicą środek $c$ i promień $r>0$ wyznaczają kulę
@@ -642,6 +675,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | Gmsh import | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `import_gmsh_mesh` | Unit conversion, group mapping, new identity | FEM CPU/GPU | Interchange and air-marker tests |
 | Typed topology | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `class MeshData` | Canonical arrays, validation, fingerprints, quality serialization | FEM CPU/GPU | Persistence and meshing tests |
 | IR ingress | `packages/fullmag-py/src/fullmag/model/problem.py` | `build_geometry_assets_for_request` | Inline persisted mesh in `FemDomainMeshAssetIR` | FEM CPU/GPU | Materialization test |
+| Periodic targets | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `periodic_images` | Translate the exact target at periodic faces and corners | FEM CPU/GPU | Source test |
 | Canonical mesh policy | `docs/adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md` | `DOC-ANCHOR:canonical-fem-mesh-policy` | Planowana algebra stref, upper/lower bounds, curvature i migracja | Cross-layer contract | planned contract |
 | Ręczna transakcja remeshu | `crates/fullmag-cli/src/orchestrator/manual_remesh.rs` | `execute_manual_interactive_remesh` | Kandydat, commit i jawna inicjalizacja z modelu | FEM CPU/GPU | kwalifikacja implementacji w toku |
 | Izolacja wyniku komendy | `crates/fullmag-api/src/session.rs` | `remesh_command_completion` | Odczyt strukturalnego wyniku właściwej operacji | Control plane | kwalifikacja implementacji w toku |

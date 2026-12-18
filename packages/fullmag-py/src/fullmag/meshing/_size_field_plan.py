@@ -28,6 +28,8 @@ from __future__ import annotations
 import math
 from typing import Mapping, Sequence
 
+import numpy as np
+
 from fullmag._progress import emit_progress
 from fullmag._validation import parse_bool, parse_finite_float, parse_integer
 from fullmag.model.discretization import PerObjectMeshRecipe, SharedMeshAssemblyPolicy
@@ -2206,6 +2208,31 @@ def _mesh_options_from_runtime_metadata(
 
     raw_optimize_iters = _mesh_option_value("optimize_iterations", "optimize_iters")
     raw_smoothing_steps = _mesh_option_value("smoothing_steps")
+    local = [f for f in size_fields if f.get("rule_id") and f.get("_gmsh_status") != "skipped"]
+    periodic_ids = _str_list(_first_non_none(
+        _mesh_option_value("periodic_pair_ids"), raw_default_mesh.get("periodic_pair_ids"),
+    ))
+    if local:
+        if raw_mesh_strategy in ("swept_hex", "swept_prism") or (
+            raw_mesh_strategy in (None, "auto") and raw_through_thickness_elements
+        ):
+            raise ValueError("Local sizing cannot be applied to fixed swept layers. Select free tetrahedra.")
+        minimum = _coerce_positive_float(_mesh_hmin_value())
+        for field in local:
+            params = field["params"]
+            if minimum and minimum > params.get("SizeMin", params.get("VIn")):
+                raise ValueError(f"Global minimum element size exceeds local target for {field['rule_name']}")
+        if periodic_ids:
+            from ._local_rules import periodic_images
+            domain = airbox_bounds
+            if domain is None:
+                from fullmag.model.domain_frame import geometry_bounds
+                spans = [geometry_bounds(g) for g in geometries]
+                if spans and all(lo is not None and hi is not None for lo, hi in spans):
+                    domain = (np.min([lo for lo, _ in spans], axis=0),
+                              np.max([hi for _, hi in spans], axis=0))
+            size_fields = periodic_images(size_fields, periodic_ids, domain)
+
 
     return MeshOptions(
         algorithm_2d=int(_legacy_int(_mesh_option_value("algorithm_2d"), "algorithm_2d", minimum=1, default=6)),
@@ -2293,10 +2320,5 @@ def _mesh_options_from_runtime_metadata(
         boundary_layer_target_curve_selectors=_selector_list(
             raw_boundary_layer_curve_selectors
         ),
-        periodic_pair_ids=_str_list(
-            _first_non_none(
-                _mesh_option_value("periodic_pair_ids"),
-                raw_default_mesh.get("periodic_pair_ids"),
-            )
-        ),
+        periodic_pair_ids=periodic_ids,
     )

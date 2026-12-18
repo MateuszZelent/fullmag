@@ -1,4 +1,6 @@
 """Local sizing must survive the same field plan used by Build and Compute."""
+import importlib.util
+import os
 import unittest
 from fullmag.model.geometry import Box, Translate
 from fullmag.meshing._size_field_plan import _build_field_stack
@@ -19,6 +21,57 @@ def plan(*fields, **policy):
 
 
 class LocalRules(unittest.TestCase):
+    def _runtime_options(self, *fields, **options):
+        from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+        return _mesh_options_from_runtime_metadata(
+            {"mesh_options": options, "per_geometry": [{"geometry": "disk", "size_fields": list(fields)}]},
+            geometries=[Box(size=(80e-9,)*3, name="disk")], default_hmax=5e-9,
+            airbox_bounds=((-60e-9,)*3, (60e-9,)*3),
+        )
+
+    def test_explicit_periodic_corner_repeats_zone_and_transition_as_distinct_hits(self):
+        field = rule(target=dict(kind="edge", center=[-56e-9, 58e-9, 0.],
+                                 end=[-52e-9, 58e-9, 3e-9], radius=3e-9), transition=2e-9)
+        options = self._runtime_options(field, periodic_pair_ids=["x_faces", "y_faces"])
+        realized = [f for f in options.size_fields if f.get("rule_id")]
+        self.assertEqual(len(realized), 4)
+        self.assertEqual(len({f["hit_id"] for f in realized}), 4)
+        self.assertTrue(all(f["expected_hits"] == 4 for f in realized))
+        corner, = (f for f in realized if f["hit_id"].endswith("@P[1,-1,0]"))
+        shape = corner["params"]["Shape"]
+        self.assertEqual(shape, corner["resolved_target"])
+        for key, expected in (("center", [64, -62, 0]), ("end", [68, -62, 3])):
+            self.assertEqual([round(x * 1e9) for x in shape[key]], expected)
+        self.assertEqual(field["params"]["target"]["center"][0], -56e-9)
+        self.assertEqual(len([f for f in self._runtime_options(field).size_fields if f.get("rule_id")]), 1)
+
+    def test_periodic_preview_uses_geometry_bounds_without_air(self):
+        from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+        field = rule(target=dict(kind="point", center=[40e-9, 0., 0.], radius=3e-9))
+        options = _mesh_options_from_runtime_metadata(
+            {"default_mesh": {"periodic_pair_ids": ["x_faces"]},
+             "per_geometry": [{"geometry": "disk", "size_fields": [field]}]},
+            geometries=[Box(size=(80e-9,)*3, name="disk")], default_hmax=5e-9,
+        )
+        self.assertEqual(len([f for f in options.size_fields if f.get("rule_id")]), 2)
+
+    def test_periodic_box_updates_actual_gmsh_extents_and_preserves_noop_size(self):
+        field = rule(target=dict(kind="box", center=[59e-9, 0., 0.], size=[6e-9]*3))
+        options = self._runtime_options(field, periodic_pair_ids=["x_faces"])
+        image, = (f for f in options.size_fields if "@P[" in f.get("hit_id", ""))
+        self.assertAlmostEqual(image["params"]["XMin"]*1e9, -64.)
+        self.assertAlmostEqual(image["params"]["XMax"]*1e9, -58.)
+        self.assertEqual(image["params"]["VOut"], 1e22)
+
+    def test_fields_cannot_vanish_in_swept_or_be_clamped_by_global_floor(self):
+        for options in (dict(mesh_strategy="swept_prism"), dict(mesh_strategy="swept_hex"),
+                        dict(mesh_strategy="auto", through_thickness_elements=2)):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "swept"):
+                self._runtime_options(rule(), **options)
+        with self.assertRaisesRegex(ValueError, "minimum"):
+            self._runtime_options(rule(), hmin=3e-9)
+        self._runtime_options(rule(enabled=False), hmin=3e-9)
+
     def test_material_pair_roundtrip_exports_individual_rules_with_both_object_ids(self):
         import fullmag as fm
         from fullmag.runtime.script_builder import render_loaded_problem_as_script
@@ -128,6 +181,62 @@ left.mesh.material_pairs(b,id="py-fe",name="Interfaces",hmax=1e-9)
         field["params"]["not a keyword"] = 1
         with self.assertRaisesRegex(ValueError, "keyword"):
             _render_mesh_size_fields("owner", {"size_fields":[field]})
+
+    @unittest.skipUnless(importlib.util.find_spec("gmsh") or os.getenv("FULLMAG_RUN_GMSH_TESTS"),
+                         "Gmsh unavailable")
+    def test_quality_box_reaches_live_gmsh_and_refines_the_ranked_centroid(self):
+        import gmsh
+        import numpy as np
+        from collections import defaultdict
+        from unittest.mock import patch
+        from test_geometry_mesh_build import _payload
+        from fullmag.meshing.geometry_mesh_build import build_geometry_only_mesh
+
+        args = _payload()
+        args["mesh_options"].update(per_element_quality=True)
+        baseline = build_geometry_only_mesh(args)
+        stats = baseline["mesh_statistics"]
+        worst = stats["worst_elements_by_metric"]["gamma"][0]
+        center = np.asarray(worst["centroid"])
+        target = stats["global"]["edge_length"]["mean"] / 2
+        owner = next((entry["geometry_name"] for entry in baseline["region_markers"]
+                      if entry["marker"] == worst["marker"]), "sphere-left")
+        config = rule(hmax=target, target=dict(kind="box", center=center.tolist(), size=[8*target]*3),
+                      origin=dict(generation_id="baseline", element_index=worst["element_index"], metric="gamma"))
+        args["mesh_options"]["per_geometry"] = [{"geometry": owner, "object_id": owner,
+                                                  "size_fields": [config]}]
+        recorded = defaultdict(dict)
+        setter = gmsh.model.mesh.field.setNumber
+
+        def observe(tag, key, value):
+            recorded[tag][key] = value
+            return setter(tag, key, value)
+
+        with patch.object(gmsh.model.mesh.field, "setNumber", side_effect=observe):
+            refined = build_geometry_only_mesh(args)
+        report = refined["mesh_provenance"]["shared_domain_build_report"]
+        field, = [f for f in report["size_fields_realized"] if f.get("rule_id") == "q1"]
+        self.assertEqual(field["status"], "applied")
+        self.assertEqual(field["measurement"]["status"], "measured")
+        self.assertEqual(field["source"], "quality_threshold_refinement")
+        actual = recorded[field["gmsh_field_id"]]
+        self.assertGreater(actual["VIn"], 0.)
+        scale = actual["VIn"] / target
+        for axis, expected in zip("XYZ", center):
+            self.assertAlmostEqual(actual[axis+"Min"]/scale, expected - 4*target, delta=target*1e-8)
+            self.assertAlmostEqual(actual[axis+"Max"]/scale, expected + 4*target, delta=target*1e-8)
+
+        def lengths(built):
+            mesh = built["mesh"]
+            xyz = np.asarray(mesh["nodes"])[np.asarray(mesh["cells"]["nodes"]).reshape(-1, 4)]
+            d = abs(xyz.mean(axis=1) - center).max(axis=1)
+            edges = np.linalg.norm(xyz[:, [0,0,0,1,1,2]] - xyz[:, [1,2,3,2,3,3]], axis=2)
+            return [np.median(edges[mask]) for mask in (d < 4*target, d > 8*target)]
+
+        before, far_before = lengths(baseline)
+        after, far_after = lengths(refined)
+        self.assertLess(after, before)
+        self.assertLess(after / before, far_after / far_before)
 
     def test_quality_rule_is_lowered_to_a_real_gmsh_box_in_si(self):
         field, = [f for f in plan(rule()) if f.get("rule_id") == "q1"]

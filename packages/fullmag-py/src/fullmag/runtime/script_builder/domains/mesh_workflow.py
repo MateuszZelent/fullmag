@@ -828,7 +828,16 @@ def _mesh_entry_requests_build(mesh_config: Mapping[str, object]) -> bool:
 
 
 def _mesh_entry_requires_explicit_render(mesh_config: Mapping[str, object]) -> bool:
-    return _mesh_mode(mesh_config.get("mode")) == "custom" or _mesh_entry_requests_build(mesh_config)
+    return (_mesh_mode(mesh_config.get("mode")) == "custom"
+            or _mesh_entry_requests_build(mesh_config) or bool(mesh_config.get("size_fields")))
+
+
+def _explicit_object_settings(config: dict[str, object]) -> dict[str, object]:
+    # Match direct_problem: an inherited background can still own local size
+    # fields. Never turn its stale editor sizes or operations into DSL calls.
+    if config.get("mode") == "inherit" and config.get("size_fields"):
+        return {key: config[key] for key in ("size_fields", "build_requested") if key in config}
+    return config
 
 
 def _render_object_id_mesh_workflow(
@@ -913,6 +922,7 @@ def _render_study_mesh_workflow(
     for magnet_name, mesh_config in _study_geometry_mesh_configs(problem, overrides):
         if not _mesh_entry_requires_explicit_render(mesh_config):
             continue
+        mesh_config = _explicit_object_settings(mesh_config)
         target_var = magnet_vars.get(magnet_name)
         geometries_override = overrides.get("geometries")
         geometry_override = next((
@@ -1000,7 +1010,7 @@ def _render_mesh_workflow(
 
     geometry_mesh_configs = _study_geometry_mesh_configs(problem, overrides)
     explicit_geometry_mesh_configs = [
-        (magnet_name, mesh_config)
+        (magnet_name, _explicit_object_settings(mesh_config))
         for magnet_name, mesh_config in geometry_mesh_configs
         if _mesh_entry_requires_explicit_render(mesh_config)
     ]
@@ -1327,6 +1337,7 @@ def emit_mesh_workflow(
             obj_id = str(cfg.get("object_id") or key)
             role = str(cfg.get("role") or object_roles_by_id.get(obj_id) or "magnet").strip().lower()
             target_var = str(cfg.get("var_name") or object_vars_by_id.get(obj_id) or _safe_identifier(obj_id))
+            cfg = _explicit_object_settings(cfg)
             item_meta = StatementMeta(
                 domain="mesh_workflow",
                 entity_id=obj_id,

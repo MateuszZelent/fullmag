@@ -514,6 +514,12 @@
       "symbol": "line_probe",
       "responsibility": "Ordered positive-length intervals by marker.",
       "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "local-periodic-images",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "periodic_images",
+      "responsibility": "Translate targets across identified faces and corners"
     }
   ],
   "public_api": {
