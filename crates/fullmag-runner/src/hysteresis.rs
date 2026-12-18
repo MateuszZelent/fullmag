@@ -6358,17 +6358,18 @@ struct ResolvedHysteresisBias {
 
 /// Resolve the constant bias field H_bias (A/m) for a Hysteresis stage.
 ///
+/// Resolve the constant bias field for a hysteresis stage.
+///
 /// Precedence (docs/physics/0930-hysteresis-sweep-semantics.md, section 2.1):
-/// 1. Explicit `StudyIR::Hysteresis.bias_field_mT` overrides any inherited uniform
-///    `b_ext` / `EnergyTermIR::Zeeman` (passing `[0, 0, 0]` explicitly suppresses
-///    an active `b_ext`).
-/// 2. Otherwise, any nonzero uniform `EnergyTermIR::Zeeman` (or planned
-///    `external_field`) authored earlier in the script is inherited as
-///    `H_bias = B_ext / mu_0`.
-/// 3. If neither is nonzero, no bias is applied (`None`).
+/// 1. Any uniform `b_ext` / `EnergyTermIR::Zeeman` authored earlier in the
+///    script applies to non-hysteresis stages before/after the sweep and is
+///    intentionally ignored during the hysteresis sweep itself, where each
+///    point defines its own swept field `h_i u_H`.
+/// 2. A constant bias offset `H_bias` is added if and only if the hysteresis
+///    stage explicitly specifies `bias_field_mT`.
 fn resolve_hysteresis_bias(
     problem: &ProblemIR,
-    backend_plan: &BackendPlanIR,
+    _backend_plan: &BackendPlanIR,
 ) -> ResolvedHysteresisBias {
     if let StudyIR::Hysteresis {
         bias_field_mT: Some(bias_mT),
@@ -6379,7 +6380,7 @@ fn resolve_hysteresis_bias(
             return ResolvedHysteresisBias {
                 bias_h_apm: None,
                 bias_field_mT: Some([0.0, 0.0, 0.0]),
-                source: Some("explicit_zero_override"),
+                source: Some("explicit_bias_field_mT"),
             };
         }
         return ResolvedHysteresisBias {
@@ -6387,43 +6388,6 @@ fn resolve_hysteresis_bias(
             bias_field_mT: Some(*bias_mT),
             source: Some("explicit_bias_field_mT"),
         };
-    }
-
-    if let Some(b_t) = problem.energy_terms.iter().find_map(|term| match term {
-        fullmag_ir::EnergyTermIR::Zeeman { b } => Some(*b),
-        _ => None,
-    }) {
-        if b_t.iter().any(|c| *c != 0.0) {
-            return ResolvedHysteresisBias {
-                bias_h_apm: Some([
-                    b_t[0] / MU0_H_PER_M,
-                    b_t[1] / MU0_H_PER_M,
-                    b_t[2] / MU0_H_PER_M,
-                ]),
-                bias_field_mT: Some([b_t[0] * 1.0e3, b_t[1] * 1.0e3, b_t[2] * 1.0e3]),
-                source: Some("inherited_b_ext"),
-            };
-        }
-    }
-
-    let plan_external_field = match backend_plan {
-        BackendPlanIR::Fdm(fdm) => fdm.external_field,
-        BackendPlanIR::FdmMultilayer(ml) => ml.external_field,
-        BackendPlanIR::Fem(fem) => fem.external_field,
-        _ => None,
-    };
-    if let Some(h_apm) = plan_external_field {
-        if h_apm.iter().any(|c| *c != 0.0) {
-            return ResolvedHysteresisBias {
-                bias_h_apm: Some(h_apm),
-                bias_field_mT: Some([
-                    h_apm[0] * MU0_H_PER_M * 1.0e3,
-                    h_apm[1] * MU0_H_PER_M * 1.0e3,
-                    h_apm[2] * MU0_H_PER_M * 1.0e3,
-                ]),
-                source: Some("inherited_b_ext"),
-            };
-        }
     }
 
     ResolvedHysteresisBias::default()
@@ -13675,10 +13639,10 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_inherits_b_ext_supports_override_zero_suppression_and_angular_bias() {
-        // 1. Inherited b_ext (50 mT along x) + sweep along y -> H_i = (50 mT / mu0, h_i, 0).
-        let mut inherited = minimal_fdm_hysteresis_problem();
-        inherited.energy_terms.push(fullmag_ir::EnergyTermIR::Zeeman {
+    fn hysteresis_ignores_prior_b_ext_unless_explicit_bias_field_mT_is_authored() {
+        // 1. Prior Zeeman b_ext is ignored during the hysteresis sweep: applied field is pure h_i u_H.
+        let mut ignored = minimal_fdm_hysteresis_problem();
+        ignored.energy_terms.push(fullmag_ir::EnergyTermIR::Zeeman {
             b: [0.05, 0.0, 0.0],
         });
         if let StudyIR::Hysteresis {
@@ -13691,7 +13655,7 @@ mod tests {
             initial_protocol,
             bias_field_mT,
             ..
-        } = &mut inherited.study
+        } = &mut ignored.study
         {
             *field_min_mT = None;
             *field_max_mT = None;
@@ -13702,60 +13666,57 @@ mod tests {
             *initial_protocol = "as_authored".to_string();
             *bias_field_mT = None;
         }
-        let plan_inherited = fullmag_plan::plan(&inherited).expect("plan inherited b_ext");
-        let out_inherited = tempfile::tempdir().expect("tempdir");
-        run_planned_hysteresis(&inherited, &plan_inherited, 1.0e-12, out_inherited.path(), None)
-            .expect("run inherited b_ext hysteresis");
-        let points_inherited: Vec<HysteresisPoint> = serde_json::from_str(
-            &std::fs::read_to_string(out_inherited.path().join("hysteresis_points.json")).unwrap(),
+        let plan_ignored = fullmag_plan::plan(&ignored).expect("plan hysteresis with prior b_ext");
+        let out_ignored = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&ignored, &plan_ignored, 1.0e-12, out_ignored.path(), None)
+            .expect("run hysteresis ignoring prior b_ext");
+        let points_ignored: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_ignored.path().join("hysteresis_points.json")).unwrap(),
         )
         .unwrap();
-        let metrics_inherited: HysteresisMetrics = serde_json::from_str(
-            &std::fs::read_to_string(out_inherited.path().join("hysteresis_metrics.json")).unwrap(),
+        let metrics_ignored: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_ignored.path().join("hysteresis_metrics.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(metrics_inherited.bias_field_mT, Some([50.0, 0.0, 0.0]));
-        assert_eq!(
-            metrics_inherited.bias_field_source.as_deref(),
-            Some("inherited_b_ext")
-        );
-        let fv0 = points_inherited[0]
+        assert_eq!(metrics_ignored.bias_field_mT, None);
+        assert_eq!(metrics_ignored.bias_field_source, None);
+        let fv0 = points_ignored[0]
             .field_vector_A_per_m
             .expect("field_vector_A_per_m recorded");
-        assert!((fv0[0] - field_mT_to_h_apm(50.0)).abs() < 1e-6);
+        assert!(fv0[0].abs() < 1e-12);
         assert!((fv0[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
         assert!(fv0[2].abs() < 1e-12);
 
-        // 2. Explicit bias_field_mT overrides inherited b_ext.
-        let mut overridden = inherited.clone();
-        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut overridden.study {
+        // 2. Explicit bias_field_mT adds a constant global bias while still ignoring prior b_ext.
+        let mut explicit = ignored.clone();
+        if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut explicit.study {
             *bias_field_mT = Some([0.0, 0.0, 5.0]);
         }
-        let plan_overridden = fullmag_plan::plan(&overridden).expect("plan overridden bias");
-        let out_overridden = tempfile::tempdir().expect("tempdir");
-        run_planned_hysteresis(&overridden, &plan_overridden, 1.0e-12, out_overridden.path(), None)
-            .expect("run overridden bias hysteresis");
-        let points_overridden: Vec<HysteresisPoint> = serde_json::from_str(
-            &std::fs::read_to_string(out_overridden.path().join("hysteresis_points.json")).unwrap(),
+        let plan_explicit = fullmag_plan::plan(&explicit).expect("plan explicit bias");
+        let out_explicit = tempfile::tempdir().expect("tempdir");
+        run_planned_hysteresis(&explicit, &plan_explicit, 1.0e-12, out_explicit.path(), None)
+            .expect("run explicit bias hysteresis");
+        let points_explicit: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(out_explicit.path().join("hysteresis_points.json")).unwrap(),
         )
         .unwrap();
-        let metrics_overridden: HysteresisMetrics = serde_json::from_str(
-            &std::fs::read_to_string(out_overridden.path().join("hysteresis_metrics.json"))
+        let metrics_explicit: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(out_explicit.path().join("hysteresis_metrics.json"))
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(metrics_overridden.bias_field_mT, Some([0.0, 0.0, 5.0]));
+        assert_eq!(metrics_explicit.bias_field_mT, Some([0.0, 0.0, 5.0]));
         assert_eq!(
-            metrics_overridden.bias_field_source.as_deref(),
+            metrics_explicit.bias_field_source.as_deref(),
             Some("explicit_bias_field_mT")
         );
-        let fv_ov = points_overridden[0].field_vector_A_per_m.unwrap();
-        assert!(fv_ov[0].abs() < 1e-12);
-        assert!((fv_ov[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
-        assert!((fv_ov[2] - field_mT_to_h_apm(5.0)).abs() < 1e-6);
+        let fv_ex = points_explicit[0].field_vector_A_per_m.unwrap();
+        assert!(fv_ex[0].abs() < 1e-12);
+        assert!((fv_ex[1] - field_mT_to_h_apm(10.0)).abs() < 1e-6);
+        assert!((fv_ex[2] - field_mT_to_h_apm(5.0)).abs() < 1e-6);
 
-        // 3. Explicit zero bias_field_mT=[0,0,0] suppresses inherited b_ext.
-        let mut zeroed = inherited.clone();
+        // 3. Explicit zero bias_field_mT=[0,0,0] applies zero bias cleanly.
+        let mut zeroed = ignored.clone();
         if let StudyIR::Hysteresis { bias_field_mT, .. } = &mut zeroed.study {
             *bias_field_mT = Some([0.0, 0.0, 0.0]);
         }
@@ -13774,7 +13735,7 @@ mod tests {
         assert_eq!(metrics_zeroed.bias_field_mT, Some([0.0, 0.0, 0.0]));
         assert_eq!(
             metrics_zeroed.bias_field_source.as_deref(),
-            Some("explicit_zero_override")
+            Some("explicit_bias_field_mT")
         );
         let fv_zero = points_zeroed[0].field_vector_A_per_m.unwrap();
         assert!(fv_zero[0].abs() < 1e-12);

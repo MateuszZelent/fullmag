@@ -7728,17 +7728,12 @@ class StudyStagesBuilder:
 
         settle_stop = settle if settle is not None else RelaxStop()
         previous_b_ext = _state._b_ext
-        base_b_ext = (
-            (float(previous_b_ext[0]), float(previous_b_ext[1]), float(previous_b_ext[2]))
-            if previous_b_ext is not None
-            else (0.0, 0.0, 0.0)
-        )
         try:
             for point_index, magnitude_t in enumerate(values):
                 b_ext(
-                    base_b_ext[0] + magnitude_t * direction_unit[0],
-                    base_b_ext[1] + magnitude_t * direction_unit[1],
-                    base_b_ext[2] + magnitude_t * direction_unit[2],
+                    magnitude_t * direction_unit[0],
+                    magnitude_t * direction_unit[1],
+                    magnitude_t * direction_unit[2],
                 )
                 if isinstance(timestep, AdaptiveTimestep):
                     self.add_relax(

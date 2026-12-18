@@ -118,36 +118,44 @@ class HysteresisBiasFieldTests(unittest.TestCase):
         for sweep in sweeps:
             self.assertEqual(sweep["dynamics"]["fixed_timestep"], 1e-13)
 
-    def test_active_b_ext_is_inherited_without_warning(self) -> None:
+    def test_active_b_ext_is_silently_ignored_by_sweep_and_preserved_for_later_stages(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             flow = _load(
                 """
                 study.b_ext(0.05, 0.0, 1e-9)
+                study.stages.add_relax(dt=1e-13, tolT=1e-6, max_steps=1000)
                 loop([-99, -98], [bb])
+                study.stages.add_run(until=1e-12)
                 """
             )
         user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
         self.assertEqual(user_warnings, [])
-        hyst_ir = flow.stages[0].problem.to_ir()
+        hyst_ir = flow.stages[1].problem.to_ir()
         self.assertNotIn("bias_field_mT", hyst_ir["study"])
-        zeeman = [t["B"] for t in hyst_ir["energy_terms"] if t.get("kind") == "zeeman"]
-        self.assertEqual(zeeman, [[0.05, 0.0, 1e-9]])
+        relax_zeeman = [
+            t["B"] for t in flow.stages[0].problem.to_ir()["energy_terms"] if t.get("kind") == "zeeman"
+        ]
+        run_zeeman = [
+            t["B"] for t in flow.stages[2].problem.to_ir()["energy_terms"] if t.get("kind") == "zeeman"
+        ]
+        self.assertEqual(relax_zeeman, [[0.05, 0.0, 1e-9]])
+        self.assertEqual(run_zeeman, [[0.05, 0.0, 1e-9]])
 
-    def test_explicit_zero_bias_overrides_active_b_ext_without_mutating_subsequent_stages(self) -> None:
+    def test_explicit_bias_field_mT_does_not_mutate_b_ext_for_subsequent_stages(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             flow = _load(
                 """
                 study.b_ext(0.0, -0.1, 1e-9)
                 study.stages.add_relax(dt=1e-13, tolT=1e-6, max_steps=1000)
-                loop([-99, -98], [bb], bias_field_mT=(0.0, 0.0, 0.0))
+                loop([-99, -98], [bb], bias_field_mT=(0.0, 0.0, 1e-6))
                 study.stages.add_run(until=1e-12)
                 """
             )
         user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
         self.assertEqual(user_warnings, [])
-        self.assertEqual(flow.stages[1].problem.study.to_ir()["bias_field_mT"], [0.0, 0.0, 0.0])
+        self.assertEqual(flow.stages[1].problem.study.to_ir()["bias_field_mT"], [0.0, 0.0, 1e-6])
         run_zeeman = [
             t["B"] for t in flow.stages[2].problem.to_ir()["energy_terms"] if t.get("kind") == "zeeman"
         ]
@@ -198,7 +206,7 @@ class HysteresisBiasFieldTests(unittest.TestCase):
         self.assertNotAlmostEqual(stage1_ir["dynamics"]["gyromagnetic_ratio"], 2.211e5, delta=1e2)
         self.assertNotIn("dynamics", stage2_ir)
 
-    def test_hysteresis_branch_superposes_and_restores_b_ext(self) -> None:
+    def test_hysteresis_branch_replaces_and_restores_b_ext(self) -> None:
         flow = _load(
             """
             study.b_ext(0.05, 0.0, 0.0)
@@ -214,8 +222,8 @@ class HysteresisBiasFieldTests(unittest.TestCase):
             next(t["B"] for t in st.problem.to_ir()["energy_terms"] if t.get("kind") == "zeeman")
             for st in flow.stages
         ]
-        self.assertEqual(zeemans[0], [0.05, -0.02, 0.0])
-        self.assertEqual(zeemans[1], [0.05, 0.02, 0.0])
+        self.assertEqual(zeemans[0], [0.0, -0.02, 0.0])
+        self.assertEqual(zeemans[1], [0.0, 0.02, 0.0])
         self.assertEqual(zeemans[2], [0.05, 0.0, 0.0])
 
     def test_canonical_script_rewrite_preserves_b_ext_and_solver_for_hysteresis(self) -> None:
