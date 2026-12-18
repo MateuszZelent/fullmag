@@ -9392,7 +9392,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for DispersiveNep (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Sequence[float]",
@@ -13526,7 +13527,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for FloquetStability (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['last', 'all'] | Sequence[int]",
@@ -15519,6 +15521,7 @@
           "name": "saturation",
           "problem_ir": "`saturation`",
           "required": false,
+          "unit": "mT",
           "validation": "Validated `SaturationProbe` thresholds and failure policy"
         },
         {
@@ -15662,18 +15665,23 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Bias field mt parameter for Hysteresis (tuple[float, float, float] | None).",
+          "meaning": "Constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every sweep point",
           "name": "bias_field_mT",
-          "required": false
+          "problem_ir": "`bias_field_mT`",
+          "required": false,
+          "unit": "mT",
+          "validation": "Exactly 3 finite values; fixed laboratory-frame vector"
         },
         {
           "annotation": "MagneticDynamics | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Dynamics parameter for Hysteresis (MagneticDynamics | None).",
+          "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps",
           "name": "dynamics",
-          "required": false
+          "problem_ir": "`dynamics`",
+          "required": false,
+          "validation": "LLG dynamics only (LLB rejected)"
         }
       ],
       "summary": "Construct a Fullmag Hysteresis model object.",
@@ -20750,7 +20758,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearAutoOscillator (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -20842,7 +20851,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearDispersion (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "float | None",
@@ -20996,7 +21006,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearFrequencyResponse (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -51005,9 +51016,10 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (SaturationProbe | None).",
+          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (mT).",
           "name": "saturation",
-          "required": false
+          "required": false,
+          "unit": "mT"
         },
         {
           "annotation": "str",
@@ -51128,9 +51140,10 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Bias field mt parameter for study.stages.add_hysteresis_sweep (tuple[float, float, float] | None).",
+          "meaning": "Bias field mt parameter for study.stages.add_hysteresis_sweep (mT).",
           "name": "bias_field_mT",
-          "required": false
+          "required": false,
+          "unit": "mT"
         }
       ],
       "summary": "Add a canonical hysteresis sweep stage.",
@@ -55119,6 +55132,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "567d5f8e51909d4efb6f4cb6bccf15aac4259cc977beb1a78020eefa1369a84f",
+  "schema_sha256": "5c8ca0b574001be71fc9a7bbc0d01746ef348165fe1e7942aaf8dd400411cfb5",
   "schema_version": "dsl_schema.v1"
 }

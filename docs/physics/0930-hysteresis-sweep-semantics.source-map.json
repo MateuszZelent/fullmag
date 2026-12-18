@@ -1,33 +1,33 @@
 {
   "document": {
     "path": "docs/physics/0930-hysteresis-sweep-semantics.md",
-    "source_revision": "48a7ffdebf88e2499172221e67725847acc2898f",
-    "evidence_status": "Source contract for hysteresis sweeps including the constant bias field. Runtime qualification is listed per lane in backend_matrix."
+    "source_revision": "cd615260c06721e63293da2b877113efdbffcfc1",
+    "evidence_status": "Runtime-verified across FDM CPU, FDM GPU (FP32/FP64 & multilayer), FEM CPU, and FEM GPU on NVIDIA GeForce RTX 4080 SUPER (CUDA 12.6, driver 617.42) including persistent session reuse, explicit constant bias_field_mT, prior b_ext isolation, and study.solver dynamics inheritance."
   },
   "backend_matrix": [
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "source_mapped_runtime_qualification_not_run",
-      "reason": "execute_settle_step_at_field sets FdmPlanIR/FdmMultilayerPlanIR external_field to H_i; CPU engine chosen by the FDM dispatcher. Source path exists; no solver run with bias_field_mT on this lane yet. Existing hysteresis runtime evidence is listed in the page validation section."
+      "status": "runtime_verified_smoke",
+      "reason": "execute_settle_step_at_field sets FdmPlanIR/FdmMultilayerPlanIR external_field to H_i; open-BC and periodic Newell demag kernels share the bounded 32 MiB cache (PeriodicNewellKernelCacheKey). Verified via unit/MTJ tests and fullmag-bin E2E (case3_fdm_cpu_angular_bias.py with angular_family + explicit global bias and prior b_ext ignored)."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "source_mapped_runtime_qualification_not_run",
-      "reason": "Same field injection; FdmEngine::CudaFdm persistent session when the plan has no spin transport, charge transport or field drives, otherwise execute_fdm_in_mode. Source path exists; no solver run with bias_field_mT on this lane yet. Existing hysteresis runtime evidence is listed in the page validation section."
+      "status": "runtime_verified_smoke",
+      "reason": "PersistentCudaFdmSession (single-grid, including static field_drives) and PersistentCudaMultilayerSession (multilayer LLG & PG-BB) reuse CUDA contexts, cuFFT plans, and device magnetization with in-place field and damping updates. Verified on NVIDIA GeForce RTX 4080 SUPER via unit/MTJ parity (< 1e-10) and fullmag-bin E2E (FP32 & FP64 4-stage, create_count=1, fallback_count=0, step_device_allocation_count=0)."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "source_mapped_runtime_qualification_not_run",
-      "reason": "execute_settle_step_at_field sets FemPlanIR external_field to H_i; native FEM session when eligible, else the FEM relax path. Source path exists; no solver run with bias_field_mT on this lane yet. Existing hysteresis runtime evidence is listed in the page validation section."
+      "status": "runtime_verified_smoke",
+      "reason": "PersistentNativeFemSession reuses MFEM meshes, operators, and hypre AMG preconditioners with in-place uniform damping updates (fullmag_fem_backend_set_uniform_damping_v1). Verified via unit parity (create_count=1) and fullmag-bin E2E (case5_fem_cpu_bias.py, builds=1, reuses=128, Poisson-Robin demag + explicit bias)."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "source_mapped_runtime_qualification_not_run",
-      "reason": "Same FEM field injection with the native GPU engine kind. Source path exists; no solver run with bias_field_mT on this lane yet. Existing hysteresis runtime evidence is listed in the page validation section."
+      "status": "runtime_verified_smoke",
+      "reason": "PersistentNativeFemSession reuses GPU MFEM/cuDSS/hypre state, dormant gpu_bb_preconditioner across fallback LLG/dynamics steps, and conditional device materials.alpha sync. Verified on NVIDIA GeForce RTX 4080 SUPER via unit parity/preconditioner reuse (create_count=1) and fullmag-bin E2E (case4_fem_gpu_precond_bias.py, fallback_count=0, hot_loop_compute_h2d_bytes=0, hot_loop_compute_d2h_bytes=0)."
     }
   ],
   "equations": [
@@ -49,7 +49,7 @@
         "py-hysteresis",
         "ir-study"
       ],
-      "evidence_status": "Source mapping and Python tests; no solver run with a bias."
+      "evidence_status": "Runtime-verified across FDM CPU, FDM GPU (FP32/FP64), FEM CPU, and FEM GPU on NVIDIA GeForce RTX 4080 SUPER + Python/IR/runner unit tests."
     },
     {
       "id": "hysteresis-total-energy",
@@ -75,7 +75,8 @@
       "sources": [
         "runner-average",
         "runner-fdm-weights",
-        "runner-fem-weights"
+        "runner-fem-weights",
+        "runner-fem-cell-weights"
       ],
       "evidence_status": "Weighted averaging per section 3.7; falls back to uniform_sample_average with explicit provenance."
     },
@@ -290,7 +291,7 @@
         "type": "Optional[HysteresisAngularFamily]",
         "default": "None",
         "si_unit": "$1$",
-        "validation": "HysteresisAngularFamily instance; refused together with bias_field_mT",
+        "validation": "HysteresisAngularFamily instance; compatible with fixed laboratory-frame bias_field_mT",
         "meaning": "family of orientation variants swept in the stage",
         "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
         "problem_ir": "study.angular_family"
@@ -440,10 +441,20 @@
         "type": "Optional[tuple[float, float, float]]",
         "default": "None",
         "si_unit": "$\\text{mT}$ ($\\mu_0 H$)",
-        "validation": "exactly 3 finite values; refused together with angular_family",
+        "validation": "exactly 3 finite values; fixed laboratory-frame vector compatible with angular_family",
         "meaning": "constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every point",
         "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
         "problem_ir": "study.bias_field_mT"
+      },
+      {
+        "python": "Hysteresis.dynamics",
+        "type": "Optional[MagneticDynamics]",
+        "default": "None",
+        "si_unit": "$1$ (timestep in $\\text{s}$)",
+        "validation": "LLG dynamics only (LLB rejected)",
+        "meaning": "inherited stage solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.dynamics"
       }
     ]
   },
@@ -452,7 +463,7 @@
       "id": "py-hysteresis",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class Hysteresis",
-      "responsibility": "Public stage object: validation, bias and angular-family refusal, to_ir()."
+      "responsibility": "Public stage object: validation, explicit bias_field_mT and dynamics, to_ir()."
     },
     {
       "id": "py-vec3",
@@ -464,7 +475,13 @@
       "id": "py-builder",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "add_hysteresis_sweep",
-      "responsibility": "Stage builder; warns when an active b_ext would be replaced without a bias."
+      "responsibility": "Stage builder attaching study.solver(...) dynamics and preserving prior b_ext for non-hysteresis stages."
+    },
+    {
+      "id": "py-branch",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_hysteresis_branch",
+      "responsibility": "Branch sweep builder replacing and restoring prior b_ext across branch points."
     },
     {
       "id": "py-script-export",
@@ -482,7 +499,7 @@
       "id": "ir-study",
       "path": "crates/fullmag-ir/src/study.rs",
       "symbol": "StudyIR",
-      "responsibility": "Canonical ProblemIR Hysteresis variant, including bias_field_mT."
+      "responsibility": "Canonical ProblemIR Hysteresis variant, including bias_field_mT, dynamics, and uses_projected_gradient_bb()."
     },
     {
       "id": "ir-study-v04",
@@ -494,7 +511,49 @@
       "id": "ir-validation",
       "path": "crates/fullmag-ir/src/lib.rs",
       "symbol": "validate_study_contracts",
-      "responsibility": "ProblemIR validation errors for hysteresis keys, bias finiteness and angular-family refusal."
+      "responsibility": "ProblemIR validation errors for hysteresis keys, bias finiteness, dynamics, and gpu_bb_preconditioner."
+    },
+    {
+      "id": "ir-bb-pipeline",
+      "path": "crates/fullmag-ir/src/bb_pipeline.rs",
+      "symbol": "is_gpu_bb_only_pipeline",
+      "responsibility": "Nonexecuted workspace carrier validation accepting PG-BB hysteresis stages with gpu_bb_preconditioner."
+    },
+    {
+      "id": "engine-newell-cache",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+      "symbol": "PeriodicNewellKernelCacheKey",
+      "responsibility": "Bounded 32 MiB Newell demag kernel cache shared across open-BC and periodic FDM CPU workspaces."
+    },
+    {
+      "id": "fdm-cuda-damping",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_set_uniform_damping_v1",
+      "responsibility": "In-place uniform damping update for persistent single-grid CUDA FDM hysteresis sessions."
+    },
+    {
+      "id": "fdm-cuda-ml-damping",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_set_multilayer_layer_damping_v1",
+      "responsibility": "In-place per-layer damping update for persistent multilayer CUDA FDM hysteresis sessions."
+    },
+    {
+      "id": "fem-native-damping",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_set_uniform_damping_v1",
+      "responsibility": "In-place uniform damping update (with conditional GPU materials.alpha sync) for persistent native FEM sessions."
+    },
+    {
+      "id": "runner-ml-session",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer.rs",
+      "symbol": "PersistentCudaMultilayerSession",
+      "responsibility": "Persistent CUDA multilayer session handle reused across hysteresis LLG and PG-BB settle steps."
+    },
+    {
+      "id": "runner-session",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisBackendSession",
+      "responsibility": "Cross-lane persistent session owner (FDM CUDA single-grid, FDM CUDA multilayer, native FEM CPU/GPU)."
     },
     {
       "id": "runner-entry",
@@ -511,8 +570,8 @@
     {
       "id": "runner-bias",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
-      "symbol": "hysteresis_bias_h_apm",
-      "responsibility": "Read bias_field_mT from the study and convert it to A/m."
+      "symbol": "resolve_hysteresis_bias",
+      "responsibility": "Resolve explicit bias_field_mT from the study (ignoring prior b_ext) and convert it to A/m."
     },
     {
       "id": "runner-unit",
@@ -533,6 +592,18 @@
       "responsibility": "Apply the field and the step damping to the local plan before dispatch."
     },
     {
+      "id": "runner-live-update",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "annotate_hysteresis_live_update",
+      "responsibility": "Strip inner settle terminal/preview flags and attach hysteresis point progress metadata."
+    },
+    {
+      "id": "runner-stage-steps",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "append_stage_steps",
+      "responsibility": "Concatenate settle step stats and rebase magnetization_source_step to the outer stage timeline."
+    },
+    {
       "id": "runner-probe",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "run_hysteresis_saturation_probe",
@@ -542,7 +613,7 @@
       "id": "runner-angular",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "run_hysteresis_angular_family_variant",
-      "responsibility": "Angular-family variant sweeps."
+      "responsibility": "Angular-family variant sweeps with fixed laboratory-frame bias applied."
     },
     {
       "id": "runner-adaptive",
@@ -572,7 +643,13 @@
       "id": "runner-fem-weights",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "fem_hysteresis_averaging_context",
-      "responsibility": "FEM P1 lumped Ms-volume node weights."
+      "responsibility": "FEM P1 lumped Ms-volume node weights (Tet4 and Hex8)."
+    },
+    {
+      "id": "runner-fem-cell-weights",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "fem_accumulate_cell_nodal_moment_weights",
+      "responsibility": "Per-cell nodal moment weighting for Tet4 and 2x2x2 Gauss-Legendre Hex8 cells."
     },
     {
       "id": "runner-metrics",
@@ -584,7 +661,7 @@
       "id": "test-py-bias",
       "path": "packages/fullmag-py/tests/test_hysteresis_bias_field.py",
       "symbol": "class HysteresisBiasFieldTests",
-      "responsibility": "Python tests: IR round trip, finiteness, script export, b_ext warning, angular-family refusal."
+      "responsibility": "Python tests: IR round trip, finiteness, script export, prior b_ext ignore, branch restore, solver inheritance, angular-family bias."
     },
     {
       "id": "test-ir-bias",
