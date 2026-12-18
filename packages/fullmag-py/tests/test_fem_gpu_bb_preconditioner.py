@@ -180,6 +180,13 @@ study.stages.add_hysteresis_sweep(
     loaded = fm.load_problem_from_script(ok_path, lightweight_assets=True)
     ir = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
     assert ir["backend_policy"]["discretization_hints"]["fem"]["gpu_bb_preconditioner"] == "auto"
+    carrier_ir = loaded.to_ir(
+        requested_backend=None,
+        execution_mode=None,
+        execution_precision=None,
+        include_geometry_assets=False,
+    )
+    assert carrier_ir["backend_policy"]["discretization_hints"]["fem"]["gpu_bb_preconditioner"] == "auto"
 
     bad_path = tmp_path / "hyst_llg_only.py"
     bad_path.write_text(
@@ -190,4 +197,11 @@ study.stages.add_hysteresis_sweep(
     loaded_bad = fm.load_problem_from_script(bad_path, lightweight_assets=True)
     with pytest.raises(ValueError, match="gpu_bb_preconditioner requires"):
         loaded_bad.stages[0].problem.to_ir(include_geometry_assets=False)
+    with pytest.raises(ValueError, match="gpu_bb_preconditioner requires"):
+        loaded_bad.to_ir(
+            requested_backend=None,
+            execution_mode=None,
+            execution_precision=None,
+            include_geometry_assets=False,
+        )
 
