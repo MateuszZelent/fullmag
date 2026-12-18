@@ -140,9 +140,25 @@ async function run() {
   await panel.getByText(/A · Z = .* · [1-9]\d* cells/).waitFor();
   await capture("before");
   phase = "stage central rule";
-  await button(panel, "Refine one").click();
+  // The symmetric coupon and air domain are centred at the origin. A previous
+  // keyboard selection must not override a subsequent click on another marker.
+  const crossing = panel.getByLabel("Crossing", { exact: true });
+  await crossing.selectOption("L0:R0/L1:R0");
+  const center = await page.evaluate(() => {
+    const canvas = Array.from(document.querySelectorAll("canvas")).find(el =>
+      el.checkVisibility() && el.clientWidth >= 160 && el.clientHeight >= 120 && el.getContext("webgl2"));
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  assert(center);
+  await page.mouse.move(center.x, center.y);
+  await panel.getByRole("status").filter({ hasText: hit }).first().waitFor();
+  await page.mouse.click(center.x, center.y);
+  await fields.getByLabel("Crossing ID").waitFor();
+  assert.equal(await crossing.inputValue(), hit);
   assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
-  result.selection = { hit_id: hit };
+  result.selection = { hit_id: hit, method: "canvas-pointer" };
   for (const [label, value] of [["Max size", "2"], ["Transition", "10"], ["Radius", "20"]]) {
     const input = fields.getByLabel(label + " (nm)", { exact: true });
     await input.fill(value);
@@ -242,13 +258,16 @@ async function run() {
     const ack = await response.json();
     assert(ack.accepted && ack.command_id);
     submissions.push({ key, body: sha(request.postDataBuffer()), id: ack.command_id });
-    assert.equal(submissions.length, 1, "The client repeated a mesh mutation after a lost response");
+    // Lose both acknowledgements, including the transport's one exact replay.
+    // The command observer must recover the single accepted operation by intent.
+    assert(submissions.length <= 2);
+    if (submissions.length === 2) assert.deepEqual(submissions[0], submissions[1]);
     return route.abort("failed");
   };
   await page.route(commandURL, interceptBuild);
   await build.click();
   const [detailResponse] = await Promise.all([
-    page.waitForResponse(r => submissions.length === 1 && r.request().method() === "GET" && r.ok()
+    page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
       && decodeURIComponent(new URL(r.url()).pathname) === root + "/simulation/commands/" + submissions[0].id),
     button(dialog, "Accept & Build").click(),
   ]);
@@ -257,7 +276,7 @@ async function run() {
   assert.equal(detail.client_intent_id, submissions[0].key);
   await page.unroute(commandURL, interceptBuild);
   result.recovery = { submitted: buildRequests, command_id: detail.command_id,
-    body_sha256: submissions[0].body, matched_intent: true };
+    body_sha256: submissions[0].body, matched_intent: true, identical: true };
   let current;
   while (budget() > 2_000) {
     await sleep(1500);
@@ -291,7 +310,7 @@ async function run() {
   await list.first().waitFor();
   assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
   assert.deepEqual(await local(), saved);
-  assert.equal(buildRequests, 1);
+  assert.equal(buildRequests, 2);
   result.session_after = await fixture();
   assert.deepEqual(result.session_after, result.session);
   result.canvas_after = await canvas();

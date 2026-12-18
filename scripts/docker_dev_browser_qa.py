@@ -3110,6 +3110,7 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
         raise BuildControlError("Woodpile WebGL rendering was not confirmed")
     generation = build.get("generation")
     if (payload["selection"].get("hit_id") != "L0:R1/L1:R1"
+            or payload["selection"].get("method") != "canvas-pointer"
             or not isinstance(rule.get("id"), str) or not 1 <= len(rule["id"].strip()) <= 512
             or type(rule.get("hmax_m")) not in (int, float)
             or not math.isclose(rule["hmax_m"], 2e-9, rel_tol=1e-12)
@@ -3132,7 +3133,8 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
     if (payload.get("cancelled_before_submit") is not True or not isinstance(policy, dict)
             or policy.get("conflict_status") != 409 or policy.get("draft_preserved") is not True
             or policy.get("readback_after_loss") is not True or policy.get("writes") != 2
-            or not isinstance(recovery, dict) or recovery.get("submitted") != 1 or recovery.get("matched_intent") is not True
+            or not isinstance(recovery, dict) or recovery.get("submitted") != 2
+            or recovery.get("matched_intent") is not True or recovery.get("identical") is not True
             or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
             or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
         raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
