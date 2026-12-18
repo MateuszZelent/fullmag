@@ -26,7 +26,7 @@ const result = {
   public_url: env.CONTROL_ROOM_PUBLIC_URL, probe_url: env.CONTROL_ROOM_URL,
   playwright_version: createRequire(import.meta.url)("playwright/package.json").version,
   source_sha256_before: await hashes(),
-  object_id: objectId, errors: [], violations: [], images_sha256: {},
+  object_id: objectId, errors: [], violations: [], images_sha256: {}, images_jpeg: {},
 };
 const timeout = Number(env.CONTROL_ROOM_BROWSER_QA_TIMEOUT_MS);
 const deadline = Date.now() + timeout - 15_000;
@@ -73,7 +73,10 @@ async function canvas() {
 }
 
 async function capture(stage) {
-  result.images_sha256[stage] = sha(await page.screenshot({ animations: "disabled", timeout: budget() }));
+  const jpg = await page.screenshot({ type: "jpeg", quality: 62, animations: "disabled", timeout: budget() });
+  assert(jpg.length < 350_000);
+  result.images_sha256[stage] = sha(jpg);
+  result.images_jpeg[stage] = jpg.toString("base64");
 }
 
 async function openMesh() {
@@ -157,29 +160,104 @@ async function run() {
   await list.nth(1).waitFor({ state: "detached" });
   assert.equal(await list.count(), 1);
   await capture("draft");
-  phase = "persist";
+  phase = "conflicting revision";
   const shell = await inspector.elementHandle();
-  const [response] = await Promise.all([
-    page.waitForResponse(r => r.request().method() === "PUT" && new URL(r.url()).pathname === policy),
-    inspector.locator("[data-slot=inspector-commit-bar]").getByRole("button", { name: /^Apply\b/ }).click(),
+  const apply = inspector.locator("[data-slot=inspector-commit-bar]").getByRole("button", { name: /^Apply\b/ });
+  const put = r => r.request().method() === "PUT" && new URL(r.url()).pathname === policy;
+  const policyURL = url => url.pathname === policy;
+  let writes = 0;
+  let lostSave = false;
+  let conflictRevision;
+  const interceptPolicy = async route => {
+    const req = route.request();
+    if (req.method() !== "PUT") return route.continue();
+    const body = req.postDataJSON();
+    assert(Number.isSafeInteger(body.expected_revision));
+    writes++;
+    if (writes === 1) {
+      // Model a second writer in the same disposable fixture. The original
+      // request must then receive a genuine conflict from the API.
+      const concurrent = structuredClone(body);
+      concurrent.config.size_fields[0].params.name = "Concurrent revision";
+      const other = await route.fetch({ postData: concurrent, maxRetries: 0 });
+      assert(other.ok());
+      conflictRevision = (await other.json()).revision;
+      assert(conflictRevision > body.expected_revision);
+      return route.continue();
+    }
+    assert.equal(writes, 2);
+    assert.equal(body.expected_revision, conflictRevision);
+    const committed = await route.fetch({ maxRetries: 0 });
+    assert(committed.ok());
+    lostSave = true;
+    return route.abort("failed");
+  };
+  await page.route(policyURL, interceptPolicy);
+  const [refused] = await Promise.all([page.waitForResponse(put), apply.click()]);
+  assert.equal(refused.status(), 409);
+  await button(inspector, "Keep draft").waitFor();
+  assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
+  await button(inspector, "Keep draft").click();
+  phase = "lost policy acknowledgement";
+  await Promise.all([
+    page.waitForResponse(r => lostSave && r.request().method() === "GET" && new URL(r.url()).pathname === policy && r.ok()),
+    apply.click(),
   ]);
-  assert(response.ok());
+  assert.equal(writes, 2);
+  await page.unroute(policyURL, interceptPolicy);
+  result.policy = { conflict_status: refused.status(), draft_preserved: true,
+    readback_after_loss: lostSave, writes };
+
   assert(await shell.evaluate(el => el.isConnected && el === document.querySelector(".fm-inspector")));
   const saved = await local();
   assert.equal(saved.length, 1);
+  assert.notEqual(saved[0].name, "Concurrent revision");
   assert.equal(saved[0].target.hit_id, hit);
   assert.equal(saved[0].hmax, 2e-9);
   result.rule = { id: saved[0].id, hmax_m: saved[0].hmax };
   phase = "cancel";
+  let buildRequests = 0;
+  page.on("request", r => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === root + "/simulation/commands"
+        && r.postDataJSON().kind === "mesh_build") buildRequests++;
+  });
   await tab("Policy & Strategy");
   const build = button(inspector, "Build Domain from Selection");
   const dialog = page.locator(".fm-mesh-build-confirm__footer");
   await build.click();
   await button(dialog, "Cancel").click();
   assert.equal(digest(await get(domain + "/manifest")), digest(baseline));
+  assert.equal(buildRequests, 0);
+  result.cancelled_before_submit = true;
   phase = "rebuild";
+  const commandURL = url => url.pathname === root + "/simulation/commands";
+  const submissions = [];
+  const interceptBuild = async route => {
+    const request = route.request();
+    if (request.method() !== "POST" || request.postDataJSON().kind !== "mesh_build") return route.continue();
+    const key = request.headers()["idempotency-key"];
+    assert(key && key === request.postDataJSON().client_intent_id);
+    const response = await route.fetch({ maxRetries: 0 });
+    assert(response.ok());
+    const ack = await response.json();
+    assert(ack.accepted && ack.command_id);
+    submissions.push({ key, body: sha(request.postDataBuffer()), id: ack.command_id });
+    assert.equal(submissions.length, 1, "The client repeated a mesh mutation after a lost response");
+    return route.abort("failed");
+  };
+  await page.route(commandURL, interceptBuild);
   await build.click();
-  await button(dialog, "Accept & Build").click();
+  const [detailResponse] = await Promise.all([
+    page.waitForResponse(r => submissions.length === 1 && r.request().method() === "GET" && r.ok()
+      && decodeURIComponent(new URL(r.url()).pathname) === root + "/simulation/commands/" + submissions[0].id),
+    button(dialog, "Accept & Build").click(),
+  ]);
+  const detail = await detailResponse.json();
+  assert.equal(detail.command_id, submissions[0].id);
+  assert.equal(detail.client_intent_id, submissions[0].key);
+  await page.unroute(commandURL, interceptBuild);
+  result.recovery = { submitted: buildRequests, command_id: detail.command_id,
+    body_sha256: submissions[0].body, matched_intent: true };
   let current;
   while (budget() > 2_000) {
     await sleep(1500);
@@ -213,6 +291,7 @@ async function run() {
   await list.first().waitFor();
   assert.equal(await fields.getByLabel("Crossing ID").inputValue(), hit);
   assert.deepEqual(await local(), saved);
+  assert.equal(buildRequests, 1);
   result.session_after = await fixture();
   assert.deepEqual(result.session_after, result.session);
   result.canvas_after = await canvas();

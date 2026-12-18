@@ -3087,7 +3087,9 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or payload.get("scenario") != "woodpile" or payload.get("state") != "passed"
             or payload.get("failure") is not None or payload.get("violations") != []
             or payload.get("errors") != [] or payload.get("proxy_failures", []) != []):
-        raise BuildControlError("Woodpile helper did not report a passing proof")
+        failure = payload.get("failure") if isinstance(payload, dict) else None
+        detail = str(failure).splitlines()[0][:400] if failure else "no diagnostic"
+        raise BuildControlError(f"Woodpile helper did not report a passing proof ({detail})")
     if (payload.get("public_url") != public_url or payload.get("probe_url") != browser_url
             or payload.get("playwright_version") != PLAYWRIGHT_VERSION
             or payload.get("browser_gpu_mode") != "swiftshader-webgl-requested"
@@ -3119,6 +3121,33 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or any(not isinstance(comparison.get(k), str) or not SHA256_RE.fullmatch(comparison[k])
                    for k in ("before_sha256", "after_sha256"))):
         raise BuildControlError("Woodpile comparison did not confirm two different meshes")
+    after = payload.get("canvas_after")
+    if (not isinstance(after, dict) or after.get("visible") is not True or after.get("context_lost") is not False
+            or any(type(after.get(k)) is not int or after[k] <= 0 for k in ("width", "height"))
+            or type(build.get("count")) is not int or build["count"] <= 0
+            or type(build.get("median_m")) not in (int, float)
+            or not math.isfinite(build["median_m"]) or build["median_m"] <= 0):
+        raise BuildControlError("Woodpile reopened canvas or local measurement is missing")
+    policy, recovery = payload.get("policy"), payload.get("recovery")
+    if (payload.get("cancelled_before_submit") is not True or not isinstance(policy, dict)
+            or policy.get("conflict_status") != 409 or policy.get("draft_preserved") is not True
+            or policy.get("readback_after_loss") is not True or policy.get("writes") != 2
+            or not isinstance(recovery, dict) or recovery.get("submitted") != 1 or recovery.get("matched_intent") is not True
+            or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
+            or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
+        raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
+    images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
+    stages = {"before", "draft", "comparison", "reopened"}
+    if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):
+        raise BuildControlError("Woodpile screenshots are incomplete")
+    for stage in stages:
+        try:
+            image = base64.b64decode(images[stage], validate=True)
+        except (ValueError, TypeError, binascii.Error) as error:
+            raise BuildControlError("Invalid woodpile screenshot encoding") from error
+        if (len(image) >= 350_000 or not image.startswith(bytes.fromhex("ffd8ff"))
+                or not image.endswith(bytes.fromhex("ffd9")) or hashlib.sha256(image).hexdigest() != hashes[stage]):
+            raise BuildControlError("Invalid woodpile screenshot or digest")
     return payload
 
 def _parse_inspector_ack_result(output, public_url, browser_url, expected_sources):

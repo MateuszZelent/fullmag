@@ -1506,7 +1506,15 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             session=session, session_after=session, object_id="woodpile-coupon",
             canvas=dict(visible=True, context_lost=False, width=1200, height=800),
             selection=dict(hit_id="L0:R1/L1:R1"), rule=dict(id="q", hmax_m=2e-9),
-            build=dict(generation=2, applied_hits=1),
+            build=dict(generation=2, applied_hits=1, count=43, median_m=2.2e-9),
+            policy=dict(conflict_status=409, draft_preserved=True, readback_after_loss=True, writes=2),
+            recovery=dict(submitted=1, command_id="cmd", body_sha256="d"*64, matched_intent=True),
+            cancelled_before_submit=True,
+            canvas_after=dict(visible=True, context_lost=False, width=1200, height=800),
+            images_sha256={k:hashlib.sha256(bytes.fromhex("ffd8ff")+k.encode()+bytes.fromhex("ffd9")).hexdigest()
+                           for k in ("before","draft","comparison","reopened")},
+            images_jpeg={k:base64.b64encode(bytes.fromhex("ffd8ff")+k.encode()+bytes.fromhex("ffd9")).decode()
+                         for k in ("before","draft","comparison","reopened")},
             comparison=dict(before_sha256="b" * 64, after_sha256="c" * 64, passed=True),
             errors=[], violations=[],
         )
@@ -1521,6 +1529,10 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             ("session_after", dict(session_epoch="different")), ("session", dict(name="unrelated")),
             ("source_sha256_after", dict(runner="b" * 64)), ("build", dict(generation=False)),
             ("build", dict(applied_hits=0)), ("comparison", dict(after_sha256="b" * 64)),
+            ("build", dict(count=0)), ("build", dict(median_m=-1)),
+            ("policy", dict(readback_after_loss=False)), ("recovery", dict(matched_intent=False)), ("recovery", dict(submitted=2)),
+            ("canvas_after", dict(context_lost=True)), ("images_sha256", dict(before="e"*64)),
+            ("images_jpeg", dict(draft="")),
             ("comparison", dict(passed=False)),
         ]:
             with self.subTest(key=key, fields=fields), self.assertRaises(qa.BuildControlError):
