@@ -232,32 +232,12 @@ impl FftWorkspace {
     pub(crate) fn new_open_single_layer(nx: usize, ny: usize, dx: f64, dy: f64, dz: f64) -> Self {
         checked_workspace_budget([nx, ny, 1], [false; 3], [0; 3])
             .unwrap_or_else(|reason| panic!("FDM FFT workspace rejected: {reason}"));
-        let mut kernels = newell::compute_newell_kernels(nx, ny, 1, dx, dy, dz);
-        assert_eq!(
-            kernels.pz, 2,
-            "open single-layer Newell builder shape changed"
-        );
-        let plane_len = kernels
-            .px
-            .checked_mul(kernels.py)
-            .expect("checked single-layer kernel plane length");
-        for component in [
-            &mut kernels.n_xx,
-            &mut kernels.n_yy,
-            &mut kernels.n_zz,
-            &mut kernels.n_xy,
-            &mut kernels.n_xz,
-            &mut kernels.n_yz,
-        ] {
-            assert_eq!(component.len(), plane_len * 2);
-            component.truncate(plane_len);
-        }
-        kernels.pz = 1;
+        let kernels = compute_open_newell_kernels_cached(nx, ny, 1, dx, dy, dz, true);
         Self::from_real_kernels(nx, ny, 1, dx, dy, dz, kernels, [false; 3], [0; 3])
     }
 
     fn new_unchecked(nx: usize, ny: usize, nz: usize, dx: f64, dy: f64, dz: f64) -> Self {
-        let kernels = newell::compute_newell_kernels(nx, ny, nz, dx, dy, dz);
+        let kernels = compute_open_newell_kernels_cached(nx, ny, nz, dx, dy, dz, false);
         Self::from_real_kernels(nx, ny, nz, dx, dy, dz, kernels, [false; 3], [0; 3])
     }
 
@@ -1193,9 +1173,44 @@ mod normalization_tests {
             single_layer.telemetry().lifecycle_key_sha256
         );
     }
+
+    #[test]
+    fn open_bc_newell_kernels_reuse_bounded_cache_across_workspaces() {
+        let before = super::newell_kernel_cache_hits();
+        let a = FftWorkspace::new(4, 3, 2, 2.0e-9, 2.5e-9, 3.0e-9);
+        let b = FftWorkspace::new(4, 3, 2, 2.0e-9, 2.5e-9, 3.0e-9);
+        let after_3d = super::newell_kernel_cache_hits();
+        assert!(
+            after_3d > before,
+            "second open-BC 3D workspace should hit the bounded Newell kernel cache"
+        );
+        assert_eq!(a.kern_xx, b.kern_xx);
+        assert_eq!(a.kern_yy, b.kern_yy);
+        assert_eq!(a.kern_zz, b.kern_zz);
+
+        let before_sl = super::newell_kernel_cache_hits();
+        let s1 = FftWorkspace::new_open_single_layer(5, 4, 2.0e-9, 2.0e-9, 5.0e-9);
+        let s2 = FftWorkspace::new_open_single_layer(5, 4, 2.0e-9, 2.0e-9, 5.0e-9);
+        let after_sl = super::newell_kernel_cache_hits();
+        assert!(
+            after_sl > before_sl,
+            "second open-BC single-layer workspace should hit the bounded Newell kernel cache"
+        );
+        assert_eq!(s1.kern_xx, s2.kern_xx);
+        assert_eq!(s1.pz, 1);
+    }
 }
 
 const MAX_PERIODIC_NEWELL_KERNEL_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(test)]
+static NEWELL_KERNEL_CACHE_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn newell_kernel_cache_hits() -> usize {
+    NEWELL_KERNEL_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PeriodicNewellKernelCacheKey {
@@ -1203,20 +1218,42 @@ struct PeriodicNewellKernelCacheKey {
     cell_size_bits: [u64; 3],
     periodic: [bool; 3],
     images: [u32; 3],
+    compact_single_layer: bool,
 }
 
 impl PeriodicNewellKernelCacheKey {
+    #[cfg(test)]
     fn new(cells: [usize; 3], cell_size: [f64; 3], periodic: [bool; 3], images: [u32; 3]) -> Self {
+        Self::with_layout(cells, cell_size, periodic, images, false)
+    }
+
+    fn with_layout(
+        cells: [usize; 3],
+        cell_size: [f64; 3],
+        periodic: [bool; 3],
+        images: [u32; 3],
+        compact_single_layer: bool,
+    ) -> Self {
         Self {
             cells,
             cell_size_bits: cell_size.map(f64::to_bits),
             periodic,
             images,
+            compact_single_layer,
         }
     }
 }
 
+#[cfg(test)]
 fn periodic_newell_kernel_cache_bytes(cells: [usize; 3], periodic: [bool; 3]) -> Option<usize> {
+    newell_kernel_cache_bytes(cells, periodic, false)
+}
+
+fn newell_kernel_cache_bytes(
+    cells: [usize; 3],
+    periodic: [bool; 3],
+    compact_single_layer: bool,
+) -> Option<usize> {
     let px = if periodic[0] {
         cells[0]
     } else {
@@ -1227,7 +1264,8 @@ fn periodic_newell_kernel_cache_bytes(cells: [usize; 3], periodic: [bool; 3]) ->
     } else {
         cells[1].checked_mul(2)?
     };
-    let compact_z = cells[2] == 1 && is_mixed_lateral_periodicity(periodic);
+    let compact_z =
+        cells[2] == 1 && (compact_single_layer || is_mixed_lateral_periodicity(periodic));
     let pz = if periodic[2] || compact_z {
         cells[2]
     } else {
@@ -1267,6 +1305,96 @@ fn clone_periodic_newell_kernels(kernels: &newell::NewellKernels) -> newell::New
     }
 }
 
+fn build_open_newell_kernels(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    compact_single_layer: bool,
+) -> newell::NewellKernels {
+    let mut kernels = newell::compute_newell_kernels(nx, ny, nz, dx, dy, dz);
+    if compact_single_layer {
+        assert_eq!(
+            kernels.pz, 2,
+            "open single-layer Newell builder shape changed"
+        );
+        let plane_len = kernels
+            .px
+            .checked_mul(kernels.py)
+            .expect("checked single-layer kernel plane length");
+        for component in [
+            &mut kernels.n_xx,
+            &mut kernels.n_yy,
+            &mut kernels.n_zz,
+            &mut kernels.n_xy,
+            &mut kernels.n_xz,
+            &mut kernels.n_yz,
+        ] {
+            assert_eq!(component.len(), plane_len * 2);
+            component.truncate(plane_len);
+        }
+        kernels.pz = 1;
+    }
+    kernels
+}
+
+fn compute_open_newell_kernels_cached(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    compact_single_layer: bool,
+) -> newell::NewellKernels {
+    let cells = [nx, ny, nz];
+    if newell_kernel_cache_bytes(cells, [false; 3], compact_single_layer).is_none() {
+        return build_open_newell_kernels(nx, ny, nz, dx, dy, dz, compact_single_layer);
+    }
+
+    let key = PeriodicNewellKernelCacheKey::with_layout(
+        cells,
+        [dx, dy, dz],
+        [false; 3],
+        [0; 3],
+        compact_single_layer,
+    );
+    let cache = match periodic_newell_kernel_cache().lock() {
+        Ok(cache) => cache,
+        Err(_) => {
+            return build_open_newell_kernels(nx, ny, nz, dx, dy, dz, compact_single_layer);
+        }
+    };
+    let cached_kernels = cache
+        .as_ref()
+        .and_then(|(cached_key, kernels)| (*cached_key == key).then(|| Arc::clone(kernels)));
+    drop(cache);
+    if let Some(kernels) = cached_kernels {
+        #[cfg(test)]
+        NEWELL_KERNEL_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return clone_periodic_newell_kernels(&kernels);
+    }
+
+    let kernels = Arc::new(build_open_newell_kernels(
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        compact_single_layer,
+    ));
+    let previous = match periodic_newell_kernel_cache().lock() {
+        Ok(mut cache) => cache.replace((key, Arc::clone(&kernels))),
+        Err(_) => None,
+    };
+    drop(previous);
+
+    clone_periodic_newell_kernels(&kernels)
+}
+
 fn compute_periodic_newell_kernels_cached(
     nx: usize,
     ny: usize,
@@ -1278,11 +1406,22 @@ fn compute_periodic_newell_kernels_cached(
     images: [u32; 3],
 ) -> Result<newell::NewellKernels, String> {
     let cells = [nx, ny, nz];
-    if periodic == [false; 3] || periodic_newell_kernel_cache_bytes(cells, periodic).is_none() {
+    if newell_kernel_cache_bytes(cells, periodic, false).is_none() {
         return compute_periodic_newell_kernels(nx, ny, nz, dx, dy, dz, periodic, images);
     }
 
-    let key = PeriodicNewellKernelCacheKey::new(cells, [dx, dy, dz], periodic, images);
+    let normalized_images = if periodic == [false; 3] {
+        [0; 3]
+    } else {
+        images
+    };
+    let key = PeriodicNewellKernelCacheKey::with_layout(
+        cells,
+        [dx, dy, dz],
+        periodic,
+        normalized_images,
+        false,
+    );
     let cache = match periodic_newell_kernel_cache().lock() {
         Ok(cache) => cache,
         Err(_) => {
@@ -1294,6 +1433,8 @@ fn compute_periodic_newell_kernels_cached(
         .and_then(|(cached_key, kernels)| (*cached_key == key).then(|| Arc::clone(kernels)));
     drop(cache);
     if let Some(kernels) = cached_kernels {
+        #[cfg(test)]
+        NEWELL_KERNEL_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(clone_periodic_newell_kernels(&kernels));
     }
 

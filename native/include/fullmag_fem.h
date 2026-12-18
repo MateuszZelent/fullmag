@@ -4490,6 +4490,15 @@ FULLMAG_FEM_API int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
     const fullmag_fem_hysteresis_stage_config_v1 *config
 );
 
+/* Update uniform Gilbert damping `alpha` in-place on a persistent native FEM
+ * handle without rebuilding the MFEM mesh, CSR operators, or demag solvers.
+ * Rejects handles configured with a per-node `alpha_field` or during an active
+ * GPU step attempt. No-op when `alpha` is unchanged. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_uniform_damping_v1(
+    fullmag_fem_backend *handle,
+    double alpha
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request

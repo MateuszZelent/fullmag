@@ -2902,6 +2902,37 @@ impl StudyIR {
             .expect("this study does not define LLG dynamics")
     }
 
+    /// Return true when this study executes a `projected_gradient_bb` energy
+    /// minimization step (either directly as `Relaxation` or inside a
+    /// `Hysteresis` settle pipeline).
+    pub fn uses_projected_gradient_bb(&self) -> bool {
+        match self {
+            Self::Relaxation {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                ..
+            } => true,
+            Self::Hysteresis {
+                settle_pipeline: Some(pipeline),
+                ..
+            } => {
+                let step_is_pgbb = |step: &SettleStepIR| match step {
+                    SettleStepIR::Minimize { method, .. }
+                    | SettleStepIR::Relax { method, .. }
+                    | SettleStepIR::DynamicsSettle { method, .. } => {
+                        method == "projected_gradient_bb"
+                    }
+                };
+                match pipeline {
+                    SettlePipelineIR::Sequence { steps } => steps.iter().any(step_is_pgbb),
+                    SettlePipelineIR::Tree { default, branches } => {
+                        step_is_pgbb(default) || branches.iter().any(|b| step_is_pgbb(&b.run))
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn optional_dynamics(&self) -> Option<&DynamicsIR> {
         match self {
             StudyIR::AntennaFieldSolve { .. } => None,

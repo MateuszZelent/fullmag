@@ -2354,6 +2354,8 @@ inline void context_reset_integrator_history(Context &ctx) {
     ctx.abm_last_dt = 0.0;
     ctx.single_layer_bb_history_valid = false;
     ctx.single_layer_bb_evaluation_valid = false;
+    ctx.multilayer_bb_history_valid = false;
+    ctx.multilayer_bb_evaluation_valid = false;
     ctx.thermal_noise_cache_valid = false;
 }
 

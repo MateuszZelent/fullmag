@@ -4132,10 +4132,31 @@ class Problem:
                 if runtime_device_override is not None
                 else runtime.device_target is DeviceTarget.GPU
             )
+            hysteresis_uses_pgbb = False
+            if isinstance(self.study, Hysteresis) and self.study.settle_pipeline is not None:
+                pipeline_ir = self.study.settle_pipeline.to_ir()
+                if pipeline_ir.get("kind") == "sequence":
+                    steps = pipeline_ir.get("steps") or ()
+                    hysteresis_uses_pgbb = any(
+                        isinstance(step, dict) and step.get("method") == "projected_gradient_bb"
+                        for step in steps
+                    )
+                elif pipeline_ir.get("kind") == "tree":
+                    default_step = pipeline_ir.get("default")
+                    branches = pipeline_ir.get("branches") or ()
+                    hysteresis_uses_pgbb = (
+                        isinstance(default_step, dict) and default_step.get("method") == "projected_gradient_bb"
+                    ) or any(
+                        isinstance(branch, dict)
+                        and isinstance(branch.get("run"), dict)
+                        and branch["run"].get("method") == "projected_gradient_bb"
+                        for branch in branches
+                    )
             if (runtime.backend_target is not BackendTarget.FEM
                     or not effective_device_is_gpu
                     or not (
                         isinstance(self.study, Relaxation) and self.study.algorithm == "projected_gradient_bb"
+                        or hysteresis_uses_pgbb
                         or isinstance(self.study, TimeEvolution)
                         and entrypoint_kind == "flat_workspace"
                         and "active_stage_id" not in self.runtime_metadata

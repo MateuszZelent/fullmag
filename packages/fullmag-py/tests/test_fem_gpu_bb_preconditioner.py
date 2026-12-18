@@ -147,3 +147,47 @@ def test_nonexecuted_carrier_uses_effective_runtime_device_override(tmp_path):
         "device": "gpu",
         "source": "managed_launcher",
     }
+
+
+def test_hysteresis_with_pgbb_step_accepts_gpu_bb_preconditioner_and_non_pgbb_rejects(tmp_path):
+    script = '''import fullmag as fm
+study = fm.study("fem_hyst_bb_policy")
+study.engine("fem")
+study.device("gpu", precision="double")
+study.fem_bb_preconditioner("auto")
+body = study.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="body")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+body.mesh(maximum_element_size=20e-9, order=1)
+study.stages.add_hysteresis_sweep(
+    field_values_mT=(50.0, -50.0),
+    direction=(1.0, 0.0, 0.0),
+    settle_pipeline={pipeline_expr},
+)
+'''
+    ok_path = tmp_path / "hyst_pgbb.py"
+    ok_path.write_text(
+        script.format(
+            pipeline_expr=(
+                'fm.SettlePipeline(['
+                'fm.MinimizeStep(method="projected_gradient_bb", max_steps=5, on_non_convergence="run_next_algorithm"), '
+                'fm.RelaxStep(method="llg_overdamped", alpha=1.0, max_steps=5)'
+                '])'
+            )
+        )
+    )
+    loaded = fm.load_problem_from_script(ok_path, lightweight_assets=True)
+    ir = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
+    assert ir["backend_policy"]["discretization_hints"]["fem"]["gpu_bb_preconditioner"] == "auto"
+
+    bad_path = tmp_path / "hyst_llg_only.py"
+    bad_path.write_text(
+        script.format(
+            pipeline_expr='fm.SettlePipeline([fm.RelaxStep(method="llg_overdamped", alpha=1.0, max_steps=5)])'
+        )
+    )
+    loaded_bad = fm.load_problem_from_script(bad_path, lightweight_assets=True)
+    with pytest.raises(ValueError, match="gpu_bb_preconditioner requires"):
+        loaded_bad.stages[0].problem.to_ir(include_geometry_assets=False)
+

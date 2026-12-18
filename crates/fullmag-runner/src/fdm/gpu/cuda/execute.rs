@@ -1800,7 +1800,11 @@ impl CudaFdmSessionKey {
             use_adaptive_batch,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
-            alpha_bits: plan.material.damping.to_bits(),
+            alpha_bits: if plan.material.alpha_field.is_some() {
+                plan.material.damping.to_bits()
+            } else {
+                0
+            },
             has_alpha_field: plan.material.alpha_field.is_some(),
             gamma_bits: plan.gyromagnetic_ratio.to_bits(),
             ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
@@ -2266,6 +2270,9 @@ fn execute_cuda_fdm_impl(
             session.key = None;
             session.configured_vortex_key = None;
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
+            if plan.material.alpha_field.is_none() {
+                backend.set_uniform_damping(plan.material.damping)?;
+            }
             let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&plan.initial_magnetization)?;

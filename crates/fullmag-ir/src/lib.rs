@@ -1763,13 +1763,9 @@ impl ProblemIR {
                             "fem.gpu_bb_preconditioner requires explicit FEM backend".to_string(),
                         );
                     }
-                    if !matches!(
-                        &self.study,
-                        StudyIR::Relaxation {
-                            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
-                            ..
-                        }
-                    ) && !bb_pipeline::is_gpu_bb_pipeline_carrier(self) {
+                    if !self.study.uses_projected_gradient_bb()
+                        && !bb_pipeline::is_gpu_bb_pipeline_carrier(self)
+                    {
                         errors.push(
                             "fem.gpu_bb_preconditioner requires projected_gradient_bb relaxation"
                                 .to_string(),
