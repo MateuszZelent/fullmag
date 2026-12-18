@@ -80,26 +80,24 @@ def _cases():
 CASES = _cases()
 
 
-def author(case):
-    """Use the editable study DSL and its canonical lowering, including owner aliases."""
+def coupon_study(case, *, device="cpu", magnetization=None):
+    """Share geometry, material, Airbox and owner aliases across mesh and solver gates."""
     import fullmag as fm
-    from fullmag.meshing.remesh_cli import _geometry_from_ir
 
     fm.reset()
     study = fm.study("woodpile-qualification")
     study.engine("fem")
-    study.device("cpu", precision="double")
+    study.device(device, precision="double")
     study.mode("strict")
     shell = bool(case.spec.shell_thickness)
     width = max(600 * NM, 1.5 * case.spec.length)
     study.universe(mode="manual", size=(width, width, 5e-6 if shell else 200 * NM))
     study.universe.mesh(maximum_element_size=(300 if shell else 30) * NM)
     body = study.geometry(fm.Woodpile(**case.spec.to_dict()), name="sample")
-    # These are inert authoring values. No magnetic field or energy is computed.
     body.Ms = 800e3
     body.Aex = 13e-12
     body.alpha = .02
-    body.m = fm.init.UniformMagnetization((1., 0., 0.))
+    body.m = magnetization if magnetization is not None else fm.init.UniformMagnetization((1., 0., 0.))
     body.mesh(maximum_element_size=case.hmax)
     for kind in case.targets:
         if kind == "caps":
@@ -114,6 +112,14 @@ def author(case):
             exclude=case.exclude if kind == "layers" else (),
         )
     study.exchange()
+    return study
+
+
+def author(case):
+    """Lower the mesh-only coupon without running the placeholder stage."""
+    from fullmag.meshing.remesh_cli import _geometry_from_ir
+
+    study = coupon_study(case)
     study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
     ir = study.to_ir(include_geometry_assets=False)
     meta = ir["problem_meta"]["runtime_metadata"]
@@ -336,6 +342,14 @@ def run_case(case):
     topology = hashlib.sha256()
     for array in (mesh.nodes, mesh.elements, mesh.element_markers):
         topology.update(np.ascontiguousarray(array).view(np.uint8))
+    limits = mesh_violations(case, measurements, coverage)
+    return dict(status="measured" if not limits else "failed", violations=limits,
+                gmsh_version=gmsh.__version__, build_seconds=build_seconds,
+                topology_sha256=topology.hexdigest(), build_mode=report.build_mode,
+                fallbacks=report.fallbacks_triggered, fields=coverage, **measurements)
+
+
+def mesh_violations(case, measurements, coverage):
     limits = []
     if not coverage["complete"]:
         limits.append("field_report_incomplete")
@@ -361,16 +375,13 @@ def run_case(case):
     for name, line in measurements["shell_profiles"].items():
         if line["thickness_m"] is None or abs(line["thickness_m"] - case.spec.shell_thickness) > .1 * case.spec.shell_thickness:
             limits.append(f"{name}: wall thickness outside 10%")
-    return dict(status="measured" if not limits else "failed", violations=limits,
-                gmsh_version=gmsh.__version__, build_seconds=build_seconds,
-                topology_sha256=topology.hexdigest(), build_mode=report.build_mode,
-                fallbacks=report.fallbacks_triggered, fields=coverage, **measurements)
+    return limits
 
 
-def _worker(connection, name):
+def _worker(connection, name, measurement, kwargs):
     try:
         try:
-            result = run_case(CASES[name])
+            result = measurement(CASES[name], **kwargs)
         except Exception as exc:
             result = dict(status="error", reason=f"{type(exc).__name__}: {exc}")
         result["peak_rss_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
@@ -379,10 +390,10 @@ def _worker(connection, name):
         connection.close()
 
 
-def bounded_trial(name, seconds, memory_bytes):
+def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs):
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    worker = ctx.Process(target=_worker, args=(writer, name))
+    worker = ctx.Process(target=_worker, args=(writer, name, measurement, kwargs))
     started = time.monotonic()
     worker.start()
     writer.close()

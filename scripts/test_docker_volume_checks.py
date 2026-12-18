@@ -708,6 +708,99 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             return subprocess.run([bash, '--noprofile', '--norc', '-c', program],
                                   env=environment, capture_output=True, text=True, timeout=15)
 
+    def test_woodpile_checks_have_explicit_targets_and_private_receipts(self):
+        import docker_authoring_contract_checks as authoring
+
+        for scope in ("woodpile-meshing-contracts", "woodpile-rust-contracts",
+                      "frontend-woodpile", "woodpile-qualify-AB", "woodpile-qualify-R2-both",
+                      "woodpile-qualify-F0.5-C0.5", "woodpile-convergence-cpu", "woodpile-convergence-gpu",
+                      "woodpile-r3-R1-static", "woodpile-r3-R2-rf", "woodpile-r3-R2-800mT-45deg"):
+            recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                      f"--source-root '/selected' --scope '{scope}'")
+            result = self.dispatch(recipe)
+            self.assertEqual(result.returncode, 0, (scope, result.stderr))
+            self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
+            self.assertEqual(self.dispatch(recipe + '; echo BAD').returncode, 2)
+        rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
+        self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
+        self.assertTrue(any('mesh_realized_size_fields' in cmd for cmd in rust))
+        python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
+        self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
+        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py', 'test_stl_inspection.py'):
+            self.assertTrue(any(module in cmd for cmd in python))
+        for device in ('cpu', 'gpu'):
+            measure, = authoring.WOODPILE_COMMANDS['woodpile-convergence-' + device]
+            self.assertEqual(measure[-3:], ('tests/fem_woodpile_validation/convergence.py', '--device', device))
+            self.assertGreater(authoring._check_timeout('woodpile-convergence-' + device, measure), 3 * 600)
+        self.assertIn('typecheck', dict(checks.WOODPILE_COMMANDS))
+        self.assertTrue(all(test in dict(checks.WOODPILE_COMMANDS)['vitest']
+                            for test in checks.WOODPILE_TESTS))
+        command, = authoring.WOODPILE_COMMANDS['woodpile-qualify-AB']
+        self.assertEqual(command[-5:], ('--output', '-', '--case', 'A', 'B'))
+        self.assertNotIn("woodpile-qualify-unknown", authoring.WOODPILE_COMMANDS)
+
+    def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
+        import docker_authoring_contract_checks as authoring
+
+        report = {"schema": "woodpile.convergence.v1", "device": "gpu",
+                  "trials": {key: {"status": "measured", "native": {"device": "gpu"}}
+                             for key in ("B", "C1", "C0.5")}, "comparison": {"passed": True}}
+        def output():
+            return ("WOODPILE_CONVERGENCE " + json.dumps(report) + "\n").encode()
+
+        gpu = "woodpile-convergence-gpu"
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report("woodpile-convergence-cpu", output())
+        report["trials"]["C1"]["native"]["device"] = "cpu"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report(gpu, output())
+        report["trials"]["C1"] = {"status": "budget_exceeded"}
+        report["comparison"]["passed"] = False
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+
+    def test_woodpile_r3_report_distinguishes_rf_from_static_and_keeps_failures(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = "woodpile-r3-R1-rf"
+        measure, = authoring.WOODPILE_COMMANDS[scope]
+        self.assertEqual(measure[-3:], ("tests/fem_woodpile_validation/r3.py", "--scenario", "R1-rf"))
+        self.assertNotIn("woodpile-r3-R2-rf-gpu", authoring.WOODPILE_COMMANDS)
+        report = dict(schema="woodpile.reconstruction.v1", scenario="R1-rf", device="cpu",
+                      case="R1", field_t=.79, angle_deg=45, response_requested=True,
+                      reproduction="NOT VERIFIED", seconds=600, memory_bytes=4096 << 20,
+                      trial=dict(status="measured", static_run_id="a", response_run_id="b",
+                                 static_device=dict(device="cpu", engine="fem_cpu_native"),
+                                 response_engine="native_fem.frequency_domain.production_cpu",
+                                 response=dict(frequency_hz=14.26e9), elapsed_s=12., peak_rss_bytes=20000000))
+        def output():
+            return ("WOODPILE_R3 " + json.dumps(report) + "\n").encode()
+
+        self.assertEqual(authoring._r3_report(scope, output()), report)
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report("woodpile-r3-R1-static", output())
+        report["trial"]["response_run_id"] = "a"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report(scope, output())
+        report["trial"] = dict(status="budget_exceeded", elapsed_s=601., peak_rss_bytes=4096 << 20)
+        self.assertEqual(authoring._r3_report(scope, output()), report)
+        report["reproduction"] = "verified"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report(scope, output())
+
+    def test_woodpile_report_requires_complete_trials_from_this_scope(self):
+        import docker_authoring_contract_checks as authoring
+
+        report = {"schema": "woodpile.mesh-qualification.v1", "solver_status": "NOT VERIFIED",
+                  "trials": {"A": {"status": "measured"}, "B": {"status": "measured"}},
+                  "locality": {"pass": True}}
+        output = ("native noise\nWOODPILE_REPORT " + json.dumps(report) + "\n").encode()
+        self.assertEqual(authoring._woodpile_report("woodpile-qualify-AB", output), report)
+        for scope, data in (("woodpile-qualify-R1", output), ("woodpile-qualify-AB", b""),
+                            ("woodpile-qualify-AB", output + output)):
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._woodpile_report(scope, data)
+
     def test_dispatches_only_literal_gsg_preparation_scope(self):
         recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
                   "--source-root '/selected/worktree' --scope 'gsg-preparation'")

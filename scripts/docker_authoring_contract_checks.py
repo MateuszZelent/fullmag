@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,7 +38,8 @@ sys.exit(result)
 '''
 
 
-def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False) -> dict[str, str]:
+def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
+                   woodpile: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -48,6 +50,8 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if woodpile:
+        paths.extend((selected / 'tests/fem_woodpile_validation').glob('*.py'))
     if bdmm:
         paths.extend(selected / 'examples' / 'validation' / name for name in (
             'bdmm_uniform.py', 'bdmm_stripes.py', 'check_bdmm_native.py', 'check_fdm_bloch_slab_eigen.py',
@@ -142,16 +146,143 @@ def _static_probe_tests():
     )
 
 
+WOODPILE_CASES = (
+    "A", "B", "C1", "C0.5", "D9", "D8", "D256", "D289", "E",
+    "F-gap", "F-tangent", "F-gap-mesh",
+    *(f"F{p}-{case}" for p in ("0.5", "1", "4") for case in ("A", "B", "C1", "C0.5")),
+    "R1", "R2-base", "R2-joints", "R2-caps", "R2-both", "R2-global",
+)
+WOODPILE_TRIALS = {f"woodpile-qualify-{name}": (name,) for name in WOODPILE_CASES}
+WOODPILE_TRIALS["woodpile-qualify-AB"] = ("A", "B")
+WOODPILE_CONVERGENCE = {f"woodpile-convergence-{device}": device for device in ("cpu", "gpu")}
+WOODPILE_R3 = {f'woodpile-r3-{key}': key for key in (
+    'R1-static', 'R1-rf', 'R2-rf',
+    *(f'R2-{field}mT-{angle}deg' for field in (200, 800) for angle in (0, 45)),
+)}
+
+
+def _woodpile_commands():
+    python = ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src',
+              'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_RUN_GMSH_TESTS=1', '/usr/local/bin/python3', '-B')
+    native = ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+              'PYTHONPATH=/opt/fullmag/package:/opt/fullmag/source/packages/fullmag-py/src',
+              'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B')
+    discover = (*python, '-m', 'unittest', 'discover', '-v', '-s')
+    tests = tuple(
+        (*discover, 'packages/fullmag-py/tests', '-p', module)
+        for module in ('test_woodpile_geometry.py', 'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
+                       'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
+                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
+    )
+    cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p')
+    return {
+        'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py')),
+        'woodpile-rust-contracts': (
+            (*cargo, 'fullmag-ir', '--test', 'woodpile_geometry', '--', '--test-threads=1', 'woodpile'),
+            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
+            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
+            (*cargo, 'fullmag-script-cst', '--test', 'surgical_patch_and_corpus', '--', '--test-threads=1', 'local_rule'),
+            (*cargo, 'fullmag-script-cst', '--test', 'analyze_and_classify', '--', '--test-threads=1', 'woodpile'),
+            (*cargo, 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
+             'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
+             'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
+             'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
+        ),
+        **{scope: ((*python, 'tests/fem_woodpile_validation/qualify.py', '--output', '-', '--case', *cases),)
+           for scope, cases in WOODPILE_TRIALS.items()},
+        **{scope: ((*native, 'tests/fem_woodpile_validation/convergence.py', '--device', device),)
+           for scope, device in WOODPILE_CONVERGENCE.items()},
+        **{scope: ((*native, 'tests/fem_woodpile_validation/r3.py', '--scenario', key),)
+           for scope, key in WOODPILE_R3.items()},
+    }
+
+
+WOODPILE_COMMANDS = _woodpile_commands()
+
+
+def _woodpile_report(scope, stdout):
+    """Native diagnostics can share stdout. Require a single complete report for this attempt."""
+    prefix = b'WOODPILE_REPORT '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate woodpile mesh report')
+    report = json.loads(rows[0])
+    if (report.get('schema') != 'woodpile.mesh-qualification.v1'
+            or report.get('solver_status') != 'NOT VERIFIED'
+            or set(report.get('trials', {})) != set(WOODPILE_TRIALS[scope])):
+        raise BuildControlError('Woodpile mesh report does not match the requested trials')
+    return report
+
+
+def _convergence_report(scope, stdout):
+    prefix = b'WOODPILE_CONVERGENCE '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate native woodpile report')
+    report = json.loads(rows[0])
+    device = WOODPILE_CONVERGENCE[scope]
+    trials = report.get('trials', {})
+    passed = report.get('comparison', {}).get('passed')
+    if (report.get('schema') != 'woodpile.convergence.v1' or report.get('device') != device
+            or set(trials) != {'B', 'C1', 'C0.5'} or type(passed) is not bool
+            or any(t.get('native', {}).get('device') != device for t in trials.values()
+                   if t.get('status') == 'measured')
+            or (passed and any(t.get('status') != 'measured' for t in trials.values()))):
+        raise BuildControlError('Woodpile convergence report does not match the requested device or levels')
+    return report
+
+
+def _r3_report(scope, stdout):
+    prefix = b'WOODPILE_R3 '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate R3 report')
+    report = json.loads(rows[0])
+    key = WOODPILE_R3[scope]
+    response = key.endswith('-rf')
+    field = .79 if response else (.2 if '-200mT-' in key else .8)
+    angle = 0 if key.endswith('-0deg') else 45
+    trial = report.get('trial', {})
+    if (report.get('schema') != 'woodpile.reconstruction.v1' or report.get('scenario') != key
+            or report.get('case') != ('R1' if key.startswith('R1-') else 'R2-both')
+            or report.get('device') != 'cpu' or report.get('reproduction') != 'NOT VERIFIED'
+            or report.get('response_requested') is not response or report.get('field_t') != field
+            or report.get('angle_deg') != angle or report.get('seconds') != 600
+            or not 0 <= report.get('memory_bytes', -1) <= 4096 << 20 or not trial.get('status')):
+        raise BuildControlError('R3 measurement did not match the requested reconstruction')
+    if trial['status'] == 'measured':
+        if (trial.get('static_device', {}).get('engine') != 'fem_cpu_native'
+                or not trial.get('static_run_id') or not 0 < trial.get('elapsed_s', 0) <= 600
+                or not 0 < trial.get('peak_rss_bytes', 0) <= report['memory_bytes']
+                or response != ('response' in trial)
+                or (response and (not trial.get('response_run_id')
+                    or trial['response_run_id'] == trial['static_run_id']
+                    or trial.get('response_engine') != 'native_fem.frequency_domain.production_cpu'
+                    or trial['response'].get('frequency_hz') != 14.26e9))):
+            raise BuildControlError('R3 measurement lacks a matching CPU run or exceeded its budget')
+    return report
+
+
 def _check_timeout(scope, command):
+    if scope in WOODPILE_R3:
+        return 600 + 120
+    if scope in WOODPILE_CONVERGENCE:
+        return 3 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if scope == 'static-field-probes' and '/root/.cargo/bin/cargo' in command:
+    if scope in ('static-field-probes', 'woodpile-rust-contracts') and '/root/.cargo/bin/cargo' in command:
         return 2 * 60 * 60
     return 30 * 60
 
 
 def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
     commands = {
+        **WOODPILE_COMMANDS,
         "bdmm-contracts": (
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
@@ -492,12 +623,14 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    before = _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts')
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    requires_fem = probes or scope == 'magnetoelastic-native-contracts'
+    requires_fem = (probes or scope == 'magnetoelastic-native-contracts'
+                    or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
@@ -508,6 +641,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
         }.get(scope, 'source tests only')
+        if scope in WOODPILE_TRIALS:
+            qualification = 'Gmsh mesh measurements only, no solver execution'
+        if scope in WOODPILE_CONVERGENCE:
+            qualification = 'Native FEM exchange at t=0 on three coupon meshes, ' + WOODPILE_CONVERGENCE[scope]
+        if scope in WOODPILE_R3:
+            qualification = 'Bounded CPU reconstruction only, no publication reproduction: ' + WOODPILE_R3[scope]
         operation['receipt'].update(inputs, state='running', qualification=qualification)
         control.write(root + '/receipt.json', operation['receipt'])
         outputs = []
@@ -528,6 +667,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
+            if scope == 'woodpile-rust-contracts':
+                filters = command[command.index('--test-threads=1') + 1:]
+                lines = [line for line in output.splitlines() if line.startswith('test ') and line.endswith(' ... ok')]
+                if any(not any(name in line for line in lines) for name in filters):
+                    harness_error = 'A requested woodpile Rust filter did not exercise a passing test'
+                    break
             if native_checks and '/root/.cargo/bin/cargo' in command:
                 cases = command[command.index('--nocapture') + 1:]
                 if (f'test result: ok. {len(cases)} passed; 0 failed; 0 ignored;' not in output
@@ -536,6 +681,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
+                if scope == 'woodpile-meshing-contracts' and not test_diagnostic.rstrip().endswith('OK'):
+                    harness_error = 'All selected mesh regressions must run without skips'
+                    break
                 if probes and ('Ran 1 test in ' not in test_diagnostic
                                or 'skipped' in test_diagnostic or not test_diagnostic.rstrip().endswith('OK')):
                     harness_error = 'The generated static FDM worker job must run and pass'
@@ -545,6 +693,37 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
         control.write_bytes(root + '/stdout.log', b'\n'.join(value[0] for value in outputs))
         control.write_bytes(root + '/stderr.log', b'\n'.join(value[1] for value in outputs))
+        if scope in WOODPILE_TRIALS:
+            try:
+                report = _woodpile_report(scope, outputs[0][0])
+                report_path = root + '/mesh-report.json'
+                control.write(report_path, report)
+                operation['receipt']['mesh_report'] = report_path
+                print('Mesh report: ' + report_path)
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
+        if scope in WOODPILE_CONVERGENCE:
+            try:
+                report = _convergence_report(scope, outputs[0][0])
+                report_path = root + '/convergence.json'
+                control.write(report_path, report)
+                operation['receipt']['convergence_report'] = report_path
+                print('Convergence report: ' + report_path)
+                if not report['comparison']['passed']:
+                    harness_error = 'Native woodpile convergence was not demonstrated'
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
+        if scope in WOODPILE_R3:
+            try:
+                report = _r3_report(scope, outputs[0][0])
+                report_path = root + '/reconstruction.json'
+                control.write(report_path, report)
+                operation['receipt']['reconstruction_report'] = report_path
+                print('Reconstruction report: ' + report_path)
+                if report['trial']['status'] != 'measured':
+                    harness_error = 'R3 did not complete: ' + report['trial']['status']
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
         after_backend, after = codegen._running_service(control.project, 'backend', identity, selected)
         if after_backend != backend or after['State']['StartedAt'] != document['State']['StartedAt']:
             raise BuildControlError('Backend identity changed during authoring tests')
@@ -552,7 +731,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Diagnostic source-check authority changed during tests')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
-        if _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts') != before:
+        if _source_hashes(selected, **source_options) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
             print(stdout.decode('utf-8', 'replace')[-24000:] + stderr.decode('utf-8', 'replace')[-8000:])
@@ -563,6 +742,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             operation['receipt']['error'] = harness_error
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
+        if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if probes and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'FDM cube field and FEM two-tetrahedron observation on CPU and GPU'
         operation['receipt'].update(state='succeeded' if exit_code == 0 else 'failed-confirmed',

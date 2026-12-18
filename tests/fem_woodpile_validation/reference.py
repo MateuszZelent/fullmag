@@ -9,8 +9,6 @@ import math
 from pathlib import Path
 
 import numpy as np
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 from scipy.signal import find_peaks
 
 from qualify import CASES
@@ -49,27 +47,6 @@ def check_hashes(directory):
     return results
 
 
-def _shells(triangles):
-    """Split only at exactly shared edges. Do not repair, weld or close holes."""
-    from fullmag.meshing._stl_shells import ShellInput, classify_closed_shells
-
-    _, indices = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
-    corners = indices.reshape(-1, 3)
-    edges = np.sort(corners[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
-    order = np.lexsort((edges[:, 1], edges[:, 0]))
-    paired = edges[order]
-    if (len(order) % 2 or not np.array_equal(paired[::2], paired[1::2])
-            or np.any(np.all(paired[1:-1:2] == paired[2::2], axis=1))):
-        raise ValueError("STL edge missing its opposite face or shared by more than two faces")
-    rows, cols = (order // 3).reshape(-1, 2).T
-    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)),
-                       shape=(len(triangles), len(triangles)))
-    count, labels = connected_components(graph, directed=False)
-    return classify_closed_shells([
-        ShellInput("stl", (i + 1,), triangles[labels == i]) for i in range(count)
-    ])
-
-
 def layer_evidence(points):
     """Check both tips at both in-plane extrema. No claim for rotated or flat-ended inputs."""
     spacing = STACK.axis_spacing
@@ -93,6 +70,7 @@ def layer_evidence(points):
 
 def audit_stl(path, unit, *, require_reference=True):
     """Inspect an explicitly scaled STL. Keep source identity independent of shape agreement."""
+    from fullmag.meshing._stl_shells import classify_stl_triangles
     from fullmag.meshing.surface_assets import _load_stl_triangles
 
     if unit not in SCALES:
@@ -112,7 +90,7 @@ def audit_stl(path, unit, *, require_reference=True):
     expected = np.array([STACK.length, STACK.length,
                          2 * STACK.half_height + (STACK.layers - 1) * STACK.axis_spacing])
     extent = bounds[1] - bounds[0]
-    topology = _shells(triangles)
+    topology = classify_stl_triangles(triangles)
     depths = topology.depths
     signed = topology.signed_volumes
     material = math.fsum((-1)**d * abs(v) for d, v in zip(depths, signed))
