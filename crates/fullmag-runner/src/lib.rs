@@ -12883,20 +12883,26 @@ mod tests {
 
     #[test]
     fn preview_disabled_live_runner_does_not_pass_display_selection() {
-        for path in ["/src/lib.rs", "/src/hysteresis.rs"] {
-            let source = fs::read_to_string(format!("{}{}", env!("CARGO_MANIFEST_DIR"), path))
-                .expect("read runner source");
-            assert!(
-                source.contains(
-                    "let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);"
-                ),
-                "{path} must translate preview-disabled cadence into no display-selection callbacks"
-            );
-            assert!(
-                source.contains("display_selection: live_display_selection"),
-                "{path} must wire the gated display-selection option into LiveStepConsumer"
-            );
-        }
+        let lib_source = fs::read_to_string(format!("{}/src/lib.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("read runner lib.rs source");
+        assert!(
+            lib_source.contains(
+                "let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);"
+            ),
+            "/src/lib.rs must translate preview-disabled cadence into no display-selection callbacks"
+        );
+        assert!(
+            lib_source.contains("display_selection: live_display_selection"),
+            "/src/lib.rs must wire the gated display-selection option into LiveStepConsumer"
+        );
+        let hyst_source =
+            fs::read_to_string(format!("{}/src/hysteresis.rs", env!("CARGO_MANIFEST_DIR")))
+                .expect("read runner hysteresis.rs source");
+        assert!(
+            !hyst_source.contains("display_selection: Some(display_selection)")
+                && hyst_source.contains("display_selection: None"),
+            "/src/hysteresis.rs must suppress display-selection callbacks on nested settle steps"
+        );
     }
 
     #[test]
