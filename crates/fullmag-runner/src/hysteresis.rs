@@ -1220,10 +1220,16 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 stage_id,
             )?;
 
+            let published_step = steps_stats
+                .last()
+                .map(|step| step.step)
+                .unwrap_or(global_step_count);
             (*on_step)(StepUpdate {
                 coupled_checkpoint: None,
                 stats: StepStats {
-                    step: global_step_count,
+                    step: published_step,
+                    magnetization_source_step: Some(published_step),
+                    magnetization_source_revision: Some(published_step),
                     mx: m_avg[0],
                     my: m_avg[1],
                     mz: m_avg[2],
@@ -2297,7 +2303,14 @@ fn append_stage_steps(
     steps: Vec<StepStats>,
 ) {
     for mut step in steps {
-        step.step = *global_step_count;
+        let global_step = *global_step_count;
+        step.step = global_step;
+        if step.magnetization_source_step.is_some() {
+            step.magnetization_source_step = Some(global_step);
+        }
+        if step.magnetization_source_revision.is_some() {
+            step.magnetization_source_revision = Some(global_step);
+        }
         target.push(step);
         *global_step_count += 1;
     }
@@ -4781,9 +4794,16 @@ fn hysteresis_progress_update(
     magnetization: Option<&[[f64; 3]]>,
     stats: Option<&StepStats>,
 ) -> StepUpdate {
+    let mut stats = stats.cloned().unwrap_or_default();
+    if stats.magnetization_source_step.is_some() {
+        stats.magnetization_source_step = Some(stats.step);
+    }
+    if stats.magnetization_source_revision.is_some() {
+        stats.magnetization_source_revision = Some(stats.step);
+    }
     StepUpdate {
         coupled_checkpoint: None,
-        stats: stats.cloned().unwrap_or_default(),
+        stats,
         grid: hysteresis_progress_grid(backend_plan, magnetization),
         fem_mesh_generation_id: fem_mesh_generation_id.clone(),
         magnetization: magnetization
@@ -9065,6 +9085,23 @@ mod tests {
         assert!(!sanitized.terminal_field_snapshot);
         assert!(sanitized.preview_field.is_none());
         assert!(sanitized.cached_preview_fields.is_none());
+
+        let mut target = Vec::new();
+        let mut global_step = 150u64;
+        append_stage_steps(
+            &mut target,
+            &mut global_step,
+            vec![StepStats {
+                step: 20,
+                magnetization_source_step: Some(20),
+                magnetization_source_revision: Some(20),
+                ..StepStats::default()
+            }],
+        );
+        assert_eq!(global_step, 151);
+        assert_eq!(target[0].step, 150);
+        assert_eq!(target[0].magnetization_source_step, Some(150));
+        assert_eq!(target[0].magnetization_source_revision, Some(150));
     }
 
     #[test]
