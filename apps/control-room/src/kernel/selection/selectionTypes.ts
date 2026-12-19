@@ -474,6 +474,7 @@ export type SelectionRef =
       globalCellOrdinal?: string | null;
       kind: ObjectSelectionKind;
       initialMeshTab?: "refinement";
+      cadRequest?: string;
       nodeId: string;
       objectId: string;
       objectRole?: SceneObjectPresentationRole;
@@ -1292,6 +1293,8 @@ export function selectionRefEquals(
     case "scene-object":
       return (
         right.type === "scene-object" &&
+        left.initialMeshTab === right.initialMeshTab &&
+        left.cadRequest === right.cadRequest &&
         left.kind === right.kind &&
         left.nodeId === right.nodeId &&
         left.objectId === right.objectId &&

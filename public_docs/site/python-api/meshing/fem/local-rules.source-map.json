@@ -170,6 +170,24 @@
       "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
       "symbol": "inspect_stl",
       "responsibility": "Inspect an imported surface before repair"
+    },
+    {
+      "id": "cad-catalog",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "cad_catalog",
+      "responsibility": "Inspect stable CAD identities"
+    },
+    {
+      "id": "apply-cad-fields",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "apply_cad_fields",
+      "responsibility": "Install scoped CAD size fields"
+    },
+    {
+      "id": "measure-cad-hits",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "measure_cad_hits",
+      "responsibility": "Sample cells in incident volumes"
     }
   ],
   "public_api": {

@@ -66,6 +66,49 @@ thickness. **Air** restricts the crossing neighbourhood to the airbox.
 Check the air count if you want to resolve a gap. A core selection
 can include both magnetic material and air.
 
+## Follow the actual edge of the joint
+
+After **Union**, use **Mesh → Edge** when the *line where the two rod
+surfaces meet* matters. This line moves in three dimensions. A spherical
+core or the outline of the midplane square answers a different question.
+
+1. Select the object that will own the rule, then click **Edge** in
+   the **Mesh** ribbon. The viewport highlights CAD curves across the
+   scene. The legend distinguishes available, selected, excluded and
+   reference curves. Rotating the view does not change the selection.
+2. Choose **Intersection Edges** for the joints. One crossing may be
+   split into several curves. Compare the selected count with the
+   highlighted arcs before applying. To restrict the rule to one joint,
+   choose **Manual**, click each required arc and use **Exclude** or
+   Alt-click to remove an arc. Use the searchable list for obscured
+   curves. **Clear selection** resets both lists and returns to Manual.
+3. Try **Min size** 0.25 nm, **Max size** 1.5 nm, **Thickness** 4 nm,
+   **Transition** 12 nm and **Growth** 1.6. Choose **Both** for the
+   material and neighbouring air. The translucent zone shows the extent
+   before clipping to the selected side. The two sides share surface
+   nodes, so refining one can affect the first layer on the other.
+4. Choose **Apply**, then **Build Domain from Selection**. Check the
+   applied, skipped and measured counts in the rule. Compare the longest
+   edges of tetrahedra near a selected arc and outside the band. Zero
+   samples mean the band contains no eligible centroids.
+5. Change **Penetration**, save the geometry and reopen **Edge**.
+   Recheck the highlighted arcs. Filters run again on the current solid.
+   If a hand-picked arc disappears or splits ambiguously, remove its
+   missing ID and select again, or disable that rule.
+
+Use **All Edges** for all participating bodies, **Object Edges** for
+the owner, **Sharp Edges** for a minimum angle between surface normals
+and **Material Boundary Edges** for the boundary of a material interface.
+Automatic sets omit smooth parameter seams. They retain manual additions
+and exclusions. An exclusion affects only this rule. Reference solids
+remain visible but cannot receive a solver mesh assignment.
+
+The same editor selects **Domain**, **Boundary** or **Vertex**. Changing
+level clears the explicit lists. Domain sizing applies inside the volume.
+Imported STL triangles do not provide this CAD history. Use a spatial
+rule for an imported surface. See the {doc}`Python example </python-api/meshing/fem/local-rules>`
+for reusable selectors.
+
 ## Expand to more crossings
 
 Choose **Refine layer pair** or Shift-click a marker to add a **Layer
@@ -155,3 +198,5 @@ to prevent overlap of nonadjacent layers.
 | `apps/control-room/src/shared/domain/geometry/woodpile.ts` | `woodpileMetrics` | Contact geometry and nominal dimensions |
 | `apps/control-room/src/shared/domain/mesh/woodpileSeries.ts` | `woodpilePenetrationSeries` | Preview of saved rule selections |
 | `apps/control-room/src/modules/viewport-3d/layers/LocalMeshLayer.tsx` | `LocalMeshToolbar` | Crossing selection and exclusions |
+| `apps/control-room/src/modules/inspector/panels/mesh-details/CadRuleEditor.tsx` | `CadRuleEditor` | CAD query, sizing and report |
+| `apps/control-room/src/modules/viewport-3d/layers/CadMeshLayer.tsx` | `CadMeshLayer` | CAD overlay and direct picking |

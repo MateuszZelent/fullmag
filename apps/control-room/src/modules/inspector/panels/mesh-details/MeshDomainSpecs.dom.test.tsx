@@ -57,6 +57,8 @@ const mocks = vi.hoisted(() => ({
   previousMeasurements: [] as unknown[],
   events: new Map<string, Set<(payload: unknown) => void>>(),
   automaticBodyIds: [] as string[],
+  cadIds: ["E1", "E2"],
+  cadRevision: 3,
   useWoodpile: false,
   useStl: false,
   addGrains: false,
@@ -440,6 +442,12 @@ vi.mock(
     useObjectMeshReportResource: () => ready(null),
     useObjectMeshSizeFieldResource: () => ready(mocks.objectFieldReport),
     useObjectTopologyResource: () => ready(null),
+    useCadEntityCatalog: (revision: number) => ready(revision !== mocks.cadRevision ? null : {
+      revision: mocks.cadRevision, positions: new Float64Array(12), entities: mocks.cadIds.map((id, i) => ({
+        id, object_ids: ["wg-1"], offset: i * 2, count: 2, level: "edge", angle_deg: 90,
+        seam: false, intersection: false, material: false, ambiguous: false,
+      })),
+    }),
     useSceneResource: () =>
       ready({
         materials: [
@@ -469,8 +477,8 @@ vi.mock(
           ] : []),
         ],
         study: { automatic_mesh: { body_object_ids: mocks.automaticBodyIds } },
-        revision: 3,
-        scene_revision: 3,
+        revision: mocks.cadRevision,
+        scene_revision: mocks.cadRevision,
       }),
       useUniverseMeshPolicyResource: () =>
         ready({
@@ -511,6 +519,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.clearTarget.mockClear();
     mocks.discretization = "fdm";
     mocks.events.clear();
+    mocks.cadIds = ["E1", "E2"];
+    mocks.cadRevision = 3;
     mocks.useWoodpile = false;
     mocks.useStl = false;
     mocks.addGrains = false;
@@ -832,14 +842,14 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("History");
   });
 
-  async function showRulePanel() {
+  async function showRulePanel(cadRequest?: string) {
     mocks.discretization = "fem";
     await act(async () => {
       harness.root.render(createElement(InspectorEditSessionProvider, null, createElement(ObjectMeshInspectorSpecPanel, {
         selection: {
           kind: "object.mesh", label: "Mesh", moduleSource: "explorer",
           nodeId: "model:object:wg-1:mesh", objectId: "wg-1",
-          ref: { type: "scene-object", objectId: "wg-1", initialMeshTab: "refinement",
+          ref: { type: "scene-object", objectId: "wg-1", initialMeshTab: "refinement", cadRequest,
             nodeId: "model:object:wg-1:mesh", kind: "object.mesh", visualizationTargetId: "object:wg-1" },
         },
       })));
@@ -876,6 +886,72 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(text).toContain(expected);
     expect(text).not.toContain("Realized object size fields");
     if (expected === "Out of date" || expected === "Report unavailable") expect(text).not.toContain("8 applied");
+  });
+
+  it("reopens a saved CAD selector, ignores old viewport picks and stops after the geometry loses an ID", async () => {
+    const preview = vi.fn();
+    mocks.events.set("mesh:cad-preview", new Set([preview]));
+    const target = { kind: "cad", level: "edge", mode: "manual", include: ["E1"], exclude: [],
+      angle_deg: 45, hmin: 1e-9, thickness: 4e-9, growth: 1.3, scope: "both" };
+    const saved = { id: "cad-edge", name: "Rim", target, hmax: 2e-9,
+      transition: 3e-9, frame: "world", enabled: true };
+    mocks.currentObjectPolicy = { object_id: "wg-1", revision: 3, config: {
+      mode: "custom", size_fields: [{ kind: "LocalRule", params: saved }],
+    } };
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2, size_field: {
+      realization_summary: { status: "current", mesh_generation_id: "g1", reported: 1, applied: 1, skipped: 0, hits: 1 },
+    } };
+    mocks.sizeFieldReport = { revision: 2, mesh_generation_id: "g1", realized_size_fields: { fields: [
+      { status: "applied", kind: "LocalZone", rule_id: "cad-edge", owner_object_id: "wg-1", hit_id: "E1",
+        expected_hits: 1, excluded_hits: 0, resolved_target: { effective_transition: 6e-9 },
+        measurement: { status: "measured", p95_m: 2.4e-9 } },
+      { status: "skipped", kind: "LocalZone", rule_id: "cad-edge", owner_object_id: "elsewhere" },
+    ] } };
+    await showRulePanel("reopen");
+    expect(harness.container.textContent).toContain("1 selected · 2 available");
+    expect(harness.container.textContent).toContain("Build · 1 applied · 0 skipped · 0 rejected · 1 measured");
+    expect(harness.container.textContent).toContain("Transition 6 nm");
+    expect(harness.container.textContent).toContain("P95 2.4 nm");
+    expect(preview.mock.calls.at(-1)?.[0]).toMatchObject({ ruleId: "cad-edge", target });
+    async function pick(revision: number) {
+      await act(async () => {
+        for (const listener of mocks.events.get("mesh:cad-pick") ?? []) {
+          listener({ objectId: "wg-1", ruleId: "cad-edge", revision, entityId: "E2", action: "add" });
+        }
+      });
+    }
+    await pick(2);
+    expect(harness.container.textContent).toContain("1 selected · 2 available");
+    await pick(3);
+    expect(harness.container.textContent).toContain("2 selected · 2 available");
+    expect(harness.container.textContent).not.toContain("Transition 6 nm");
+    mocks.cadIds = ["E2"];
+    mocks.cadRevision = 4;
+    await showRulePanel("reopen");
+    expect(harness.container.textContent).toContain("Missing CAD entity E1");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+    await clickRuleAction("Remove missing IDs");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1].config.size_fields).toHaveLength(1);
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1].expected_scene_revision).toBe(4);
+  });
+
+  it("opens the Edge selection empty, adds multiple CAD edges, excludes one and pins the scene on Apply", async () => {
+    await showRulePanel("open-edge");
+    expect(harness.container.textContent).toContain("0 selected · 2 available");
+    await clickRuleAction("Add E1");
+    await clickRuleAction("Add E2");
+    expect(harness.container.textContent).toContain("2 selected · 2 available");
+    await clickRuleAction("Exclude from selection");
+    await clickRuleAction("Exclude E1");
+    expect(harness.container.textContent).toContain("1 selected · 2 available");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1]).toMatchObject({
+      expected_scene_revision: 3, config: { size_fields: [
+        { kind: "LocalRule", params: { target: { kind: "cad", level: "edge", mode: "manual", include: ["E2"], exclude: ["E1"] } } },
+      ] },
+    });
   });
 
   async function clickRuleAction(label: string) {

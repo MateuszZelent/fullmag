@@ -4,6 +4,8 @@ import { Viewport3DFieldLabel } from "./Viewport3DFieldLabel";
 import { artifactRenderedSurfaceRanges } from "./model/artifactFieldOverlayModel";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 
+import { CadMeshLayer, CadMeshToolbar, useCadMeshTool } from "./layers/CadMeshLayer";
+import { cadSceneOverrides } from "./layers/cadMeshPicking";
 import { LocalGradientSuggestion } from "./layers/LocalGradientSuggestion";
 import { WeakMeshGroup, LocalMeshLayer, LocalMeshToolbar, useLocalMeshTool } from "./layers/LocalMeshLayer";
 import { useArtifactFieldOverlay } from "./hooks/useArtifactFieldOverlay";
@@ -1199,6 +1201,9 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
 }: Viewport3DFrameProps) {
   const viewportCommandState = useViewport3DCommandState();
   const inspectorDestination = useViewport3DInspectorDestination();
+  const cadPreview = useCadMeshTool(kernel.bus, sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : null);
+  const cadTool = savedViewportActive ? null : cadPreview;
+  const cadPickingActive = cadTool !== null;
   const localMeshTool = useLocalMeshTool(
     kernel.bus, savedViewportActive ? null : sceneProps.primitiveModel ?? null,
     sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : null,
@@ -1848,9 +1853,10 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     [visualProfile],
   );
   const handleCanvasPointerMissed = useCallback(() => {
+    if (cadPickingActive) return;
     clearInspectHover();
     onClearSelection();
-  }, [clearInspectHover, onClearSelection]);
+  }, [cadPickingActive, clearInspectHover, onClearSelection]);
   const updateInspectHover = useCallback(
     (
       sample: Viewport3DInspectSample,
@@ -1998,7 +2004,8 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
       data-antenna-field-sample-count={antennaFieldOverlay?.count}
       onPointerDown={(event) => { if (event.currentTarget.contains(event.target as Node)) kernel.layout.setFocusedSlot(slotId); }}
     >
-      {localMeshTool && (
+      {cadTool && <CadMeshToolbar tool={cadTool} colors={colors} />}
+      {!cadTool && localMeshTool && (
         <LocalMeshToolbar tool={localMeshTool}>
           <LocalGradientSuggestion
             bus={kernel.bus}
@@ -2313,7 +2320,8 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
           <Viewport3DRendererProfile visualProfile={visualProfile} />
           {!savedViewportActive && <WeakMeshGroup key={sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : ""}
             bus={kernel.bus} generation={sceneProps.topologyModel?.meshGenerationId} colors={colors} />}
-          {localMeshTool && <LocalMeshLayer tool={localMeshTool} colors={colors} />}
+          {cadTool && <CadMeshLayer tool={cadTool} colors={colors} bus={kernel.bus} />}
+          {!cadTool && localMeshTool && <LocalMeshLayer tool={localMeshTool} colors={colors} />}
           <Viewport3DThumbnailBridge
             colouring={resolveViewport3DThumbnailColouring(sceneProps.fdmSettings)}
             slotId={slotId}
@@ -2362,6 +2370,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             moveDraftResetRevision={moveInteraction.moveDraftResetRevision}
             onCaptureFrameReady={onCaptureFrameReady}
             visualProfileId={visualProfile.id}
+            {...cadSceneOverrides(cadPickingActive)}
           />
           </Viewport3DFrameCommitQueueProvider>
         </Viewport3DCanvas>

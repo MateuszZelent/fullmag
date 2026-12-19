@@ -3299,6 +3299,40 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
     "Regions And Mesh Parts",
   ),
   {
+    id: "mesh.edge",
+    title: "Edge",
+    category: "Mesh",
+    group: "mesh",
+    scope: "workspace",
+    isEnabled: context => femMeshCommandDisabledReason(context) === null,
+    disabledReason: femMeshCommandDisabledReason,
+    run: async context => {
+      const blocked = femMeshCommandDisabledReason(context);
+      if (blocked) return { status: "failed", message: blocked };
+      const scene = resourceData(context, MODEL_SCENE_PATH) ??
+        await context.api?.model.scene(sessionRequestOptions(context));
+      const obsolete = obsoleteSessionResult(context);
+      if (obsolete) return obsolete;
+      const objects = sceneObjects(scene).filter(obj => asString(obj.id));
+      const owners = objects.filter(obj => obj.role === "magnet");
+      const owner = owners.find(obj => obj.id === selectedObjectId(context)) ?? owners[0] ??
+        objects.find(obj => obj.role === "solid" || obj.role === "carrier");
+      const objectId = asString(owner?.id);
+      if (!objectId || !context.selection) {
+        return { status: "failed", message: "Add an object before selecting CAD edges." };
+      }
+      const nodeId = `model:object:${objectId}:mesh`;
+      context.layout?.setPanelVisible("right", true);
+      context.selection.set({
+        kind: "object.mesh", label: asString(owner?.name) ?? objectId, nodeId, objectId,
+        ref: { type: "scene-object", kind: "object.mesh", objectId, nodeId,
+          initialMeshTab: "refinement", cadRequest: crypto.randomUUID(),
+          visualizationTargetId: `object:${objectId}` },
+      }, "mesh");
+      return { status: "completed" };
+    },
+  },
+  {
     id: "mesh.open-object-report",
     title: "Open Object Mesh Report",
     category: "Mesh",

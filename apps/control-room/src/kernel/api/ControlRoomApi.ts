@@ -187,6 +187,7 @@ import {
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_HISTOGRAM_BIN_ELEMENTS_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
+  MESHING_CAD_ENTITIES_PATH,
   MESHING_PERIODIC_PAIRS_BINARY_PATH,
   MESHING_SHARED_DOMAIN_CROSS_SECTION_IMAGE_PATH,
   MESHING_SHARED_DOMAIN_CROSS_SECTION_PATH,
@@ -1103,6 +1104,7 @@ import {
   materializedDatasetSliceByteLimit,
   type MaterializedDatasetSliceRange,
 } from "./codecs/materializedDatasetSliceCodec";
+import { decodeCadEntities } from "./codecs/cadEntitiesCodec";
 import { decodePeriodicPairs } from "./codecs/periodicPairsCodec";
 import { decodeTableRows } from "./codecs/tableRowsCodec";
 import {
@@ -3938,6 +3940,17 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         MESHING_PERIODIC_PAIRS_PATH,
         options,
       ),
+    cadEntities: async (revision: number, options?: BinaryRequestOptions) => {
+      if (!Number.isSafeInteger(revision) || revision < 0) throw Error("Invalid CAD scene revision.");
+      const result = await this.requestBinaryResource(
+        MESHING_CAD_ENTITIES_PATH, "cad-entities", decodeCadEntities,
+        { ...options, maxResponseBytes: 128 * 1024 * 1024 }, undefined, { revision },
+      );
+      if (result.status === "ready" && result.data.revision !== revision) {
+        throw Error("CAD catalog revision changed. Reload the current scene.");
+      }
+      return result;
+    },
     periodicPairsBinary: (options?: BinaryRequestOptions) =>
       this.requestBinaryResource(
         MESHING_PERIODIC_PAIRS_BINARY_PATH,

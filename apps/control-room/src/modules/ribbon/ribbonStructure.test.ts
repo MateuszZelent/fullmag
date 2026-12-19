@@ -4526,6 +4526,8 @@ describe("ribbon structure", () => {
         (action) => action.id === "mesh.build-shared-domain",
       ),
     ).toMatchObject({ label: "Build All" });
+    expect(mesh?.groups.find(group => group.id === "size")?.actions
+      .find(action => action.id === "mesh.edge")).toMatchObject({ label: "Edge" });
     const methodGroup = mesh?.groups.find((group) => group.id === "method");
     expect(
       methodGroup?.actions.find((action) => action.id === "mesh.open-quality"),

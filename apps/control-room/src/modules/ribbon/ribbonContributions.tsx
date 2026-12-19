@@ -24,6 +24,7 @@ import {
   Hammer,
   Hexagon,
   Layers3,
+  Spline,
   ListChecks,
   Magnet,
   Maximize,
@@ -900,6 +901,7 @@ const meshTab: RibbonTabContent = {
       subtitle: "controls",
       tone: "neutral",
       actions: [
+        { id: "mesh.edge", icon: icon(Spline), label: "Edge", iconColor: C.teal, tooltip: "Select CAD edges across the scene and refine their neighborhoods" },
         { id: "element-size", icon: icon(Ruler),    label: "Element Size", menu: menu("mesh-size", "Size controls", ["Maximum element", "Minimum element", "Growth rate", "Curvature factor", "Narrow regions"]) },
         { id: "transitions",  icon: icon(Columns2), label: "Transitions", disabled: true, iconColor: C.sapphire, menu: menu("mesh-transition", "Transitions", ["Interface refinement", "Boundary layer", "Element grading"]) },
       ],

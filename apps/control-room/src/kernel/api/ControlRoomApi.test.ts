@@ -5398,6 +5398,26 @@ describe("ControlRoomApi", () => {
     expect(Array.from(result.data.gamma ?? [])).toEqual([0.25]);
   });
 
+  it("loads only the requested CAD scene revision through the binary facade", async () => {
+    const header = new TextEncoder().encode(JSON.stringify({version: 1, revision: 3, entities: []}));
+    const bytes = new Uint8Array(8 + header.length);
+    bytes.set([70, 77, 67, 69]);
+    new DataView(bytes.buffer).setUint32(4, header.length, true);
+    bytes.set(header, 8);
+    let observed = "";
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url) => {
+        observed = String(url);
+        return binaryResponse(bytes.buffer.slice(0), { headers: contractHeaders });
+      },
+    });
+    const result = await api.meshing.cadEntities(3);
+    expect(observed).toMatch(/\/meshing\/cad-entities\.bin\?revision=3$/);
+    expect(result).toMatchObject({ status: "ready", data: { revision: 3, entities: [] } });
+    await expect(api.meshing.cadEntities(4)).rejects.toThrow(/revision/);
+  });
+
   it("loads periodic face and node pairs through the v2 binary facade", async () => {
     let observedUrl = "";
     const api = new ControlRoomApi({

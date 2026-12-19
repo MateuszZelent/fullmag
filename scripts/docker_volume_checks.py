@@ -337,6 +337,10 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/kernel/api/codecs/cadEntitiesCodec.test.ts',
+    'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
+    'src/shared/domain/mesh/cadSelection.test.ts',
+    'src/modules/viewport-3d/layers/cadMeshPicking.test.ts',
     'src/shared/domain/mesh/meshQualityRefinement.test.ts',
     'src/modules/overlay/MeshBuildDialog.test.tsx',
     'src/modules/inspector/panels/MeshQualityStatisticsView.test.tsx',
@@ -364,6 +368,14 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/api/apiPaths.ts',
+    'src/kernel/api/binaryDecodePayload.ts',
+    'src/kernel/api/codecs/cadEntitiesCodec.ts',
+    'src/shared/domain/mesh/cadSelection.ts',
+    'src/modules/inspector/panels/mesh-details/CadRuleEditor.tsx',
+    'src/modules/viewport-3d/layers/cadMeshPicking.ts',
+    'src/modules/viewport-3d/layers/CadMeshLayer.tsx',
+    'src/modules/viewport-3d/layers/Viewport3DScene.tsx',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiTypes.ts',
     'src/kernel/authoring/geometryLifecycleCommandContributions.ts',

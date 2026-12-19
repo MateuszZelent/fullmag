@@ -47,9 +47,15 @@ function p95(field?: LocalField) {
     typeof m.p95_m === "number" && Number.isFinite(m.p95_m) && m.p95_m > 0 ? m.p95_m : null;
 }
 
+const cadGrading = new Set(["hmin", "growth", "effective_transition", "transition_by_side"]);
+
 function canonicalTarget(target: Record<string, unknown> | null | undefined) {
   if (!target) return null;
-  return JSON.stringify(target, (_, v) => record(v)
+  // A grading change is the variable under study. The geometric support,
+  // entity fingerprint, scope and thickness must still identify the same ROI.
+  const support = target.kind === "cad"
+    ? Object.fromEntries(Object.entries(target).filter(([key]) => !cadGrading.has(key))) : target;
+  return JSON.stringify(support, (_, v) => record(v)
     ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 }
 

@@ -13,9 +13,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { cadSelection, type CadCatalog, type CadTarget } from "@/shared/domain/mesh/cadSelection";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { ownerWoodpile, readLocalMeshRules, validateLocalMeshFields } from "@/shared/domain/mesh/localRules";
 import { minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
+import { CadReferencePreview } from "./CadRuleEditor";
 import { LocalRuleEditor } from "./LocalRuleEditor";
 import { ImportedStlSummary } from "./ImportedStlSummary";
 import type { JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
@@ -450,6 +452,17 @@ export function ObjectMeshInspectorSpecPanel({
 
   const [ruleEdit, setRuleEdit] = useState<KernelEventMap["mesh:local-rule-edit"] | null>(null);
   const pendingEdit = ruleEdit?.objectId === objectId ? ruleEdit : null;
+  const cadRequest = selection.ref?.type === "scene-object" ? selection.ref.cadRequest : undefined;
+  const cadReferenceOnly = !!cadRequest && (sceneObject?.role === "solid" || sceneObject?.role === "carrier");
+  const appliedCadRequest = useRef<string | null>(null);
+  const cadCatalog = useRef<CadCatalog | null | undefined>(undefined);
+  const sceneRevision = scene.data?.scene_revision ?? scene.data?.revision ?? null;
+  useEffect(() => {
+    if (!cadRequest || !femMode || !objectId || !sceneObject || (!cadReferenceOnly && policyRes.status !== "ready") ||
+        appliedCadRequest.current === cadRequest) return;
+    appliedCadRequest.current = cadRequest;
+    setRuleEdit({ objectId, openCad: true });
+  }, [cadRequest, cadReferenceOnly, sceneObject, femMode, objectId, policyRes.status]);
   useEffect(() => {
     if (!femMode || !objectId || policyRes.status !== "ready") return;
     const off = kernel.bus.on("mesh:local-rule-edit", (edit) => {
@@ -561,6 +574,12 @@ export function ObjectMeshInspectorSpecPanel({
       : objectFieldReportText(sizeFieldRes.data, objectId,
           sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id,
           sessionStatusData?.resources?.mesh_revision);
+  const reportSummary = asRecord(asRecord(asRecord(sizeFieldRes.data)?.size_field)?.realization_summary);
+  const currentGeneration = sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id;
+  const reportGeneration = sizeFieldRes.status === "ready" && reportSummary?.status === "current" &&
+    reportSummary.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
+    asRecord(sizeFieldRes.data)?.revision === sessionStatusData?.resources?.mesh_revision &&
+    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError) ? currentGeneration : null;
   const commandContext = useMemo(
     () =>
       createCommandContext("inspector", kernel, {
@@ -619,8 +638,25 @@ export function ObjectMeshInspectorSpecPanel({
       }
       const localError = validateLocalMeshFields(built.request.config?.size_fields, objectId, scene.data?.objects);
       if (localError) throw new Error(localError);
+      const localRules = readLocalMeshRules(built.request.config?.size_fields);
+      const cad = localRules.filter(rule => rule.enabled && rule.target.kind === "cad");
+      if (cad.length) {
+        if (sceneRevision == null || scene.status !== "ready") throw Error("Wait for the current CAD scene.");
+        // The server also resolves every selector against the pinned revision,
+        // including rules edited directly via the advanced JSON panel.
+        const catalog = cadCatalog.current;
+        if (catalog !== undefined && catalog?.revision !== sceneRevision) {
+          throw Error("Wait for a CAD catalog matching the current scene before applying.");
+        }
+        if (catalog) {
+          for (const rule of cad) {
+            const error = cadSelection(catalog.entities, rule.target as CadTarget, objectId).error;
+            if (error) throw Error(rule.name + " · " + error);
+          }
+        }
+      }
       const sizeError = minimumSizeConflict(
-        readLocalMeshRules(built.request.config?.size_fields),
+        localRules,
         asNumber(built.request.config?.minimum_element_size ?? built.request.config?.hmin),
         ownerWoodpile(scene.data?.objects?.find((obj) => obj.id === objectId)),
       );
@@ -643,7 +679,8 @@ export function ObjectMeshInspectorSpecPanel({
         next = await meshPolicyResourceCache.saveObjectPolicyWithReadback(
           kernel.api.meshing,
           objectId,
-          { ...wireRequest, expected_revision: expectedRevision },
+          { ...wireRequest, expected_revision: expectedRevision,
+            ...(cad.length && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
           sessionScopeKey,
         );
       } catch (error) {
@@ -725,6 +762,8 @@ export function ObjectMeshInspectorSpecPanel({
       baseline,
       objectId,
       scene.data?.objects,
+      scene.status,
+      sceneRevision,
       sessionScopeKey,
       setRestoredOverrides,
       topologyCapabilities,
@@ -1700,7 +1739,8 @@ export function ObjectMeshInspectorSpecPanel({
                       <p>{savedFieldsText}</p>
                       <p>Object build report · {fieldReportText}</p>
                     </div>
-                    <LocalRuleEditor
+                    {cadReferenceOnly ? <CadReferencePreview objectId={objectId} sceneRevision={sceneRevision}
+                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> : <LocalRuleEditor
                       key={JSON.stringify([sessionScopeKey, objectId])}
                       configText={ctx.draft.configText}
                       custom={ctx.draft.policyMode === "custom"}
@@ -1710,6 +1750,10 @@ export function ObjectMeshInspectorSpecPanel({
                       objectId={objectId}
                       objects={scene.data?.objects ?? []}
                       pending={pendingEdit}
+                      sceneRevision={sceneRevision}
+                      catalogRef={cadCatalog}
+                      savedFields={latest?.config?.size_fields}
+                      reportGeneration={reportGeneration}
                       onConsumed={() => setRuleEdit(null)}
                       onChange={(configText, custom) => {
                         ctx.setField("configText", configText);
@@ -1721,7 +1765,7 @@ export function ObjectMeshInspectorSpecPanel({
                             : {}),
                         });
                       }}
-                    />
+                    />}
                   </>
                 ),
               }],
@@ -2190,6 +2234,10 @@ export function ObjectMeshInspectorSpecPanel({
     persistObjectPolicy,
     draftBase,
     pendingEdit,
+    cadReferenceOnly,
+    sceneRevision,
+    reportGeneration,
+    latest,
     policyRes.status,
     qualityRes.data,
     qualityStatistics,

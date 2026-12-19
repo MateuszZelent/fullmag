@@ -18,6 +18,20 @@ function previous(generation: string, fields: unknown[], status = "completed") {
 
 describe("FEM local measurement comparison", () => {
   const current = currentMeasurementLevel("g2", "hash-g2", [field])!;
+  it("compares the same CAD support after grading edits, never a different shape, side or band", () => {
+    const target = { kind:"cad", level:"edge", entity_id:"E1", geometry_fingerprint:"geometry-a", scope:"both",
+      thickness:4e-9, hmin:1e-9, growth:1.3, effective_transition:8e-9, transition_by_side:{air:8e-9} };
+    const next = { ...field, hit_id:"E1", resolved_target:target };
+    const old = { ...next, measurement:{...field.measurement,p95_m:6e-9},
+      resolved_target:{...target, hmin:2e-9, growth:1.6, effective_transition:6e-9, transition_by_side:{air:6e-9}} };
+    const delta = (patch: Record<string, unknown>) => compareLocalHit(next,
+      currentMeasurementLevel("g1", "hash", [{ ...old, resolved_target:{...old.resolved_target, ...patch} }])!).p95DeltaM;
+    expect(delta({})).toBeCloseTo(-3e-9, 15);
+    for (const change of [{geometry_fingerprint:"geometry-b"}, {thickness:5e-9}, {scope:"air"}, {entity_id:"E2"}]) {
+      expect(delta(change)).toBeNull();
+    }
+  });
+
   it("does not compare pairs whose connected patches changed", () => {
     const pair = { ...field, pair_components: 2, pair_component_basis: "shared_triangles" };
     const before = currentMeasurementLevel("g1", "hash", [{ ...pair, pair_components: 1 }])!;

@@ -3,6 +3,7 @@
 import { Copy, Redo2, Trash2, Undo2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { cadLevels, defaultCadTarget, type CadCatalog } from "@/shared/domain/mesh/cadSelection";
 import { woodpileMetrics } from "@/shared/domain/geometry/woodpile";
 import { localRuleSummary, minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
 import type { SceneResource } from "@/kernel/api/apiTypes";
@@ -13,6 +14,7 @@ import {
 } from "@/shared/domain/mesh/localRules";
 import { Button } from "@/shared/ui/Button";
 
+import { CadRuleEditor } from "./CadRuleEditor";
 import { LocalRuleInputs } from "./LocalRuleInputs";
 import { MaterialPairPicker } from "./MaterialPairPicker";
 
@@ -34,6 +36,7 @@ function readConfig(text: string): { config: Record<string, unknown>; fields: un
  * editing session, and never overwrites newer JSON or a policy refresh. */
 export function LocalRuleEditor({
   objectId, objects, custom, configText, disabled, hmax, hmin, onChange, pending, onConsumed,
+  sceneRevision, catalogRef, savedFields, reportGeneration,
 }: {
   objectId: string;
   objects: NonNullable<SceneResource["objects"]>;
@@ -45,6 +48,10 @@ export function LocalRuleEditor({
   onChange: (text: string, custom: boolean) => void;
   pending: LocalMeshEdit | null;
   onConsumed: () => void;
+  sceneRevision: number | null;
+  catalogRef: { current: CadCatalog | null | undefined };
+  savedFields: unknown;
+  reportGeneration?: string | null;
 }) {
   const { bus } = useKernel();
   const parsed = useMemo(() => readConfig(configText), [configText]);
@@ -58,13 +65,14 @@ export function LocalRuleEditor({
   const convertible = parsed?.fields.filter((field) => manualBoxGeometry(field) !== null).length ?? 0;
   const woodpile = ownerWoodpile(objects.find((obj) => obj.id === objectId));
   const sizeError = !invalid && custom ? minimumSizeConflict(rules, hmin, woodpile) : null;
-  const summary = active?.enabled && !invalid && custom ? localRuleSummary(active, rules, woodpile) : null;
-  const preview = active?.enabled && !invalid && custom && !disabled ? active : null;
+  const editingCad = active?.target.kind === "cad";
+  const summary = active?.enabled && !editingCad && !invalid && custom ? localRuleSummary(active, rules, woodpile) : null;
+  const preview = active?.enabled && !editingCad && !invalid && custom && !disabled ? active : null;
 
   useEffect(() => {
-    bus.emit("mesh:local-rule-preview", { objectId, rule: preview, editing: !disabled,
+    bus.emit("mesh:local-rule-preview", { objectId, rule: preview, editing: !disabled && !editingCad,
       rules: !disabled && !invalid && custom ? rules : [], background: hmax });
-  }, [bus, custom, disabled, hmax, invalid, objectId, preview, rules]);
+  }, [bus, custom, disabled, editingCad, hmax, invalid, objectId, preview, rules]);
   useEffect(() => () => {
     bus.emit("mesh:local-rule-preview", { objectId, rule: null, editing: false });
   }, [bus, objectId]);
@@ -113,7 +121,14 @@ export function LocalRuleEditor({
   useEffect(() => {
     if (!pending || disabled || consumed.current === pending) return;
     consumed.current = pending;
-    edit(pending);
+    if (pending.openCad) {
+      const existing = rules.find(r => r.target.kind === "cad" && r.target.level === "edge");
+      const size = Math.max(hmin ?? 0, hmax && hmax > 0 ? hmax / 2 : 2e-9);
+      edit(existing ? { ruleId: existing.id } : {
+        target: { ...defaultCadTarget(size), hmin: Math.max(hmin ?? 0, size / 2) },
+        patch: { name: "CAD edges", hmax: size },
+      });
+    } else edit(pending);
     onConsumed();
   });
 
@@ -203,6 +218,16 @@ export function LocalRuleEditor({
         </div>}
       {active && <LocalRuleInputs key={active.id} rule={active} objectId={objectId} objects={objects}
         patch={(patch) => edit({ ruleId: active.id, patch })} />}
+      {active && editingCad && (!active.target.level || !Object.hasOwn(cadLevels, active.target.level)
+        ? <Button size="sm" type="button" onClick={() => edit({ ruleId: active.id, target: defaultCadTarget(active.hmax) })}>Reset invalid CAD selector</Button>
+        : <CadRuleEditor
+        rule={active} objectId={objectId} sceneRevision={sceneRevision} catalogRef={catalogRef}
+        ownerName={objects.find(o => o.id === objectId)?.name ?? objectId}
+        background={hmax} active={!disabled}
+        saved={readLocalMeshRules(savedFields).find(r => r.id === active.id)}
+        generation={reportGeneration}
+        patch={(target) => edit({ ruleId: active.id, target })}
+      />)}
     </fieldset>
   );
 }

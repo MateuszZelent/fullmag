@@ -883,6 +883,10 @@ export const MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates",
 );
 
+export const MESHING_CAD_ENTITIES_PATH = openApiV2Path(
+  "/v2/sessions/current/meshing/cad-entities.bin",
+);
+
 export const MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields",
 );

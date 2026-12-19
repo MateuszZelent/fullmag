@@ -146,10 +146,10 @@ export function LocalRuleInputs({ rule, objectId, objects, patch }: {
             target: defaultLocalMeshTarget(kind as LocalMeshTarget["kind"], rule.hmax),
             exclude: undefined, overrides: undefined,
           })} />
-        <ChoiceField label="Coordinates" options={[["world","World"],["object","Object"]]} value={rule.frame}
-          onChange={(value) => patch({ frame: value as LocalMeshRule["frame"] })} />
+        {t.kind !== "cad" && <ChoiceField label="Coordinates" options={[["world","World"],["object","Object"]]} value={rule.frame}
+          onChange={(value) => patch({ frame: value as LocalMeshRule["frame"] })} />}
         <Scalar label="Max size" value={rule.hmax} update={(v) => patch({ hmax: v })} />
-        <Scalar label="Transition" value={rule.transition} update={(v) => patch({ transition: v })} />
+        {!(t.kind === "cad" && t.level === "domain") && <Scalar label="Transition" value={rule.transition} update={(v) => patch({ transition: v })} />}
       </div>
       {t.kind === "pair" && <>
         {t.shared_only && <ChoiceField label="First object" value={t.first_id}

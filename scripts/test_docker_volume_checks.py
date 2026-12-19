@@ -744,6 +744,9 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        for test in ("src/kernel/api/codecs/cadEntitiesCodec.test.ts", "src/shared/domain/mesh/cadSelection.test.ts"):
+            self.assertIn(test, commands["vitest"])
+            self.assertIn(test.replace(".test.ts", ".ts"), commands["eslint"])
         self.assertIn("src/modules/viewport-3d/viewport3dInvalidation.test.ts", commands["vitest"])
         doctor = commands["react-doctor"]
         self.assertNotIn(".", doctor)
@@ -754,10 +757,18 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
         api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
+        self.assertIn("cad_entities", api)
+        self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
+        for package, test in (("fullmag-session", "cancelled_preparation"),
+                              ("fullmag-runtime-control", "preparation_prelaunch"),
+                              ("fullmag-api-accepted-fem-preparation-scheduler", "preparation_prelaunch")):
+            self.assertTrue(any(package in cmd and test in cmd for cmd in rust))
+        self.assertTrue(any("fullmag-ir" in cmd and "--lib" in cmd and "cad_entities" in cmd for cmd in rust))
         self.assertEqual(api[1:5], ('-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE'))
         python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
         self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
-        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py', 'test_stl_inspection.py'):
+        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py',
+                       'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))
         for device in ('cpu', 'gpu'):
             measure, = authoring.WOODPILE_COMMANDS['woodpile-convergence-' + device]

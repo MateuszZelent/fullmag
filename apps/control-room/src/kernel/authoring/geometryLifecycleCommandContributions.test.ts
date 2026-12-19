@@ -285,6 +285,24 @@ describe("geometry lifecycle command contributions", () => {
     expect(resources.getRevision(MODEL_READINESS_PATH)).toBeNull();
   });
 
+  it("opens Mesh Edge for an editable owner even without a current selection", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const context: CommandContext = {
+      selection, source: "test",
+      resourceData: { ...sessionStatus("fem"), [MODEL_SCENE_PATH]: {
+        objects: [{id:"air", role:"airbox"}, {id:"box", role:"magnet", name:"Body"}],
+      } },
+    };
+    expect(registry.isEnabled("mesh.edge", { ...context, resourceData: sessionStatus("fdm") })).toBe(false);
+    await registry.execute("mesh.edge", context);
+    expect(selection.get()).toMatchObject({ kind: "object.mesh", objectId: "box",
+      ref: { initialMeshTab: "refinement", cadRequest: expect.any(String) } });
+    const first = selection.get().ref;
+    await registry.execute("mesh.edge", context);
+    expect(selection.get().ref).not.toEqual(first);
+  });
+
   it("submits selected-object mesh builds through the command registry", async () => {
     const registry = registryWithLifecycleCommands();
     const bus = new EventBus<KernelEventMap>();

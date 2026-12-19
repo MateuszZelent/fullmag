@@ -187,6 +187,7 @@ selector on the new geometry.
 | `point`, `ball` | `center` and `radius`. An omitted point radius uses the target size. |
 | `cylinder` | `center`, nonzero `axis`, `radius` and full `height`. |
 | `surface` | Disk at `center` with normal `axis`, `radius` and optional `thickness`. |
+| `cad` | Post-Boolean geometric entities, including the spatial intersection of two rod surfaces. |
 | `edge` | Segment from `center` to `end` with a positive neighbourhood `radius`. |
 | `object`, `region` | The owner or one of its enabled box, sphere or cylinder regions by `region_id`. |
 | `pair` | `other_id` selects the second object. Add `center`, `radius` and `thickness` for one contact or gap. |
@@ -206,6 +207,55 @@ current assignments to editable pairs. The optional `exclude` argument here
 contains object IDs. For local materials reuse the assigned instances.
 Catalog entries match by family and version. Nonadjacent pairs are reported
 as skipped. Recreate the selection when material membership changes.
+
+### Select the actual CAD intersection after Union
+
+Use a CAD target to resolve the intersection of rod surfaces. To select
+all such curves, replace the central rule in the first example with
+the following call. The same object owns the rule even when the query
+covers more than one object.
+
+```python
+# %% Add after defining body and nm in the first example
+body.mesh.local_rule(
+    id="joints", name="Intersection edges", hmax=1.5*nm, transition=12*nm,
+    target={"kind": "cad", "level": "edge", "mode": "intersection",
+            "include": [], "exclude": [], "scope": "both",
+            "angle_deg": 45., "hmin": .25*nm, "thickness": 4*nm, "growth": 1.6},
+)
+```
+
+For manual selection, call `fm.mesh_diagnostics.cad_catalog(model,
+geometry_object_ids={model.geometry_name: "stack"})` with Gmsh installed.
+For several bodies pass each geometry, in world coordinates, as a positional
+argument. Map each geometry name to its object ID. Supply
+`geometry_material_ids` keyed by those IDs, the same `object_regions`
+and `declared_universe` as the study when applicable. This operation
+uses OCC and a display triangulation. It does not start a solver.
+
+Inspect the returned `entities` list. Each record includes `id`,
+`level`, `object_ids`, SI `points`, `angle_deg`, `seam`, `ambiguous`,
+`intersection` and `material`. Choose records at the desired level.
+Set `mode="manual"` and copy their IDs into `target["include"]`.
+A saved project or exported script needs only the target. Avoid
+copying entity numbers from a Gmsh session. Recompute the catalog after
+a geometry edit. A crossing may contain several separate arcs.
+
+| Setting | Meaning |
+|---|---|
+| `level` | `edge`, `vertex`, `boundary` or `domain`. The latter sizes the material volume without a ramp outside it. |
+| `mode` | `all` for the whole model, `object` for the owner, `manual` for explicit IDs or `material` for interfaces. Edges also accept `intersection` and `sharp`. |
+| `include`, `exclude` | Add to the filter, then subtract exceptions. Use distinct IDs in each list and no ID in both. These lists belong inside the CAD target. |
+| `angle_deg` | Minimum change of normal for sharp edges, from 0 to 180 degrees. |
+| `scope` | `material`, `air` or `both`. Air-only sizing requires adjacent air. |
+| `hmin`, `thickness` | Positive minimum size and width of the core in metres. The minimum cannot exceed `hmax`. Conflicting limits can block a build even if the overlap cannot be determined in advance. |
+| `growth` | Factor above one. The transition extends to at least the positive difference between background and maximum size divided by the factor minus one. |
+
+For a 12 nm background, 1.5 nm maximum and growth of 1.6, the effective
+transition is at least 17.5 nm. It starts at the edge of the 4 nm core.
+The measured element lengths can differ from target sizes. Inspect the
+realized hit records for each incident side and compare measurements only
+at the same thickness, scope and geometry.
 
 (python-api-local-rules-problem-ir)=
 ## ProblemIR and captured intent
@@ -361,6 +411,9 @@ solution between meshes.
 | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_quality` | Propose a quality refinement |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_magnetization_angle` | Scan a nodal field |
+| `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `cad_catalog` | Inspect stable CAD identities |
+| `packages/fullmag-py/src/fullmag/meshing/_cad_fields.py` | `apply_cad_fields` | Install scoped CAD size fields |
+| `packages/fullmag-py/src/fullmag/meshing/_cad_fields.py` | `measure_cad_hits` | Sample cells in incident volumes |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Measure the realized selections |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `compare_resolutions` | Compare two or more levels |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `inspect_stl` | Inspect an imported surface before repair |

@@ -3138,7 +3138,7 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
             or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
         raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
-    if (payload.get("themes") != {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light"}
+    if (payload.get("themes") != {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light", "edges": "light"}
             or payload.get("retained_after_invalid_input") is not True):
         raise BuildControlError("Woodpile theme or invalid draft recovery evidence is incomplete")
     project = payload.get("project")
@@ -3150,8 +3150,25 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or any(not isinstance(project.get(k), str) or not SHA256_RE.fullmatch(project[k])
                    for k in ("archive_sha256", "source_hash"))):
         raise BuildControlError("Woodpile portable project round trip is incomplete")
+    cad = payload.get("cad")
+    if (not isinstance(cad, dict) or cad.get("method") != "canvas-pointer"
+            or any(type(cad.get(k)) is not int or cad[k] <= 0 for k in ("all", "intersections", "zones", "count"))
+            or not 9 <= cad["intersections"] <= cad["all"]
+            or any(not isinstance(cad.get(k), str) or not cad[k].strip() for k in ("selected", "excluded"))
+            or cad["selected"] == cad["excluded"] or cad.get("reopened") is not True
+            or not isinstance(cad.get("archive_sha256"), str) or not SHA256_RE.fullmatch(cad["archive_sha256"])
+            or cad["archive_sha256"] == project["archive_sha256"]
+            or type(cad.get("generation")) is not type(generation) or not cad["generation"]
+            or cad["generation"] == generation
+            or any(type(cad.get(k)) not in (int, float) or not math.isfinite(cad[k]) or cad[k] <= 0
+                   for k in ("thickness_m", "median_m"))
+            or not math.isclose(cad["thickness_m"], 4e-9, rel_tol=1e-10)
+            or not isinstance(cad.get("canvas"), dict) or cad["canvas"].get("visible") is not True
+            or cad["canvas"].get("context_lost") is not False
+            or any(type(cad["canvas"].get(k)) is not int or cad["canvas"][k] <= 0 for k in ("width", "height"))):
+        raise BuildControlError("Woodpile CAD selection, zone, realized hit or project restore is incomplete")
     images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
-    stages = {"before", "draft", "comparison", "reopened"}
+    stages = {"before", "draft", "comparison", "reopened", "edges"}
     if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):
         raise BuildControlError("Woodpile screenshots are incomplete")
     for stage in stages:

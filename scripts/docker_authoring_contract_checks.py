@@ -182,7 +182,8 @@ def _woodpile_commands():
     discover = (*python, '-m', 'unittest', 'discover', '-v', '-s')
     tests = tuple(
         (*discover, 'packages/fullmag-py/tests', '-p', module)
-        for module in ('test_woodpile_geometry.py', 'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
+        for module in ('test_cad_entities.py', 'test_cad_measurements.py',
+                       'test_woodpile_geometry.py', 'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
                        'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
@@ -196,6 +197,15 @@ def _woodpile_commands():
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py')),
         'woodpile-rust-contracts': (
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
+             'cancelled_preparation', 'cancellation_intent_fences_preparation'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runtime-control', '--lib', '--', '--test-threads=1', 'preparation_prelaunch'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparation-scheduler', '--',
+             '--test-threads=1', 'preparation_prelaunch', 'only_a_matching_expired_sample'),
+            (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', 'cad_entities'),
             (*cargo, 'fullmag-ir', '--test', 'woodpile_geometry', '--', '--test-threads=1', 'woodpile'),
             (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
             (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
@@ -205,7 +215,7 @@ def _woodpile_commands():
             # Do not let them discover the live service's socket or session profile.
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
-             'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
+             'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
              'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
         ),

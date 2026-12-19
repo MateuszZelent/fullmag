@@ -45,6 +45,7 @@ async function get(path, session = result.session) {
     timeout: Math.min(15_000, budget()),
   });
   assert(response.ok(), path + " HTTP " + response.status());
+  if (response.status() === 204 && path === domain + "/manifest") return {};
   return response.json();
 }
 
@@ -108,9 +109,9 @@ async function canvas() {
 
 async function capture(stage) {
   result.themes[stage] = await page.evaluate(() => document.documentElement.dataset.theme);
-  assert.equal(result.themes[stage], stage === "reopened" ? "light" : "dark");
-  const jpg = await page.screenshot({ type: "jpeg", quality: 62, animations: "disabled", timeout: budget() });
-  assert(jpg.length < 350_000);
+  assert.equal(result.themes[stage], ["reopened", "edges"].includes(stage) ? "light" : "dark");
+  const jpg = await page.screenshot({ type: "jpeg", quality: 56, animations: "disabled", timeout: budget() });
+  assert(jpg.length < 290_000);
   result.images_sha256[stage] = sha(jpg);
   result.images_jpeg[stage] = jpg.toString("base64");
 }
@@ -156,8 +157,23 @@ async function run() {
   const local = async () => ((await get(policy)).config?.size_fields ?? [])
     .filter(f => f.kind === "LocalRule").map(f => f.params);
   assert.equal((await local()).length, 0, "Restart the dedicated fixture before repeating QA.");
-  const baseline = await get(domain + "/manifest");
-  assert(baseline.generation_id);
+  phase = "build initial mesh for waiting study";
+  let baseline = await get(domain + "/manifest");
+  if (!baseline.generation_id) {
+    const initial = await openMesh();
+    await initial.getByText("Policy & Strategy", { exact: true }).first().click();
+    await initial.getByRole("button", { name: "Build Domain from Selection", exact: true }).click();
+    const footer = page.locator(".fm-mesh-build-confirm__footer");
+    await footer.getByRole("button", { name: "Accept & Build", exact: true }).click();
+    while (budget() > 2_000 && !baseline.generation_id) {
+      await sleep(1500);
+      baseline = await get(domain + "/manifest");
+      if (await footer.getByRole("button", { name: "Close", exact: true }).isVisible()) break;
+    }
+    if (await footer.isVisible()) await footer.getByRole("button", { name: "Close", exact: true }).click();
+    baseline = await get(domain + "/manifest");
+  }
+  assert(baseline.generation_id, "The initial mesh was not published.");
   phase = "airbox";
   await page.locator('[data-node-id="model:airbox"]').click();
   const air = await page.locator('[data-inspector-owner="airbox-overview"]').elementHandle();
@@ -364,6 +380,122 @@ async function run() {
   assert.deepEqual(result.session_after, result.session);
   result.canvas_after = await canvas();
   await capture("reopened");
+  phase = "Mesh Edge catalog";
+  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
+  const edgeCommand = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
+  await edgeCommand.click();
+  const cad = fields.locator('[data-slot="cad-selection"]');
+  const readCad = () => page.evaluate(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.());
+  const ready = async count => {
+    await page.waitForFunction(count => {
+      const current = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
+      return current?.level === "edge" && current.points.length >= 2 &&
+        current.selected.length === count && (count === 0 || current.zones > 0);
+    }, count, { timeout: Math.min(60_000, budget()) });
+    return readCad();
+  };
+  const pick = async (item, expected) => {
+    const beforeHover = (await readCad()).selected;
+    await page.mouse.move(item.x, item.y);
+    await page.waitForFunction(id => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.().hovered === id,
+      item.id, { timeout: Math.min(20_000, budget()) });
+    assert.deepEqual((await readCad()).selected, beforeHover);
+    await page.mouse.click(item.x, item.y);
+    const state = await ready(expected.length);
+    assert.deepEqual([...state.selected].sort(), [...expected].sort());
+  };
+  const choose = async (label, name) => {
+    await cad.getByRole("combobox", { name: label, exact: true }).click();
+    await page.getByRole("option", { name, exact: true }).click();
+  };
+  await cad.getByText(/^0 selected · [1-9]\d* available$/).waitFor({ timeout: Math.min(90_000, budget()) });
+  const start = await ready(0);
+  assert.equal(start.revision, (await get(root + "/model/scene")).revision);
+  phase = "Mesh Edge intersection preview";
+  await choose("Selection mode", "All Edges");
+  await cad.getByText(/^[1-9]\d* selected · /).waitFor();
+  await page.waitForFunction(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.().mode === "all");
+  const all = (await readCad()).selected.length;
+  await choose("Selection mode", "Intersection Edges");
+  await page.waitForFunction(n => {
+    const state = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
+    return state?.mode === "intersection" && state.selected.length >= 9 && state.selected.length <= n && state.zones > 0;
+  }, all);
+  const intersections = await readCad();
+  await button(cad, "Clear selection").click();
+  phase = "Mesh Edge canvas multiselect";
+  const { points } = await ready(0);
+  const first = points.find(p => intersections.selected.includes(p.id));
+  assert(first, "no pickable intersection on the canvas");
+  const second = points.find(p => p.id !== first.id);
+  assert(first && second);
+  await pick(first, [first.id]);
+  await pick(second, [first.id, second.id]);
+  await button(cad, "Exclude from selection").click();
+  await pick(second, [first.id]);
+  await cad.getByText(/^1 added · 1 excluded/).waitFor();
+  for (const [label, value] of [["Min size", ".25"], ["Max size", "1.5"], ["Thickness", "4"],
+                                ["Transition", "12"], ["Growth", "1.6"]]) {
+    const input = fields.getByLabel(label + (label === "Growth" ? "" : " (nm)"), { exact: true });
+    await input.fill(value);
+    await input.press("Tab");
+    assert.equal(Number(await input.inputValue()), Number(value));
+  }
+  const preview = await ready(1);
+  assert(preview.zones > 0 && Math.abs(preview.thickness - 4e-9) < 1e-18);
+  assert.deepEqual(await local(), saved);
+  await cad.scrollIntoViewIfNeeded();
+  await capture("edges");
+  phase = "Mesh Edge apply";
+  const [accepted] = await Promise.all([page.waitForResponse(put, { timeout: Math.min(90_000, budget()) }), apply.click()]);
+  assert(accepted.ok(), "Edge policy HTTP " + accepted.status());
+  const both = await local();
+  assert.equal(both.length, 2);
+  assert.deepEqual(both.find(rule => rule.id === saved[0].id), saved[0]);
+  const edge = both.find(rule => rule.target.kind === "cad");
+  assert(edge && edge.target.level === "edge" && edge.target.mode === "manual");
+  assert.deepEqual(edge.target.include, [first.id]);
+  assert.deepEqual(edge.target.exclude, [second.id]);
+  assert.equal(edge.target.growth, 1.6);
+  assert.equal(edge.target.scope, "both");
+  assert(Math.abs(edge.hmax - 1.5e-9) < 1e-18 && Math.abs(edge.target.thickness - 4e-9) < 1e-18);
+  phase = "Mesh Edge build";
+  await tab("Policy & Strategy");
+  await build.click();
+  await button(dialog, "Accept & Build").click();
+  let next;
+  while (budget() > 2_000) {
+    await sleep(1500);
+    const manifest = await get(domain + "/manifest");
+    if (manifest.generation_id && manifest.generation_id !== current.generation_id) {
+      next = manifest;
+      break;
+    }
+  }
+  assert(next && digest(next) !== digest(current));
+  const edgeReport = await get(domain + "/realized-size-fields");
+  assert.equal(edgeReport.mesh_generation_id, next.generation_id);
+  const applied = edgeReport.realized_size_fields.fields.filter(r => r.rule_id === edge.id && r.status === "applied");
+  assert.deepEqual(applied.map(r => r.hit_id), [first.id]);
+  assert(applied[0].measurement?.count > 0 && applied[0].measurement.median_m > 0);
+  phase = "Mesh Edge project reopen";
+  const withEdges = await reopenProject(both);
+  assert(withEdges.reopened);
+  if (await dialog.isVisible()) await button(dialog, "Close").click();
+  await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
+  await openMesh();
+  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
+  await edgeCommand.click();
+  phase = "Mesh Edge session reload";
+  const restored = await ready(1);
+  assert.deepEqual(restored.selected, [first.id]);
+  assert.deepEqual(await fixture(), result.session);
+  assert.equal((await get(domain + "/manifest")).generation_id, next.generation_id);
+  assert.deepEqual(await local(), both);
+  result.cad = { all, intersections: intersections.selected.length, selected: first.id, excluded: second.id,
+    method: "canvas-pointer", count: applied[0].measurement.count, median_m: applied[0].measurement.median_m,
+    thickness_m: preview.thickness, zones: preview.zones, generation: next.generation_id,
+    archive_sha256: withEdges.archive_sha256, reopened: true, canvas: await canvas() };
 }
 
 try {

@@ -1,3 +1,4 @@
+import { defaultCadTarget, validateCadTarget, type CadTarget } from "./cadSelection";
 import { readWoodpileParams, woodpileMetrics, type WoodpileParams } from "../geometry/woodpile";
 
 /** The persisted value is {kind: "LocalRule", params: LocalMeshRule}.
@@ -6,12 +7,12 @@ import { readWoodpileParams, woodpileMetrics, type WoodpileParams } from "../geo
  */
 export type MeshVector = [number, number, number];
 export const localMeshTargetNames = {
-  box: "Box", ball: "Sphere", cylinder: "Cylinder", point: "Point", edge: "Edge",
+  cad: "CAD selection", box: "Box", ball: "Sphere", cylinder: "Cylinder", point: "Point", edge: "Edge",
   surface: "Surface patch", object: "Object", region: "Region", pair: "Object pair",
   crossing: "Crossing", layers: "Layer pairs", caps: "End caps", wall: "Shell wall",
 } as const;
 
-export type LocalMeshTarget = {
+export type LocalMeshTarget = Partial<Omit<CadTarget, "kind">> & {
   kind: keyof typeof localMeshTargetNames;
   center?: MeshVector;
   size?: MeshVector;
@@ -54,6 +55,7 @@ export type LocalMeshRule = {
 };
 
 export type LocalMeshEdit = {
+  openCad?: boolean;
   ruleId?: string;
   target?: LocalMeshTarget;
   patch?: Partial<LocalMeshRule>;
@@ -210,6 +212,13 @@ export function validateLocalMeshFields(
     if (!positive(r.hmax) || !Number.isFinite(r.transition) || r.transition < 0) {
       return r.name + " requires a positive size and a nonnegative transition distance.";
     }
+    if (r.target.kind === "cad") {
+      const problem = validateCadTarget(r.target as Partial<CadTarget>, r.hmax);
+      if (problem) return r.name + " · " + problem;
+      if (r.exclude?.length || (r.overrides && Object.keys(r.overrides).length)) {
+        return "CAD exceptions belong to the target, not the Woodpile crossing list.";
+      }
+    }
     const error = validateTarget(r.target, ownerId);
     if (error) return r.name + " · " + error;
     if (r.enabled && objects && ownerId) {
@@ -256,6 +265,7 @@ export function defaultLocalMeshTarget(kind: LocalMeshTarget["kind"], h: number)
   const center: MeshVector = [0, 0, 0];
   const axis: MeshVector = [0, 0, 1];
   switch (kind) {
+    case "cad": return defaultCadTarget(h);
     case "box": return { kind, center, size: [8 * h, 8 * h, 8 * h] };
     case "ball": return { kind, center, radius: 4 * h };
     case "cylinder": return { kind, center, axis, radius: 4 * h, height: 8 * h };
