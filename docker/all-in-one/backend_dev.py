@@ -1046,15 +1046,25 @@ def _live_source_path(source_root: Path, relative: str) -> Path:
     return path
 
 
-def _publish_shadow_bytes(target: Path, data: bytes, mode: int, label: str) -> None:
-    _ensure_directory(target.parent, f"shadow source directory {target.parent}")
+def _publish_shadow_bytes(
+    target: Path,
+    data: bytes,
+    mode: int,
+    label: str,
+    *,
+    sync: bool = True,
+    ensure_parent: bool = True,
+) -> None:
+    if ensure_parent:
+        _ensure_directory(target.parent, f"shadow source directory {target.parent}")
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
         os.chmod(temporary, mode)
         os.replace(temporary, target)
     except OSError as error:
@@ -1063,8 +1073,17 @@ def _publish_shadow_bytes(target: Path, data: bytes, mode: int, label: str) -> N
         temporary.unlink(missing_ok=True)
 
 
-def _copy_live_regular_file(source: Path, target: Path, relative: str, entry: Mapping[str, Any]) -> None:
-    _ensure_directory(target.parent, f"shadow source directory {target.parent}")
+def _copy_live_regular_file(
+    source: Path,
+    target: Path,
+    relative: str,
+    entry: Mapping[str, Any],
+    *,
+    sync: bool = True,
+    ensure_parent: bool = True,
+) -> None:
+    if ensure_parent:
+        _ensure_directory(target.parent, f"shadow source directory {target.parent}")
     source_descriptor = _open_regular(source, f"live source {relative}", MAX_SOURCE_BYTES)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     temporary = Path(temporary_name)
@@ -1081,7 +1100,8 @@ def _copy_live_regular_file(source: Path, target: Path, relative: str, entry: Ma
                 digest.update(block)
                 output.write(block)
             output.flush()
-            os.fsync(output.fileno())
+            if sync:
+                os.fsync(output.fileno())
         after = os.fstat(source_descriptor)
         if total != entry["size"] or digest.hexdigest() != entry["sha256"] or _file_signature(before) != _file_signature(after):
             raise LiveSourceSyncChanged(f"live source changed while synchronizing: {relative}")
@@ -1163,10 +1183,20 @@ def _sync_live_source_tree(
         "workspace_inventory_sha256": new_digest,
     }, "backend workspace owner")
 
+    # Avoid thousands of sequential per-file fsync flushes on virtualized ext4
+    # volumes: OWNER_MARKER is already persisted as "preparing" above, so one
+    # batched os.sync() before flipping it to "ready" preserves crash safety.
+    defer_file_sync = hasattr(os, "sync")
+    ensured_target_dirs: set[Path] = set()
+    mutated = 0
+    copied_count = 0
+    last_progress = started
     sparse_object_ids: dict[str, str] = {}
     for relative, entry in expected.items():
         target = workspace.joinpath(*PurePosixPath(relative).parts)
-        _ensure_directory(target.parent, f"shadow source directory {target.parent}")
+        if target.parent not in ensured_target_dirs:
+            _ensure_directory(target.parent, f"shadow source directory {target.parent}")
+            ensured_target_dirs.add(target.parent)
         existing = existing_files.get(relative)
         if existing is not None:
             digest, metadata = _sha256_file(existing, f"shadow source {relative}", MAX_SOURCE_BYTES)
@@ -1181,7 +1211,20 @@ def _sync_live_source_tree(
                 _fail(f"live source is missing manifest file: {relative}")
             sparse_object_ids[relative] = object_id
         else:
-            _copy_live_regular_file(source, target, relative, entry)
+            _copy_live_regular_file(
+                source,
+                target,
+                relative,
+                entry,
+                sync=not defer_file_sync,
+                ensure_parent=False,
+            )
+            mutated += 1
+            copied_count += 1
+            now = time.monotonic()
+            if copied_count % 2000 == 0 or now - last_progress >= 15.0:
+                _log_phase("sync", "progress", files=copied_count)
+                last_progress = now
 
     sparse_blobs = _read_git_blobs(git_common_root, sparse_object_ids)
     for relative, object_id in sparse_object_ids.items():
@@ -1195,12 +1238,22 @@ def _sync_live_source_tree(
             content,
             0o555 if entry["mode"] == "100755" else 0o444,
             f"sparse source {relative}",
+            sync=not defer_file_sync,
+            ensure_parent=False,
         )
+        mutated += 1
 
     stale_files = {relative: path for relative, path in existing_files.items() if relative not in expected}
     stale_directories = {relative for relative in existing_directories if relative not in expected_directories}
+    if stale_files or stale_directories:
+        mutated += len(stale_files) + len(stale_directories)
     _remove_workspace_relative_entries(workspace, stale_files, stale_directories)
     _make_shadow_source_read_only(workspace, expected)
+    if mutated > 0 and defer_file_sync:
+        try:
+            os.sync()
+        except OSError as error:
+            _fail(f"cannot flush synchronized live source tree: {error}")
     _write_json(marker_path, {
         "schema": "fullmag.direct-compose.backend-workspace.v1",
         "state": "ready",

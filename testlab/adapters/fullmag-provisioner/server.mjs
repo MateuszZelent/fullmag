@@ -23,7 +23,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
 import { RefcountedNetworkRegistry } from "./network-attachments.mjs";
-import { SlotPoolManager, defaultExecCommand } from "./slot-pool.mjs";
+import {
+  SlotPoolManager,
+  defaultExecCommand,
+  sanitizeBuildLogLine,
+  startSlotContainerLogTailer,
+} from "./slot-pool.mjs";
 
 export { parseNvidiaSmiGpuList };
 
@@ -1621,19 +1626,30 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
   const isExecSolver = mode === "exec_solver";
   const defaultStage = isExecSolver ? "execution" : "checkout_build";
+  const MAX_QUEUED_LOGS = 5_000;
   const logQueue = [];
   const pushLog = (line, stream = "build", stageKey = defaultStage) => {
+    if (logQueue.length >= MAX_QUEUED_LOGS) {
+      logQueue.shift();
+    }
     logQueue.push({ stage_key: stageKey, stream, line, created_at: new Date().toISOString() });
   };
-  const flushLogs = async () => {
-    if (logQueue.length === 0) return;
-    const batch = logQueue.splice(0, 200);
-    await ctx
-      .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
-      .catch(() => {});
+  let flushChain = Promise.resolve();
+  const flushLogs = (drainAll = true) => {
+    const run = async () => {
+      do {
+        if (logQueue.length === 0) break;
+        const batch = logQueue.splice(0, 200);
+        await ctx
+          .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/logs`, { lines: batch })
+          .catch(() => {});
+      } while (drainAll && logQueue.length > 0);
+    };
+    flushChain = flushChain.then(run, run);
+    return flushChain;
   };
   const flushTimer = setInterval(() => {
-    void flushLogs();
+    void flushLogs(false);
   }, 250);
   flushTimer.unref?.();
 
@@ -1986,6 +2002,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         `[PROVISIONER] Przydzielanie izolowanego slotu z puli valid-slot-1..${ctx.slotPool.maxSlots} @ ${targetCommit.slice(0, 12)} (needs_ui=${needsFrontend})...`,
         "build",
       );
+      await flushLogs(true);
       const lease = await ctx.slotPool.acquireSlot({
         attemptId: attemptKey,
         recorderSessionId: payload.recorder_session_id ?? null,
@@ -1993,6 +2010,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         needsUi: needsFrontend,
         gpuAccess,
         forceRebuild: mode === "rebuild",
+        onLog: (line, stream = "build") => pushLog(line, stream),
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
       const backendContainer = `${lease.composeProject}-backend-1`;
@@ -2043,7 +2061,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
               source_snapshot_sha256: createHash("sha256").update(`clean:${targetCommit}`, "utf8").digest("hex"),
             };
 
-        await flushLogs();
+        await flushLogs(true);
         const result = {
           slot_id: lease.slotId,
           checkout_id: lease.slotId,
@@ -2183,40 +2201,57 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         gpuAccess,
       ];
       pushLog(`[PROVISIONER] Uruchamianie autoryzowanego launchera Fullmag: python3 ${args.join(" ")}`, "build");
-      await flushLogs();
+      await flushLogs(true);
 
-      const exitCode = await new Promise((resolve) => {
-        const child = spawn("python3", args, {
-          cwd: ctx.repoDir,
-          env: { ...process.env, PYTHONUNBUFFERED: "1" },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let outBuf = "";
-        let errBuf = "";
-        const pump = (text, stream) => {
-          const parts = text.split(/\r?\n/);
-          const rem = parts.pop() ?? "";
-          for (const line of parts) {
-            if (line.length > 0) pushLog(line, stream);
-          }
-          return rem;
-        };
-        child.stdout.on("data", (chunk) => {
-          outBuf = pump(outBuf + chunk.toString("utf8"), "build");
-        });
-        child.stderr.on("data", (chunk) => {
-          errBuf = pump(errBuf + chunk.toString("utf8"), "stderr");
-        });
-        child.on("close", (code) => {
-          if (outBuf.trim()) pushLog(outBuf, "build");
-          if (errBuf.trim()) pushLog(errBuf, "stderr");
-          resolve(code ?? 1);
-        });
-        child.on("error", (err) => {
-          pushLog(`Spawn error: ${err.message}`, "stderr");
-          resolve(1);
-        });
+      const containerTailer = startSlotContainerLogTailer({
+        composeProject: target.compose_project,
+        needsUi: needsFrontend,
+        sinceIso: new Date().toISOString(),
+        onLog: (line, stream = "build") => pushLog(line, stream),
       });
+      let exitCode;
+      try {
+        exitCode = await new Promise((resolve) => {
+          const child = spawn("python3", args, {
+            cwd: ctx.repoDir,
+            env: { ...process.env, PYTHONUNBUFFERED: "1" },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let outBuf = "";
+          let errBuf = "";
+          const pump = (text, stream) => {
+            const parts = text.split(/\r?\n/);
+            const rem = parts.pop() ?? "";
+            for (const line of parts) {
+              const clean = sanitizeBuildLogLine(line);
+              if (clean.length > 0) {
+                containerTailer.markActivity();
+                pushLog(clean, stream);
+              }
+            }
+            return rem;
+          };
+          child.stdout.on("data", (chunk) => {
+            outBuf = pump(outBuf + chunk.toString("utf8"), "build");
+          });
+          child.stderr.on("data", (chunk) => {
+            errBuf = pump(errBuf + chunk.toString("utf8"), "stderr");
+          });
+          child.on("close", (code) => {
+            const cleanOut = sanitizeBuildLogLine(outBuf);
+            const cleanErr = sanitizeBuildLogLine(errBuf);
+            if (cleanOut) pushLog(cleanOut, "build");
+            if (cleanErr) pushLog(cleanErr, "stderr");
+            resolve(code ?? 1);
+          });
+          child.on("error", (err) => {
+            pushLog(`Spawn error: ${err.message}`, "stderr");
+            resolve(1);
+          });
+        });
+      } finally {
+        containerTailer.stop();
+      }
 
       if (exitCode !== 0) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
@@ -2273,7 +2308,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
       `[PROVISIONER] Środowisko Fullmag gotowe → ${targetUrl} (API: ${backendApiUrl}, host: http://127.0.0.1:${frontendPort ?? "—"})`,
       "system",
     );
-    await flushLogs();
+    await flushLogs(true);
 
     const result = {
       checkout_id: target.checkout_id,
@@ -2310,7 +2345,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
     if (code === "SOLVER_RESULT_UNCONFIRMED" ||
         code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
-    await flushLogs();
+    await flushLogs(true);
     await ctx
       .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
         claimed_by: claimedBy,

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import copy
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -235,6 +237,104 @@ class LiveShadowSourceTests(unittest.TestCase):
             with self.assertRaises(backend.BackendBuildError):
                 backend._remove_generated_build_output(workspace)
             self.assertEqual((generated / "foreign-output").read_bytes(), b"keep")
+
+    def test_sync_batches_durability_into_one_os_sync_before_ready_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "src").mkdir(parents=True)
+            files = {f"src/file_{i}.rs": f"content {i}\n".encode("ascii") for i in range(12)}
+            for rel, data in files.items():
+                (source / rel).write_bytes(data)
+            sparse_rel = "src/sparse.rs"
+            sparse_data = b"sparse-content\n"
+            files[sparse_rel] = sparse_data
+            workspace = backend._prepare_workspace(root / "build")
+            capsule = _capsule(files)
+            events: list[str] = []
+            orig_fsync = os.fsync
+            orig_write_json = backend._write_json
+
+            def record_fsync(fd: int) -> None:
+                events.append("fsync")
+                orig_fsync(fd)
+
+            def record_write_json(path: Path, payload: dict, label: str) -> None:
+                if path.name == backend.OWNER_MARKER:
+                    events.append(f"marker:{payload.get('state')}")
+                orig_write_json(path, payload, label)
+
+            def record_sync() -> None:
+                events.append("os.sync")
+
+            with (
+                mock.patch.object(backend.os, "fsync", side_effect=record_fsync),
+                mock.patch.object(backend.os, "sync", side_effect=record_sync, create=True),
+                mock.patch.object(backend, "_write_json", side_effect=record_write_json),
+                mock.patch.object(backend, "_read_git_blobs", return_value={sparse_rel: sparse_data}),
+            ):
+                backend._sync_live_source_tree(
+                    source,
+                    root / "git-common",
+                    workspace,
+                    capsule,
+                    {sparse_rel: "a" * 40},
+                    "f" * 64,
+                )
+
+            # Exactly two fsyncs (OWNER_MARKER "preparing" and "ready"), NOT 13 per-file fsyncs,
+            # and one batched os.sync() strictly before flipping the marker to "ready".
+            self.assertEqual(events.count("fsync"), 2)
+            self.assertEqual(events.count("os.sync"), 1)
+            self.assertLess(events.index("marker:preparing"), events.index("os.sync"))
+            self.assertLess(events.index("os.sync"), events.index("marker:ready"))
+
+            # A no-op delta sync with identical content does not trigger os.sync().
+            events.clear()
+            with (
+                mock.patch.object(backend.os, "fsync", side_effect=record_fsync),
+                mock.patch.object(backend.os, "sync", side_effect=record_sync, create=True),
+                mock.patch.object(backend, "_write_json", side_effect=record_write_json),
+            ):
+                backend._sync_live_source_tree(
+                    source, root / "git-common", workspace, capsule, {}, "f" * 64
+                )
+            self.assertEqual(events.count("os.sync"), 0)
+
+    def test_sync_os_sync_failure_keeps_marker_preparing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "src").mkdir(parents=True)
+            (source / "src/a.rs").write_bytes(b"hello\n")
+            workspace = backend._prepare_workspace(root / "build")
+            capsule = _capsule({"src/a.rs": b"hello\n"})
+            with mock.patch.object(
+                backend.os, "sync", side_effect=OSError("disk flush failed"), create=True
+            ):
+                with self.assertRaises(backend.BackendBuildError):
+                    backend._sync_live_source_tree(
+                        source, root / "git-common", workspace, capsule, {}, "1" * 64
+                    )
+            marker = json.loads((workspace / backend.OWNER_MARKER).read_text(encoding="utf-8"))
+            self.assertEqual(marker["state"], "preparing")
+
+    def test_standalone_shadow_copy_and_publish_fsync_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source" / "a.rs"
+            source.parent.mkdir(parents=True)
+            content = b"standalone\n"
+            source.write_bytes(content)
+            entry = {
+                "size": len(content),
+                "mode": "100644",
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+            with mock.patch.object(backend.os, "fsync", wraps=os.fsync) as fsync_spy:
+                backend._copy_live_regular_file(source, root / "shadow" / "a.rs", "a.rs", entry)
+                backend._publish_shadow_bytes(root / "shadow" / "b.rs", b"pub\n", 0o444, "b.rs")
+            self.assertEqual(fsync_spy.call_count, 2)
 
 
 if __name__ == "__main__":
