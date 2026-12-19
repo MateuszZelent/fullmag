@@ -147,6 +147,20 @@ fn retry_windows_folder_observation_with<T>(
     }
 }
 
+/// Only published process records participate in a catalog snapshot. An
+/// atomic rename may remove the UUID staging name between readdir and stat.
+fn is_published_process_record(entry: &fs::DirEntry, label: &str) -> Result<bool> {
+    let staging = is_atomic_write_staging_filename(&entry.file_name());
+    let kind = match entry.file_type() {
+        Err(error) if staging && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if kind.is_symlink() || !kind.is_file() {
+        anyhow::bail!("unsafe {label} entry `{}`", entry.path().display());
+    }
+    Ok(!staging)
+}
+
 fn read_present_directory(root: &Path, relative: &str, label: &str) -> Result<Option<PathBuf>> {
     let path = checked_path(root, relative)?;
     match fs::symlink_metadata(&path) {
@@ -2456,12 +2470,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe worker process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "worker process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -2622,12 +2632,8 @@ impl SessionStore {
         let mut launches = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process launch entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process launch")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let launch_id = file_name
@@ -2765,12 +2771,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -7951,6 +7953,48 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn cancelled_preparation_ignores_only_regular_atomic_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let store = SessionStore::open(&root).unwrap();
+        let run = "run-staging";
+        for kind in [
+            "preparation_process_launches",
+            "preparation_process_exit_receipts",
+            "worker_process_exit_receipts",
+        ] {
+            let folder = root.join("runs").join(run).join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let list = || match kind {
+                "preparation_process_launches" => {
+                    store.list_preparation_process_launches(run).map(|v| v.len())
+                }
+                "preparation_process_exit_receipts" => store
+                    .list_preparation_process_exit_receipts(run)
+                    .map(|v| v.len()),
+                _ => store.list_worker_process_exit_receipts(run).map(|v| v.len()),
+            };
+            let staging = folder.join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+            fs::write(&staging, b"{").unwrap();
+            assert_eq!(list().unwrap(), 0);
+            let malformed = folder.join(".unknown.part");
+            fs::rename(&staging, &malformed).unwrap();
+            assert!(list().is_err());
+            fs::rename(&malformed, folder.join("bad.json")).unwrap();
+            assert!(list().is_err());
+            fs::remove_file(folder.join("bad.json")).unwrap();
+            fs::create_dir(&staging).unwrap();
+            assert!(list().is_err());
+            #[cfg(unix)]
+            {
+                fs::remove_dir(&staging).unwrap();
+                std::os::unix::fs::symlink("missing", &staging).unwrap();
+                assert!(list().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn optional_reads_treat_a_file_removed_after_the_check_as_absent() {
         let removed = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
             .context("opening resource lease");
@@ -12202,6 +12246,16 @@ mod admission_tests {
             observed_at: now,
         };
         store.commit_preparation_process_exit_receipt(&exit).unwrap();
+        let staging = store.root()
+            .join("runs")
+            .join(run_id)
+            .join("preparation_process_exit_receipts")
+            .join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+        fs::write(&staging, b"{").unwrap();
+        let listed = store.list_preparation_process_exit_receipts(run_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].receipt_id, exit.receipt_id);
+        fs::remove_file(staging).unwrap();
         assert_eq!(
             store.finalize_preparation_process_exit(&exit).unwrap(),
             PreparationProcessFinalizationDisposition::Failed

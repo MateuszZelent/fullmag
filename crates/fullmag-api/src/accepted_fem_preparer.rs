@@ -93,7 +93,7 @@ pub(crate) fn prepare_accepted_fem_task(
         };
         let started = std::time::Instant::now();
         retry_preparation_launch_within(
-            std::time::Duration::from_secs(35),
+            preparation_launch_budget(std::env::var("FULLMAG_HOST_LEDGER_PROFILE").ok().as_deref()),
             || {
                 fullmag_session::host_resource_ledger::HostResourceLedger::open_for_current_application(
                     &binding.ledger_root,
@@ -662,6 +662,16 @@ fn retry_preparation_store_writer_busy<T>(operation: impl FnMut() -> Result<T>) 
     fullmag_runtime_control::retry_store_writer_busy(operation)
 }
 
+/// A private Docker DEV ledger may experience prolonged filesystem contention.
+/// Keep the runtime generation, permit and compute sample freshness checks intact.
+fn preparation_launch_budget(profile: Option<&str>) -> std::time::Duration {
+    let seconds = match profile {
+        Some("group-ledger-v1") => 180,
+        _ => 35,
+    };
+    std::time::Duration::from_secs(seconds)
+}
+
 /// Opening the ledger and validating the consumed permit share one deadline.
 /// Drop the ledger before waiting. Native preparation starts after this gate.
 fn retry_preparation_launch_within<L, T>(
@@ -730,6 +740,28 @@ fn produce_native_fem_evidence(
 mod tests {
     use super::*;
     use anyhow::Error;
+
+    #[test]
+    fn preparation_launch_extended_wait_is_limited_to_the_dev_group_ledger() {
+        use std::time::Duration;
+        for profile in [None, Some("host-ledger-v1"), Some("unknown")] {
+            assert_eq!(preparation_launch_budget(profile), Duration::from_secs(35));
+        }
+        let budget = preparation_launch_budget(Some("group-ledger-v1"));
+        assert_eq!(budget, Duration::from_secs(180));
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        retry_preparation_launch_within(
+            budget,
+            || Ok(()),
+            |()| {
+                elapsed.set(Duration::from_secs(40));
+                Ok(())
+            },
+            || elapsed.get(),
+            |_| panic!("a successful validation must not replay"),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn preparation_launch_wait_covers_ledger_open_before_validating_the_permit() {

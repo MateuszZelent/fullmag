@@ -199,7 +199,11 @@ def _woodpile_commands():
         'woodpile-rust-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
-             'cancelled_preparation', 'cancellation_intent_fences_preparation'),
+             'cancelled_preparation', 'cancellation_intent_fences_preparation',
+             'terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer', '--',
+             '--test-threads=1', 'preparation_launch_'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-runtime-control', '--lib', '--', '--test-threads=1', 'preparation_prelaunch'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',

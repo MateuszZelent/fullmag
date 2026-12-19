@@ -760,6 +760,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertIn("cad_entities", api)
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
+                              ("fullmag-session", "terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history"),
+                              ("fullmag-api-accepted-fem-preparer", "preparation_launch_"),
                               ("fullmag-runtime-control", "preparation_prelaunch"),
                               ("fullmag-api-accepted-fem-preparation-scheduler", "preparation_prelaunch")):
             self.assertTrue(any(package in cmd and test in cmd for cmd in rust))
