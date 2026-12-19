@@ -100,6 +100,17 @@ enum CandidateAdmission {
 #[derive(Default)]
 struct ActivePreparations(BTreeMap<String, ActivePreparation>);
 
+impl ActivePreparations {
+    // A reinserted Stop confirmation must wait for the next pass so that
+    // other finished resources get their turn before the next retry.
+    fn finished_ids(&self) -> Vec<String> {
+        self.iter()
+            .filter(|(_, pending)| pending.handle.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
 impl std::ops::Deref for ActivePreparations {
     type Target = BTreeMap<String, ActivePreparation>;
 
@@ -917,10 +928,7 @@ fn reap_finished(
             return Ok(());
         }
     }
-    while let Some(resource_id) = active
-        .iter()
-        .find_map(|(resource_id, active)| active.handle.is_finished().then(|| resource_id.clone()))
-    {
+    for resource_id in active.finished_ids() {
         let finished = active
             .remove(&resource_id)
             .context("finished preparation supervisor disappeared")?;
@@ -951,7 +959,7 @@ fn reap_finished(
                                     handle: PreparationHandle::ConfirmStop(error),
                                     ..finished
                                 });
-                                return Ok(());
+                                continue;
                             }
                             Err(check) => return Err(check).context("confirm preparation Stop before spawn"),
                         }
@@ -1628,15 +1636,13 @@ mod tests {
         drop(acquired);
     }
 
-    #[test]
-    fn deferred_recovery_retains_and_joins_an_owned_supervisor() {
+    fn owned_preparation_lease() -> fullmag_session::FmsPreparationResourceLease {
         use fullmag_session::{
             FmsPreparationResourceLease, FmsResourceBudget, FmsResourceLeaseState,
             FMS_PREPARATION_RESOURCE_LEASE_SCHEMA,
         };
-        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
         let now = chrono::Utc::now();
-        let lease = FmsPreparationResourceLease {
+        FmsPreparationResourceLease {
             schema_version: FMS_PREPARATION_RESOURCE_LEASE_SCHEMA.into(),
             resource_id: "owned-resource".into(),
             budget: FmsResourceBudget {
@@ -1646,7 +1652,38 @@ mod tests {
             preparation_attempt_id: "owned-attempt".into(), lease_token: "owned-token".into(),
             state: FmsResourceLeaseState::Active, acquired_at: now, heartbeat_at: now,
             heartbeat_sequence: 0, released_at: None, host_launch_binding: None,
-        };
+        }
+    }
+
+    #[test]
+    fn preparation_prelaunch_busy_stop_does_not_starve_other_finished_slots() {
+        let mut active = ActivePreparations::default();
+        for resource in ["first", "second"] {
+            let mut lease = owned_preparation_lease();
+            lease.resource_id = resource.into();
+            active.insert(resource.into(), ActivePreparation {
+                lease,
+                handle: super::PreparationHandle::ConfirmStop(anyhow::anyhow!("verify Stop")),
+                checkpoint_run_ids: None,
+                next_run_id: None,
+            });
+        }
+        let mut visited = Vec::new();
+        for id in active.finished_ids() {
+            let slot = active.remove(&id).unwrap();
+            if id == "first" {
+                active.insert(id.clone(), slot);
+            }
+            visited.push(id);
+        }
+        assert_eq!(visited, ["first", "second"]);
+        assert_eq!(active.finished_ids(), ["first"]);
+    }
+
+    #[test]
+    fn deferred_recovery_retains_and_joins_an_owned_supervisor() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+        let lease = owned_preparation_lease();
         let expected_lease = lease.clone();
         let (release, released) = mpsc::channel();
         let joined = Arc::new(AtomicBool::new(false));

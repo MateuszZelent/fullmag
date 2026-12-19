@@ -54,9 +54,9 @@ pub(crate) fn may_have_lost_launch_to_stop(error: &anyhow::Error) -> bool {
         })
 }
 
-/// A temporary admission refusal before the durable launch barrier. The scheduler
-/// may repeat the complete preflight with its retained lease; this type must
-/// never be used after `commit_preparation_process_launch` succeeds.
+/// A temporary refusal before consuming the host spawn permit. A retry may
+/// reuse an existing durable intent only after verifying the same lease and
+/// a Pending launch gate. Never defer after authorization or process spawn.
 pub(crate) struct PrelaunchPreparationPending {
     run_id: String,
     task_id: String,
@@ -158,9 +158,10 @@ pub(crate) fn defer_prelaunch_writer_contention<T>(
     result: Result<T>,
 ) -> Result<T> {
     result.map_err(|error| {
-        if error
-            .chain()
-            .any(|cause| cause.is::<PrelaunchPreparationPending>())
+        if error.is::<fullmag_session::PublicationUncertain>()
+            || error
+                .chain()
+                .any(|cause| cause.is::<PrelaunchPreparationPending>())
             || error
                 .chain()
                 .any(|cause| cause.is::<TerminalPreparationFinalizationPending>())
@@ -541,7 +542,7 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
         ))
         .context(PreparationSpawnRefused);
     }
-    let host_launch_token = host
+    let authorization = host
         .map(|host| {
             retry_store_writer_busy(|| {
                 host.ledger().authorize_preparation_launch(
@@ -552,8 +553,17 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                 )
             })
         })
-        .transpose()
-        .context(PreparationSpawnRefused)?;
+        .transpose();
+    let host_launch_token = defer_prelaunch_writer_contention(
+        run_id,
+        task_id,
+        resource_id,
+        preparation_attempt_id,
+        lease_token,
+        "authorize existing preparation launch intent",
+        authorization,
+    )
+    .context(PreparationSpawnRefused)?;
     let spawn_lease = active_lease.clone();
     let observed = observe_preparer(
         preparer_executable,
@@ -1007,6 +1017,20 @@ mod pre_spawn_store_writer_retry_tests {
         let busy = Error::new(fullmag_session::StoreWriterBusy)
             .context(super::PreparationSpawnRefused);
         assert!(!super::may_have_lost_launch_to_stop(&busy));
+    }
+
+    #[test]
+    fn preparation_prelaunch_defers_exhausted_authorization_with_the_same_lease() {
+        let err = super::defer_prelaunch_writer_contention::<String>(
+            "run", "task", "cpu", "attempt", "token",
+            "authorize existing preparation launch intent",
+            Err(Error::new(fullmag_session::StoreWriterBusy)),
+        ).unwrap_err().context(super::PreparationSpawnRefused);
+        assert!(!super::may_have_lost_launch_to_stop(&err));
+        let pending = err.downcast::<super::PrelaunchPreparationPending>().unwrap();
+        assert_eq!(pending.preparation_attempt_id, "attempt");
+        assert_eq!(pending.lease_token, "token");
+        assert_eq!(pending.stage(), "authorize existing preparation launch intent");
     }
 
     #[test]
