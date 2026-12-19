@@ -623,6 +623,7 @@ export function ActiveWorkspaceShell({
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
       <UnifiedWorkspaceShell
         mode={mode}
+        presented
         onStageRecoveryChange={handleStageRecoveryChange}
       />
       <KernelNotificationBridge bus={kernel.bus} />
