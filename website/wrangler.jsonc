@@ -4,5 +4,12 @@
   "assets": {
     "directory": "./dist",
     "not_found_handling": "404-page"
-  }
+  },
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "fullmag.mzelent.pl",
+      "custom_domain": true
+    }
+  ]
 }

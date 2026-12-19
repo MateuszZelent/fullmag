@@ -53,4 +53,6 @@ test("Cloudflare is configured for static assets only, without Worker execution"
   assert.deepEqual(config.assets, { directory: "./dist", not_found_handling: "404-page" });
   assert.equal(config.main, undefined);
   assert.equal(config.vars, undefined);
+  assert.equal(config.workers_dev, false);
+  assert.deepEqual(config.routes, [{ pattern: "fullmag.mzelent.pl", custom_domain: true }]);
 });
