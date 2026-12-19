@@ -719,6 +719,8 @@ def generate_shared_domain_mesh_via_occ(
             outer_dimtags,
             magnetic_tags + region_input_tags,
         )
+        from ._local_rules import prepare_ball_centers
+        ball_centers = prepare_ball_centers(gmsh.model.occ, opts.size_fields, SCALE)
         gmsh.model.occ.synchronize()
 
         if not result_map:
@@ -1046,6 +1048,7 @@ def generate_shared_domain_mesh_via_occ(
             preexisting_field_ids=preexisting,
             preexisting_lower_bound_field_ids=airbox_lower_bound_field_ids,
             component_volume_tags=size_field_volumes,
+            ball_centers=ball_centers,
             component_surface_tags=component_surface_tags,
             airbox_maximum_element_size=(
                 airbox_scaled.maximum_element_size
@@ -1086,6 +1089,11 @@ def generate_shared_domain_mesh_via_occ(
 
         from ._gmsh_generators import collect_orphan_entity_diagnostics
         orphan_entities = collect_orphan_entity_diagnostics(gmsh)
+        if ball_centers:
+            auxiliary = {tag for group in {v[0]: v for v in ball_centers.values()}.values()
+                         for tag in group}
+            orphan_entities = [entry for entry in orphan_entities
+                               if entry["dimension"] != 0 or entry["tag"] not in auxiliary]
 
         # 8 - Generate 3D mesh
         with _GmshProgressLogger(gmsh):

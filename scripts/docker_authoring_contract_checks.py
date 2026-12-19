@@ -181,6 +181,7 @@ def _woodpile_commands():
     tests = tuple(
         (*discover, 'packages/fullmag-py/tests', '-p', module)
         for module in ('test_woodpile_geometry.py', 'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
+                       'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
                        'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
     )

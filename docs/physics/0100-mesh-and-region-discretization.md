@@ -62,6 +62,16 @@ h_S = h_0+(\max(b,h_0)-h_0)d/t .
 ```
 
 Poza zasięgiem wkład jest neutralny.
+Dla jednakowych kul w jednej regule minimum ich pól można obliczyć
+z odległości do najbliższego środka. Wynika to z monotoniczności powyższej
+funkcji odległości. W OCC grupujemy co najmniej osiem trafień o tym samym
+promieniu, ograniczeniu do objętości, celu, tle i przejściu. Po fragmentacji
+tworzymy pomocnicze punkty dla pola Gmsh `Distance`. Pierwszy próg leży na
+promieniu kuli, drugi na promieniu powiększonym o przejście. Pomijamy
+wykluczenia, a odmienne wartości nadpisane obsługujemy oddzielnie. Pomocnicze
+punkty nie są osadzane w objętości, nie wyznaczają Airboxu ani stopni swobody.
+Trafienia mogą współdzielić identyfikator pola generatora. Każde zachowuje
+własny identyfikator wyboru, pomiar i pozycję w raporcie.
 Przy $t=0$ granica jest skokowa. Wynikające długości krawędzi mierzy się po
 budowie, ponieważ pole rozmiaru jest celem generatora. Korekta jakości
 wykorzystuje sześcian wokół centroidu, o boku $4\bar l$ i celu $\bar l/2$,

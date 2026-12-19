@@ -294,9 +294,11 @@ centroids fell inside that window. Node counts include the surrounding air.
 |---|---:|---:|---:|
 | Background only | 8.35 nm | 8.79 nm | 20,478 |
 | Centre only | 3.32 nm | 8.79 nm | 24,991 |
-| All nine | 3.30 nm | 3.32 nm | 59,928 |
-| All except the corner | 3.31 nm | 8.45 nm | 56,030 |
+| All nine | 3.30 nm | 3.31 nm | 59,994 |
+| All except the corner | 3.31 nm | 8.45 nm | 55,567 |
 
+Several identical spheres in one rule can share a Gmsh distance field.
+Identify individual measurements by the owner, rule ID and hit ID.
 The centre-only rule changed the other eight medians by at most 5.2%.
 Excluding the corner also reduced the lowest magnetic tetrahedron mean
 ratio from 0.0198 to 0.0023 relative to the all-nine run. Inspect the

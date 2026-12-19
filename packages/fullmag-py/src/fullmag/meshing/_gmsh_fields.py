@@ -168,6 +168,7 @@ def _apply_mesh_options(
     component_volume_tags: dict[str, list[int]] | None = None,
     component_surface_tags: dict[str, list[int]] | None = None,
     airbox_maximum_element_size: float | None = None,
+    ball_centers: dict[int, tuple[int, ...]] | None = None,
 ) -> MeshOptionsApplicationReport:
     """Apply MeshOptions to the Gmsh context before mesh.generate()."""
     emit_progress("Gmsh: applying mesh options")
@@ -350,6 +351,7 @@ def _apply_mesh_options(
             component_volume_tags=component_volume_tags,
             component_surface_tags=component_surface_tags,
             lower_bound_fields=opts.lower_bound_fields,
+            ball_centers=ball_centers,
             default_upper_size=effective_hmax,
         )
     return MeshOptionsApplicationReport(
@@ -1570,6 +1572,7 @@ def _configure_mesh_size_fields(
     lower_bound_fields: list[dict[str, Any]] | None = None,
     default_upper_size: float | None = None,
     set_background: bool = True,
+    ball_centers: dict[int, tuple[int, ...]] | None = None,
 ) -> int | None:
     """Configure Gmsh mesh size fields from JSON-serializable configs.
 
@@ -1709,6 +1712,7 @@ def _configure_mesh_size_fields(
         gmsh.model.mesh.field.setString(scoped_field, "F", expr)
         return scoped_field
 
+    shared_fields: dict[int, int] = {}
     for config in fields:
         if config.get("kind") == "LocalRule":
             if config.get("_gmsh_status") == "skipped" and config.get("rule_id"):
@@ -1717,8 +1721,13 @@ def _configure_mesh_size_fields(
         if config.get("kind") == "LocalZone":
             from ._local_rules import install_local_zone
 
+            centers = ball_centers.get(id(config)) if ball_centers else None
+            if centers and centers[0] in shared_fields:
+                _mark_field(config, status="applied", field_id=shared_fields[centers[0]])
+                continue
             try:
-                fid = install_local_zone(gmsh, config, hscale, component_volume_tags, component_surface_tags)
+                fid = install_local_zone(gmsh, config, hscale, component_volume_tags,
+                                         component_surface_tags, centers=centers)
             except ValueError as exc:
                 _mark_field(config, status="rejected", reason=str(exc))
                 raise
@@ -1726,6 +1735,8 @@ def _configure_mesh_size_fields(
                 _mark_field(config, status="skipped", reason="not_adjacent")
                 continue
             field_ids.append(fid)
+            if centers:
+                shared_fields[centers[0]] = fid
             _mark_field(config, status="applied", field_id=fid)
             continue
         validate_size_field_config(config)

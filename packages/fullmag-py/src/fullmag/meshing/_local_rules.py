@@ -409,7 +409,31 @@ def _distance_expression(shape: dict, scale: float, h: float) -> str:
     raise ValueError(f"unresolved local mesh shape {kind}")
 
 
-def install_local_zone(gmsh, config, scale, volumes, surfaces):
+def prepare_ball_centers(occ, fields, scale):
+    """Prepare unembedded Distance sources after fragmentation, before OCC sync."""
+    groups = {}
+    for row in fields:
+        if row.get("kind") != "LocalZone" or not row.get("rule_id"):
+            continue
+        p = row["params"]
+        shape = p["Shape"]
+        if shape["kind"] != "ball":
+            continue
+        key = (p["GeometryName"], row["rule_id"], row.get("restriction"), shape["radius"],
+               p["SizeMin"], p["SizeMax"], p["Transition"])
+        groups.setdefault(key, []).append(row)
+    result = {}
+    for group in groups.values():
+        if len(group) < 8:
+            continue
+        points = tuple(occ.addPoint(*(v * scale for v in row["params"]["Shape"]["center"]))
+                       for row in group)
+        # Bind only these in-memory descriptors. Never deserialize CAD tags.
+        result.update((id(row), points) for row in group)
+    return result
+
+
+def install_local_zone(gmsh, config, scale, volumes, surfaces, *, centers=None):
     """Only now resolve the current OCC entities of the selected components."""
     params = config["params"]
     owner, shape = params["GeometryName"], params["Shape"]
@@ -457,11 +481,18 @@ def install_local_zone(gmsh, config, scale, volumes, surfaces):
                 d = f"Max({d},{_distance_expression(shape, scale, h)})"
         else:
             d = _distance_expression(shape, scale, h)
-        source = expression(d)
+        distance_min = 0.
+        if centers:
+            source = field.add("Distance")
+            field.setNumbers(source, "PointsList", list(centers))
+            distance_min = shape["radius"] * scale
+        else:
+            source = expression(d)
         fid = field.add("Threshold")
         for key, value in {
             "InField": source, "SizeMin": h * scale, "SizeMax": background * scale,
-            "DistMin": 0., "DistMax": max(params["Transition"], h * 1e-10) * scale,
+            "DistMin": distance_min,
+            "DistMax": distance_min + max(params["Transition"], h * 1e-10) * scale,
             "StopAtDistMax": 1,
         }.items():
             field.setNumber(fid, key, value)
