@@ -1,3 +1,4 @@
+import { parseBuildIdentity } from "./buildIdentity";
 import { isMicroLabDeviceStatusResource, normalizeUploadConflictPolicy } from "./apiTypes";
 import {
   downloadBinaryToDevice as performAuthenticatedBinaryDownload,
@@ -353,6 +354,7 @@ import {
   PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_CONTROL_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
+  PLATFORM_OPENAPI_PATH,
   PLATFORM_INSTANCES_PATH,
   PLATFORM_RUNTIME_SERVICE_PATH,
   WORKSPACE_ARCHIVED_RESULTS_PATH,
@@ -2737,6 +2739,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         input,
         options,
       ),
+    buildIdentity: (options?: RequestOptions) =>
+      this.requestJson<unknown>(PLATFORM_OPENAPI_PATH, options).then(parseBuildIdentity),
     health: (options?: RequestOptions) =>
       this.requestJson<HealthResource>(PLATFORM_HEALTH_PATH, options),
     instances: (options?: RequestOptions) =>
