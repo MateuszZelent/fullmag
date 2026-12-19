@@ -844,9 +844,9 @@ class BuildControl:
                   f"mv -T -- \"$t\" '{path}'; sync '{parent}'")
         cache_record = (relative == "backend/group-storage.json"
                         or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
-        operation = self._active_operation
-        starting = (operation is not None and operation["receipt"].get("state") == "starting-services"
-                    and re.fullmatch(r"development/attempts/[0-9a-f]{32}/(compose|receipt)\.json", relative))
+        service_record = re.fullmatch(r"development/attempts/[0-9a-f]{32}/(compose|receipt)\.json", relative)
+        operation = self._active_operation if cache_record or service_record else None
+        starting = service_record and operation is not None and operation["receipt"].get("state") == "starting-services"
         leased_write = (operation is not None and operation["receipt"].get("phase") == "development"
                         and (cache_record or starting))
         if leased_write:
