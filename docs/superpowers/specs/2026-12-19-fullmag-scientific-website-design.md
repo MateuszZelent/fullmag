@@ -1,6 +1,6 @@
 # FullMag dla badaczy mikromagnetyzmu
 
-Projekt treści i układu strony głównej, 19 grudnia 2026 r. Wybrany wariant C.
+Projekt treści i układu strony głównej, 19 grudnia 2026 r. Wariant C z prezentacją produktu w stylu Tidy3D i COMSOL.
 Podstawą przeglądu jest rewizja `52db27b1d7dbb65be6ca7bf0ecf750a5b166fc8c`.
 
 ## Cel i odbiorcy
@@ -25,17 +25,18 @@ angielski. Każdy akapit pomaga podjąć decyzję lub zinterpretować obserwabl�
 
 ### 1. Pierwszy ekran
 
-Proponowany tytuł to *Micromagnetics on CPUs and GPUs*. Pierwszy akapit
-wymienia regularną siatkę FDM i dopasowaną do próbki siatkę FEM, obie
-dostępne również przez CUDA w obsługiwanych konfiguracjach. Badacz od razu
-może przejść do przykładów lub instalacji. Obecna interaktywna ilustracja
-zachowuje stałą kamerę, ruch żyroskopowy rdzenia, automatyczny start,
-pauzę i respektowanie preferencji ograniczenia ruchu. Podpis wyjaśnia,
-że to model analityczny z umowną skalą czasu.
+Pierwszy ekran pokazuje, jakie urządzenia badacz może modelować oraz jak
+uruchomić FullMag lub obejrzeć program w działaniu. Prezentację otwiera
+rozłożony stos złącza tunelowego na podstawie modelu VPW34-TJ8562.
+Rdzeń wiru zatacza orbitę, kamera i warstwy pozostają nieruchome. To
+ilustracja analityczna z umowną skalą czasu i odstępami między warstwami.
+Pozostają automatyczny start, pauza, sterowanie klawiaturą oraz ograniczenie ruchu.
+Pokaz Control Room prowadzi przez rzeczywiste widoki jednego przykładu.
+Niżej czytelnik wybiera zastosowanie, porównuje metody i sprawdza dowody.
 
 ### 2. Pytania, metody i obserwable
 
-Główny przykład z magnoniki odpowiada na pytanie *Why can a spin-wave mode
+Jeden z przykładów z magnoniki odpowiada na pytanie *Why can a spin-wave mode
 be absent from an FMR spectrum?* W periodycznej warstwie permaloju
 z otworami przy polu 100 mT zestawiamy profil własny przy k = 0 z widmem
 po impulsie. Wyjaśniamy rolę symetrii wymuszenia oraz uśrednienia sygnału.
@@ -150,8 +151,7 @@ To rozbudowa istniejącej statycznej strony `website/`. Sphinx na GitHub Pages,
 domeny i bezpłatny hosting pozostają bez zmian. Nie dodajemy tuneli, płatnych
 usług, backendu, analityki ani osobnego systemu budowania. Zachowujemy jasne
 szkło w nawigacji, neutralną typografię oraz kolor pochodzący z danych.
-Profil modu w krysztale magnonicznym i trzy mapy przełączania w polu 1
-prowadzą do pełnych rycin z dokumentacji FullMaga. Autor implementacji dobiera kadrowanie,
+Przykłady i porównanie czasów przełączania prowadzą do pełnych rycin w dokumentacji. Autor implementacji dobiera kadrowanie,
 odstępy, dokładne nagłówki i progi responsywności. Liczby, legendy i opis
 ograniczeń muszą pozostać czytelne bez powiększania grafiki.
 
