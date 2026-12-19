@@ -113,6 +113,10 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `207df098168ca0c3a2da5b8b530d3c4de9e13447` — zapis przeglądów CAD i archiwum wcześniejszej próby. Kontroler DEV `3efefc89ed374d5ea6f6ecb31fc3aa03` potwierdził uruchomienie usług. Pierwsze przygotowanie zaakceptowanej próbki zakończyło się po upływie limitu weryfikacji uprawnienia. Nie wykonano kroku solvera.
 
+- `957bd67840968afe793b35e6e78cf04669258e58` — oryginalne przekroje R0. Po ponownym obliczeniu na czterech źródłach otrzymano identyczny JSON. Sprawdzono siedem map źródeł i odnośniki. Rozpiętość w STL różni się od MPH o 4,64%.
+- `d682830abff59f27fa560e2248f8ec6c2b14a411` — 86 testów odzyskiwania. Kontroler potwierdził dla `b881e5a6231e4a1cbb37055cf3c2da44` zwolnienie blokady, zachowanie oryginalnych zapisów oraz zakończenie backendu kodem 0. Solver nie wystartował. SHA-256 potwierdzenia `68fc1b20cdd71dfa9e56a10e1ed0839399e6836e78e5035a431b2c26bf2fbff7`.
+- `7b5276097f0eed8018c95a76ccf542034a0baa7e` — odczyt rekordów procesu podczas publikacji i ograniczony czas oczekiwania na sprawdzenie uprawnień w prywatnej grupie DEV. 59 testów kontrolera i kontrola wyboru regresji. Testy Rust wymagają odbudowanej grupy.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

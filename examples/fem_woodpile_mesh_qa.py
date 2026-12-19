@@ -23,7 +23,7 @@ coupon = study.geometry(
 coupon.Ms = 800e3
 coupon.Aex = 13e-12
 coupon.alpha = .02
-coupon.m = fm.init.UniformMagnetization((1., 0., 0.))
+coupon.m = fm.texture.uniform(1., 0., 0.)
 coupon.mesh(maximum_element_size=5e-9, order=1, compute_quality=True, per_element_quality=True)
 study.exchange()
 study.build_domain_mesh()

@@ -280,9 +280,9 @@ class WoodpileApiTests(unittest.TestCase):
 
         def read_scene(path):
             loaded = fm.load_problem_from_script(path, lightweight_assets=True)
-            return build_scene_document_from_builder(export_builder_draft(loaded))
+            return build_scene_document_from_builder(export_builder_draft(loaded)), loaded.problem.magnets[0].m0
 
-        scene = read_scene(Path(__file__).resolve().parents[3] / "examples/fem_woodpile_mesh_qa.py")
+        scene, initial = read_scene(Path(__file__).resolve().parents[3] / "examples/fem_woodpile_mesh_qa.py")
         # Browser QA must work without granting write access to the examples checkout.
         storage = scene["study"]["output_storage"]
         self.assertEqual(storage["output_dir"], "/state/woodpile-mesh-qa/fem_woodpile_mesh_qa.zarr")
@@ -305,7 +305,9 @@ class WoodpileApiTests(unittest.TestCase):
             self.assertEqual(script.count(".local_rule("), 2)
             path = Path(directory) / "canonical.py"
             path.write_text(script, encoding="utf-8")
-            restored = read_scene(path)["objects"][0]
+            reopened, restored_initial = read_scene(path)
+            restored = reopened["objects"][0]
+        self.assertEqual(restored_initial, initial)
         self.assertEqual(restored["id"], "woodpile-coupon")
         self.assertEqual(restored["geometry"]["geometry_params"]["pitch"], 94e-9)
         self.assertEqual(restored["object_mesh"]["size_fields"], fields)
