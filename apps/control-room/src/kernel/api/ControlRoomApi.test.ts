@@ -7586,6 +7586,45 @@ describe("ControlRoomApi", () => {
     ]);
   });
 
+  it.each([
+    ["accepted_held_supersession_pending", 503, true, 2],
+    ["accepted_held_supersession_pending", 503, false, 1],
+    ["accepted_held_supersession_conflict", 409, true, 1],
+    ["service_unavailable", 503, true, 1],
+  ] as const)("retries only scoped mesh edits during retirement (%s, %i, scoped=%s)", async (
+    code, status, scoped, attempts,
+  ) => {
+    const writes: Array<{ scope: string | null; body: unknown }> = [];
+    const request = { expected_revision: 10, config: { maximum_element_size: 5e-9 } };
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      retryDelayMs: 0,
+      fetchImpl: async (_url, init) => {
+        writes.push({
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+          body: parseRequestBody(init?.body),
+        });
+        request.config.maximum_element_size = 8e-9;
+        return writes.length === 1
+          ? jsonResponse({ code }, { status })
+          : jsonResponse({ revision: 11, object_id: "body" });
+      },
+    });
+    const sessionScopeKey = "session=A&epoch=1&request_scope_epoch=1";
+    const pending = api.meshing.replaceObjectPolicy("body", request, scoped ? { sessionScopeKey } : undefined);
+    if (attempts === 2) {
+      await expect(pending).resolves.toMatchObject({ revision: 11 });
+      expect(writes[0]).toEqual({
+        scope: sessionScopeKey,
+        body: { expected_revision: 10, config: { maximum_element_size: "5e-9" } },
+      });
+      expect(writes[1]).toEqual(writes[0]);
+    } else {
+      await expect(pending).rejects.toMatchObject({ code, status });
+    }
+    expect(writes).toHaveLength(attempts);
+  });
+
   it("requests only an airbox estimate for the selected scene revision", async () => {
     const requests: unknown[] = [];
     const estimate = {

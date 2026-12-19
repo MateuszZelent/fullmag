@@ -1,7 +1,7 @@
 "use client";
 
 import { Copy, Redo2, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { cadLevels, defaultCadTarget, type CadCatalog } from "@/shared/domain/mesh/cadSelection";
 import { woodpileMetrics } from "@/shared/domain/geometry/woodpile";
@@ -118,19 +118,22 @@ export function LocalRuleEditor({
   }
 
   const consumed = useRef<LocalMeshEdit | null>(null);
-  useEffect(() => {
-    if (!pending || disabled || consumed.current === pending) return;
-    consumed.current = pending;
-    if (pending.openCad) {
+  const handlePendingEdit = useEffectEvent((request: LocalMeshEdit) => {
+    if (request.openCad) {
       const existing = rules.find(r => r.target.kind === "cad" && r.target.level === "edge");
       const size = Math.max(hmin ?? 0, hmax && hmax > 0 ? hmax / 2 : 2e-9);
       edit(existing ? { ruleId: existing.id } : {
         target: { ...defaultCadTarget(size), hmin: Math.max(hmin ?? 0, size / 2) },
         patch: { name: "CAD edges", hmax: size },
       });
-    } else edit(pending);
+    } else edit(request);
     onConsumed();
   });
+  useEffect(() => {
+    if (!pending || disabled || consumed.current === pending) return;
+    consumed.current = pending;
+    handlePendingEdit(pending);
+  }, [pending, disabled]);
 
   function travel(direction: "past" | "future") {
     if (!synced) return;

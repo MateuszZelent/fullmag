@@ -18,7 +18,10 @@ type Bus = ModuleProps["kernel"]["bus"];
 
 export function useCadMeshTool(bus: Bus, session: string | null) {
   const [tool, set] = useState<{ preview: Preview; session: string | null } | null>(null);
-  useEffect(() => bus.on("mesh:cad-preview", preview => set(preview ? { preview, session } : null)), [bus, session]);
+  useEffect(() => {
+    const off = bus.on("mesh:cad-preview", preview => set(preview ? { preview, session } : null));
+    return () => off();
+  }, [bus, session]);
   return tool && tool.session === session ? tool.preview : null;
 }
 
@@ -28,12 +31,14 @@ function palette(colors: Viewport3DColors) {
 }
 
 export function CadMeshToolbar({ tool, colors }: { tool: Preview; colors: Viewport3DColors }) {
+  const swatches = useMemo(() => Object.entries(palette(colors)).map(([key, color]) =>
+    [key, new Color(color).getStyle()] as const), [colors]);
   return <aside aria-label="CAD preview" data-slot="cad-preview" data-cad-revision={tool.catalog.revision}
     className="pointer-events-none absolute bottom-10 left-3 z-10 max-w-[90%] space-y-1 rounded-lg border border-fm-border bg-fm-panel p-2 text-xs shadow-sm">
     <strong>{cadLevels[tool.target.level]} · {tool.action === "add" ? "Add" : "Exclude"} · {tool.selected.size} selected</strong>
-    <div className="flex flex-wrap gap-3">{Object.entries(palette(colors)).map(([key, color]) =>
+    <div className="flex flex-wrap gap-3">{swatches.map(([key, color]) =>
       <span key={key} className="inline-flex items-center gap-1 capitalize">
-        <span aria-hidden className="inline-block h-1.5 w-4 rounded" style={{ backgroundColor: new Color(color).getStyle() }} />{key}
+        <span aria-hidden className="inline-block h-1.5 w-4 rounded" style={{ backgroundColor: color }} />{key}
       </span>)}</div>
     <p>Click to pick · Alt-click to exclude · Drag to orbit</p>
     {tool.target.level !== "domain" && tool.selected.size > 0 &&

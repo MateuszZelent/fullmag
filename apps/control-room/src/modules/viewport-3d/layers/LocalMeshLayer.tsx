@@ -242,6 +242,30 @@ export function LocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3
   const objectId = object.objectId;
   const drag = useRef<Group>(null);
   useEffect(() => {
+    if (process.env.NODE_ENV === "production" && process.env.NEXT_PUBLIC_AUDIT_BUILD !== "1") return;
+    const audit = window as Window & {
+      __FULLMAG_CONFIG__?: { enableAuditHooks?: unknown };
+      __FULLMAG_READ_VIEWPORT_3D_CROSSING__?: (id: string) => unknown;
+    };
+    if (audit.__FULLMAG_CONFIG__?.enableAuditHooks !== true) return;
+    // Read the live projection only. Pointer events still use normal hit testing.
+    const read = (id: string) => {
+      const hit = hits.find(row => row.id === id);
+      if (!hit) return null;
+      const p = new Vector3(...hit.center).applyMatrix4(matrix).project(camera);
+      const rect = gl.domElement.getBoundingClientRect();
+      const x = Math.round(rect.left + (1 + p.x) * rect.width / 2);
+      const y = Math.round(rect.top + (1 - p.y) * rect.height / 2);
+      const target = document.elementFromPoint(x, y);
+      return { x, y, depth: p.z, visible: Math.abs(p.z) <= 1 && target === gl.domElement,
+        cover: target?.closest("[data-slot]")?.getAttribute("data-slot") ?? target?.tagName };
+    };
+    audit.__FULLMAG_READ_VIEWPORT_3D_CROSSING__ = read;
+    return () => {
+      if (audit.__FULLMAG_READ_VIEWPORT_3D_CROSSING__ === read) delete audit.__FULLMAG_READ_VIEWPORT_3D_CROSSING__;
+    };
+  }, [camera, gl, hits, matrix]);
+  useEffect(() => {
     const canvas = gl.domElement;
     const project = new Vector3();
     const raycaster = new Raycaster();

@@ -83,6 +83,13 @@ async function reopenProject(saved) {
     source_hash: opened.source_hash.replace(/^sha256:/, ""), rule_id: rules[0].params.id };
 }
 
+// Only alias the exact admitted session. Other tabs can run on the same origin.
+function fixturePath(url) {
+  const path = url.pathname;
+  const target = "/v2/sessions/" + encodeURIComponent(result.session.session_id);
+  return path.startsWith(target + "/") ? root + path.slice(target.length) : path;
+}
+
 async function fixture() {
   const { session, solver, lifecycle } = await get(root + "/status", null);
   assert.equal(session.name, "woodpile_mesh_qa");
@@ -121,9 +128,9 @@ async function openMesh() {
   const owner = node("model:object:" + objectId);
   const target = node("model:object:" + objectId + ":mesh");
   await owner.waitFor({ timeout: Math.min(90_000, budget()) });
-  await owner.click();
-  if (!await target.isVisible() && await owner.getAttribute("aria-expanded") === "false") await owner.dblclick();
-  await target.click();
+  await owner.locator(".fm-explorer-tree-row__label").click();
+  if (!await target.isVisible() && await owner.getAttribute("aria-expanded") === "false") await owner.press("ArrowRight");
+  await target.locator(".fm-explorer-tree-row__label").click();
   return page.locator(".fm-inspector");
 }
 
@@ -137,7 +144,7 @@ async function run() {
   browser = await chromium.launch({ headless: true, args: [
     "--no-sandbox", "--disable-dev-shm-usage", "--enable-unsafe-swiftshader", "--use-angle=swiftshader-webgl",
   ] });
-  page = await browser.newPage({ viewport: { width: 1680, height: 980 }, serviceWorkers: "block" });
+  page = await browser.newPage({ viewport: { width: 1920, height: 1180 }, serviceWorkers: "block" });
   page.setDefaultTimeout(30_000);
   page.on("pageerror", e => {
     if (result.errors.length < 8) result.errors.push(String(e.message).slice(0, 256));
@@ -147,7 +154,7 @@ async function run() {
     window.__FULLMAG_CONFIG__ = { ...window.__FULLMAG_CONFIG__, enableAuditHooks: true };
   });
   phase = "waiting session";
-  await page.goto(new URL("/workspace", proxy.origin).href,
+  await page.goto(new URL("/session/woodpile_mesh_qa", proxy.origin).href,
     { waitUntil: "domcontentloaded", timeout: Math.min(100_000, budget()) });
   result.session = await fixture();
   const scene = await get(root + "/model/scene");
@@ -168,18 +175,36 @@ async function run() {
     while (budget() > 2_000 && !baseline.generation_id) {
       await sleep(1500);
       baseline = await get(domain + "/manifest");
-      if (await footer.getByRole("button", { name: "Close", exact: true }).isVisible()) break;
+      // An observation timeout can expose Close while Gmsh is still working.
+      if (!baseline.generation_id) {
+        const operations = (await get(root + "/simulation/commands")).commands ?? [];
+        const latest = operations.filter(c => c.kind === "mesh_build").sort((a, b) => b.seq - a.seq)[0];
+        assert(!["failed", "cancelled", "rejected"].includes(latest?.status), "Initial build: " + latest?.status);
+      }
     }
     if (await footer.isVisible()) await footer.getByRole("button", { name: "Close", exact: true }).click();
     baseline = await get(domain + "/manifest");
   }
   assert(baseline.generation_id, "The initial mesh was not published.");
   phase = "airbox";
-  await page.locator('[data-node-id="model:airbox"]').click();
-  const air = await page.locator('[data-inspector-owner="airbox-overview"]').elementHandle();
-  await page.evaluate(path => window.__FULLMAG_CONTROL_ROOM_AUDIT__.invalidateResource(path, Date.now()+1),
-    domain + "/manifest");
-  await page.waitForFunction(el => el.isConnected, air);
+  const airbox = page.locator('.fm-explorer [role="treeitem"][data-node-id="model:airbox"]');
+  await page.locator('[role="treeitem"][data-node-id="model:object:woodpile-coupon"]').waitFor();
+  await airbox.press("Enter");
+  await page.locator('[data-node-id="model:airbox"][aria-selected="true"]').waitFor();
+  const airPanel = page.locator('.fm-inspector[data-inspector-owner="airbox-overview"], .fm-inspector[data-inspector-owner="airbox.root"]');
+  await airPanel.getByRole("navigation", { name: "Inspector breadcrumb" }).getByText("Airbox", { exact: true }).waitFor();
+  const air = await airPanel.elementHandle();
+  phase = "airbox manifest refresh";
+  const [refresh] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === "GET" && fixturePath(new URL(r.url())) === domain + "/manifest"),
+    page.evaluate(path => window.__FULLMAG_CONTROL_ROOM_AUDIT__.invalidateResource(path, Date.now()+1),
+      domain + "/manifest"),
+  ]);
+  assert(refresh.ok());
+  await refresh.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await air.evaluate(el => el.isConnected && el === document.querySelector(".fm-inspector")));
+  await air.dispose();
   phase = "section A";
   const inspector = await openMesh();
   const fields = inspector.locator("[data-slot=local-mesh-rules]");
@@ -187,26 +212,22 @@ async function run() {
   const button = (el, name) => el.getByRole("button", { name, exact: true });
   const tab = name => inspector.getByText(name, { exact: true }).first().click();
   await tab("Refinement & Fields");
-  await panel.getByLabel("Crossing", { exact: true }).selectOption(hit);
+  const crossing = panel.locator("select").filter({ has: page.locator('option[value="' + hit + '"]') });
+  await crossing.selectOption(hit);
+  assert.equal(await crossing.inputValue(), hit);
+  phase = "pin central Z section";
   result.canvas = await canvas();
   await button(panel, "Pin section A").click();
   await panel.getByText(/A · Z = .* · [1-9]\d* cells/).waitFor();
   await capture("before");
   phase = "stage central rule";
-  // The symmetric coupon and air domain are centred at the origin. A previous
-  // keyboard selection must not override a subsequent click on another marker.
-  const crossing = panel.getByLabel("Crossing", { exact: true });
+  // A previous keyboard selection must not override a subsequent click on another marker.
   await crossing.selectOption("L0:R0/L1:R0");
-  const center = await page.evaluate(() => {
-    const canvas = Array.from(document.querySelectorAll("canvas")).find(el =>
-      el.checkVisibility() && el.clientWidth >= 160 && el.clientHeight >= 120 && el.getContext("webgl2"));
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-  });
-  assert(center);
+  const center = await page.evaluate(id => window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.(id), hit);
+  assert(center?.visible, "Central crossing is not pickable: " + JSON.stringify(center));
   await page.mouse.move(center.x, center.y);
   await panel.getByRole("status").filter({ hasText: hit }).first().waitFor();
+  phase = "click central marker";
   await page.mouse.click(center.x, center.y);
   await fields.getByLabel("Crossing ID", { exact: true }).waitFor();
   assert.equal(await crossing.inputValue(), hit);
@@ -227,7 +248,7 @@ async function run() {
     await input.press("Tab");
     assert.equal(Number(await input.inputValue()), Number(value));
   }
-  const list = fields.getByRole("listitem");
+  const list = fields.getByRole("list", { name: "Local size rules", exact: true }).getByRole("listitem");
   await button(fields, "Duplicate rule").click();
   await list.nth(1).waitFor();
   await button(fields, "Undo rule edit").click();
@@ -241,8 +262,8 @@ async function run() {
   phase = "conflicting revision";
   const shell = await inspector.elementHandle();
   const apply = inspector.locator("[data-slot=inspector-commit-bar]").getByRole("button", { name: /^Apply\b/ });
-  const put = r => r.request().method() === "PUT" && new URL(r.url()).pathname === policy;
-  const policyURL = url => url.pathname === policy;
+  const put = r => r.request().method() === "PUT" && fixturePath(new URL(r.url())) === policy;
+  const policyURL = url => fixturePath(url) === policy;
   let writes = 0;
   let lostSave = false;
   let conflictRevision;
@@ -257,8 +278,19 @@ async function run() {
       // request must then receive a genuine conflict from the API.
       const concurrent = structuredClone(body);
       concurrent.config.size_fields[0].params.name = "Concurrent revision";
-      const other = await route.fetch({ postData: concurrent, maxRetries: 0 });
-      assert(other.ok());
+      // A second client serializes its own payload. Do not copy the browser's
+      // Content-Length or transport headers when changing the rule name.
+      const scope = await req.headerValue("x-fullmag-session-scope");
+      assert(scope);
+      const other = await page.request.put(req.url(), {
+        headers: { "x-fullmag-session-scope": scope, accept: "application/json" },
+        data: concurrent, maxRetries: 0, timeout: Math.min(60_000, budget()),
+      });
+      if (!other.ok()) {
+        const error = (await other.text()).slice(0, 420);
+        console.error("Concurrent policy HTTP", other.status(), error);
+        return route.fulfill({ response: other });
+      }
       conflictRevision = (await other.json()).revision;
       assert(conflictRevision > body.expected_revision);
       return route.continue();
@@ -266,7 +298,10 @@ async function run() {
     assert.equal(writes, 2);
     assert.equal(body.expected_revision, conflictRevision);
     const committed = await route.fetch({ maxRetries: 0 });
-    assert(committed.ok());
+    if (!committed.ok()) {
+      console.error("Commit policy HTTP", committed.status(), (await committed.text()).slice(0, 420));
+      return route.fulfill({ response: committed });
+    }
     lostSave = true;
     return route.abort("failed");
   };
@@ -278,7 +313,7 @@ async function run() {
   await button(inspector, "Keep draft").click();
   phase = "lost policy acknowledgement";
   await Promise.all([
-    page.waitForResponse(r => lostSave && r.request().method() === "GET" && new URL(r.url()).pathname === policy && r.ok()),
+    page.waitForResponse(r => lostSave && r.request().method() === "GET" && fixturePath(new URL(r.url())) === policy && r.ok()),
     apply.click(),
   ]);
   assert.equal(writes, 2);
@@ -296,7 +331,7 @@ async function run() {
   phase = "cancel";
   let buildRequests = 0;
   page.on("request", r => {
-    if (r.method() === "POST" && new URL(r.url()).pathname === root + "/simulation/commands"
+    if (r.method() === "POST" && fixturePath(new URL(r.url())) === root + "/simulation/commands"
         && r.postDataJSON().kind === "mesh_build") buildRequests++;
   });
   await tab("Policy & Strategy");
@@ -308,7 +343,7 @@ async function run() {
   assert.equal(buildRequests, 0);
   result.cancelled_before_submit = true;
   phase = "rebuild";
-  const commandURL = url => url.pathname === root + "/simulation/commands";
+  const commandURL = url => fixturePath(url) === root + "/simulation/commands";
   const submissions = [];
   const interceptBuild = async route => {
     const request = route.request();
@@ -330,7 +365,7 @@ async function run() {
   await build.click();
   const [detailResponse] = await Promise.all([
     page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
-      && decodeURIComponent(new URL(r.url()).pathname) === root + "/simulation/commands/" + submissions[0].id),
+      && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id),
     button(dialog, "Accept & Build").click(),
   ]);
   const detail = await detailResponse.json();
@@ -507,6 +542,16 @@ try {
   result.state = "passed";
 } catch (error) {
   result.failure = phase + " · " + String(error.message).replace(/Bearer\s+\S+/gi, "[redacted]").slice(0, 900);
+  result.diagnostic = await page?.evaluate(() => ({
+    selected: [...document.querySelectorAll('[role=treeitem][aria-selected=true]')].map(e => e.dataset.nodeId).slice(0, 4),
+    owners: [...document.querySelectorAll("[data-inspector-owner]")].map(e => e.dataset.inspectorOwner).slice(0, 4),
+    panel: document.querySelector(".fm-inspector")?.innerText.slice(0, 600),
+    tabs: [...document.querySelectorAll(".fm-ribbon__tab")].map(e => e.innerText).slice(0, 15),
+    selection: document.querySelector("[data-slot=mesh-3d-selection]")?.innerText.slice(0, 300),
+    marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
+    controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
+  })).catch(() => null);
+  result.failure_detail = { reason: result.failure.slice(0, 490), errors: result.errors.slice(0, 3) };
   process.exitCode = 1;
 } finally {
   await browser?.close();

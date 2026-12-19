@@ -4050,15 +4050,16 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       objectId: string,
       request: MeshObjectConfigReplaceRequest,
       options?: RequestOptions,
-    ) =>
-      this.putJson<MeshObjectConfigResource, MeshObjectConfigReplaceRequest>(
-        MESHING_OBJECT_POLICY_PATH,
-        objectMeshPolicyWireRequest(request),
-        options,
-        {
-          path: { object_id: objectId },
-        },
-      ),
+    ) => {
+      const pinned = typeof request.expected_revision === "number" && Boolean(options?.sessionScopeKey);
+      const body = objectMeshPolicyWireRequest(pinned ? structuredClone(request) : request);
+      const scope = pinned ? { ...options } : options;
+      const submit = () => this.putJson<MeshObjectConfigResource, MeshObjectConfigReplaceRequest>(
+        MESHING_OBJECT_POLICY_PATH, body, scope, { path: { object_id: objectId } },
+      );
+      // Only a retirement-pending response guarantees that publication has not started.
+      return pinned ? this.retryHeldStudyRetirement(submit, scope) : submit();
+    },
     sharedDomain: {
       manifest: (options?: RequestOptions) =>
         this.requestOptionalJson<MeshSharedDomainManifestResource>(

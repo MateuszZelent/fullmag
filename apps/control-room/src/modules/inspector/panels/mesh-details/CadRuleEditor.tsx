@@ -135,21 +135,24 @@ export function CadRuleEditor(props: Props) {
     } : null);
   }, [action, active, bus, catalog, invalid, objectId, ramp, rule.id, selected, t]);
   useEffect(() => () => bus.emit("mesh:cad-preview", null), [bus]);
-  useEffect(() => bus.on("mesh:cad-pick", event => {
-    if (!active || !catalog || event.objectId !== objectId || event.ruleId !== rule.id ||
-        event.revision !== catalog.revision) return;
-    const entity = available.find(item => item.id === event.entityId);
-    if (entity?.unavailable_reason) {
-      setFeedback(entity.id + " · " + entity.unavailable_reason);
-      return;
-    }
-    if (!entity || entity.ambiguous || event.ambiguous) {
-      setFeedback("Ambiguous or missing CAD entity. Rotate the view, use the list or repair the geometry.");
-      return;
-    }
-    setFeedback("");
-    patch(pickCadEntity(t, entity.id, event.action));
-  }), [active, available, bus, catalog, objectId, patch, rule.id, t]);
+  useEffect(() => {
+    const off = bus.on("mesh:cad-pick", event => {
+      if (!active || !catalog || event.objectId !== objectId || event.ruleId !== rule.id ||
+          event.revision !== catalog.revision) return;
+      const entity = available.find(item => item.id === event.entityId);
+      if (entity?.unavailable_reason) {
+        setFeedback(entity.id + " · " + entity.unavailable_reason);
+        return;
+      }
+      if (!entity || entity.ambiguous || event.ambiguous) {
+        setFeedback("Ambiguous or missing CAD entity. Rotate the view, use the list or repair the geometry.");
+        return;
+      }
+      setFeedback("");
+      patch(pickCadEntity(t, entity.id, event.action));
+    });
+    return () => off();
+  }, [active, available, bus, catalog, objectId, patch, rule.id, t]);
 
   return <fieldset aria-label="CAD selection" className="min-w-0 space-y-2 border-y border-fm-border py-2" data-slot="cad-selection">
     <legend className="font-medium">CAD selection</legend>
