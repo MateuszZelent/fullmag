@@ -23,7 +23,7 @@ use crate::router_v2::handlers::fs::active_session_dir_for_state;
 use crate::router_v2::handlers::analysis::hysteresis::{
     read_hysteresis_branches_in_dir, read_hysteresis_metrics_in_dir,
     read_hysteresis_minor_loops_in_dir, read_hysteresis_point_by_id_in_dir,
-    read_hysteresis_points_in_dir, stage_index_from_id,
+    read_hysteresis_points_in_dir, read_hysteresis_supervisor_log_in_dir, stage_index_from_id,
 };
 use crate::router_v2::handlers::analysis::results::{
     get_analysis_result_dataset_catalog, get_analysis_result_dataset_manifest_with_scope,
@@ -38,7 +38,7 @@ use crate::schemas::analysis_sessionless::{
 };
 use crate::schemas::hysteresis::{
     HysteresisBranchesResource, HysteresisMetricsResource, HysteresisMinorLoopsResource,
-    HysteresisPointSchema, HysteresisPointsResource,
+    HysteresisPointSchema, HysteresisPointsResource, HysteresisSupervisorLogResource,
 };
 use crate::schemas::tables::{
     TableColumnMeta, TableDecimationMeta, TableListResource, TableResource, TableRowsResource,
@@ -788,6 +788,48 @@ pub async fn get_sessionless_hysteresis_minor_loops(
         stage_index: stage_index_from_id(&stage_id),
         stage_id,
         minor_loops,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis supervisor decision log and summary", body = HysteresisSupervisorLogResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_supervisor_log(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisSupervisorLogResource>, ApiError> {
+    let artifact_dir = resolve_run_or_folder_artifact_dir(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let stage_id_clone = stage_id.clone();
+    let (summary, events, live) = tokio::task::spawn_blocking(move || {
+        read_hysteresis_supervisor_log_in_dir(&artifact_dir, &stage_id_clone)
+    })
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!("hysteresis supervisor-log task failed: {error}"))
+    })??;
+    let revision = events
+        .last()
+        .map(|ev| ev.seq.saturating_add(1))
+        .unwrap_or(1);
+    Ok(Json(HysteresisSupervisorLogResource {
+        schema_version: "fullmag.hysteresis_supervisor_log.v1".to_owned(),
+        revision,
+        stage_index: stage_index_from_id(&stage_id),
+        stage_id,
+        live,
+        summary,
+        events,
     }))
 }
 

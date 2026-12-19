@@ -25,6 +25,7 @@ pub mod execution_profile;
 pub mod execution_profile_materialization;
 pub mod field_drive_validation;
 pub mod frequency_response_contract;
+pub mod hysteresis_supervisor;
 pub mod mask_field_drive;
 pub mod mechanics;
 pub mod mesh_assets;
@@ -98,6 +99,7 @@ pub use execution_profile_materialization::{
 };
 pub use field_drive_validation::*;
 pub use frequency_response_contract::*;
+pub use hysteresis_supervisor::*;
 pub use mask_field_drive::*;
 pub use mechanics::*;
 pub use mesh_assets::*;
@@ -5227,6 +5229,7 @@ match &study {
         circuit_id,
         bias_field_mT,
         dynamics,
+        supervisor,
         ..
     } => {
         if let Some(dynamics) = dynamics {
@@ -5391,6 +5394,9 @@ match &study {
         }
         if let Some(loops) = minor_loops {
             validate_hysteresis_minor_loops(loops, &mut errors);
+        }
+        if let Some(sup) = supervisor {
+            sup.validate("study.stages[].hysteresis.supervisor", &mut errors);
         }
         if let Some(pipeline) = settle_pipeline {
             match pipeline {

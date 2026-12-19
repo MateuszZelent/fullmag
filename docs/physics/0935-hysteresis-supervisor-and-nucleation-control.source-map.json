@@ -1,0 +1,1420 @@
+{
+  "document": {
+    "path": "docs/physics/0935-hysteresis-supervisor-and-nucleation-control.md",
+    "source_revision": "5f8c3911ddd5e4bec1cd1a666764e8f35350f75e",
+    "evidence_status": "implemented_pending_managed_verification: Python DSL & public doc examples verified locally; full Docker Rust/CUDA build and RTX 4080 SUPER physics qualification pending."
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented_pending_docker_test",
+      "reason": "Pre-allocated Rust CpuHostRingBuffer, Rayon philox4x32_10 + perturb_grid_slice_rayon low-k periodic mode perturbation, and in-place FP64 fixed-step Heun thermal toggle over the bounded 32 MiB Newell demag cache."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented_pending_docker_test",
+      "reason": "Pre-allocated CUDA VRAM ring buffer (single-grid FP32/FP64 & multilayer), native CUDA supervisor_perturb_kernel (Philox-4x32-10 + PBC low-k modes), and pre-allocated thermal_noise with in-place set_thermal_v1 & set_integrator_v1 on FP64 Heun lanes (FP32 degrades thermal_kick in auto preset or fails closed when explicitly forced)."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented_pending_docker_test",
+      "reason": "Pre-allocated C++ host ring buffer inside persistent native FEM CPU Context (hysteresis_supervisor.cpp), vertex-coordinate Philox-4x32-10 + low-k supervisor_perturb, and in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 on FP64 Heun with lumped P1 nodal moment weights."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented_pending_docker_test",
+      "reason": "Pre-allocated CUDA VRAM ring buffer in FemGpuState, native CUDA vertex-coordinate Philox-4x32-10 + low-k fem_supervisor_perturb_kernel, and pre-allocated thermal_brown with in-place fullmag_fem_backend_set_thermal_v1 & set_integrator_v1 retaining MFEM/hypre/cuDSS and dormant gpu_bb_preconditioner."
+    }
+  ],
+  "equations": [
+    {
+      "id": "supervisor-energy-scale",
+      "symbols": [
+        "i",
+        "E_terms",
+        "E_struct",
+        "V_mag",
+        "Ms",
+        "E_scale",
+        "mu0",
+        "r",
+        "dV"
+      ],
+      "sources": [
+        "runner-session",
+        "runner-entry",
+        "runner-energy-scale"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-zeeman-shift",
+      "symbols": [
+        "i",
+        "H_ext_i",
+        "H_ext_cand",
+        "h_i",
+        "h_cand",
+        "m_vec",
+        "m_avg",
+        "Ms",
+        "V_mag",
+        "mu0",
+        "E_terms",
+        "E_scale",
+        "eps_thresh"
+      ],
+      "sources": [
+        "runner-entry",
+        "runner-zeeman-shift",
+        "runner-monotonicity"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-overshoot-jump",
+      "symbols": [
+        "i",
+        "dm_thresh",
+        "m_avg",
+        "m_hat",
+        "E_struct",
+        "E_scale",
+        "eps_thresh",
+        "dtheta_thresh",
+        "dH",
+        "dH_bounds",
+        "dH_next",
+        "gamma_step"
+      ],
+      "sources": [
+        "runner-entry",
+        "runner-overshoot",
+        "runner-cursor"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-saddle-lockin",
+      "symbols": [
+        "s",
+        "h_cand",
+        "h_hat_cand",
+        "m_avg",
+        "tau_max"
+      ],
+      "sources": [
+        "runner-entry",
+        "runner-saddle-lock"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-plateau-growth",
+      "symbols": [
+        "i",
+        "s",
+        "h_i",
+        "dH",
+        "dH_bounds",
+        "dH_next",
+        "gamma_step",
+        "H_pin_set",
+        "h_pin"
+      ],
+      "sources": [
+        "runner-entry",
+        "runner-flat-step",
+        "runner-cursor"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-perturbation-field",
+      "symbols": [
+        "j",
+        "r",
+        "m_vec",
+        "m_prime",
+        "mask_flags",
+        "theta_probe",
+        "tangent_basis",
+        "eta_philox",
+        "c_weights",
+        "S_probe",
+        "xy_domain",
+        "mode_axes"
+      ],
+      "sources": [
+        "fdm-perturb-api",
+        "fdm-perturb-kernel",
+        "fem-perturb-api",
+        "fem-gpu-perturb-kernel",
+        "fem-cpu-supervisor",
+        "runner-philox",
+        "runner-perturb-cpu"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-variational-acceptance",
+      "symbols": [
+        "i",
+        "h_cand",
+        "m_vec",
+        "E_terms",
+        "E_base",
+        "E_scale",
+        "dE_abs",
+        "eps_thresh"
+      ],
+      "sources": [
+        "runner-entry",
+        "runner-variational"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-brown-thermal-kick",
+      "symbols": [
+        "i",
+        "j",
+        "n",
+        "H_therm",
+        "alpha_j",
+        "kB",
+        "T_bath",
+        "gamma_mu0",
+        "mu0",
+        "Ms",
+        "V_mag",
+        "dt_dwell",
+        "m_avg",
+        "m_bar"
+      ],
+      "sources": [
+        "runner-session",
+        "fdm-set-thermal",
+        "fdm-set-integrator",
+        "fem-set-thermal",
+        "fem-set-integrator"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-auto-step-bounds",
+      "symbols": [
+        "dH0",
+        "dH_bounds"
+      ],
+      "sources": [
+        "plan-auto-estimator",
+        "ir-supervisor",
+        "plan-supervisor"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    },
+    {
+      "id": "supervisor-nucleation-spot-profile",
+      "symbols": [
+        "r",
+        "p_spot",
+        "r_spot",
+        "Ku1",
+        "Ms"
+      ],
+      "sources": [
+        "ir-voronoi",
+        "plan-supervisor",
+        "py-apply-realism"
+      ],
+      "evidence_status": "implemented_pending_docker_test"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "i",
+      "latex": "$i$",
+      "meaning": "Sweep point index along the active branch",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "j",
+      "latex": "$j$",
+      "meaning": "Active magnetic spatial cell or FEM node index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "n",
+      "latex": "$n$",
+      "meaning": "Discrete time-step index during stochastic thermal integration",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "s",
+      "latex": "$s$",
+      "meaning": "Branch sweep sign in $\\{-1, +1\\}$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_ext_i",
+      "latex": "$\\mathbf{H}_{\\text{ext}, i}$",
+      "meaning": "External magnetic field vector applied at sweep point $i$",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "H_ext_cand",
+      "latex": "$\\mathbf{H}_{\\text{ext,cand}}$",
+      "meaning": "External magnetic field vector at candidate point $h_{\\text{cand}}$",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "H_bias",
+      "latex": "$\\mathbf{H}_{\\text{bias}}$",
+      "meaning": "Constant laboratory-frame bias field of the hysteresis stage",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "h_i",
+      "latex": "$h_i$",
+      "meaning": "Swept magnetic field amplitude at settled point $i$",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "h_cand",
+      "latex": "$h_{\\text{cand}}$",
+      "meaning": "Candidate swept field amplitude $h_{i-1} + s\\,\\Delta H$",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "u_H",
+      "latex": "$\\mathbf{u}_H$",
+      "meaning": "Unit direction vector of the swept magnetic field",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "h_hat_cand",
+      "latex": "$\\hat{\\mathbf{h}}_{\\text{cand}}$",
+      "meaning": "Signed unit vector $\\operatorname{sign}(h_{\\text{cand}})\\,\\mathbf{u}_H$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "dH",
+      "latex": "$\\Delta H$",
+      "meaning": "Active online field increment magnitude",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "dH0",
+      "latex": "$\\Delta H_0$",
+      "meaning": "Initial coarse field step resolved by `auto_field_schedule` or schedule",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "dH_bounds",
+      "latex": "$\\Delta H_{\\min}, \\Delta H_{\\max}$",
+      "meaning": "Minimum and maximum adaptive field step bounds",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "dH_next",
+      "latex": "$\\Delta H_{\\text{next}}$",
+      "meaning": "Next branch field step selected by Detector 3 or Detector 5",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "H_pin_set",
+      "latex": "$\\mathcal{H}_{\\text{pin}}$",
+      "meaning": "Set of pinned milestone field amplitudes (including $0\\,\\text{mT}$, endpoints, turnarounds)",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "h_pin",
+      "latex": "$h_{\\text{pin}}$",
+      "meaning": "Element of the pinned milestone field set $\\mathcal{H}_{\\text{pin}}$",
+      "si_unit": "$\\text{mT}$"
+    },
+    {
+      "id": "mu0",
+      "latex": "$\\mu_0$",
+      "meaning": "Vacuum permeability ($4\\pi \\times 10^{-7}$)",
+      "si_unit": "$\\text{H/m}$"
+    },
+    {
+      "id": "kB",
+      "latex": "$k_B$",
+      "meaning": "Boltzmann constant ($1.380649 \\times 10^{-23}$)",
+      "si_unit": "$\\text{J/K}$"
+    },
+    {
+      "id": "gamma_mu0",
+      "latex": "$\\gamma_{\\mu 0}$",
+      "meaning": "Bare gyromagnetic ratio input used by the Brown thermal sampler",
+      "si_unit": "$\\text{m/(A}\\cdot\\text{s)}$"
+    },
+    {
+      "id": "r",
+      "latex": "$\\mathbf{r}, \\mathbf{r}_j$",
+      "meaning": "Position vector and position of magnetic DOF $j$",
+      "si_unit": "$\\text{m}$"
+    },
+    {
+      "id": "dV",
+      "latex": "$dV, \\Omega_{\\text{mag}}$",
+      "meaning": "Volume element and active magnetic domain",
+      "si_unit": "$\\text{m}^3$"
+    },
+    {
+      "id": "V_mag",
+      "latex": "$V_{\\text{mag}}, V_j$",
+      "meaning": "Total active magnetic volume and discrete cell volume of DOF $j$",
+      "si_unit": "$\\text{m}^3$"
+    },
+    {
+      "id": "Ms",
+      "latex": "$M_s, M_{s,\\text{eff}}, M_{s,j}$",
+      "meaning": "Local, volume-averaged effective, and per-DOF saturation magnetization",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "Ku1",
+      "latex": "$K_{u1}$",
+      "meaning": "First-order uniaxial magnetocrystalline anisotropy constant",
+      "si_unit": "$\\text{J/m}^3$"
+    },
+    {
+      "id": "alpha_j",
+      "latex": "$\\alpha_j$",
+      "meaning": "Dimensionless Gilbert damping parameter at DOF $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_vec",
+      "latex": "$\\mathbf{m}, \\mathbf{m}_{\\text{base}}, \\mathbf{m}_{\\text{cand}}, \\mathbf{m}_{\\text{probe}}$",
+      "meaning": "Normalized local magnetization vectors for current, saved base, candidate, and re-quenched probe states",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_prime",
+      "latex": "$\\mathbf{m}'$",
+      "meaning": "Normalized post-perturbation magnetization vector before re-settle",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_avg",
+      "latex": "$\\langle\\mathbf{m}\\rangle_i, \\langle\\mathbf{m}\\rangle_{\\text{cand}}$",
+      "meaning": "Moment-weighted average magnetization vector at point $i$ and candidate",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_hat",
+      "latex": "$\\hat{\\mathbf{m}}_{\\text{cand}}, \\hat{\\mathbf{m}}_{i-1}$",
+      "meaning": "Unit directions of $\\langle\\mathbf{m}\\rangle_{\\text{cand}}$ and $\\langle\\mathbf{m}\\rangle_{i-1}$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "m_bar",
+      "latex": "$\\overline{\\langle\\mathbf{m}\\rangle}_i$",
+      "meaning": "Time-averaged magnetization over the isothermal averaging window",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_eff",
+      "latex": "$\\mathbf{H}_{\\text{eff}}$",
+      "meaning": "Effective micromagnetic field",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "tau_max",
+      "latex": "$\\tau_{\\max,\\text{cand}}, \\tau_{\\text{tol}}$",
+      "meaning": "Candidate maximum torque norm and configured settle torque tolerance",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "E_terms",
+      "latex": "$E_{\\text{tot}, i}, E_{\\text{ex}, i}, E_{\\text{demag}, i}, E_{\\text{ani}, i}, E_{\\text{DMI}, i}, E_{\\text{Z}, i}$",
+      "meaning": "Total, exchange, demagnetizing, anisotropy, DMI, and Zeeman energies at point $i$",
+      "si_unit": "$\\text{J}$"
+    },
+    {
+      "id": "E_struct",
+      "latex": "$E_{\\text{struct}, i}$",
+      "meaning": "Internal structural energy $E_{\\text{tot}, i} - E_{\\text{Z}, i}$ excluding Zeeman energy",
+      "si_unit": "$\\text{J}$"
+    },
+    {
+      "id": "E_scale",
+      "latex": "$E_{\\text{scale}, i}$",
+      "meaning": "Positive reference energy scale preventing zero division",
+      "si_unit": "$\\text{J}$"
+    },
+    {
+      "id": "E_base",
+      "latex": "$E_{\\text{base}}, \\Delta E_{\\text{accept}}$",
+      "meaning": "Base state total energy and variational energy-drop acceptance threshold",
+      "si_unit": "$\\text{J}$"
+    },
+    {
+      "id": "dE_abs",
+      "latex": "$\\Delta E_{\\text{abs}}$",
+      "meaning": "Absolute minimum energy drop floor for variational probe acceptance",
+      "si_unit": "$\\text{J}$"
+    },
+    {
+      "id": "eps_thresh",
+      "latex": "$\\epsilon_{\\text{mono}}, \\epsilon_{E,\\text{struct}}, \\epsilon_{\\text{accept}}$",
+      "meaning": "Relative tolerance thresholds for energy monotonicity, structural jump, and probe acceptance",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "dm_thresh",
+      "latex": "$\\Delta m_i, \\Delta m_{\\max}, \\Delta m_{\\text{flat}}$",
+      "meaning": "Magnetization jump norm, overshoot threshold, and plateau flatness threshold",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "dtheta_thresh",
+      "latex": "$\\Delta\\theta_i, \\theta_{\\max}$",
+      "meaning": "Angular jump of $\\langle\\mathbf{m}\\rangle$ and maximum allowed angular jump",
+      "si_unit": "$\\text{rad}$"
+    },
+    {
+      "id": "chi_flat",
+      "latex": "$\\chi_{\\Delta}, \\chi_{\\text{flat}}$",
+      "meaning": "Finite-difference differential susceptibility and plateau susceptibility threshold",
+      "si_unit": "$1/\\text{mT}$"
+    },
+    {
+      "id": "gamma_step",
+      "latex": "$\\gamma_{\\text{shrink}}, \\gamma_{\\text{grow}}$",
+      "meaning": "Adaptive step shrink and growth multipliers",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "K_depth",
+      "latex": "$K$",
+      "meaning": "Rollback ring-buffer depth ($1 \\le K \\le 4$; allocates $K + 1$ slots)",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "N_flat",
+      "latex": "$N_{\\text{flat}}$",
+      "meaning": "Required streak of clean flat points before plateau step growth",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mask_flags",
+      "latex": "$a_j, f_j$",
+      "meaning": "Binary active-material mask and frozen-spin mask at DOF $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "theta_probe",
+      "latex": "$\\theta_{\\text{probe}}$",
+      "meaning": "Stage A transverse perturbation amplitude angle",
+      "si_unit": "$\\text{rad}$"
+    },
+    {
+      "id": "tangent_basis",
+      "latex": "$\\mathbf{e}_1, \\mathbf{e}_2$",
+      "meaning": "Orthonormal tangent basis vectors perpendicular to $\\mathbf{m}_{\\text{base}}$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "eta_philox",
+      "latex": "$\\eta_1, \\eta_2, u_\\nu^{\\text{Philox}}$",
+      "meaning": "Combined perturbation weights and zero-mean Philox-4x32-10 noise components",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "c_weights",
+      "latex": "$c_{\\text{rand}}, c_{\\text{mode}}$",
+      "meaning": "Relative weights of Philox random and low-wavenumber periodic components",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "S_probe",
+      "latex": "$S_{\\text{probe}}$",
+      "meaning": "Deterministic 64-bit seed derived from `SaddleProbe.seed`, branch, and point",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "xy_domain",
+      "latex": "$r_{j,q}, L_q, \\phi_q$",
+      "meaning": "Coordinate component along periodic axis $q$, domain length, and Philox mode phase",
+      "si_unit": "$\\text{m}$ ($\\phi_q$: $\\text{rad}$)"
+    },
+    {
+      "id": "mode_axes",
+      "latex": "$\\mathcal{A}_{\\text{mode}}, d_{\\text{act}}$",
+      "meaning": "Set of active periodic axes for low-$k$ modes and its cardinality",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_therm",
+      "latex": "$\\mathbf{H}_{\\text{therm}, j}^{\\,n}, \\sigma_j^{\\,n}, \\boldsymbol{\\xi}_j^{\\,n}$",
+      "meaning": "Brown stochastic thermal field, standard deviation, and unit Gaussian vector",
+      "si_unit": "$\\text{A/m}$ ($\\boldsymbol{\\xi}$: $1$)"
+    },
+    {
+      "id": "T_bath",
+      "latex": "$T, T_{\\text{kick}}$",
+      "meaning": "Bath temperature and Stage B thermal kick temperature",
+      "si_unit": "$\\text{K}$"
+    },
+    {
+      "id": "dt_dwell",
+      "latex": "$\\Delta t_n, t_{\\text{dwell}}, t_{\\text{avg}}$",
+      "meaning": "Fixed stochastic timestep, isothermal dwell duration, and averaging window",
+      "si_unit": "$\\text{s}$"
+    },
+    {
+      "id": "p_spot",
+      "latex": "$p_{\\text{spot}}, p_0, \\kappa_{\\text{spot}}$",
+      "meaning": "Nucleation-spot local material field, nominal material value, and multiplicative scale",
+      "si_unit": "$\\text{J/m}^3$ or $\\text{A/m}$ ($\\kappa$: $1$)"
+    },
+    {
+      "id": "r_spot",
+      "latex": "$\\mathbf{r}_{\\text{spot}}, r_{\\text{spot}}$",
+      "meaning": "Nucleation-spot center and spherical radius",
+      "si_unit": "$\\text{m}$"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "Hysteresis.supervisor",
+        "type": "Optional[str or HysteresisSupervisor]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "None, preset string in off/conservative/auto/pbc_realistic, or HysteresisSupervisor",
+        "meaning": "online hysteresis control, rollback, saddle-escape, and realism policy",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor"
+      },
+      {
+        "python": "HysteresisSupervisor.mode",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "$1$",
+        "validation": "off, conservative, auto, pbc_realistic, or custom",
+        "meaning": "preset or custom supervisor operating mode",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.mode"
+      },
+      {
+        "python": "HysteresisSupervisor.adaptive_step",
+        "type": "Optional[AdaptiveFieldStep]",
+        "default": "None",
+        "si_unit": "$1$ (steps in $\\text{mT}$)",
+        "validation": "validated AdaptiveFieldStep",
+        "meaning": "online rollback, overshoot shrink, and plateau step-growth configuration",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step"
+      },
+      {
+        "python": "HysteresisSupervisor.solver_escalation",
+        "type": "Optional[str]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "off, advise, or auto",
+        "meaning": "in-place settle escalation policy before honoring stop_stage",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.solver_escalation"
+      },
+      {
+        "python": "HysteresisSupervisor.perturbation_probe",
+        "type": "Optional[SaddleProbe]",
+        "default": "None",
+        "si_unit": "$1$ (angle in $\\text{rad}$, floor in $\\text{J}$)",
+        "validation": "validated SaddleProbe; fails closed if forced auto on non-conservative sweep",
+        "meaning": "Stage A deterministic Philox and low-k PBC transverse saddle probe",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe"
+      },
+      {
+        "python": "HysteresisSupervisor.thermal_kick",
+        "type": "Optional[ThermalKickPolicy]",
+        "default": "None",
+        "si_unit": "$1$ ($T$ in $\\text{K}$, times in $\\text{s}$)",
+        "validation": "validated ThermalKickPolicy; degrades in auto preset or fails closed if forced on unqualified lane",
+        "meaning": "Stage B finite-temperature Brown kick followed by T=0 variational quench",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick"
+      },
+      {
+        "python": "HysteresisSupervisor.isothermal",
+        "type": "Optional[IsothermalPolicy]",
+        "default": "None",
+        "si_unit": "$1$ ($T$ in $\\text{K}$, times in $\\text{s}$)",
+        "validation": "validated IsothermalPolicy; conflicts with differing problem.temperature or explicit MinimizeStep",
+        "meaning": "Mode 2 constant-temperature Heun dwell and time-averaging sweep",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal"
+      },
+      {
+        "python": "HysteresisSupervisor.grains_policy",
+        "type": "Optional[str]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "off, advise, preflight_auto, or restart_auto",
+        "meaning": "policy for Voronoi polycrystalline disorder (restart_auto is standalone-runner only)",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_policy"
+      },
+      {
+        "python": "HysteresisSupervisor.grains_preset",
+        "type": "Optional[GrainsPreset]",
+        "default": "None",
+        "si_unit": "$1$ ($d$ in $\\text{m}$, cone in $\\text{rad}$)",
+        "validation": "validated GrainsPreset",
+        "meaning": "parameters lowered in fullmag-plan to VoronoiParameterFieldIR per target magnetic object",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset"
+      },
+      {
+        "python": "HysteresisSupervisor.nucleation_spot_policy",
+        "type": "Optional[str]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "off, advise, preflight_auto, or restart_auto",
+        "meaning": "policy for localized radial nucleation defect",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot_policy"
+      },
+      {
+        "python": "HysteresisSupervisor.nucleation_spot",
+        "type": "Optional[NucleationSpot]",
+        "default": "None",
+        "si_unit": "$1$ ($r$ in $\\text{m}$)",
+        "validation": "validated NucleationSpot",
+        "meaning": "localized radial softening lowered to MaterialParameterField on ku1 if positive else ms",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot"
+      },
+      {
+        "python": "HysteresisSupervisor.budget",
+        "type": "Optional[SupervisorBudget]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "validated SupervisorBudget with positive per-branch limits",
+        "meaning": "hard per-branch rollback, probe, point, and restart termination limits",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.budget"
+      },
+      {
+        "python": "AdaptiveFieldStep.enable_shrink",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "bool",
+        "meaning": "enable online rollback and step halving on overshoot or stall",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.enable_shrink"
+      },
+      {
+        "python": "AdaptiveFieldStep.enable_grow",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "bool",
+        "meaning": "enable plateau step acceleration clamped to pinned milestones",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.enable_grow"
+      },
+      {
+        "python": "AdaptiveFieldStep.min_step_mT",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\text{mT}$",
+        "validation": "finite > 0 and <= max_step_mT when set; defaults to max(0.05, dH0/16)",
+        "meaning": "minimum allowed adaptive field increment",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.min_step_mT"
+      },
+      {
+        "python": "AdaptiveFieldStep.max_step_mT",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\text{mT}$",
+        "validation": "finite > 0 and >= min_step_mT when set; defaults to max(4*dH0, 10.0)",
+        "meaning": "maximum allowed adaptive field increment",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.max_step_mT"
+      },
+      {
+        "python": "AdaptiveFieldStep.max_dm",
+        "type": "float",
+        "default": "0.06",
+        "si_unit": "$1$",
+        "validation": "finite in (0, 2]",
+        "meaning": "Detector 3 magnetization jump norm threshold",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.max_dm"
+      },
+      {
+        "python": "AdaptiveFieldStep.max_angle_deg",
+        "type": "float",
+        "default": "15.0",
+        "si_unit": "$\\text{deg}$",
+        "validation": "finite in (0, 180]",
+        "meaning": "Detector 3 maximum angular jump of average magnetization",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.max_angle_deg"
+      },
+      {
+        "python": "AdaptiveFieldStep.max_structural_energy_jump_rel",
+        "type": "float",
+        "default": "0.10",
+        "si_unit": "$1$",
+        "validation": "finite > 0",
+        "meaning": "Detector 3 relative structural-energy jump threshold",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.max_structural_energy_jump_rel"
+      },
+      {
+        "python": "AdaptiveFieldStep.flat_dm",
+        "type": "float",
+        "default": "0.004",
+        "si_unit": "$1$",
+        "validation": "finite in (0, 2]",
+        "meaning": "Detector 5 plateau magnetization flatness threshold",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.flat_dm"
+      },
+      {
+        "python": "AdaptiveFieldStep.flat_chi_per_mT",
+        "type": "float",
+        "default": "0.001",
+        "si_unit": "$1/\\text{mT}$",
+        "validation": "finite > 0",
+        "meaning": "Detector 5 plateau differential susceptibility threshold",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.flat_chi_per_mT"
+      },
+      {
+        "python": "AdaptiveFieldStep.flat_streak",
+        "type": "int",
+        "default": "3",
+        "si_unit": "$1$",
+        "validation": "integer >= 1",
+        "meaning": "consecutive clean flat points required before step growth",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.flat_streak"
+      },
+      {
+        "python": "AdaptiveFieldStep.grow_factor",
+        "type": "float",
+        "default": "1.6",
+        "si_unit": "$1$",
+        "validation": "finite > 1",
+        "meaning": "plateau step-growth multiplier",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.grow_factor"
+      },
+      {
+        "python": "AdaptiveFieldStep.shrink_factor",
+        "type": "float",
+        "default": "0.5",
+        "si_unit": "$1$",
+        "validation": "finite in (0, 1)",
+        "meaning": "rollback step-shrink multiplier",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.shrink_factor"
+      },
+      {
+        "python": "AdaptiveFieldStep.rollback_depth",
+        "type": "int",
+        "default": "2",
+        "si_unit": "$1$",
+        "validation": "integer in 1..=4",
+        "meaning": "number of prior states retained in ring buffer (allocates K+1 slots)",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.rollback_depth"
+      },
+      {
+        "python": "AdaptiveFieldStep.preserve_exact_fields_mT",
+        "type": "Sequence[float]",
+        "default": "(0.0,)",
+        "si_unit": "$\\text{mT}$",
+        "validation": "finite float values",
+        "meaning": "exact milestone fields never skipped during plateau acceleration",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.adaptive_step.preserve_exact_fields_mT"
+      },
+      {
+        "python": "SaddleProbe.policy",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "$1$",
+        "validation": "off, advise, or auto",
+        "meaning": "Stage A saddle-probe execution authority",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.policy"
+      },
+      {
+        "python": "SaddleProbe.angle_rad",
+        "type": "float",
+        "default": "0.02",
+        "si_unit": "$\\text{rad}$",
+        "validation": "finite in (0, pi]",
+        "meaning": "transverse perturbation amplitude angle",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.angle_rad"
+      },
+      {
+        "python": "SaddleProbe.include_low_k_modes",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "bool",
+        "meaning": "include low-wavenumber PBC-compatible spatial modes with Philox noise",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.include_low_k_modes"
+      },
+      {
+        "python": "SaddleProbe.min_energy_drop_rel",
+        "type": "float",
+        "default": "1e-6",
+        "si_unit": "$1$",
+        "validation": "finite > 0",
+        "meaning": "relative total-energy drop threshold for variational acceptance",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.min_energy_drop_rel"
+      },
+      {
+        "python": "SaddleProbe.min_energy_drop_abs_j",
+        "type": "float",
+        "default": "1e-22",
+        "si_unit": "$\\text{J}$",
+        "validation": "finite >= 0",
+        "meaning": "absolute total-energy drop floor for variational acceptance",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.min_energy_drop_abs_j"
+      },
+      {
+        "python": "SaddleProbe.probe_every_n_locked",
+        "type": "int",
+        "default": "2",
+        "si_unit": "$1$",
+        "validation": "integer >= 1",
+        "meaning": "probe cadence measured in consecutive anti-aligned locked points",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.probe_every_n_locked"
+      },
+      {
+        "python": "SaddleProbe.seed",
+        "type": "int",
+        "default": "1337",
+        "si_unit": "$1$",
+        "validation": "non-negative 64-bit integer",
+        "meaning": "deterministic base seed for Philox-4x32-10 perturbation streams",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.perturbation_probe.seed"
+      },
+      {
+        "python": "ThermalKickPolicy.policy",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "$1$",
+        "validation": "off, advise, or auto",
+        "meaning": "Stage B thermal-kick plus T=0 quench execution authority",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.policy"
+      },
+      {
+        "python": "ThermalKickPolicy.temperature_K",
+        "type": "float",
+        "default": "150.0",
+        "si_unit": "$\\text{K}$",
+        "validation": "finite > 0",
+        "meaning": "temporary Brown bath temperature during Stage B kick",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.temperature_K"
+      },
+      {
+        "python": "ThermalKickPolicy.duration_s",
+        "type": "float",
+        "default": "50e-12",
+        "si_unit": "$\\text{s}$",
+        "validation": "finite > 0",
+        "meaning": "duration of fixed-step Heun stochastic kick before T=0 quench",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.duration_s"
+      },
+      {
+        "python": "ThermalKickPolicy.timestep_s",
+        "type": "float",
+        "default": "1e-13",
+        "si_unit": "$\\text{s}$",
+        "validation": "finite > 0 and <= duration_s",
+        "meaning": "fixed Stratonovich Heun timestep for Stage B kick",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.timestep_s"
+      },
+      {
+        "python": "ThermalKickPolicy.quench_to_zero_K",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "must be True for Mode 1 variational T=0 sweeps",
+        "meaning": "enforce deterministic T=0 quench and variational acceptance after kick",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.quench_to_zero_K"
+      },
+      {
+        "python": "ThermalKickPolicy.seed",
+        "type": "int",
+        "default": "271828",
+        "si_unit": "$1$",
+        "validation": "non-negative 64-bit integer",
+        "meaning": "deterministic base seed for Stage B Brown thermal noise",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.thermal_kick.seed"
+      },
+      {
+        "python": "IsothermalPolicy.temperature_K",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\text{K}$",
+        "validation": "finite > 0; must match positive problem.temperature if set",
+        "meaning": "constant finite bath temperature for Mode 2 isothermal hysteresis",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal.temperature_K"
+      },
+      {
+        "python": "IsothermalPolicy.dwell_time_s",
+        "type": "float",
+        "default": "500e-12",
+        "si_unit": "$\\text{s}$",
+        "validation": "finite > 0",
+        "meaning": "fixed-step Heun sLLG dwell duration per field point",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal.dwell_time_s"
+      },
+      {
+        "python": "IsothermalPolicy.average_window_s",
+        "type": "float",
+        "default": "100e-12",
+        "si_unit": "$\\text{s}$",
+        "validation": "finite > 0 and <= dwell_time_s",
+        "meaning": "trailing time-averaging window at end of isothermal dwell",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal.average_window_s"
+      },
+      {
+        "python": "IsothermalPolicy.timestep_s",
+        "type": "float",
+        "default": "1e-13",
+        "si_unit": "$\\text{s}$",
+        "validation": "finite > 0 and <= average_window_s",
+        "meaning": "fixed Stratonovich Heun timestep for Mode 2 dwell",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal.timestep_s"
+      },
+      {
+        "python": "IsothermalPolicy.seed",
+        "type": "int",
+        "default": "42",
+        "si_unit": "$1$",
+        "validation": "non-negative 64-bit integer",
+        "meaning": "deterministic seed for Mode 2 Brown stochastic dynamics",
+        "backend_support": "Thermal-qualified FP64 Heun lanes (see support matrix)",
+        "problem_ir": "study.supervisor.isothermal.seed"
+      },
+      {
+        "python": "GrainsPreset.grain_size_m",
+        "type": "float",
+        "default": "25e-9",
+        "si_unit": "$\\text{m}$",
+        "validation": "finite > 0",
+        "meaning": "mean Voronoi grain diameter lowered into VoronoiParameterFieldIR.grain_size",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.grain_size_m"
+      },
+      {
+        "python": "GrainsPreset.seed",
+        "type": "int",
+        "default": "1337",
+        "si_unit": "$1$",
+        "validation": "non-negative 64-bit integer",
+        "meaning": "deterministic Voronoi tessellation and disorder seed",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.seed"
+      },
+      {
+        "python": "GrainsPreset.ms_std_rel",
+        "type": "float",
+        "default": "0.03",
+        "si_unit": "$1$",
+        "validation": "finite in [0, 0.5]",
+        "meaning": "relative grain-to-grain standard deviation of Ms",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.ms_std_rel"
+      },
+      {
+        "python": "GrainsPreset.ku1_std_rel",
+        "type": "float",
+        "default": "0.05",
+        "si_unit": "$1$",
+        "validation": "finite >= 0",
+        "meaning": "relative grain-to-grain standard deviation of Ku1",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.ku1_std_rel"
+      },
+      {
+        "python": "GrainsPreset.axis_distribution",
+        "type": "str",
+        "default": "cone",
+        "si_unit": "$1$",
+        "validation": "cone, cone_around_axis, uniform_3d, or uniform_in_plane",
+        "meaning": "easy-axis orientation distribution across Voronoi grains",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.axis_distribution"
+      },
+      {
+        "python": "GrainsPreset.cone_angle_rad",
+        "type": "float",
+        "default": "0.05",
+        "si_unit": "$\\text{rad}$",
+        "validation": "finite in (0, pi]",
+        "meaning": "cone half-angle when axis_distribution is cone",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.cone_angle_rad"
+      },
+      {
+        "python": "GrainsPreset.gb_exchange_scale",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "$1$",
+        "validation": "finite in [0, 1]",
+        "meaning": "inter-grain boundary exchange scaling factor",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.gb_exchange_scale"
+      },
+      {
+        "python": "GrainsPreset.object_ids",
+        "type": "Optional[Sequence[str]]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty object ids when specified; None targets all active magnetic objects",
+        "meaning": "target magnetic objects for preflight Voronoi lowering",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.grains_preset.object_ids"
+      },
+      {
+        "python": "NucleationSpot.position_frac",
+        "type": "tuple[float, float, float]",
+        "default": "(0.25, 0.25, 0.5)",
+        "si_unit": "$1$",
+        "validation": "3 finite fractions in [0, 1]",
+        "meaning": "fractional center coordinates inside target object bounding box",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot.position_frac"
+      },
+      {
+        "python": "NucleationSpot.radius_m",
+        "type": "float",
+        "default": "20e-9",
+        "si_unit": "$\\text{m}$",
+        "validation": "finite > 0",
+        "meaning": "radial extent of localized softening defect",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot.radius_m"
+      },
+      {
+        "python": "NucleationSpot.parameter",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "$1$",
+        "validation": "auto, ku1, or ms",
+        "meaning": "material parameter softened by spot (auto picks ku1 if positive else ms)",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot.parameter"
+      },
+      {
+        "python": "NucleationSpot.scale",
+        "type": "float",
+        "default": "0.85",
+        "si_unit": "$1$",
+        "validation": "finite > 0",
+        "meaning": "multiplicative softening factor at spot center",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot.scale"
+      },
+      {
+        "python": "NucleationSpot.object_id",
+        "type": "Optional[str]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty object id when set; None targets primary magnetic object",
+        "meaning": "target magnetic object receiving the radial MaterialParameterField",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.nucleation_spot.object_id"
+      },
+      {
+        "python": "SupervisorBudget.max_rollbacks_per_branch",
+        "type": "int",
+        "default": "40",
+        "si_unit": "$1$",
+        "validation": "integer >= 0",
+        "meaning": "hard maximum rollback count per hysteresis branch",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.budget.max_rollbacks_per_branch"
+      },
+      {
+        "python": "SupervisorBudget.max_probes_per_branch",
+        "type": "int",
+        "default": "16",
+        "si_unit": "$1$",
+        "validation": "integer >= 0",
+        "meaning": "hard maximum saddle-probe count per hysteresis branch",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.budget.max_probes_per_branch"
+      },
+      {
+        "python": "SupervisorBudget.max_points_per_branch",
+        "type": "int",
+        "default": "500",
+        "si_unit": "$1$",
+        "validation": "integer >= 1",
+        "meaning": "hard maximum settled points per hysteresis branch",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.supervisor.budget.max_points_per_branch"
+      },
+      {
+        "python": "SupervisorBudget.max_restarts",
+        "type": "int",
+        "default": "1",
+        "si_unit": "$1$",
+        "validation": "integer >= 0 (standalone runner caps at 1)",
+        "meaning": "hard maximum standalone restart_auto attempts from point 0",
+        "backend_support": "Standalone runner only (API emits comparison advisory)",
+        "problem_ir": "study.supervisor.budget.max_restarts"
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "py-hysteresis",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class Hysteresis",
+      "responsibility": "Public hysteresis stage accepting supervisor and lowering to ProblemIR."
+    },
+    {
+      "id": "py-supervisor",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class HysteresisSupervisor",
+      "responsibility": "Top-level Python supervisor policy and preset factory."
+    },
+    {
+      "id": "py-builder",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_hysteresis_sweep",
+      "responsibility": "Stage-first authoring entrypoint expanding supervisor presets and configurations."
+    },
+    {
+      "id": "py-apply-realism",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "apply_realism",
+      "responsibility": "Lowers GrainsPreset and NucleationSpot directly onto a magnetic object via fm.fields.voronoi / fm.fields.radial."
+    },
+    {
+      "id": "test-py-supervisor",
+      "path": "packages/fullmag-py/tests/test_hysteresis_supervisor.py",
+      "symbol": "class HysteresisSupervisorDslTests",
+      "responsibility": "Python unit tests for presets, validation errors, apply_realism, IR serialization, and canonical script round-trip."
+    },
+    {
+      "id": "ir-study",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "StudyIR",
+      "responsibility": "Canonical ProblemIR Hysteresis variant hosting optional supervisor."
+    },
+    {
+      "id": "ir-supervisor",
+      "path": "crates/fullmag-ir/src/hysteresis_supervisor.rs",
+      "symbol": "HysteresisSupervisorIR",
+      "responsibility": "Canonical ProblemIR supervisor schema, enums, validation, and PlannedHysteresisSupervisorIR."
+    },
+    {
+      "id": "ir-voronoi",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "VoronoiParameterFieldIR",
+      "responsibility": "Existing polycrystalline grain field IR produced by preflight GrainsPreset lowering."
+    },
+    {
+      "id": "ir-validation",
+      "path": "crates/fullmag-ir/src/lib.rs",
+      "symbol": "validate_study_contracts",
+      "responsibility": "ProblemIR validation entry point rejecting invalid hysteresis supervisor contracts."
+    },
+    {
+      "id": "plan-auto-estimator",
+      "path": "crates/fullmag-plan/src/hysteresis_auto.rs",
+      "symbol": "estimate_hysteresis_auto_field_from_inputs",
+      "responsibility": "Provides initial coarse step dH0 composed with supervisor default adaptive bounds."
+    },
+    {
+      "id": "plan-supervisor",
+      "path": "crates/fullmag-plan/src/hysteresis_supervisor.rs",
+      "symbol": "resolve_and_lower_hysteresis_supervisor",
+      "responsibility": "Preset expansion, thermal lane qualification, Lyapunov gating, symmetry audit, and preflight Voronoi/radial lowering prior to plan freeze."
+    },
+    {
+      "id": "fdm-alloc-ring",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_supervisor_alloc_ring_v1",
+      "responsibility": "Zero-rebuild setup-time VRAM ring-buffer allocation for single-grid FP32/FP64 and multilayer FDM GPU."
+    },
+    {
+      "id": "fdm-perturb-api",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_supervisor_perturb_v1",
+      "responsibility": "Dispatches native CUDA Philox-4x32-10 + PBC low-k mode perturbation directly on d_m."
+    },
+    {
+      "id": "fdm-set-thermal",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_set_thermal_v1",
+      "responsibility": "Zero-allocation runtime Brown noise toggle on pre-allocated thermal_noise buffer."
+    },
+    {
+      "id": "fdm-set-integrator",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_set_integrator_v1",
+      "responsibility": "Zero-allocation runtime integrator switching (e.g. to/from fixed-step HEUN)."
+    },
+    {
+      "id": "fdm-perturb-kernel",
+      "path": "backends/fdm/kernels/supervisor_perturb.cu",
+      "symbol": "supervisor_perturb_kernel",
+      "responsibility": "Native CUDA Philox-4x32-10 transverse + low-k periodic kernel skipping inactive/frozen cells."
+    },
+    {
+      "id": "fem-alloc-ring",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_supervisor_alloc_ring_v1",
+      "responsibility": "Zero-rebuild setup-time host/VRAM ring-buffer allocation for native FEM CPU and GPU."
+    },
+    {
+      "id": "fem-perturb-api",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_supervisor_perturb_v1",
+      "responsibility": "Dispatches vertex-coordinate Philox-4x32-10 + low-k perturbation on FEM CPU/GPU."
+    },
+    {
+      "id": "fem-set-thermal",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_set_thermal_v1",
+      "responsibility": "Zero-allocation runtime Brown noise toggle on pre-allocated thermal_brown buffer."
+    },
+    {
+      "id": "fem-set-integrator",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_set_integrator_v1",
+      "responsibility": "Zero-allocation runtime integrator switching for FEM CPU and GPU."
+    },
+    {
+      "id": "fem-gpu-perturb-kernel",
+      "path": "backends/fem/gpu/cuda/kernels/supervisor_perturb.cu",
+      "symbol": "fem_supervisor_perturb_kernel",
+      "responsibility": "Native CUDA Philox-4x32-10 + vertex-coordinate low-k perturbation kernel for FEM GPU."
+    },
+    {
+      "id": "fem-cpu-supervisor",
+      "path": "backends/fem/cpu/mfem/runtime/hysteresis_supervisor.cpp",
+      "symbol": "supervisor_perturb",
+      "responsibility": "Native C++ host ring-buffer, Philox-4x32-10 + low-k perturbation, and in-place thermal/integrator controls for FEM CPU."
+    },
+    {
+      "id": "runner-session",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisBackendSession",
+      "responsibility": "Persistent FDM/FEM CPU/GPU session extended with ring buffer, perturbation, and thermal toggle hooks."
+    },
+    {
+      "id": "runner-entry",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "run_planned_hysteresis_with_live_preview_and_session",
+      "responsibility": "Stage execution loop integrating the online supervisor state machine and Zarr/live logging."
+    },
+    {
+      "id": "runner-energy-scale",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "characteristic_energy_scale_j",
+      "responsibility": "Computes positive reference energy scale E_scale from structural/total energy and magnetic volume moment floor."
+    },
+    {
+      "id": "runner-zeeman-shift",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "zeeman_shifted_energy_j",
+      "responsibility": "Exact O(1) shifted energy E_tot(m_{i-1}; h_cand) with zero extra backend evaluations."
+    },
+    {
+      "id": "runner-monotonicity",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "check_energy_monotonicity_violation",
+      "responsibility": "T=0 conservative Lyapunov energy-rise rejection guard (Detector 1)."
+    },
+    {
+      "id": "runner-overshoot",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "check_overshoot_jump",
+      "responsibility": "Evaluates magnetization jump, relative structural energy jump, and angular jump thresholds (Detector 3)."
+    },
+    {
+      "id": "runner-saddle-lock",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "is_anti_aligned_saddle_locked",
+      "responsibility": "Flags anti-aligned uniform low-torque lock-in states for saddle probing (Detector 4)."
+    },
+    {
+      "id": "runner-variational",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "is_variational_escape_accepted",
+      "responsibility": "Enforces strict E_probe < E_base - dE_accept variational acceptance criterion."
+    },
+    {
+      "id": "runner-flat-step",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "is_clean_flat_step",
+      "responsibility": "Evaluates plateau flatness criteria prior to step growth (Detector 5)."
+    },
+    {
+      "id": "runner-cursor",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "AdaptiveBranchCursor",
+      "responsibility": "Advances dH shrink/grow clamped against pinned milestones and per-branch budgets."
+    },
+    {
+      "id": "runner-cpu-ring",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "CpuHostRingBuffer",
+      "responsibility": "Pre-allocated zero-loop-allocation host ring buffer for FDM CPU rollback and probe scratch."
+    },
+    {
+      "id": "runner-philox",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "philox4x32_10",
+      "responsibility": "Bit-identical counter-based Philox-4x32-10 generator matching CUDA and C++ backends."
+    },
+    {
+      "id": "runner-perturb-cpu",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "perturb_grid_slice_rayon",
+      "responsibility": "Parallel transverse + PBC low-k mode perturbation respecting active and frozen cell masks."
+    },
+    {
+      "id": "runner-recorder",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "HysteresisSupervisorRecorder",
+      "responsibility": "Emits hysteresis_supervisor_log.json, hysteresis_supervisor_summary.json, and live hysteresis_supervisor_live.jsonl."
+    }
+  ]
+}

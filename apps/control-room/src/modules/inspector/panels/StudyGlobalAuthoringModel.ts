@@ -545,14 +545,29 @@ export function buildStudyGlobalMergePatch(
   if (!context.executionProfileBound) {
     const requestedCpuThreads = optionalPositiveInteger(draft.requestedCpuThreads);
     study.requested_cpu_threads = requestedCpuThreads;
+    const requestedDeviceNormalized = requiredText(draft.requestedDevice, "auto")
+      .trim()
+      .toLowerCase();
     const baselineGpu = context.baselineDraft?.gpuSelection;
     const nextGpu = draft.gpuSelection;
+    const clearingGpuForCpu =
+      requestedDeviceNormalized === "cpu" &&
+      (baselineGpu !== undefined ||
+        nextGpu !== undefined ||
+        (context.baselineDraft !== undefined &&
+          context.baselineDraft.requestedDevice.trim().toLowerCase() !== "cpu"));
     const gpuChanged =
+      !clearingGpuForCpu &&
       nextGpu !== undefined &&
       (baselineGpu === undefined
         ? !gpuSelectionDraftsEqual(nextGpu, DEFAULT_GPU_SELECTION_DRAFT)
         : !gpuSelectionDraftsEqual(nextGpu, baselineGpu));
-    if (gpuChanged && nextGpu) {
+    if (clearingGpuForCpu) {
+      study.compute_resources = {
+        schema_version: "compute_resources.v1",
+        gpu: null,
+      };
+    } else if (gpuChanged && nextGpu) {
       const wire = gpuSelectionDraftToWire(nextGpu);
       const gpuPayload: JsonObject = {
         devices_per_task: 1,

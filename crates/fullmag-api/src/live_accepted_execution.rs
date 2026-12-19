@@ -3269,7 +3269,9 @@ fn prepare_live_accepted_with_session_dir(
     for step in study.steps.iter_mut().filter(|step| step.enabled) {
         use fullmag_authoring::{StudyPortDataKind, StudyPrimitiveStageKind, StudyStepKind};
         if matches!(&step.kind, StudyStepKind::Primitive {
-            stage_kind: StudyPrimitiveStageKind::Run | StudyPrimitiveStageKind::Relax,
+            stage_kind: StudyPrimitiveStageKind::Run
+                | StudyPrimitiveStageKind::Relax
+                | StudyPrimitiveStageKind::Hysteresis,
         }) && !step.outputs.iter().any(|output| output.data_kind == StudyPortDataKind::State)
         {
             crate::live_accepted_continuation::declare_final_state_output(step);
@@ -3944,9 +3946,10 @@ fn select_live_step(
     let expected_kind = match command_kind {
         "run" => StudyPrimitiveStageKind::Run,
         "relax" => StudyPrimitiveStageKind::Relax,
+        "hysteresis" => StudyPrimitiveStageKind::Hysteresis,
         _ => return Err(ApiError::unprocessable_with_code(
             "accepted_compute_target_unsupported",
-            "selected stage execution requires Run or Relax",
+            "selected stage execution requires Run, Relax, or Hysteresis",
         )),
     };
     let candidates = study
@@ -4037,6 +4040,7 @@ fn apply_live_accepted_observation_output_defaults(study: &mut fullmag_authoring
                 *stage_kind,
                 fullmag_authoring::StudyPrimitiveStageKind::Run
                     | fullmag_authoring::StudyPrimitiveStageKind::Relax
+                    | fullmag_authoring::StudyPrimitiveStageKind::Hysteresis
             ),
             _ => false,
         };
@@ -4059,7 +4063,7 @@ fn accepted_gpu_scope_error(step_id: &str) -> ApiError {
     ApiError::unprocessable_with_code(
         "accepted_gpu_scope_unsupported",
         format!(
-            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, explicit FEM ProjectedGradientBb, strict FP64 FEM Eigenmodes, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
+            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, Hysteresis, explicit FEM ProjectedGradientBb, strict FP64 FEM Eigenmodes, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
         ),
     )
 }
@@ -4107,6 +4111,12 @@ fn bounded_gpu_scope(problem: &fullmag_ir::ProblemIR) -> bool {
             problem.backend_policy.requested_backend,
             fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
         ),
+        fullmag_ir::StudyIR::Hysteresis { .. } => {
+            matches!(
+                problem.backend_policy.requested_backend,
+                fullmag_ir::BackendTarget::Fdm | fullmag_ir::BackendTarget::Fem
+            )
+        }
         fullmag_ir::StudyIR::Eigenmodes { .. } => {
             problem.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
                 && problem.backend_policy.execution_precision
@@ -6208,7 +6218,8 @@ fn has_sequential_physical_pipeline(scene: &fullmag_authoring::SceneDocument) ->
         nodes.iter().map(|node| match node {
             fullmag_authoring::StudyPipelineNode::Primitive(node) if node.enabled
                 && matches!(node.stage_kind, fullmag_authoring::StudyPrimitiveStageKind::Run
-                    | fullmag_authoring::StudyPrimitiveStageKind::Relax) => 1,
+                    | fullmag_authoring::StudyPrimitiveStageKind::Relax
+                    | fullmag_authoring::StudyPrimitiveStageKind::Hysteresis) => 1,
             fullmag_authoring::StudyPipelineNode::Group(node) if node.enabled => physical_count(&node.children),
             _ => 0,
         }).fold(0, |count, next| (count + next).min(2))
@@ -7853,5 +7864,25 @@ study.stages.add_run(until=1e-12)
             held_supersession_wait_timeout_from_raw(Some("22500")),
             std::time::Duration::from_millis(22_500),
         );
+    }
+
+    #[test]
+    fn bounded_gpu_scope_admits_fdm_and_fem_hysteresis_studies() {
+        let mut fdm_problem = fullmag_ir::ProblemIR::bootstrap_example();
+        fdm_problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+        fdm_problem.study = serde_json::from_value(serde_json::json!({
+            "kind": "hysteresis",
+            "field_min_mT": -50.0,
+            "field_max_mT": 50.0,
+            "field_step_mT": 10.0,
+            "direction": [1.0, 0.0, 0.0],
+            "sampling": { "outputs": [] }
+        }))
+        .expect("hysteresis study ir");
+        assert!(bounded_gpu_scope(&fdm_problem));
+
+        let mut fem_problem = fdm_problem.clone();
+        fem_problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        assert!(bounded_gpu_scope(&fem_problem));
     }
 }

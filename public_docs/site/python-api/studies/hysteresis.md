@@ -20,8 +20,9 @@ physics-based `"auto"` bounds and step sizing via `field_min_mT="auto"`,
 `field_max_mT="auto"`, `field_step_mT="auto"`, and `fm.AutoFieldSchedule`),
 optional constant laboratory-frame `bias_field_mT`, per-point `settle_pipeline`,
 and snapshot `storage` policy. Near a switching field, reduce the field step
-(via `schedule_refinements`, `adaptive_refinement`, or automatic adaptive
-synthesis enabled by default in `AutoFieldSchedule`) and verify that the
+(via `schedule_refinements`, `adaptive_refinement`, automatic adaptive
+synthesis enabled by default in `AutoFieldSchedule`, or the online
+`HysteresisSupervisor` control loop via `supervisor="auto"`) and verify that the
 switching field is converged.
 
 **Interaction with earlier script state (`study.b_ext`, `study.solver`, and
@@ -110,6 +111,36 @@ using the analytical Layer-A bounds. You can also mix explicit bounds with
 `field_step_mT="auto"` (for example `field_min_mT=-120, field_max_mT=120,
 field_step_mT="auto"`).
 
+### Online hysteresis supervision and nucleation control (`HysteresisSupervisor`)
+
+Pass `supervisor="conservative"`, `supervisor="auto"`,
+`supervisor="pbc_realistic"`, or an explicit `fm.HysteresisSupervisor(...)` to
+`study.stages.add_hysteresis_sweep(...)` to enable zero-overhead online field
+stepping, bounded ring-buffer rollback, in-place solver escalation, and saddle
+escape control:
+
+- **Two-layer Hamiltonian integrity:** in-loop numerical actions (adaptive
+  $\Delta H$ shrink/grow, rollback up to `rollback_depth` points, in-place
+  `PG-BB` $\to$ `LLG` escalation, deterministic Philox-4x32-10 + low-$k$ PBC
+  transverse probes, and Stage B `thermal_kick` + $T = 0$ quench) never
+  permanently alter the sample Hamiltonian. At $T = 0$, any escape probe is
+  accepted strictly when $E_{\text{tot}}(\mathbf{m}_{\text{probe}}) < E_{\text{base}} - \Delta E_{\text{accept}}$;
+  otherwise exact $\mathbf{m}_{\text{base}}$ is restored (`minimum_certified`).
+- **Model-level sample realism:** `GrainsPreset` (Voronoi polycrystalline
+  disorder) and `NucleationSpot` (radial softening of $K_{u1}$ when positive,
+  else $M_s$) never mutate mid-branch; they apply strictly preflight (either via
+  `grains_policy="preflight_auto"` / `nucleation_spot_policy="preflight_auto"`
+  or explicitly via `magnet.apply_realism(grains=..., nucleation_spot=...)`).
+  For finite-temperature sweeps, pass `isothermal=fm.IsothermalPolicy(temperature_K=...)`
+  to run fixed-step Heun dwell and trailing time averaging.
+- **Zero-Rebuild execution:** when `supervisor` is omitted or `"off"`, zero
+  extra allocations or kernels execute. When active, ring-buffer slots
+  ($K + 1 \le 5$) and optional thermal buffers are pre-allocated once at
+  session setup (`create_count = 1`, `step_device_allocation_count = 0`).
+  Non-conservative STT/SOT sweeps (`dc_bias_current != 0`) automatically disable
+  Lyapunov energy checks and variational probes with explicit provenance while
+  keeping stall, overshoot, and plateau detectors active.
+
 (python-api-studies-hysteresis-symbols-and-si-units)=
 ## Symbols and SI units
 
@@ -181,6 +212,7 @@ Field schedules and `bias_field_mT` are authored and displayed in millitesla
 | `Hysteresis.circuit_id` | `str \| None` | `None` | $1$ | Nonempty when set | Select an external circuit | MTJ studies | `circuit_id` |
 | `Hysteresis.bias_field_mT` | `tuple[float, float, float] \| None` | `None` | $\text{mT}$ | Exactly 3 finite values; fixed laboratory-frame vector | Constant bias $\mu_0 \mathbf{H}_{\text{bias}}$ added at every sweep point | FEM/FDM CPU/GPU | `bias_field_mT` |
 | `Hysteresis.dynamics` | `MagneticDynamics \| None` | `None` | $1$ | LLG dynamics only (LLB rejected); populated automatically from `study.solver(...)` | Inherited solver defaults (timestep, integrator, $\gamma$) for LLG settle steps | FEM/FDM CPU/GPU | `dynamics` |
+| `Hysteresis.supervisor` | `str \| HysteresisSupervisor \| None` | `None` | $1$ | `None`, `"off"`, `"conservative"`, `"auto"`, `"pbc_realistic"`, or validated `HysteresisSupervisor` | Online adaptive step, rollback, solver escalation, variational saddle probe, isothermal dwell, and preflight realism policy | FEM/FDM CPU/GPU | `supervisor` |
 
 ### Companion schedule, settle, and storage schemas
 
@@ -198,6 +230,14 @@ Field schedules and `bias_field_mT` are authored and displayed in millitesla
 | `SettlePipeline` / `SettleTree` / `SettleBranch` | `steps`; `default`, `branches`; `when`, `run` | Ordered fallback pipeline or branch-conditioned settle tree |
 | `RelaxStep` / `MinimizeStep` / `DynamicsSettleStep` | `method` (`llg_overdamped` / `projected_gradient_bb` / `heun_dynamics_settle`), tolerances, `max_steps`, `applies_to`, `stop_criteria`, `timestep_s`, `max_pseudotime_s`, `max_physical_time_s`, `on_non_convergence`, `retry_timestep_scale`, `retry_max_attempts` | Per-point settle steps inside a pipeline or tree |
 | `HysteresisStorage` | `scalar_history=True`, `magnetization="selected"`, `every_n=5`, `key_events=True`, `key_event_threshold_dm=0.02` | Snapshot retention policy across loop points |
+| `HysteresisSupervisor` | `mode="auto"`, `adaptive_step=None`, `solver_escalation=None`, `perturbation_probe=None`, `thermal_kick=None`, `isothermal=None`, `grains_policy=None`, `grains_preset=None`, `nucleation_spot_policy=None`, `nucleation_spot=None`, `budget=None`; presets `.off()`, `.conservative()`, `.auto()`, `.pbc_realistic()` | Top-level online hysteresis control, saddle-escape, and preflight sample realism policy |
+| `AdaptiveFieldStep` | `enable_shrink=True`, `enable_grow=True`, `min_step_mT=None`, `max_step_mT=None`, `max_dm=0.06`, `max_angle_deg=15.0`, `max_structural_energy_jump_rel=0.10`, `flat_dm=0.004`, `flat_chi_per_mT=0.001`, `flat_streak=3`, `grow_factor=1.6`, `shrink_factor=0.5`, `rollback_depth=2`, `preserve_exact_fields_mT=(0.0,)` | Online rollback depth ($1..4$), switching overshoot refinement, and plateau step acceleration with pinned milestones |
+| `SaddleProbe` | `policy="auto"`, `angle_rad=0.02`, `include_low_k_modes=True`, `min_energy_drop_rel=1e-6`, `min_energy_drop_abs_j=1e-22`, `probe_every_n_locked=2`, `seed=1337` | Stage A deterministic Philox-4x32-10 + PBC low-$k$ transverse saddle-escape probe with variational $E_{\text{tot}}$ acceptance |
+| `ThermalKickPolicy` | `policy="auto"`, `temperature_K=150.0`, `duration_s=50e-12`, `timestep_s=1e-13`, `quench_to_zero_K=True`, `seed=271828` | Stage B finite-$T$ Brown kick + $T = 0$ quench variational probe on thermal-qualified FP64 Heun lanes |
+| `IsothermalPolicy` | `temperature_K` (required), `dwell_time_s=500e-12`, `average_window_s=100e-12`, `timestep_s=1e-13`, `seed=42` | Mode 2 constant-temperature fixed-step Heun dwell and trailing time-averaging sweep |
+| `GrainsPreset` | `grain_size_m=25e-9`, `seed=1337`, `ms_std_rel=0.03`, `ku1_std_rel=0.05`, `axis_distribution="cone"`, `cone_angle_rad=0.05`, `gb_exchange_scale=1.0`, `object_ids=None` | Preflight Voronoi polycrystalline disorder preset lowered to `VoronoiParameterFieldIR` (also usable directly via `magnet.apply_realism(...)`) |
+| `NucleationSpot` | `position_frac=(0.25, 0.25, 0.5)`, `radius_m=20e-9`, `parameter="auto"`, `scale=0.85`, `object_id=None` | Preflight localized radial defect lowered to `MaterialParameterField.radial` on `ku1` (if $K_{u1} > 0$) else `ms` |
+| `SupervisorBudget` | `max_rollbacks_per_branch=40`, `max_probes_per_branch=16`, `max_points_per_branch=500`, `max_restarts=1` | Hard per-branch intervention caps guaranteeing deterministic termination |
 
 The canonical stage entrypoints `study.stages.add_hysteresis_sweep(...)` and
 `study.stages.add_hysteresis_branch(field_values_t=..., timestep=..., direction=..., settle=..., save_state=...)`
@@ -305,14 +345,85 @@ study.stages.add_hysteresis_sweep(
 )
 ```
 
+### Online supervisor and preflight sample realism example
+
+```python
+# %% Supervised hysteresis on a 2D-PBC uniaxial thin film with preflight grains
+import fullmag as fm
+
+nm = 1.0e-9
+study = fm.study("pbc_uniaxial_supervised_hysteresis")
+study.engine("fdm")
+study.device("gpu", precision="double")
+study.mode("strict")
+
+study.universe(mode="manual", size=(256 * nm, 256 * nm, 10 * nm), center=(0.0, 0.0, 0.0))
+study.cell(4 * nm, 4 * nm, 10 * nm)
+study.pbc(x=True, y=True, z=False)
+
+film = study.geometry(fm.Box(256 * nm, 256 * nm, 10 * nm), name="film")
+film.Ms = 800.0e3
+film.Aex = 13.0e-12
+film.Ku1 = 50.0e3
+film.anisU = (1.0, 0.0, 0.0)
+film.alpha = 0.02
+film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+
+# Optional explicit preflight realism helper (lowers directly to fm.fields.voronoi / radial):
+film.apply_realism(
+    grains=fm.GrainsPreset(grain_size_m=25 * nm, seed=1337, ms_std_rel=0.03, ku1_std_rel=0.05),
+)
+study.exchange()
+study.demag()
+
+# %% Online adaptive stepping, rollback, and variational T=0 saddle-escape control
+study.stages.add_hysteresis_sweep(
+    field_min_mT="auto",
+    field_max_mT="auto",
+    field_step_mT="auto",
+    direction=(1.0, 0.0, 0.0),
+    branch_mode="major_loop",
+    supervisor=fm.HysteresisSupervisor(
+        mode="auto",
+        adaptive_step=fm.AdaptiveFieldStep(
+            enable_shrink=True,
+            enable_grow=True,
+            rollback_depth=2,
+            preserve_exact_fields_mT=(0.0,),
+        ),
+        perturbation_probe=fm.SaddleProbe(
+            policy="auto",
+            angle_rad=0.02,
+            include_low_k_modes=True,
+            seed=1337,
+        ),
+        thermal_kick=fm.ThermalKickPolicy(
+            policy="auto",
+            temperature_K=150.0,
+            duration_s=50e-12,
+            timestep_s=1e-13,
+            quench_to_zero_K=True,
+            seed=271828,
+        ),
+        budget=fm.SupervisorBudget(
+            max_rollbacks_per_branch=40,
+            max_probes_per_branch=16,
+            max_points_per_branch=500,
+            max_restarts=1,
+        ),
+    ),
+    storage=fm.HysteresisStorage(magnetization="key_events", scalar_history=True),
+)
+```
+
 (python-api-studies-hysteresis-problem-ir)=
 ## ProblemIR
 
 `Hysteresis.to_ir()` emits `{"kind": "hysteresis", ...}` including
 `field_unit_provenance`, `measurement_axis`, `initial_protocol`, `branch_mode`,
 `sampling`, and optional sweep, orientation, `bias_field_mT`, `dynamics`,
-refinement, minor-loop, settle, and storage extensions. Optional keys are
-omitted when left at default.
+`supervisor`, refinement, minor-loop, settle, and storage extensions. Optional
+keys (including `supervisor` when `None`) are omitted when left at default.
 
 ```json
 {
@@ -351,19 +462,28 @@ and—when automatic field estimation is used—`auto_field_resolution`, pairing
 requested `AutoFieldSchedule` intent with the Layer-A analytical estimate,
 Layer-B saturation probe outcome, and resolved `resolved_field_min_mT`,
 `resolved_field_max_mT`, `resolved_field_step_mT`, and
-`resolved_adaptive_min_step_mT`.
+`resolved_adaptive_min_step_mT`. When `supervisor` is active, the runner also
+emits `hysteresis_supervisor_log.json` (`fullmag.hysteresis_supervisor_log.v1`),
+`hysteresis_supervisor_summary.json` (`fullmag.hysteresis_supervisor_summary.v1`),
+and—during live out-of-process runs—append-only `hysteresis_supervisor_live.jsonl`
+exposed via `GET /v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log`.
 
 (python-api-studies-hysteresis-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
 Requested intent (field schedule, `bias_field_mT`, inherited `dynamics`,
-protocol, branch mode, settle pipeline, and storage) is preserved verbatim in
-Python, `ProblemIR`, and canonical script / `SceneDocument` round trips.
-Resolved execution (backend lane, integrator resolution of `"auto"` to `rk23`
-or `heun`, persistent session counters, and actual settle algorithm trace) is
-recorded separately in execution provenance. Validation errors reject zero field
-steps, non-finite `bias_field_mT`, LLB dynamics, invalid protocols/axes,
-inconsistent settle pipelines, and `fem.gpu_bb_preconditioner` without a
+`supervisor` preset/overrides, protocol, branch mode, settle pipeline, and
+storage) is preserved verbatim in Python, `ProblemIR`, and canonical script /
+`SceneDocument` round trips. Resolved execution (backend lane, integrator
+resolution of `"auto"` to `rk23` or `heun`, persistent session counters,
+resolved supervisor preset expansion, thermal qualification/degradation,
+Lyapunov gating, and actual settle algorithm trace) is recorded separately in
+execution provenance. Validation errors reject zero field steps, non-finite
+`bias_field_mT`, LLB dynamics, invalid protocols/axes, out-of-range
+`rollback_depth` (outside `1..4`), invalid supervisor policies/thresholds,
+conflicting `isothermal` + positive `problem.temperature` or `MinimizeStep`,
+forced variational probes on non-conservative STT/SOT sweeps, inconsistent
+settle pipelines, and `fem.gpu_bb_preconditioner` without a
 `projected_gradient_bb` step. Unsupported combinations fail capability checks
 without silent GPU-to-CPU fallback.
 
@@ -447,8 +567,8 @@ Status: Stage authoring, $M(B)$ loop plotting, and snapshot replay are `partial`
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |
-| Sweep field bounds, `Auto (physics)` live estimator, steps, & settle tolerance (`HysteresisStageSpec`) | `Model Explorer -> Stages -> Add stage -> Hysteresis` (`HysteresisStageSpec`) | `partial` | Submit stage draft (manual uniform, `Auto (physics)` with live Layer-A preview & one-click copy to manual bounds, or piecewise segments) and trigger stage compute; downstream result resources are invalidated |
-| Interactive $M(B)$ hysteresis curve & snapshot scrub | `Analysis Plots` (`HysteresisChart`) linked with `PlanarSnapshotNavigator` (2D) & `HysteresisReplayGlyphLayer` (3D) | `inspection-only` | Clicking any point updates `Selection` (`stageId`, `snapshotId`, `field_value_mT`, `branch_id`) for synchronized 2D/3D replay |
+| Sweep field bounds, `Auto (physics)` live estimator, `Supervisor & Nucleation Control`, steps, & settle tolerance (`HysteresisStageSpec`) | `Model Explorer -> Stages -> Add stage -> Hysteresis` (`HysteresisStageSpec`) | `partial` | Submit stage draft (manual uniform, `Auto (physics)` with live Layer-A preview & one-click copy to manual bounds, piecewise segments, or `HysteresisSupervisor` presets/custom switches) and trigger stage compute; downstream result resources are invalidated |
+| Interactive $M(B)$ hysteresis curve, supervisor markers, live decision log & snapshot scrub | `Analysis Plots` (`HysteresisChart`, `HysteresisSupervisorInspector`) linked with `PlanarSnapshotNavigator` (2D) & `HysteresisReplayGlyphLayer` (3D) | `inspection-only` | Clicking any point or supervisor event marker updates `Selection` (`stageId`, `snapshotId`, `field_value_mT`, `branch_id`) for synchronized 2D/3D replay; advisory cards offer 1-click comparison variant launch |
 | Arbitrary `SettlePipeline` / `SettleTree` schedules | `Model Explorer -> Stages -> <stage>` | `Python-only` | Stage renders read-only metadata in UI; authored in Python |
 
 ```{image} /_static/images/ui/charts-hysteresis-loop-playback.png
@@ -481,3 +601,6 @@ Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/stud
 | Field & bias resolution | [`crates/fullmag-runner/src/hysteresis.rs`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L6370) | [`resolve_hysteresis_bias`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L6370), [`hysteresis_applied_field`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L6407) | Explicit `bias_field_mT` resolution and $\mathbf{H}_{\text{ext}, i} = \mathbf{H}_{\text{bias}} + h_i \mathbf{u}_H$ | `hysteresis::tests` (84/84) & 5 E2E runs |
 | Persistent 4-lane reuse | [`crates/fullmag-runner/src/hysteresis.rs`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L3825) | [`HysteresisBackendSession`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L3825) | Cross-lane persistent CUDA FDM, multilayer CUDA FDM, and native FEM CPU/GPU session reuse | GPU/CPU parity tests on RTX 4080 SUPER |
 | Moment-weighted FEM averaging | [`crates/fullmag-runner/src/hysteresis.rs`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L5341) | [`fem_accumulate_cell_nodal_moment_weights`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/crates/fullmag-runner/src/hysteresis.rs#L5341) | Lumped nodal moment weights for `Tet4` and $2\times2\times2$ Gauss-Legendre `Hex8` cells | `hysteresis::tests` |
+| Online supervisor DSL & realism helper | `packages/fullmag-py/src/fullmag/model/study.py`, `packages/fullmag-py/src/fullmag/world.py` | `class HysteresisSupervisor`, `apply_realism` | Public supervisor dataclasses (`AdaptiveFieldStep`, `SaddleProbe`, `ThermalKickPolicy`, `IsothermalPolicy`, `GrainsPreset`, `NucleationSpot`, `SupervisorBudget`) and `MagnetHandle.apply_realism` | `test_hysteresis_supervisor.py` |
+| Supervisor IR & preflight planner lowering | `crates/fullmag-ir/src/hysteresis_supervisor.rs`, `crates/fullmag-plan/src/hysteresis_supervisor.rs` | `HysteresisSupervisorIR`, `resolve_and_lower_hysteresis_supervisor` | Canonical supervisor IR validation, preset expansion, thermal qualification, Lyapunov gating, and preflight Voronoi/radial lowering | `fullmag-ir` & `fullmag-plan` tests |
+| Online supervisor engine & live JSONL log | `crates/fullmag-runner/src/hysteresis_supervisor.rs` | `AdaptiveBranchCursor`, `HysteresisSupervisorRecorder` | Detectors 1–5, ring-buffer rollback, Philox-4x32-10 perturbation, variational acceptance, and live JSONL/JSON artifact recording | `fullmag-runner` tests |

@@ -102,6 +102,8 @@ import {
   ANALYSIS_HYSTERESIS_POINT_PATH,
   ANALYSIS_HYSTERESIS_STAGE_SETTLE_TRACE_PATH,
   ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
+  ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
+  ANALYSIS_HYSTERESIS_SUPERVISOR_COMPARISON_VARIANT_PATH,
   API_CONTRACT_VERSION_HEADER,
   SCRIPT_AUTHORING_PIN_HEADER,
   DATA_FIELD_AVAILABILITY_PATH,
@@ -580,6 +582,9 @@ import type {
   HysteresisSettlePipelineSchema,
   HysteresisSettleTraceEntrySchema,
   HysteresisSettleTraceResource,
+  HysteresisSupervisorLogResource,
+  HysteresisSupervisorComparisonVariantRequest,
+  HysteresisSupervisorComparisonVariantResponse,
   HysteresisStagePlanSchema,
   HysteresisStageSaturationSchema,
   MaterialParameterFieldListResource,
@@ -3376,6 +3381,26 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
           options,
           { path: { stage_id: stageId, point_id: pointId } },
+        ),
+      supervisorLog: (stageId: string, options?: RequestOptions) =>
+        this.requestJson<HysteresisSupervisorLogResource>(
+          ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
+          options,
+          { path: { stage_id: stageId } },
+        ),
+      launchSupervisorComparisonVariant: (
+        stageId: string,
+        request: HysteresisSupervisorComparisonVariantRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<
+          HysteresisSupervisorComparisonVariantResponse,
+          HysteresisSupervisorComparisonVariantRequest
+        >(
+          ANALYSIS_HYSTERESIS_SUPERVISOR_COMPARISON_VARIANT_PATH,
+          request,
+          options,
+          { path: { stage_id: stageId } },
         ),
     },
   };

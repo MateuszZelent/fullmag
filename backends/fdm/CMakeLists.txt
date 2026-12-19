@@ -49,6 +49,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/runtime/multilayer_bb.cu
         gpu/cuda/runtime/single_layer_bb.cu
         gpu/cuda/runtime/reductions_fp64.cu
+        kernels/supervisor_perturb.cu
         gpu/cuda/interactions/exchange_fp64.cu
         gpu/cuda/interactions/exchange_fp32.cu
         gpu/cuda/interactions/multilayer_exchange.cu
@@ -638,6 +639,31 @@ if(FULLMAG_ENABLE_CUDA)
     add_test(NAME fdm_mtj_m3_3b_multilayer_thermal_cuda_contract
              COMMAND mtj_m3_3b_multilayer_thermal_cuda_contract)
     set_tests_properties(fdm_mtj_m3_3b_multilayer_thermal_cuda_contract PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+
+    add_executable(supervisor_cuda_runtime
+        tests/supervisor_cuda_runtime.cpp
+    )
+    target_include_directories(supervisor_cuda_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(supervisor_cuda_runtime PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(supervisor_cuda_runtime PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(supervisor_cuda_runtime PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME fdm_supervisor_cuda_runtime
+             COMMAND supervisor_cuda_runtime)
+    set_tests_properties(fdm_supervisor_cuda_runtime PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
 endif()

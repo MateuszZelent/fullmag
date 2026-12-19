@@ -6262,6 +6262,402 @@ int fullmag_fdm_backend_set_multilayer_layer_damping_v1(
 #endif
 }
 
+int fullmag_fdm_backend_supervisor_alloc_ring_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot allocate supervisor ring slots";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (slot_count > FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS) {
+        ctx->last_error = "supervisor_alloc_ring_v1 slot_count exceeds maximum";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "supervisor_alloc_ring")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (slot_count == 0u) {
+        ctx->last_error.clear();
+        return FULLMAG_FDM_OK;
+    }
+    const bool has_empty_domain = ctx->has_multilayer_plan_v2
+        ? ctx->multilayer_layers.empty()
+        : (ctx->cell_count == 0u);
+    if (has_empty_domain) {
+        ctx->last_error = "supervisor_alloc_ring_v1 requires a non-empty grid or multilayer stack";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!context_supervisor_alloc_ring(*ctx, slot_count)) {
+        return (ctx->gpu_workspace_step_active || ctx->gpu_workspace_observed_step_count != 0)
+            ? FULLMAG_FDM_ERR_INVALID
+            : FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)slot_count;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_supervisor_save_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot save supervisor ring slots";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "supervisor_save_slot")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (slot >= ctx->supervisor_ring_slot_count) {
+        ctx->last_error = "supervisor_save_slot_v1 slot out of bounds";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!context_supervisor_save_slot(*ctx, slot)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)slot;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_supervisor_restore_slot_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t slot)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot restore supervisor ring slots";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "supervisor_restore_slot")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (slot >= ctx->supervisor_ring_slot_count) {
+        ctx->last_error = "supervisor_restore_slot_v1 slot out of bounds";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!context_supervisor_restore_slot(*ctx, slot)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)slot;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_supervisor_perturb_v1(
+    fullmag_fdm_backend *handle,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot perturb magnetization";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!std::isfinite(angle_rad) || angle_rad < 0.0) {
+        ctx->last_error = "supervisor_perturb_v1 requires finite non-negative angle_rad";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    constexpr uint32_t kAllowedFlags =
+        FULLMAG_FDM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE |
+        FULLMAG_FDM_SUPERVISOR_PERTURB_LOW_K_PERIODIC;
+    if ((mode_flags & ~kAllowedFlags) != 0u) {
+        ctx->last_error = "supervisor_perturb_v1 received unknown mode_flags bits";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "supervisor_perturb")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (angle_rad == 0.0 || mode_flags == 0u) {
+        ctx->last_error.clear();
+        return FULLMAG_FDM_OK;
+    }
+    if (!launch_supervisor_perturb(*ctx, angle_rad, mode_flags, seed)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)angle_rad;
+    (void)mode_flags;
+    (void)seed;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_supervisor_prepare_thermal_v1(
+    fullmag_fdm_backend *handle)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot prepare supervisor thermal buffers";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->has_llb) {
+        ctx->last_error = "supervisor_prepare_thermal_v1 is unsupported when LLB is active";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (ctx->has_multilayer_plan_v2 &&
+        ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "supervisor_prepare_thermal_v1 multilayer thermal requires FP64 double precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "supervisor_prepare_thermal")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!context_supervisor_prepare_thermal(*ctx)) {
+        return (ctx->gpu_workspace_step_active || ctx->gpu_workspace_observed_step_count != 0)
+            ? FULLMAG_FDM_ERR_INVALID
+            : FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_thermal_v1(
+    fullmag_fdm_backend *handle,
+    double temperature_k,
+    uint64_t thermal_seed)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot update thermal bath";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->has_llb) {
+        ctx->last_error = "set_thermal_v1 is unsupported when LLB is active";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!std::isfinite(temperature_k) || temperature_k < 0.0) {
+        ctx->last_error = "set_thermal_v1 requires finite non-negative temperature_k";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "set_thermal_v1 is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "set_thermal")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (temperature_k == 0.0) {
+        ctx->temperature = 0.0;
+        ctx->thermal_sigma = 0.0;
+        ctx->thermal_seed = 0;
+        ctx->thermal_noise_cache_valid = false;
+        context_reset_integrator_history(*ctx);
+        context_note_field_source_revision_change(*ctx);
+        context_invalidate_observables(*ctx);
+        fullmag_fdm_commit_operator_residency(*ctx);
+        ctx->last_error.clear();
+        return FULLMAG_FDM_OK;
+    }
+
+    if (ctx->has_multilayer_plan_v2) {
+        if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+            ctx->last_error =
+                "set_thermal_v1 multilayer thermal requires FP64 double precision";
+            return FULLMAG_FDM_ERR_UNSUPPORTED;
+        }
+        if (ctx->multilayer_layers.empty()) {
+            ctx->last_error = "set_thermal_v1 requires uploaded multilayer layers";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        for (const DeviceMultilayerLayer &layer : ctx->multilayer_layers) {
+            if (layer.thermal_noise.x == nullptr ||
+                layer.thermal_noise.y == nullptr ||
+                layer.thermal_noise.z == nullptr) {
+                ctx->last_error =
+                    "set_thermal_v1 requires pre-allocated multilayer thermal_noise (call supervisor_prepare_thermal_v1 at setup)";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    } else {
+        if (ctx->thermal_noise.x == nullptr ||
+            ctx->thermal_noise.y == nullptr ||
+            ctx->thermal_noise.z == nullptr) {
+            ctx->last_error =
+                "set_thermal_v1 requires pre-allocated thermal_noise (call supervisor_prepare_thermal_v1 at setup)";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    uint64_t resolved_seed = thermal_seed;
+    if (resolved_seed == 0) {
+        std::random_device entropy;
+        resolved_seed =
+            (static_cast<uint64_t>(entropy()) << 32) ^ static_cast<uint64_t>(entropy());
+        if (resolved_seed == 0) resolved_seed = 1;
+    }
+    ctx->temperature = temperature_k;
+    ctx->thermal_seed = resolved_seed;
+    ctx->thermal_noise_cache_valid = false;
+    context_reset_integrator_history(*ctx);
+    context_note_field_source_revision_change(*ctx);
+    context_invalidate_observables(*ctx);
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)temperature_k;
+    (void)thermal_seed;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_integrator_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_integrator integrator)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot switch integrator";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "set_integrator_v1 is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "set_integrator")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    if (ctx->has_multilayer_plan_v2) {
+        if (integrator != FULLMAG_FDM_INTEGRATOR_HEUN &&
+            integrator != FULLMAG_FDM_INTEGRATOR_RK4 &&
+            integrator != FULLMAG_FDM_INTEGRATOR_RK23) {
+            ctx->last_error =
+                "set_integrator_v1 multilayer only supports Heun, RK4, and RK23";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    } else {
+        auto has_field = [](const DeviceVectorField &f) {
+            return f.x != nullptr && f.y != nullptr && f.z != nullptr;
+        };
+        bool buffers_ready = false;
+        switch (integrator) {
+            case FULLMAG_FDM_INTEGRATOR_HEUN:
+                buffers_ready = has_field(ctx->k1) && has_field(ctx->tmp) && has_field(ctx->work);
+                break;
+            case FULLMAG_FDM_INTEGRATOR_RK23:
+                buffers_ready = has_field(ctx->k1) && has_field(ctx->k2) && has_field(ctx->k3) &&
+                    has_field(ctx->k_fsal) && has_field(ctx->gpu_transport_pre_step_abm_f_n);
+                break;
+            case FULLMAG_FDM_INTEGRATOR_RK4:
+                buffers_ready = has_field(ctx->k1) && has_field(ctx->k2) &&
+                    has_field(ctx->k3) && has_field(ctx->k4);
+                break;
+            case FULLMAG_FDM_INTEGRATOR_DP45:
+                buffers_ready = has_field(ctx->k1) && has_field(ctx->k2) &&
+                    has_field(ctx->k3) && has_field(ctx->k4) && has_field(ctx->k5) &&
+                    has_field(ctx->k6) && has_field(ctx->k_fsal) &&
+                    has_field(ctx->gpu_transport_pre_step_abm_f_n);
+                break;
+            case FULLMAG_FDM_INTEGRATOR_ABM3:
+                buffers_ready = has_field(ctx->abm_f_n) && has_field(ctx->abm_f_n1) &&
+                    has_field(ctx->abm_f_n2) &&
+                    has_field(ctx->gpu_transport_pre_step_abm_f_n) &&
+                    has_field(ctx->gpu_transport_pre_step_abm_f_n1) &&
+                    has_field(ctx->gpu_transport_pre_step_abm_f_n2);
+                break;
+            default:
+                ctx->last_error = "set_integrator_v1 received unknown integrator";
+                return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!buffers_ready) {
+            ctx->last_error =
+                "set_integrator_v1 target integrator stage buffers were not pre-allocated at setup";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    const bool target_supports_adaptive =
+        integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+        integrator == FULLMAG_FDM_INTEGRATOR_DP45;
+    if (!target_supports_adaptive) {
+        if (!ctx->supervisor_has_saved_adaptive_enabled) {
+            ctx->supervisor_saved_adaptive_enabled = ctx->adaptive_enabled;
+            ctx->supervisor_has_saved_adaptive_enabled = true;
+        }
+        ctx->adaptive_enabled = false;
+    } else if (ctx->supervisor_has_saved_adaptive_enabled) {
+        ctx->adaptive_enabled = ctx->supervisor_saved_adaptive_enabled;
+        ctx->supervisor_has_saved_adaptive_enabled = false;
+    }
+    if (ctx->integrator != integrator) {
+        ctx->integrator = integrator;
+        context_reset_integrator_history(*ctx);
+        context_note_field_source_revision_change(*ctx);
+        context_invalidate_observables(*ctx);
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)integrator;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 template <typename Descriptor>
 static int set_regional_field_drives_impl(
     fullmag_fdm_backend *handle,

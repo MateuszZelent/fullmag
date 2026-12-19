@@ -48,6 +48,9 @@ pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_RESET: u32 = 4;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_TRIAL: u32 = 5;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE: u32 = 6;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1: u64 = 22;
+pub const FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS: u32 = 5;
+pub const FULLMAG_FDM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE: u32 = 1 << 0;
+pub const FULLMAG_FDM_SUPERVISOR_PERTURB_LOW_K_PERIODIC: u32 = 1 << 1;
 
 pub const FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1: u32 = 1;
 pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT: u32 = 0;
@@ -2752,6 +2755,43 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
         alphas: *const f64,
         layer_count: u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_supervisor_alloc_ring_v1(
+        handle: *mut fullmag_fdm_backend,
+        slot_count: u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_supervisor_save_slot_v1(
+        handle: *mut fullmag_fdm_backend,
+        slot: u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_supervisor_restore_slot_v1(
+        handle: *mut fullmag_fdm_backend,
+        slot: u32,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_supervisor_perturb_v1(
+        handle: *mut fullmag_fdm_backend,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_supervisor_prepare_thermal_v1(
+        handle: *mut fullmag_fdm_backend,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_thermal_v1(
+        handle: *mut fullmag_fdm_backend,
+        temperature_k: f64,
+        thermal_seed: u64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_integrator_v1(
+        handle: *mut fullmag_fdm_backend,
+        integrator: fullmag_fdm_integrator,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_regional_field_drives_v1(
@@ -5991,5 +6031,26 @@ mod tests {
             *const fullmag_fdm_vdw_thermo_llb_desc_v1,
             *mut *mut fullmag_fdm_backend,
         ) -> i32 = fullmag_fdm_backend_create_v3_checked;
+    }
+
+    #[test]
+    fn hysteresis_supervisor_abi_v1_signatures_match_c() {
+        assert_eq!(FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS, 5);
+        assert_eq!(FULLMAG_FDM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE, 1);
+        assert_eq!(FULLMAG_FDM_SUPERVISOR_PERTURB_LOW_K_PERIODIC, 2);
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32) -> i32 =
+            fullmag_fdm_backend_supervisor_alloc_ring_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32) -> i32 =
+            fullmag_fdm_backend_supervisor_save_slot_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32) -> i32 =
+            fullmag_fdm_backend_supervisor_restore_slot_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, f64, u32, u64) -> i32 =
+            fullmag_fdm_backend_supervisor_perturb_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend) -> i32 =
+            fullmag_fdm_backend_supervisor_prepare_thermal_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, f64, u64) -> i32 =
+            fullmag_fdm_backend_set_thermal_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, fullmag_fdm_integrator) -> i32 =
+            fullmag_fdm_backend_set_integrator_v1;
     }
 }

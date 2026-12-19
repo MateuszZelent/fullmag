@@ -4499,6 +4499,74 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_uniform_damping_v1(
     double alpha
 );
 
+/* ── Hysteresis Supervisor (Zero-Rebuild GPU/CPU Ring Buffer, Perturbation & Thermal Toggle) ── */
+
+#define FULLMAG_FEM_SUPERVISOR_MAX_RING_SLOTS 5u
+#define FULLMAG_FEM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE (1u << 0)
+#define FULLMAG_FEM_SUPERVISOR_PERTURB_LOW_K_PERIODIC    (1u << 1)
+
+/* Pre-allocate `slot_count` ring-buffer slots ONCE during session setup
+ * (0..=FULLMAG_FEM_SUPERVISOR_MAX_RING_SLOTS; 0 is a clean no-op). On FEM GPU,
+ * allocates VRAM slots and ensures nodal coordinates + magnetic bounding box
+ * are device-resident at setup; on FEM CPU, pre-allocates host vectors. */
+FULLMAG_FEM_API int fullmag_fem_backend_supervisor_alloc_ring_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot_count
+);
+
+/* Save current authoritative magnetization `m` into `ring[slot]` (async D2D on
+ * FEM GPU; memcpy into pre-allocated buffer on FEM CPU). Zero host<->device
+ * transfers on the GPU lane. */
+FULLMAG_FEM_API int fullmag_fem_backend_supervisor_save_slot_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot
+);
+
+/* Restore `ring[slot]` into authoritative magnetization `m` (async D2D on FEM
+ * GPU; memcpy on FEM CPU), resetting relaxation/FSAL/predictor/adaptive caches. */
+FULLMAG_FEM_API int fullmag_fem_backend_supervisor_restore_slot_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot
+);
+
+/* Apply deterministic Philox-4x32-10 transverse perturbation `(e1, e2) ⊥ m`
+ * (mode_flags & 1) and/or vertex-coordinate low-k periodic spatial modes
+ * (mode_flags & 2) directly on authoritative magnetization `m` (fused CUDA
+ * kernel on FEM GPU; host loop on FEM CPU). Strictly skips non-magnetic,
+ * zero-Ms, and frozen DOFs, preserves periodic node classes, re-normalizes `m`,
+ * and invalidates cached relaxation/FSAL/predictor/observable state. */
+FULLMAG_FEM_API int fullmag_fem_backend_supervisor_perturb_v1(
+    fullmag_fem_backend *handle,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed
+);
+
+/* Pre-allocate thermal brown host/device buffers and variational Ms-weighted
+ * nodal volumes ONCE during session setup while keeping `temperature == 0.0`,
+ * so subsequent runtime `set_thermal_v1` toggles perform zero allocations. */
+FULLMAG_FEM_API int fullmag_fem_backend_supervisor_prepare_thermal_v1(
+    fullmag_fem_backend *handle
+);
+
+/* In-place runtime thermal bath toggle on FEM GPU & FEM CPU.
+ * `temperature_k == 0.0` disables thermal field generation with 0 runtime cost
+ * while retaining pre-allocated buffers. `temperature_k > 0.0` enables Brown
+ * thermal noise with `thermal_seed` without rebuilding mesh/operators/demag. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_v1(
+    fullmag_fem_backend *handle,
+    double temperature_k,
+    uint64_t thermal_seed
+);
+
+/* In-place integrator switch on FEM GPU & FEM CPU without rebuilding operators
+ * or reallocating GPU stage buffers. Always permits FULLMAG_FEM_INTEGRATOR_HEUN
+ * or any integrator fitting within the pre-allocated RK stage workspace. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_integrator_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_integrator integrator
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request

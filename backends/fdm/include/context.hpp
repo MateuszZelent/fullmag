@@ -224,6 +224,7 @@ struct DeviceMultilayerLayer {
     DeviceVectorField k3;
     DeviceVectorField k4;
     DeviceVectorField thermal_noise;
+    std::vector<DeviceVectorField> supervisor_ring_slots;
     uint8_t *active_mask = nullptr;
     bool has_active_mask = false;
     bool periodic_x = false;
@@ -926,6 +927,11 @@ struct Context {
     DeviceVectorField work;   // effective field / scratch
     // Per-step cached stochastic thermal field H_th (allocated only when temperature > 0).
     DeviceVectorField thermal_noise;
+    // Hysteresis supervisor pre-allocated VRAM ring buffer slots (single-grid).
+    std::vector<DeviceVectorField> supervisor_ring_slots;
+    uint32_t supervisor_ring_slot_count = 0;
+    bool supervisor_has_saved_adaptive_enabled = false;
+    bool supervisor_saved_adaptive_enabled = false;
     bool thermal_noise_cache_valid = false;
     uint64_t thermal_noise_cached_step_index = 0;
     uint64_t thermal_noise_cached_dt_bits = 0;
@@ -3582,6 +3588,25 @@ bool context_configure_multilayer_thermal(
     Context &ctx,
     double temperature,
     uint64_t thermal_seed);
+
+/// Pre-allocate VRAM ring buffer slots for the Hysteresis Supervisor (single-grid & multilayer).
+bool context_supervisor_alloc_ring(Context &ctx, uint32_t slot_count);
+
+/// Async D2D copy of current d_m into supervisor ring[slot] (single-grid & multilayer).
+bool context_supervisor_save_slot(Context &ctx, uint32_t slot);
+
+/// Async D2D copy of supervisor ring[slot] into d_m + invalidate caches (single-grid & multilayer).
+bool context_supervisor_restore_slot(Context &ctx, uint32_t slot);
+
+/// Pre-allocate thermal_noise device buffer(s) during setup while keeping temperature == 0.
+bool context_supervisor_prepare_thermal(Context &ctx);
+
+/// Launch deterministic Philox-4x32-10 + low-k periodic transverse perturbation on d_m.
+bool launch_supervisor_perturb(
+    Context &ctx,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed);
 
 /// Upload spatially varying cubic anisotropy constants (host f64 -> device f64).
 bool context_upload_cubic_anisotropy_fields(

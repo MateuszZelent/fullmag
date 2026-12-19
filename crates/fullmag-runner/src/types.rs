@@ -5437,6 +5437,9 @@ pub struct ExecutionProvenance {
     /// Multi-GPU selection, reservation, and device resolution provenance (ADR 0090).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_selection: Option<fullmag_ir::GpuSelectionProvenanceIR>,
+    /// Online Hysteresis Supervisor summary & artifact links (omitted when Off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteresis_supervisor: Option<crate::hysteresis_supervisor::HysteresisSupervisorSummary>,
 }
 
 /// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.
@@ -5839,7 +5842,7 @@ pub(crate) struct LiveStepConsumer<'a> {
     pub on_step: &'a mut dyn FnMut(StepUpdate) -> StepAction,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[allow(non_snake_case)]
 pub(crate) struct StateObservables {
     pub magnetization: Vec<[f64; 3]>,

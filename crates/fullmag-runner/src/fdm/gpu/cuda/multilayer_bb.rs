@@ -40,12 +40,15 @@ type LiveStepCallback<'grid, 'layout, 'callback> = (
     &'callback mut dyn FnMut(StepUpdate) -> StepAction,
 );
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     plan: &FdmMultilayerPlanIR,
     outputs: &[OutputIR],
     mut live: Option<LiveStepCallback<'_, '_, '_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     if plan.temperature.is_some_and(|t| t > 0.0) {
         return Err(RunError {
@@ -91,7 +94,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     let (contexts, _) = build_contexts_and_states(plan, false)?;
     let (mut backend, persistent_key, reused_without_upload) =
         if let Some(session) = persistent_session.as_deref_mut() {
-            session.acquire_backend(plan, outputs, &artifact_writer)?
+            session.acquire_backend(plan, outputs, &artifact_writer, use_device_state)?
         } else {
             (NativeFdmBackend::create_multilayer_v2(plan)?, None, false)
         };
@@ -122,8 +125,11 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
             })?,
         )?);
     }
-    let initial_observables =
-        snapshot_native_multilayer_observables(plan, &contexts, &backend, &mut transfer_counters)?;
+    let initial_observables = if skip_m_download {
+        StateObservables::default()
+    } else {
+        snapshot_native_multilayer_observables(plan, &contexts, &backend, &mut transfer_counters)?
+    };
     let initial_magnetization = initial_observables.magnetization.clone();
     let initial_provenance = projected_gradient_bb_provenance(
         plan,
@@ -416,7 +422,9 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         .filter(|name| {
             !field_was_sampled_at_accepted_step(name, final_stats.step, &scheduled_field_steps)
         });
-    outcome.final_observables = if live.is_some() || bb_snapshot_needs_full_fields(pending) {
+    outcome.final_observables = if skip_m_download {
+        outcome.final_observables
+    } else if live.is_some() || bb_snapshot_needs_full_fields(pending) {
         snapshot_native_multilayer_observables(
             plan,
             &contexts,
@@ -569,7 +577,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
             persistent_key,
             backend.into_inner(),
             status,
-            &final_magnetization,
+            (!skip_m_download).then_some(final_magnetization.as_slice()),
         );
     }
     Ok(ExecutedRun {

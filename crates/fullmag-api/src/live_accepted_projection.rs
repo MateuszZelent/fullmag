@@ -384,6 +384,7 @@ struct DurableProjection {
     solutions_commit_revision: Option<String>,
     frequency_response_root: Option<std::path::PathBuf>,
     transport_fields_root: Option<std::path::PathBuf>,
+    hysteresis_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
     accepted_runtime_mode: Option<fullmag_ir::ExecutionMode>,
     accepted_runtime_problem: Option<fullmag_ir::ProblemIR>,
@@ -1750,6 +1751,12 @@ fn load_durable_projection_with_journal_and_revision(
     let transport_fields_root = durable_changed.then(|| {
         completed_transport_fields_root(&store, &run_catalog, &task_order)
     }).flatten();
+    let hysteresis_root = active_or_completed_hysteresis_root(
+        &store,
+        &accepted,
+        &run_catalog,
+        &task_order,
+    );
     let verified = {
         let _elapsed = ProjectionPhaseTimer::new("verified_outputs");
         if durable_changed {
@@ -1951,6 +1958,7 @@ fn load_durable_projection_with_journal_and_revision(
         solutions_commit_revision: current_solutions_rev,
         frequency_response_root,
         transport_fields_root,
+        hysteresis_root,
         accepted_runtime_capabilities: None,
         accepted_runtime_mode: None,
         accepted_runtime_problem,
@@ -2221,6 +2229,9 @@ fn build_stage_execution(
             fullmag_authoring::StudyStepKind::Primitive {
                 stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Eigenmodes,
             } => Some("eigenmodes".to_owned()),
+            fullmag_authoring::StudyStepKind::Primitive {
+                stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Hysteresis,
+            } => Some("hysteresis".to_owned()),
             _ => None,
         };
         let mut record = crate::session::accepted_stage_record(&step.step_id, kind, stage_status);
@@ -2587,9 +2598,40 @@ fn apply_observation_stage_progress(
             stage.antenna_progress = None;
             stage.applied_step = Some(stats.step);
             stage.applied_time_seconds = Some(stats.time);
-            stage.progress_label = Some("Solver update".to_owned());
-            stage.progress_detail = Some(format!("step {}; time {:.9e} s; dt {:.9e} s",
-                stats.step, stats.time, stats.dt));
+            let hysteresis_progress = observation.header.hysteresis_progress.as_ref();
+            if let Some(field_m_t) = hysteresis_progress.and_then(|progress| progress.field_m_t) {
+                stage.current_field_m_t = Some(field_m_t);
+            }
+            if let Some(point_index) = hysteresis_progress.and_then(|progress| progress.point_index) {
+                stage.current_point_index = Some(point_index);
+            }
+            if let Some(step_index) = hysteresis_progress.and_then(|progress| progress.settle_step_index) {
+                stage.current_settle_step_index = Some(step_index);
+            }
+            if let Some(step_kind) = hysteresis_progress.and_then(|progress| progress.settle_step_kind.as_ref()) {
+                stage.current_settle_step_kind = Some(step_kind.clone());
+            }
+            if let Some(step_method) = hysteresis_progress.and_then(|progress| progress.settle_step_method.as_ref()) {
+                stage.current_settle_step_method = Some(step_method.clone());
+            }
+            stage.progress_label = if hysteresis_progress.and_then(|progress| progress.field_m_t).is_some() {
+                Some("Hysteresis sweep".to_owned())
+            } else {
+                Some("Solver update".to_owned())
+            };
+            stage.progress_detail = if let Some(field_m_t) = hysteresis_progress.and_then(|progress| progress.field_m_t) {
+                Some(format!(
+                    "H = {:.2} mT · point {} · step {}",
+                    field_m_t,
+                    hysteresis_progress
+                        .and_then(|progress| progress.point_index)
+                        .unwrap_or(0),
+                    stats.step
+                ))
+            } else {
+                Some(format!("step {}; time {:.9e} s; dt {:.9e} s",
+                    stats.step, stats.time, stats.dt))
+            };
             stage.last_progress_unix_ms = Some(observation.header.written_at_unix_ms);
         }
     }
@@ -3109,6 +3151,7 @@ mod current_scalar_source_identity_tests {
             sequence,
             written_at_unix_ms: 10_000 + sequence,
             stats: None,
+            hysteresis_progress: None,
             operation_progress: None,
             magnetization: None,
         }
@@ -3901,6 +3944,66 @@ pub(crate) async fn read_current_accepted_frequency_progress(
         .is_none_or(|run| run.run_id != expected_run)
     { return Err(ApiError::conflict("current run changed while reading response progress")); }
     Ok(progress)
+}
+
+fn active_or_completed_hysteresis_root(
+    store: &fullmag_session::SessionStore,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    run: &fullmag_session::FmsRunCatalog,
+    task_order: &std::collections::BTreeMap<String, usize>,
+) -> Option<std::path::PathBuf> {
+    use fullmag_authoring::{StudyPrimitiveStageKind, StudyStepKind};
+    use fullmag_session::FmsTaskLifecycle;
+
+    let hysteresis_task_ids: std::collections::BTreeSet<String> = accepted
+        .lowered
+        .steps
+        .iter()
+        .filter(|step| {
+            matches!(
+                &step.kind,
+                StudyStepKind::Primitive {
+                    stage_kind: StudyPrimitiveStageKind::Hysteresis,
+                }
+            )
+        })
+        .filter_map(|step| {
+            fullmag_session::task_id_for_study_step(
+                accepted.run.specification.run_id.as_str(),
+                &step.step_id,
+            )
+            .ok()
+        })
+        .collect();
+    if hysteresis_task_ids.is_empty() {
+        return None;
+    }
+
+    run.tasks
+        .iter()
+        .filter(|task| {
+            hysteresis_task_ids.contains(&task.task_id)
+                && matches!(
+                    task.lifecycle,
+                    FmsTaskLifecycle::Running
+                        | FmsTaskLifecycle::Stopping
+                        | FmsTaskLifecycle::Succeeded
+                )
+        })
+        .filter_map(|task| {
+            let order = *task_order.get(&task.task_id)?;
+            let root = crate::accepted_study_worker::existing_private_attempt_output_dir_for_identity(
+                store,
+                &run.run_id,
+                &task.task_id,
+                task.attempt_id.as_deref()?,
+                task.ownership_epoch?,
+            )
+            .ok()?;
+            Some((order, root))
+        })
+        .max_by_key(|(order, _)| *order)
+        .map(|(_, root)| root)
 }
 
 fn completed_transport_fields_root(
@@ -5635,6 +5738,7 @@ async fn apply_projection(
             .and_then(|modal| modal.analysis_root())
             .or(projection.frequency_response_root.as_deref())
             .or(projection.transport_fields_root.as_deref())
+            .or(projection.hysteresis_root.as_deref())
         {
             let root = root.to_str().ok_or_else(|| ApiError::conflict("non-UTF8 accepted artifact root"))?;
             if run.artifact_dir != root {
@@ -7362,7 +7466,7 @@ mod tests {
                 attempt_id: "attempt-live".into(), ownership_epoch: 1, realization: "fdm_cpu".into(),
                 sequence, written_at_unix_ms: 1000 + sequence,
                 stats: Some(fullmag_runner::StepStats { step: sequence, time: sequence as f64 * 1e-12,
-                    dt: 1e-12, ..Default::default() }), operation_progress: None, magnetization: None,
+                    dt: 1e-12, ..Default::default() }), hysteresis_progress: None, operation_progress: None, magnetization: None,
             }).unwrap()).unwrap();
         write_header(1);
         let mut cache = None;
@@ -7540,6 +7644,7 @@ mod tests {
             ownership_epoch: successor.ownership_epoch, realization: "fdm_cpu".into(),
             sequence: 2, written_at_unix_ms: 1001,
             stats: Some(fullmag_runner::StepStats { step: 1, time: 9e-12, dt: 1e-12, ..Default::default() }),
+            hysteresis_progress: None,
             operation_progress: None,
             magnetization: Some(crate::accepted_study_worker::AcceptedLiveMagnetizationRef {
                 sequence: 2,
@@ -7753,7 +7858,7 @@ mod tests {
                 schema_version: crate::accepted_study_worker::ACCEPTED_LIVE_OBSERVATION_SCHEMA.into(),
                 run_id: context.run_id.clone(), task_id: "task-inspection".into(), step_id: "step-inspection".into(),
                 attempt_id: "attempt-completed".into(), ownership_epoch: 1, realization: "fem_cpu".into(),
-                sequence: 1, written_at_unix_ms: 1000, stats: None, magnetization: None,
+                sequence: 1, written_at_unix_ms: 1000, stats: None, hysteresis_progress: None, magnetization: None,
                 operation_progress: Some(progress),
             },
             magnetization_values: None, fields: Vec::new(),
@@ -10708,7 +10813,7 @@ mod antenna_operation_progress_projection_tests {
                 schema_version: crate::accepted_study_worker::ACCEPTED_LIVE_OBSERVATION_SCHEMA.into(),
                 run_id: "run".into(), task_id: "task".into(), step_id: "antenna-step".into(),
                 attempt_id: "attempt".into(), ownership_epoch: 1, realization: "fem_cpu".into(),
-                sequence: 5, written_at_unix_ms: 1000, stats: None,
+                sequence: 5, written_at_unix_ms: 1000, stats: None, hysteresis_progress: None,
                 operation_progress: Some(progress), magnetization: None,
             },
             magnetization_values: None, fields: Vec::new(),

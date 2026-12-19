@@ -5,12 +5,13 @@
 - Last updated: 2026-12-19
 - Last implementation audit: 2026-12-19 (worktree `hysteresis-auto-field-20261219`)
 - Related ADRs: `docs/adr/0011-resource-first-api.md`
-- Related specs: `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/frontend-v2/16-charts-analysis-module.md`
+- Related specs: `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/frontend-v2/16-charts-analysis-module.md`, `docs/superpowers/specs/2026-12-19-hysteresis-supervisor-design.md`
+- Related physics notes: [Hysteresis Supervisor and Nucleation Control](0935-hysteresis-supervisor-and-nucleation-control.md)
 
 (problem-statement)=
 ## 1. Problem Statement
 
-Quasistatic hysteresis loops are a primary scientific diagnostic in micromagnetics, representing the response of a ferromagnet to a sequence of external fields. This note documents the physics-first semantics for authoring, planning, executing, and analyzing hysteresis loops, including OOP/IP field geometries, auto-saturation probe passes, and history-dependent minor loops.
+Quasistatic hysteresis loops are a primary scientific diagnostic in micromagnetics, representing the response of a ferromagnet to a sequence of external fields. This note documents the physics-first semantics for authoring, planning, executing, and analyzing hysteresis loops, including OOP/IP field geometries, auto-saturation probe passes, and history-dependent minor loops. For online adaptive field stepping, rollback, saddle-point/PBC lock-in detection, variational escape probes, isothermal finite-temperature sweeps, and preflight sample realism (`GrainsPreset`, `NucleationSpot`), see [Hysteresis Supervisor and Nucleation Control](0935-hysteresis-supervisor-and-nucleation-control.md).
 
 ## 2. Physical Model
 
@@ -784,7 +785,8 @@ subsequent stages.
   fast FDM macrospin regression uses a near-easy-axis variant at
   $\theta=30^\circ$ rather than the exactly collinear $\theta=0^\circ$ case,
   because ideal easy-axis switching is a torque-free saddle in deterministic
-  local minimization and needs an explicit perturbation/noise policy. The fast
+  local minimization and needs an explicit perturbation/noise policy (documented in
+  [0935-hysteresis-supervisor-and-nucleation-control.md](0935-hysteresis-supervisor-and-nucleation-control.md)). The fast
   artifact validator also rejects gross violations of the analytical
   Stoner-Wohlfarth astroid coercivity ratio between the $\theta=30^\circ$ and
   $\theta=45^\circ$ variants. The same validator exposes an explicit
