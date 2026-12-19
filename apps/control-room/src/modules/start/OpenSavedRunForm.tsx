@@ -1,42 +1,27 @@
 "use client";
 
-import { ChartSpline, FolderOpen, PlayCircle, X } from "lucide-react";
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { ChartSpline, ChevronDown, FolderOpen, Folders, Plus, X } from "lucide-react";
+import { useId, useRef, useState, type FormEvent } from "react";
 
-import {
-  ANALYZE_VIEWPORT_MODULE_ID,
-  type AnalysisSource,
-} from "@/kernel/analysis";
+import { ANALYZE_VIEWPORT_MODULE_ID, type AnalysisSource } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
-import { useOptionalKernel } from "@/kernel/KernelContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { homeView } from "@/kernel/layout/homeView";
 import type { KernelApi } from "@/kernel/types";
 import type { TrajectoryFormat } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Checkbox } from "@/shared/ui/Checkbox";
-import { DisabledReason } from "@/shared/ui/DisabledReason";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui/DropdownMenu";
 import { Input } from "@/shared/ui/Input";
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupInput,
-} from "@/shared/ui/InputGroup";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/shared/ui/InputGroup";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui/Tooltip";
 
-import { FilenameLabel } from "./home/filenameParts";
-import { formatBytes, formatOpened, shortenPath } from "./model/recentIndex";
-import { resultChip, resultSourceName } from "./model/resultModel";
-import { displayPath, folderOf } from "./model/scriptRowModel";
-import { useWorkspaceItems } from "./model/useWorkspaceItems";
-import type { ApiWorkspaceItem } from "./model/workspaceApiTypes";
-import { StatusPill } from "./ui/StatusPill";
-
-const MAX_RECENT_RESULTS = 6;
+import { metaString, type ApiWorkspaceItem } from "./model/workspaceApiTypes";
+import { AnalyzeResults } from "./sections/AnalyzeSectionResults";
 
 function inferStandaloneTrajectoryFormat(path: string): TrajectoryFormat | null {
-  const lower = path.trim().toLowerCase();
+  const lower = path.trim().replace(/[\\/]+$/, "").toLowerCase();
   if (lower.endsWith(".zarr.zip")) return "zarr_zip";
   if (lower.endsWith(".zarr")) return "zarr_v3";
   if (lower.endsWith(".h5") || lower.endsWith(".hdf5")) return "hdf5";
@@ -72,7 +57,12 @@ export function buildStartAnalyzeSourceFromPath(
 ): AnalysisSource {
   const trimmed = rawPath.trim();
   const label = basenameFromPath(trimmed) || "Analysis source";
+  if (!trimmed) throw new Error("Enter a trajectory or folder path.");
   const trajectoryFormat = inferStandaloneTrajectoryFormat(trimmed);
+  if (trajectoryFormat && options.asFolderBatch) throw new Error("Select the parent folder of the sweep, not an individual trajectory.");
+  if (!trajectoryFormat && /\.(?:fms|py|mx3|mif|msh|stl|omf|ovf|npy|pdf|zip|png|jpg|svg|mp4|vtk)$/i.test(trimmed)) {
+    throw new Error("Choose a run folder or a .zarr, .zarr.zip, .h5 or .hdf5 trajectory.");
+  }
 
   if (trajectoryFormat) {
     return {
@@ -110,478 +100,266 @@ export interface OpenSavedRunFormProps {
   readonly recentResults?: readonly ApiWorkspaceItem[];
 }
 
-function LiveWorkspaceRecentResults({
-  onOpenItem,
-}: {
-  readonly onOpenItem: (item: ApiWorkspaceItem) => void;
-}) {
-  const workspace = useWorkspaceItems();
-  const items = useMemo(
-    () =>
-      workspace.state.kind === "ready"
-        ? workspace.state.list.items
-            .filter((item) => item.kind === "result" && item.status !== "missing")
-            .slice(0, MAX_RECENT_RESULTS)
-        : [],
-    [workspace.state],
-  );
-  const loading = workspace.state.kind === "loading";
-  return <RecentResultsDatasetRows items={items} loading={loading} onOpenItem={onOpenItem} />;
+const SOURCE_MODES = [
+  { label: "Trajectory or folder", value: "path" },
+  { label: "Sweep", value: "sweep" },
+  { label: "Run ID", value: "id" },
+] as const;
+type SourceMode = typeof SOURCE_MODES[number]["value"];
+
+function indexedSource(item: ApiWorkspaceItem): AnalysisSource {
+  return {
+    kind: "saved-run",
+    id: "saved-run:workspace-item:" + item.id,
+    runId: metaString(item, "run_id") ?? item.id,
+    workspaceItemId: item.id,
+    folderPath: item.path,
+    label: item.name,
+  };
 }
 
-function RecentResultsDatasetRows({
-  items,
-  loading = false,
-  onOpenItem,
-}: {
-  readonly items: readonly ApiWorkspaceItem[];
-  readonly loading?: boolean;
-  readonly onOpenItem: (item: ApiWorkspaceItem) => void;
-}) {
-  if (loading && items.length === 0) {
-    return (
-      <p className="fm-start-inspector__note" role="status">
-        Reading indexed result datasets…
-      </p>
-    );
-  }
-  if (items.length === 0) {
-    return (
-      <p className="fm-start-inspector__note">
-        Indexed <code>.zarr</code> result datasets from your workspace folders appear here for
-        one-click playback.
-      </p>
-    );
-  }
+function openAnalyze(kernel: KernelApi, source?: AnalysisSource, comparison?: AnalysisSource) {
+  analyzeSessionTabs.openNew({
+    mode: !source ? "empty-session" : source.kind === "saved-run" && !source.folderPath ? "project-readonly" : "standalone-folder",
+    title: source?.label,
+    initialAnalysisState: {
+      ...(source ? { activeSource: source } : {}),
+      ...(comparison ? { pinnedCompareSources: [comparison] } : {}),
+      activeModuleId: source?.kind === "standalone-file" || source?.kind === "folder-batch" ? "analysis.postprocess" : "analysis.runs",
+    },
+  });
+  kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+  kernel.layout?.setFocusedSlot("viewport-main");
+  homeView.close();
+}
+
+export function EmptyAnalyzeSessionButton({ kernel }: { readonly kernel: KernelApi }) {
   return (
-    <ul aria-label="Recent indexed result datasets" className="fm-analyze-results-list">
-      {items.map((item) => {
-        const chip = resultChip(item);
-        const source = resultSourceName(item);
-        const path = displayPath(item.path);
-        const openedLabel = formatOpened(item.modifiedAt ?? item.lastUsedAt);
-        return (
-          <li className="fm-analyze-result-row" data-result-id={item.id} key={item.id}>
-            <div className="fm-analyze-result-row__meta">
-              <div className="fm-analyze-result-row__title">
-                <FilenameLabel value={item.name} />
-                <Badge variant="secondary">
-                  <code>.zarr</code>
-                </Badge>
-                {chip ? <StatusPill label={chip.label || undefined} status={chip.status} /> : null}
-              </div>
-              <div className="fm-analyze-result-row__sub">
-                {source ? `from ${source}` : shortenPath(folderOf(path), 3)} ·{" "}
-                {formatBytes(item.sizeBytes)}
-                {openedLabel ? ` · ${openedLabel}` : ""}
-              </div>
-            </div>
-            <Button
-              aria-label={`Open ${item.name} in Analyze Studio`}
-              data-action="open-indexed-result"
-              onClick={() => onOpenItem(item)}
-              size="sm"
-              type="button"
-              variant="secondary"
-            >
-              <PlayCircle aria-hidden="true" size={14} />
-              <span>Open in Analyze</span>
-            </Button>
-          </li>
-        );
-      })}
-    </ul>
+    <Button data-start-open-analyze-empty="true" onClick={() => openAnalyze(kernel)} type="button">
+      <Plus aria-hidden="true" data-icon="inline-start" size={16} />Empty session
+    </Button>
   );
 }
 
-/**
- * Start-screen entry points for sessionless Analyze Studio (`empty-session`,
- * external simulation folder / sweep batch / `.zarr` / `.h5`, recent indexed
- * result datasets, and durable saved project runs) — none start a solver.
- */
+const textOptions = {
+  autoCapitalize: "none", autoComplete: "off", autoCorrect: "off", required: true, spellCheck: false,
+} as const;
+
 export function OpenSavedRunForm({
-  kernel,
-  hideEmptySessionAction = false,
-  recentResults,
+  kernel, hideEmptySessionAction = false, recentResults,
 }: OpenSavedRunFormProps) {
   const id = useId();
-  const optionalKernel = useOptionalKernel();
-  const canQueryLiveWorkspace = Boolean(
-    recentResults === undefined &&
-      optionalKernel?.resources &&
-      optionalKernel?.api?.workspace?.items,
-  );
-  const pathInputRef = useRef<HTMLInputElement>(null);
-
-  const [analyzePath, setAnalyzePath] = useState("");
-  const [asFolderBatch, setAsFolderBatch] = useState(false);
-  const [analyzePending, setAnalyzePending] = useState(false);
-  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-
-  const [projectId, setProjectId] = useState("");
-  const [runId, setRunId] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [selectedMode, setMode] = useState<SourceMode>("path");
+  const mode = selectedMode === "id" && !kernel.savedRun ? "path" : selectedMode;
+  const [path, setPath] = useState("");
+  const [project, setProject] = useState("");
+  const [run, setRun] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invalidPath, setInvalidPath] = useState(false);
+  const sweep = mode === "sweep";
+  const detected = detectAnalyzePathBadge(path, sweep);
+  const byId = mode === "id";
+  const disabledReason = byId ? (!project.trim() || !run.trim() ? "Enter both a Project ID and a Run ID." : null) :
+    !path.trim() ? "Enter a path or browse for a source." : null;
 
-  const detectedBadge = detectAnalyzePathBadge(analyzePath, asFolderBatch);
+  function changePath(value: string) {
+    setPath(value);
+    setError(null);
+    setInvalidPath(false);
+  }
 
-  const openEmptyAnalyzeStudio = () => {
-    setAnalyzeError(null);
-    analyzeSessionTabs.openNew({
-      mode: "empty-session",
-      initialAnalysisState: { activeModuleId: "analysis.runs" },
-    });
-    kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
-    kernel.layout?.setFocusedSlot("viewport-main");
-    homeView.close();
-  };
-
-  const openIndexedResult = (item: ApiWorkspaceItem) => {
-    setAnalyzeError(null);
-    analyzeSessionTabs.openNew({
-      mode: "standalone-folder",
-      title: item.name,
-      initialAnalysisState: {
-        activeSource: {
-          kind: "saved-run",
-          id: `saved-run:workspace-item:${item.id}`,
-          runId: item.id,
-          workspaceItemId: item.id,
-          folderPath: item.path,
-          label: item.name,
-        },
-        activeModuleId: "analysis.runs",
-      },
-    });
-    kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
-    kernel.layout?.setFocusedSlot("viewport-main");
-    homeView.close();
-  };
-
-  const openPathInAnalyze = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = analyzePath.trim();
-    if (!trimmed || analyzePending) return;
-    setAnalyzePending(true);
-    setAnalyzeError(null);
-    try {
-      const source = buildStartAnalyzeSourceFromPath(trimmed, {
-        asFolderBatch,
-      });
-      const moduleId =
-        source.kind === "standalone-file" || source.kind === "folder-batch"
-          ? ("analysis.postprocess" as const)
-          : ("analysis.runs" as const);
-      analyzeSessionTabs.openNew({
-        mode: "standalone-folder",
-        title: source.label,
-        initialAnalysisState: {
-          activeSource: source,
-          activeModuleId: moduleId,
-        },
-      });
-      kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
-      kernel.layout?.setFocusedSlot("viewport-main");
-      homeView.close();
-      setAnalyzePath("");
-    } catch (failure) {
-      setAnalyzeError(
-        failure instanceof Error ? failure.message : String(failure),
-      );
-    } finally {
-      setAnalyzePending(false);
-    }
-  };
-
-  const openServerBrowser = async () => {
-    if (!kernel.requestServerFileBrowser) return;
-    setAnalyzeError(null);
+  async function browse(folder: boolean) {
+    if (pending || !kernel.requestServerFileBrowser) return;
+    setError(null);
+    setPending(true);
     try {
       const selection = await kernel.requestServerFileBrowser({
         allowCreateFolder: false,
         allowUpload: false,
         confirmLabel: "Select",
-        extensions: asFolderBatch ? undefined : [".zarr", ".zarr.zip", ".h5", ".hdf5"],
-        initialPath: analyzePath.trim() || null,
-        mode: asFolderBatch ? "select-dir" : "open-file",
-        title: asFolderBatch
-          ? "Select Sweep or Simulation Folder"
-          : "Select Run Folder or Trajectory (.zarr / .h5)",
+        extensions: folder ? undefined : [".zarr", ".zarr.zip", ".h5", ".hdf5"],
+        initialPath: path.trim() || null,
+        mode: folder ? "select-dir" : "open-file",
+        title: sweep ? "Select sweep folder" : folder ? "Select run folder" : "Select trajectory",
       });
-      if (selection) {
-        setAnalyzePath(selection.path);
-      }
+      if (selection) changePath(selection.path);
     } catch (failure) {
-      setAnalyzeError(
-        failure instanceof Error ? failure.message : String(failure),
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending || disabledReason) return;
+    setError(null);
+    if (!byId) {
+      try {
+        openAnalyze(kernel, buildStartAnalyzeSourceFromPath(path, { asFolderBatch: sweep }));
+      } catch (failure) {
+        setInvalidPath(true);
+        setError(failure instanceof Error ? failure.message : String(failure));
+        inputRef.current?.focus();
+      }
+      return;
+    }
+    const projectId = project.trim();
+    const runId = run.trim();
+    setPending(true);
+    try {
+      const outcome = await kernel.commands.execute(
+        "workspace.open-saved-run",
+        createCommandContext("inspector", kernel, {
+          sessionScopeKey: null, feedback: "local", input: { projectId, runId },
+        }),
       );
+      if (outcome.status !== "completed") {
+        setError(outcome.message ?? "Could not open the saved run.");
+        return;
+      }
+      openAnalyze(kernel, {
+        kind: "saved-run",
+        id: "saved-run:" + projectId + ":" + runId,
+        apiBaseUrl: kernel.api.getBaseUrl(),
+        projectId, runId, label: runId,
+      });
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPending(false);
     }
-  };
-
-  const onPathKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Escape" && analyzePath) {
-      event.preventDefault();
-      setAnalyzePath("");
-    }
-  };
-
-  const pathEmpty = !analyzePath.trim();
-  const openPathButton = (
-    <Button
-      disabled={analyzePending || pathEmpty}
-      size="sm"
-      type="submit"
-      variant="primary"
-    >
-      {asFolderBatch ? (
-        <FolderOpen aria-hidden="true" size={14} />
-      ) : (
-        <PlayCircle aria-hidden="true" size={14} />
-      )}
-      <span>
-        {analyzePending
-          ? "Opening in Analyze…"
-          : asFolderBatch
-            ? "Open Folder / Batch"
-            : "Open in Analyze"}
-      </span>
-    </Button>
-  );
-
-  const savedRunMissing = !projectId.trim() || !runId.trim();
-  const savedRunButton = (
-    <Button
-      disabled={pending || savedRunMissing}
-      size="sm"
-      type="submit"
-      variant="secondary"
-    >
-      {pending ? "Checking saved run…" : "Open saved run"}
-    </Button>
-  );
+  }
 
   return (
-    <div className="fm-authoring-stack" data-start-analyze-entry="true">
-      {/* ── Card 1: Path, Trajectory & Sweep Batch Loader ── */}
-      <section
-        aria-labelledby={`${id}-path-card-title`}
-        className="fm-saved-run-open"
-      >
-        <div className="fm-authoring-card__head">
-          <div className="fm-authoring-card__copy">
-            <h2 id={`${id}-path-card-title`}>Load trajectory, run folder, or sweep batch</h2>
-            <p>
-              Point directly to a standalone <code>.zarr</code>, <code>.zarr.zip</code>, or{" "}
-              <code>.h5</code> trajectory, a single FDM/FEM run directory, or a multi-run sweep
-              folder.
-            </p>
-          </div>
-          {!hideEmptySessionAction ? (
-            <Button
-              data-start-open-analyze-empty="true"
-              onClick={openEmptyAnalyzeStudio}
-              size="sm"
-              type="button"
-              variant="primary"
-            >
-              <ChartSpline aria-hidden="true" size={14} />
-              <span>Open Analyze Studio (Empty Session)</span>
-            </Button>
-          ) : null}
-        </div>
-
-        <form
-          aria-label="Open folder, sweep batch, or trajectory in Analyze Studio"
-          className="grid gap-2.5"
-          data-start-open-analyze-path="true"
-          onSubmit={(event) => void openPathInAnalyze(event)}
-        >
-          <label htmlFor={`${id}-analyze-path`}>
-            Simulation folder, sweep folder, or .zarr / .h5 path
-          </label>
-          <div className="fm-analyze-path-row">
-            <InputGroup className="fm-authoring-input-group">
-              <InputGroupAddon align="inline-start">
-                <FolderOpen aria-hidden="true" size={14} />
-              </InputGroupAddon>
-              <InputGroupInput
-                autoComplete="off"
-                id={`${id}-analyze-path`}
-                onChange={(event) => setAnalyzePath(event.target.value)}
-                onKeyDown={onPathKeyDown}
-                placeholder="/path/to/run_dir, /path/to/sweep_folder, or /path/to/m_t.zarr"
-                ref={pathInputRef}
-                spellCheck={false}
-                value={analyzePath}
-              />
-              {detectedBadge ? (
-                <InputGroupAddon align="inline-end">
-                  <Badge data-detected-format={detectedBadge.label} variant={detectedBadge.variant}>
-                    {detectedBadge.label}
-                  </Badge>
-                  <InputGroupButton
-                    aria-label="Clear path"
-                    className="fm-start-search-clear"
-                    onClick={() => {
-                      setAnalyzePath("");
-                      pathInputRef.current?.focus();
-                    }}
-                  >
-                    <X aria-hidden="true" size={13} />
-                  </InputGroupButton>
-                </InputGroupAddon>
-              ) : null}
-            </InputGroup>
-            {kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
-              <Button
-                disabled={analyzePending}
-                onClick={() => void openServerBrowser()}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                <FolderOpen aria-hidden="true" size={14} />
-                <span>Browse…</span>
-              </Button>
-            ) : null}
-            {pathEmpty ? (
-              <DisabledReason reason="Enter or browse to a simulation folder, sweep directory, or .zarr / .h5 trajectory path.">
-                {openPathButton}
-              </DisabledReason>
-            ) : (
-              openPathButton
-            )}
-          </div>
-          <label className="inline-flex items-center gap-2 text-fm-xs text-fm-secondary">
-            <Checkbox
-              aria-label="Treat folder as multi-run sweep batch"
-              checked={asFolderBatch}
-              onChange={(event) => setAsFolderBatch(event.target.checked)}
-            />
-            <span>Treat directory as multi-run sweep / Folder Batch</span>
-          </label>
-          {analyzeError ? <p role="alert">{analyzeError}</p> : null}
-        </form>
-      </section>
-
-      {/* ── Card 2: Recent Indexed Result Datasets ── */}
-      <section
-        aria-labelledby={`${id}-recent-results-title`}
-        className="fm-saved-run-open"
-        data-start-analyze-recent="true"
-      >
-        <div className="fm-authoring-card__head">
-          <div className="fm-authoring-card__copy">
-            <h2 id={`${id}-recent-results-title`}>Recent indexed result datasets</h2>
-            <p>
-              Open an indexed <code>.zarr</code> simulation output directly in read-only playback.
-            </p>
-          </div>
-        </div>
-        {canQueryLiveWorkspace ? (
-          <LiveWorkspaceRecentResults onOpenItem={openIndexedResult} />
-        ) : (
-          <RecentResultsDatasetRows
-            items={(recentResults ?? []).slice(0, MAX_RECENT_RESULTS)}
-            onOpenItem={openIndexedResult}
+    <div className="fm-data-stack" data-start-analyze-entry="true">
+      {!hideEmptySessionAction ? <EmptyAnalyzeSessionButton kernel={kernel} /> : null}
+      <AnalyzeResults
+        onOpen={(item, compare) => openAnalyze(kernel, indexedSource(item), compare ? indexedSource(compare) : undefined)}
+        onPickSource={() => {
+          setMode("path");
+          setError(null);
+          setInvalidPath(false);
+          requestAnimationFrame(() => inputRef.current?.focus());
+        }}
+        recentResults={recentResults}
+      />
+      <section aria-labelledby={id + "-title"} className="fm-data-panel fm-data-pad fm-data-source">
+        <div className="fm-data-row fm-data-spread">
+          <h2 id={id + "-title"}>Open a source</h2>
+          <SegmentedControl
+            aria-label="Source type"
+            onValueChange={(next) => {
+              setMode(next);
+              setInvalidPath(false);
+              setError(null);
+            }}
+            options={kernel.savedRun ? SOURCE_MODES : SOURCE_MODES.slice(0, 2)}
+            pending={pending}
+            value={mode}
           />
-        )}
-      </section>
-
-      {/* ── Card 3: Durable Project & Run ID Lookup ── */}
-      {kernel.savedRun ? (
+        </div>
         <form
-          aria-label="Open saved run"
-          className="fm-saved-run-open"
-          onSubmit={async (event) => {
-            event.preventDefault();
-            if (pending) return;
-            setPending(true);
-            setError(null);
-            try {
-              const outcome = await kernel.commands.execute(
-                "workspace.open-saved-run",
-                createCommandContext("inspector", kernel, {
-                  sessionScopeKey: null,
-                  feedback: "local",
-                  input: { projectId, runId },
-                }),
-              );
-              if (outcome.status !== "completed") {
-                setError(outcome.message ?? "Could not open the saved run.");
-              } else {
-                const trimmedProject = projectId.trim();
-                const trimmedRun = runId.trim();
-                analyzeSessionTabs.openNew({
-                  mode: "project-readonly",
-                  title: trimmedRun,
-                  initialAnalysisState: {
-                    activeSource: {
-                      kind: "saved-run",
-                      id: `saved-run:${trimmedProject}:${trimmedRun}`,
-                      apiBaseUrl: kernel.api.getBaseUrl(),
-                      projectId: trimmedProject,
-                      runId: trimmedRun,
-                      label: trimmedRun,
-                    },
-                    activeModuleId: "analysis.runs",
-                  },
-                });
-                kernel.layout?.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
-                homeView.close();
-              }
-            } catch (failure) {
-              setError(
-                failure instanceof Error ? failure.message : String(failure),
-              );
-            } finally {
-              setPending(false);
-            }
-          }}
+          aria-label={byId ? "Open saved run" : "Open folder, sweep batch, or trajectory in Analyze Studio"}
+          className="fm-data-load"
+          data-start-open-analyze-path={!byId || undefined}
+          onSubmit={(event) => void submit(event)}
         >
-          <div className="fm-authoring-card__copy">
-            <h2>Open saved project run by ID</h2>
-            <p>
-              Look up a stored run from the project database by its Project ID and Run ID.
-            </p>
-          </div>
-          <div className="fm-analyze-saved-grid">
-            <div className="grid gap-1.5">
-              <label htmlFor={`${id}-project`}>Project ID</label>
-              <Input
-                autoComplete="off"
-                id={`${id}-project`}
-                onChange={(event) => setProjectId(event.target.value)}
-                placeholder="proj_..."
-                required
-                value={projectId}
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <label htmlFor={`${id}-run`}>Run ID</label>
-              <Input
-                autoComplete="off"
-                id={`${id}-run`}
-                onChange={(event) => setRunId(event.target.value)}
-                placeholder="run-0001"
-                required
-                value={runId}
-              />
-            </div>
-          </div>
-          <div>
-            {savedRunMissing ? (
-              <DisabledReason reason="Enter both a Project ID and a Run ID to open a stored project run.">
-                {savedRunButton}
-              </DisabledReason>
-            ) : (
-              savedRunButton
-            )}
-          </div>
-          {error ? <p role="alert">{error}</p> : null}
+          {byId ? (
+            <>
+              <div>
+                <label htmlFor={id + "-project"}>Project ID</label>
+                <Input {...textOptions} disabled={pending} id={id + "-project"} name="project" onChange={(event) => {
+                  setError(null);
+                  setProject(event.target.value);
+                }} placeholder="proj_…" value={project} />
+              </div>
+              <div>
+                <label htmlFor={id + "-run"}>Run ID</label>
+                <Input {...textOptions} disabled={pending} id={id + "-run"} name="run" onChange={(event) => {
+                  setError(null);
+                  setRun(event.target.value);
+                }} placeholder="run-…" value={run} />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="fm-data-path">
+                <div className="fm-data-row fm-data-spread">
+                  <label htmlFor={id + "-path"}>{sweep ? "Sweep folder path" : "Trajectory or run folder path"}</label>
+                  {detected ? <Badge data-detected-format={detected.label} variant={detected.variant}>{detected.label}</Badge> : null}
+                </div>
+                <InputGroup className="fm-authoring-input-group">
+                  <InputGroupInput
+                    {...textOptions}
+                    aria-describedby={id + "-hint" + (invalidPath && error ? " " + id + "-error" : "")}
+                    aria-invalid={invalidPath}
+                    disabled={pending}
+                    id={id + "-path"}
+                    name="path"
+                    onChange={(event) => changePath(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                      if (event.key === "Escape" && path) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        changePath("");
+                      }
+                    }}
+                    placeholder={sweep ? "/path/to/sweep_folder" : "/path/to/run_dir or /path/to/m_t.zarr"}
+                    ref={inputRef}
+                    value={path}
+                  />
+                  {path ? (
+                    <InputGroupAddon align="inline-end">
+                      <TooltipProvider><Tooltip>
+                        <TooltipTrigger asChild>
+                          <InputGroupButton aria-label="Clear path" className="fm-start-search-clear" disabled={pending}
+                            onClick={() => { changePath(""); inputRef.current?.focus(); }}>
+                            <X aria-hidden="true" data-icon="inline-start" size={14} />
+                          </InputGroupButton>
+                        </TooltipTrigger>
+                        <TooltipContent>Clear path</TooltipContent>
+                      </Tooltip></TooltipProvider>
+                    </InputGroupAddon>
+                  ) : null}
+                </InputGroup>
+              </div>
+              {kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
+                sweep ? (
+                  <Button disabled={pending} onClick={() => void browse(true)} type="button">
+                    <FolderOpen aria-hidden="true" data-icon="inline-start" size={15} />Browse…
+                  </Button>
+                ) : (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button disabled={pending} type="button">
+                        <FolderOpen aria-hidden="true" data-icon="inline-start" size={15} />Browse…
+                        <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => void browse(false)}>Trajectory file…</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => void browse(true)}>Run or Zarr folder…</DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )
+              ) : null}
+            </>
+          )}
+          <Button disabled={pending || Boolean(disabledReason)} disabledReason={disabledReason} type="submit" variant="primary">
+            {sweep ? <Folders aria-hidden="true" data-icon="inline-start" size={16} /> :
+              <ChartSpline aria-hidden="true" data-icon="inline-start" size={16} />}
+            {pending && byId ? "Checking saved run…" : byId ? "Open saved run" : sweep ? "Open sweep" : "Open in Analyze"}
+          </Button>
+          {error ? <p id={id + "-error"} role="alert">{error}</p> : null}
         </form>
-      ) : null}
+        <p id={id + "-hint"}>{byId ? "Enter both IDs from the same saved result." : sweep ?
+          "A sweep collects multiple runs in a folder. Select the parent directory." :
+          "Zarr folder, .zarr.zip, .h5, .hdf5 or a single run directory."}</p>
+      </section>
     </div>
   );
 }

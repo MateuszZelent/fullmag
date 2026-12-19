@@ -339,3 +339,11 @@ describe("result rows", () => {
     expect(new Set(keys(duplicateDesktopRows)).size).toBe(2);
   });
 });
+
+describe("result search", () => {
+  it("finds a run in the indexed metadata without loading every detail", () => {
+    const result = apiItem({ id: "result-1", kind: "result", meta: { run_id: "run-51FC" } });
+    expect(filterResults([result], "all", "51fc")).toEqual([result]);
+    expect(filterResults([result], "all", "51fa")).toEqual([]);
+  });
+});

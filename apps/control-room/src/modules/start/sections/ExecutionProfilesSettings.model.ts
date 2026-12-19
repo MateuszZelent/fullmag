@@ -21,3 +21,17 @@ export function newExecutionProfileDraft(
   }
   return nextDraft;
 }
+
+// A numeric suggestion is useful only for an existing, numerically versioned profile.
+// The catalogue revision remains authoritative when the host publishes it.
+export function suggestedProfileVersion(source: ExecutionProfile, catalog: readonly ExecutionProfile[]): string {
+  const numeric = /^(0|[1-9]\d*)$/;
+  if (!numeric.test(source.version)) return "";
+  let latest = Number(source.version);
+  for (const profile of catalog) {
+    if (profile.profile_id === source.profile_id && numeric.test(profile.version)) {
+      latest = Math.max(latest, Number(profile.version));
+    }
+  }
+  return Number.isSafeInteger(latest + 1) ? String(latest + 1) : "";
+}

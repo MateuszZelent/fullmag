@@ -21,6 +21,7 @@ import { ToastHost } from "@/shared/ui/Toast";
 
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
+import { SessionAssembly } from "./SessionAssembly";
 import { StlImportLimitDialogHost } from "./StlImportLimitDialogHost";
 import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
@@ -175,6 +176,7 @@ export function WorkspaceShellClient() {
       });
 
   const startOwnsPage = workspaceSessionMode === null;
+  const platformHealth = usePlatformHealthResource({ enabled: startOwnsPage });
   const refetchSessions = sessions.resource.refetch;
   const refetchStatus = sessionStatus.refetch;
   const collectionStatus = sessions.resource.status;
@@ -272,8 +274,21 @@ export function WorkspaceShellClient() {
   const awaitingSession =
     !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
   const homeState = sessionState === "ready" ? "loading" : sessionState;
+  const [presented, setPresented] = useState(false);
+  const reveal = useCallback(() => setPresented(true), []);
+  const connecting = startOwnsPage && awaitingSession;
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
+      {(!presented || connecting) && (
+        <SessionAssembly
+          target={connecting ? "session" : startOwnsPage ? "home" : "workspace"}
+          collectionReady={sessions.state === "ready"}
+          checking={startOwnsPage && homeState === "loading"}
+          error={!connecting || homeState === "loading" || homeState === "no-session" ? null : homeState}
+          onRetry={onRetry}
+          onPresented={reveal}
+        />
+      )}
       {workspaceSessionMode !== null ? (
         <UnifiedWorkspaceShell
           key={
@@ -282,22 +297,28 @@ export function WorkspaceShellClient() {
               : `workspace-live:${identity?.sessionId ?? "current"}`
           }
           mode={workspaceSessionMode}
+          presented={presented}
           onStageRecoveryChange={handleStageRecoveryChange}
         />
       ) : (
         <>
           <SlotHost slotId="app-menu" />
           {awaitingSession ? (
-            <SessionReconnectShell
-              canRetry={sessionState !== "loading"}
-              onRetry={onRetry}
-            />
+            <RuntimeDegradedBanner compact />
           ) : (
-            <HomeShell state={homeState} onRetry={onRetry} />
+            <HomeShell
+              state={homeState}
+              onRetry={onRetry}
+              platformHealth={platformHealth}
+            />
           )}
         </>
       )}
-      <KernelNotificationBridge bus={kernel.bus} />
+      <KernelNotificationBridge
+        bus={kernel.bus}
+        connectionStatusVisible={startOwnsPage && homeState !== "no-session"}
+        runtimeStatusVisible={startOwnsPage && platformHealth.data?.status === "degraded"}
+      />
       <CommandFeedbackPresenter />
       <ToastHost />
     </StageRecoveryResourceContext.Provider>
@@ -306,9 +327,11 @@ export function WorkspaceShellClient() {
 
 function LiveSimulationStartupOverlayHost({
   children,
+  presented,
   onStageRecoveryChange,
 }: {
   readonly children?: ReactNode;
+  readonly presented: boolean;
   readonly onStageRecoveryChange?: (
     state: StageRecoveryResourceState | null,
   ) => void;
@@ -356,12 +379,16 @@ function LiveSimulationStartupOverlayHost({
         managedRecoveryResolved={stageRecoverySettled}
         state={startupState}
       />
-      <StageRecoveryDialogHost
-        preparation={startupState.preparation}
-        refetchPreparation={startupState.refetchPreparation}
-        resource={stageRecovery}
-        stageExecution={stageExecution}
-      />
+      {/* Load recovery data under the startup cover. Mount the alert only when
+          its safe action can receive focus outside the native modal dialog. */}
+      {presented ? (
+        <StageRecoveryDialogHost
+          preparation={startupState.preparation}
+          refetchPreparation={startupState.refetchPreparation}
+          resource={stageRecovery}
+          stageExecution={stageExecution}
+        />
+      ) : null}
       {children}
     </StageRecoveryResourceContext.Provider>
   );
@@ -377,9 +404,11 @@ function LiveSimulationStartupOverlayHost({
  */
 function UnifiedWorkspaceShell({
   mode,
+  presented,
   onStageRecoveryChange,
 }: {
   readonly mode: WorkspaceSessionMode;
+  readonly presented: boolean;
   readonly onStageRecoveryChange?: (
     state: StageRecoveryResourceState | null,
   ) => void;
@@ -463,6 +492,7 @@ function UnifiedWorkspaceShell({
         <SlotHost slotId="overlay" />
         {mode === "live-session" ? (
           <LiveSimulationStartupOverlayHost
+            presented={presented}
             onStageRecoveryChange={onStageRecoveryChange}
           >
             <DeleteObjectImpactDialogHost />
@@ -476,50 +506,12 @@ function UnifiedWorkspaceShell({
   );
 }
 
-function SessionReconnectShell({
-  canRetry,
-  onRetry,
-}: {
-  readonly canRetry: boolean;
-  readonly onRetry: () => void;
-}) {
-  return (
-    <>
-      <RuntimeDegradedBanner />
-      <section
-        className="grid h-full min-h-0 place-content-center gap-2 bg-fm-app p-8 text-center text-fm-primary"
-        data-state="session-reconnecting"
-        id="fm-main-content"
-      >
-        <div role="status">
-          <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">
-            Connecting to session
-          </h1>
-          <p className="m-0 text-fm-secondary">
-            Waiting for Fullmag to confirm the active session.
-          </p>
-        </div>
-        {canRetry ? (
-          <div>
-            <Button
-              size="sm"
-              type="button"
-              variant="secondary"
-              onClick={onRetry}
-            >
-              Retry
-            </Button>
-          </div>
-        ) : null}
-      </section>
-    </>
-  );
-}
-
 function HomeShell({
   state,
   onRetry,
+  platformHealth,
 }: {
+  readonly platformHealth: ReturnType<typeof usePlatformHealthResource>;
   readonly state:
     | "loading"
     | "error"
@@ -529,7 +521,6 @@ function HomeShell({
   readonly onRetry: () => void;
 }) {
   const sessionUnavailable = state !== "no-session";
-  const platformHealth = usePlatformHealthResource();
   const runtimeUnavailable = platformHealth.data?.status === "degraded";
   const startScreenFallback = (
     <StartScreenLoadingFallback
@@ -576,7 +567,7 @@ function HomeShell({
           </Button>
         </div>
       ) : null}
-      <RuntimeDegradedBanner />
+      <RuntimeDegradedBanner compact />
       <SlotHost loadingFallback={startScreenFallback} slotId="start-screen" />
       <div className="fm-workspace-overlay-host">
         <SlotHost slotId="overlay" />
@@ -632,6 +623,7 @@ export function ActiveWorkspaceShell({
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
       <UnifiedWorkspaceShell
         mode={mode}
+        presented
         onStageRecoveryChange={handleStageRecoveryChange}
       />
       <KernelNotificationBridge bus={kernel.bus} />
@@ -640,9 +632,34 @@ export function ActiveWorkspaceShell({
     </StageRecoveryResourceContext.Provider>
   );
 }
+function RuntimeDiagnostics({
+  children,
+  compact,
+}: {
+  readonly children: ReactNode;
+  readonly compact: boolean;
+}) {
+  if (!compact) return <>{children}</>;
+  return (
+    <details className="fm-runtime-degraded-banner__details">
+      <summary>Runtime diagnostics</summary>
+      <div
+        aria-label="Runtime failure details"
+        className="fm-runtime-degraded-banner__body"
+        role="region"
+        tabIndex={0}
+      >
+        {children}
+      </div>
+    </details>
+  );
+}
+
 function RuntimeDegradedBanner({
   hasWorkspaceDiagnostics = false,
+  compact = false,
 }: {
+  readonly compact?: boolean;
   readonly hasWorkspaceDiagnostics?: boolean;
 }) {
   const kernel = useKernel();
@@ -720,84 +737,86 @@ function RuntimeDegradedBanner({
             ? "Native runtime is degraded. New computation requests are blocked."
             : "Simulation task failed. Inspect its diagnostics before starting another run."}
         </strong>
-        {degraded ? (
-          <span>
-            {reasonMessage ||
-              (runtimeService.status === "error"
-                ? "Runtime diagnostics are temporarily unavailable."
-                : "Loading the runtime failure reason.")}
-          </span>
-        ) : null}
-        {degraded && service ? (
-          <span className="fm-runtime-degraded-banner__reason">
-            Runtime service: {service.state}
-            {reasonCode ? ` · Reason: ${reasonCode}` : ""}
-          </span>
-        ) : null}
-        {taskFailed ? (
-          <>
-            <span className="break-words">
-              Task status: {taskState}
-              {runId ? ` · Run: ${runId}` : ""}
-            </span>
+        <RuntimeDiagnostics compact={compact}>
+          {degraded ? (
             <span>
-              Stage:{" "}
-              {failedStage?.label ||
-                failedStage?.stage_id ||
-                (stageExecution.status === "loading"
-                  ? "Loading failure stage…"
-                  : "Not published for this run")}
+              {reasonMessage ||
+                (runtimeService.status === "error"
+                  ? "Runtime diagnostics are temporarily unavailable."
+                  : "Loading the runtime failure reason.")}
             </span>
-            <span className="break-words">
-              Cause:{" "}
-              {failedStage?.state_transition_reason?.trim() ||
-                (stageExecution.status === "loading"
-                  ? "Loading failure details…"
-                  : "No detailed cause is available; inspect the engine log and command history.")}
+          ) : null}
+          {degraded && service ? (
+            <span className="fm-runtime-degraded-banner__reason">
+              Runtime service: {service.state}
+              {reasonCode ? ` · Reason: ${reasonCode}` : ""}
             </span>
-          </>
-        ) : null}
-        <span>
-          No computation will be rerun automatically. API diagnostics remain
-          available; previously loaded results are retained. Inspect the runtime
-          logs for the failed stage and cause. A task&apos;s completion status
-          is shown separately from API availability.
-        </span>
-        {hasWorkspaceDiagnostics ? (
-          <div
-            role="group"
-            className="flex flex-wrap gap-2"
-            aria-label="Runtime failure diagnostics"
-          >
-            <Button
-              size="sm"
-              type="button"
-              variant="secondary"
-              onClick={() => {
-                homeView.close();
-                kernel.layout.openBottomPanel("engine");
-              }}
-            >
-              Open engine log
-            </Button>
-            <Button
-              size="sm"
-              type="button"
-              variant="secondary"
-              onClick={() => {
-                homeView.close();
-                kernel.layout.openBottomPanel("operations");
-              }}
-            >
-              Inspect commands
-            </Button>
-          </div>
-        ) : (
+          ) : null}
+          {taskFailed ? (
+            <>
+              <span className="break-words">
+                Task status: {taskState}
+                {runId ? ` · Run: ${runId}` : ""}
+              </span>
+              <span>
+                Stage:{" "}
+                {failedStage?.label ||
+                  failedStage?.stage_id ||
+                  (stageExecution.status === "loading"
+                    ? "Loading failure stage…"
+                    : "Not published for this run")}
+              </span>
+              <span className="break-words">
+                Cause:{" "}
+                {failedStage?.state_transition_reason?.trim() ||
+                  (stageExecution.status === "loading"
+                    ? "Loading failure details…"
+                    : "No detailed cause is available; inspect the engine log and command history.")}
+              </span>
+            </>
+          ) : null}
           <span>
-            No workspace is loaded. Inspect the backend container log for
-            startup details.
+            No computation will be rerun automatically. API diagnostics remain
+            available; previously loaded results are retained. Inspect the runtime
+            logs for the failed stage and cause. A task&apos;s completion status
+            is shown separately from API availability.
           </span>
-        )}
+          {hasWorkspaceDiagnostics ? (
+            <div
+              role="group"
+              className="flex flex-wrap gap-2"
+              aria-label="Runtime failure diagnostics"
+            >
+              <Button
+                size="sm"
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  homeView.close();
+                  kernel.layout.openBottomPanel("engine");
+                }}
+              >
+                Open engine log
+              </Button>
+              <Button
+                size="sm"
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  homeView.close();
+                  kernel.layout.openBottomPanel("operations");
+                }}
+              >
+                Inspect commands
+              </Button>
+            </div>
+          ) : (
+            <span>
+              No workspace is loaded. Inspect the backend container log for
+              startup details.
+            </span>
+          )}
+        </RuntimeDiagnostics>
       </div>
     </div>
   );

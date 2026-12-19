@@ -90,8 +90,9 @@ def _stopped_services(plan, actual):
 
 def _proof(control, root, receipt, receipt_raw, plan, actual):
     services = _stopped_services(plan, actual)
-    after = probe.probe(control, actual["backend"], stopped=True)
-    probe.validate_transition(plan["guest"], after, plan["image_id"])
+    initial_writer = "initial_sample_writer_resume" in plan["scope"]
+    after = PROFILE.observe(control, actual["backend"], stopped=True, initial_writer=initial_writer)
+    PROFILE.verify_transition(plan["guest"], after, plan["image_id"], initial_writer=initial_writer)
     after_digest = lifecycle.sha(_raw(after))
     partial_after = lifecycle._read(control, root + "/after.json", optional=True)
     partial_services = lifecycle._read(control, root + "/stopped-services.json", optional=True)

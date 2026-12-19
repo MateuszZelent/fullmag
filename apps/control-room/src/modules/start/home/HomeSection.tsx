@@ -1,6 +1,9 @@
 "use client";
 
+import { ArrowRight, BookOpen, FolderOpen, Plus } from "lucide-react";
 import { useMemo, useState, useSyncExternalStore, type Ref } from "react";
+
+import { Button } from "@/shared/ui/Button";
 
 import { homeSubline, resolveContinue } from "../model/continueModel";
 import { startSettings } from "../model/startSettings";
@@ -17,6 +20,7 @@ import { ActiveSessions, type ActiveSession } from "./ActiveSessions";
 import { OtherInstances, type OtherInstance } from "./OtherInstances";
 import { ContinueCard } from "./ContinueCard";
 import { LaunchTiles } from "./LaunchTiles";
+import { StudyIllustration } from "./StudyIllustration";
 import { RecentProjects } from "./RecentProjects";
 
 const dateFormat = new Intl.DateTimeFormat("en-US", {
@@ -49,6 +53,7 @@ export interface HomeSectionProps {
   readonly scriptFlowNotice?: string | null;
   /** From the host (git config, then the OS user); null keeps the greeting generic. */
   readonly name: string | null;
+  readonly layout?: "studio" | "focus" | "gallery";
   readonly browseDisabledReason: string | null;
   readonly disabledReasons: Readonly<Record<string, string | null>>;
   readonly initialFocusRef?: Ref<HTMLButtonElement>;
@@ -67,7 +72,10 @@ export interface HomeSectionProps {
   /** Leaves Home for the chosen (or current) session's workspace. */
   readonly onOpenActiveSession?: (sessionId?: string) => void;
   /** Closes a live session on this backend. */
-  readonly onCloseActiveSession?: (sessionId: string, sessionScope?: string | null) => void;
+  readonly onCloseActiveSession?: (
+    sessionId: string,
+    sessionScope?: string | null,
+  ) => Promise<void> | void;
   /** Other Fullmag instances on this host; omitted or empty draws no section. */
   readonly otherInstances?: readonly OtherInstance[];
   /** Opens another instance in its own tab. */
@@ -91,6 +99,7 @@ export function HomeSection({
   canOpenScript,
   scriptFlowNotice = null,
   name,
+  layout = "studio",
   onOpenRecent,
   onOpenResult,
   onOpenArchivedResult,
@@ -104,6 +113,7 @@ export function HomeSection({
   onOpenInstance,
 }: HomeSectionProps) {
   const today = useToday();
+  const newReason = disabledReasons["start.new-fdm"] ?? null;
   const [continueBusy, setContinueBusy] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -124,10 +134,7 @@ export function HomeSection({
     ? index?.entries.find((e) => e.projectId === session.projectId)
     : undefined;
 
-  const resolution = useMemo(
-    () => (session ? resolveContinue(session, live) : null),
-    [session, live],
-  );
+  const resolution = useMemo(() => (session ? resolveContinue(session, live) : null), [session, live]);
 
   const run = async (action: () => Promise<string | null>) => {
     setContinueBusy(true);
@@ -143,30 +150,61 @@ export function HomeSection({
 
   return (
     <>
-      <header className="fm-start-page-head">
-        <div className="fm-start-page-head__copy">
-          <span className="fm-start-page-head__eyebrow">Fullmag Control Room</span>
-          <h1>{name ? `Welcome back, ${name}` : "Welcome to Fullmag"}</h1>
-          <p>{homeSubline(recent.state, scriptCount)}</p>
+      <header className="fm-overview-head">
+        <h1>Overview</h1>
+        <div className="fm-overview-actions">
+          <Button
+            type="button"
+            ref={browseDisabledReason ? undefined : initialFocusRef}
+            disabled={!!browseDisabledReason}
+            disabledReason={browseDisabledReason}
+            onClick={() => onRunCommand("start.browse")}
+          >
+            <FolderOpen aria-hidden="true" size={16} /> Open
+          </Button>
+          <Button
+            type="button"
+            ref={browseDisabledReason ? initialFocusRef : undefined}
+            disabled={!!newReason}
+            disabledReason={newReason}
+            variant="primary"
+            onClick={() => onRunCommand("workspace.new-problem")}
+          >
+            <Plus aria-hidden="true" size={16} /> New simulation
+          </Button>
         </div>
-        {today ? <div className="fm-start-page-head__meta">{today}</div> : null}
       </header>
-      {onOpenActiveSession ? (
+      {activeSessions.length && onOpenActiveSession ? (
         <ActiveSessions
           onClose={onCloseActiveSession}
           onOpen={onOpenActiveSession}
           sessions={activeSessions}
         />
-      ) : null}
+      ) : (
+        <section className="fm-overview-hero" aria-labelledby="fm-home-welcome">
+          <div className="fm-overview-hero__copy">
+            <div className="fm-overview-hero__kicker">{today || "Fullmag Control Room"}</div>
+            <h2 id="fm-home-welcome">{name ? `Welcome back, ${name}` : "Welcome to Fullmag"}</h2>
+            <p>{homeSubline(recent.state, scriptCount)}</p>
+            <div className="fm-overview-actions">
+              <Button type="button" variant="primary" onClick={() => onRunCommand("start.templates")}>
+                Explore templates <ArrowRight size={15} aria-hidden="true" />
+              </Button>
+              <Button type="button" variant="ghost" onClick={() => onRunCommand("start.section.learn")}>
+                <BookOpen size={15} aria-hidden="true" /> Tutorials
+              </Button>
+            </div>
+          </div>
+          <StudyIllustration />
+        </section>
+      )}
       {session && resolution && continueEntry ? (
         <section aria-labelledby="fm-start-continue-title" className="fm-start-section">
           <SectionHeader id="fm-start-continue-title" title="Continue where you left off" />
           <ContinueCard
             busy={continueBusy}
             entry={continueEntry}
-            onDiscard={(checkpointId) =>
-              void run(() => onDiscardContinue(checkpointId, continueEntry))
-            }
+            onDiscard={(checkpointId) => void run(() => onDiscardContinue(checkpointId, continueEntry))}
             onOpen={() => void run(() => onOpenRecent(continueEntry))}
             onResume={(checkpointId) => {
               setRestoring(true);
@@ -183,29 +221,29 @@ export function HomeSection({
           ) : null}
         </section>
       ) : null}
-      <LaunchTiles
-        disabledReasons={disabledReasons}
-        initialFocusRef={initialFocusRef}
-        onRunCommand={onRunCommand}
-      />
-      <RecentProjects
-        recent={recent}
-        scripts={scripts}
-        results={results}
-        archivedResults={archivedResults}
-        onAddPath={onAddPath}
-        browseDisabledReason={browseDisabledReason}
-        onBrowse={() => onRunCommand("start.browse")}
-        onOpenScript={onOpenScript}
-        canOpenScript={canOpenScript}
-        scriptFlowNotice={scriptFlowNotice}
-        onOpen={onOpenRecent}
-        onOpenResult={onOpenResult}
-        onOpenArchivedResult={onOpenArchivedResult}
-      />
-      {onOpenInstance ? (
-        <OtherInstances instances={otherInstances} onOpen={onOpenInstance} />
-      ) : null}
+      <div className="fm-overview-body">
+        <RecentProjects
+          presentation={layout}
+          recent={recent}
+          scripts={scripts}
+          results={results}
+          archivedResults={archivedResults}
+          onAddPath={onAddPath}
+          browseDisabledReason={browseDisabledReason}
+          onBrowse={() => onRunCommand("start.browse")}
+          onOpenScript={onOpenScript}
+          canOpenScript={canOpenScript}
+          scriptFlowNotice={scriptFlowNotice}
+          onOpen={onOpenRecent}
+          onOpenResult={onOpenResult}
+          onOpenArchivedResult={onOpenArchivedResult}
+        />
+        <LaunchTiles
+          disabledReasons={disabledReasons}
+          onRunCommand={onRunCommand}
+        />
+      </div>
+      {onOpenInstance ? <OtherInstances instances={otherInstances} onOpen={onOpenInstance} /> : null}
     </>
   );
 }

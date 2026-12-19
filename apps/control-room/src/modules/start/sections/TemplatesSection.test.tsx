@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { startScreenStore } from "../model/startScreenState";
-import { STUDY_TEMPLATES } from "../model/templates";
+import { STUDY_TEMPLATES, templateScript } from "../model/templates";
 import { TemplateArtwork } from "./TemplateArtwork";
 import { TemplatesSection } from "./TemplatesSection";
 
@@ -32,7 +32,6 @@ describe("TemplateArtwork", () => {
 describe("TemplatesSection", () => {
   let container: HTMLDivElement;
   let root: Root;
-  const originalMatchMedia = window.matchMedia;
 
   beforeEach(() => {
     startScreenStore.resetForTests();
@@ -42,106 +41,75 @@ describe("TemplatesSection", () => {
   });
 
   afterEach(async () => {
-    await act(async () => {
-      root.unmount();
-    });
+    await act(async () => root.unmount());
     container.remove();
-    window.matchMedia = originalMatchMedia;
     startScreenStore.resetForTests();
     vi.restoreAllMocks();
   });
 
-  function mockViewport(compact: boolean) {
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: query.includes("1180px") ? compact : false,
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
+  function button(label: string) {
+    const found = [...container.querySelectorAll("button")].find(
+      (el) => el.getAttribute("aria-label") === label || el.textContent === label,
+    );
+    expect(found, label).toBeDefined();
+    return found!;
   }
 
-  it("auto-selects the first visible template on desktop and supports search + solver filtering + clear", async () => {
-    mockViewport(false);
-    await act(async () => {
-      root.render(<TemplatesSection compute={null} />);
-    });
-
-    expect(container.textContent).toContain("Canonical Python Studies");
-    expect(container.querySelector("search")).not.toBeNull();
-    expect(startScreenStore.getSnapshot().selectedTemplateId).toBe(STUDY_TEMPLATES[0]!.id);
-
-    // Filter to FEM studies
-    const femRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent === "FEM",
-    );
-    expect(femRadio).toBeDefined();
-    await act(async () => {
-      femRadio!.click();
-    });
-
-    const femTemplates = STUDY_TEMPLATES.filter((t) => t.solver === "FEM");
-    expect(container.querySelectorAll('[role="option"]')).toHaveLength(femTemplates.length);
-    expect(startScreenStore.getSnapshot().selectedTemplateId).toBe(femTemplates[0]!.id);
-
-    // Filter by query and clear via Clear filter button
+  it("filters by method, material and favorites and restores the gallery after a preview", async () => {
+    await act(async () => root.render(<TemplatesSection compute={null} />));
+    expect(container.querySelectorAll("article")).toHaveLength(8);
+    await act(async () => button("FEM").click());
+    expect(container.querySelectorAll("article")).toHaveLength(2);
     const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-      setter?.call(input, "vortex");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Py disc");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(container.querySelectorAll('[role="option"]')).toHaveLength(1);
-    expect(container.textContent).toContain("Vortex gyration");
-
-    const clearBtn = container.querySelector<HTMLButtonElement>('[aria-label="Clear filter"]');
-    expect(clearBtn).not.toBeNull();
-    await act(async () => {
-      clearBtn!.click();
-    });
+    expect(container.querySelectorAll("article")).toHaveLength(1);
+    await act(async () => button("Clear filter").click());
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
+    await act(async () => button("Favorite Vortex gyration").click());
+    await act(async () => button("Favorites").click());
+    expect(container.querySelectorAll("article")).toHaveLength(1);
+    await act(async () => button("Vortex gyration").click());
+    expect(startScreenStore.getSnapshot().selectedTemplateId).toBe("vortex-gyration");
+    await act(async () => button("View full script").click());
+    const selected = STUDY_TEMPLATES.find((study) => study.id === "vortex-gyration")!;
+    expect(container.querySelector('[aria-label="Full Python script"] code')?.textContent)
+      .toBe(templateScript(selected));
+    await act(async () => button("All templates").click());
+    expect(button("Favorites").getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(button("Vortex gyration"));
+    await act(async () => button("Remove Vortex gyration from favorites").click());
+    expect(container.textContent).toContain("No matching favorites");
+    await act(async () => button("Show all templates").click());
+    expect(container.querySelectorAll("article")).toHaveLength(8);
   });
 
-  it("opens the compact details Sheet trigger on click or Enter/Space on <= 1180px viewports", async () => {
-    mockViewport(true);
-    const detailsTrigger = document.createElement("button");
-    detailsTrigger.setAttribute("data-start-details-trigger", "");
-    const onDetailsClick = vi.fn();
-    detailsTrigger.addEventListener("click", onDetailsClick);
-    document.body.appendChild(detailsTrigger);
+  it("opens the guide for the selected study even when two benchmarks share one reference page", async () => {
+    await act(async () => root.render(<TemplatesSection compute={null} />));
+    await act(async () => button("µMAG Standard Problem #4").click());
+    await act(async () => button("Read documentation").click());
+    expect(startScreenStore.getSnapshot().docsRequest?.page)
+      .toBe("validation/mumag-standard-problems.html?guide=umag-sp4");
+  });
 
-    try {
-      await act(async () => {
-        root.render(<TemplatesSection compute={null} />);
-      });
-
-      const options = container.querySelectorAll<HTMLElement>('[role="option"]');
-      expect(options.length).toBe(STUDY_TEMPLATES.length);
-
-      await act(async () => {
-        options[1]!.click();
-      });
-      expect(startScreenStore.getSnapshot().selectedTemplateId).toBe(STUDY_TEMPLATES[1]!.id);
-      expect(onDetailsClick).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        options[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-      });
-      expect(startScreenStore.getSnapshot().selectedTemplateId).toBe(STUDY_TEMPLATES[2]!.id);
-      expect(onDetailsClick).toHaveBeenCalledTimes(2);
-
-      await act(async () => {
-        options[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
-      });
-      expect(startScreenStore.getSnapshot().selectedTemplateId).toBe(
-        STUDY_TEMPLATES[STUDY_TEMPLATES.length - 1]!.id,
-      );
-    } finally {
-      detailsTrigger.remove();
-    }
+  it("moves by keyboard without opening a preview or executing a script", async () => {
+    const create = vi.fn();
+    await act(async () => root.render(<TemplatesSection compute={null} projectCreator={create} />));
+    const first = button("Vortex gyration");
+    first.focus();
+    await act(async () => {
+      first.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(button("Broadband FMR"));
+    expect(startScreenStore.getSnapshot().selectedTemplateId).toBeNull();
+    await act(async () => button("Broadband FMR").click());
+    expect(container.textContent).toContain("Study setup");
+    await act(async () => button("Use template").click());
+    expect(document.body.textContent).toContain("Run this script to create a project?");
+    expect(document.body.textContent).toContain("broadband-fmr.py");
+    expect(create).not.toHaveBeenCalled();
   });
 });

@@ -817,7 +817,7 @@ export function installSimulationPreparationTestDom({
     HTMLFormElement: TestHTMLFormElement,
     HTMLSelectElement: TestHTMLSelectElement,
     HTMLIFrameElement: TestHtmlIFrameElement,
-    location: { search: "" },
+    location: { href: "http://localhost:3241/workspace", search: "" },
     innerWidth: 1280,
     innerHeight: 900,
     MutationObserver: TestMutationObserver,
