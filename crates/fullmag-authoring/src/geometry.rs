@@ -3851,6 +3851,11 @@ mod tests {
             bounds_max: None,
         });
         scene.objects[0].tags.clear();
+        // 90 + 20 + 13.08 nm exceeds the 120 nm half-span before the rounded end.
+        let invalid = realize_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert_eq!(invalid.status, "blocked");
+        assert!(invalid.diagnostics.iter().any(|d| d.message.contains("straight spans")));
+        scene.objects[0].geometry.geometry_params = json!({"layers": 3, "stagger": 15e-9});
         let snapshot = realize_geometry_scene(&scene, GeometryBackendTarget::Fem);
         assert_eq!(snapshot.status, "ready", "{:?}", snapshot.diagnostics);
         assert!((snapshot.bodies[0].bounds_min[0] + 150e-9).abs() < 1e-18);
