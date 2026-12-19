@@ -473,6 +473,7 @@ export type SelectionRef =
       elementFamily?: MeshElementFamily | null;
       globalCellOrdinal?: string | null;
       kind: ObjectSelectionKind;
+      initialMeshTab?: "refinement";
       nodeId: string;
       objectId: string;
       objectRole?: SceneObjectPresentationRole;

@@ -27,7 +27,8 @@ import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdenti
 import { shouldLoadRuntimeMeshSummary } from "@/kernel/resources/studyRuntimeResources";
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
-import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
   normalizeMeshQualityStatistics,
   type MeshQualityMetric,
@@ -165,9 +166,11 @@ export function AirboxMeshStatisticsInspectorSpecPanel({
     () => normalizeMeshQualityStatistics(rawStatsSource),
     [rawStatsSource],
   );
+  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
+  const currentGeneration = topologyMatches ? currentQualityGeneration(runtimeStatus, currentManifest) : null;
   const refinementState = useMemo(
-    () => resolveMeshQualityRefinementState(statistics),
-    [statistics],
+    () => resolveMeshQualityRefinementState(statistics, currentGeneration),
+    [statistics, currentGeneration],
   );
 
   const selectQualityMetric = useCallback(
@@ -207,7 +210,7 @@ export function AirboxMeshStatisticsInspectorSpecPanel({
             artifactId: manifestRes.data?.mesh_id ?? null,
             centroid: element.centroid,
             elementIndex: element.elementIndex,
-            generationId: manifestRes.data?.generation_id ?? null,
+            generationId: statistics?.generationId ?? null,
             kind: "mesh.quality.element",
             meshRevision: currentMeshRevision,
             metric: "gamma",
@@ -223,7 +226,7 @@ export function AirboxMeshStatisticsInspectorSpecPanel({
     [
       currentMeshRevision,
       kernel,
-      manifestRes.data?.generation_id,
+      statistics?.generationId,
       manifestRes.data?.mesh_id,
     ],
   );
@@ -235,6 +238,7 @@ export function AirboxMeshStatisticsInspectorSpecPanel({
       createCommandContext("inspector", kernel, {
         resourceData: {
           [SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
+          [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: currentManifest,
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "airbox.mesh.statistics",
@@ -244,7 +248,7 @@ export function AirboxMeshStatisticsInspectorSpecPanel({
         meshOptions: refinementState.plan.meshOptions,
       },
     );
-  }, [kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
+  }, [currentManifest, kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
 
   const hoverDistributionBin = useCallback(
     (dist: MeshSizeDistribution, binIndex: number | null) => {

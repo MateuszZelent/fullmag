@@ -19,6 +19,7 @@ export function primitiveDraftBaseName(draftNodeId: string | null | undefined): 
     identity === "cylinder" ||
     identity === "sphere" ||
     identity === "ellipsoid" ||
+    identity === "woodpile" ||
     identity === "cone" ||
     identity === "torus"
   ) {

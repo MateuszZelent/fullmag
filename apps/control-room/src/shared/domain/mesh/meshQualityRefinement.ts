@@ -65,8 +65,35 @@ function worstElementForMetric(
   );
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** Session and manifest are independent projections. Either can identify the
+ * current topology, but a disagreement must block index-based operations. */
+export function currentQualityGeneration(status: unknown, manifest: unknown): string | null {
+  const snapshot = record(status);
+  const resources = record(snapshot?.resources);
+  const topology = record(manifest);
+  if (resources?.mesh_revision != null && topology?.revision != null &&
+      resources.mesh_revision !== topology.revision) return null;
+  const ids = [resources?.domain_generation_id, record(snapshot?.domain)?.generation_id, topology?.generation_id]
+    .filter((id) => id != null && id !== "");
+  const first = ids[0];
+  return typeof first === "string" && first.trim() && ids.every((id) => id === first) ? first : null;
+}
+
+/** Never relabel a historical ranking with the generation currently on screen. */
+export function matchesQualityRefinementGeneration(
+  meshOptions: unknown, status: unknown, manifest: unknown,
+): boolean {
+  const ranked = record(record(meshOptions)?.quality_refinement)?.generation_id;
+  return typeof ranked === "string" && ranked === currentQualityGeneration(status, manifest);
+}
+
 export function resolveMeshQualityRefinementState(
   statistics: MeshQualityStatistics | null,
+  currentGeneration: string | null,
 ): MeshQualityRefinementState {
   if (!statistics) {
     return {
@@ -82,6 +109,14 @@ export function resolveMeshQualityRefinementState(
       plan: null,
       reason: "Quality thresholds are satisfied.",
       status: "not_required",
+    };
+  }
+
+  if (!statistics.generationId?.trim() || statistics.generationId !== currentGeneration) {
+    return {
+      plan: null,
+      reason: "The quality ranking is missing its generation or belongs to a different mesh. Refresh the quality report.",
+      status: "unavailable",
     };
   }
 
@@ -110,6 +145,7 @@ export function resolveMeshQualityRefinementState(
     compute_quality: true,
     per_element_quality: true,
     quality_refinement: {
+      generation_id: statistics.generationId,
       element_index: worst.elementIndex,
       kind: "worst_element_box",
       metric: breach.metric,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import type { CommandId } from "@/kernel/commands/commandTypes";
@@ -31,6 +31,12 @@ export interface SpecInspectorHostProps<TDraft extends object> {
   serverFieldErrors?: Readonly<Record<string, string | null | undefined>>;
   options?: UseInspectorSpecControllerOptions<TDraft>;
   seedStagedOverrides?: Partial<TDraft>;
+  /** Reveal an external edit in the existing staged session, without remounting it. */
+  requestedModeTabId?: string;
+  /** Full-document mutations need the original resource revision until Apply or Revert. */
+  onDraftDirtyChange?: (dirty: boolean) => void;
+  /** Compound actions must use the same staged validation and commit as Apply. */
+  applyRef?: Ref<() => Promise<boolean>>;
   onAfterFieldChange?: <K extends keyof TDraft & string>(
     key: K,
     value: TDraft[K],
@@ -60,6 +66,9 @@ export function SpecInspectorHost<TDraft extends object>({
   serverFieldErrors,
   options,
   seedStagedOverrides,
+  requestedModeTabId,
+  onDraftDirtyChange,
+  applyRef,
   onAfterFieldChange,
   className,
 }: SpecInspectorHostProps<TDraft>): ReactNode {
@@ -75,6 +84,18 @@ export function SpecInspectorHost<TDraft extends object>({
   const [codePreview, setCodePreview] = useState<CodePreviewModalState | null>(null);
   const seededTargetRef = useRef<string | null>(null);
   const seedKey = `${selection.nodeId ?? selection.kind ?? ""}:${spec.id}`;
+
+  useImperativeHandle(applyRef, () => controller.requestApply, [controller.requestApply]);
+  useLayoutEffect(() => {
+    onDraftDirtyChange?.(controller.dirty);
+  }, [controller.dirty, onDraftDirtyChange]);
+
+  const { activeModeTabId, setActiveModeTabId } = controller;
+  useLayoutEffect(() => {
+    if (requestedModeTabId && requestedModeTabId !== activeModeTabId) {
+      setActiveModeTabId(requestedModeTabId);
+    }
+  }, [activeModeTabId, requestedModeTabId, setActiveModeTabId]);
 
   useLayoutEffect(() => {
     if (!seedStagedOverrides) {

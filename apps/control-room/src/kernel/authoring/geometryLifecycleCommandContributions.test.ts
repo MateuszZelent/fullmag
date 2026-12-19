@@ -643,6 +643,7 @@ describe("geometry lifecycle command contributions", () => {
       compute_quality: true,
       per_element_quality: true,
       quality_refinement: {
+        generation_id: "gen-ranked",
         element_index: 7,
         kind: "worst_element_box",
         metric: "gamma",
@@ -687,7 +688,7 @@ describe("geometry lifecycle command contributions", () => {
           commands: { submit, detail },
         } as never,
         resources,
-        resourceData: sessionStatus("fem"),
+        resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-ranked" } },
         source: "test",
       },
       { elementIndex: 7, meshOptions },
@@ -714,6 +715,33 @@ describe("geometry lifecycle command contributions", () => {
     expect(
       resources.getRevision(MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH),
     ).toBe(3);
+  });
+
+  it.each([undefined, "gen-obsolete"])("blocks an unbound or stale quality refinement (%s)", async (generation_id) => {
+    const registry = registryWithLifecycleCommands();
+    const submit = vi.fn();
+    const context: CommandContext = {
+      api: { commands: { submit } } as never, source: "test",
+      resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-current" } },
+      input: { meshOptions: { quality_refinement: { generation_id } } },
+    };
+    expect(registry.isEnabled("mesh.refine-worst-quality-element", context)).toBe(false);
+    await registry.execute("mesh.refine-worst-quality-element", context, context.input);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changed ranking while waiting for confirmation instead of rebinding the old element", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const submit = vi.fn();
+    const manifest = { generation_id: "g1" };
+    bus.on("mesh:build-confirm-requested", () => { manifest.generation_id = "g2"; });
+    const result = await registry.execute("mesh.refine-worst-quality-element", {
+      api: { commands: { submit } } as never, bus, source: "test",
+      resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: manifest },
+    }, { meshOptions: { quality_refinement: { generation_id: "g1", element_index: 42 } } });
+    expect(result.status).toBe("failed");
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("uses the FEM capability resource to gate quality refinement", () => {
@@ -1951,8 +1979,9 @@ describe("geometry lifecycle command contributions", () => {
       const submit = vi.fn();
       expect(await registry.execute(commandId, {
         api: { commands: { submit } } as never, selection,
-        resourceData: sessionStatus("fem"), source: "test",
-      }, { meshOptions: { compute_quality: true } })).toEqual({ status: "cancelled" });
+        resourceData: { ...sessionStatus("fem"), [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: { generation_id: "gen-current" } },
+        source: "test",
+      }, { meshOptions: { compute_quality: true, quality_refinement: { generation_id: "gen-current" } } })).toEqual({ status: "cancelled" });
       expect(submit).not.toHaveBeenCalled();
     },
   );
@@ -2509,6 +2538,7 @@ describe("geometry lifecycle command contributions", () => {
       source: "test",
     };
     expect(registry.isEnabled("geometry.add-box", fdmContext)).toBe(true);
+    expect(registry.isEnabled("geometry.add-woodpile", fdmContext)).toBe(false);
     expect(registry.isEnabled("geometry.add-cylinder", fdmContext)).toBe(false);
     expect(registry.isEnabled("geometry.add-sphere", fdmContext)).toBe(false);
     expect(primitiveCapabilityDisabled(fdmContext, "box")).toBe(false);
@@ -2525,6 +2555,7 @@ describe("geometry lifecycle command contributions", () => {
       },
       source: "test",
     };
+    expect(registry.isEnabled("geometry.add-woodpile", femContext)).toBe(true);
     expect(registry.isEnabled("geometry.add-cylinder", femContext)).toBe(true);
     expect(registry.isEnabled("geometry.add-sphere", femContext)).toBe(false);
     expect(csgCapabilityDisabled(femContext, "difference")).toBe(false);

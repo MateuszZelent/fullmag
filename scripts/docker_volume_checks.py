@@ -357,11 +357,43 @@ WOODPILE_TESTS = (
     'src/modules/explorer/builders/geometryTreeExplorerNodes.test.ts',
     'src/modules/ribbon/ribbonStructure.test.ts',
     'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
+    'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
     'src/modules/viewport-3d/layers/localMeshSection.test.ts',
     'src/modules/viewport-3d/layers/ruleAtPoint.test.ts',
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/authoring/geometryLifecycleCommandContributions.ts',
+    'src/kernel/authoring/geometryLifecycleCommands.ts',
+    'src/kernel/authoring/uniqueObjectName.ts',
+    'src/kernel/events/eventTypes.ts',
+    'src/kernel/resources/geometryLifecycleResources.ts',
+    'src/kernel/selection/selectionTypes.ts',
+    'src/modules/explorer/builders/modelRootNodes.ts',
+    'src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshQualitySpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshSizeFieldSpec.tsx',
+    'src/modules/inspector/inspectors/objects/geometry/GeometryShapeSections.tsx',
+    'src/modules/inspector/inspectors/objects/geometry/geometryDraftMetrics.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometryMutations.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometrySerialization.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometryShared.ts',
+    'src/modules/inspector/inspectors/universe/AirboxMeshQualityGatesSpec.tsx',
+    'src/modules/inspector/inspectors/universe/AirboxMeshStatisticsSpec.tsx',
+    'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.ts',
+    'src/modules/inspector/panels/object/ObjectOverviewSpec.tsx',
+    'src/modules/overlay/MeshBuildDialog.tsx',
+    'src/modules/overlay/MeshBuildDialogRuntimeStatus.ts',
+    'src/modules/ribbon/ribbonContributions.tsx',
+    'src/modules/viewport-3d/Viewport3DModule.tsx',
+    'src/modules/viewport-3d/layers/PrimitiveObjectLayerModel.ts',
+    'src/modules/viewport-3d/layers/previewGeometryBuilder.ts',
+    'src/modules/viewport-3d/viewport3dPrimitiveModel.ts',
+    'src/modules/viewport-3d/viewport3dRenderModel.ts',
+    'src/shared/domain/geometry/sceneGeometryBounds.ts',
+    'src/shared/domain/mesh/qualityStatistics.ts',
     'src/modules/inspector/panels/mesh-details/MaterialPairPicker.tsx',
     'src/shared/domain/mesh/meshQualityRefinement.ts',
     'src/kernel/resources/meshPolicyResourceCache.ts',
@@ -380,6 +412,9 @@ WOODPILE_FILES = (
     'src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts',
     'src/modules/viewport-3d/layers/LocalMeshLayer.tsx',
     'src/modules/viewport-3d/layers/woodpilePreview.ts',
+    'src/modules/viewport-3d/layers/localMeshPicking.ts',
+    'src/modules/viewport-3d/layers/PrimitiveObjectLayer.tsx',
+    'src/modules/viewport-3d/layers/MeshPartLayer.tsx',
     'src/modules/viewport-3d/layers/localMeshSection.ts',
     'src/modules/viewport-3d/layers/MeshSections.tsx',
     'src/modules/viewport-3d/layers/ruleAtPoint.ts',
@@ -394,6 +429,10 @@ WOODPILE_COMMANDS = (
     ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
                 *WOODPILE_TESTS, '--pool=threads', '--maxWorkers=1')),
     ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', *WOODPILE_FILES, '--max-warnings=0')),
+    # The source mirror has no Git metadata. Pass the pinned file list directly.
+    ('react-doctor', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'react-doctor', *WOODPILE_FILES,
+                      '--verbose', '--no-cache', '--no-score', '--no-supply-chain', '--no-dead-code',
+                      '--no-parallel', '--yes', '--output-dir', '/state/development/tmp/woodpile-doctor')),
 )
 
 
@@ -871,7 +910,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                'compose_project': control.project, 'state': 'running', 'commands': [],
                'source_head': storage.git(selected, 'rev-parse', 'HEAD'),
                'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
-    if source_only_field_map or scope == 'frontend-materials':
+    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile'):
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
     root = f'verification/{scope}-checks'
@@ -893,7 +932,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             _identifier, document = codegen._running_service(control.project, name, identity, selected)
             # Telemetry source checks need the healthy frontend; the pinned backend
             # may still be compiling in its persistent service. This proves no runtime.
-            if (name == 'frontend' or scope not in ('frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')) and document.get('State', {}).get('Health', {}).get('Status') != 'healthy':
+            health = document.get('State', {}).get('Health', {}).get('Status')
+            compiling = name == 'backend' and scope == 'frontend-woodpile' and health == 'starting'
+            requires_health = name == 'frontend' or scope not in (
+                'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')
+            if requires_health and not compiling and health != 'healthy':
                 raise codegen.CodegenError('Frontend checks require healthy existing services')
             result[name] = (document['Id'], document)
         return result

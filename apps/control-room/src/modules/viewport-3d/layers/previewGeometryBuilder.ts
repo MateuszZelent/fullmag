@@ -18,6 +18,8 @@ import {
   computeArray3DInstanceTransforms,
   parseArray3DGeometry,
 } from "@/kernel/authoring/array3dModel";
+import { readWoodpileParams, validateWoodpile } from "@/shared/domain/geometry/woodpile";
+import { buildWoodpileEnvelope } from "./woodpilePreview";
 import { parseCompositeGeometry } from "@/kernel/authoring/compositeGeometryModel";
 import { computeSceneGeometryBoundsMeters } from "@/shared/domain/geometry/sceneGeometryBounds";
 
@@ -339,7 +341,7 @@ function axisUnitVector(axisIndex: 0 | 1 | 2): Vector3 {
   return new Vector3(0, 0, 1);
 }
 
-function unwrapGeometryWithTransform(
+export function unwrapGeometryWithTransform(
   geometry: Record<string, unknown>,
   initialMatrix: Matrix4,
 ): { geometry: Record<string, unknown>; matrix: Matrix4 } {
@@ -713,6 +715,10 @@ export function createScenePreviewBufferGeometry(
   const kind = String(geometry.geometry_kind ?? geometry.kind ?? "Box").trim().toLowerCase();
   const params = asRecord(geometry.geometry_params) ?? asRecord(geometry.params) ?? {};
 
+  if (kind === "woodpile") {
+    const spec = readWoodpileParams(params);
+    return validateWoodpile(spec) ? new BufferGeometry() : buildWoodpileEnvelope(spec);
+  }
   if (kind === "translate" || kind === "transform") {
     const child = asRecord(params.child) ?? asRecord(params.base);
     if (child) {

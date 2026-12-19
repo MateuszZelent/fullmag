@@ -652,6 +652,8 @@ export type MeshUniverseReportResource =
   components["schemas"]["MeshUniverseReportResource"];
 export interface MeshObjectConfigReplaceRequest {
   config?: JsonObject | null;
+  /** Mesh revision from which this replacement draft was created. */
+  expected_revision?: number;
 }
 export interface MeshObjectConfigResource {
   config?: JsonObject | null;

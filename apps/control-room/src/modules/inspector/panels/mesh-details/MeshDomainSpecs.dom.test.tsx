@@ -14,9 +14,12 @@ import {
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import { buildFdmMeshPolicyNode } from "@/modules/explorer/builders/meshExplorerNodes";
 import { InspectorEditSessionProvider } from "@/modules/inspector/InspectorEditSession";
+import { resetPersistedInspectorModeTabs } from "../../template";
 import { evaluateFemMeshReadinessGuide } from "../mesh-guide/femMeshReadinessGuide";
 
 const mocks = vi.hoisted(() => ({
+  objectPolicy: vi.fn(),
+  currentObjectPolicy: null as { config: Record<string, unknown> | null; revision: number; object_id: string } | null,
   replaceObjectPolicy: vi.fn().mockResolvedValue({
     config: null,
     effective_config: { maximum_element_size: 5e-9, minimum_element_size: 2e-9 },
@@ -46,8 +49,17 @@ const mocks = vi.hoisted(() => ({
   patchTarget: vi.fn(),
   clearTarget: vi.fn(),
   discretization: "fdm" as "fdm" | "fem",
+  rankedGeneration: null as string | null,
+  previousSuccessGeneration: null as string | null,
   automaticReport: null as unknown,
+  sizeFieldReport: null as Record<string, unknown> | null,
+  objectFieldReport: null as Record<string, unknown> | null,
+  previousMeasurements: [] as unknown[],
+  events: new Map<string, Set<(payload: unknown) => void>>(),
   automaticBodyIds: [] as string[],
+  useWoodpile: false,
+  useStl: false,
+  addGrains: false,
   sharedPolicyHmax: 5e-9 as number | string | null,
   meshSummaryHmax: null as number | null,
 }));
@@ -77,6 +89,7 @@ vi.mock("@/kernel/KernelContext", async () => {
   const kernelValue = {
     api: {
       meshing: {
+        objectPolicy: mocks.objectPolicy,
         replaceObjectPolicy: mocks.replaceObjectPolicy,
         replaceUniversePolicy: mocks.replaceUniversePolicy,
         sharedDomain: {
@@ -88,7 +101,17 @@ vi.mock("@/kernel/KernelContext", async () => {
         commitTransaction: mocks.commitTransaction,
       },
     },
-    bus: { emit: vi.fn(), on: () => () => undefined },
+    bus: {
+      emit: (name: string, payload: unknown) => {
+        for (const listener of mocks.events.get(name) ?? []) listener(payload);
+      },
+      on: (name: string, listener: (payload: unknown) => void) => {
+        const listeners = mocks.events.get(name) ?? new Set<(payload: unknown) => void>();
+        listeners.add(listener);
+        mocks.events.set(name, listeners);
+        return () => { listeners.delete(listener); };
+      },
+    },
     commands: { execute: mocks.executeCommand },
     diagnosticRecorder: { record: vi.fn() },
     layout: { setActiveTab: vi.fn(), setPanelVisible: vi.fn() },
@@ -141,6 +164,7 @@ vi.mock("@/kernel/resources/useSessionStatus", () => ({
       data: {
         domain: { discretization: mocks.discretization },
         resources: {
+          domain_generation_id: mocks.objectFieldReport ? "g1" : undefined,
           mesh_build_revision: 2,
           mesh_revision: 2,
           scene_revision: 3,
@@ -191,6 +215,7 @@ vi.mock(
     useMeshBuildCurrent: () =>
       ready({
         active_build: null,
+        last_build_error: mocks.previousSuccessGeneration ? "candidate rejected" : null,
         shared_domain_build_report: {
           operation_statuses: [
             { kind: "Fragment", reason: "Conformal union", status: "succeeded" },
@@ -209,6 +234,7 @@ vi.mock(
     useMeshBuildHistoryResource: () =>
       ready({
         history: [
+          ...mocks.previousMeasurements,
           {
             build_id: "build-1",
             canonical_policy_snapshot: {
@@ -237,7 +263,10 @@ vi.mock(
           },
         ],
       }),
-    useMeshBuildLatestSuccessful: () => ready({ last_success: null }),
+    useMeshBuildLatestSuccessful: () => ready({
+      last_success: mocks.previousSuccessGeneration
+        ? { mesh_generation_id: mocks.previousSuccessGeneration, build_id: "mesh:good" } : null,
+    }),
     useMeshCapabilitiesResource: () =>
       ready({
         generators: ["gmsh"],
@@ -255,6 +284,7 @@ vi.mock(
       ready({
         mesh_build_diagnostics: {
           mesh_statistics: {
+            generation_id: mocks.rankedGeneration,
             global: {
               edge_length: { max: 8e-9, mean: 3.42e-9, min: 1.5e-9, std: 1.1e-9 },
               element_count: 100,
@@ -291,7 +321,7 @@ vi.mock(
             object_id: "wg-1",
           },
         ],
-        revision: 3,
+        revision: 2,
       }),
     useMeshSharedDomainManifestResource: () =>
       ready({
@@ -378,7 +408,8 @@ vi.mock(
         },
       }),
     useMeshSharedDomainRealizedSizeFieldsResource: () =>
-      ready({
+      ready(mocks.sizeFieldReport ?? {
+        revision: 2,
         realized_size_fields: {
           fields: [
             {
@@ -399,7 +430,7 @@ vi.mock(
         revision: 2,
       }),
     useObjectMeshPolicyResource: () =>
-      ready({
+      ready(mocks.currentObjectPolicy ?? {
         config: { maximum_element_size: 4e-9, minimum_element_size: 2e-9 },
         effective_config: { maximum_element_size: 4e-9, minimum_element_size: 2e-9 },
         object_id: "wg-1",
@@ -407,7 +438,7 @@ vi.mock(
       }),
     useObjectMeshQualityResource: () => ready(null),
     useObjectMeshReportResource: () => ready(null),
-    useObjectMeshSizeFieldResource: () => ready(null),
+    useObjectMeshSizeFieldResource: () => ready(mocks.objectFieldReport),
     useObjectTopologyResource: () => ready(null),
     useSceneResource: () =>
       ready({
@@ -423,11 +454,19 @@ vi.mock(
         ],
         objects: [
           {
-            geometry: { geometry_kind: "Box", geometry_params: { lx: 1.6e-6, ly: 8e-7, lz: 2e-9 } },
+            geometry: mocks.useStl
+              ? { geometry_kind: "ImportedGeometry", geometry_params: { format: "stl", scale: 1e-9 } }
+              : mocks.useWoodpile ? { geometry_kind: "Woodpile", geometry_params: {} } :
+              { geometry_kind: "Box", geometry_params: { lx: 1.6e-6, ly: 8e-7, lz: 2e-9 } },
             id: "wg-1",
             material_ref: "permalloy",
             name: "Waveguide",
+            role: "magnet",
           },
+          ...(mocks.addGrains ? [
+            { id: "py2", role: "magnet", name: "Grain 2", material_ref: "permalloy" },
+            { id: "fe", role: "magnet", name: "Iron grain", material_ref: "iron" },
+          ] : []),
         ],
         study: { automatic_mesh: { body_object_ids: mocks.automaticBodyIds } },
         revision: 3,
@@ -459,8 +498,11 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
   let harness: MountedWave5TestDom;
 
   beforeEach(() => {
+    resetPersistedInspectorModeTabs();
     harness = mountWave5TestDom();
     mocks.replaceObjectPolicy.mockClear();
+    mocks.currentObjectPolicy = null;
+    mocks.objectPolicy.mockReset();
     mocks.replaceSharedDomainPolicy.mockClear();
     mocks.replaceUniversePolicy.mockClear();
     mocks.commitTransaction.mockClear();
@@ -468,6 +510,15 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.patchTarget.mockClear();
     mocks.clearTarget.mockClear();
     mocks.discretization = "fdm";
+    mocks.events.clear();
+    mocks.useWoodpile = false;
+    mocks.useStl = false;
+    mocks.addGrains = false;
+    mocks.rankedGeneration = "gen-fem-2";
+    mocks.previousSuccessGeneration = null;
+    mocks.sizeFieldReport = null;
+    mocks.objectFieldReport = null;
+    mocks.previousMeasurements = [];
     mocks.automaticReport = null;
     mocks.automaticBodyIds = [];
   });
@@ -673,7 +724,73 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     );
   });
 
-  it("renders Build Object Mesh, Build Shared-Domain Mesh, Refinement, Quality, and History tabs in object.mesh", async () => {
+  it("stages all material pairs in one undoable policy edit", async () => {
+    mocks.addGrains = true;
+    await showRulePanel();
+    await clickRuleAction("Add 2 interface rules");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+    expect(harness.container.textContent).toContain("Grain 2 / Iron grain");
+    await clickRuleAction("Undo rule edit");
+    expect(harness.container.textContent).not.toContain("Grain 2 / Iron grain");
+    await clickRuleAction("Redo rule edit");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    const saved = mocks.replaceObjectPolicy.mock.calls[0]?.[1]?.config?.size_fields;
+    expect(saved).toHaveLength(2);
+    expect(saved[1].params.target).toEqual({ kind: "pair", first_id: "py2", other_id: "fe", shared_only: true });
+  });
+
+  it("shows only fresh STL shells for this object and stages a manual box without CAD history", async () => {
+    mocks.discretization = "fem";
+    mocks.useStl = true;
+    const render = async (revision: number) => {
+      mocks.automaticReport = { report: {
+        last_build_summary: { source_scene_revision: revision },
+        operation_statuses: ["other", "wg-1"].map((scope) => ({
+          kind: "stl_shells", scope, status: "applied",
+          details: {
+            scale_m: [1e-9, 1e-9, 1e-9], extent_m: [2e-9, 4e-9, 6e-9],
+            shell_count: scope === "wg-1" ? 2 : 90, cavity_count: 1,
+            triangle_count: 24, enclosed_material_volume_m3: 42e-27,
+          },
+        })),
+      } };
+      await act(async () => {
+        harness.root.render(
+          createElement(InspectorEditSessionProvider, null, createElement(ObjectMeshInspectorSpecPanel, {
+            selection: {
+              kind: "object.mesh", label: "Mesh", moduleSource: "explorer",
+              nodeId: "model:object:wg-1:mesh", objectId: "wg-1", ref: null,
+            },
+          })),
+        );
+      });
+    };
+    await render(3);
+    const preview = vi.fn();
+    mocks.events.set("mesh:local-rule-preview", new Set([preview]));
+    const target = { kind: "box", center: [0, 0, 0], size: [1e-9, 2e-9, 3e-9] };
+    await act(async () => {
+      for (const dispatch of mocks.events.get("mesh:local-rule-edit") ?? []) {
+        dispatch({ objectId: "wg-1", target });
+      }
+    });
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({
+      editing: true, objectId: "wg-1", rule: expect.objectContaining({ target }),
+    }));
+    expect(harness.container.textContent).toContain("STL has no CAD history");
+    expect(harness.container.textContent).toContain("1 nm per source unit");
+    expect(harness.container.textContent).toContain("2 × 4 × 6 nm");
+    expect(harness.container.textContent).toContain("2 closed shells");
+    expect(harness.container.textContent).not.toContain("90 closed shells");
+    expect(harness.container.textContent).toContain("1 cavity");
+    await render(2);
+    expect(harness.container.textContent).not.toContain("2 closed shells");
+    expect(harness.container.textContent).toContain("Build to check shell closure");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+  });
+
+  it("renders Build Domain from Selection, Build Shared-Domain Mesh, Refinement, Quality, and History tabs in object.mesh", async () => {
     mocks.discretization = "fem";
     await act(async () => {
       harness.root.render(
@@ -698,7 +815,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       harness.container,
       (el) =>
         el.tagName === "BUTTON" &&
-        Boolean(el.textContent?.includes("Build Object Mesh")),
+        Boolean(el.textContent?.includes("Build Domain from Selection")),
     );
     expect(buildObjectBtn).not.toBeNull();
 
@@ -713,6 +830,211 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Refinement & Fields");
     expect(harness.container.textContent).toContain("Quality");
     expect(harness.container.textContent).toContain("History");
+  });
+
+  async function showRulePanel() {
+    mocks.discretization = "fem";
+    await act(async () => {
+      harness.root.render(createElement(InspectorEditSessionProvider, null, createElement(ObjectMeshInspectorSpecPanel, {
+        selection: {
+          kind: "object.mesh", label: "Mesh", moduleSource: "explorer",
+          nodeId: "model:object:wg-1:mesh", objectId: "wg-1",
+          ref: { type: "scene-object", objectId: "wg-1", initialMeshTab: "refinement",
+            nodeId: "model:object:wg-1:mesh", kind: "object.mesh", visualizationTargetId: "object:wg-1" },
+        },
+      })));
+    });
+  }
+
+  it.each([
+    [null, "Report unavailable"],
+    [{ status: "unavailable" }, "Report unavailable"],
+    [{ status: "current", reported: 9, hits: 9, applied: 8, skipped: 1 }, "Report unavailable"],
+    [{ status: "current", mesh_generation_id: "g1", reported: 0, hits: 0, applied: 0, skipped: 0 }, "0 reported · 0 hits · 0 applied"],
+    [{ status: "current", mesh_generation_id: "g1", reported: 1, hits: 0, applied: 0, skipped: 1 }, "1 reported · 0 hits · 0 applied · 1 skipped"],
+    [{ status: "current", mesh_generation_id: "g1", reported: 9, hits: 9, applied: 8, skipped: 1 }, "9 reported · 9 hits · 8 applied · 1 skipped"],
+    [{ status: "stale", mesh_generation_id: "g1", reported: 9, hits: 9, applied: 8, skipped: 1 }, "Out of date"],
+    [{ status: "current", mesh_generation_id: "old", reported: 9, hits: 9, applied: 8, skipped: 1 }, "Out of date"],
+  ] as const)("separates saved rules from the object's build report (%j)", async (summary, expected) => {
+    const layers = Boolean(summary && "hits" in summary && summary.hits === 9);
+    mocks.useWoodpile = layers;
+    const saved = [{ kind: "LocalRule", params: layers ? {
+      id: "crossings", name: "Layer crossings", enabled: true, frame: "object",
+      target: { kind: "layers", layer: 0, zone: "core", state: "overlap" },
+      exclude: ["L0:R0/L1:R0"], hmax: 2e-9, transition: 0,
+    } : {
+      id: "inactive", name: "Disabled zone", enabled: false, frame: "object",
+      target: { kind: "point", center: [0,0,0] }, hmax: 2e-9, transition: 0,
+    } }];
+    mocks.currentObjectPolicy = { object_id: "wg-1", revision: 3, config: { mode: "custom", size_fields: saved } };
+    mocks.objectFieldReport = { object_id: "wg-1", revision: 2, size_field: {
+      size_fields: saved, realization_summary: summary,
+    } };
+    await showRulePanel();
+    const text = harness.container.textContent;
+    expect(text).toContain(`Saved size fields · 1 · ${layers ? 0 : 1} disabled`);
+    expect(text).toContain(expected);
+    expect(text).not.toContain("Realized object size fields");
+    if (expected === "Out of date" || expected === "Report unavailable") expect(text).not.toContain("8 applied");
+  });
+
+  async function clickRuleAction(label: string) {
+    const button = findElement(harness.container, (el) =>
+      el.tagName === "BUTTON" && !el.disabled &&
+        (el.getAttribute("aria-label") === label || Boolean(el.textContent?.trim().startsWith(label))), label);
+    await act(async () => { button!.click(); });
+  }
+
+  function ruleNameField() {
+    return findElements(harness.container, (el) => el.getAttribute("aria-label") === "Rule name")[0] ?? null;
+  }
+
+  it("preserves focus, scroll and selection across background refresh and loads the latest policy on Revert", async () => {
+    await showRulePanel();
+    await clickRuleAction("Add rule");
+    await clickRuleAction("Duplicate rule");
+    const input = ruleNameField()!;
+    const editor = findElement(harness.container, (el) => el.getAttribute("data-slot") === "local-mesh-rules", "Local mesh rules");
+    editor.scrollTop = 73;
+    input.focus();
+    expect(input.value).toContain("copy");
+    mocks.currentObjectPolicy = { object_id: "wg-1", revision: 5, config: { hmax: "8e-9" } };
+    await showRulePanel();
+    expect(ruleNameField() === input, "the input must stay mounted").toBe(true);
+    expect(input.ownerDocument.activeElement).toBe(input);
+    expect(editor.scrollTop).toBe(73);
+    expect(harness.container.textContent).toContain("draft started at revision 3");
+    await clickRuleAction("Revert");
+    expect(ruleNameField()).toBeNull();
+    expect(harness.container.textContent).not.toContain("draft started at revision 3");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original draft and mounted controls through a revision conflict until explicitly rebased", async () => {
+    await showRulePanel();
+    await clickRuleAction("Add rule");
+    const editor = findElement(harness.container, (el) => el.getAttribute("data-slot") === "local-mesh-rules", "Local mesh rules");
+    editor.scrollTop = 42;
+    const input = ruleNameField()!;
+    input.focus();
+    mocks.replaceObjectPolicy.mockRejectedValueOnce(Object.assign(new Error("Revision conflict"), { status: 409 }));
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1]?.expected_revision).toBe(3);
+    expect(harness.container.textContent).toContain("Revision conflict");
+    mocks.currentObjectPolicy = { object_id: "wg-1", revision: 6, config: { hmax: "8e-9" } };
+    await showRulePanel();
+    expect(ruleNameField() === input, "the input must stay mounted").toBe(true);
+    expect(editor.scrollTop).toBe(42);
+    expect(harness.container.textContent).toContain("draft started at revision 3");
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.executeCommand).not.toHaveBeenCalled();
+    await clickRuleAction("Keep draft");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy.mock.calls[1]?.[1]).toEqual({
+      ...mocks.replaceObjectPolicy.mock.calls[0]?.[1], expected_revision: 6,
+    });
+  });
+
+  it("checks a lost Apply acknowledgement by scoped read-back and reopens the same saved rule without a second PUT", async () => {
+    await showRulePanel();
+    await clickRuleAction("Add rule");
+    mocks.replaceObjectPolicy.mockRejectedValueOnce(Object.assign(new Error("Lost ACK"), { status: 0 }));
+    mocks.objectPolicy.mockImplementationOnce(async () => {
+      const sent = mocks.replaceObjectPolicy.mock.calls[0]?.[1].config;
+      mocks.currentObjectPolicy = {
+        revision: 4, object_id: "wg-1",
+        config: { hmax: "", hmin: "", growth_rate: "", build_requested: false, ...sent },
+      };
+      return mocks.currentObjectPolicy;
+    });
+    await clickRuleAction("Apply");
+    expect(mocks.objectPolicy).toHaveBeenCalledWith("wg-1", mocks.replaceObjectPolicy.mock.calls[0]?.[2]);
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    expect(harness.container.textContent).not.toContain("unconfirmed");
+    await act(async () => { harness.root.render(null); });
+    const preview = vi.fn();
+    mocks.events.set("mesh:local-rule-preview", new Set([preview]));
+    await showRulePanel();
+    const saved = mocks.replaceObjectPolicy.mock.calls[0]?.[1].config.size_fields[0].params;
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ objectId: "wg-1", rule: saved }));
+    expect(ruleNameField()).not.toBeNull();
+  });
+
+  it.each([
+    [0, "unconfirmed", 1],
+    [400, "Rejected local field", 0],
+  ] as const)("preserves the mounted draft on failed Apply (%s) and never starts a build", async (status, message, reads) => {
+    await showRulePanel();
+    await clickRuleAction("Add rule");
+    const input = ruleNameField();
+    mocks.replaceObjectPolicy.mockRejectedValueOnce(Object.assign(new Error("Rejected local field"), { status }));
+    mocks.objectPolicy.mockResolvedValueOnce({ revision: 4, object_id: "wg-1", config: { mode: "custom" } });
+    await clickRuleAction("Apply");
+    expect(harness.container.textContent).toContain(message);
+    expect(ruleNameField() === input, "the input must stay mounted").toBe(true);
+    expect(mocks.objectPolicy).toHaveBeenCalledTimes(reads);
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.executeCommand).not.toHaveBeenCalled();
+  });
+
+  it("blocks Apply and Build after policy rejection and keeps the failed build visible", async () => {
+    await showRulePanel();
+    await clickRuleAction("Add rule");
+    await clickRuleAction("Policy & Strategy");
+    mocks.replaceObjectPolicy.mockRejectedValueOnce(Object.assign(new Error("Rejected local field"), { status: 400 }));
+    await clickRuleAction("Apply & Build Domain from Selection");
+    expect(harness.container.textContent).toContain("Rejected local field");
+    expect(mocks.executeCommand).not.toHaveBeenCalled();
+    await clickRuleAction("Revert");
+    mocks.executeCommand.mockResolvedValueOnce({ status: "failed", message: "Invalid tetrahedra in the new mesh" });
+    await clickRuleAction("Build Domain from Selection");
+    expect(harness.container.textContent).toContain("Invalid tetrahedra in the new mesh");
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.executeCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it("stages a viewport crossing, duplicates and undoes it before a single Apply", async () => {
+    mocks.discretization = "fem";
+    mocks.useWoodpile = true;
+    await act(async () => {
+      harness.root.render(
+        createElement(InspectorEditSessionProvider, null, createElement(ObjectMeshInspectorSpecPanel, {
+          selection: {
+            kind: "object.mesh", label: "Mesh", moduleSource: "explorer",
+            nodeId: "model:object:wg-1:mesh", objectId: "wg-1", ref: null,
+          },
+        })),
+      );
+    });
+    const preview = vi.fn();
+    mocks.events.set("mesh:local-rule-preview", new Set([preview]));
+    await act(async () => {
+      for (const dispatch of mocks.events.get("mesh:local-rule-edit") ?? []) {
+        dispatch({ objectId: "wg-1", target: { kind: "crossing", hit_id: "L0:R0/L1:R1" } });
+      }
+    });
+    const click = async (label: string) => {
+      const button = findElement(harness.container, (el) =>
+        el.tagName === "BUTTON" && !el.disabled &&
+          (el.getAttribute("aria-label") === label || Boolean(el.textContent?.trim().startsWith(label))));
+      expect(button, label).not.toBeNull();
+      await act(async () => { button!.click(); });
+    };
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({
+      editing: true, objectId: "wg-1", rule: expect.objectContaining({
+        target: { kind: "crossing", hit_id: "L0:R0/L1:R1", state: "overlap" },
+      }),
+    }));
+    await click("Duplicate rule");
+    await click("Undo rule edit");
+    await click("Redo rule edit");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+    await click("Apply");
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    const fields = mocks.replaceObjectPolicy.mock.calls[0]?.[1]?.config?.size_fields;
+    expect(fields).toHaveLength(2);
+    expect(fields[0].params.id).not.toBe(fields[1].params.id);
+    expect(fields[0].params.target).toEqual({ kind: "crossing", hit_id: "L0:R0/L1:R1", state: "overlap" });
   });
 
   it("renders SolverMeshIdentity, Counts & Extents, and Capabilities on mesh.shared-domain without fabricated keys", async () => {
@@ -774,7 +1096,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     }
   });
 
-  it("unwraps realized_size_fields.fields and renders Thin-film diagnostics on mesh.size-fields", async () => {
+  async function renderSizeFields() {
     mocks.discretization = "fem";
     await act(async () => {
       harness.root.render(
@@ -794,7 +1116,106 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
         ),
       );
     });
+  }
 
+  it("reports connected component counts and their geometric basis for a material pair", async () => {
+    mocks.sizeFieldReport = { revision: 2, mesh_generation_id: "g1", realized_size_fields: {
+      fields: [{ kind: "LocalZone", status: "applied", owner_object_id: "g1", rule_id: "ab",
+        hit_id: "grain2", pair_components: 2, pair_component_basis: "shared_triangles" }],
+    } };
+    await renderSizeFields();
+    expect(harness.container.textContent).toContain("2 connected patches · shared triangles");
+  });
+
+  it("compares measurements for the same hit across generations and labels incomplete coverage", async () => {
+    const field = {
+      kind: "LocalZone", source: "local_rule", owner_object_id: "bars", status: "applied",
+      rule_name: "Center joint", rule_id: "r1", hit_id: "L0:R1/L1:R1",
+      resolved_target: { kind: "ball", radius: 5e-9, center: [0,0,0] },
+    measurement: { status: "measured", metric: "tet4_longest_edge", basis: "centroid", count: 15, p95_m: 2e-9, median_m: 1.5e-9 },
+      coverage: { expected: 9, found: 9, applied: 9, measured: 8, unmeasured: 1, excluded: 0, complete: false },
+    };
+    mocks.sizeFieldReport = { revision: 2, mesh_generation_id: "gen-current",
+      realized_size_fields: { source: "shared_domain_build_report", fields: [field] } };
+    mocks.previousMeasurements = [{
+      status: "completed", mesh_generation_id: "gen-before",
+      mesh_provenance: { shared_domain_build_report: { size_fields_realized: [{
+        ...field, measurement: { ...field.measurement, p95_m: 5e-9 },
+      }] } },
+    }];
+    await renderSizeFields();
+    for (const label of ["Center joint", "L0:R1/L1:R1", "gen-current", "gen-before",
+      "8 measured", "1 unmeasured", "Incomplete coverage", "-3 nm", "Export measurements"]) {
+      expect(harness.container.textContent).toContain(label);
+    }
+  });
+
+  it("withholds measurement comparison when the generation is unknown", async () => {
+    mocks.sizeFieldReport = { revision: 2, realized_size_fields: {
+      fields: [{ kind: "LocalZone", rule_id: "r1", status: "applied" }],
+    } };
+    await renderSizeFields();
+    expect(harness.container.textContent).toContain("Mesh generation unavailable");
+    expect(harness.container.textContent).not.toContain("Export measurements");
+  });
+
+  it("distinguishes requested, applied, ignored and rejected mesh fields", async () => {
+    mocks.sizeFieldReport = {
+      revision: 2,
+      realized_size_fields: {
+        source: "shared_domain_build_report",
+        fields: [
+          { kind: "Box", status: "requested" },
+          { kind: "Box", status: "applied" },
+          { kind: "Box", status: "ignored", params: { VIn: 4e-9 }, reason: "No matching faces" },
+          { kind: "Box", status: "rejected", reason: "Invalid owner" },
+          { kind: "Ball" },
+        ],
+      },
+    };
+    await renderSizeFields();
+    const text = harness.container.textContent;
+    for (const label of ["1 of 5 applied", "Requested", "Skipped", "Rejected", "No matching faces", "Invalid owner"]) {
+      expect(text).toContain(label);
+    }
+    expect(text).not.toContain("5 active");
+  });
+
+  it.each([
+    [{ source: "unavailable", reason: "Report was not recorded" }, "Report was not recorded"],
+    [{ source: "shared_domain_build_report" }, "No size fields in this build"],
+    [{ fields: [] }, "No size fields in this build"],
+    [{ source: "legacy" }, "Size field report unavailable"],
+    [{}, "Size field report unavailable"],
+  ] as const)("distinguishes empty size field reports from missing data (%s)", async (payload, message) => {
+    mocks.sizeFieldReport = { revision: 2, realized_size_fields: payload };
+    await renderSizeFields();
+    expect(harness.container.textContent).toContain(message);
+  });
+
+  it("keeps legacy field lists readable without treating a missing status as applied", async () => {
+    mocks.sizeFieldReport = {
+      revision: 2,
+      size_fields: [{ kind: "LegacyBox" }, { kind: "LegacyBall", applied: true }],
+    };
+    await renderSizeFields();
+    expect(harness.container.textContent).toContain("LegacyBox");
+    expect(harness.container.textContent).toContain("Not reported");
+    expect(harness.container.textContent).toContain("1 of 2 applied");
+  });
+
+  it("does not claim applied status from an earlier mesh revision", async () => {
+    mocks.sizeFieldReport = {
+      revision: 1,
+      realized_size_fields: { fields: [{ kind: "OldBox", status: "applied" }] },
+    };
+    await renderSizeFields();
+    expect(harness.container.textContent).toContain("Size field report is out of date");
+    expect(harness.container.textContent).not.toContain("OldBox");
+  });
+
+  it("unwraps realized_size_fields.fields and renders Thin-film diagnostics on mesh.size-fields", async () => {
+    await renderSizeFields();
     expect(harness.container.textContent).toContain("Box · object:wg-1");
     expect(harness.container.textContent).toContain("Waveguide");
     expect(harness.container.textContent).toContain("swept_prism");
@@ -836,6 +1257,57 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Show heatmap");
     expect(harness.container.textContent).toContain("Refine worst region");
     expect(harness.container.textContent).toContain("Element 42");
+    const refine = findElement(harness.container, (el) =>
+      el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Refine worst region")));
+    await act(async () => { refine!.click(); });
+    expect(mocks.executeCommand).toHaveBeenCalledWith(
+      "mesh.refine-worst-quality-element", expect.anything(),
+      expect.objectContaining({ meshOptions: expect.objectContaining({
+        quality_refinement: expect.objectContaining({ generation_id: "gen-fem-2", element_index: 42 }),
+      }) }),
+    );
+  });
+
+  it.each([null, "previous-generation"])("keeps the ranking visible without offering refinement for generation %s", async (generation) => {
+    mocks.discretization = "fem";
+    mocks.rankedGeneration = generation;
+    await act(async () => {
+      harness.root.render(
+        <InspectorEditSessionProvider>
+          <MeshQualityInspectorSpecPanel selection={{
+            kind: "mesh.quality", label: "Quality Gates", moduleSource: "explorer",
+            nodeId: "model:mesh:quality", objectId: null, ref: null,
+          }} />
+        </InspectorEditSessionProvider>,
+      );
+    });
+    expect(harness.container.textContent).toContain("Element 42");
+    expect(harness.container.textContent).not.toContain("Refine worst region");
+    expect(harness.container.textContent).toMatch(/generation/i);
+  });
+
+  it.each(["gen-fem-2", "different"])("reports a retained published mesh only with consistent build evidence (%s)", async (generation) => {
+    mocks.discretization = "fem";
+    mocks.previousSuccessGeneration = generation;
+    await act(async () => {
+      harness.root.render(
+        <InspectorEditSessionProvider>
+          <MeshBuildsInspectorSpecPanel selection={{
+            kind: "mesh.builds", label: "Build History", moduleSource: "explorer",
+            nodeId: "model:mesh:builds", objectId: null, ref: null,
+          }} />
+        </InspectorEditSessionProvider>,
+      );
+    });
+    const text = harness.container.textContent;
+    expect(text).toContain("candidate rejected");
+    if (generation === "gen-fem-2") {
+      expect(text).toContain("Retained published mesh after failed build");
+      expect(text).toContain("gen-fem-2");
+    } else {
+      expect(text).not.toContain("Workspace retains");
+      expect(text).toContain("Retention unconfirmed");
+    }
   });
 
   it("renders real build comparison diff and Restore buttons on mesh.builds without fake FDM timings", async () => {

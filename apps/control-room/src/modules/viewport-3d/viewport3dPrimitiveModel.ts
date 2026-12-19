@@ -296,6 +296,7 @@ function lowerGeometryKind(value: unknown): Viewport3DPrimitiveKind {
     kind === "translate" ||
     kind === "transform" ||
     kind === "csg" ||
+    kind === "woodpile" ||
     kind === "ellipsoid" ||
     kind === "cone" ||
     kind === "frustum" ||
@@ -579,6 +580,7 @@ function boundsSizeFromParams(
   params: JsonRecord | null,
 ): [number, number, number] | null {
   const kind = lowerGeometryKind(geometry.geometry_kind ?? geometry.kind);
+  if (geometryDescriptorKind(geometry.geometry_kind ?? geometry.kind) === "woodpile") return null;
   const radius = asNumber(params?.radius);
   const height = asNumber(params?.height ?? params?.length);
   if (kind === "cylinder" && radius !== null && height !== null) {

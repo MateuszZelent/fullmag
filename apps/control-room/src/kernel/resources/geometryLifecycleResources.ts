@@ -2051,6 +2051,9 @@ export function useObjectMeshSizeFieldResource(
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,
+    // Both policy commits and shared builds invalidate mesh semantics.
+    // Keep separate per-object caches while refreshing their build counts.
+    revisionKey: MESH_SEMANTICS_RESOURCE_KEY,
   });
 }
 

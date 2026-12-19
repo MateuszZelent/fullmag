@@ -195,7 +195,7 @@ class FrontendImportCheckTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        paths = (*checks.IMPORT_FILES, *checks.MATERIAL_FILES, *checks.STL_FILES, *checks.ANTENNA_FILES, *checks.VISUALIZATION_FILES, *checks.FIELD_MAP_FILES, *checks.AIRBOX_FILES, *checks.CAMERA_FILES, *checks.TELEMETRY_FILES, 'scripts/typecheck-control-room.mjs', 'tsconfig.typecheck.json',
+        paths = (*checks.IMPORT_FILES, *checks.WOODPILE_FILES, *checks.MATERIAL_FILES, *checks.STL_FILES, *checks.ANTENNA_FILES, *checks.VISUALIZATION_FILES, *checks.FIELD_MAP_FILES, *checks.AIRBOX_FILES, *checks.CAMERA_FILES, *checks.TELEMETRY_FILES, 'scripts/typecheck-control-room.mjs', 'tsconfig.typecheck.json',
                  'tsconfig.json', 'next.config.ts', 'next.config.test.ts', 'vitest.config.ts', 'eslint.config.mjs', 'package.json',
                  'src/kernel/api/generated/openapi-v2.json', 'src/kernel/api/generated/openapi-v2-types.ts',
                  'src/kernel/api/generated/openapi-v2-client.ts', 'src/kernel/api/generated/openapi-v2-paths.ts')
@@ -219,6 +219,21 @@ class FrontendImportCheckTests(unittest.TestCase):
         result = checks.frontend_import_checks(self.control, self.root,
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
+
+    def test_woodpile_source_checks_during_compile_are_not_api_evidence(self):
+        self.documents["backend"]["State"]["Health"]["Status"] = "starting"
+        code, proof = self.run_checks("frontend-woodpile")
+        self.assertEqual(code, 0)
+        self.assertEqual(proof["runtime_qualification"], "NOT VERIFIED")
+        self.assertEqual(proof["services_before"], proof["services_after"])
+        self.assertEqual([item["name"] for item in proof["commands"]],
+                         ["prepare", "typecheck", "vitest", "eslint", "react-doctor"])
+        for role, health in (("backend", "unhealthy"), ("frontend", "starting")):
+            self.documents["backend"]["State"]["Health"]["Status"] = "starting"
+            self.documents[role]["State"]["Health"]["Status"] = health
+            code, proof = self.run_checks("frontend-woodpile")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(proof["commands"], [])
 
     def test_material_full_gate_is_fixed_bounded_and_preserves_each_attempt(self):
         result, first = self.run_checks('frontend-materials-full')
@@ -721,6 +736,20 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, (scope, result.stderr))
             self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
             self.assertEqual(self.dispatch(recipe + '; echo BAD').returncode, 2)
+        inputs = authoring._source_hashes(Path(__file__).resolve().parents[1], woodpile=True)
+        self.assertIn("examples/fem_woodpile_mesh_qa.py", inputs)
+        commands = dict(checks.WOODPILE_COMMANDS)
+        for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
+                     "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
+                     "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
+            self.assertIn(path, commands["eslint"])
+        self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        doctor = commands["react-doctor"]
+        self.assertNotIn(".", doctor)
+        self.assertTrue(set(checks.WOODPILE_FILES).issubset(doctor))
+        self.assertIn("--no-score", doctor)
+        self.assertIn("--no-supply-chain", doctor)
+        self.assertFalse(any("@latest" in arg for arg in doctor))
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
         self.assertTrue(any('mesh_realized_size_fields' in cmd for cmd in rust))

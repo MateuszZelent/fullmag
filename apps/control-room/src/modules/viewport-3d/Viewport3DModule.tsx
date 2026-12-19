@@ -4,6 +4,8 @@ import { Viewport3DFieldLabel } from "./Viewport3DFieldLabel";
 import { artifactRenderedSurfaceRanges } from "./model/artifactFieldOverlayModel";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 
+import { LocalGradientSuggestion } from "./layers/LocalGradientSuggestion";
+import { WeakMeshGroup, LocalMeshLayer, LocalMeshToolbar, useLocalMeshTool } from "./layers/LocalMeshLayer";
 import { useArtifactFieldOverlay } from "./hooks/useArtifactFieldOverlay";
 import { useAntennaFieldOverlay } from "./hooks/useAntennaFieldOverlay";
 import { antennaFieldDisplayLabel } from "@/kernel/visualization/antennaFieldIntent";
@@ -1197,6 +1199,11 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
 }: Viewport3DFrameProps) {
   const viewportCommandState = useViewport3DCommandState();
   const inspectorDestination = useViewport3DInspectorDestination();
+  const localMeshTool = useLocalMeshTool(
+    kernel.bus, savedViewportActive ? null : sceneProps.primitiveModel ?? null,
+    sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : null,
+    sceneProps.topologyModel,
+  );
   const onViewCommand = useCallback((id: string) => {
     void kernel.commands.execute(id, {
       source: "inspector",
@@ -1991,6 +1998,19 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
       data-antenna-field-sample-count={antennaFieldOverlay?.count}
       onPointerDown={(event) => { if (event.currentTarget.contains(event.target as Node)) kernel.layout.setFocusedSlot(slotId); }}
     >
+      {localMeshTool && (
+        <LocalMeshToolbar tool={localMeshTool}>
+          <LocalGradientSuggestion
+            bus={kernel.bus}
+            objectId={localMeshTool.object.objectId}
+            topology={sceneProps.topologyModel}
+            fields={sceneProps.fieldModel}
+            current={sceneProps.topologyFreshness === "current" && !fieldDataIssue &&
+              (!fieldPresentationFreshness || fieldPresentationFreshness === "current") &&
+              localMeshTool.object.meshState !== "mesh-stale"}
+          />
+        </LocalMeshToolbar>
+      )}
       <div className="fm-viewport-3d__hud" role="group" aria-label="3D view controls">
         <Viewport3DToolbar
           hasSelectedObject={Boolean(sceneProps.selectedObjectId)}
@@ -2291,6 +2311,9 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
           onPointerMissed={handleCanvasPointerMissed}
         >
           <Viewport3DRendererProfile visualProfile={visualProfile} />
+          {!savedViewportActive && <WeakMeshGroup key={sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : ""}
+            bus={kernel.bus} generation={sceneProps.topologyModel?.meshGenerationId} colors={colors} />}
+          {localMeshTool && <LocalMeshLayer tool={localMeshTool} colors={colors} />}
           <Viewport3DThumbnailBridge
             colouring={resolveViewport3DThumbnailColouring(sceneProps.fdmSettings)}
             slotId={slotId}

@@ -3789,6 +3789,58 @@ describe("ControlRoomApi", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it.each(["disconnect", "gateway"] as const)("replays the same pinned mesh command once after %s", async (loss) => {
+    const sends: Array<{ key: string | null; body: BodyInit | null | undefined }> = [];
+    const command = {
+      kind: "mesh_build" as const, client_intent_id: "mesh-intent-42",
+      mesh_options: { quality_refinement: { generation_id: "g1", element_index: 42 } },
+      mesh_target: { kind: "study_domain" as const },
+    };
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0,
+      fetchImpl: async (_, init) => {
+        sends.push({ key: new Headers(init?.headers).get("Idempotency-Key"), body: init?.body });
+        if (sends.length === 1) {
+          command.mesh_options.quality_refinement.generation_id = "g2";
+          if (loss === "disconnect") throw new TypeError("fetch failed");
+          return jsonResponse({ error: "lost reply" }, { status: 504 });
+        }
+        return jsonResponse({ accepted: true, command_id: "mesh-first" });
+      },
+    });
+    await expect(api.commands.submit(command)).resolves.toMatchObject({ command_id: "mesh-first" });
+    expect(sends).toHaveLength(2);
+    expect(sends[0].key).toBe("mesh-intent-42");
+    expect(sends[1]).toEqual(sends[0]);
+    expect(parseRequestBody(sends[1].body)).toMatchObject({
+      mesh_options: { quality_refinement: { generation_id: "g1" } },
+    });
+  });
+
+  it("does not replay a mesh request cancelled by the caller", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      controller.abort();
+      throw controller.signal.reason;
+    });
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0, fetchImpl });
+    await expect(api.commands.submit(
+      { kind: "mesh_build", client_intent_id: "mesh-cancelled" }, { signal: controller.signal },
+    )).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each([409, 422, 504])("bounds mesh retries on HTTP %s", async (status) => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ error: "mesh failed" }, { status }));
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0, fetchImpl });
+    await expect(api.commands.submit({ kind: "mesh_build", client_intent_id: "mesh-a" }))
+      .rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledTimes(status === 504 ? 2 : 1);
+    fetchImpl.mockClear();
+    await expect(api.commands.submit({ kind: "mesh_build" })).rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("submits structured commands through the v2 simulation command resource", async () => {
     const diagnostics = new RequestDiagnosticsController();
     let observedInit: RequestInit | undefined;
@@ -7495,6 +7547,7 @@ describe("ControlRoomApi", () => {
     const loaded = await api.meshing.objectPolicy("free layer");
     const replaced = await api.meshing.replaceObjectPolicy("free layer", {
       config: { maximum_element_size: 5e-9 },
+      expected_revision: loaded.revision,
     });
 
     expect(loaded.config).toEqual({ maximum_element_size: 5e-9 });
@@ -7506,7 +7559,7 @@ describe("ControlRoomApi", () => {
         url: "http://127.0.0.1:8765/v2/sessions/current/meshing/policies/objects/free%20layer",
       },
       {
-        body: { config: { maximum_element_size: "5e-9" } },
+        body: { config: { maximum_element_size: "5e-9" }, expected_revision: 1 },
         method: "PUT",
         url: "http://127.0.0.1:8765/v2/sessions/current/meshing/policies/objects/free%20layer",
       },

@@ -2786,16 +2786,27 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       ),
     submit: (command: StructuredCommandRequest, options?: RequestOptions) => {
       const compute = command.kind === "solve" || command.kind === "run" || command.kind === "relax";
-      const key = compute ? command.client_intent_id : undefined;
+      const mesh = command.kind === "mesh_build";
+      const key = compute || mesh ? command.client_intent_id : undefined;
+      // Preserve the exact request across an ambiguous acknowledgement. Mesh options
+      // can contain nested size fields that the author may edit during the request.
+      const pinned = mesh && key ? structuredClone(command) : command;
       const submit = () =>
         this.postJson<CommandResponse, StructuredCommandRequest>(
           SIMULATION_COMMANDS_PATH,
-          command,
+          pinned,
           options,
           undefined,
           key ? { "Idempotency-Key": key } : undefined,
         );
       if (!key) return submit();
+      if (mesh) {
+        return this.retryHeldStudyRetirement(submit, options, {
+          maxRetries: 1,
+          shouldRetry: (error) => error instanceof ControlRoomApiError &&
+            [0, 408, 502, 503, 504].includes(error.status),
+        });
+      }
       return this.retryHeldStudyRetirement(submit, options);
     },
   };

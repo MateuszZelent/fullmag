@@ -27,6 +27,7 @@ import { useCommandQueueResource } from "@/kernel/resources/studyRuntimeResource
 import { resolveSessionAuthoringDiscretization } from "@/kernel/resources/sessionDiscretization";
 import type { JsonObject } from "@/kernel/api/apiTypes";
 import type { KernelApi } from "@/kernel/types";
+import { matchesQualityRefinementGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import { diffMeshPolicies } from "@/shared/domain/mesh/meshPolicyDiff";
 import { buildMeshSnapshotRows } from "@/shared/domain/mesh/meshBuildSnapshots";
 import { authoredObjectBounds } from "@/shared/domain/mesh/domainPresentation";
@@ -205,6 +206,11 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   );
   const policyLoaded = objectId ? objectPolicy.status === "ready"
     : universePolicy.status === "ready" && sharedPolicy.status === "ready";
+  const qualityGenerationChanged = state.request?.commandId === "mesh.refine-worst-quality-element" &&
+    !matchesQualityRefinementGeneration(
+      inputRecord?.mesh_options, runtimeStatus,
+      manifest.status === "ready" && !manifest.refreshError ? manifest.data : null,
+    );
   const computedSnapshot = useMemo(() => {
     if (lane === "fdm") {
       if (!state.request?.requestId || fdmPreflight !== "current" ||
@@ -288,6 +294,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   ]);
   const stableSnapshotBefore = snapshotBefore ?? computedSnapshot;
   const snapshotCurrent = stableSnapshotBefore !== null
+    && !qualityGenerationChanged
     && stableSnapshotBefore.sceneRevision === sceneRevision
     && stableSnapshotBefore.meshRevision === runtimeStatus?.resources.mesh_revision
     && stableSnapshotBefore.policyKey === requestedPolicyKey;
@@ -604,7 +611,9 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
               ready={snapshotCurrent && buildOperation.enabled && airboxPreflightReady && !airboxBlockReason}
               sceneRevision={sceneRevision}
               stale={isStale}
-              preflightBlockReason={airboxBlockReason}
+              preflightBlockReason={qualityGenerationChanged
+                ? "The mesh generation changed or is unavailable. Reopen Quality Gates to refresh the ranking."
+                : airboxBlockReason}
               onConfigureAirbox={() => {
                 closeDialog();
                 kernel.selection.set({
@@ -768,12 +777,15 @@ function targetLabelForPendingCommand(
   input: unknown,
 ): string | null {
   if (commandId === "mesh.build-shared-domain") return "Shared-domain mesh";
+  if (commandId === "mesh.refine-worst-quality-element") {
+    return "Save a local rule at the worst element and rebuild the shared FEM domain";
+  }
   if (commandId === "grid.build-fdm") return "FDM structured grid & masks";
   if (commandId === "mesh.build-selected") {
     const inputRecord = asRecord(input);
     const target = asRecord(inputRecord?.mesh_target) ?? asRecord(inputRecord?.target);
     const objectId = text(target?.object_id ?? inputRecord?.object_id, "selected object");
-    return `Object mesh ${objectId}`;
+    return `Shared FEM domain · all participating objects and air · selected policy ${objectId}`;
   }
   return null;
 }
