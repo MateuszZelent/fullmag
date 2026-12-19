@@ -2,6 +2,8 @@ import { KernelProvider } from "@/kernel/KernelProvider";
 import { WorkspaceShell } from "@/kernel/layout/WorkspaceShell";
 import type { Metadata } from "next";
 
+import { WorkspaceStartupScript } from "./WorkspaceStartupScript";
+
 export const metadata: Metadata = {
   title: "Workspace | Fullmag Control Room",
   description: "Interactive Fullmag workspace for geometry, solver, and viewport workflows.",
@@ -9,8 +11,11 @@ export const metadata: Metadata = {
 
 export default function WorkspacePage() {
   return (
-    <KernelProvider>
-      <WorkspaceShell />
-    </KernelProvider>
+    <>
+      <WorkspaceStartupScript />
+      <KernelProvider>
+        <WorkspaceShell />
+      </KernelProvider>
+    </>
   );
 }

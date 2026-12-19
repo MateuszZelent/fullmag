@@ -232,6 +232,7 @@
   cursor:pointer;
 }
 .fm-runtime-degraded-banner__details summary:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+.fm-runtime-degraded-banner__body:focus-visible { outline:2px solid currentColor; outline-offset:-2px; border-radius:4px; }
 .fm-runtime-degraded-banner__body {
   display:grid;
   gap:var(--fm-space-1);

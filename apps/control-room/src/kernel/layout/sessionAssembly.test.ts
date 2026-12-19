@@ -1,7 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { assemblyPhase, pieceProgress } from "./sessionAssembly";
+import { assemblyPhase, claimAssemblyCanvas, pieceProgress, startupFrame } from "./sessionAssembly";
 
 describe("session assembly", () => {
+  it("starts drawing geometry immediately and takes over the running sample without a rewind", () => {
+    const canvas = {
+      setAttribute: (name: string) => {
+        expect(name).toBe("data-interactive");
+      },
+      takeAssemblyClock: () => 2.75,
+    } as unknown as HTMLCanvasElement;
+    expect(assemblyPhase(startupFrame(0))).toBe("Wireframe");
+    const elapsed = claimAssemblyCanvas(canvas);
+    expect(elapsed).toBe(2.75);
+    expect(pieceProgress(startupFrame(elapsed), 1, 0)).toBe(1);
+    expect(startupFrame(elapsed + 0.1)).toBeGreaterThan(startupFrame(elapsed));
+    expect(startupFrame(9) - startupFrame(8)).toBeCloseTo(1);
+  });
+
   it("builds each sector in sequence and only then finishes the top layer", () => {
     expect(assemblyPhase(0)).toBe("Reference axes");
     expect(assemblyPhase(2)).toBe("Wireframe");

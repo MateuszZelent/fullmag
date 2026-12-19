@@ -274,8 +274,21 @@ export function WorkspaceShellClient() {
   const awaitingSession =
     !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
   const homeState = sessionState === "ready" ? "loading" : sessionState;
+  const [presented, setPresented] = useState(false);
+  const reveal = useCallback(() => setPresented(true), []);
+  const connecting = startOwnsPage && awaitingSession;
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
+      {(!presented || connecting) && (
+        <SessionAssembly
+          target={connecting ? "session" : startOwnsPage ? "home" : "workspace"}
+          collectionReady={sessions.state === "ready"}
+          checking={startOwnsPage && homeState === "loading"}
+          error={!connecting || homeState === "loading" || homeState === "no-session" ? null : homeState}
+          onRetry={onRetry}
+          onPresented={reveal}
+        />
+      )}
       {workspaceSessionMode !== null ? (
         <UnifiedWorkspaceShell
           key={
@@ -290,14 +303,7 @@ export function WorkspaceShellClient() {
         <>
           <SlotHost slotId="app-menu" />
           {awaitingSession ? (
-            <>
-              <RuntimeDegradedBanner compact />
-              <SessionAssembly
-                collectionReady={sessions.state === "ready"}
-                error={homeState === "loading" || homeState === "no-session" ? null : homeState}
-                onRetry={onRetry}
-              />
-            </>
+            <RuntimeDegradedBanner compact />
           ) : (
             <HomeShell
               state={homeState}
@@ -626,7 +632,14 @@ function RuntimeDiagnostics({
   return (
     <details className="fm-runtime-degraded-banner__details">
       <summary>Runtime diagnostics</summary>
-      <div className="fm-runtime-degraded-banner__body">{children}</div>
+      <div
+        aria-label="Runtime failure details"
+        className="fm-runtime-degraded-banner__body"
+        role="region"
+        tabIndex={0}
+      >
+        {children}
+      </div>
     </details>
   );
 }

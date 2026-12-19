@@ -1,11 +1,19 @@
-.fm-workspace-shell:has(> .fm-assembly) {
-  grid-template-rows: auto auto minmax(0, 1fr);
+/* Keep the server-rendered cover visible before showModal() promotes it to the top layer. */
+.fm-instance-stage:has(dialog.fm-assembly:not([open])) {
+  /* The adjacent tab strip uses z-index 2 before the dialog is in the top layer. */
+  z-index: 3;
 }
-.fm-workspace-shell:has(> .fm-assembly) > .fm-runtime-degraded-banner {
-  grid-row: 2;
-}
-.fm-assembly {
-  grid-row: 3;
+dialog.fm-assembly {
+  position: fixed;
+  inset: 0;
+  z-index: var(--fm-z-modal, 1000);
+  box-sizing: border-box;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: none;
   min-height: 0;
   min-width: 0;
   overflow: auto;
@@ -17,10 +25,31 @@
   gap: clamp(12px, 2.5vh, 28px);
   color: var(--fm-text-primary);
   background: radial-gradient(
-    ellipse at 50% 35%,
-    color-mix(in srgb, var(--fm-accent) 11%, transparent),
-    transparent 58%
-  );
+      ellipse at 50% 35%,
+      color-mix(in srgb, var(--fm-accent) 11%, transparent),
+      transparent 58%
+    )
+    var(--fm-bg-app);
+}
+dialog.fm-assembly::backdrop {
+  background: transparent;
+}
+.fm-assembly__brand {
+  position: absolute;
+  inset: 20px auto auto 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 650;
+}
+.fm-assembly__brand span {
+  width: 26px;
+  height: 26px;
+  background: url("/brand/fullmag-logo-vector.svg") center / contain no-repeat;
+}
+.fm-assembly__hud [data-assembly-phase]:empty::before {
+  content: attr(data-assembly-phase);
 }
 .fm-assembly__stage {
   width: min(100%, 62rem);
@@ -77,7 +106,8 @@
 .fm-assembly__stage canvas[data-drawn] + .fm-assembly__guide {
   opacity: 0;
 }
-.fm-assembly__stage canvas:not([data-drawn]) ~ .fm-assembly__controls {
+.fm-assembly__stage canvas:not([data-interactive]) ~ .fm-assembly__controls,
+.fm-assembly:not([open]) .fm-assembly__actions {
   visibility: hidden;
 }
 @keyframes fm-assembly-trace {
@@ -143,11 +173,11 @@
 .fm-assembly__steps {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 10px;
   padding: 0;
   margin: 0;
-  width: min(100%, 24rem);
+  width: min(100%, 28rem);
 }
 .fm-assembly__steps li {
   border-top: 3px solid var(--fm-border-control);
@@ -189,7 +219,7 @@
   gap: 12px;
 }
 @media (max-width: 580px) {
-  .fm-assembly {
+  dialog.fm-assembly {
     grid-template-rows: minmax(14rem, min(43dvh, 25rem)) auto auto auto;
   }
   .fm-assembly__steps {
@@ -207,6 +237,11 @@
     padding: 8px;
   }
 }
+@media (max-height: 760px) {
+  .fm-assembly__brand {
+    display: none;
+  }
+}
 @media (max-height: 520px) {
   .fm-assembly__hud {
     visibility: hidden;
@@ -216,7 +251,7 @@
   .fm-assembly__stage {
     display: none;
   }
-  .fm-assembly {
+  dialog.fm-assembly {
     grid-template-rows: auto;
   }
   .fm-assembly__steps li[aria-current] {

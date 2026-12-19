@@ -81,6 +81,7 @@ export function LaunchTiles({ disabledReasons, onRunCommand }: LaunchTilesProps)
                   data-reason={reason !== null ? "true" : undefined}
                   id={footId}
                 >
+                  {labelIncludesFoot && " "}
                   {reason ?? (remote ? "MicroLab · CPU · GPU" : tile.foot)}
                 </span>
                 {tile.shortcut && reason === null ? (
