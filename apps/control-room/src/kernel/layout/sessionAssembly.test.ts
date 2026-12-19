@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   assemblyPhase,
-  claimAssemblyCanvas,
+  assemblyStep,
+  completionProgress,
   pieceProgress,
   startupFrame,
   startupPrelude,
@@ -34,21 +35,26 @@ describe("session assembly", () => {
     expect(startupProgress(frame, false)).toBeLessThan(16);
   });
 
-  it("starts drawing geometry immediately and takes over the running sample without a rewind", () => {
-    const canvas = {
-      setAttribute: (name: string) => {
-        expect(name).toBe("data-interactive");
-      },
-      takeAssemblyClock: () => startupPrelude(9),
-    } as unknown as HTMLCanvasElement;
-    expect(assemblyPhase(startupFrame(0))).toBe("Wireframe");
-    const initial = claimAssemblyCanvas(canvas);
-    if (!initial) throw new Error("Missing startup clock");
-    expect(initial).toEqual(startupPrelude(9));
-    const elapsed = initial.seconds;
-    expect(pieceProgress(startupFrame(elapsed + 2), 1, 0)).toBe(1);
-    expect(startupFrame(elapsed + 0.1)).toBeGreaterThan(startupFrame(elapsed));
+  it("only advances on presented frames, even if a long task delays a callback", () => {
+    expect(assemblyStep(null, 14000)).toBe(0);
+    expect(assemblyStep(14000, 13999)).toBe(0);
+    expect(assemblyStep(14000, 14016)).toBeCloseTo(0.016);
+    const step = assemblyStep(14016, 30000);
+    expect(step).toBeCloseTo(0.04);
+    const elapsed = startupPrelude(9).seconds;
+    const frame = startupFrame(elapsed + step);
+    expect(assemblyPhase(frame)).toBe("Wireframe");
+    expect(pieceProgress(frame, 0, 0)).toBe(0);
+    expect(startupProgress(frame, false) - startupProgress(startupFrame(elapsed), false)).toBeLessThanOrEqual(1);
     expect(startupFrame(9) - startupFrame(8)).toBeCloseTo(1);
+  });
+
+  it("displays the final tenth progressively once the interface is ready", () => {
+    const values = Array.from({ length: 41 }, (_, n) => completionProgress(n * 0.016));
+    expect([...new Set(values)]).toEqual([90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]);
+    expect(values).toEqual([...values].sort((a, b) => a - b));
+    expect(completionProgress(0.51)).toBeLessThan(100);
+    expect(completionProgress(0.52)).toBe(100);
   });
 
   it("builds each sector in sequence and only then finishes the top layer", () => {

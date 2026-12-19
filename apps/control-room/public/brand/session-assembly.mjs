@@ -557,110 +557,284 @@ export function paintStartupProgress(bar, value) {
   bar.parentElement.dataset.percent = String(value);
 }
 
+// Use only time between presented frames. A delayed JS task, a background tab or
+// a slow first paint must not consume the next part of the assembly.
+export function assemblyStep(previous, now) {
+  return previous === null ? 0 : Math.max(0, Math.min(40, now - previous)) / 1000;
+}
+
+export function completionProgress(seconds) {
+  return Math.floor(90 + 10 * ease(seconds, 0, 0.52));
+}
+
 /**
- * Only the first server-painted canvas belongs to this player. Once React
- * claims it, the interactive player continues at the same frame and camera angle.
- * @param {string} appearanceKey
+ * The standalone module and the bundled client share the player on the actual
+ * canvas. Hydration connects the controls without replacing the renderer,
+ * resetting the camera or calculating a new clock from navigation time.
  */
-export function startBeforeHydration(appearanceKey) {
+export function assemblyPlayer(canvas, initialMotion = true) {
+  if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
+  if (typeof ResizeObserver === "undefined") return null;
+  const context = canvas.getContext?.("2d");
+  if (!context) return null;
+  const draw = createAssemblyRenderer(context);
   const root = document.documentElement;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const forced = matchMedia("(forced-colors: active)");
+  const startup = canvas.hasAttribute("data-startup-model");
+  const phase = canvas.parentElement.querySelector("[data-assembly-phase]");
+  let progress = null;
+  let interactive = false;
+  let motion = initialMotion;
+  let failed = false;
+  let paused = false;
+  let assembled = false;
+  let onAssemblyChange, onMotionChange;
+  let seconds = 0, azimuth = 0, previous = null, frame = 0;
+  let width = 0, height = 0;
+  let stopped = false;
+  const canAnimate = () => motion && !failed && !reduced.matches && !forced.matches;
+
+  function setAssembled(value) {
+    if (assembled === value || !interactive || !startup) return;
+    assembled = value;
+    onAssemblyChange?.(value);
+  }
+
+  function render(now) {
+    frame = 0;
+    if (stopped) return;
+    if (!canvas.isConnected) {
+      dispose();
+      return;
+    }
+    if (document.hidden || forced.matches || !width || !height) return;
+    const animated = canAnimate();
+    const moving = animated && !paused;
+    if (moving) frame = requestAnimationFrame(render);
+    // Reserve display-rate drawing for the build. A long wait only needs a slow orbit.
+    const orbit = !startup || assembled || (!interactive && seconds >= 0.8);
+    if (moving && orbit && previous !== null && now - previous < 32) return;
+    const dt = moving ? assemblyStep(previous, now) : 0;
+    previous = moving ? now : null;
+
+    // Keep an orbiting wireframe while the application downloads. Once the
+    // controls connect, all 60 sectors are still ahead of the visible clock.
+    if (!interactive) {
+      const prelude = startupPrelude(seconds + dt);
+      seconds = prelude.seconds;
+      azimuth += prelude.azimuth;
+    } else {
+      seconds += dt;
+    }
+    const t = failed ? 3.9 : !animated ? 11 : startup ? startupFrame(seconds) : seconds;
+    draw(t, width, height, root.dataset.theme === "light", azimuth + Math.max(0, t - 10) * 0.17, failed);
+    if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
+    const label = failed
+      ? "Paused"
+      : !motion
+        ? "Motion off"
+        : reduced.matches
+          ? "Reduced motion"
+          : assemblyPhase(t);
+    if (phase && phase.dataset.assemblyPhase !== label) phase.dataset.assemblyPhase = label;
+    if (startup && !failed && !assembled) {
+      progress ??= canvas.closest("dialog")?.querySelector("progress");
+      // A static illustration is not evidence that the assembly has played.
+      if (animated) paintStartupProgress(progress, startupProgress(t, false));
+      setAssembled(!animated || t >= startupEnd);
+    }
+  }
+
+  function refresh() {
+    if (frame) cancelAnimationFrame(frame);
+    previous = null;
+    render(performance.now());
+  }
+
+  function updateMotion() {
+    onMotionChange?.(canAnimate());
+    if (!failed && !canAnimate()) setAssembled(true);
+    else if (startupFrame(seconds) < startupEnd) setAssembled(false);
+    refresh();
+  }
+
+  const size = new ResizeObserver(([entry]) => {
+    width = entry.contentRect.width;
+    height = entry.contentRect.height;
+    const scale = Math.min(devicePixelRatio || 1, 2);
+    const w = Math.round(width * scale);
+    const h = Math.round(height * scale);
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    refresh();
+  });
+  const theme = new MutationObserver(refresh);
+  const removed = new MutationObserver(() => {
+    if (!canvas.isConnected) dispose();
+  });
+
+  function dispose() {
+    stopped = true;
+    if (frame) cancelAnimationFrame(frame);
+    size.disconnect();
+    theme.disconnect();
+    removed.disconnect();
+    reduced.removeEventListener("change", updateMotion);
+    forced.removeEventListener("change", updateMotion);
+    document.removeEventListener("visibilitychange", refresh);
+    delete canvas.assemblyPlayer;
+  }
+
+  canvas.assemblyPlayer = {
+    connect(options) {
+      interactive = true;
+      // React now owns unmount. No need to observe further shell mutations.
+      removed.disconnect();
+      canvas.setAttribute("data-interactive", "");
+      motion = options.motion;
+      failed = options.failed;
+      onAssemblyChange = options.onAssemblyChange;
+      onMotionChange = options.onMotionChange;
+      updateMotion();
+    },
+    pause(value) {
+      paused = value;
+      refresh();
+    },
+    rotate(delta) {
+      azimuth += delta;
+      refresh();
+    },
+    dispose,
+  };
+  if (startup) removed.observe(document.body, { childList: true, subtree: true });
+  size.observe(canvas);
+  theme.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  reduced.addEventListener("change", updateMotion);
+  forced.addEventListener("change", updateMotion);
+  document.addEventListener("visibilitychange", refresh);
+  return canvas.assemblyPlayer;
+}
+
+export function startBeforeHydration(appearanceKey) {
   const selector = "canvas[data-startup-model]";
-  const findCanvas = () => document.querySelector(selector);
   function mount(canvas) {
-    if (canvas.hasAttribute("data-interactive") || canvas.takeAssemblyClock) return;
-    const context = canvas.getContext("2d");
-    if (!context) return;
-    const draw = createAssemblyRenderer(context);
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-    const forced = matchMedia("(forced-colors: active)");
+    if (canvas.hasAttribute("data-interactive")) return;
     let motion = true;
     try {
       motion = JSON.parse(localStorage.getItem(appearanceKey) || "null")?.motion !== false;
     } catch {
       /* Storage is optional. */
     }
-    let previous = 0,
-      elapsed = 0,
-      frame = 0,
-      stopped = false;
-    let width = 0,
-      height = 0;
-    const phase = canvas.parentElement.querySelector("[data-assembly-phase]");
-    let progress = null;
-    const drawFrame = (now) => {
-      frame = 0;
-      if (stopped) return;
-      if (!canvas.isConnected) {
-        release();
-        return;
-      }
-      if (document.hidden || forced.matches) return;
-      const moving = motion && !reduced.matches;
-      if (moving) frame = requestAnimationFrame(drawFrame);
-      if (previous && now - previous < 32) return;
-      if (!width || !height) return;
-      const dpr = Math.min(devicePixelRatio || 1, 2);
-      const w = Math.round(width * dpr),
-        h = Math.round(height * dpr);
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-      if (previous && moving) elapsed += Math.min(120, now - previous) / 1000;
-      previous = now;
-      const { seconds, azimuth } = startupPrelude(elapsed);
-      const t = startupFrame(seconds);
-      draw(t, width, height, root.dataset.theme === "light", azimuth, false);
-      if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
-      progress ??= canvas.closest("dialog")?.querySelector("progress");
-      paintStartupProgress(progress, startupProgress(t, false));
-      const label = assemblyPhase(t);
-      if (phase && phase.dataset.assemblyPhase !== label) phase.dataset.assemblyPhase = label;
-    };
-    const refresh = () => {
-      if (frame) cancelAnimationFrame(frame);
-      previous = 0;
-      drawFrame(performance.now());
-    };
-    const resize = new ResizeObserver(([entry]) => {
-      width = entry.contentRect.width;
-      height = entry.contentRect.height;
-      refresh();
-    });
-    const removed = new MutationObserver(() => {
-      if (!canvas.isConnected) release();
-    });
-    function release() {
-      stopped = true;
-      if (frame) cancelAnimationFrame(frame);
-      resize.disconnect();
-      removed.disconnect();
-      reduced.removeEventListener("change", refresh);
-      forced.removeEventListener("change", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-      delete canvas.takeAssemblyClock;
-      return startupPrelude(elapsed);
-    }
-    canvas.takeAssemblyClock = release;
-    resize.observe(canvas);
-    removed.observe(document.body, { childList: true, subtree: true });
-    reduced.addEventListener("change", refresh);
-    forced.addEventListener("change", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    refresh();
+    assemblyPlayer(canvas, motion);
   }
-  if (typeof ResizeObserver === "undefined") return;
-  const canvas = findCanvas();
+  const canvas = document.querySelector(selector);
   if (canvas) mount(canvas);
   else if (document.readyState === "loading") {
     const observer = new MutationObserver(() => {
-      const current = findCanvas();
+      const current = document.querySelector(selector);
       if (current) {
         observer.disconnect();
         mount(current);
       }
     });
-    observer.observe(root, { subtree: true, childList: true });
+    observer.observe(document.documentElement, { subtree: true, childList: true });
     document.addEventListener("DOMContentLoaded", () => observer.disconnect(), { once: true });
   }
+}
+
+/** Keep the same cover through lazy module loading, the final tenth and the fade.
+ * The caller disconnects this observer whenever readiness or the target changes.
+ */
+export function presentAssembly(dialog, motion, onPresented) {
+  const shell = dialog?.parentElement;
+  if (!shell || typeof MutationObserver === "undefined" || typeof requestAnimationFrame === "undefined") {
+    onPresented();
+    return;
+  }
+  const bar = dialog.querySelector("progress");
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce), (forced-colors: active)");
+  const pending = () => shell.querySelector("[data-fm-slot-loading]");
+  let frame = 0, previous = null, elapsed = 0;
+  let cancelled = false, fade = null;
+
+  function reset() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    previous = null;
+    elapsed = 0;
+    fade?.cancel();
+    fade = null;
+    dialog.removeAttribute("data-complete");
+    if (bar && bar.value > 90) paintStartupProgress(bar, 90);
+  }
+
+  function reveal(now) {
+    frame = 0;
+    if (cancelled || document.hidden || pending()) return;
+    if (!motion || !dialog.animate || reduced.matches || !bar || bar.value < 90) {
+      paintStartupProgress(bar, 100);
+      onPresented();
+      return;
+    }
+    elapsed += assemblyStep(previous, now);
+    previous = now;
+    const percent = completionProgress(elapsed);
+    paintStartupProgress(bar, percent);
+    if (percent < 100) {
+      frame = requestAnimationFrame(reveal);
+      return;
+    }
+
+    dialog.setAttribute("data-complete", "");
+    const effect = dialog.animate([{ opacity: 1 }, { opacity: 0 }], {
+      delay: 180,
+      duration: 760,
+      easing: "cubic-bezier(.4,0,.2,1)",
+      fill: "forwards",
+    });
+    fade = effect;
+    void effect.finished.then(
+      () => {
+        if (!cancelled && fade === effect && !document.hidden && !pending()) onPresented();
+      },
+      () => {}, // The target or a pending slot changed during the transition.
+    );
+  }
+
+  function check() {
+    if (pending()) {
+      reset();
+    } else if (!document.hidden && !frame && !fade) {
+      // Give the committed menu and workspace a paint before advancing the meter.
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(reveal);
+      });
+    }
+  }
+
+  function visibility() {
+    previous = null;
+    if (document.hidden) {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      fade?.pause();
+    } else if (!pending() && fade) {
+      if (fade.playState === "finished") onPresented();
+      else fade.play();
+    } else {
+      check();
+    }
+  }
+  const observer = new MutationObserver(check);
+  observer.observe(shell, { childList: true, subtree: true });
+  document.addEventListener("visibilitychange", visibility);
+  check();
+  return () => {
+    cancelled = true;
+    observer.disconnect();
+    document.removeEventListener("visibilitychange", visibility);
+    reset();
+  };
 }

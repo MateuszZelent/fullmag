@@ -211,11 +211,6 @@ dialog.fm-assembly::backdrop {
   background: linear-gradient(90deg, var(--fm-accent-strong), var(--fm-accent));
   border-radius: inherit;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .fm-assembly__meter progress::-webkit-progress-value {
-    transition: width 100ms linear;
-  }
-}
 .fm-assembly__steps {
   list-style: none;
   display: grid;
