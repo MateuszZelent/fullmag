@@ -81,7 +81,7 @@ import { TemplatesSection } from "./sections/TemplatesSection";
 
 const OPEN_SCRIPT_NEEDS_DESKTOP = "Opening a script needs the desktop app or a connected server file browser.";
 
-const SESSION_UNCONFIRMED = "Check the session status first.";
+const SESSION_UNCONFIRMED = "Session status unknown. Retry the connection.";
 
 const START_INSPECTOR_MEDIA_QUERY = "(max-width: 1180px)";
 

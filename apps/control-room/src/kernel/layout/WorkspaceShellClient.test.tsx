@@ -693,14 +693,18 @@ describe("WorkspaceShellClient Home entry surface", () => {
       draft!.value = "Unsaved workspace draft";
       draft!.focus();
 
-      // Invalidate after the real status throttle, without waiting on wall time.
+      // Observe the failed refresh before the retry timer can recover the session.
+      // Busy CI workers may spend longer than the retry delay rendering a frame.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + statusRefreshIntervalMs() + 1);
       await act(async () => {
         kernel.resources.invalidate(SESSIONS_PATH, "transport-refresh:1");
         kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, "transport-refresh:1");
         kernel.realtimeConnection.update("disconnected");
       });
-      await settle();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
 
       expect(list).toHaveBeenCalledTimes(2);
       expect(currentStatus).toHaveBeenCalledTimes(2);
@@ -726,6 +730,7 @@ describe("WorkspaceShellClient Home entry surface", () => {
       expect(container.textContent).toContain("Reconnecting…");
       expect(findByAttribute(container, "aria-modal", "true")).toBeNull();
     } finally {
+      vi.useRealTimers();
       await dispose();
     }
   });
@@ -837,8 +842,11 @@ describe("WorkspaceShellClient Home entry surface", () => {
       expect(findByAttribute(container, "data-slot-id", "start-screen")).toBeTruthy();
       for (const name of LAUNCH_TILE_NAMES) expect(container.textContent).toContain(name);
       // Creating a problem needs confirmed absence of a session; the tile says why.
-      expect(launchTile(container, "start.new-fdm")?.getAttribute("disabled")).not.toBeNull();
-      expect(container.textContent).toContain("could not confirm that no session is running");
+      for (const id of ["start.new-fdm", "start.new-fem"]) {
+        const tile = launchTile(container, id);
+        expect(tile?.hasAttribute("disabled")).toBe(true);
+        expect(tile?.textContent).toContain("Session status unknown. Retry the connection.");
+      }
       expect(launchTile(container, "start.templates")?.getAttribute("disabled")).toBeNull();
       expect(launchTile(container, "start.import")?.getAttribute("disabled")).toBeNull();
       expect(container.textContent).toContain("Browse…");
