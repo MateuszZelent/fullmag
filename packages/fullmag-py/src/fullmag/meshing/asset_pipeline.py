@@ -3231,7 +3231,12 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     _validate_per_object_recipe_operations(per_object_recipes)
     frozen_payload = _validate_domain_mesh_workflow(mesh_workflow)
     from ._gmsh_occ import _requires_rod_provenance
+    from ._cad_entities import requires_cad
     from fullmag.model.geometry import contains_woodpile
+
+    needs_cad = requires_cad(mesh_workflow)
+    if needs_cad and frozen_payload is not None:
+        raise ValueError("CAD selection is unavailable on a frozen magnetic submesh")
 
     needs_woodpile_occ = any(contains_woodpile(g) for g in geometries)
     rod_provenance = {g.geometry_name for g in geometries if _requires_rod_provenance(g)}
@@ -3649,6 +3654,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         single_geometry_occ_direct = (
             len(geometries) == 1 and _imported_source(geometries[0]) is None
             and not conformal_object_regions and not needs_woodpile_occ
+            and not needs_cad
         )
 
     bounds_by_name: dict[str, tuple] = {}
@@ -3666,6 +3672,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 "automatic conformal object-region meshing requires OCC-compatible "
                 "owner geometries"
             )
+    if needs_cad and (not conformal_occ_direct or mixed_v2_direct):
+        raise ValueError("CAD selection requires a conformal OCC mesh for all geometries")
     with tempfile.TemporaryDirectory(prefix="fullmag-fem-domain-components-") as tmp_dir:
         component_descriptors: list[ComponentDescriptor] = []
         stl_measurements: list[MeshOperationStatus] = []
@@ -3819,6 +3827,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             per_object_recipes=per_object_recipes,
         )
         used_size_field_kinds = _unique_size_field_kinds(list(mesh_options.size_fields))
+        if needs_cad and ("CadSelection" not in used_size_field_kinds or single_geometry_occ_direct):
+            raise ValueError("CAD selection did not resolve on the shared conformal OCC route")
         if mixed_v2_direct:
             planned_build_mode = "multi_geometry_geo_mixed_v2"
         elif coaxial_swept_v3_direct:
@@ -4384,6 +4394,9 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                                 airbox=airbox,
                                 options=mesh_options,
                                 object_regions=object_regions,
+                                **(dict(cad_object_ids=dict(geometry_object_ids or {}),
+                                        cad_materials=(mesh_workflow or {}).get("geometry_material_ids"),
+                                        cad_targets=effective_per_object_targets) if needs_cad else {}),
                             )
                             try:
                                 result.mesh.validate_strict(
@@ -4489,7 +4502,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 except Exception as primary_exc:
                     if isinstance(primary_exc, StlTopologyError):
                         raise
-                    if conformal_object_regions or needs_woodpile_occ:
+                    if conformal_object_regions or needs_woodpile_occ or needs_cad:
                         raise
                     initial_primary_error = primary_exc
                     component_fallback_error: Exception | None = None

@@ -4628,7 +4628,16 @@ async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules()
             "exclude": ["L0:R0/L1:R0"], "overrides": {"L0:R2/L1:R2": 1e-9}
         }
     });
-    let fields = json!([rule("contact-a", 2e-9), rule("contact-b", 1.5e-9)]);
+    let fields = json!([
+        rule("contact-a", 2e-9), rule("contact-b", 1.5e-9),
+        {"kind":"LocalRule", "params":{
+            "id":"curves", "name":"All curves", "frame":"object", "enabled":true,
+            "hmax":2e-9, "transition":4e-9, "target":{
+                "kind":"cad", "level":"edge", "mode":"all", "include":[], "exclude":[],
+                "scope":"material", "hmin":1e-9, "thickness":3e-9, "angle_deg":35.0, "growth":1.25
+            }
+        }}
+    ]);
     let object = &mut scene["objects"][0];
     object["object_mesh"]["size_fields"] = fields.clone();
     object["mesh_override"] = object["object_mesh"].clone();
@@ -4717,7 +4726,7 @@ async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules()
             .read_to_string(&mut source)
             .unwrap();
         assert!(source.contains("fm.Woodpile("));
-        assert_eq!(source.matches(".mesh.local_rule(").count(), 2);
+        assert_eq!(source.matches(".mesh.local_rule(").count(), 3);
 
         project = post(
             &app(root),

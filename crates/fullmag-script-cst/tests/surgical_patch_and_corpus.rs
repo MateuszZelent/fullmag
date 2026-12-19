@@ -156,7 +156,9 @@ fn local_rule_cst_edits_the_selected_id_and_rejects_stale_bindings() {
         "import fullmag as fm\nstudy = fm.study('rules')\n",
         "film = study.geometry(fm.Box(1e-7, 1e-7, 1e-8), name='film')\n",
         "film.mesh.local_rule(id='first', name='A', hmax=6e-9, target={'kind': 'object'})\n",
-        "film.mesh.local_rule(id='other', name='B', hmax=4e-9, target={'kind': 'object'})  # keep\n",
+        "film.mesh.local_rule(id='other', name='B', hmax=4e-9, target={'kind': 'cad', ",
+        "'level': 'edge', 'mode': 'manual', 'include': ['edge-id'], 'exclude': ['seam-id'], ",
+        "'scope': 'both', 'angle_deg': 30.0, 'growth': 1.25, 'thickness': 3e-9, 'hmin': 1e-9})  # keep\n",
     );
     let analysis = analyze_script(src, None, &DslSchema::default(), None);
     let binding = analysis.bindings.iter()
@@ -175,6 +177,8 @@ fn local_rule_cst_edits_the_selected_id_and_rejects_stale_bindings() {
     assert_eq!(edited.applied_ops, 1, "{:?}", edited.unpatchable);
     let restored = edited.patched_source.unwrap();
     assert!(restored.contains("id='first', name='A', hmax=6e-9"));
+    assert_eq!(restored.split("target={'kind': 'cad'").nth(1), src.split("target={'kind': 'cad'").nth(1));
+    assert!(restored.contains("'include': ['edge-id'], 'exclude': ['seam-id']"));
     assert!(restored.contains("  # keep"));
     let updated = analyze_script(&restored, None, &DslSchema::default(), None);
     let target = updated.bindings.iter().find(|b| b.field_path == "local_rule.other.hmax").unwrap();

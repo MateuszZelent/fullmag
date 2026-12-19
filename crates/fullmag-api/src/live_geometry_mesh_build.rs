@@ -442,16 +442,49 @@ fn automatic_mesh_scene_input(scene: &SceneDocument) -> Result<Value, ApiError> 
     Ok(Value::Object(out))
 }
 
-/// Scene lowering for the mesher; geometry names are the immutable object ids.
-pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value, ApiError> {
-    fullmag_authoring::validate_local_mesh_rules(scene)
-        .map_err(|error| ApiError::bad_request(error.message))?;
+pub(crate) fn cad_material_ids(scene: &SceneDocument) -> Value {
+    Value::Object(fullmag_authoring::scene_solve_objects(scene)
+        .map(|object| (object.id.clone(), json!(object.material_ref)))
+        .collect())
+}
+
+/// Only active CAD policies depend on interfaces between material owners.
+pub(crate) fn has_cad_selection(scene: &SceneDocument) -> bool {
+    fullmag_authoring::scene_solve_objects(scene).any(|object| {
+        object.object_mesh.as_ref().or(object.mesh_override.as_ref()).is_some_and(|policy| {
+            policy.size_fields.iter().any(|field| {
+                field.kind == "LocalRule" && field.params["enabled"] == true
+                    && field.params["target"]["kind"] == "cad"
+            })
+        })
+    })
+}
+
+/// The catalogue and Build share geometry, transforms, region ownership and lowering.
+struct SceneGeometryInputs {
+    geometries: Vec<fullmag_ir::GeometryEntryIR>,
+    geometry_object_ids: Map<String, Value>,
+    object_regions: Vec<Value>,
+}
+
+pub(crate) fn cad_region_material(region: &fullmag_authoring::SceneObjectRegion) -> bool {
+    region.enabled
+        && region.realization_policy == fullmag_authoring::SceneRegionRealizationPolicy::Conformal
+        && !region.material_overrides.is_empty()
+}
+
+fn scene_geometry_inputs(
+    scene: &SceneDocument,
+    include_cad_materials: bool,
+) -> Result<SceneGeometryInputs, ApiError> {
     let mut geometries = Vec::new();
     let mut geometry_object_ids = Map::new();
     let mut object_regions = Vec::new();
     for object in fullmag_authoring::scene_solve_objects(scene) {
         geometries.push(scene_object_geometry_entry(object, &object.id)?);
-        geometry_object_ids.insert(object.id.clone(), Value::String(object.id.clone()));
+        if geometry_object_ids.insert(object.id.clone(), json!(object.id)).is_some() {
+            return Err(ApiError::bad_request(format!("Duplicate CAD owner '{}'", object.id)));
+        }
         for region in &object.regions {
             if !region.owner_object.is_empty() && region.owner_object != object.id {
                 return Err(ApiError::bad_request(format!(
@@ -459,22 +492,66 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
                     region.region_id, region.owner_object, object.id
                 )));
             }
-            // Auto reads the complete region from its scene, including source overrides.
-            if !scene_has_automatic_mesh(scene) {
-                object_regions.push(json!({
-                    "region_id": region.region_id,
-                    "owner_object": object.id,
-                    "owner_geometry_name": object.id,
-                    "shape": region.shape,
-                    "frame": region.frame,
-                    "enabled": region.enabled,
-                    "priority": region.priority,
-                    "mesh_policy": region.mesh_policy,
-                    "realization_policy": region.realization_policy,
-                }));
+            let mut input = json!({
+                "region_id": region.region_id,
+                "owner_object": object.id,
+                "owner_geometry_name": object.id,
+                "shape": region.shape,
+                "frame": region.frame,
+                "enabled": region.enabled,
+                "priority": region.priority,
+                "mesh_policy": region.mesh_policy,
+                "realization_policy": region.realization_policy,
+            });
+            if include_cad_materials && cad_region_material(region) {
+                input["material_overrides"] = json!(region.material_overrides);
             }
+            object_regions.push(input);
         }
     }
+    Ok(SceneGeometryInputs { geometries, geometry_object_ids, object_regions })
+}
+
+/// Inspection can proceed even when an existing mesh rule needs rebinding.
+pub(crate) fn cad_catalog_payload(
+    scene: &SceneDocument,
+    include_references: bool,
+) -> Result<Value, ApiError> {
+    let SceneGeometryInputs { geometries, geometry_object_ids, mut object_regions } =
+        scene_geometry_inputs(scene, true)?;
+    // Inspect each non-solver body in its own OCC model. Adding a carrier to the
+    // main fragment operation would create fictitious contacts and change IDs.
+    let mut references = Vec::new();
+    if include_references {
+        for object in scene.objects.iter().filter(|object| object.role != "magnet") {
+            let geometry = scene_object_geometry_entry(object, &object.id)?;
+            references.push(json!({
+                "geometries": [geometry],
+                "geometry_object_ids": BTreeMap::from([(&object.id, &object.id)]),
+                "geometry_material_ids": BTreeMap::from([(&object.id, &object.material_ref)]),
+            }));
+        }
+    }
+    if geometries.is_empty() && references.is_empty() {
+        return Err(ApiError::bad_request("The active scene contains no CAD bodies"));
+    }
+    object_regions.retain(|region| region["enabled"] == true && region["realization_policy"] == "conformal");
+    Ok(json!({
+        "geometries": geometries,
+        "geometry_object_ids": geometry_object_ids,
+        "geometry_material_ids": cad_material_ids(scene),
+        "reference_catalogs": references,
+        "object_regions": object_regions,
+        "declared_universe": study_universe_for_problem_patch(scene)?,
+    }))
+}
+
+/// Scene lowering for the mesher; geometry names are the immutable object ids.
+pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value, ApiError> {
+    fullmag_authoring::validate_local_mesh_rules(scene)
+        .map_err(|error| ApiError::bad_request(error.message))?;
+    let SceneGeometryInputs { geometries, geometry_object_ids, object_regions } =
+        scene_geometry_inputs(scene, has_cad_selection(scene))?;
     let policy = scene.study.authored_shared_domain_mesh();
     let mut options = shared_domain_mesh_options(&policy)?;
     if policy.periodic_pair_ids.is_empty() {
@@ -504,6 +581,9 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         "mesh_name": MESH_NAME,
         "mesh_options": options,
     });
+    if has_cad_selection(scene) {
+        payload["geometry_material_ids"] = cad_material_ids(scene);
+    }
     if scene_has_automatic_mesh(scene) {
         let automatic_scene = automatic_mesh_scene_input(scene)?;
         if let Some(obj) = payload.as_object_mut() {
@@ -889,7 +969,7 @@ pub(crate) fn bind_reused_geometry_to_inputs(
     Ok(true)
 }
 
-fn helper_error_message(stderr: &[u8]) -> String {
+pub(crate) fn helper_error_message(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .rev()
@@ -1925,6 +2005,53 @@ mod tests {
         for alias in ["hmax", "hmin", "growth_rate"] {
             assert!(!options.contains_key(alias));
         }
+    }
+
+    #[test]
+    fn cad_entities_payload_and_build_share_regions_transforms_and_material_bindings() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version":"scene.v2", "study":{"requested_backend":"fem"},
+            "objects":[{
+                "id":"a", "name":"Plate", "role":"magnet", "material_ref":"Ni",
+                "geometry":{"geometry_kind":"Box","geometry_params":{"size":[8e-8,6e-8,4e-8]}},
+                "regions":[{
+                    "owner_object":"a", "region_id":"core", "name":"Core", "frame":"object",
+                    "realization_policy":"conformal",
+                    "material_overrides":[{"parameter":"alpha", "value":{"kind":"constant", "value":0.04, "unit":"1"}}],
+                    "shape":{"kind":"box","size":[3e-8,3e-8,3e-8],"center":[0.,0.,0.]}
+                }],
+                "object_mesh":{"mode":"inherit","size_fields":[{"kind":"LocalRule","params":{
+                    "id":"near", "name":"Near", "frame":"object", "enabled":true,
+                    "hmax":2e-9, "transition":3e-9, "target":{
+                        "kind":"cad", "level":"boundary", "mode":"material",
+                        "include":[], "exclude":[], "angle_deg":30, "hmin":1e-9,
+                        "thickness":5e-9, "growth":1.2, "scope":"material"
+                    }
+                }}]}
+            }]
+        })).unwrap();
+        scene.objects[0].transform.translation = [1e-9, 0.0, 0.0];
+        let catalog = cad_catalog_payload(&scene, true).unwrap();
+        let build = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(catalog["object_regions"][0]["owner_geometry_name"], "a");
+        assert_eq!(catalog["geometry_material_ids"]["a"], "Ni");
+        assert_eq!(catalog["object_regions"][0]["material_overrides"][0]["parameter"], "alpha");
+        for key in ["geometries", "geometry_object_ids", "geometry_material_ids", "object_regions"] {
+            assert_eq!(catalog[key], build[key]);
+        }
+        let bound = crate::scene_mesh_signature(&scene);
+        let overrides = std::mem::take(&mut scene.objects[0].regions[0].material_overrides);
+        let signature = crate::scene_mesh_signature(&scene);
+        assert_ne!(bound, signature);
+        scene.objects[0].material_ref = "Py".into();
+        assert_ne!(signature, crate::scene_mesh_signature(&scene));
+        scene.objects[0].object_mesh = None;
+        let unbound = crate::scene_mesh_signature(&scene);
+        scene.objects[0].regions[0].material_overrides = overrides;
+        scene.objects[0].material_ref = "Ni".into();
+        assert!(geometry_only_mesh_payload(&scene).unwrap()["object_regions"][0]
+            .get("material_overrides").is_none());
+        assert_eq!(unbound, crate::scene_mesh_signature(&scene));
     }
 
     #[test]

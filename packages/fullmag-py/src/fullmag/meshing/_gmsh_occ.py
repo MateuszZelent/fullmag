@@ -570,7 +570,11 @@ def generate_shared_domain_mesh_via_occ(
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_regions: list[dict[str, object]] | None = None,
-) -> SharedDomainMeshResult:
+    cad_object_ids: dict[str, str] | None = None,
+    cad_materials: dict[str, str] | None = None,
+    cad_targets: dict | None = None,
+    catalog_request: dict | None = None,
+) -> SharedDomainMeshResult | dict:
     """Generate a conformal shared-domain mesh with native OCC fragment."""
     if not geometries:
         raise ValueError("at least one geometry is required")
@@ -816,6 +820,18 @@ def generate_shared_domain_mesh_via_occ(
                 "OCC fragment produced no air volumes - check airbox padding/size"
             )
 
+        cad_fields = [f for f in opts.size_fields if f.get("kind") == "CadSelection"]
+        if catalog_request is not None or cad_fields:
+            from ._cad_entities import collect_entities, preview_catalog
+
+            entities = collect_entities(
+                gmsh, geometries, component_volume_tags, air_vols,
+                cad_object_ids or {}, cad_materials or {}, SCALE,
+                region_volume_tags, conformal_regions,
+            )
+            if catalog_request is not None:
+                return preview_catalog(gmsh, entities, catalog_request, SCALE)
+
         # 5 - Establish Physical Groups (stable markers for MeshIR)
         component_marker_tags: dict[str, int] = {}
         all_region_volumes = {
@@ -1029,6 +1045,18 @@ def generate_shared_domain_mesh_via_occ(
             preexisting.extend(clamp_max_fields)
             airbox_lower_bound_field_ids.extend(clamp_min_fields)
         size_field_volumes = component_volume_tags
+        if cad_fields:
+            from ._cad_fields import apply_cad_fields
+
+            for field in cad_fields:
+                field.pop("_cad_hits", None)
+            upper, lower, hits = apply_cad_fields(
+                gmsh.model, cad_fields, entities, opts, cad_object_ids or {}, cad_targets or {},
+                hmax, airbox or AirboxOptions(), SCALE,
+            )
+            preexisting.extend(upper)
+            airbox_lower_bound_field_ids.extend(lower)
+            opts = _dc_replace(opts, size_fields=[f for f in opts.size_fields if f["kind"] != "CadSelection"])
         if any(
             field.get("restriction") == AUTOMATIC_AIR_OWNER or (
                 field.get("automatic") is True
@@ -1110,7 +1138,7 @@ def generate_shared_domain_mesh_via_occ(
         volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
         mesh = _extract_mesh_data(
             gmsh,
-            **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments else {}),
+            **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
             quality=quality,
             has_physical_groups=True,
             per_domain_quality=_pdq,
@@ -1132,6 +1160,10 @@ def generate_shared_domain_mesh_via_occ(
             ),
         )
 
+        if cad_fields:
+            from ._cad_fields import measure_cad_hits
+
+            measure_cad_hits(gmsh.model, hits, scaled_mesh, volume_cell_ranges, SCALE)
         return SharedDomainMeshResult(
             mesh=scaled_mesh,
             component_marker_tags=component_marker_tags,

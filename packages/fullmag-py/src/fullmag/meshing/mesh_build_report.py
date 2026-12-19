@@ -253,6 +253,19 @@ def _realized_size_field_report(
         params = field_desc.get("params")
         if not isinstance(kind, str) or not isinstance(params, dict):
             continue
+        if kind == "CadSelection":
+            if not field_desc.get("_cad_hits"):
+                raise ValueError("CAD selection was not realized on a conformal OCC mesh")
+            # Keep each row bounded, even when the authored include list is long.
+            for i, hit in enumerate(field_desc["_cad_hits"]):
+                realized.append(dict(
+                    id=f"{field_id}.{i}", role=role, kind=kind, target=field_desc["owner"],
+                    params={k: v for k, v in params.items() if k != "Shape"},
+                    **{k: field_desc[k] for k in ("rule_id", "rule_name", "owner", "owner_object_id",
+                                                "source", "origin", "field_origin") if k in field_desc},
+                    **hit,
+                ))
+            continue
         target = (
             params.get("GeometryName")
             or params.get("target")

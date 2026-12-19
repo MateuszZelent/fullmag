@@ -11836,6 +11836,17 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
     }
+    if live_geometry_mesh_build::has_cad_selection(scene) {
+        signature["geometry_material_ids"] = live_geometry_mesh_build::cad_material_ids(scene);
+        // Only a CAD selection can depend on a material contrast at an internal CAD face.
+        signature["cad_region_materials"] = Value::Array(
+            fullmag_authoring::scene_solve_objects(scene)
+                .flat_map(|object| object.regions.iter().filter(|region| {
+                    live_geometry_mesh_build::cad_region_material(region)
+                }).map(move |region| json!([object.id, region.region_id, region.material_overrides])))
+                .collect(),
+        );
+    }
     if let Some(automatic) = scene.study.automatic_mesh.as_ref() {
         // With field-guided sizing, the material and initial state also affect topology.
         signature["automatic_mesh"] = json!({

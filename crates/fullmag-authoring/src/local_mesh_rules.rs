@@ -232,6 +232,11 @@ fn validate_rule(scene: &SceneDocument, object: &SceneObject, rule: &Value, real
         return Err("transition must be finite and nonnegative".into());
     }
     validate_origin(rule)?;
+    if rule["target"]["kind"] == "cad" {
+        // OCC tags are intentionally absent here. Apply and meshing bind stable IDs
+        // using the active geometry and reject lost or ambiguous selections.
+        return fullmag_ir::validate_cad_local_rule(rule);
+    }
     validate_target(&rule["target"])?;
     let mut exceptions = BTreeSet::new();
     if let Some(excluded) = rule.get("exclude") {
@@ -322,6 +327,21 @@ mod tests {
             "target":{"kind":"layers","state":"overlap","layer":0},
             "overrides":{"L0:R1/L1:R2":1e-9}, "exclude":["L0:R0/L1:R1"]
         })
+    }
+
+    #[test]
+    fn local_rule_cad_entities_preserves_intent_but_rejects_mixed_selection_syntax() {
+        let mut params = rule();
+        params["target"] = json!({
+            "kind":"cad","level":"edge","mode":"intersection","scope":"material",
+            "include":[],"exclude":[],"angle_deg":30,"hmin":1e-9,"growth":1.2,"thickness":2e-9
+        });
+        assert!(validate_scene_document_for_authoring(&scene_with(params.clone())).is_err());
+        params["exclude"] = json!([]);
+        params["overrides"] = json!({});
+        let scene = scene_with(params);
+        validate_scene_document_for_authoring(&scene).unwrap();
+        validate_local_mesh_rules(&scene).unwrap();
     }
 
     #[test]

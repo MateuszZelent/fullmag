@@ -3436,6 +3436,10 @@ class GeometryMeshHandle:
 
         Crossing IDs such as L0:R1/L1:R1 follow layer and rod indices.
         A world-space box stays fixed when its owner moves.
+        For CAD, use target={"kind": "cad", "level": "edge", "mode": "intersection",
+        "angle_deg": 45., "include": [], "exclude": [], "scope": "both",
+        "hmin": 0.5e-9, "thickness": 4e-9, "growth": 1.3}. Manual IDs are
+        returned by mesh_diagnostics.cad_catalog. They are never OCC tag numbers.
         """
         params = dict(id=id, name=name, target=dict(target), hmax=hmax,
                       transition=transition, frame=frame, enabled=enabled)

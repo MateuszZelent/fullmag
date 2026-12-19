@@ -903,6 +903,10 @@ pub struct MeshRealizedSizeFieldResource {
     pub rule_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_hits: Option<u64>,
     /// Connected interface patches, or face-connected Tet4 sets for a gap anchor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair_components: Option<u64>,
@@ -1422,6 +1426,9 @@ pub struct MeshObjectConfigResource {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshObjectConfigReplaceRequest {
+    /// Revision of the CAD catalogue, required for active CAD selections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_scene_revision: Option<u64>,
     /// Mesh revision from which the editor started this full policy replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,

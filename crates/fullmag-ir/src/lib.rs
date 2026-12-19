@@ -35,6 +35,8 @@ pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
+mod cad_selection;
+pub use cad_selection::validate_cad_local_rule;
 mod woodpile;
 pub use woodpile::{WoodpileModeIR, WoodpileSpecIR};
 pub mod mtj;
@@ -1048,6 +1050,9 @@ impl ProblemIR {
         require_qualified_execution: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if let Some(workflow) = self.problem_meta.runtime_metadata.get("mesh_workflow") {
+            cad_selection::validate_workflow(workflow, &mut errors);
+        }
         if let Err(error) = self.static_field_probe() {
             errors.push(error);
         }

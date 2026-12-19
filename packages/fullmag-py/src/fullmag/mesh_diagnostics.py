@@ -1,6 +1,6 @@
 """Local diagnostics for realized shared-domain meshes, in SI units.
 
-All functions operate on extracted mesh data and do not start a mesher or solver.
+Only cad_catalog invokes OCC. Diagnostics on realized meshes never start a solver.
 """
 from __future__ import annotations
 
@@ -17,7 +17,24 @@ import numpy as np
 from .meshing._section import line_probe, minimum_chord, section_mesh
 from .meshing._suggestions import suggest_magnetization_angle, suggest_quality
 
-__all__ = ["suggest_magnetization_angle", "suggest_quality", "section_mesh", "line_probe", "minimum_chord", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
+__all__ = ["cad_catalog", "suggest_magnetization_angle", "suggest_quality", "section_mesh", "line_probe", "minimum_chord", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
+
+
+def cad_catalog(*geometries, geometry_object_ids=None, geometry_material_ids=None,
+                declared_universe=None, object_regions=()) -> dict[str, Any]:
+    """Return selectable OCC entities and display points in metres before meshing.
+
+    Pass all bodies of the shared domain, mapping geometry names to persistent
+    object IDs and those IDs to material names as in the study. Use entity IDs
+    in the CAD target's include/exclude lists. Requires the Gmsh Python package.
+    """
+    from .meshing._cad_entities import build_cad_catalog
+
+    return build_cad_catalog(dict(
+        geometries=[g.to_ir() for g in geometries], geometry_object_ids=geometry_object_ids or {},
+        geometry_material_ids=geometry_material_ids or {}, declared_universe=declared_universe,
+        object_regions=list(object_regions),
+    ))
 
 _CHUNK = 32768
 _SCHEMA = "fullmag.mesh-convergence.v1"
@@ -364,6 +381,9 @@ def measure_hits(
             continue
         rules[row["owner_object_id"], row["rule_id"]].append(row)
         shape = row.get("resolved_target") or {}
+        if shape.get("kind") == "cad" and row.get("measurement"):
+            # Measured while the mesher still had exact entity/volume bindings.
+            continue
         if row.get("status") != "applied":
             row["measurement"] = _unmeasured(row.get("reason") or "field_not_applied")
             continue
@@ -445,6 +465,16 @@ def _hit_map(level: Mapping[str, Any]) -> dict[tuple[str, str, str], Mapping[str
     return result
 
 
+def _measurement_target(row):
+    target = row.get("resolved_target")
+    if not isinstance(target, Mapping) or target.get("kind") != "cad":
+        return target
+    # The sampled core is unchanged when only the size ramp or its floor
+    # changes. Retain the geometry witness, scope and physical probe width.
+    tuning = {"hmin", "growth", "effective_transition", "transition_by_side"}
+    return {key: value for key, value in target.items() if key not in tuning}
+
+
 def _comparison(a, b, tolerances):
     before, after = _hit_map(a), _hit_map(b)
     hits = []
@@ -454,7 +484,7 @@ def _comparison(a, b, tolerances):
         compatible = (
             x.get("status") == y.get("status") == "measured"
             and x.get("metric") == y.get("metric") == "tet4_longest_edge"
-            and old.get("resolved_target") == new.get("resolved_target")
+            and _measurement_target(old) == _measurement_target(new)
             and old.get("pair_components") == new.get("pair_components")
             and old.get("pair_component_basis") == new.get("pair_component_basis")
             and x.get("basis") == y.get("basis")

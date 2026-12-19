@@ -4410,6 +4410,17 @@ class Problem:
                     },
                 }
         if include_geometry_assets:
+            from ..meshing._cad_entities import requires_cad
+
+            if requires_cad(geometry_mesh_workflow):
+                object_ids = self._geometry_object_ids()
+                geometry_mesh_workflow = {
+                    **geometry_mesh_workflow,
+                    "geometry_material_ids": {
+                        object_ids.get(m.geometry.geometry_name, m.geometry.geometry_name): m.material.name
+                        for m in self.magnets
+                    },
+                }
             per_object_recipes = {
                 magnet.geometry.geometry_name: magnet.mesh
                 for magnet in self.magnets

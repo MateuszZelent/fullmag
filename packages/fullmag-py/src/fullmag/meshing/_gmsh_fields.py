@@ -1714,6 +1714,8 @@ def _configure_mesh_size_fields(
 
     shared_fields: dict[int, int] = {}
     for config in fields:
+        if config.get("kind") == "CadSelection":
+            raise ValueError("CAD sizing requires the shared conformal OCC mesh")
         if config.get("kind") == "LocalRule":
             if config.get("_gmsh_status") == "skipped" and config.get("rule_id"):
                 continue

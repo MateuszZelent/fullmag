@@ -12,7 +12,7 @@ from ._woodpile import WoodpileSpec
 
 NEUTRAL = 1e22
 SHAPES = {"box", "ball", "point", "edge", "cylinder", "surface"}
-TARGETS = SHAPES | {"object", "pair", "region", "layers", "crossing", "wall", "caps"}
+TARGETS = SHAPES | {"object", "pair", "region", "layers", "crossing", "wall", "caps", "cad"}
 
 
 def _number(value: Any, key: str, *, zero: bool = False) -> float:
@@ -61,6 +61,10 @@ def validate_rule(rule: Mapping[str, Any]) -> None:
                 or not isinstance(origin.get("generation_id"), str) or not origin["generation_id"].strip()
                 or type(origin.get("element_index")) is not int or origin["element_index"] < 0):
             raise ValueError("invalid element quality provenance")
+    if kind == "cad":
+        from ._cad_entities import validate_cad_target
+        validate_cad_target(rule)
+        return
     if kind in SHAPES or (kind == "pair" and ("center" in target or "radius" in target)):
         center = _vector(target.get("center"), "center")
         if kind == "edge" and np.array_equal(center, _vector(target.get("end"), "end")):
@@ -234,6 +238,14 @@ def resolve_local_rules(entries, geometries, default_hmax, regions=()):
             if owner not in owners:
                 raise ValueError(f"unresolved local mesh owner {owner}")
             target = rule["target"]
+            if target["kind"] == "cad":
+                # The final OCC topology exists only after the Airbox fragment.
+                # Hold the semantic selection until then, including during Auto.
+                yield dict(base, kind="CadSelection", params=dict(
+                    GeometryName=owner, Shape=dict(target), SizeMin=rule["hmax"],
+                    SizeMax=default_hmax, Transition=rule["transition"],
+                ))
+                continue
             world = rule["frame"] == "world" and target["kind"] in SHAPES
             body, rot, pos = (owners[owner], np.eye(3), np.zeros(3)) if world else _frame(owners[owner])
             hits = list(_hits(target, body, owner, aliases, regions or ()))

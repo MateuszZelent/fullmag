@@ -419,6 +419,8 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             mesh_workflow={
                 "mesh_options": mesh_options,
                 "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
+                **({"geometry_material_ids": payload["geometry_material_ids"]}
+                   if payload.get("geometry_material_ids") else {}),
             },
             geometry_object_ids=dict(raw_object_ids) if isinstance(raw_object_ids, Mapping) else None,
             object_regions=_validated_object_regions(payload, geometries),

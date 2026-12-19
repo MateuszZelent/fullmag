@@ -603,6 +603,7 @@ struct ApiDocPart4;
         crate::router_v2::handlers::meshing::mesh::get_mesh_realized_size_fields,
         crate::router_v2::handlers::meshing::mesh::get_mesh_quality_gates,
         crate::router_v2::handlers::meshing::mesh::get_mesh_periodic_pairs,
+        crate::router_v2::handlers::meshing::cad_entities::get_cad_entities_binary,
         crate::router_v2::handlers::meshing::mesh::get_mesh_periodic_pairs_binary,
         crate::router_v2::handlers::meshing::mesh::get_mesh_shared_domain_manifest,
         crate::router_v2::handlers::meshing::mesh::get_mesh_shared_domain_topology,

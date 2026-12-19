@@ -1831,6 +1831,8 @@ fn realized_size_field_from_value(value: Value) -> Option<MeshRealizedSizeFieldR
         rule_id: object.remove("rule_id").and_then(string_from_value),
         rule_name: object.remove("rule_name").and_then(string_from_value),
         hit_id: object.remove("hit_id").and_then(string_from_value),
+        expected_hits: object.remove("expected_hits").and_then(|v| v.as_u64()),
+        excluded_hits: object.remove("excluded_hits").and_then(|v| v.as_u64()),
         pair_components: serde_json::from_value(object.remove("pair_components").unwrap_or(Value::Null)).ok()?,
         pair_component_basis: serde_json::from_value(object.remove("pair_component_basis").unwrap_or(Value::Null)).ok()?,
         measurement: serde_json::from_value(object.remove("measurement").unwrap_or(Value::Null)).ok()?,
@@ -2745,7 +2747,8 @@ pub async fn get_mesh_object_config(
         (status = 200, description = "Committed per-object mesh config", body = MeshObjectConfigResource),
         (status = 400, description = "Invalid per-object mesh config payload"),
         (status = 404, description = "No active workspace or object"),
-        (status = 409, description = "Object mesh policy changed since the draft revision"),
+        (status = 409, description = "Object mesh policy or CAD scene changed since the draft revision"),
+        (status = 422, description = "CAD selection is unavailable or ambiguous"),
     ),
     tag = "meshing"
 )]
@@ -2784,10 +2787,30 @@ pub async fn replace_mesh_object_config(
             .map_err(|error| ApiError::bad_request(format!("invalid object mesh policy: {error}")))?;
     }
 
+    let cad_rules = config.as_ref().into_iter()
+        .flat_map(|policy| &policy.size_fields)
+        .filter(|field| field.kind == "LocalRule" && field.params["enabled"] == true
+            && field.params["target"]["kind"] == "cad")
+        .map(|field| json!({"geometry": object_id, "params": field.params}))
+        .collect::<Vec<_>>();
+    if let Some(revision) = req.expected_scene_revision {
+        super::cad_entities::check_revision(revision, scene.revision)?;
+    } else if !cad_rules.is_empty() {
+        return Err(ApiError::bad_request(
+            "Active CAD rules require expected_scene_revision from the selected catalogue.",
+        ));
+    }
+    if !cad_rules.is_empty() {
+        super::cad_entities::inspect(&state, &request_context, &scene, Some(cad_rules)).await?;
+    }
+
     // Hydration above can acquire the transition guard. Pin the revision only
     // afterwards and keep the guard through commit and response publication.
     let transition = state.current_live_session_transition.lock().await;
     crate::validate_current_live_request_context(&state, &request_context).await?;
+    if let Some(revision) = req.expected_scene_revision {
+        super::cad_entities::check_live_revision(&state, revision).await?;
+    }
     if let Some(expected) = req.expected_revision {
         let current = state.current_live_state.read().await;
         let revision = current.as_ref().ok_or_else(crate::missing_current_live_workspace_error)?.mesh_revision;
@@ -6152,6 +6175,22 @@ mod tests {
             per_domain_quality: Default::default(),
             build_report: None,
         }
+    }
+
+    #[test]
+    fn cad_entities_report_preserves_hit_counts_owner_and_measurement() {
+        let field = realized_size_field_from_value(json!({
+            "kind":"LocalZone", "status":"applied", "rule_id":"sharp-body",
+            "owner_object_id":"body", "hit_id":"edge-24", "expected_hits":17, "excluded_hits":1,
+            "resolved_target":{"kind":"cad", "level":"edge", "entity_id":"edge-24",
+                "scope":"material", "hmin":1e-9, "growth":1.2, "effective_transition":4e-9},
+            "measurement":{"status":"measured", "basis":"cad_edge", "count":6, "p95_m":1.9e-9}
+        })).unwrap();
+        assert_eq!(field.expected_hits, Some(17));
+        assert_eq!(field.excluded_hits, Some(1));
+        assert_eq!(field.owner_object_id.as_deref(), Some("body"));
+        assert_eq!(field.resolved_target.unwrap()["entity_id"], "edge-24");
+        assert_eq!(field.measurement.unwrap().basis.as_deref(), Some("cad_edge"));
     }
 
     #[tokio::test]
