@@ -668,9 +668,10 @@ __global__ void gram_orthonormalize_kernel(
                 lambda_max = lam;
             }
         }
-        // Deflate nearly collinear Gram directions (singular value < 1e-4 * sigma_max)
-        // to bound any Poisson-constraint error amplification during block Krylov lift.
-        const double floor_val = fmax(1.0e-8 * lambda_max, 1.0e-280);
+        // Deflate nearly collinear Gram directions (singular value < ~3.16e-6 * sigma_max)
+        // to bound Poisson-constraint error amplification during block Krylov lift
+        // without pruning tightly clustered high-frequency spin-wave branches.
+        const double floor_val = fmax(1.0e-11 * lambda_max, 1.0e-280);
         int rank = 0;
         if (lambda_max > 0.0) {
             for (int j = 0; j < n; ++j) {
