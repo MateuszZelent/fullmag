@@ -30,7 +30,43 @@ try {
     await canvas.evaluate((element) => element.toDataURL()),
     initial,
   );
+  assert.equal(
+    await page.locator("#field-mode").innerText(),
+    "Gyrotropic mode",
+  );
+  for (const texture of ["Vortex", "Skyrmion"]) {
+    await page.getByRole("button", { name: texture, exact: true }).click();
+    const before = await page.evaluate(() => ({
+      rotation,
+      tilt,
+      phase,
+      field: document.querySelector("#field").toDataURL(),
+    }));
+    await page.getByRole("button", { name: "Play motion" }).click();
+    await page.waitForFunction(
+      (initialPhase) => phase > initialPhase + 0.1,
+      before.phase,
+    );
+    await page.getByRole("button", { name: "Pause motion" }).click();
+    const after = await page.evaluate(() => ({
+      rotation,
+      tilt,
+      field: document.querySelector("#field").toDataURL(),
+    }));
+    assert.equal(
+      after.rotation,
+      before.rotation,
+      "animation must not rotate the camera",
+    );
+    assert.equal(after.tilt, before.tilt, "animation must not tilt the camera");
+    assert.notEqual(
+      after.field,
+      before.field,
+      "the magnetization field must change",
+    );
+  }
   await page.getByRole("button", { name: "Spin wave" }).click();
+  assert.equal(await page.locator("#field-mode").innerText(), "Traveling wave");
   assert.equal(await page.locator("#field-title").innerText(), "Spin wave");
   const wave = await canvas.evaluate((element) => element.toDataURL());
   await canvas.focus();

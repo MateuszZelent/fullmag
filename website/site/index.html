@@ -25,6 +25,7 @@
     <link rel="icon" href="assets/logo.png" type="image/png" />
     <link rel="stylesheet" href="styles.css" />
     <title>FullMag — Computational micromagnetics</title>
+    <script defer src="field-model.js"></script>
     <script defer src="main.js"></script>
   </head>
   <body>
@@ -89,7 +90,7 @@
                 <span class="field-overline">Magnetization field</span
                 ><strong id="field-title">Skyrmion</strong>
               </div>
-              <span class="field-chip">Analytic illustration</span>
+              <span class="field-chip" id="field-mode">Gyrotropic mode</span>
             </div>
             <canvas
               id="field"
@@ -102,7 +103,7 @@
                 ><i></i><span>−1</span><span class="legend-spacer"></span
                 ><span>+1</span>
               </div>
-              <span class="field-hint">Drag or use arrow keys to orbit</span>
+              <span class="field-hint">Drag or use arrow keys to view</span>
             </div>
           </div>
           <div class="field-controls" aria-label="Magnetic texture controls">
@@ -125,8 +126,8 @@
             </button>
           </div>
           <figcaption>
-            Explore idealized unit-vector fields, with documented FullMag
-            results below.
+            Analytical mode shapes in normalized coordinates. Playback time is
+            schematic.
           </figcaption>
           <noscript
             ><p>Enable JavaScript to explore magnetic textures.</p></noscript
