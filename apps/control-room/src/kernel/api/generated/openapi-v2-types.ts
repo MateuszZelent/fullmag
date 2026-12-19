@@ -123,6 +123,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_runs_run_id_hysteresis_stage_id_supervisor_log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
         parameters: {
             query?: never;
@@ -2493,6 +2509,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_hysteresis_stage_id_steps_point_id_settle_trace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-comparison-variant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_current_analysis_hysteresis_stage_id_supervisor_comparison_variant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_hysteresis_stage_id_supervisor_log"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7528,6 +7576,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_hysteresis_stage_id_steps_point_id_settle_trace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/hysteresis/{stage_id}/supervisor-comparison-variant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_session_id_analysis_hysteresis_stage_id_supervisor_comparison_variant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/hysteresis/{stage_id}/supervisor-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_hysteresis_stage_id_supervisor_log"];
         put?: never;
         post?: never;
         delete?: never;
@@ -17727,6 +17807,141 @@ export interface components {
             snapshot_count?: number | null;
             status: string;
             warnings: string[];
+        };
+        HysteresisSupervisorComparisonVariantRequest: {
+            bias_field_mT?: number[] | null;
+            grains_preset?: unknown;
+            label?: string | null;
+            nucleation_spot?: unknown;
+            recommended_tool: string;
+        };
+        HysteresisSupervisorComparisonVariantResponse: {
+            baseline_mutated: boolean;
+            folder_path: string;
+            label: string;
+            message: string;
+            recommended_tool: string;
+            schema_version: string;
+            stage_id: string;
+            status: string;
+            variant_run_id: string;
+        };
+        HysteresisSupervisorEventMetricsSchema: {
+            /** Format: double */
+            angle_deg?: number | null;
+            /** Format: double */
+            delta_e_ani_j?: number | null;
+            /** Format: double */
+            delta_e_demag_j?: number | null;
+            /** Format: double */
+            delta_e_dmi_j?: number | null;
+            /** Format: double */
+            delta_e_ex_j?: number | null;
+            /** Format: double */
+            delta_e_struct_rel?: number | null;
+            /** Format: double */
+            delta_e_tot_j?: number | null;
+            /** Format: double */
+            delta_e_zeeman_j?: number | null;
+            /** Format: double */
+            dm?: number | null;
+            /** Format: double */
+            e_ani_j?: number | null;
+            /** Format: double */
+            e_base_j?: number | null;
+            /** Format: double */
+            e_demag_j?: number | null;
+            /** Format: double */
+            e_dmi_j?: number | null;
+            /** Format: double */
+            e_ex_j?: number | null;
+            /** Format: double */
+            e_probe_j?: number | null;
+            /** Format: double */
+            e_tot_j?: number | null;
+            /** Format: double */
+            e_zeeman_j?: number | null;
+            /** Format: double */
+            max_torque?: number | null;
+        };
+        HysteresisSupervisorEventSchema: {
+            action: string;
+            advisory_payload?: unknown;
+            branch_id?: string | null;
+            detector: string;
+            /** Format: double */
+            field_mT: number;
+            message?: string;
+            metrics?: components["schemas"]["HysteresisSupervisorEventMetricsSchema"];
+            /** Format: int32 */
+            minor_loop_index?: number | null;
+            outcome: string;
+            schema_version?: string;
+            /** Format: int64 */
+            seq: number;
+            /** Format: double */
+            step_mT_after?: number | null;
+            /** Format: double */
+            step_mT_before?: number | null;
+            /** Format: int64 */
+            timestamp_ms: number;
+            /** Format: int32 */
+            variant_index?: number | null;
+        };
+        HysteresisSupervisorLogResource: {
+            events: components["schemas"]["HysteresisSupervisorEventSchema"][];
+            live: boolean;
+            /** Format: int64 */
+            revision: number;
+            schema_version: string;
+            stage_id: string;
+            /** Format: int32 */
+            stage_index: number;
+            summary?: null | components["schemas"]["HysteresisSupervisorSummarySchema"];
+        };
+        HysteresisSupervisorSummarySchema: {
+            /** Format: int64 */
+            accepted_points?: number;
+            /** Format: int64 */
+            advisories?: number;
+            /** Format: int64 */
+            budget_caps_hit?: number;
+            energy_lyapunov_disabled_reason?: string | null;
+            energy_lyapunov_enabled?: boolean;
+            /** Format: int64 */
+            estimated_points_saved?: number;
+            live_sidecar_path?: string | null;
+            log_path?: string | null;
+            /** Format: int64 */
+            minima_certified?: number;
+            mode: string;
+            preflight_realism_applied?: string[];
+            preflight_symmetry_risk?: boolean;
+            regime: string;
+            /** Format: int64 */
+            rejected_candidates?: number;
+            /** Format: int32 */
+            restarts?: number;
+            /** Format: int32 */
+            ring_buffer_slot_count?: number;
+            /** Format: int64 */
+            rollbacks?: number;
+            /** Format: int64 */
+            saddle_escapes?: number;
+            /** Format: int64 */
+            saddle_probes?: number;
+            schema_version?: string;
+            /** Format: int64 */
+            solver_escalations?: number;
+            /** Format: int64 */
+            step_grows?: number;
+            /** Format: int64 */
+            step_shrinks?: number;
+            summary_path?: string | null;
+            thermal_kick_qualified?: boolean;
+            thermal_kick_unavailable_reason?: string | null;
+            /** Format: int64 */
+            thermal_kicks?: number;
         };
         HysteresisSwitchingFieldCandidateSchema: {
             branch_id?: string | null;
@@ -29133,6 +29348,45 @@ export interface operations {
             };
         };
     };
+    analysis_get_analysis_runs_run_id_hysteresis_stage_id_supervisor_log: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessionless hysteresis supervisor decision log and summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HysteresisSupervisorLogResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     analysis_post_analysis_runs_run_id_recover_modal_publication: {
         parameters: {
             query?: never;
@@ -37967,6 +38221,105 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_post_sessions_current_analysis_hysteresis_stage_id_supervisor_comparison_variant: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Hysteresis stage index or stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HysteresisSupervisorComparisonVariantRequest"];
+            };
+        };
+        responses: {
+            /** @description Launched isolated comparison variant run without mutating baseline */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HysteresisSupervisorComparisonVariantResponse"];
+                };
+            };
+            /** @description Invalid comparison variant request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active workspace or hysteresis stage not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_hysteresis_stage_id_supervisor_log: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Hysteresis stage index or stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revisioned hysteresis supervisor decision log and summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HysteresisSupervisorLogResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Hysteresis stage not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -58938,6 +59291,109 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_post_sessions_session_id_analysis_hysteresis_stage_id_supervisor_comparison_variant: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Hysteresis stage index or stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HysteresisSupervisorComparisonVariantRequest"];
+            };
+        };
+        responses: {
+            /** @description Launched isolated comparison variant run without mutating baseline */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HysteresisSupervisorComparisonVariantResponse"];
+                };
+            };
+            /** @description Invalid comparison variant request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active workspace or hysteresis stage not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_hysteresis_stage_id_supervisor_log: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Hysteresis stage index or stage identifier */
+                stage_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revisioned hysteresis supervisor decision log and summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HysteresisSupervisorLogResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Hysteresis stage not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

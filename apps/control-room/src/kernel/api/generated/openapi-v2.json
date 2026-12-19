@@ -22520,6 +22520,476 @@
         ],
         "type": "object"
       },
+      "HysteresisSupervisorComparisonVariantRequest": {
+        "properties": {
+          "bias_field_mT": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "grains_preset": {},
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nucleation_spot": {},
+          "recommended_tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "recommended_tool"
+        ],
+        "type": "object"
+      },
+      "HysteresisSupervisorComparisonVariantResponse": {
+        "properties": {
+          "baseline_mutated": {
+            "type": "boolean"
+          },
+          "folder_path": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "recommended_tool": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "variant_run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "variant_run_id",
+          "stage_id",
+          "label",
+          "recommended_tool",
+          "folder_path",
+          "status",
+          "baseline_mutated",
+          "message"
+        ],
+        "type": "object"
+      },
+      "HysteresisSupervisorEventMetricsSchema": {
+        "properties": {
+          "angle_deg": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_ani_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_demag_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_dmi_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_ex_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_struct_rel": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_tot_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "delta_e_zeeman_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dm": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_ani_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_base_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_demag_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_dmi_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_ex_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_probe_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_tot_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "e_zeeman_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_torque": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "HysteresisSupervisorEventSchema": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "advisory_payload": {},
+          "branch_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detector": {
+            "type": "string"
+          },
+          "field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "message": {
+            "type": "string"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/HysteresisSupervisorEventMetricsSchema"
+          },
+          "minor_loop_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_mT_after": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "step_mT_before": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "timestamp_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "variant_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "seq",
+          "timestamp_ms",
+          "field_mT",
+          "detector",
+          "action",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "HysteresisSupervisorLogResource": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/HysteresisSupervisorEventSchema"
+            },
+            "type": "array"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "stage_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HysteresisSupervisorSummarySchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "stage_id",
+          "stage_index",
+          "live",
+          "events"
+        ],
+        "type": "object"
+      },
+      "HysteresisSupervisorSummarySchema": {
+        "properties": {
+          "accepted_points": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "advisories": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "budget_caps_hit": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "energy_lyapunov_disabled_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "energy_lyapunov_enabled": {
+            "type": "boolean"
+          },
+          "estimated_points_saved": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "live_sidecar_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minima_certified": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "preflight_realism_applied": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "preflight_symmetry_risk": {
+            "type": "boolean"
+          },
+          "regime": {
+            "type": "string"
+          },
+          "rejected_candidates": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restarts": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ring_buffer_slot_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rollbacks": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saddle_escapes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saddle_probes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "solver_escalations": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_grows": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_shrinks": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thermal_kick_qualified": {
+            "type": "boolean"
+          },
+          "thermal_kick_unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thermal_kicks": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "regime"
+        ],
+        "type": "object"
+      },
       "HysteresisSwitchingFieldCandidateSchema": {
         "properties": {
           "branch_id": {
@@ -65564,6 +66034,81 @@
         ]
       }
     },
+    "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_hysteresis_stage_id_supervisor_log",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HysteresisSupervisorLogResource"
+                }
+              }
+            },
+            "description": "Sessionless hysteresis supervisor decision log and summary"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
       "post": {
         "operationId": "analysis_post_analysis_runs_run_id_recover_modal_publication",
@@ -80007,6 +80552,131 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-comparison-variant": {
+      "post": {
+        "operationId": "analysis_post_sessions_current_analysis_hysteresis_stage_id_supervisor_comparison_variant",
+        "parameters": [
+          {
+            "description": "Hysteresis stage index or stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HysteresisSupervisorComparisonVariantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HysteresisSupervisorComparisonVariantResponse"
+                }
+              }
+            },
+            "description": "Launched isolated comparison variant run without mutating baseline"
+          },
+          "400": {
+            "description": "Invalid comparison variant request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace or hysteresis stage not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_hysteresis_stage_id_supervisor_log",
+        "parameters": [
+          {
+            "description": "Hysteresis stage index or stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HysteresisSupervisorLogResource"
+                }
+              }
+            },
+            "description": "Revisioned hysteresis supervisor decision log and summary"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Hysteresis stage not found"
           }
         },
         "tags": [
@@ -111653,6 +112323,149 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/hysteresis/{stage_id}/supervisor-comparison-variant": {
+      "post": {
+        "operationId": "analysis_post_sessions_session_id_analysis_hysteresis_stage_id_supervisor_comparison_variant",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Hysteresis stage index or stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HysteresisSupervisorComparisonVariantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HysteresisSupervisorComparisonVariantResponse"
+                }
+              }
+            },
+            "description": "Launched isolated comparison variant run without mutating baseline"
+          },
+          "400": {
+            "description": "Invalid comparison variant request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace or hysteresis stage not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/hysteresis/{stage_id}/supervisor-log": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_hysteresis_stage_id_supervisor_log",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Hysteresis stage index or stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HysteresisSupervisorLogResource"
+                }
+              }
+            },
+            "description": "Revisioned hysteresis supervisor decision log and summary"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Hysteresis stage not found"
           }
         },
         "tags": [

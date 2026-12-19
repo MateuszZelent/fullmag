@@ -305,7 +305,10 @@ export function applyStudyExecutionDraftToGlobal(
             ...base,
             requestedBackend: preservedBackend,
             requestedDevice: draft.requestedDevice,
-            gpuSelection: draft.gpuSelection,
+            gpuSelection:
+              draft.requestedDevice.trim().toLowerCase() === "cpu"
+                ? undefined
+                : draft.gpuSelection,
           requestedPrecision: draft.precision,
           requestedMode: draft.qualificationMode,
           exchangeEnabled: draft.exchangeEnabled,

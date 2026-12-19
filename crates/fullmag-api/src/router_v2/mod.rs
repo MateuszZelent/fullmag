@@ -523,6 +523,10 @@ fn build_sessionless_analysis_routes() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_hysteresis_point_by_id),
         )
         .route(
+            "/v2/analysis/runs/:run_id/hysteresis/:stage_id/supervisor-log",
+            get(handlers::analysis::get_sessionless_hysteresis_supervisor_log),
+        )
+        .route(
             "/v2/analysis/persistence/sidecar",
             get(handlers::analysis::get_analysis_sidecar)
                 .put(handlers::analysis::put_analysis_sidecar),
@@ -1841,6 +1845,14 @@ fn build_session_analysis_result_routes() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/hysteresis/:stage_id/steps/:point_id/settle-trace",
             get(handlers::analysis::get_settle_trace),
+        )
+        .route(
+            "/v2/sessions/current/analysis/hysteresis/:stage_id/supervisor-log",
+            get(handlers::analysis::get_supervisor_log),
+        )
+        .route(
+            "/v2/sessions/current/analysis/hysteresis/:stage_id/supervisor-comparison-variant",
+            post(handlers::analysis::launch_supervisor_comparison_variant),
         )
 }
 

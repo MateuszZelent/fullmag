@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
 import {
   Check,
   Code2,
@@ -11,8 +11,12 @@ import {
   GitCompare,
   Layers,
   Magnet,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
+
+import { KernelContext } from "@/kernel/KernelContext";
+import { HysteresisSupervisorInspector } from "@/modules/inspector/panels/stages/hysteresis/HysteresisSupervisorInspector";
 
 import {
   useAnalysisContextSelector,
@@ -65,6 +69,7 @@ const MARKER_TOGGLES: readonly {
   { key: "switching", label: "Switching candidates" },
   { key: "reversals", label: "Reversal fields" },
   { key: "adaptive", label: "Adaptive refinement" },
+  { key: "supervisor", label: "Supervisor events" },
 ];
 
 function useHysteresisViewSettings(viewStore: HysteresisViewStore) {
@@ -648,12 +653,68 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
   );
 }
 
+function SupervisorToolPanel(_props: AnalyzeModulePanelProps) {
+  const kernel = useContext(KernelContext);
+  const analysisContext = useAnalysisContextStore();
+  const viewStore = useActiveHysteresisViewStore();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const settings = useHysteresisViewSettings(viewStore);
+  const stageData = useHysteresisStageData(viewStore);
+
+  const handleSelectFieldMt = useCallback(
+    (fieldMt: number) => {
+      if (!stageData || !activeSource || stageData.points.length === 0) return;
+      let nearest = stageData.points[0]!;
+      let bestDist = Math.abs(nearest.field_value_mT - fieldMt);
+      for (const pt of stageData.points) {
+        const dist = Math.abs(pt.field_value_mT - fieldMt);
+        if (dist < bestDist) {
+          bestDist = dist;
+          nearest = pt;
+        }
+      }
+      selectHysteresisPointIntoContext({
+        point: nearest,
+        source: activeSource,
+        stageId: stageData.stageId,
+        settings,
+        revision: stageData.revision,
+        store: analysisContext,
+        viewStore,
+      });
+    },
+    [activeSource, analysisContext, settings, stageData, viewStore],
+  );
+
+  return (
+    <section
+      aria-label="Hysteresis supervisor log"
+      className="grid min-w-0 content-start gap-3 overflow-y-auto overscroll-contain p-3 [scrollbar-gutter:stable]"
+    >
+      <HysteresisSupervisorInspector
+        analysisContext={analysisContext}
+        kernel={kernel}
+        stageId={stageData?.stageId ?? "hysteresis"}
+        supervisorLog={stageData?.supervisorLog ?? null}
+        useLiveResource={false}
+        onSelectFieldMt={handleSelectFieldMt}
+      />
+    </section>
+  );
+}
+
 export const HYSTERESIS_RIGHT_TOOL_PANELS: readonly AnalyzeRightToolPanelDescriptor[] = [
   {
     id: "loop-branches",
     label: "Loop & Branches",
     icon: Magnet,
     Component: LoopAndBranchesToolPanel,
+  },
+  {
+    id: "supervisor",
+    label: "Supervisor",
+    icon: ShieldCheck,
+    Component: SupervisorToolPanel,
   },
   {
     id: "field-state",

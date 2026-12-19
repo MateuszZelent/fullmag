@@ -35,6 +35,7 @@ import {
   ANALYSIS_HYSTERESIS_REVERSAL_FIELDS_PATH,
   ANALYSIS_HYSTERESIS_STAGE_SETTLE_TRACE_PATH,
   ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
+  ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   DATA_FIELD_META_PATH,
   DATA_ARTIFACTS_PATH,
@@ -146,6 +147,7 @@ import type {
   HysteresisSettlePipelineSchema,
   HysteresisSettleTraceEntrySchema,
   HysteresisSettleTraceResource,
+  HysteresisSupervisorLogResource,
   HysteresisStagePlanSchema,
   HysteresisStageSaturationSchema,
   TopologicalChargeQuery,
@@ -2415,6 +2417,33 @@ export function useHysteresisReversalFieldsResource(
     enabled: enabled && Boolean(stageId),
     load,
     resolveRevision: (data) => data?.revision ?? null,
+    resourceKey,
+  });
+}
+
+export function useHysteresisSupervisorLogResource(
+  stageId: string | null | undefined,
+  { enabled = true }: RuntimeResourceOptions = {},
+) {
+  const { api } = useKernel();
+  const resourceKey = stageId
+    ? ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH.replace("{stage_id}", stageId)
+    : `${ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH}:none`;
+
+  const load = useCallback(
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      stageId
+        ? api.analysis.hysteresis
+            .supervisorLog(stageId, { sessionScopeKey, signal })
+            .catch(ignoreMissingResource<HysteresisSupervisorLogResource>)
+        : Promise.resolve(null),
+    [api, stageId],
+  );
+
+  return useSessionScopedResource<HysteresisSupervisorLogResource | null>({
+    enabled: enabled && Boolean(stageId),
+    load,
+    resolveRevision: (data) => data?.revision ?? data?.events.length ?? null,
     resourceKey,
   });
 }

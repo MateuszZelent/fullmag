@@ -14,6 +14,9 @@ use crate::schemas::hysteresis::{
     HysteresisPointSchema, HysteresisPointsResource, HysteresisReversalFieldsResource,
     HysteresisSaturationResource, HysteresisSaturationResultSchema,
     HysteresisSettleTraceEntrySchema, HysteresisSettleTraceResource,
+    HysteresisSupervisorComparisonVariantRequest, HysteresisSupervisorComparisonVariantResponse,
+    HysteresisSupervisorEventSchema, HysteresisSupervisorLogResource,
+    HysteresisSupervisorSummarySchema,
 };
 use axum::extract::{Path, State};
 use axum::Json;
@@ -80,6 +83,11 @@ async fn resolve_stage_artifact_path(
                             return Ok(path);
                         }
                     }
+                    if let Some(path) =
+                        resolve_stage_artifact_path_in_dir(&artifact_dir, stage_id, filename)?
+                    {
+                        return Ok(path);
+                    }
                     return Err(ApiError::not_found(format!(
                         "stage artifact '{}' not found for stage {}",
                         filename, stage_id
@@ -103,6 +111,10 @@ async fn resolve_stage_artifact_path(
     let direct = artifact_dir.join(filename);
     if direct.exists() {
         Ok(direct)
+    } else if let Some(path) =
+        resolve_stage_artifact_path_in_dir(&artifact_dir, stage_id, filename)?
+    {
+        Ok(path)
     } else {
         Err(ApiError::not_found(format!(
             "stage artifact '{}' not found for stage {}",
@@ -607,7 +619,9 @@ fn stage_identifier_matches(
     stage_id: &str,
 ) -> bool {
     let record_stage_id = record.stage_id.as_deref().unwrap_or("");
+    let authored_stage_id = record.authored_stage_id.as_deref().unwrap_or("");
     record_stage_id == stage_id
+        || (!authored_stage_id.is_empty() && authored_stage_id == stage_id)
         || format!("stage_{}", idx) == stage_id
         || format!("stage-{idx:03}") == stage_id
         || idx.to_string() == stage_id
@@ -1781,46 +1795,126 @@ fn validate_stage_id_segment(stage_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn explicit_stage_index_from_id(stage_id: &str) -> Option<u32> {
+    if let Ok(idx) = stage_id.parse::<u32>() {
+        return Some(idx);
+    }
+    if let Some(rest) = stage_id
+        .strip_prefix("stage_")
+        .or_else(|| stage_id.strip_prefix("stage-"))
+    {
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(idx) = digits.parse::<u32>() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn artifact_search_roots(artifact_dir: &FsPath) -> Vec<PathBuf> {
+    let mut roots = vec![artifact_dir.to_path_buf()];
+    if artifact_dir.file_name().and_then(|name| name.to_str()) == Some("artifacts") {
+        if let Some(parent) = artifact_dir.parent() {
+            if parent != artifact_dir {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    roots
+}
+
+fn stage_dir_matches_explicit_index(dir_name: &str, idx: u32) -> bool {
+    let prefixes = [
+        format!("stage_{idx:02}_"),
+        format!("stage_{idx:04}_"),
+        format!("stage_{idx}_"),
+        format!("stage-{idx:03}"),
+    ];
+    dir_name == format!("stage_{idx:02}")
+        || dir_name == format!("stage_{idx:04}")
+        || dir_name == format!("stage_{idx}")
+        || dir_name == format!("stage-{idx:03}")
+        || prefixes.iter().any(|prefix| dir_name.starts_with(prefix))
+}
+
 pub(crate) fn resolve_stage_artifact_path_in_dir(
     artifact_dir: &FsPath,
     stage_id: &str,
     filename: &str,
 ) -> Result<Option<PathBuf>, ApiError> {
     validate_stage_id_segment(stage_id)?;
-    let mut candidates = vec![
-        artifact_dir.join("stages").join(stage_id).join(filename),
-        artifact_dir.join("hysteresis").join(stage_id).join(filename),
-        artifact_dir.join(stage_id).join(filename),
-        artifact_dir.join(filename),
-    ];
+    let roots = artifact_search_roots(artifact_dir);
+    let mut direct_candidates = Vec::new();
+    for root in &roots {
+        direct_candidates.push(root.join("stages").join(stage_id).join(filename));
+        direct_candidates.push(root.join("hysteresis").join(stage_id).join(filename));
+        direct_candidates.push(root.join(stage_id).join(filename));
+        direct_candidates.push(root.join(filename));
+    }
+    for candidate in direct_candidates {
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
 
-    // Support sole nested stage directory fallback for generic default stage ids.
-    if matches!(
-        stage_id,
-        "0" | "stage_0" | "stage-000" | "stage:hysteresis" | "default" | "hysteresis"
-    ) {
+    // Collect nested stage directories (including sibling `<run_root>/stages/stage_XX_*`
+    // when `artifact_dir` points at `<run_root>/artifacts`).
+    let mut nested_matches: Vec<(String, PathBuf)> = Vec::new();
+    for root in &roots {
         for container in ["stages", "hysteresis"] {
-            let parent = artifact_dir.join(container);
-            if let Ok(entries) = std::fs::read_dir(&parent) {
-                let mut matches = Vec::new();
-                for entry in entries.flatten() {
-                    let candidate = entry.path().join(filename);
-                    if candidate.is_file() {
-                        matches.push(candidate);
+            let parent = root.join(container);
+            let Ok(entries) = std::fs::read_dir(&parent) else {
+                continue;
+            };
+            let mut dir_entries: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            dir_entries.sort();
+            for dir_path in dir_entries {
+                let candidate = dir_path.join(filename);
+                if candidate.is_file() {
+                    if let Some(dir_name) = dir_path.file_name().and_then(|n| n.to_str()) {
+                        nested_matches.push((dir_name.to_owned(), candidate));
                     }
-                }
-                if matches.len() == 1 {
-                    candidates.push(matches.remove(0));
                 }
             }
         }
     }
 
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Ok(Some(candidate));
+    // 1. Exact or suffix match on stage directory leaf (e.g. `stage_01_hysteresis-1`).
+    let suffix_under = format!("_{stage_id}");
+    let suffix_dash = format!("-{stage_id}");
+    if let Some((_, path)) = nested_matches.iter().find(|(name, _)| {
+        name == stage_id || name.ends_with(&suffix_under) || name.ends_with(&suffix_dash)
+    }) {
+        return Ok(Some(path.clone()));
+    }
+
+    // 2. Explicit numeric stage index match (e.g. `stage_1` / `1` -> `stage_01_flat_hysteresis`).
+    if let Some(idx) = explicit_stage_index_from_id(stage_id) {
+        if let Some((_, path)) = nested_matches
+            .iter()
+            .find(|(name, _)| stage_dir_matches_explicit_index(name, idx))
+        {
+            return Ok(Some(path.clone()));
         }
     }
+
+    // 3. Support sole nested stage directory fallback for generic or hysteresis stage ids.
+    let allow_sole_fallback = matches!(
+        stage_id,
+        "0" | "stage_0" | "stage-000" | "stage:hysteresis" | "default" | "hysteresis"
+    ) || stage_id.starts_with("hysteresis-")
+        || stage_id.starts_with("hysteresis_")
+        || stage_id.starts_with("hyst_");
+    if allow_sole_fallback && nested_matches.len() == 1 {
+        return Ok(Some(nested_matches.remove(0).1));
+    }
+
     Ok(None)
 }
 
@@ -2113,6 +2207,606 @@ pub async fn get_settle_trace(
     Ok(Json(point_trace))
 }
 
+const HYSTERESIS_SUPERVISOR_LOG_SCHEMA_VERSION: &str = "fullmag.hysteresis_supervisor_log.v1";
+const HYSTERESIS_SUPERVISOR_SUMMARY_SCHEMA_VERSION: &str =
+    "fullmag.hysteresis_supervisor_summary.v1";
+const HYSTERESIS_SUPERVISOR_VARIANT_SCHEMA_VERSION: &str =
+    "fullmag.hysteresis_supervisor_comparison_variant.v1";
+
+#[derive(Debug, serde::Deserialize)]
+struct PersistedSupervisorLogWrapper {
+    #[allow(dead_code)]
+    #[serde(default)]
+    schema_version: Option<String>,
+    #[serde(default)]
+    events: Vec<HysteresisSupervisorEventSchema>,
+}
+
+fn parse_supervisor_log_json(raw: &str) -> Result<Vec<HysteresisSupervisorEventSchema>, ApiError> {
+    if let Ok(wrapped) = serde_json::from_str::<PersistedSupervisorLogWrapper>(raw) {
+        return Ok(wrapped.events);
+    }
+    serde_json::from_str::<Vec<HysteresisSupervisorEventSchema>>(raw).map_err(|error| {
+        ApiError::unprocessable(format!(
+            "failed to parse hysteresis_supervisor_log.json: {error}"
+        ))
+    })
+}
+
+fn parse_supervisor_live_jsonl(raw: &str) -> Vec<HysteresisSupervisorEventSchema> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            serde_json::from_str::<HysteresisSupervisorEventSchema>(trimmed).ok()
+        })
+        .collect()
+}
+
+fn synthesize_live_supervisor_summary(
+    events: &[HysteresisSupervisorEventSchema],
+) -> Option<HysteresisSupervisorSummarySchema> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut summary = HysteresisSupervisorSummarySchema {
+        schema_version: HYSTERESIS_SUPERVISOR_SUMMARY_SCHEMA_VERSION.to_owned(),
+        mode: "live".to_owned(),
+        regime: "deterministic_zero_k".to_owned(),
+        energy_lyapunov_enabled: true,
+        energy_lyapunov_disabled_reason: None,
+        thermal_kick_qualified: false,
+        thermal_kick_unavailable_reason: None,
+        preflight_symmetry_risk: false,
+        preflight_realism_applied: Vec::new(),
+        rollbacks: 0,
+        step_shrinks: 0,
+        step_grows: 0,
+        solver_escalations: 0,
+        saddle_probes: 0,
+        saddle_escapes: 0,
+        minima_certified: 0,
+        thermal_kicks: 0,
+        advisories: 0,
+        estimated_points_saved: 0,
+        restarts: 0,
+        accepted_points: 0,
+        rejected_candidates: 0,
+        budget_caps_hit: 0,
+        ring_buffer_slot_count: 0,
+        log_path: None,
+        summary_path: None,
+        live_sidecar_path: Some("hysteresis_supervisor_live.jsonl".to_owned()),
+    };
+    for event in events {
+        if event.detector == "isothermal" {
+            summary.regime = "finite_temperature_isothermal".to_owned();
+            summary.energy_lyapunov_enabled = false;
+        }
+        if event.detector == "preflight" && event.outcome == "advisory" {
+            summary.preflight_symmetry_risk = true;
+        }
+        match event.action.as_str() {
+            "rollback_and_shrink" => {
+                summary.rollbacks += 1;
+                summary.step_shrinks += 1;
+            }
+            "accelerate_step" => {
+                summary.step_grows += 1;
+            }
+            "escalate_solver" => {
+                summary.solver_escalations += 1;
+            }
+            "perturbation_probe" => {
+                summary.saddle_probes += 1;
+            }
+            "thermal_kick_quench" => {
+                summary.thermal_kicks += 1;
+                summary.thermal_kick_qualified = true;
+            }
+            "advise" => {
+                summary.advisories += 1;
+            }
+            "restart_with_realism" => {
+                summary.restarts += 1;
+            }
+            "budget_cap" => {
+                summary.budget_caps_hit += 1;
+            }
+            _ => {}
+        }
+        match event.outcome.as_str() {
+            "accepted" => summary.accepted_points += 1,
+            "rejected" => summary.rejected_candidates += 1,
+            "saddle_escaped" => summary.saddle_escapes += 1,
+            "minimum_certified" => summary.minima_certified += 1,
+            "advisory" if event.action != "advise" => summary.advisories += 1,
+            _ => {}
+        }
+    }
+    Some(summary)
+}
+
+pub(crate) fn read_hysteresis_supervisor_log_in_dir(
+    artifact_dir: &FsPath,
+    stage_id: &str,
+) -> Result<
+    (
+        Option<HysteresisSupervisorSummarySchema>,
+        Vec<HysteresisSupervisorEventSchema>,
+        bool,
+    ),
+    ApiError,
+> {
+    let persisted_log = resolve_stage_artifact_path_in_dir(
+        artifact_dir,
+        stage_id,
+        "hysteresis_supervisor_log.json",
+    )?;
+    let persisted_summary = resolve_stage_artifact_path_in_dir(
+        artifact_dir,
+        stage_id,
+        "hysteresis_supervisor_summary.json",
+    )?;
+    let live_sidecar = resolve_stage_artifact_path_in_dir(
+        artifact_dir,
+        stage_id,
+        "hysteresis_supervisor_live.jsonl",
+    )?;
+
+    let summary = match persisted_summary {
+        Some(path) => {
+            let content = std::fs::read_to_string(&path).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to read hysteresis supervisor summary '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            Some(
+                serde_json::from_str::<HysteresisSupervisorSummarySchema>(&content).map_err(
+                    |error| {
+                        ApiError::unprocessable(format!(
+                            "failed to parse hysteresis_supervisor_summary.json: {error}"
+                        ))
+                    },
+                )?,
+            )
+        }
+        None => None,
+    };
+
+    let persisted_events = match persisted_log {
+        Some(path) => {
+            let content = std::fs::read_to_string(&path).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to read hysteresis supervisor log '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            Some(parse_supervisor_log_json(&content)?)
+        }
+        None => None,
+    };
+
+    let live_events = match live_sidecar {
+        Some(path) => std::fs::read_to_string(&path)
+            .ok()
+            .map(|content| parse_supervisor_live_jsonl(&content)),
+        None => None,
+    };
+
+    match (persisted_events, live_events) {
+        (Some(persisted), Some(live)) if persisted.len() >= live.len() => {
+            Ok((summary.or_else(|| synthesize_live_supervisor_summary(&persisted)), persisted, false))
+        }
+        (_, Some(live)) => {
+            let synth = summary.or_else(|| synthesize_live_supervisor_summary(&live));
+            Ok((synth, live, true))
+        }
+        (Some(persisted), None) => {
+            Ok((summary.or_else(|| synthesize_live_supervisor_summary(&persisted)), persisted, false))
+        }
+        (None, None) => Ok((summary, Vec::new(), false)),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log",
+    params(
+        ("stage_id" = String, Path, description = "Hysteresis stage index or stage identifier"),
+    ),
+    responses(
+        (status = 200, description = "Revisioned hysteresis supervisor decision log and summary", body = HysteresisSupervisorLogResource),
+        (status = 404, description = "Hysteresis stage not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_supervisor_log(
+    State(state): State<Arc<AppState>>,
+    Path(stage_id): Path<String>,
+) -> Result<Json<HysteresisSupervisorLogResource>, ApiError> {
+    let request_context = crate::capture_current_live_request_context(&state).await?;
+    let stage = resolve_hysteresis_resource_stage_metadata(&state, &stage_id).await?;
+    let stage_active = {
+        let guard = state.current_live_state.read().await;
+        guard
+            .as_ref()
+            .and_then(|snapshot| snapshot.stage_execution.as_ref())
+            .is_some_and(|exec| {
+                exec.stages.iter().enumerate().any(|(idx, record)| {
+                    stage_identifier_matches(record, idx, &stage_id)
+                        && record.status == StageLifecycleState::Running
+                })
+            })
+    };
+    let artifact_dir = require_current_live_artifact_dir(&state).await.ok();
+    let (summary, events, sidecar_live) = match artifact_dir {
+        Some(dir) => read_hysteresis_supervisor_log_in_dir(&dir, &stage_id)?,
+        None => (None, Vec::new(), false),
+    };
+    let event_revision = events
+        .last()
+        .map(|ev| ev.seq.saturating_add(1))
+        .unwrap_or(0);
+    let resource = HysteresisSupervisorLogResource {
+        schema_version: HYSTERESIS_SUPERVISOR_LOG_SCHEMA_VERSION.to_owned(),
+        revision: stage.revision.max(event_revision),
+        stage_id: stage.stage_id,
+        stage_index: stage.stage_index,
+        live: stage_active || sidecar_live,
+        summary,
+        events,
+    };
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    Ok(Json(resource))
+}
+
+fn default_comparison_grains_preset() -> Value {
+    serde_json::json!({
+        "grain_size_m": 25e-9,
+        "seed": 1337,
+        "ms_std_rel": 0.03,
+        "ku1_std_rel": 0.05,
+        "axis_distribution": "cone",
+        "cone_angle_rad": 0.05,
+        "gb_exchange_scale": 1.0,
+    })
+}
+
+fn default_comparison_nucleation_spot() -> Value {
+    serde_json::json!({
+        "position_frac": [0.25, 0.25, 0.5],
+        "radius_m": 20e-9,
+        "parameter": "auto",
+        "scale": 0.85,
+    })
+}
+
+fn apply_comparison_variant_to_stage_object(
+    stage_obj: &mut serde_json::Map<String, Value>,
+    req: &HysteresisSupervisorComparisonVariantRequest,
+) -> Result<(), ApiError> {
+    let mut supervisor = stage_obj
+        .get("supervisor")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut map = serde_json::Map::new();
+            map.insert("mode".to_owned(), Value::String("auto".to_owned()));
+            map
+        });
+    match req.recommended_tool.as_str() {
+        "voronoi_grains" => {
+            supervisor.insert("mode".to_owned(), Value::String("custom".to_owned()));
+            supervisor.insert(
+                "grains_policy".to_owned(),
+                Value::String("preflight_auto".to_owned()),
+            );
+            supervisor.insert(
+                "grains_preset".to_owned(),
+                req.grains_preset
+                    .clone()
+                    .unwrap_or_else(default_comparison_grains_preset),
+            );
+        }
+        "nucleation_spot" => {
+            supervisor.insert("mode".to_owned(), Value::String("custom".to_owned()));
+            supervisor.insert(
+                "nucleation_spot_policy".to_owned(),
+                Value::String("preflight_auto".to_owned()),
+            );
+            supervisor.insert(
+                "nucleation_spot".to_owned(),
+                req.nucleation_spot
+                    .clone()
+                    .unwrap_or_else(default_comparison_nucleation_spot),
+            );
+        }
+        "bias_field_mT" => {
+            let bias = req.bias_field_m_t.unwrap_or([0.0, 0.5, 0.0]);
+            stage_obj.insert("bias_field_mT".to_owned(), serde_json::json!(bias));
+        }
+        "perturbation_probe" => {
+            supervisor.insert("mode".to_owned(), Value::String("custom".to_owned()));
+            let mut probe = supervisor
+                .get("perturbation_probe")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            probe.insert("policy".to_owned(), Value::String("auto".to_owned()));
+            supervisor.insert("perturbation_probe".to_owned(), Value::Object(probe));
+        }
+        "solver_escalation" => {
+            supervisor.insert("mode".to_owned(), Value::String("custom".to_owned()));
+            supervisor.insert(
+                "solver_escalation".to_owned(),
+                Value::String("auto".to_owned()),
+            );
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported comparison variant recommended_tool '{other}'"
+            )));
+        }
+    }
+    stage_obj.insert("supervisor".to_owned(), Value::Object(supervisor));
+    Ok(())
+}
+
+fn patch_cloned_scene_for_comparison_variant(
+    scene: &fullmag_authoring::SceneDocument,
+    stage_id: &str,
+    req: &HysteresisSupervisorComparisonVariantRequest,
+) -> Result<fullmag_authoring::SceneDocument, ApiError> {
+    let mut scene_value = serde_json::to_value(scene).map_err(|error| {
+        ApiError::internal(format!("failed to serialize scene for variant: {error}"))
+    })?;
+    let mut matched = false;
+
+    if let Some(stages) = scene_value
+        .pointer_mut("/study/stages")
+        .and_then(Value::as_array_mut)
+    {
+        for (idx, stage) in stages.iter_mut().enumerate() {
+            let Some(obj) = stage.as_object_mut() else {
+                continue;
+            };
+            let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+            if !is_hysteresis_stage_kind(Some(kind)) {
+                continue;
+            }
+            let sid = obj
+                .get("stage_id")
+                .or_else(|| obj.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sid == stage_id
+                || format!("stage_{idx}") == stage_id
+                || format!("stage-{idx:03}") == stage_id
+                || idx.to_string() == stage_id
+                || stage_id == "hysteresis"
+                || stage_id == "default"
+            {
+                apply_comparison_variant_to_stage_object(obj, req)?;
+                matched = true;
+                break;
+            }
+        }
+    }
+
+    if let Some(nodes) = scene_value
+        .pointer_mut("/study/study_pipeline/nodes")
+        .and_then(Value::as_array_mut)
+    {
+        fn patch_nodes(
+            nodes: &mut [Value],
+            stage_id: &str,
+            req: &HysteresisSupervisorComparisonVariantRequest,
+        ) -> Result<bool, ApiError> {
+            for node in nodes {
+                let Some(obj) = node.as_object_mut() else {
+                    continue;
+                };
+                if obj.get("node_kind").and_then(Value::as_str) == Some("group") {
+                    if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+                        if patch_nodes(children, stage_id, req)? {
+                            return Ok(true);
+                        }
+                    }
+                    continue;
+                }
+                if obj.get("stage_kind").and_then(Value::as_str) == Some("hysteresis") {
+                    let nid = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                    if nid == stage_id || stage_id == "hysteresis" || stage_id == "default" {
+                        if let Some(payload) =
+                            obj.get_mut("payload").and_then(Value::as_object_mut)
+                        {
+                            apply_comparison_variant_to_stage_object(payload, req)?;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+        if patch_nodes(nodes, stage_id, req)? {
+            matched = true;
+        }
+    }
+
+    if !matched {
+        return Err(ApiError::not_found(format!(
+            "hysteresis stage '{stage_id}' not found in current scene for comparison variant"
+        )));
+    }
+
+    serde_json::from_value(scene_value).map_err(|error| {
+        ApiError::internal(format!("failed to decode cloned comparison scene: {error}"))
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-comparison-variant",
+    params(
+        ("stage_id" = String, Path, description = "Hysteresis stage index or stage identifier"),
+    ),
+    request_body = HysteresisSupervisorComparisonVariantRequest,
+    responses(
+        (status = 200, description = "Launched isolated comparison variant run without mutating baseline", body = HysteresisSupervisorComparisonVariantResponse),
+        (status = 400, description = "Invalid comparison variant request"),
+        (status = 404, description = "No active workspace or hysteresis stage not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn launch_supervisor_comparison_variant(
+    State(state): State<Arc<AppState>>,
+    Path(stage_id): Path<String>,
+    Json(req): Json<HysteresisSupervisorComparisonVariantRequest>,
+) -> Result<Json<HysteresisSupervisorComparisonVariantResponse>, ApiError> {
+    validate_stage_id_segment(&stage_id)?;
+    let request_context = crate::capture_current_live_request_context(&state).await?;
+    let baseline_scene =
+        crate::get_or_load_current_live_scene_document_for_context(&state, &request_context)
+            .await?;
+    let variant_scene =
+        patch_cloned_scene_for_comparison_variant(&baseline_scene, &stage_id, &req)?;
+
+    let session_dir =
+        crate::router_v2::handlers::fs::active_session_dir_for_state(&state, None)
+            .await
+            .or_else(|| {
+                state
+                    .submit_store_root
+                    .as_ref()
+                    .map(|root| root.join("comparison_variants_root"))
+            })
+            .ok_or_else(|| {
+                ApiError::conflict("active session storage directory is unavailable for variant run")
+            })?;
+
+    let now_ms = unix_time_millis_now();
+    let tool_slug: String = req
+        .recommended_tool
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let variant_run_id = format!("hyst_variant_{tool_slug}_{now_ms}");
+    let variant_dir = session_dir.join("comparison_variants").join(&variant_run_id);
+    std::fs::create_dir_all(&variant_dir).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to create comparison variant directory '{}': {error}",
+            variant_dir.display()
+        ))
+    })?;
+
+    let label = req.label.clone().unwrap_or_else(|| {
+        format!(
+            "Comparison ({}) · {}",
+            req.recommended_tool.replace('_', " "),
+            stage_id
+        )
+    });
+    let run_manifest_path = variant_dir.join("fullmag-run.json");
+    let write_manifest = |status: &str, detail: Option<&str>| {
+        let manifest = serde_json::json!({
+            "schema_version": "fullmag.run_manifest.v1",
+            "run_id": variant_run_id,
+            "label": label,
+            "status": status,
+            "stage_id": stage_id,
+            "comparison_variant": {
+                "recommended_tool": req.recommended_tool,
+                "baseline_mutated": false,
+                "created_at_unix_ms": now_ms,
+                "detail": detail,
+            },
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+            let _ = std::fs::write(&run_manifest_path, bytes);
+        }
+    };
+    write_manifest("running", None);
+
+    let repo_root = state.repo_root.clone();
+    let workspace_dir = variant_dir.clone();
+    let stage_id_bg = stage_id.clone();
+    let variant_run_id_bg = variant_run_id.clone();
+    let label_bg = label.clone();
+    let tool_bg = req.recommended_tool.clone();
+
+    let requested_execution = fullmag_application::RequestedExecution {
+        backend: variant_scene.study.requested_backend.clone(),
+        device: variant_scene.study.requested_device.clone(),
+        precision: variant_scene.study.requested_precision.clone(),
+        mode: variant_scene.study.requested_mode.clone(),
+        minimum_resources: None,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let outcome = (|| -> Result<(), String> {
+            let config = crate::script::scene_document_to_prepared_script_config_with_asset_root(
+                &repo_root,
+                &workspace_dir,
+                None,
+                &variant_scene,
+                &requested_execution,
+            )
+            .map_err(|error| error.message)?;
+            let target_problem = config
+                .stages
+                .iter()
+                .find(|stage| matches!(stage.ir.study, fullmag_ir::StudyIR::Hysteresis { .. }))
+                .map(|stage| stage.ir.clone())
+                .unwrap_or(config.ir);
+            let plan = fullmag_plan::plan(&target_problem).map_err(|error| error.to_string())?;
+            fullmag_runner::run_planned_problem_with_hysteresis_stage_id(
+                &target_problem,
+                &plan,
+                0.0,
+                &workspace_dir,
+                Some(stage_id_bg.as_str()),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        let status = if outcome.is_ok() { "completed" } else { "failed" };
+        let detail = outcome.err();
+        let manifest = serde_json::json!({
+            "schema_version": "fullmag.run_manifest.v1",
+            "run_id": variant_run_id_bg,
+            "label": label_bg,
+            "status": status,
+            "stage_id": stage_id_bg,
+            "comparison_variant": {
+                "recommended_tool": tool_bg,
+                "baseline_mutated": false,
+                "created_at_unix_ms": now_ms,
+                "detail": detail,
+            },
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+            let _ = std::fs::write(workspace_dir.join("fullmag-run.json"), bytes);
+        }
+    });
+
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    Ok(Json(HysteresisSupervisorComparisonVariantResponse {
+        schema_version: HYSTERESIS_SUPERVISOR_VARIANT_SCHEMA_VERSION.to_owned(),
+        variant_run_id,
+        stage_id,
+        label,
+        recommended_tool: req.recommended_tool,
+        folder_path: variant_dir.to_string_lossy().into_owned(),
+        status: "launched".to_owned(),
+        baseline_mutated: false,
+        message: "Comparison variant cloned and launched without mutating baseline.".to_owned(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2229,5 +2923,198 @@ mod tests {
         );
 
         assert_eq!(sole_hysteresis_stage_index(&stage_exec), None);
+    }
+
+    #[test]
+    fn resolves_sibling_stage_xx_hysteresis_artifacts_from_artifacts_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let artifacts_dir = dir.path().join("artifacts");
+        let relax_stage = dir.path().join("stages/stage_00_flat_relax");
+        let hyst_stage = dir.path().join("stages/stage_01_flat_hysteresis");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::create_dir_all(&relax_stage).unwrap();
+        std::fs::create_dir_all(&hyst_stage).unwrap();
+        let expected = hyst_stage.join("hysteresis_points.json");
+        std::fs::write(&expected, "[]").unwrap();
+
+        for stage_id in [
+            "stage_01_flat_hysteresis",
+            "stage_1",
+            "stage-001",
+            "1",
+            "hysteresis",
+            "hysteresis-1",
+            "stage_0",
+            "0",
+        ] {
+            let resolved = resolve_stage_artifact_path_in_dir(
+                &artifacts_dir,
+                stage_id,
+                "hysteresis_points.json",
+            )
+            .expect("resolve without error");
+            assert_eq!(
+                resolved.as_deref(),
+                Some(expected.as_path()),
+                "failed to resolve sibling stage artifact for stage_id={stage_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn supervisor_log_reader_prefers_live_jsonl_and_reads_persisted_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stage_dir = dir.path().join("stages/stage_01_flat_hysteresis");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let live_line_1 = json!({
+            "schema_version": "fullmag.hysteresis_supervisor_log.v1",
+            "seq": 1,
+            "timestamp_ms": 1700000001000u64,
+            "branch_id": "descending",
+            "field_mT": -6.0,
+            "step_mT_before": 4.0,
+            "step_mT_after": 2.0,
+            "detector": "overshoot_jump",
+            "action": "rollback_and_shrink",
+            "outcome": "step_shrunk",
+            "metrics": { "dm": 0.14, "delta_e_tot_j": -1.2e-18 },
+            "message": "Overshoot detected; rolled back and halved step"
+        });
+        let live_line_2 = json!({
+            "schema_version": "fullmag.hysteresis_supervisor_log.v1",
+            "seq": 2,
+            "timestamp_ms": 1700000002000u64,
+            "branch_id": "descending",
+            "field_mT": -12.0,
+            "detector": "saddle_lock_in",
+            "action": "perturbation_probe",
+            "outcome": "saddle_escaped",
+            "metrics": { "e_base_j": -5.0e-18, "e_probe_j": -7.5e-18, "delta_e_tot_j": -2.5e-18 },
+            "message": "Saddle escaped via low-k perturbation probe"
+        });
+        // Include a truncated trailing line to verify live NDJSON resilience.
+        std::fs::write(
+            stage_dir.join("hysteresis_supervisor_live.jsonl"),
+            format!("{live_line_1}\n{live_line_2}\n{{\"seq\":3,\"partial\":"),
+        )
+        .unwrap();
+
+        let artifacts_dir = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        let (live_summary, live_events, is_live) =
+            read_hysteresis_supervisor_log_in_dir(&artifacts_dir, "hysteresis")
+                .expect("read live sidecar");
+        assert!(is_live);
+        assert_eq!(live_events.len(), 2);
+        let live_summary = live_summary.expect("synthesized live summary");
+        assert_eq!(live_summary.rollbacks, 1);
+        assert_eq!(live_summary.saddle_escapes, 1);
+
+        std::fs::write(
+            stage_dir.join("hysteresis_supervisor_log.json"),
+            serde_json::to_string(&json!({
+                "schema_version": "fullmag.hysteresis_supervisor_log.v1",
+                "events": [live_line_1, live_line_2],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            stage_dir.join("hysteresis_supervisor_summary.json"),
+            serde_json::to_string(&json!({
+                "schema_version": "fullmag.hysteresis_supervisor_summary.v1",
+                "mode": "auto",
+                "regime": "deterministic_zero_k",
+                "energy_lyapunov_enabled": true,
+                "thermal_kick_qualified": true,
+                "preflight_symmetry_risk": false,
+                "preflight_realism_applied": [],
+                "rollbacks": 1,
+                "step_shrinks": 1,
+                "step_grows": 3,
+                "solver_escalations": 0,
+                "saddle_probes": 1,
+                "saddle_escapes": 1,
+                "minima_certified": 0,
+                "thermal_kicks": 0,
+                "advisories": 0,
+                "estimated_points_saved": 18,
+                "restarts": 0,
+                "accepted_points": 42,
+                "rejected_candidates": 1,
+                "budget_caps_hit": 0,
+                "ring_buffer_slot_count": 3,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (persisted_summary, persisted_events, is_live_after) =
+            read_hysteresis_supervisor_log_in_dir(&artifacts_dir, "hysteresis")
+                .expect("read persisted supervisor log");
+        assert!(!is_live_after);
+        assert_eq!(persisted_events.len(), 2);
+        assert_eq!(persisted_summary.expect("summary").estimated_points_saved, 18);
+    }
+
+    #[test]
+    fn comparison_variant_patch_clones_scene_without_mutating_baseline() {
+        let mut baseline = fullmag_authoring::SceneDocument::default();
+        baseline.study.stages = vec![serde_json::from_value(json!({
+            "kind": "hysteresis",
+            "entrypoint_kind": "flat_hysteresis",
+            "stage_id": "hysteresis-1",
+            "field_min_mT": -50.0,
+            "field_max_mT": 50.0,
+            "field_step_mT": 5.0
+        }))
+        .expect("hysteresis scene stage")];
+
+        let req = HysteresisSupervisorComparisonVariantRequest {
+            recommended_tool: "voronoi_grains".to_owned(),
+            label: Some("3% Voronoi grains".to_owned()),
+            grains_preset: None,
+            nucleation_spot: None,
+            bias_field_m_t: None,
+        };
+        let cloned = patch_cloned_scene_for_comparison_variant(&baseline, "hysteresis-1", &req)
+            .expect("patch cloned scene");
+
+        let baseline_json = serde_json::to_value(&baseline).unwrap();
+        let cloned_json = serde_json::to_value(&cloned).unwrap();
+        assert!(baseline_json.pointer("/study/stages/0/supervisor").is_none());
+        assert_eq!(
+            cloned_json
+                .pointer("/study/stages/0/supervisor/grains_policy")
+                .and_then(Value::as_str),
+            Some("preflight_auto")
+        );
+        assert!(cloned_json
+            .pointer("/study/stages/0/supervisor/grains_preset/grain_size_m")
+            .is_some());
+    }
+
+    #[test]
+    fn openapi_v2_registers_hysteresis_supervisor_endpoints_and_schemas() {
+        let spec = crate::openapi_v2::openapi_json();
+        let paths = spec["paths"].as_object().expect("openapi paths");
+        assert!(paths.contains_key("/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log"));
+        assert!(paths.contains_key("/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-comparison-variant"));
+        assert!(paths.contains_key("/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log"));
+
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("openapi schemas");
+        for name in [
+            "HysteresisSupervisorEventMetricsSchema",
+            "HysteresisSupervisorEventSchema",
+            "HysteresisSupervisorSummarySchema",
+            "HysteresisSupervisorLogResource",
+            "HysteresisSupervisorComparisonVariantRequest",
+            "HysteresisSupervisorComparisonVariantResponse",
+        ] {
+            assert!(schemas.contains_key(name), "missing OpenAPI schema {name}");
+        }
     }
 }

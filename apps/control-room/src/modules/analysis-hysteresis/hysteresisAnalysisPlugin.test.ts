@@ -312,6 +312,7 @@ describe("analysis-hysteresis sessionless model & #82 fix", () => {
       "metrics",
       "branches",
       "minor-loops",
+      "supervisor-log",
     ]);
     expect(loaded.points.length).toBe(6);
     expect(loaded.branches.length).toBe(2);

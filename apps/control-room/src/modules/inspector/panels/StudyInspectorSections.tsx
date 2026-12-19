@@ -617,7 +617,15 @@ export function StudyBoundarySection({
         label="Device"
         type="select"
         value={draft.requestedDevice}
-        onChange={(event) => onUpdate({ requestedDevice: event.target.value })}
+        onChange={(event) => {
+          const nextDevice = event.target.value;
+          onUpdate({
+            requestedDevice: nextDevice,
+            ...(nextDevice.trim().toLowerCase() === "cpu"
+              ? { gpuSelection: undefined }
+              : {}),
+          });
+        }}
       >
         <option value="auto">Auto</option>
         <option value="cpu">CPU</option>
