@@ -1,6 +1,8 @@
 """Lightweight tests for the qualification plan and measurements, without Gmsh."""
 
 import math
+from multiprocessing.util import Finalize
+import time
 import unittest
 
 import numpy as np
@@ -8,7 +10,20 @@ import numpy as np
 from qualify import CASES, analyze, author, compare, field_coverage, mesh_violations, profile_lines, summarize_cells
 
 
+def _slow_teardown(case):
+    Finalize(None, time.sleep, args=(.8,), exitpriority=2)
+    raise ValueError("native probe diagnostic")
+
+
 class QualificationTests(unittest.TestCase):
+    def test_worker_teardown_within_budget_keeps_original_diagnostic(self):
+        from qualify import bounded_trial
+
+        report = bounded_trial("A", 15, 4096 * 1024**2, measurement=_slow_teardown)
+        self.assertEqual(report["status"], "error")
+        self.assertEqual(report["reason"], "ValueError: native probe diagnostic")
+        self.assertEqual(report["exit_code"], 0)
+
     def test_matrix_has_one_eight_nine_and_256(self):
         for name, count in (("A", 0), ("B", 1), ("D9", 9), ("D8", 8), ("D256", 256)):
             case = CASES[name]

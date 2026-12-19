@@ -180,9 +180,9 @@ install-cli install-cli-dev install-cli-static:
 		cargo_feature_set="$$1"; \
 		shift; \
 		if [ -n "$$cargo_feature_set" ]; then \
-			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api $$cargo_profile_args --no-default-features --features "$$cargo_feature_set"; \
+			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api -p fullmag-py-core $$cargo_profile_args --no-default-features --features "$$cargo_feature_set"; \
 		else \
-			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api $$cargo_profile_args --no-default-features; \
+			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api -p fullmag-py-core $$cargo_profile_args --no-default-features; \
 		fi; \
 	}; \
 	build_mode="cpu"; \
@@ -201,7 +201,7 @@ install-cli install-cli-dev install-cli-static:
 		echo "Installing Rust launcher with CUDA support..."; \
 		if [ "$${FULLMAG_FORCE_LOCAL_FEM_GPU:-0}" = "1" ]; then \
 			echo "FULLMAG_FORCE_LOCAL_FEM_GPU=1 selects the container-local MFEM/CUDA FEM GPU launcher; managed host export is disabled."; \
-			echo "[backend 1-2/3] Building CLI, API, and workers..."; \
+			echo "[backend] Building CLI, API, workers, and Python core with one solver feature set..."; \
 			cargo_cli_api_build "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-api/cuda fullmag-api/fem-gpu" \
 				FULLMAG_USE_MFEM_STACK=ON FULLMAG_FEM_REQUIRE_GPU=1 FULLMAG_FEM_REQUIRE_CEED=1 \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin"; \
@@ -265,8 +265,6 @@ install-cli install-cli-dev install-cli-static:
 			build_mode="managed-fem-gpu-host"; \
 		fi; \
 	fi; \
-	echo "[backend 3/3] Building native Python core for mesh certification..."; \
-	CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-py-core $$cargo_profile_args; \
 	if [ -n "$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}" ]; then \
 		if [ -z "$$cmake_bin" ]; then echo "CMake is required for the selected FEM native contract build" >&2; exit 2; fi; \
 		fem_native_root="$${FULLMAG_FEM_NATIVE_BUILD_ROOT:-}"; \

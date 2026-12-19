@@ -489,27 +489,40 @@ def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs
     worker.start()
     writer.close()
     sampled_peak = 0
+    result = None
     try:
-        while not reader.poll(.1):
+        # Keep the same time and RSS bounds during native library teardown.
+        # A report can arrive well before the process has finished exiting.
+        while worker.is_alive():
+            remaining = seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                break
             try:
                 status = Path(f"/proc/{worker.pid}/status").read_text()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 break
             for line in status.splitlines():
                 if line.startswith("VmHWM:"):
                     sampled_peak = max(sampled_peak, int(line.split()[1]) * 1024)
-            if time.monotonic() - started > seconds or sampled_peak > memory_bytes:
+            if sampled_peak > memory_bytes:
                 break
-        if reader.poll():
-            try:
-                result = reader.recv()
-            except EOFError:
-                result = dict(status="error", reason="worker exited without a report")
-        else:
-            result = dict(status="budget_exceeded")
+            if result is None and reader.poll(min(.1, remaining)):
+                try:
+                    result = reader.recv()
+                except EOFError:
+                    result = dict(status="error", reason="worker exited without a report")
+            elif result is not None:
+                worker.join(timeout=min(.1, remaining))
+        if result is None:
+            if reader.poll() and not worker.is_alive():
+                try:
+                    result = reader.recv()
+                except EOFError:
+                    result = dict(status="error", reason="worker exited without a report")
+            else:
+                result = dict(status="budget_exceeded")
     finally:
         reader.close()
-        worker.join(timeout=.5)
         if worker.is_alive():
             worker.terminate()
             worker.join(timeout=3)
@@ -521,7 +534,8 @@ def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs
     if duration > seconds or peak > memory_bytes:
         result["status"] = "budget_exceeded"
     elif worker.exitcode != 0 and result["status"] != "budget_exceeded":
-        result.update(status="error", reason=f"worker exited with code {worker.exitcode}")
+        result["status"] = "error"
+        result.setdefault("reason", f"worker exited with code {worker.exitcode}")
     case = CASES[name]
     return dict(**{**result, "peak_rss_bytes": peak}, elapsed_s=duration, exit_code=worker.exitcode,
                 geometry=case.spec.to_dict(), hmax_m=case.hmax, local_m=case.local,
