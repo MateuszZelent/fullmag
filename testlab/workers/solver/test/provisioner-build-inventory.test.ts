@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ import {
   SHARED_STORAGE_SCHEMA,
   findRunningValidSlotBackendContainer,
   inspectSharedVolumes,
+  resolveSharedStorageContext,
   runPostBuildCleanup,
   scanBuiltPackages,
 } from "../../../adapters/fullmag-provisioner/build-inventory.mjs";
@@ -47,6 +48,48 @@ function validPackagesVolumeInspect() {
 }
 
 describe("Provisioner build-inventory scanner and safe post-build cleanup", () => {
+  it("resolves shared volume names via fullmag_storage.resolve_layout + docker_backend_volume_cache._safe_project_id", async () => {
+    const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "fmv-shared-ctx-"));
+    try {
+      mkdirSync(path.join(tmpRepo, "scripts"), { recursive: true });
+      writeFileSync(path.join(tmpRepo, "scripts", "docker_shared_build_storage.py"), "# stub\n");
+      let capturedPy = "";
+      const ctx = await resolveSharedStorageContext({
+        mainRepo: tmpRepo,
+        execCommand: async (bin: string, args: string[]) => {
+          assert.equal(bin, "python3");
+          capturedPy = args[2] ?? "";
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              project_id: "7f25b1c3cf73d4bc",
+              volumes: {
+                packages: "fullmag-shared-packages-v1-8b637d37dc1e72321eda6364",
+                cargo: "fullmag-shared-cargo-v1-8b637d37dc1e72321eda6364",
+                pnpm: "fullmag-shared-pnpm-v1-8b637d37dc1e72321eda6364",
+              },
+              active_cuda_architectures: "75-real;86-real",
+            }),
+            stderr: "",
+          };
+        },
+      });
+      assert.ok(capturedPy.includes("fullmag_storage"), "must resolve layout via fullmag_storage");
+      assert.ok(
+        capturedPy.includes("docker_backend_volume_cache"),
+        "must derive cache_project_id via docker_backend_volume_cache._safe_project_id",
+      );
+      assert.ok(
+        !capturedPy.includes("docker_compose_identity"),
+        "must NOT derive shared volumes from worktree compose_source_identity",
+      );
+      assert.equal(ctx.projectId, "7f25b1c3cf73d4bc");
+      assert.equal(ctx.volumes.packages, "fullmag-shared-packages-v1-8b637d37dc1e72321eda6364");
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed without docker run --mount when shared-packages volume is absent or lacks exact labels", async () => {
     const dockerRunCalls: string[][] = [];
     const execCommand = async (bin: string, args: string[]) => {
