@@ -7,6 +7,12 @@ study = fm.study("woodpile_mesh_qa")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
+# Managed browser fixture. Keep the checkout read-only and refuse overwrites.
+study.storage(
+    output_dir="/state/woodpile-mesh-qa/fem_woodpile_mesh_qa.zarr",
+    temp_dir="/state/woodpile-mesh-qa/.fullmag-tmp",
+    existing_output="error",
+)
 study.universe(mode="manual", size=(600e-9, 600e-9, 200e-9))
 study.universe.mesh(maximum_element_size=30e-9)
 coupon = study.geometry(

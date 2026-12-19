@@ -283,6 +283,11 @@ class WoodpileApiTests(unittest.TestCase):
             return build_scene_document_from_builder(export_builder_draft(loaded))
 
         scene = read_scene(Path(__file__).resolve().parents[3] / "examples/fem_woodpile_mesh_qa.py")
+        # Browser QA must work without granting write access to the examples checkout.
+        storage = scene["study"]["output_storage"]
+        self.assertEqual(storage["output_dir"], "/state/woodpile-mesh-qa/fem_woodpile_mesh_qa.zarr")
+        self.assertEqual(storage["temp_dir"], "/state/woodpile-mesh-qa/.fullmag-tmp")
+        self.assertEqual(storage["existing_output"], "error")
         obj = scene["objects"][0]
         obj["geometry"]["geometry_params"]["pitch"] = 94e-9
         fields = [
