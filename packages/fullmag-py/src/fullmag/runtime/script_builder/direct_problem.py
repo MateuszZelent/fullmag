@@ -566,6 +566,14 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
             if size is None:
                 raise ValueError("Box geometry requires three positive size values.")
             shape: object = geom.Box(size[0], size[1], size[2], **name_kw)
+        elif k_lower == "woodpile":
+            from fullmag.meshing._woodpile import WoodpileSpec
+
+            spec = WoodpileSpec.from_mapping({
+                key: value for key, value in spec_params.items()
+                if key not in {"name", "translation", "transform"}
+            })
+            shape = geom.Woodpile(**spec.to_dict(), **name_kw)
         elif k_lower == "cylinder":
             radius = _finite_number(spec_params.get("radius", spec_params.get("r")))
             height = _finite_number(spec_params.get("height", spec_params.get("h")))

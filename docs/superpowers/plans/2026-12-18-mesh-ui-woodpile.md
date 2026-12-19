@@ -79,6 +79,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `2ded768a86dfa437aeff4524b5f89d10fa1842ae` — poprawka ścieżki statycznej `cursor.rs`. W próbie `f390e6e52fe94ca98ea12ee728a1b7cf` przeszły oba testy niezależnej zmiany reguł i odmowy po utracie celu, a także klasyfikacja woodpile. W API 30 z 34 prób przeszło. Wykryto brak kształtu w bezpośrednim odtwarzaniu projektu, dwa niepełne opisy scen i niezgodne środowisko kolejki testowej.
 
+- `a3457c1ad54fd5c9eb14c0d737b196f7161517ba` — próba `8bb2c10d52e54f208f7cd907ec97b953` przeszła 212 testów z Gmsh. Wspólna siatka OCC miała 32 osobne dodatnie markery magnetyczne i powietrze. Grupy 32 brył i granicy zewnętrznej obsłużono 12 zapytaniami odległości dla 528 par.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

@@ -271,6 +271,41 @@ class WoodpileApiTests(unittest.TestCase):
         for key, value in WoodpileSpec().to_dict().items():
             self.assertEqual(entry[key], value)
 
+    def test_edited_scene_materializes_and_reloads_both_crossing_rules(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import fullmag as fm
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+
+        def read_scene(path):
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            return build_scene_document_from_builder(export_builder_draft(loaded))
+
+        scene = read_scene(Path(__file__).resolve().parents[3] / "examples/fem_woodpile_mesh_qa.py")
+        obj = scene["objects"][0]
+        obj["geometry"]["geometry_params"]["pitch"] = 94e-9
+        fields = [
+            dict(kind="LocalRule", params=dict(
+                id=key, name=key, frame="object", enabled=True, transition=10e-9,
+                target=dict(kind="layers", layer=0, state="overlap", radius=20e-9),
+                hmax=h, exclude=["L0:R0/L1:R0"], overrides={"L0:R2/L1:R2": 1e-9},
+            ))
+            for key, h in (("contact-a", 2e-9), ("contact-b", 1.5e-9))
+        ]
+        obj["object_mesh"]["size_fields"] = fields
+        obj["mesh_override"] = obj["object_mesh"].copy()
+        with TemporaryDirectory() as directory:
+            script = render_scene_document_as_script(scene)
+            self.assertEqual(script.count(".local_rule("), 2)
+            path = Path(directory) / "canonical.py"
+            path.write_text(script, encoding="utf-8")
+            restored = read_scene(path)["objects"][0]
+        self.assertEqual(restored["id"], "woodpile-coupon")
+        self.assertEqual(restored["geometry"]["geometry_params"]["pitch"], 94e-9)
+        self.assertEqual(restored["object_mesh"]["size_fields"], fields)
+        self.assertEqual(restored["mesh_override"]["size_fields"], fields)
+
     def test_editable_script_roundtrip_for_translated_shell(self):
         import fullmag as fm
         from pathlib import Path
