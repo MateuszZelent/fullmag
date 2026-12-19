@@ -1165,6 +1165,11 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 
 pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
+    for geometry in &problem.geometry.entries {
+        if geometry.contains_woodpile() {
+            crate::validate_geometry_for_backend(geometry, problem.backend_policy.requested_backend, &mut errors);
+        }
+    }
     validate_v04_magnetization_constraints(problem, &mut errors);
     crate::validate_antenna_composition(problem, &mut errors);
     if let Some(mesh_semantics) = &problem.mesh_semantics {

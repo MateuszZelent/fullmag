@@ -24,6 +24,7 @@ import {
   Hammer,
   Hexagon,
   Layers3,
+  Spline,
   ListChecks,
   Magnet,
   Maximize,
@@ -385,6 +386,7 @@ const geometryTab: RibbonTabContent = {
         { id: "geometry.add-thin-film",    icon: icon(Box),      label: "Thin Film",      iconColor: "text-lime-300" },
         { id: "geometry.add-cylinder",     icon: icon(Cylinder), label: "Cylinder",       iconColor: "text-cyan-400" },
         { id: "geometry.add-sphere",       icon: icon(Circle),   label: "Sphere",         iconColor: "text-violet-400" },
+        { id: "geometry.add-woodpile",     icon: icon(Layers3),  label: "Woodpile",       iconColor: "text-emerald-400" },
         { id: "geometry.add-ellipsoid",    icon: icon(Circle),   label: "Ellipsoid",      iconColor: "text-purple-300" },
         { id: "geometry.add-cone",         icon: icon(Triangle), label: "Cone",           iconColor: "text-yellow-300" },
         { id: "geometry.add-torus",        icon: icon(Disc),     label: "Torus",          iconColor: "text-sky-400" },
@@ -470,9 +472,9 @@ const geometryTab: RibbonTabContent = {
         {
           id: "mesh.build-selected",
           icon: icon(Grid3X3),
-          label: "Mesh Selected",
+          label: "Mesh Domain",
           iconColor: "text-amber-400",
-          tooltip: "Build FEM mesh for the selected target object",
+          tooltip: "Build the shared FEM mesh for all participating objects and air. Selection identifies the policy to inspect.",
         },
         {
           id: "builder-validate",
@@ -888,7 +890,7 @@ const meshTab: RibbonTabContent = {
       tone: "compute",
       actions: [
         { id: "grid.build-fdm", icon: icon(Grid3X3), label: "Build Grid", accent: true, iconColor: C.green, tooltip: "Rebuild the structured FDM grid from the committed scene" },
-        { id: "mesh.build-selected", icon: icon(RefreshCw),  label: "Build",      accent: true, splitButton: true, iconColor: C.green, menu: [...statusMenu("mesh-build-status", "Mesh state", "Not built", "warning"), separator("mesh-build-sep"), ...menu("mesh-build", "Build scope", ["Selected object", "All objects", "Universe mesh", "Shared solver mesh"])] },
+        { id: "mesh.build-selected", icon: icon(RefreshCw),  label: "Build",      accent: true, splitButton: true, iconColor: C.green, menu: [...statusMenu("mesh-build-status", "Mesh state", "Not built", "warning"), separator("mesh-build-sep"), ...menu("mesh-build", "Build scope", ["Shared domain from selection", "Shared solver mesh"])] },
         { id: "mesh.build-shared-domain", icon: icon(Zap),   label: "Build All",  splitButton: true, iconColor: C.yellow, menu: menu("mesh-build-all", "Build all", ["FEM shared domain", "Quality report"]) },
         { id: "mesh-stats",     icon: icon(BarChart3),  label: "Statistics",               iconColor: C.peach },
       ],
@@ -899,6 +901,7 @@ const meshTab: RibbonTabContent = {
       subtitle: "controls",
       tone: "neutral",
       actions: [
+        { id: "mesh.edge", icon: icon(Spline), label: "Edge", iconColor: C.teal, tooltip: "Select CAD edges across the scene and refine their neighborhoods" },
         { id: "element-size", icon: icon(Ruler),    label: "Element Size", menu: menu("mesh-size", "Size controls", ["Maximum element", "Minimum element", "Growth rate", "Curvature factor", "Narrow regions"]) },
         { id: "transitions",  icon: icon(Columns2), label: "Transitions", disabled: true, iconColor: C.sapphire, menu: menu("mesh-transition", "Transitions", ["Interface refinement", "Boundary layer", "Element grading"]) },
       ],
@@ -2076,7 +2079,7 @@ function buildMeshTabContent(
                   {
                     type: "item",
                     id: "mesh.build-selected:item",
-                    label: "Build selected object mesh",
+                    label: "Build shared domain from selection",
                     commandId: "mesh.build-selected",
                     shortcut: "Ctrl+B",
                   },

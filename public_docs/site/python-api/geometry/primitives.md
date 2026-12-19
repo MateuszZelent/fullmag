@@ -14,6 +14,9 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-primitives-problem-statement)=
 ## Problem statement
 
+For alternating layers of rounded rods, see
+{doc}`Local FEM rules and Woodpile <../meshing/fem/local-rules>`.
+
 Primitive constructors normalize their typed geometric representation before mesh generation.
 FullMag exposes both direct primitive classes (`fm.Box`, `fm.Cylinder`, `fm.Ellipsoid`, `fm.Sphere`,
 `fm.Ellipse`, `fm.Cone`, `fm.Torus`, `fm.PolygonPrism`) and ergonomic centered factories under

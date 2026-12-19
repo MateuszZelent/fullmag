@@ -27,6 +27,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
     rotation_matrix_from_quaternion,
@@ -416,6 +417,8 @@ def _geometry_bounds(
         z_min = min(geometry.z0, geometry.z0 + geometry.arch_height) - half_height
         z_max = max(geometry.z0, geometry.z0 + geometry.arch_height) + half_height
         return (-half_length, -half_width, z_min), (half_length, half_width, z_max)
+    if isinstance(geometry, Woodpile):
+        raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
     if isinstance(geometry, WrinkleShell):
         return geometry.bounds()
     if isinstance(geometry, Ellipsoid):
@@ -673,6 +676,8 @@ def _contains(
             & (zz < z_center + half_height)
         )
 
+    if isinstance(geometry, Woodpile):
+        raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
     if isinstance(geometry, WrinkleShell):
         x0, y0, xi, _ = geometry.project_foot_point(xx, yy, zz)
         half_w = 0.5 * geometry.width

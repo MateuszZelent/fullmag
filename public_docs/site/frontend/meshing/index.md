@@ -10,7 +10,9 @@ owner: fullmag-public-docs
 # Meshing UI
 
 Select **Mesh** for model-wide settings. For FEM, you can then refine
-an object, a region or the air around it.
+an object, a region or the air around it. To refine a small volume, see
+{doc}`local size rules <local-rules>`. For a worked example with nine
+crossings and one exception, see {doc}`woodpile`.
 
 | Selection | What you can do |
 |---|---|
@@ -19,7 +21,9 @@ an object, a region or the air around it.
 | **Airbox** | Set the domain size and, for FEM, the exterior mesh. |
 | **Region → Mesh** | Refine part of an object in FEM. |
 | **FDM grid**, layer or cell | Inspect the cells, masks and material regions. |
-| **Quality** and **Builds** | Check what the mesher produced and which revision it used. |
+| **Object → Mesh → Refinement & Fields** | Add, preview and edit local size rules in 3D. |
+| **Mesh → Realized Size Fields** | Check applied fields and compare measurements by generation. |
+| **Mesh → Quality Gates** and **Build History** | Check element quality and the revision used by each build. |
 
 ```{image} /_static/images/ui/viewport-3d-fem-mesh-airbox.png
 :alt: 3D Viewport rendering FEM object geometry framed inside the exterior airbox wireframe with orientation cube and HSL legend
@@ -37,6 +41,8 @@ an object, a region or the air around it.
 :maxdepth: 2
 
 object-mesh
+local-rules
+woodpile
 airbox-mesh
 region-mesh
 fdm-grid-view

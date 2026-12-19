@@ -19233,6 +19233,73 @@ export interface components {
             topology: string;
             transition_policy: string;
         };
+        MeshLocalCoverageResource: {
+            /** Format: int64 */
+            applied: number;
+            complete: boolean;
+            /** Format: int64 */
+            excluded: number;
+            /** Format: int64 */
+            expected: number;
+            /** Format: int64 */
+            found: number;
+            /** Format: int64 */
+            measured: number;
+            /** Format: int64 */
+            unmeasured: number;
+        };
+        MeshLocalFieldOriginResource: {
+            /** Format: double */
+            angle_rad: number;
+            /** Format: double */
+            edge_length_m: number;
+            field_revision: string;
+            generation_id: string;
+            metric: string;
+            part_id: string;
+        };
+        MeshLocalMeasurementResource: {
+            /** Format: int64 */
+            air_count?: number | null;
+            basis?: string | null;
+            /** Format: int64 */
+            count?: number | null;
+            /** Format: int64 */
+            invalid_count?: number | null;
+            /** Format: int64 */
+            magnetic_count?: number | null;
+            /** Format: double */
+            max_m?: number | null;
+            /** Format: double */
+            median_m?: number | null;
+            metric?: string | null;
+            /** Format: double */
+            min_mean_ratio?: number | null;
+            /** Format: double */
+            p95_m?: number | null;
+            reason?: string | null;
+            status: string;
+            /** Format: int64 */
+            weak_count?: number | null;
+            weak_groups?: components["schemas"]["MeshLocalWeakGroupResource"][];
+            weak_groups_truncated?: boolean | null;
+        };
+        MeshLocalQualityOriginResource: {
+            /** Format: int64 */
+            element_index: number;
+            generation_id: string;
+            metric: string;
+        };
+        MeshLocalWeakGroupResource: {
+            center_m: number[];
+            /** Format: int64 */
+            count: number;
+            /** Format: int64 */
+            invalid_count: number;
+            /** Format: double */
+            min_mean_ratio?: number | null;
+            size_m: number[];
+        };
         MeshMixedCertificateFamilyQualityGateResource: {
             family: string;
             metric: string;
@@ -19340,6 +19407,11 @@ export interface components {
             config?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Format: int64
+             * @description Mesh revision from which the editor started this full policy replacement.
+             */
+            expected_revision?: number | null;
         };
         MeshObjectConfigResource: {
             /** @description User-authored per-object mesh policy exactly as committed in the scene. */
@@ -19552,11 +19624,26 @@ export interface components {
         };
         MeshRealizedSizeFieldResource: {
             applied?: boolean | null;
+            coverage?: null | components["schemas"]["MeshLocalCoverageResource"];
+            field_origin?: null | components["schemas"]["MeshLocalFieldOriginResource"];
             /** Format: int64 */
             gmsh_field_id?: number | null;
+            hit_id?: string | null;
             kind: string;
+            measurement?: null | components["schemas"]["MeshLocalMeasurementResource"];
+            origin?: null | components["schemas"]["MeshLocalQualityOriginResource"];
+            owner_object_id?: string | null;
+            pair_component_basis?: string | null;
+            /**
+             * Format: int64
+             * @description Connected interface patches, or face-connected Tet4 sets for a gap anchor.
+             */
+            pair_components?: number | null;
             params?: Record<string, unknown> | null;
             reason?: string | null;
+            resolved_target?: Record<string, unknown> | null;
+            rule_id?: string | null;
+            rule_name?: string | null;
             source?: string | null;
             status: string;
         };
@@ -19566,6 +19653,8 @@ export interface components {
             source?: string | null;
         };
         MeshRealizedSizeFieldsResource: {
+            input_sha256?: string | null;
+            mesh_generation_id?: string | null;
             realized_size_fields: components["schemas"]["MeshRealizedSizeFieldsPayload"];
             /** Format: int64 */
             revision: number;
@@ -47747,6 +47836,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Object mesh policy changed since the draft revision */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     meshing_get_sessions_current_meshing_policies_shared_domain: {
@@ -69077,6 +69173,13 @@ export interface operations {
             };
             /** @description No active workspace or object */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Object mesh policy changed since the draft revision */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

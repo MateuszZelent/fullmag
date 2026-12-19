@@ -566,6 +566,14 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
             if size is None:
                 raise ValueError("Box geometry requires three positive size values.")
             shape: object = geom.Box(size[0], size[1], size[2], **name_kw)
+        elif k_lower == "woodpile":
+            from fullmag.meshing._woodpile import WoodpileSpec
+
+            spec = WoodpileSpec.from_mapping({
+                key: value for key, value in spec_params.items()
+                if key not in {"name", "translation", "transform"}
+            })
+            shape = geom.Woodpile(**spec.to_dict(), **name_kw)
         elif k_lower == "cylinder":
             radius = _finite_number(spec_params.get("radius", spec_params.get("r")))
             height = _finite_number(spec_params.get("height", spec_params.get("h")))
@@ -2380,6 +2388,10 @@ def _apply_mesh_workflow(
     if not isinstance(sanitized_mesh, Mapping):
         return False
 
+    fields = sanitized_mesh.get("size_fields") or []
+    has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
+    if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2392,10 +2404,12 @@ def _apply_mesh_workflow(
     raw_mode = sanitized_mesh.get("mode")
     build_requested = bool(sanitized_mesh.get("build_requested", False))
     if isinstance(raw_mode, str) and raw_mode.strip().lower() == "inherit":
-        if build_requested:
-            mesh_handle.build()
-            return True
-        return False
+        # Inheritance applies to the background, independently of local fields.
+        if not fields:
+            if build_requested:
+                mesh_handle.build()
+            return build_requested
+        sanitized_mesh = {"size_fields": fields}
 
     kwargs = _extract_filtered_mesh_kwargs(
         sanitized_mesh,

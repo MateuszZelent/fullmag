@@ -964,6 +964,7 @@ def _extract_mesh_data(
     periodic_pair_specs: list[dict[str, object]] | None = None,
     provisional_interface_markers: set[int] | None = None,
     boundary_role_markers: tuple[int, int] | None = None,
+    volume_cell_ranges: dict[int, tuple[int, int, int]] | None = None,
 ) -> MeshData:
     emit_progress("Gmsh: extracting mesh data")
     node_tags, coords, _ = gmsh.model.mesh.getNodes()
@@ -1003,6 +1004,7 @@ def _extract_mesh_data(
             )
             entities = gmsh.model.getEntitiesForPhysicalGroup(3, phys_tag)
             for entity in entities:
+                ordinal_start = len(cell_types)
                 elem_types, elem_tags, node_ids = gmsh.model.mesh.getElements(3, entity)
                 for etype, tags, nids in zip(elem_types, elem_tags, node_ids):
                     num_nodes, kind = _gmsh_element_properties(
@@ -1036,6 +1038,13 @@ def _extract_mesh_data(
                         np.asarray(tags, dtype=np.int64).reshape(-1)
                     )
                     cell_node_offset += block_count * num_nodes
+                if volume_cell_ranges is not None:
+                    # MeshData assigns global ordinals in this exact extraction order.
+                    if int(entity) in volume_cell_ranges:
+                        raise ValueError(f"OCC volume {entity} belongs to multiple physical groups")
+                    volume_cell_ranges[int(entity)] = (
+                        ordinal_start, len(cell_types) - ordinal_start, int(semantic_marker),
+                    )
 
         facet_types: list[str] = []
         facet_offset_blocks: list[NDArray[np.int64]] = []
@@ -2108,10 +2117,10 @@ def _extract_quality_metrics(
         family = SUPPORTED_VOLUME_ELEMENTS.get(int(element_type), ("unknown", 0))[0]
         element_families.extend([family] * int(tags.size))
 
-    if len(set(all_tags)) != len(all_tags):
-        duplicate_tags = sorted(
-            tag for tag in set(all_tags) if all_tags.count(tag) > 1
-        )
+    sorted_tags = np.sort(np.asarray(all_tags, dtype=np.uint64))
+    repeated = sorted_tags[1:] == sorted_tags[:-1]
+    if np.any(repeated):
+        duplicate_tags = np.unique(sorted_tags[1:][repeated]).tolist()
         raise GmshQualityExtractionError(
             channel="element_tags",
             expected_count=len(all_tags),
@@ -2119,6 +2128,7 @@ def _extract_quality_metrics(
             reason=f"duplicate element tags={duplicate_tags[:8]}",
         )
 
+    del sorted_tags, repeated
     if not all_tags:
         return MeshQualityReport(
             n_elements=0,
@@ -2226,24 +2236,28 @@ def _extract_element_markers_for_tags(
     """Return canonical semantic markers aligned to ``all_tags`` order."""
     if not all_tags:
         return np.zeros(0, dtype=np.int32)
-    if len(set(int(tag) for tag in all_tags)) != len(all_tags):
+    requested = np.asarray(all_tags, dtype=np.uint64)
+    order = np.argsort(requested, kind="stable")
+    sorted_tags = requested[order]
+    repeated = sorted_tags[1:] == sorted_tags[:-1]
+    if np.any(repeated):
         raise MeshPhysicalTagCoverageError(
             all_tags=all_tags,
-            duplicate_tags={
-                int(tag): (int(tag),)
-                for tag in sorted(set(int(value) for value in all_tags))
-                if [int(value) for value in all_tags].count(int(tag)) > 1
-            },
+            duplicate_tags={int(tag): (int(tag),) for tag in sorted_tags[1:][repeated]},
         )
-    tag_to_marker: dict[int, int] = {}
-    marker_sources: dict[int, set[int]] = {}
     try:
         physical_groups = gmsh.model.getPhysicalGroups(dim=3)
     except Exception:
-        physical_groups = []
+        return None
     if not physical_groups:
         return None
-    requested_tags = {int(tag) for tag in all_tags}
+    # Keep one raw physical ID per requested tag. A dictionary of Python sets
+    # per element previously dominated the peak memory of large Tet4 meshes.
+    owners = np.full(len(requested), -1, dtype=np.int64)
+    result = np.empty(len(requested), dtype=np.uint32)
+    duplicates: dict[int, set[int]] = {}
+    extras: dict[int, set[int]] = {}
+    found = False
     for _dim, phys_tag in physical_groups:
         physical_marker = int(phys_tag)
         try:
@@ -2261,38 +2275,31 @@ def _extract_element_markers_for_tags(
             except Exception:
                 continue
             for block in tag_blocks:
-                for tag in block:
-                    element_tag = int(tag)
-                    # Preserve raw physical-group identities for overlap
-                    # detection even when multiple names normalize to the same
-                    # semantic marker (for example, ``air`` -> marker 0).
-                    marker_sources.setdefault(element_tag, set()).add(physical_marker)
-                    previous = tag_to_marker.get(element_tag)
-                    if previous is not None and previous != marker:
-                        # Keep collecting so the error reports all conflicting
-                        # mappings instead of whichever group happened to be
-                        # visited first.
-                        continue
-                    tag_to_marker[element_tag] = marker
-    if not tag_to_marker:
+                tags = np.asarray(block, dtype=np.uint64).reshape(-1)
+                if not tags.size:
+                    continue
+                found = True
+                idx = np.searchsorted(sorted_tags, tags)
+                valid = (idx < len(order)) & (sorted_tags[np.minimum(idx, len(order)-1)] == tags)
+                for tag in tags[~valid]:
+                    extras.setdefault(int(tag), set()).add(physical_marker)
+                target = order[idx[valid]]
+                previous = owners[target]
+                conflict = (previous != -1) & (previous != physical_marker)
+                for pos in target[conflict]:
+                    duplicates.setdefault(int(requested[pos]), set()).update((int(owners[pos]), physical_marker))
+                owners[target] = physical_marker
+                result[target] = marker
+    if not found:
         return None
-    missing = sorted(requested_tags - set(tag_to_marker))
-    extra = sorted(set(tag_to_marker) - requested_tags)
-    duplicates = {
-        tag: tuple(sorted(markers))
-        for tag, markers in marker_sources.items()
-        if len(markers) > 1
-    }
-    if missing or extra or duplicates:
+    missing = np.sort(requested[owners == -1])
+    duplicates.update((tag, groups) for tag, groups in extras.items() if len(groups) > 1)
+    if missing.size or extras or duplicates:
         raise MeshPhysicalTagCoverageError(
-            all_tags=all_tags,
-            missing_tags=missing,
-            extra_tags=extra,
-            duplicate_tags=duplicates,
+            all_tags=all_tags, missing_tags=missing.tolist(), extra_tags=sorted(extras),
+            duplicate_tags={tag: tuple(sorted(groups)) for tag, groups in duplicates.items()},
         )
-    # No default marker is allowed here.  Marker ``1`` is meaningful only when
-    # a physical group explicitly owns the element.
-    return np.asarray([tag_to_marker[int(tag)] for tag in all_tags], dtype=np.uint32)
+    return result
 
 
 def _extract_gmsh_typed_connectivity(

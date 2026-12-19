@@ -652,6 +652,10 @@ export type MeshUniverseReportResource =
   components["schemas"]["MeshUniverseReportResource"];
 export interface MeshObjectConfigReplaceRequest {
   config?: JsonObject | null;
+  /** Scene used to resolve active CAD entity selections. */
+  expected_scene_revision?: number;
+  /** Mesh revision from which this replacement draft was created. */
+  expected_revision?: number;
 }
 export interface MeshObjectConfigResource {
   config?: JsonObject | null;

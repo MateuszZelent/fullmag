@@ -143,6 +143,19 @@ async fn submit_new_structured_command(
 ) -> Result<CommandResponse, ApiError> {
     validate_initial_state_command(&req)?;
     validate_optional_request_context(&state, context).await?;
+    let mesh_replay = if let Some(ctx) = context.filter(|_| crate::live_accepted_execution::docker_api_only_runtime()) {
+        crate::live_mesh_refinement::MeshReplay::capture(ctx, &req, request_key.as_deref())?
+    } else {
+        None
+    };
+    if let Some(replay) = &mesh_replay {
+        let _transition = state.current_live_session_transition.lock().await;
+        validate_optional_request_context(&state, context).await?;
+        let cache = state.current_command_responses.lock().await;
+        if let Some(response) = replay.lookup(&cache)? {
+            return Ok(response);
+        }
+    }
     let accepted_observations = crate::live_accepted_execution::docker_api_only_runtime()
         && matches!(&req, StructuredCommandRequest::ComputeFields { .. }
             | StructuredCommandRequest::ComputeEnergies { .. });
@@ -220,8 +233,10 @@ async fn submit_new_structured_command(
     // Keep the legacy journal/queue path for v1 CPU scenes, while ensuring a
     // Docker API-only process never publishes a second scratch command for an
     // accepted run.
-    if let Some(response) = cached_command_response(&state, headers).await {
-        return Ok(response);
+    if mesh_replay.is_none() {
+        if let Some(response) = cached_command_response(&state, headers).await {
+            return Ok(response);
+        }
     }
     if let Some(context) = context {
         // Scene export may need the transition fence itself, so complete it
@@ -229,6 +244,14 @@ async fn submit_new_structured_command(
         // publication.
         if !matches!(command.kind.as_str(), "remesh" | "fdm_grid_refresh") {
             crate::get_or_load_current_live_scene_document_for_context(&state, context).await?;
+        }
+        // ADR 0074. Quality refinement also commits an authored rule under
+        // this fence, before the background build captures its input hash.
+        if crate::live_accepted_execution::docker_api_only_runtime() && command.kind == "remesh" {
+            let transition = state.current_live_session_transition.lock().await;
+            return publish_geometry_mesh_build_under_transition(
+                Arc::clone(&state), headers, command, context, &transition, mesh_replay.as_ref(),
+            ).await;
         }
         let transition_guard = state
             .current_live_session_transition
@@ -239,17 +262,6 @@ async fn submit_new_structured_command(
             if let Some(response) = request.replay_under_transition(&state, context).await? {
                 return Ok(response);
             }
-        }
-        // ADR 0074: a FEM mesh build meshes the authored geometry without
-        // creating an accepted RunIntent, so the scene stays editable.
-        if crate::live_accepted_execution::docker_api_only_runtime() && command.kind == "remesh" {
-            return publish_geometry_mesh_build_under_transition(
-                Arc::clone(&state),
-                headers,
-                command,
-                context,
-            )
-            .await;
         }
         if crate::live_accepted_execution::docker_api_only_runtime()
             && matches!(command.kind.as_str(), "remesh" | "fdm_grid_refresh")
@@ -785,18 +797,42 @@ async fn publish_geometry_mesh_build_under_transition(
     headers: &HeaderMap,
     mut command: SessionCommand,
     context: &crate::types::CurrentLiveRequestContext,
+    transition: &tokio::sync::MutexGuard<'_, ()>,
+    replay: Option<&crate::live_mesh_refinement::MeshReplay>,
 ) -> Result<CommandResponse, ApiError> {
-    let key = command_request_key(headers);
-    if let Some(key) = key.as_ref() {
-        if let Some((_, response)) = state.current_command_responses.lock().await.iter()
-            .find(|(cached, _)| cached == key) { return Ok(response.clone()); }
+    if let Some(replay) = replay {
+        let cache = state.current_command_responses.lock().await;
+        if let Some(response) = replay.lookup(&cache)? {
+            return Ok(response);
+        }
     }
+    let key = replay.map(|item| item.key());
     let snapshot = state.current_live_state.read().await.as_ref().cloned()
         .ok_or_else(|| ApiError::not_found("no current workspace"))?;
     crate::ensure_current_live_request_context(&snapshot, context,
         state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire))?;
-    let task_scene = snapshot.scene_document.clone()
+    let mut task_scene = snapshot.scene_document.clone()
         .ok_or_else(|| ApiError::not_found("no scene document available for meshing"))?;
+    let refine_quality = command.mesh_reason.as_deref() == Some("quality_threshold_refinement");
+    if refine_quality {
+        {
+            let ledger = state.current_command_ledger.lock().await;
+            validate_accepted_command_admission_against_snapshot(
+                state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire),
+                &snapshot, &ledger, &command,
+            )?;
+            if ledger.iter().any(is_active_mesh_or_compute_command) {
+                return Err(ApiError::conflict("A runtime or mesh command is already active."));
+            }
+        }
+        let options = command.mesh_options.as_ref()
+            .ok_or_else(|| ApiError::bad_request("Missing quality refinement options."))?;
+        crate::live_mesh_refinement::prepare_quality_rule(&mut task_scene, &snapshot, options)?;
+    } else if command.mesh_options.as_ref().is_some_and(|options|
+        options.get("quality_refinement").is_some() ||
+        options.get("size_fields").is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))) {
+        return Err(ApiError::bad_request("Save local size fields in an object policy before building."));
+    }
     let command_id = command.command_id.clone();
     let request_id = command_request_id(headers);
     let mut next_sequence = state.current_control_next_seq.lock().await;
@@ -815,6 +851,21 @@ async fn publish_geometry_mesh_build_under_transition(
     }).await?;
     *next_sequence = seq;
     drop(next_sequence);
+    // Persist the accepted record before editing the scene. The HTTP handler
+    // runs this submission in its own task, even if the caller disconnects.
+    if refine_quality {
+        task_scene = match Box::pin(crate::commit_current_live_scene_document_for_context_under_transition_lock(
+            &state, context, task_scene, transition,
+        )).await {
+            Ok(scene) => scene,
+            Err(error) => {
+                crate::live_geometry_mesh_build::finalize_geometry_mesh_build_terminal_under_transition(
+                    &state, context, &command_id, false, Some(error.message.clone()),
+                ).await?;
+                return Err(error);
+            }
+        };
+    }
     let build_handle = crate::live_geometry_mesh_build::begin_geometry_mesh_build_under_transition(
         &state,
         context,
@@ -2606,7 +2657,7 @@ fn attach_geometry_realization_to_mesh_request(
     Ok(())
 }
 
-fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_json::Value {
+pub(crate) fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_json::Value {
     let objects = scene
         .objects
         .iter()
@@ -2629,6 +2680,9 @@ fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_json::Value {
         "objects": objects,
         "universe": scene.study.universe_mesh.as_ref().or(scene.universe.as_ref()),
         "shared_domain": scene.study.shared_domain_mesh,
+        "mesh_defaults": scene.study.mesh_defaults,
+        "pbc": scene.study.pbc,
+        "mesh_interfaces": scene.study.mesh_interfaces,
         "regions": regions,
     });
     if let (Some(automatic), Some(obj)) = (
@@ -2665,6 +2719,11 @@ pub(crate) fn scene_per_geometry_mesh_options(
                 object.id
             )));
         };
+        // Match direct Compute. Inactive object sizes remain in the canonical
+        // history, but must not clamp locally authored targets under inheritance.
+        if mesh.mode.trim().eq_ignore_ascii_case("inherit") {
+            map.retain(|key, _| matches!(key.as_str(), "mode" | "size_fields" | "build_requested"));
+        }
         map.insert(
             "geometry".to_string(),
             serde_json::Value::String(object.id.clone()),
@@ -3028,6 +3087,16 @@ fn scene_geometry_entry(
             width: number_param(params, "width", object_id)?,
             z0: optional_number_param(params, "z0").unwrap_or(0.0),
         }),
+        "Woodpile" | "woodpile" => {
+            let spec = fullmag_ir::WoodpileSpecIR::from_parameters(params)
+                .map_err(|reason| ApiError::bad_request(format!("Object '{object_id}': {reason}")))?;
+            spec.validate_topology()
+                .map_err(|reason| ApiError::bad_request(format!("Object '{object_id}': {reason}")))?;
+            Ok(GeometryEntryIR::Woodpile {
+                name: geometry_name.to_string(),
+                spec,
+            })
+        }
         "WrinkleShell" | "wrinkle_shell" => {
             let profile_expr = params
                 .get("profile_expr")
@@ -4848,6 +4917,26 @@ mod tests {
             size <= 64 * 1024,
             "inline live command future is {size} bytes"
         );
+    }
+
+    #[test]
+    fn woodpile_lowering_preserves_the_owner_and_rejects_singular_contact() {
+        let mut geometry = SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Woodpile".into(),
+            geometry_params: serde_json::json!({"mode": "partition", "layers": 2}),
+            bounds_min: None,
+            bounds_max: None,
+        };
+        let lowered = scene_geometry_entry(&geometry, "object-17", "object-17", 0).unwrap();
+        let value = serde_json::to_value(lowered).unwrap();
+        assert_eq!(value["kind"], "woodpile");
+        assert_eq!(value["name"], "object-17");
+        assert_eq!(value["mode"], "partition");
+        assert_eq!(value["axis_spacing"], 1.8e-8);
+        geometry.geometry_params["axis_spacing"] = serde_json::json!(2e-8);
+        assert!(scene_geometry_entry(&geometry, "object-17", "object-17", 0).is_err());
     }
 
     #[test]

@@ -28864,6 +28864,258 @@
         ],
         "type": "object"
       },
+      "MeshLocalCoverageResource": {
+        "properties": {
+          "applied": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "excluded": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "found": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "measured": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unmeasured": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected",
+          "found",
+          "excluded",
+          "applied",
+          "measured",
+          "unmeasured",
+          "complete"
+        ],
+        "type": "object"
+      },
+      "MeshLocalFieldOriginResource": {
+        "properties": {
+          "angle_rad": {
+            "format": "double",
+            "type": "number"
+          },
+          "edge_length_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "field_revision": {
+            "type": "string"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "part_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "generation_id",
+          "part_id",
+          "field_revision",
+          "metric",
+          "angle_rad",
+          "edge_length_m"
+        ],
+        "type": "object"
+      },
+      "MeshLocalMeasurementResource": {
+        "properties": {
+          "air_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "basis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "invalid_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "magnetic_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "median_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "metric": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_mean_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "p95_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "weak_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "weak_groups": {
+            "items": {
+              "$ref": "#/components/schemas/MeshLocalWeakGroupResource"
+            },
+            "type": "array"
+          },
+          "weak_groups_truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "MeshLocalQualityOriginResource": {
+        "properties": {
+          "element_index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "metric": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "generation_id",
+          "element_index",
+          "metric"
+        ],
+        "type": "object"
+      },
+      "MeshLocalWeakGroupResource": {
+        "properties": {
+          "center_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "invalid_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_mean_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "center_m",
+          "size_m",
+          "invalid_count"
+        ],
+        "type": "object"
+      },
       "MeshMixedCertificateFamilyQualityGateResource": {
         "properties": {
           "family": {
@@ -29288,6 +29540,15 @@
             "additionalProperties": true,
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "Mesh revision from which the editor started this full policy replacement.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -30085,6 +30346,26 @@
               "null"
             ]
           },
+          "coverage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeshLocalCoverageResource"
+              }
+            ]
+          },
+          "field_origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeshLocalFieldOriginResource"
+              }
+            ]
+          },
           "gmsh_field_id": {
             "format": "int64",
             "type": [
@@ -30092,8 +30373,55 @@
               "null"
             ]
           },
+          "hit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "type": "string"
+          },
+          "measurement": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeshLocalMeasurementResource"
+              }
+            ]
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeshLocalQualityOriginResource"
+              }
+            ]
+          },
+          "owner_object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pair_component_basis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pair_components": {
+            "description": "Connected interface patches, or face-connected Tet4 sets for a gap anchor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "params": {
             "type": [
@@ -30102,6 +30430,24 @@
             ]
           },
           "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_target": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "rule_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_name": {
             "type": [
               "string",
               "null"
@@ -30148,6 +30494,18 @@
       },
       "MeshRealizedSizeFieldsResource": {
         "properties": {
+          "input_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mesh_generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "realized_size_fields": {
             "$ref": "#/components/schemas/MeshRealizedSizeFieldsPayload"
           },
@@ -97217,6 +97575,9 @@
           },
           "404": {
             "description": "No active workspace or object"
+          },
+          "409": {
+            "description": "Object mesh policy changed since the draft revision"
           }
         },
         "tags": [
@@ -130217,6 +130578,9 @@
           },
           "404": {
             "description": "No active workspace or object"
+          },
+          "409": {
+            "description": "Object mesh policy changed since the draft revision"
           }
         },
         "tags": [

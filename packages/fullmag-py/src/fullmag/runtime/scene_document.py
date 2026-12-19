@@ -1935,6 +1935,15 @@ def build_builder_from_scene_document(
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})
+    if study.get("mesh_interfaces"):
+        from fullmag.meshing._local_rules import with_interface_fields
+        policies = with_interface_fields(
+            {g["object_id"]: g.get("mesh") for g in geometries if g["role"] == "magnet"},
+            study["mesh_interfaces"],
+        )
+        for geometry in geometries:
+            if geometry["object_id"] in policies:
+                geometry["mesh"] = policies[geometry["object_id"]]
     execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
     _validate_stage_execution_intent(study.get("stages"), study.get("study_pipeline"))
     output_storage = study.get("output_storage")
@@ -2116,6 +2125,11 @@ def build_builder_from_scene_document(
         "excitation_analysis": excitation_analysis,
     }
     builder.update(execution_intent)
+    defaults = study.get("mesh_defaults")
+    mesh = builder["mesh"]
+    if isinstance(defaults, Mapping) and isinstance(mesh, Mapping):
+        if not mesh.get("periodic_pair_ids") and defaults.get("periodic_pair_ids"):
+            builder["mesh"] = {**mesh, "periodic_pair_ids": defaults["periodic_pair_ids"]}
     if "shared_domain_mesh_source" in study:
         from fullmag.runtime.domain_mesh_source import validate_scene_domain_marker_owners
         source = validate_scene_domain_marker_owners(study["shared_domain_mesh_source"], scene.get("objects") or [])

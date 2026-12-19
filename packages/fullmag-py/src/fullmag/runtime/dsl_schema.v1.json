@@ -918,7 +918,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -1843,6 +1843,215 @@
         }
       ],
       "summary": "Configure mesh generation parameters.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "GeometryMeshHandle.local_rule": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.local_rule",
+      "name": "local_rule",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Immutable rule identity.",
+          "name": "id",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+          "required": true,
+          "validation": "Nonempty and unique on the owner."
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Editable label.",
+          "name": "name",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+          "required": true,
+          "validation": "Nonempty."
+        },
+        {
+          "annotation": "Mapping[str, object]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Object, region, shape, pair or crossing.",
+          "name": "target",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+          "required": true,
+          "unit": "SI",
+          "validation": "Selector must resolve unambiguously."
+        },
+        {
+          "alias_of": "maximum_element_size",
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Maximum target size.",
+          "name": "hmax",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
+          "required": true,
+          "unit": "m",
+          "validation": "Finite and positive."
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Transition to the background.",
+          "name": "transition",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
+          "required": false,
+          "unit": "m",
+          "validation": "Finite and nonnegative."
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "object",
+          "default_repr": "'object'",
+          "kind": "keyword_only",
+          "meaning": "Frame of manual coordinates.",
+          "name": "frame",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame",
+          "required": false,
+          "validation": "world or object."
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "keyword_only",
+          "meaning": "Whether to apply the rule.",
+          "name": "enabled",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled",
+          "required": false,
+          "validation": "Boolean."
+        },
+        {
+          "annotation": "Sequence[str]",
+          "control": "string_list",
+          "default": [],
+          "default_repr": "()",
+          "kind": "keyword_only",
+          "meaning": "Exceptions for this rule.",
+          "name": "exclude",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude",
+          "required": false,
+          "validation": "Unique resolved hit IDs."
+        },
+        {
+          "annotation": "Mapping[str, float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Size by hit ID.",
+          "name": "overrides",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive finite values on included hits."
+        },
+        {
+          "annotation": "Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Evidence for a static quality rule.",
+          "name": "origin",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin",
+          "required": false,
+          "validation": "Generation, element index and quality metric."
+        },
+        {
+          "annotation": "Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Evidence for a static angle rule.",
+          "name": "field_origin",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
+          "required": false,
+          "unit": "SI",
+          "validation": "Generation, revision, part, angle and edge length."
+        }
+      ],
+      "summary": "Attach a version-independent FEM selection to this object (lengths in m).",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "GeometryMeshHandle.material_pairs": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.material_pairs",
+      "name": "material_pairs",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "Material | MagnetoelasticMaterial | PublishedMaterialVersion",
+          "control": "material_ref",
+          "kind": "positional_or_keyword",
+          "meaning": "Other parameter for GeometryMeshHandle.material_pairs (Material | MagnetoelasticMaterial | PublishedMaterialVersion).",
+          "name": "other",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for GeometryMeshHandle.material_pairs (str).",
+          "name": "id",
+          "required": true
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "alias_of": "maximum_element_size",
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Maximum finite-element mesh edge length in meters.",
+          "name": "hmax",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Transition parameter for GeometryMeshHandle.material_pairs (float).",
+          "name": "transition",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[str]",
+          "control": "string_list",
+          "default": [],
+          "default_repr": "()",
+          "kind": "keyword_only",
+          "meaning": "Exclude parameter for GeometryMeshHandle.material_pairs (Sequence[str]).",
+          "name": "exclude",
+          "required": false
+        }
+      ],
+      "summary": "Expand current whole-object material assignments into explicit interface rules.",
       "surface": [
         "study",
         "flat",
@@ -19187,12 +19396,13 @@
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Pitch parameter for MeanderAntennaLayout (float | None).",
+          "meaning": "Pitch parameter for MeanderAntennaLayout (m).",
           "name": "pitch",
-          "required": false
+          "required": false,
+          "unit": "m"
         },
         {
           "annotation": "float | None",
@@ -23125,12 +23335,12 @@
       "params": [
         {
           "annotation": "Vector3",
-          "control": "quantity",
+          "control": "expression",
           "kind": "positional_or_keyword",
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "Vector3",
@@ -31304,7 +31514,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "A float32 lattice of 3-vectors in tesla (mumax3 ``newVectorMask``).",
@@ -31372,7 +31582,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "Rebuild a mask from its IR payload (used by exported scripts).",
@@ -31592,6 +31802,182 @@
         }
       ],
       "summary": "Strict authoring request for a 2.5D nonlinear waveguide orbit.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.Woodpile": {
+      "aliases": [
+        "Woodpile"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.Woodpile",
+      "name": "Woodpile",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Layer count",
+          "min": 1,
+          "name": "layers",
+          "problem_ir": "geometry.entries[].layers",
+          "required": false,
+          "unit": "1",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 3,
+          "default_repr": "3",
+          "kind": "positional_or_keyword",
+          "meaning": "Rods in each layer",
+          "min": 1,
+          "name": "rods_per_layer",
+          "problem_ir": "geometry.entries[].rods_per_layer",
+          "required": false,
+          "unit": "1",
+          "validation": "Positive, up to 2500 rods overall"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 3e-07,
+          "default_repr": "3e-07",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Tip-to-tip length",
+          "min": 0,
+          "name": "length",
+          "problem_ir": "geometry.entries[].length",
+          "required": false,
+          "unit": "m",
+          "validation": "Greater than twice the radius"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 3e-08,
+          "default_repr": "3e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Horizontal radius",
+          "min": 0,
+          "name": "radius",
+          "problem_ir": "geometry.entries[].radius",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Vertical half-height",
+          "min": 0,
+          "name": "half_height",
+          "problem_ir": "geometry.entries[].half_height",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 9e-08,
+          "default_repr": "9e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "In-plane spacing",
+          "min": 0,
+          "name": "pitch",
+          "problem_ir": "geometry.entries[].pitch",
+          "required": false,
+          "unit": "m",
+          "validation": "Parallel rods must be disjoint"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.8e-08,
+          "default_repr": "1.8e-08",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Vertical spacing",
+          "min": 0,
+          "name": "axis_spacing",
+          "problem_ir": "geometry.entries[].axis_spacing",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive, only adjacent layers can intersect"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Normal offset, zero for solid rods",
+          "min": 0,
+          "name": "shell_thickness",
+          "problem_ir": "geometry.entries[].shell_thickness",
+          "required": false,
+          "unit": "m",
+          "validation": "Below the smallest radius of curvature"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Lateral shift on layers 2 and 3 of each repeat",
+          "name": "stagger",
+          "problem_ir": "geometry.entries[].stagger",
+          "required": false,
+          "unit": "m",
+          "validation": "Crossings must remain on straight spans"
+        },
+        {
+          "annotation": "Literal['union', 'partition', 'separate']",
+          "choices": [
+            "union",
+            "partition",
+            "separate"
+          ],
+          "control": "select",
+          "default": "union",
+          "default_repr": "'union'",
+          "kind": "positional_or_keyword",
+          "meaning": "Topology",
+          "name": "mode",
+          "problem_ir": "geometry.entries[].mode",
+          "required": false,
+          "validation": "union, partition or separate"
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "woodpile",
+          "default_repr": "'woodpile'",
+          "kind": "positional_or_keyword",
+          "meaning": "Geometry label",
+          "name": "name",
+          "problem_ir": "geometry.entries[].name",
+          "required": false,
+          "validation": "Nonempty"
+        }
+      ],
+      "summary": "Finite FEM stack of orthogonal, elliptically rounded rods (lengths in m).",
       "surface": [
         "study",
         "flat",
@@ -41037,7 +41423,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -41946,11 +42332,12 @@
       "params": [
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "kind": "positional_or_keyword",
-          "meaning": "Pitch parameter for texture.artificial_spin_ice (float).",
+          "meaning": "Pitch parameter for texture.artificial_spin_ice (m).",
           "name": "pitch",
-          "required": true
+          "required": true,
+          "unit": "m"
         },
         {
           "annotation": "Literal['square', 'kagome']",
@@ -48156,7 +48543,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "An empty array mask (mumax3 ``newVectorMask``), by default on the FDM grid.",
@@ -53777,7 +54164,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1990",
+      "description": "Enum choices from fullmag/model/problem.py:2030",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -53833,7 +54220,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2184",
+      "description": "Enum choices from fullmag/model/problem.py:2224",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -53863,7 +54250,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1984",
+      "description": "Enum choices from fullmag/model/problem.py:2024",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -53877,7 +54264,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1997",
+      "description": "Enum choices from fullmag/model/problem.py:2037",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -53905,7 +54292,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2002",
+      "description": "Enum choices from fullmag/model/problem.py:2042",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -55132,6 +55519,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "5c8ca0b574001be71fc9a7bbc0d01746ef348165fe1e7942aaf8dd400411cfb5",
+  "schema_sha256": "3e9de840339d9bfa8a44ca9ffe0fb7faac7f858fd3f0f7fb5e15495a3d126e35",
   "schema_version": "dsl_schema.v1"
 }

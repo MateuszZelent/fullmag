@@ -11,9 +11,16 @@ import {
   Settings2,
   SlidersHorizontal,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import type { JsonObject } from "@/kernel/api/apiTypes";
+import { cadSelection, type CadCatalog, type CadTarget } from "@/shared/domain/mesh/cadSelection";
+import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { ownerWoodpile, readLocalMeshRules, validateLocalMeshFields } from "@/shared/domain/mesh/localRules";
+import { minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
+import { CadReferencePreview } from "./CadRuleEditor";
+import { LocalRuleEditor } from "./LocalRuleEditor";
+import { ImportedStlSummary } from "./ImportedStlSummary";
+import type { JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
@@ -130,6 +137,31 @@ function asNumber(value: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
+}
+
+function objectFieldReportText(
+  value: unknown, objectId: string, generation: string | null | undefined, revision: number | null | undefined,
+): string {
+  const resource = asRecord(value);
+  const summary = asRecord(asRecord(resource?.size_field)?.realization_summary);
+  const id = asString(summary?.mesh_generation_id);
+  if (!resource || !summary || !id || resource.object_id !== objectId || summary.status === "unavailable") {
+    return "Report unavailable";
+  }
+  if (summary.status === "stale" || (generation && id !== generation) ||
+      (revision != null && resource.revision !== revision)) {
+    return "Out of date · Rebuild to verify the saved fields";
+  }
+  const counts = [summary.reported, summary.hits, summary.applied, summary.skipped];
+  if (summary.status !== "current" ||
+      !counts.every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) {
+    return "Report unavailable";
+  }
+  return [
+    `${summary.reported} reported`, `${summary.hits} hits`, `${summary.applied} applied`,
+    `${summary.skipped} skipped`, summary.rejected ? `${summary.rejected} rejected` : "",
+    summary.requested ? `${summary.requested} requested` : "", id,
+  ].filter(Boolean).join(" · ");
 }
 
 function formatLengthSmartLocal(meters: number | null | undefined): string | null {
@@ -319,15 +351,35 @@ export function ObjectMeshInspectorSpecPanel({
     recordField(reportRecord, "effective_target"),
   ) as JsonObject | null;
 
+  // A PUT replaces the full policy, including fields hidden on other tabs.
+  // Keep the entire authoring baseline until the user resolves a conflict.
+  const policyKey = JSON.stringify([sessionScopeKey, objectId]);
+  const [pinned, setPinned] = useState<{
+    key: string;
+    resource: MeshObjectConfigResource;
+    expectedRevision: number;
+  } | null>(null);
+  const draftBase = pinned?.key === policyKey ? pinned : null;
+  const latest = policyRes.data?.object_id === objectId ? policyRes.data : null;
+  const onDraftDirtyChange = useCallback((dirty: boolean) => {
+    setPinned((previous) => {
+      if (!dirty) return null;
+      if (previous?.key === policyKey || !latest) return previous;
+      return { key: policyKey, resource: latest, expectedRevision: latest.revision };
+    });
+  }, [latest, policyKey]);
+  const expectedRevision = draftBase?.expectedRevision ?? latest?.revision;
+  const conflict = draftBase && latest && latest.revision !== draftBase.expectedRevision
+    ? latest.revision : null;
   const resource = useMemo(
     () =>
-      policyRes.data ?? {
+      draftBase?.resource ?? latest ?? {
         config: null,
         effective_config: null,
         object_id: objectId,
         revision: 0,
       },
-    [objectId, policyRes.data],
+    [draftBase, latest, objectId],
   );
 
   const baseline = useMemo<ObjectMeshSpecDraft>(() => {
@@ -398,6 +450,28 @@ export function ObjectMeshInspectorSpecPanel({
     };
   }, [automaticBodyActive, objectId, preparedAutomaticMesh]);
 
+  const [ruleEdit, setRuleEdit] = useState<KernelEventMap["mesh:local-rule-edit"] | null>(null);
+  const pendingEdit = ruleEdit?.objectId === objectId ? ruleEdit : null;
+  const cadRequest = selection.ref?.type === "scene-object" ? selection.ref.cadRequest : undefined;
+  const cadReferenceOnly = !!cadRequest && (sceneObject?.role === "solid" || sceneObject?.role === "carrier");
+  const appliedCadRequest = useRef<string | null>(null);
+  const cadCatalog = useRef<CadCatalog | null | undefined>(undefined);
+  const sceneRevision = scene.data?.scene_revision ?? scene.data?.revision ?? null;
+  useEffect(() => {
+    if (!cadRequest || !femMode || !objectId || !sceneObject || (!cadReferenceOnly && policyRes.status !== "ready") ||
+        appliedCadRequest.current === cadRequest) return;
+    appliedCadRequest.current = cadRequest;
+    setRuleEdit({ objectId, openCad: true });
+  }, [cadRequest, cadReferenceOnly, sceneObject, femMode, objectId, policyRes.status]);
+  useEffect(() => {
+    if (!femMode || !objectId || policyRes.status !== "ready") return;
+    const off = kernel.bus.on("mesh:local-rule-edit", (edit) => {
+      if (edit.objectId === objectId) setRuleEdit(edit);
+    });
+    kernel.bus.emit("mesh:local-rule-editor-ready", { objectId });
+    return () => off();
+  }, [femMode, kernel.bus, objectId, policyRes.status]);
+
   const [restoredOverrides, setRestoredOverrides] =
     useState<Partial<ObjectMeshSpecDraft> | undefined>(undefined);
   const [statusFeedback, setStatusFeedback] = useState<{
@@ -462,20 +536,16 @@ export function ObjectMeshInspectorSpecPanel({
     [qualityRaw],
   );
 
-  const realizedObjectSizeFields = useMemo(() => {
-    const sizeFieldRecord = asRecord(asRecord(sizeFieldRes.data)?.size_field);
-    return Array.isArray(recordField(sizeFieldRecord, "size_fields"))
-      ? (recordField(sizeFieldRecord, "size_fields") as unknown[])
-      : [];
-  }, [sizeFieldRes.data]);
-  const sizeFieldKinds = useMemo(() => {
-    const kinds: string[] = [];
-    for (const entry of realizedObjectSizeFields) {
-      const k = asString(asRecord(entry)?.kind);
-      if (k) kinds.push(k);
-    }
-    return kinds;
-  }, [realizedObjectSizeFields]);
+  const savedFieldsText = useMemo(() => {
+    if (!latest || policyRes.status !== "ready") return "Saved size fields unavailable";
+    const saved = latest.config?.size_fields;
+    const entries = Array.isArray(saved) ? saved : [];
+    const disabled = entries.filter((entry) => {
+      const field = asRecord(entry);
+      return field?.kind === "LocalRule" && asRecord(field.params)?.enabled === false;
+    });
+    return `Saved size fields · ${entries.length} · ${disabled.length} disabled`;
+  }, [latest, policyRes.status]);
 
   const buildHistoryEntries = useMemo(() => {
     const rawHistory =
@@ -498,6 +568,18 @@ export function ObjectMeshInspectorSpecPanel({
   }, [buildHistoryRes.data, objectId]);
 
   const sessionStatusData = sessionStatusHooks.useSessionStatusSelector((s) => s.data);
+  const fieldReportText = sizeFieldRes.status === "loading" ? "Loading report…"
+    : sizeFieldRes.status !== "ready" || ("refreshError" in sizeFieldRes && sizeFieldRes.refreshError)
+      ? "Report unavailable"
+      : objectFieldReportText(sizeFieldRes.data, objectId,
+          sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id,
+          sessionStatusData?.resources?.mesh_revision);
+  const reportSummary = asRecord(asRecord(asRecord(sizeFieldRes.data)?.size_field)?.realization_summary);
+  const currentGeneration = sessionStatusData?.resources?.domain_generation_id ?? sessionStatusData?.domain?.generation_id;
+  const reportGeneration = sizeFieldRes.status === "ready" && reportSummary?.status === "current" &&
+    reportSummary.mesh_generation_id === currentGeneration && asRecord(sizeFieldRes.data)?.object_id === objectId &&
+    asRecord(sizeFieldRes.data)?.revision === sessionStatusData?.resources?.mesh_revision &&
+    !("refreshError" in sizeFieldRes && sizeFieldRes.refreshError) ? currentGeneration : null;
   const commandContext = useMemo(
     () =>
       createCommandContext("inspector", kernel, {
@@ -554,6 +636,31 @@ export function ObjectMeshInspectorSpecPanel({
       if ("error" in built) {
         throw new Error(built.error);
       }
+      const localError = validateLocalMeshFields(built.request.config?.size_fields, objectId, scene.data?.objects);
+      if (localError) throw new Error(localError);
+      const localRules = readLocalMeshRules(built.request.config?.size_fields);
+      const cad = localRules.filter(rule => rule.enabled && rule.target.kind === "cad");
+      if (cad.length) {
+        if (sceneRevision == null || scene.status !== "ready") throw Error("Wait for the current CAD scene.");
+        // The server also resolves every selector against the pinned revision,
+        // including rules edited directly via the advanced JSON panel.
+        const catalog = cadCatalog.current;
+        if (catalog !== undefined && catalog?.revision !== sceneRevision) {
+          throw Error("Wait for a CAD catalog matching the current scene before applying.");
+        }
+        if (catalog) {
+          for (const rule of cad) {
+            const error = cadSelection(catalog.entities, rule.target as CadTarget, objectId).error;
+            if (error) throw Error(rule.name + " · " + error);
+          }
+        }
+      }
+      const sizeError = minimumSizeConflict(
+        localRules,
+        asNumber(built.request.config?.minimum_element_size ?? built.request.config?.hmin),
+        ownerWoodpile(scene.data?.objects?.find((obj) => obj.id === objectId)),
+      );
+      if (sizeError) throw new Error(sizeError);
       const wireRequest = built.request.config
         ? {
             ...built.request,
@@ -561,12 +668,26 @@ export function ObjectMeshInspectorSpecPanel({
           }
         : { config: null };
 
-      const next = await kernel.api.meshing.replaceObjectPolicy(
-        objectId,
-        wireRequest,
-        sessionScopeKey ? { sessionScopeKey } : undefined,
-      );
-      const nextRev = typeof next?.revision === "number" ? next.revision : `w5:${Date.now()}`;
+      if (!sessionScopeKey || expectedRevision == null || !latest) {
+        throw new Error("Wait for the saved object policy before applying.");
+      }
+      if (conflict != null) {
+        throw new Error("Review the newer mesh policy. Choose Keep draft or Revert before applying.");
+      }
+      let next: MeshObjectConfigResource;
+      try {
+        next = await meshPolicyResourceCache.saveObjectPolicyWithReadback(
+          kernel.api.meshing,
+          objectId,
+          { ...wireRequest, expected_revision: expectedRevision,
+            ...(cad.length && sceneRevision != null ? { expected_scene_revision: sceneRevision } : {}) },
+          sessionScopeKey,
+        );
+      } catch (error) {
+        policyRes.refetch();
+        throw error;
+      }
+      const nextRev = next.revision;
       if (sessionScopeKey && next && typeof next.revision === "number") {
         meshPolicyResourceCache.publishCommittedMeshPolicyResource?.(
           kernel.resources,
@@ -622,33 +743,60 @@ export function ObjectMeshInspectorSpecPanel({
         policyMutationToken,
       );
       setRestoredOverrides(undefined);
+      setStatusFeedback(null);
+      setPinned((previous) => previous?.key === policyKey
+        ? { key: policyKey, resource: next, expectedRevision: next.revision }
+        : previous);
       return true;
     },
     [
+      conflict,
+      expectedRevision,
+      latest,
+      policyKey,
+      policyRes,
       kernel.api.meshing,
       kernel.api.resourceCacheScope,
       kernel.resources,
       automaticBodyActive,
       baseline,
       objectId,
+      scene.data?.objects,
+      scene.status,
+      sceneRevision,
       sessionScopeKey,
       setRestoredOverrides,
       topologyCapabilities,
     ],
   );
 
+  const applyRef = useRef<(() => Promise<boolean>) | null>(null);
   const runMeshBuildCommand = useCallback(
     async (
       commandId: "mesh.build-selected" | "mesh.build-shared-domain",
       currentDraft: ObjectMeshSpecDraft,
       baseDraft: ObjectMeshSpecDraft,
     ) => {
-      if (JSON.stringify(currentDraft) !== JSON.stringify(baseDraft)) {
-        await persistObjectPolicy(currentDraft);
+      try {
+        if (JSON.stringify(currentDraft) !== JSON.stringify(baseDraft)) {
+          if (!await applyRef.current?.()) return;
+        }
+        const result = await kernel.commands.execute(commandId, commandContext);
+        if (result.status === "failed" || result.status === "pending") {
+          setStatusFeedback({
+            tone: result.status === "failed" ? "err" : "warn",
+            text: result.message ?? (result.status === "failed"
+              ? "Build failed. Review the build report." : "Build completion is unconfirmed."),
+          });
+        }
+      } catch (error) {
+        setStatusFeedback({
+          tone: "err",
+          text: error instanceof Error ? error.message : "The mesh operation failed.",
+        });
       }
-      await kernel.commands.execute(commandId, commandContext);
     },
-    [commandContext, kernel.commands, persistObjectPolicy],
+    [commandContext, kernel.commands],
   );
 
   const hoverSizeDistributionBin = useCallback(
@@ -913,6 +1061,20 @@ export function ObjectMeshInspectorSpecPanel({
       },
       notices: (d) => {
         const notices: InspectorNotice<ObjectMeshSpecDraft>[] = [];
+        if (conflict != null) {
+          notices.push({
+            id: "object-policy-revision",
+            title: "Object mesh policy changed",
+            text: `The draft started at revision ${expectedRevision}. The current revision is ${conflict}. Revert to load it, or keep the draft and Apply to replace the saved policy.`,
+            tone: "warn",
+            quickFix: {
+              label: "Keep draft",
+              onApply: () => setPinned((value) => value?.key === policyKey
+                ? { ...value, expectedRevision: conflict }
+                : value),
+            },
+          });
+        }
         if (statusFeedback) {
           notices.push({
             id: "restore-feedback",
@@ -1111,8 +1273,8 @@ export function ObjectMeshInspectorSpecPanel({
                     }}
                   >
                     {JSON.stringify(ctx.draft) !== JSON.stringify(ctx.baseline)
-                      ? "Apply & Build Object Mesh"
-                      : "Build Object Mesh"}
+                      ? "Apply & Build Domain from Selection"
+                      : "Build Domain from Selection"}
                   </Button>
                   <Button
                     size="sm"
@@ -1540,12 +1702,6 @@ export function ObjectMeshInspectorSpecPanel({
                   wide: true,
                 },
                 {
-                  format: () =>
-                    `${realizedObjectSizeFields.length} (${sizeFieldKinds.length > 0 ? sizeFieldKinds.join(", ") : "none"})`,
-                  label: "Realized object size fields",
-                  type: "readonly",
-                },
-                {
                   disabledReason: customDisabled,
                   key: "configText",
                   label: "Advanced policy JSON",
@@ -1558,6 +1714,62 @@ export function ObjectMeshInspectorSpecPanel({
               title: "Backend Gmsh & boundary-layer parameters",
             },
 
+            {
+              id: "local-rules",
+              icon: Grid3x3,
+              title: "Local size rules",
+              modeTabId: "refinement",
+              defaultOpen: true,
+              flush: true,
+              rows: [{
+                // Keep the draft, history and focus across policy and status refreshes.
+                key: "configText",
+                type: "custom",
+                wide: true,
+                render: (ctx) => (
+                  <>
+                    {geometryKind === "ImportedGeometry" && (
+                      <ImportedStlSummary
+                        geometry={geometryRec}
+                        objectId={objectId}
+                        sceneRevision={scene.data?.scene_revision ?? scene.data?.revision}
+                      />
+                    )}
+                    <div className="mb-2 space-y-1 break-words text-xs tabular-nums">
+                      <p>{savedFieldsText}</p>
+                      <p>Object build report · {fieldReportText}</p>
+                    </div>
+                    {cadReferenceOnly ? <CadReferencePreview objectId={objectId} sceneRevision={sceneRevision}
+                      onOpened={pendingEdit ? () => setRuleEdit(null) : undefined} /> : <LocalRuleEditor
+                      key={JSON.stringify([sessionScopeKey, objectId])}
+                      configText={ctx.draft.configText}
+                      custom={ctx.draft.policyMode === "custom"}
+                      disabled={policyRes.status !== "ready" && !draftBase}
+                      hmax={ctx.draft.maximumElementSize}
+                      hmin={ctx.draft.minimumElementSize}
+                      objectId={objectId}
+                      objects={scene.data?.objects ?? []}
+                      pending={pendingEdit}
+                      sceneRevision={sceneRevision}
+                      catalogRef={cadCatalog}
+                      savedFields={latest?.config?.size_fields}
+                      reportGeneration={reportGeneration}
+                      onConsumed={() => setRuleEdit(null)}
+                      onChange={(configText, custom) => {
+                        ctx.setField("configText", configText);
+                        ctx.patchDraft({
+                          policyMode: custom ? "custom" : "inherit",
+                          present: custom,
+                          ...(configText === ctx.baseline.configText
+                            ? { configSynchronized: ctx.baseline.configSynchronized }
+                            : {}),
+                        });
+                      }}
+                    />}
+                  </>
+                ),
+              }],
+            },
             // TAB 2: Refinement & Size Fields
             {
               defaultOpen: true,
@@ -2004,10 +2216,14 @@ export function ObjectMeshInspectorSpecPanel({
     automaticBodySummary,
     buildHistoryEntries,
     commandContext,
+    conflict,
+    expectedRevision,
+    policyKey,
     effectiveTarget,
     fdmMode,
     fdmModel,
     geometryKind,
+    geometryRec,
     hoverSizeDistributionBin,
     kernel.commands,
     kernel.selection,
@@ -2016,15 +2232,22 @@ export function ObjectMeshInspectorSpecPanel({
     femMode,
     sceneObject?.role,
     persistObjectPolicy,
+    draftBase,
+    pendingEdit,
+    cadReferenceOnly,
+    sceneRevision,
+    reportGeneration,
+    latest,
+    policyRes.status,
     qualityRes.data,
     qualityStatistics,
-    realizedObjectSizeFields.length,
+    savedFieldsText,
     resource,
     runMeshBuildCommand,
     scene.data,
     sessionScopeKey,
     setStatusFeedback,
-    sizeFieldKinds,
+    fieldReportText,
     statusFeedback,
     topologyCapabilities,
     topologyRes.data,
@@ -2032,7 +2255,14 @@ export function ObjectMeshInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
+      key={policyKey}
       baseline={displayBaseline}
+      onDraftDirtyChange={onDraftDirtyChange}
+      applyRef={applyRef}
+      options={selection.ref?.type === "scene-object"
+        ? { initialModeTabId: selection.ref.initialMeshTab }
+        : undefined}
+      requestedModeTabId={pendingEdit ? "refinement" : undefined}
       seedStagedOverrides={restoredOverrides}
       selection={selection}
       spec={spec}

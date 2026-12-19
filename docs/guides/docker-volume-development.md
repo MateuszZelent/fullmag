@@ -643,6 +643,21 @@ grupy. Oryginalny RunIntent, zablokowany katalog, dzierżawa, ledger i przyczyna
 awarii pozostają w archiwum. Następne wywołanie `run-script` wymaga jawnego
 startu nowej generacji.
 
+Jeśli operator anulował przed startem przygotowania ręczne zadanie FEM CPU
+z jednym krokiem `relax` i starszy scheduler zakończył się komunikatem
+`preparation supervisor found a released lease without a durable process exit`,
+użyj `stop-diagnostic-volume --cancelled-before-spawn --iteration-attempt <iteration> --pending-activation <activation> --preview`
+z pinami grupy opisanymi wyżej. Kontroler wymaga zgodności intencji anulowania,
+zablokowanego zadania w stanie `cancelled`, zamkniętego pozwolenia, zwolnionej
+dzierżawy bez postępu i dowodu `preparation_no_spawn` z prywatnego ledgera.
+Sprawdza skróty plików, tożsamość obu usług i brak wyników w przebiegu.
+Po sprawdzeniu planu zastąp `--preview` argumentami
+`--apply --expected-plan-sha256 <plan_sha256>`. Tylko po potwierdzeniu
+`stopped-awaiting-fresh-archive` zarchiwizuj tę generację przez
+`recreate-volume --fresh-state --retire-only --held-fem-study-plan-sha256 <plan_sha256>`
+z pinami grupy, bez argumentów aktywacji i iteracji. Zachowaj archiwum.
+Następny start grupy otwiera pustą sesję. Stare żądanie pozostaje zamknięte.
+
 Jeżeli początkowy odczyt `namespaces/current.json` podczas takiej archiwizacji
 pozostawił kontener w stanie `Created`, przekaż jego pełny ID przez
 `--pending-namespace-read` przy powtórzeniu tej samej przypiętej archiwizacji.

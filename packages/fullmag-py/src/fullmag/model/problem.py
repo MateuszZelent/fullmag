@@ -163,6 +163,20 @@ def _fem_verified_source_snapshot_sha256() -> str | None:
     return raw if _SHA256_RE.fullmatch(raw) is not None else None
 
 
+def _region_geometry_cache_contract(
+    regions: Sequence[Mapping[str, object]] | None,
+) -> dict[str, str]:
+    # Older regional meshes could ignore rotations and cylinder end caps.
+    # Keep unrelated cache entries valid, including material-only regions.
+    if any(
+        region.get("enabled", True)
+        and (region.get("mesh_policy") is not None or region.get("realization_policy") == "conformal")
+        for region in regions or ()
+    ):
+        return {"region_field_geometry": "rigid_finite.v1"}
+    return {}
+
+
 def _fem_resolved_mesh_policy_sha256(
     hints: FEM,
     *,
@@ -199,6 +213,7 @@ def _fem_resolved_mesh_policy_sha256(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "gmsh_version": MIXED_SHARED_GMSH_VERSION,
         "gmsh_threads": 1,
         "repair_algorithm_id": MIXED_REPAIR_ALGORITHM,
@@ -939,6 +954,7 @@ def _fem_shared_domain_cache_document(
             for name, recipe in (per_object_recipes or {}).items()
         },
         "object_regions": [dict(region) for region in (object_regions or [])],
+        **_region_geometry_cache_contract(object_regions),
         "geometry_object_ids": {
             str(name): str(oid)
             for name, oid in sorted((geometry_object_ids or {}).items())
@@ -1149,12 +1165,31 @@ def build_geometry_assets_for_request(
             or (mesh_workflow or {}).get("domain_mesh_source")
             or (mesh_workflow or {}).get("frozen_magnetic_submesh_source")
             or (mesh_workflow or {}).get("operations")
-            or object_regions
         ):
             raise ValueError(
-                "automatic FEM mesh requires generated CAD geometry without pinned meshes, "
-                "explicit remeshing operations, or separately processed object regions"
+                "automatic FEM mesh requires generated CAD geometry without pinned meshes "
+                "or explicit remeshing operations"
             )
+        # The pilot samples one magnetic source per body marker. Sizing-only
+        # regions retain that marker and use the same fields on every trial.
+        for region in object_regions or ():
+            if not region.get("enabled", True):
+                continue
+            region_id = region.get("region_id")
+            if region.get("realization_policy") == "conformal":
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} requires a separate conformal "
+                    "marker. Use manual meshing for conformal regions."
+                )
+            if region.get("material_overrides") or region.get("texture_override"):
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} changes the magnetic source. "
+                    "Use manual meshing for regional material or texture overrides."
+                )
+            if region.get("mesh_policy") and region["shape"].get("kind") not in {"box", "cylinder", "sphere"}:
+                raise ValueError(
+                    f"automatic FEM mesh region {region_id!r} needs a box, cylinder or sphere for local sizing."
+                )
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
@@ -1230,7 +1265,11 @@ def build_geometry_assets_for_request(
                         {"geometry_name": geometry_name, "marker": marker}
                     )
 
-    if discretization.fdm is not None and not _airbox_estimate_only:
+    from fullmag.model.geometry import contains_woodpile
+    woodpile_fem = any(contains_woodpile(item) for item in geometries)
+    if woodpile_fem and (fdm_only or requested_backend == BackendTarget.HYBRID):
+        raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
+    if discretization.fdm is not None and not _airbox_estimate_only and not woodpile_fem:
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1261,7 +1300,7 @@ def build_geometry_assets_for_request(
             requested_backend == BackendTarget.AUTO
             and discretization.fem is not None
             and (discretization.fem.mesh is not None or bool(explicit_object_sources)
-                 or _automatic_mesh_inputs is not None)
+                 or _automatic_mesh_inputs is not None or woodpile_fem)
         )
     )
 
@@ -1978,6 +2017,7 @@ def _geometry_asset_cache_key(
             for name, recipe in (per_object_recipes or {}).items()
         }
         payload["object_regions"] = list(object_regions or [])
+        payload.update(_region_geometry_cache_contract(object_regions))
     return json.dumps(payload, sort_keys=True)
 
 
@@ -4126,6 +4166,13 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        if runtime.backend_target in {BackendTarget.FDM, BackendTarget.HYBRID} or (
+            runtime.backend_target == BackendTarget.AUTO
+            and discretization is not None and discretization.fdm is not None and discretization.fem is None
+        ):
+            from fullmag.model.geometry import contains_woodpile
+            if any(contains_woodpile(geometry) for geometry in geometries):
+                raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
         if discretization is not None and discretization.fem is not None and discretization.fem.gpu_bb_preconditioner is not None:
             effective_device_is_gpu = (
                 runtime_device_override == "gpu"
@@ -4363,6 +4410,17 @@ class Problem:
                     },
                 }
         if include_geometry_assets:
+            from ..meshing._cad_entities import requires_cad
+
+            if requires_cad(geometry_mesh_workflow):
+                object_ids = self._geometry_object_ids()
+                geometry_mesh_workflow = {
+                    **geometry_mesh_workflow,
+                    "geometry_material_ids": {
+                        object_ids.get(m.geometry.geometry_name, m.geometry.geometry_name): m.material.name
+                        for m in self.magnets
+                    },
+                }
             per_object_recipes = {
                 magnet.geometry.geometry_name: magnet.mesh
                 for magnet in self.magnets

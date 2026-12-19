@@ -195,7 +195,7 @@ class FrontendImportCheckTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        paths = (*checks.IMPORT_FILES, *checks.MATERIAL_FILES, *checks.STL_FILES, *checks.ANTENNA_FILES, *checks.VISUALIZATION_FILES, *checks.FIELD_MAP_FILES, *checks.AIRBOX_FILES, *checks.CAMERA_FILES, *checks.TELEMETRY_FILES, 'scripts/typecheck-control-room.mjs', 'tsconfig.typecheck.json',
+        paths = (*checks.IMPORT_FILES, *checks.WOODPILE_FILES, *checks.MATERIAL_FILES, *checks.STL_FILES, *checks.ANTENNA_FILES, *checks.VISUALIZATION_FILES, *checks.FIELD_MAP_FILES, *checks.AIRBOX_FILES, *checks.CAMERA_FILES, *checks.TELEMETRY_FILES, 'scripts/typecheck-control-room.mjs', 'tsconfig.typecheck.json',
                  'tsconfig.json', 'next.config.ts', 'next.config.test.ts', 'vitest.config.ts', 'eslint.config.mjs', 'package.json',
                  'src/kernel/api/generated/openapi-v2.json', 'src/kernel/api/generated/openapi-v2-types.ts',
                  'src/kernel/api/generated/openapi-v2-client.ts', 'src/kernel/api/generated/openapi-v2-paths.ts')
@@ -219,6 +219,21 @@ class FrontendImportCheckTests(unittest.TestCase):
         result = checks.frontend_import_checks(self.control, self.root,
             identity or {'worktree_id': 'selected'}, scope=scope)
         return result, self.control.write.call_args.args[1]
+
+    def test_woodpile_source_checks_during_compile_are_not_api_evidence(self):
+        self.documents["backend"]["State"]["Health"]["Status"] = "starting"
+        code, proof = self.run_checks("frontend-woodpile")
+        self.assertEqual(code, 0)
+        self.assertEqual(proof["runtime_qualification"], "NOT VERIFIED")
+        self.assertEqual(proof["services_before"], proof["services_after"])
+        self.assertEqual([item["name"] for item in proof["commands"]],
+                         ["prepare", "typecheck", "vitest", "eslint", "react-doctor"])
+        for role, health in (("backend", "unhealthy"), ("frontend", "starting")):
+            self.documents["backend"]["State"]["Health"]["Status"] = "starting"
+            self.documents[role]["State"]["Health"]["Status"] = health
+            code, proof = self.run_checks("frontend-woodpile")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(proof["commands"], [])
 
     def test_material_full_gate_is_fixed_bounded_and_preserves_each_attempt(self):
         result, first = self.run_checks('frontend-materials-full')
@@ -707,6 +722,144 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             bash = '/bin/bash' if os.name == 'posix' else (shutil.which('bash') or 'bash')
             return subprocess.run([bash, '--noprofile', '--norc', '-c', program],
                                   env=environment, capture_output=True, text=True, timeout=15)
+
+    def test_woodpile_checks_have_explicit_targets_and_private_receipts(self):
+        import docker_authoring_contract_checks as authoring
+
+        for scope in ("woodpile-meshing-contracts", "woodpile-rust-contracts",
+                      "frontend-woodpile", "woodpile-qualify-AB", "woodpile-qualify-R2-both",
+                      "woodpile-qualify-F0.5-C0.5", "woodpile-convergence-cpu", "woodpile-convergence-gpu",
+                      "woodpile-r3-R1-static", "woodpile-r3-R2-rf", "woodpile-r3-R2-800mT-45deg"):
+            recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
+                      f"--source-root '/selected' --scope '{scope}'")
+            result = self.dispatch(recipe)
+            self.assertEqual(result.returncode, 0, (scope, result.stderr))
+            self.assertEqual(json.loads(result.stdout), ['--source-root', '/selected', '--scope', scope])
+            self.assertEqual(self.dispatch(recipe + '; echo BAD').returncode, 2)
+        inputs = authoring._source_hashes(Path(__file__).resolve().parents[1], woodpile=True)
+        self.assertIn("examples/fem_woodpile_mesh_qa.py", inputs)
+        commands = dict(checks.WOODPILE_COMMANDS)
+        for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
+                     "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
+                     "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
+            self.assertIn(path, commands["eslint"])
+        self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        for test in ("src/kernel/api/codecs/cadEntitiesCodec.test.ts", "src/shared/domain/mesh/cadSelection.test.ts"):
+            self.assertIn(test, commands["vitest"])
+            self.assertIn(test.replace(".test.ts", ".ts"), commands["eslint"])
+        self.assertIn("src/modules/viewport-3d/viewport3dInvalidation.test.ts", commands["vitest"])
+        doctor = commands["react-doctor"]
+        self.assertNotIn(".", doctor)
+        self.assertTrue(set(checks.WOODPILE_FILES).issubset(doctor))
+        self.assertIn("--no-score", doctor)
+        self.assertIn("--no-supply-chain", doctor)
+        self.assertFalse(any("@latest" in arg for arg in doctor))
+        rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
+        self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
+        api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
+        self.assertIn("cad_entities", api)
+        self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
+        for package, test in (("fullmag-session", "cancelled_preparation"),
+                              ("fullmag-runtime-control", "preparation_prelaunch"),
+                              ("fullmag-api-accepted-fem-preparation-scheduler", "preparation_prelaunch")):
+            self.assertTrue(any(package in cmd and test in cmd for cmd in rust))
+        self.assertTrue(any("fullmag-ir" in cmd and "--lib" in cmd and "cad_entities" in cmd for cmd in rust))
+        self.assertEqual(api[1:5], ('-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE'))
+        python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
+        self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
+        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py',
+                       'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
+            self.assertTrue(any(module in cmd for cmd in python))
+        for device in ('cpu', 'gpu'):
+            measure, = authoring.WOODPILE_COMMANDS['woodpile-convergence-' + device]
+            self.assertEqual(measure[-3:], ('tests/fem_woodpile_validation/convergence.py', '--device', device))
+            self.assertGreater(authoring._check_timeout('woodpile-convergence-' + device, measure), 3 * 600)
+        self.assertIn('typecheck', dict(checks.WOODPILE_COMMANDS))
+        self.assertTrue(all(test in dict(checks.WOODPILE_COMMANDS)['vitest']
+                            for test in checks.WOODPILE_TESTS))
+        command, = authoring.WOODPILE_COMMANDS['woodpile-qualify-AB']
+        self.assertEqual(command[-5:], ('--output', '-', '--case', 'A', 'B'))
+        self.assertNotIn("woodpile-qualify-unknown", authoring.WOODPILE_COMMANDS)
+        batches = ("AB", "resolution", "compact", "selection", "scale", "contact", "penetration", "R1", "stack")
+        covered = []
+        for batch in batches:
+            scope = "woodpile-qualify-" + batch
+            cmd, = authoring.WOODPILE_COMMANDS[scope]
+            trials = cmd[cmd.index("--case") + 1:]
+            self.assertGreater(authoring._check_timeout(scope, cmd), 600 * len(trials))
+            covered.extend(trials)
+        self.assertCountEqual(covered, authoring.WOODPILE_CASES)
+
+    def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
+        import docker_authoring_contract_checks as authoring
+
+        report = {"schema": "woodpile.convergence.v1", "device": "gpu",
+                  "trials": {key: {"status": "measured", "native": {"device": "gpu"}}
+                             for key in ("B", "C1", "C0.5", "E")}, "comparison": {"passed": True},
+                  "global_control": {"comparable": False}}
+        def output():
+            return ("WOODPILE_CONVERGENCE " + json.dumps(report) + "\n").encode()
+
+        gpu = "woodpile-convergence-gpu"
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report("woodpile-convergence-cpu", output())
+        global_trial = report["trials"].pop("E")
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report(gpu, output())
+        report["trials"]["E"] = {"status": "budget_exceeded"}
+        report["global_control"]["comparable"] = None
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+        report["trials"]["E"] = global_trial
+        report["global_control"]["comparable"] = False
+        report["trials"]["C1"]["native"]["device"] = "cpu"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._convergence_report(gpu, output())
+        report["trials"]["C1"] = {"status": "budget_exceeded"}
+        report["comparison"]["passed"] = False
+        self.assertEqual(authoring._convergence_report(gpu, output()), report)
+
+    def test_woodpile_r3_report_distinguishes_rf_from_static_and_keeps_failures(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = "woodpile-r3-R1-rf"
+        measure, = authoring.WOODPILE_COMMANDS[scope]
+        self.assertEqual(measure[-3:], ("tests/fem_woodpile_validation/r3.py", "--scenario", "R1-rf"))
+        self.assertNotIn("woodpile-r3-R2-rf-gpu", authoring.WOODPILE_COMMANDS)
+        report = dict(schema="woodpile.reconstruction.v1", scenario="R1-rf", device="cpu",
+                      case="R1", field_t=.79, angle_deg=45, response_requested=True,
+                      reproduction="NOT VERIFIED", seconds=600, memory_bytes=4096 << 20,
+                      trial=dict(status="measured", static_run_id="a", response_run_id="b",
+                                 static_device=dict(device="cpu", engine="fem_cpu_native"),
+                                 response_engine="native_fem.frequency_domain.production_cpu",
+                                 response=dict(frequency_hz=14.26e9), elapsed_s=12., peak_rss_bytes=20000000))
+        def output():
+            return ("WOODPILE_R3 " + json.dumps(report) + "\n").encode()
+
+        self.assertEqual(authoring._r3_report(scope, output()), report)
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report("woodpile-r3-R1-static", output())
+        report["trial"]["response_run_id"] = "a"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report(scope, output())
+        report["trial"] = dict(status="budget_exceeded", elapsed_s=601., peak_rss_bytes=4096 << 20)
+        self.assertEqual(authoring._r3_report(scope, output()), report)
+        report["reproduction"] = "verified"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report(scope, output())
+
+    def test_woodpile_report_requires_complete_trials_from_this_scope(self):
+        import docker_authoring_contract_checks as authoring
+
+        report = {"schema": "woodpile.mesh-qualification.v1", "solver_status": "NOT VERIFIED",
+                  "trials": {"A": {"status": "measured"}, "B": {"status": "measured"}},
+                  "locality": {"pass": True}}
+        output = ("native noise\nWOODPILE_REPORT " + json.dumps(report) + "\n").encode()
+        self.assertEqual(authoring._woodpile_report("woodpile-qualify-AB", output), report)
+        for scope, data in (("woodpile-qualify-R1", output), ("woodpile-qualify-AB", b""),
+                            ("woodpile-qualify-AB", output + output)):
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._woodpile_report(scope, data)
 
     def test_dispatches_only_literal_gsg_preparation_scope(self):
         recipe = ('python "/ignored/scripts/docker_volume_checks.py" '

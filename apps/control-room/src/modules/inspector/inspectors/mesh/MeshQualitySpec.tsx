@@ -13,7 +13,8 @@ import {
   type InspectorPanelProps,
   type InspectorSpec,
 } from "@/modules/inspector/shared";
-import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
   normalizeMeshQualityStatistics,
   type MeshQualityMetric,
@@ -27,7 +28,7 @@ import {
   sanitizeMeshDisplayText,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
 import { resolveMixedCertificateQualityPresentation } from "../../panels/mesh-details/MeshQualityGatesSection.model";
-import { resolveCurrentMixedCertificateQualityPresentation } from "../../panels/mesh-details/useMeshDetailsModel";
+import { resolveCurrentMixedCertificateQualityPresentation, useMeshDetailsRuntimeStatus } from "../../panels/mesh-details/useMeshDetailsModel";
 import type { MeshSizeDistributionHoverBin } from "../../panels/MeshQualityChart";
 import { emitMeshSizeHistogramHover } from "../../panels/meshSizeHistogramHover";
 import {
@@ -101,6 +102,7 @@ function adaptQualityGatesStatisticsFallback(
   if (metrics.length === 0) return normalized;
   const meanEdge = asNumber(statsRec.mean_edge_length_m);
   return {
+    generationId: normalized?.generationId ?? null,
     edgeLength:
       meanEdge !== null
         ? { max: null, mean: meanEdge, min: null, std: null }
@@ -126,9 +128,8 @@ export function MeshQualityInspectorSpecPanel({
   const kernel = useKernel();
   const sessionScopeKey =
     sessionRequestScopeKey(sessionStatusHooks.useSessionResourceIdentity()) ?? undefined;
-  const currentMeshRevision = sessionStatusHooks.useSessionStatusSelector(
-    (s) => s.data?.resources?.mesh_revision ?? null,
-  );
+  const runtimeStatus = useMeshDetailsRuntimeStatus();
+  const currentMeshRevision = runtimeStatus?.resources.mesh_revision ?? null;
 
   const qualityGatesRes =
     geometryLifecycleResources.useMeshSharedDomainQualityGatesResource();
@@ -190,9 +191,11 @@ export function MeshQualityInspectorSpecPanel({
     );
   }, [rawData?.statistics, semanticsRes.data, sharedQualityRes.data, sharedReportRes.data]);
 
+  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
+  const currentGeneration = currentQualityGeneration(runtimeStatus, currentManifest);
   const refinementState = useMemo(
-    () => resolveMeshQualityRefinementState(qualityStatistics),
-    [qualityStatistics],
+    () => resolveMeshQualityRefinementState(qualityStatistics, currentGeneration),
+    [qualityStatistics, currentGeneration],
   );
 
   useEffect(() => {
@@ -245,7 +248,7 @@ export function MeshQualityInspectorSpecPanel({
             artifactId: manifestRes.data?.mesh_id ?? null,
             centroid: element.centroid,
             elementIndex: element.elementIndex,
-            generationId: manifestRes.data?.generation_id ?? null,
+            generationId: qualityStatistics?.generationId ?? null,
             kind: "mesh.quality.element",
             meshRevision: asNumber(summaryRes.data?.revision),
             metric: "gamma",
@@ -261,7 +264,7 @@ export function MeshQualityInspectorSpecPanel({
     [
       kernel.layout,
       kernel.selection,
-      manifestRes.data?.generation_id,
+      qualityStatistics?.generationId,
       manifestRes.data?.mesh_id,
       summaryRes.data?.revision,
     ],
@@ -274,13 +277,17 @@ export function MeshQualityInspectorSpecPanel({
       createCommandContext("inspector", kernel, {
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "mesh.quality",
+        resourceData: {
+          [sessionStatusHooks.SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
+          [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: currentManifest,
+        },
       }),
       {
         elementIndex: refinementState.plan.elementIndex,
         meshOptions: refinementState.plan.meshOptions,
       },
     );
-  }, [kernel, refinementState.plan, sessionScopeKey]);
+  }, [currentManifest, kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
 
   const handleHoverSizeBin = useCallback(
     (bin: MeshSizeDistributionHoverBin | null) => {

@@ -1606,6 +1606,18 @@ pub struct SceneStudyState {
     pub visualization_hint: Option<Value>,
 }
 
+impl SceneStudyState {
+    /// Keep mesh defaults separate from pairs implied by physical PBC. The
+    /// latter must follow subsequent edits of the axes in a loaded scene.
+    pub fn authored_shared_domain_mesh(&self) -> ScriptBuilderMeshState {
+        let mut mesh = self.shared_domain_mesh.clone();
+        if mesh.periodic_pair_ids.is_empty() {
+            mesh.periodic_pair_ids.clone_from(&self.mesh_defaults.periodic_pair_ids);
+        }
+        mesh
+    }
+}
+
 /// An authored native archive relative to the scene's asset root.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2150,6 +2162,7 @@ fn default_mesh() -> ScriptBuilderMeshState {
         adaptive_max_passes: 5,
         adaptive_error_tolerance: String::new(),
         order: None,
+        periodic_pair_ids: Vec::new(),
         domain_mesh_mode: None,
         domain_mesh_source: None,
         domain_region_markers: None,

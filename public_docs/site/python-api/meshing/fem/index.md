@@ -194,5 +194,6 @@ study-defaults
 ferromagnet/index
 airbox/index
 regions
+local-rules
 build-and-quality
 ```

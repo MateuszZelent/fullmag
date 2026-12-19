@@ -1,0 +1,428 @@
+{
+  "document": {
+    "path": "public_docs/site/python-api/meshing/fem/local-rules.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM uses per-magnet Cartesian grids, not this FEM policy."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM uses per-magnet Cartesian grids, not this FEM policy."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-public-woodpile-outer-crossing",
+      "symbols": [
+        "p",
+        "b",
+        "s",
+        "r",
+        "w",
+        "A"
+      ],
+      "sources": [
+        "dimensions"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "p",
+      "latex": "p",
+      "meaning": "Signed penetration",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "b",
+      "latex": "b",
+      "meaning": "Vertical half-height",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "s",
+      "latex": "s",
+      "meaning": "Distance between adjacent layer axes",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "r",
+      "latex": "r",
+      "meaning": "Horizontal radius",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "w",
+      "latex": "w",
+      "meaning": "Width of the intersection",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Midplane area of the intersection",
+      "si_unit": "\\mathrm{m}^2"
+    }
+  ],
+  "sources": [
+    {
+      "id": "geometry",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class Woodpile",
+      "responsibility": "Construct the parametric geometry"
+    },
+    {
+      "id": "dimensions",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "class WoodpileSpec",
+      "responsibility": "Evaluate penetration and crossing widths"
+    },
+    {
+      "id": "cad",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_woodpile.py",
+      "symbol": "add_woodpile_to_occ",
+      "responsibility": "Unite, hollow or partition the solids"
+    },
+    {
+      "id": "dsl",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "local_rule",
+      "responsibility": "Capture a named rule"
+    },
+    {
+      "id": "material",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "material_pairs",
+      "responsibility": "Expand material selections"
+    },
+    {
+      "id": "selection",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "resolve_local_rules",
+      "responsibility": "Resolve the current geometry and target size"
+    },
+    {
+      "id": "pbc",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "periodic_images",
+      "responsibility": "Repeat a spatial zone on identified faces"
+    },
+    {
+      "id": "gmsh",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
+      "symbol": "install_local_zone",
+      "responsibility": "Install the local size field"
+    },
+    {
+      "id": "probe",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "line_probe",
+      "responsibility": "Measure material runs"
+    },
+    {
+      "id": "local-minimum-chord",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "minimum_chord",
+      "responsibility": "Shortest complete sampled chord for one material marker."
+    },
+    {
+      "id": "quality",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_suggestions.py",
+      "symbol": "suggest_quality",
+      "responsibility": "Propose a quality refinement"
+    },
+    {
+      "id": "angle",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_suggestions.py",
+      "symbol": "suggest_magnetization_angle",
+      "responsibility": "Scan a nodal field"
+    },
+    {
+      "id": "measurement",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "measure_hits",
+      "responsibility": "Measure the realized selections"
+    },
+    {
+      "id": "convergence",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "compare_resolutions",
+      "responsibility": "Compare two or more levels"
+    },
+    {
+      "id": "stl",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "inspect_stl",
+      "responsibility": "Inspect an imported surface before repair"
+    },
+    {
+      "id": "cad-catalog",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "cad_catalog",
+      "responsibility": "Inspect stable CAD identities"
+    },
+    {
+      "id": "apply-cad-fields",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "apply_cad_fields",
+      "responsibility": "Install scoped CAD size fields"
+    },
+    {
+      "id": "measure-cad-hits",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_cad_fields.py",
+      "symbol": "measure_cad_hits",
+      "responsibility": "Sample cells in incident volumes"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.Woodpile.layers",
+        "type": "int",
+        "default": "2",
+        "si_unit": "1",
+        "validation": "Positive",
+        "meaning": "Layer count",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].layers"
+      },
+      {
+        "python": "fm.Woodpile.rods_per_layer",
+        "type": "int",
+        "default": "3",
+        "si_unit": "1",
+        "validation": "Positive, up to 2500 rods overall",
+        "meaning": "Rods in each layer",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].rods_per_layer"
+      },
+      {
+        "python": "fm.Woodpile.length",
+        "type": "float",
+        "default": "3e-7",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Greater than twice the radius",
+        "meaning": "Tip-to-tip length",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].length"
+      },
+      {
+        "python": "fm.Woodpile.radius",
+        "type": "float",
+        "default": "3e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Positive",
+        "meaning": "Horizontal radius",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].radius"
+      },
+      {
+        "python": "fm.Woodpile.half_height",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Positive",
+        "meaning": "Vertical half-height",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].half_height"
+      },
+      {
+        "python": "fm.Woodpile.pitch",
+        "type": "float",
+        "default": "9e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Parallel rods must be disjoint",
+        "meaning": "In-plane spacing",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].pitch"
+      },
+      {
+        "python": "fm.Woodpile.axis_spacing",
+        "type": "float",
+        "default": "1.8e-8",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Positive, only adjacent layers can intersect",
+        "meaning": "Vertical spacing",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].axis_spacing"
+      },
+      {
+        "python": "fm.Woodpile.shell_thickness",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Below the smallest radius of curvature",
+        "meaning": "Normal offset, zero for solid rods",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].shell_thickness"
+      },
+      {
+        "python": "fm.Woodpile.stagger",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Crossings must remain on straight spans",
+        "meaning": "Lateral shift on layers 2 and 3 of each repeat",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].stagger"
+      },
+      {
+        "python": "fm.Woodpile.mode",
+        "type": "str",
+        "default": "union",
+        "si_unit": "1",
+        "validation": "union, partition or separate",
+        "meaning": "Topology",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].mode"
+      },
+      {
+        "python": "fm.Woodpile.name",
+        "type": "str",
+        "default": "woodpile",
+        "si_unit": "1",
+        "validation": "Nonempty",
+        "meaning": "Geometry label",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "geometry.entries[].name"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.id",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Nonempty and unique on the owner.",
+        "meaning": "Immutable rule identity.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.name",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Nonempty.",
+        "meaning": "Editable label.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.target",
+        "type": "Mapping",
+        "default": "required",
+        "si_unit": "SI",
+        "validation": "Selector must resolve unambiguously.",
+        "meaning": "Object, region, shape, pair or crossing.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.hmax",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and positive.",
+        "meaning": "Maximum target size.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.transition",
+        "type": "float",
+        "default": "0",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and nonnegative.",
+        "meaning": "Transition to the background.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.frame",
+        "type": "str",
+        "default": "object",
+        "si_unit": "1",
+        "validation": "world or object.",
+        "meaning": "Frame of manual coordinates.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "Boolean.",
+        "meaning": "Whether to apply the rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.exclude",
+        "type": "Sequence[str]",
+        "default": "()",
+        "si_unit": "1",
+        "validation": "Unique resolved hit IDs.",
+        "meaning": "Exceptions for this rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.overrides",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Positive finite values on included hits.",
+        "meaning": "Size by hit ID.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.origin",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Generation, element index and quality metric.",
+        "meaning": "Evidence for a static quality rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      },
+      {
+        "python": "GeometryMeshHandle.local_rule.field_origin",
+        "type": "Mapping",
+        "default": "None",
+        "si_unit": "SI",
+        "validation": "Generation, revision, part, angle and edge length.",
+        "meaning": "Evidence for a static angle rule.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"
+      }
+    ]
+  }
+}

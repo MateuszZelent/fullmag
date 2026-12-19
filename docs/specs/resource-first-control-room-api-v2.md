@@ -1768,11 +1768,18 @@ Current mesh build and object-mesh resource routes:
 | `/v2/sessions/current/meshing/builds` | `GET` | Read mesh build history. |
 | `/v2/sessions/current/meshing/builds/current` | `GET` | Read the active/current mesh build projection. |
 | `/v2/sessions/current/meshing/builds/latest-successful` | `GET` | Read the latest successful mesh build projection. |
+| `/v2/sessions/current/meshing/cad-entities.bin?revision=…` | `GET` | Read [FMCE v1 CAD entities](mesh-roundtrip-semantics-v1.md#cad-entity-selection) from the current geometric model for preview and selection before building a mesh. A superseded revision is unusable. |
+| `/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields` | `GET` | Reguły i pomiary bieżącej generacji. Pola opcjonalne `pair_components` oraz `pair_component_basis` określają liczbę składowych i sposób jej wyznaczenia przez wspólne trójkąty (`shared_triangles`) albo centroidy elementów Tet4 w szczelinie (`gap_tet4_centroids`). Brak pomiaru nie oznacza zera. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality-gates` | `GET` | Read revision-bound generic mesh gates plus typed mixed-certificate quality evidence. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality/per-element` | `GET` | Read binary `FMMQ` per-element quality arrays for heatmap overlays. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section` | `GET` | Read binary `FMCS` shared-domain cross-section geometry for statistics and advanced inspection. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section/quality` | `GET` | Read binary `FMQS` quality values for a shared-domain cross-section. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section/image` | `GET` | Read a server-rendered PNG preview/export for a shared-domain cross-section. |
+| `/v2/sessions/current/meshing/meshes/universe/quality` | `GET` | Read universe/airbox mesh quality diagnostics; when the airbox scope exists, `quality.global` is the airbox quality scope. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/topology` | `GET` | Read object-scoped binary topology when available. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/report` | `GET` | Read object mesh report diagnostics. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/quality` | `GET` | Read object mesh quality diagnostics; when the object marker is known, `quality.global` is the object's mesh-quality scope. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/size-field` | `GET` | Read object realized size-field projection. |
 
 The three cross-section resources are currently tet4-only. When the active FEM
 mesh contains prism, pyramid, or another non-tetrahedral cell, they return HTTP
@@ -1780,11 +1787,19 @@ mesh contains prism, pyramid, or another non-tetrahedral cell, they return HTTP
 `mixed_topology_not_supported`. Clients must present that state explicitly and
 must not reinterpret the first four nodes as a tetrahedron or repeatedly retry
 the unsupported request at the same mesh revision.
-| `/v2/sessions/current/meshing/meshes/universe/quality` | `GET` | Read universe/airbox mesh quality diagnostics; when the airbox scope exists, `quality.global` is the airbox quality scope. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/topology` | `GET` | Read object-scoped binary topology when available. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/report` | `GET` | Read object mesh report diagnostics. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/quality` | `GET` | Read object mesh quality diagnostics; when the object marker is known, `quality.global` is the object's mesh-quality scope. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/size-field` | `GET` | Read object realized size-field projection. |
+
+Zasób `realized-size-fields` opisuje opublikowaną generację. Odpowiedź
+podaje `revision`, opcjonalne `mesh_generation_id` oraz `input_sha256`,
+jeżeli zapisane wejście należy do tej generacji. W obiekcie
+`realized_size_fields` wartość `source="unavailable"` i `reason` wskazują
+brak wiarygodnego raportu. Przy jawnie pustym wyniku serializator pomija
+`fields`, zachowując `source="shared_domain_build_report"` albo
+`source="workspace"`. Liczba reguł w edytowanej polityce nie określa
+liczby zastosowanych pól. Jedna reguła może objąć wiele skrzyżowań.
+Każdy wynik należy powiązać z właścicielem, regułą i trafieniem. Pole
+`coverage` opisuje kompletność, a `measurement` pomiar w ustalonym oknie.
+Brak pomiaru wymaga oddzielnego stanu także dla zastosowanego pola.
+Po zmianie generacji klient unieważnia powiązania grup słabych elementów.
 
 Zasób `universe/quality` opisuje marker `0`, a nie całą domenę. Pole
 `quality.airbox_quality_gates` zawiera `status` (`pass`, `fail`, `unknown`),

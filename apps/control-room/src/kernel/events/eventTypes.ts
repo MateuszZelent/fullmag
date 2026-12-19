@@ -1,3 +1,5 @@
+import type { CadAction, CadCatalog, CadTarget } from "@/shared/domain/mesh/cadSelection";
+import type { LocalMeshEdit, LocalMeshRule, MeshVector } from "@/shared/domain/mesh/localRules";
 import type {
   RuntimeCommandPrecondition,
   StructuredCommandRequest,
@@ -124,6 +126,22 @@ export interface KernelEventMap {
     message?: string;
     meshRevision?: number;
   };
+  "mesh:local-weak-group": {
+    generationId: string;
+    objectId: string;
+    center: MeshVector;
+    size: MeshVector;
+  } | null;
+  "mesh:cad-preview": {
+    objectId: string; ruleId: string; catalog: CadCatalog; target: CadTarget;
+    action: CadAction; selected: ReadonlySet<string>; ramp: number | null;
+  } | null;
+  "mesh:cad-pick": {
+    objectId: string; ruleId: string; revision: number; entityId: string; action: CadAction; ambiguous?: boolean;
+  };
+  "mesh:local-rule-preview": { objectId: string; rule: LocalMeshRule | null; editing?: boolean; rules?: LocalMeshRule[]; background?: number | null };
+  "mesh:local-rule-edit": LocalMeshEdit & { objectId: string };
+  "mesh:local-rule-editor-ready": { objectId: string };
   "mesh:build-history-editor-ready": { target: string };
   "mesh:build-history-restore-requested": {
     buildId?: string;

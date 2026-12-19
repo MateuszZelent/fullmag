@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import type { CadCatalog } from "@/shared/domain/mesh/cadSelection";
 
 import {
   DATA_FDM_REGION_MEMBERSHIP_BINARY_PATH,
@@ -22,6 +23,7 @@ import {
   MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_PATH,
+  MESHING_CAD_ENTITIES_PATH,
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
   MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_SHARED_DOMAIN_TOPOLOGY_PATH,
@@ -1337,6 +1339,34 @@ export function useMeshSharedDomainQualityGatesResource(
   });
 }
 
+/** One catalog per session. A committed geometry edit invalidates all levels;
+ * never expose the previous revision as a valid pick while the next loads. */
+export function useCadEntityCatalog(revision: number | null) {
+  const { api } = useKernel();
+  const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(MESHING_CAD_ENTITIES_PATH);
+  const enabled = sessionIdentity != null && revision != null;
+  const load = useCallback(async ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
+    if (revision == null) throw Error("Wait for a published scene revision.");
+    const result = await api.meshing.cadEntities(revision, { sessionScopeKey, signal });
+    if (result.status !== "ready") throw Error("The current scene has no CAD catalog.");
+    return result.data;
+  }, [api, revision]);
+  const resource = useResource<CadCatalog>({
+    enabled, load, resourceKey, revisionKey: SCENE_RESOURCE_KEY,
+    abortStaleInflight: true, resolveRevision: data => data.revision,
+  });
+  const retried = useRef<string | null>(null);
+  const stale = resource.data != null && resource.data.revision !== revision;
+  useEffect(() => {
+    const key = JSON.stringify([resourceKey, revision]);
+    if (enabled && stale && resource.status === "ready" && !resource.refreshError && retried.current !== key) {
+      retried.current = key;
+      void resource.refetch();
+    }
+  }, [enabled, resource, resourceKey, revision, stale]);
+  return { ...resource, data: enabled && !stale && !resource.refreshError ? resource.data : null };
+}
+
 export function useMeshSharedDomainRealizedSizeFieldsResource(
   options: ResourceHookOptions = {},
 ) {
@@ -2051,6 +2081,9 @@ export function useObjectMeshSizeFieldResource(
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,
+    // Both policy commits and shared builds invalidate mesh semantics.
+    // Keep separate per-object caches while refreshing their build counts.
+    revisionKey: MESH_SEMANTICS_RESOURCE_KEY,
   });
 }
 

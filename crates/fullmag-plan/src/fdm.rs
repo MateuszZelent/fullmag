@@ -4136,6 +4136,7 @@ pub(crate) fn plan_fdm(
             "WrinkleShell (thickness={:.3e}) voxelized to {}x{}x{} grid, {}/{} active cells",
             thickness, grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
         ),
+        GeometryShape::Woodpile(_) => "Woodpile requires FEM and cannot supply an FDM grid".into(),
         GeometryShape::Imported { format, .. } => format!(
             "Imported geometry ({format}) used precomputed FDM grid asset: {}x{}x{} cells, {}/{} active cells",
             grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells

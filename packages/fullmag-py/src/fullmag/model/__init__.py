@@ -192,6 +192,7 @@ from .geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -491,6 +492,7 @@ __all__ = [
     "SinWaveguide",
     "StrainThermodynamicLaw",
     "Thermodynamics",
+    "Woodpile",
     "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",

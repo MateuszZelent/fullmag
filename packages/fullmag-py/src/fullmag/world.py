@@ -3368,6 +3368,91 @@ class GeometryMeshHandle:
             self._owner._mesh_spec.algorithm_3d = dim3
         return self
 
+    def material_pairs(
+        self, other: Material | MagnetoelasticMaterial | PublishedMaterialVersion, *,
+        id: str, name: str, hmax: float, transition: float = 0.0, exclude: Sequence[str] = (),
+    ) -> "GeometryMeshHandle":
+        """Expand current whole-object material assignments into explicit interface rules.
+
+        Local materials match by instance, catalog entries by family and version.
+        Exclusions use immutable object IDs. An absent shared face never becomes a
+        gap rule. All generated rules remain editable on this policy's owner.
+        """
+        from .meshing._local_rules import validate_rule
+
+        self._owner._assert_active_context()
+        material = getattr(self._owner, "material", None)
+        if not isinstance(material, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires a magnetic owner with an assigned material")
+        if not isinstance(other, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires an assigned second material")
+        if not isinstance(id, str) or not id.strip() or not isinstance(name, str) or not name.strip():
+            raise ValueError("material_pairs requires an ID and name")
+        if isinstance(exclude, str) or not all(isinstance(item, str) and item for item in exclude):
+            raise ValueError("exclude requires a sequence of object IDs")
+
+        def matches(a, b):
+            return a is b or (isinstance(a, PublishedMaterialVersion) and isinstance(b, PublishedMaterialVersion)
+                              and (a.family, a.version) == (b.family, b.version))
+
+        if matches(material, other):
+            raise ValueError("material_pairs requires two distinct materials")
+        groups = [
+            {body.object_id or body._name for body in _state._magnets if matches(body.material, selected)}
+            for selected in (material, other)
+        ]
+        omitted = set(exclude)
+        if len(omitted) != len(exclude) or omitted - groups[0] - groups[1]:
+            raise ValueError("exclude contains duplicate or unknown object IDs")
+        first, second = (sorted(group - omitted) for group in groups)
+        if not first or not second:
+            raise ValueError("material_pairs requires at least one included object per material")
+        if len(first) * len(second) > 4096:
+            raise ValueError("material_pairs exceeds 4096 candidates, exclude objects or select individual pairs")
+        used = {f["params"]["id"] for f in self._owner._mesh_spec.size_fields if f["kind"] == "LocalRule"}
+        pending = []
+        for a in first:
+            for b in second:
+                key = id + "/" + json.dumps([a, b], ensure_ascii=False, separators=(",", ":"))
+                if key in used:
+                    raise ValueError(f"duplicate material pair rule ID {key}")
+                rule = dict(id=key, name=f"{name} · {a} / {b}", hmax=hmax, transition=transition,
+                            enabled=True, frame="world",
+                            target=dict(kind="pair", first_id=a, other_id=b, shared_only=True))
+                validate_rule(rule)
+                pending.append(rule)
+        for rule in pending:
+            self.local_rule(**rule)
+        return self
+
+    def local_rule(
+        self, *, id: str, name: str, target: Mapping[str, object], hmax: float,
+        transition: float = 0.0, frame: str = "object", enabled: bool = True,
+        exclude: Sequence[str] = (), overrides: Mapping[str, float] | None = None,
+        origin: Mapping[str, object] | None = None,
+        field_origin: Mapping[str, object] | None = None,
+    ) -> "GeometryMeshHandle":
+        """Attach a version-independent FEM selection to this object (lengths in m).
+
+        Crossing IDs such as L0:R1/L1:R1 follow layer and rod indices.
+        A world-space box stays fixed when its owner moves.
+        For CAD, use target={"kind": "cad", "level": "edge", "mode": "intersection",
+        "angle_deg": 45., "include": [], "exclude": [], "scope": "both",
+        "hmin": 0.5e-9, "thickness": 4e-9, "growth": 1.3}. Manual IDs are
+        returned by mesh_diagnostics.cad_catalog. They are never OCC tag numbers.
+        """
+        params = dict(id=id, name=name, target=dict(target), hmax=hmax,
+                      transition=transition, frame=frame, enabled=enabled)
+        if exclude:
+            params["exclude"] = list(exclude)
+        if overrides:
+            params["overrides"] = dict(overrides)
+        if origin is not None:
+            params["origin"] = dict(origin)
+        if field_origin is not None:
+            params["field_origin"] = dict(field_origin)
+        return self.size_field("LocalRule", **params)
+
     def size_field(self, kind: str, **params: object) -> "GeometryMeshHandle":
         """Add a Gmsh mesh size field.
 
@@ -3385,6 +3470,15 @@ class GeometryMeshHandle:
             )
         """
         self._owner._assert_active_context()
+        if kind == "LocalRule":
+            from .meshing._local_rules import bind_contact_state, validate_rule
+            validate_rule(params)
+            params = bind_contact_state(params, self._owner._shape)
+            if _state._backend == "fdm":
+                raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
+            if any(f["kind"] == kind and f["params"]["id"] == params["id"]
+                   for f in self._owner._mesh_spec.size_fields):
+                raise ValueError(f"duplicate local mesh rule ID {params['id']}")
         self._owner._mesh_spec.size_fields.append({"kind": kind, "params": json.loads(json.dumps(params, allow_nan=False))})
         return self
 
@@ -11766,6 +11860,11 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         ]
 
     per_geometry = []
+    has_local_rules = any(
+        f["kind"] == "LocalRule" for candidate in configured_handles for f in candidate._mesh_spec.size_fields
+    )
+    if has_local_rules and _state._backend == "fdm":
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
         entry = {
             "geometry": (handle._resolved_geometry().geometry_name
@@ -11775,6 +11874,10 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
         entry.update(_mesh_spec_to_metadata(handle._mesh_spec))
+        if has_local_rules:
+            entry["object_id"] = (getattr(handle, "_object_id", None)
+                                  or _state._auxiliary_geometry_object_ids.get(handle._name)
+                                  or handle._name)
         per_geometry.append(entry)
 
     mesh_workflow = {

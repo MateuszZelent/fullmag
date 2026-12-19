@@ -35,6 +35,10 @@ pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
+mod cad_selection;
+pub use cad_selection::validate_cad_local_rule;
+mod woodpile;
+pub use woodpile::{WoodpileModeIR, WoodpileSpecIR};
 pub mod mtj;
 pub use mtj::{
     AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
@@ -1046,6 +1050,9 @@ impl ProblemIR {
         require_qualified_execution: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if let Some(workflow) = self.problem_meta.runtime_metadata.get("mesh_workflow") {
+            cad_selection::validate_workflow(workflow, &mut errors);
+        }
         if let Err(error) = self.static_field_probe() {
             errors.push(error);
         }
@@ -1608,7 +1615,7 @@ impl ProblemIR {
         }
 
         for geometry in &self.geometry.entries {
-            validate_geometry_entry(geometry, 0, &mut errors);
+            validate_geometry_for_backend(geometry, self.backend_policy.requested_backend, &mut errors);
         }
 
         let geometry_names: BTreeSet<&str> = self
@@ -2349,6 +2356,20 @@ fn validate_object_region_shape(index: usize, shape: &RegionShapeIR, errors: &mu
     }
 }
 
+fn validate_geometry_for_backend(
+    geometry: &GeometryEntryIR,
+    backend: BackendTarget,
+    errors: &mut Vec<String>,
+) {
+    validate_geometry_entry(geometry, 0, errors);
+    if matches!(backend, BackendTarget::Fdm | BackendTarget::Hybrid) && geometry.contains_woodpile() {
+        errors.push(format!(
+            "Woodpile geometry '{}' requires FEM. FDM and hybrid are unsupported.",
+            geometry.name()
+        ));
+    }
+}
+
 fn validate_geometry_entry(geometry: &GeometryEntryIR, depth: usize, errors: &mut Vec<String>) {
     if depth > 64 {
         errors.push(format!(
@@ -2523,6 +2544,14 @@ fn validate_geometry_entry(geometry: &GeometryEntryIR, depth: usize, errors: &mu
                     "arch_waveguide geometry '{}' z0 must be finite",
                     name
                 ));
+            }
+        }
+        GeometryEntryIR::Woodpile { name, spec } => {
+            if name.trim().is_empty() {
+                errors.push("Woodpile geometry name must not be empty".into());
+            }
+            if let Err(message) = spec.validate_topology() {
+                errors.push(format!("geometry '{name}': {message}"));
             }
         }
         GeometryEntryIR::WrinkleShell {

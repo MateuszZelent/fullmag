@@ -4514,7 +4514,7 @@ describe("ribbon structure", () => {
     const geometryBuildAction = geometry?.groups
       .find((group) => group.id === "builder-lifecycle")
       ?.actions.find((action) => action.id === "mesh.build-selected");
-    expect(geometryBuildAction?.label).toBe("Mesh Selected");
+    expect(geometryBuildAction?.label).toBe("Mesh Domain");
 
     const mesh = buildRibbonTabContent("mesh", context);
     const buildGroup = mesh?.groups.find((group) => group.id === "build");
@@ -4526,6 +4526,8 @@ describe("ribbon structure", () => {
         (action) => action.id === "mesh.build-shared-domain",
       ),
     ).toMatchObject({ label: "Build All" });
+    expect(mesh?.groups.find(group => group.id === "size")?.actions
+      .find(action => action.id === "mesh.edge")).toMatchObject({ label: "Edge" });
     const methodGroup = mesh?.groups.find((group) => group.id === "method");
     expect(
       methodGroup?.actions.find((action) => action.id === "mesh.open-quality"),
@@ -5440,7 +5442,7 @@ describe("ribbon structure", () => {
     ]);
     expect(lifecycleGroup?.actions.map((action) => action.label)).toEqual([
       "Realize Geometry",
-      "Mesh Selected",
+      "Mesh Domain",
       "Validate",
     ]);
   });
@@ -5482,6 +5484,7 @@ describe("ribbon structure", () => {
       "geometry.add-cylinder",
       "geometry.add-sphere",
       "geometry.add-ellipsoid",
+      "geometry.add-woodpile",
       "geometry.add-cone",
       "geometry.add-torus",
       "geometry.add-polygon-prism",

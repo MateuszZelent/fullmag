@@ -313,6 +313,7 @@ interface Viewport3DSceneProps {
     modifiers?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
   ) => void;
   onSelectPlanarMonitor: (monitorId: string, isDraft: boolean) => void;
+  cadPickingActive?: boolean;
   onSelectRegion: (selection: RegionOverlaySelection) => void;
   onSelectDomain: () => void;
   onSelectFdmTarget: (target: VisualizationTargetRef) => void;
@@ -1026,6 +1027,7 @@ function Viewport3DOverlayLayerStack({
   onSelectFdmTarget,
   onSelectFdmUniverseOutsideSupport,
   onSelectPlanarMonitor,
+  cadPickingActive,
   onPlanarHandleGestureActiveChange,
   scaleLabelsVisible,
   scaleUnitMode,
@@ -1057,6 +1059,7 @@ function Viewport3DOverlayLayerStack({
   | "onSelectFdmTarget"
   | "onSelectFdmUniverseOutsideSupport"
   | "onSelectPlanarMonitor"
+  | "cadPickingActive"
   | "scaleLabelsVisible"
   | "scaleUnitMode"
   | "selectionBounds"
@@ -1104,19 +1107,23 @@ function Viewport3DOverlayLayerStack({
             preview={planarMonitorFramePreview}
             tracker={tracker}
           />
-          <PlanarMonitorNormalHandle
-            colors={colors}
-            onGestureActiveChange={onPlanarHandleGestureActiveChange}
-            preview={planarMonitorFramePreview}
-          />
-          <PlanarMonitorRotationRings
-            colors={colors}
-            onGestureActiveChange={onPlanarHandleGestureActiveChange}
-            preview={planarMonitorFramePreview}
-          />
+          {!cadPickingActive && (
+            <>
+              <PlanarMonitorNormalHandle
+                colors={colors}
+                onGestureActiveChange={onPlanarHandleGestureActiveChange}
+                preview={planarMonitorFramePreview}
+              />
+              <PlanarMonitorRotationRings
+                colors={colors}
+                onGestureActiveChange={onPlanarHandleGestureActiveChange}
+                preview={planarMonitorFramePreview}
+              />
+            </>
+          )}
         </>
       ) : null}
-      <PlanarMonitorFacePicker />
+      {!cadPickingActive && <PlanarMonitorFacePicker />}
       {viewport3DBoundsLayersEnabledFromBrowserConfig() ? (
         <>
           <DomainBoxLayer
@@ -1497,6 +1504,7 @@ function Viewport3DModelLayerStack({
   onSelectObject,
   onSelectPart,
   onSelectRegion,
+  cadPickingActive,
   primitiveModel,
   regionOverlayMode,
   regionOverlays,
@@ -1572,6 +1580,7 @@ function Viewport3DModelLayerStack({
   | "onSelectObject"
   | "onSelectPart"
   | "onSelectRegion"
+  | "cadPickingActive"
   | "primitiveModel"
   | "regionOverlayMode"
   | "regionOverlays"
@@ -1846,7 +1855,7 @@ function Viewport3DModelLayerStack({
 
   return (
     <>
-      {authoredRegionOverlaysVisible ? (
+      {authoredRegionOverlaysVisible && !cadPickingActive ? (
         <RegionOverlayNativePickingLayer
           onSelectRegion={onSelectRegion}
           regions={regionOverlays}
@@ -2503,6 +2512,7 @@ export function Viewport3DScene({
   onSelectFdmCell,
   onSelectPart,
   onSelectRegion,
+  cadPickingActive,
   orbitDebugAngles,
   orbitDebugCommitRevision,
   orbitDebugRevision,
@@ -2960,6 +2970,7 @@ export function Viewport3DScene({
         onSelectFdmTarget={onSelectFdmTarget}
         onSelectFdmUniverseOutsideSupport={onSelectFdmUniverseOutsideSupport}
         onSelectPlanarMonitor={onSelectPlanarMonitor}
+        cadPickingActive={cadPickingActive}
         onPlanarHandleGestureActiveChange={handleMoveGestureActiveChange}
         scaleLabelsVisible={scaleLabelsVisible}
         scaleUnitMode={scaleUnitMode}
@@ -3019,6 +3030,7 @@ export function Viewport3DScene({
         onSelectObject={onSelectObject}
         onSelectPart={onSelectPart}
         onSelectRegion={onSelectRegion}
+        cadPickingActive={cadPickingActive}
         primitiveModel={primitiveModel}
         regionOverlayMode={regionOverlayMode}
         regionOverlays={regionOverlays}

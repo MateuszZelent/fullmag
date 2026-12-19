@@ -5353,6 +5353,9 @@ enum PythonHelperOutputPolicy<'a> {
     Bounded {
         workspace_root: &'a Path,
     },
+    BoundedCadCatalog {
+        workspace_root: &'a Path,
+    },
     BoundedAirboxEstimate {
         workspace_root: &'a Path,
     },
@@ -5389,6 +5392,37 @@ pub(crate) fn run_python_helper_bounded(
         repo_root,
         args,
         PythonHelperOutputPolicy::Bounded { workspace_root },
+    )
+}
+
+/// Inspect the same OCC geometry as Build without executing editor source or meshing FEM.
+pub(crate) fn inspect_cad_entities(
+    repo_root: &Path,
+    payload: &serde_json::Value,
+    validate_only: bool,
+) -> Result<Output, ApiError> {
+    let directory = tempfile::Builder::new()
+        .prefix("fullmag-cad-")
+        .tempdir()
+        .map_err(|error| ApiError::internal(format!("prepare CAD inspection: {error}")))?;
+    let path = directory.path().join("payload.json");
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|error| ApiError::internal(format!("encode CAD payload: {error}")))?;
+    fs::write(&path, bytes)
+        .map_err(|error| ApiError::internal(format!("stage CAD payload: {error}")))?;
+    let mut args = vec![
+        "-m".to_string(),
+        "fullmag.meshing._cad_entities".to_string(),
+        "--payload-json".to_string(),
+        path.display().to_string(),
+    ];
+    if validate_only {
+        args.push("--validate-only".to_string());
+    }
+    run_python_helper_with_policy(
+        repo_root,
+        &args,
+        PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root: directory.path() },
     )
 }
 
@@ -5636,6 +5670,7 @@ fn run_python_helper_with_context(
                 ))
             }),
             PythonHelperOutputPolicy::Bounded { workspace_root }
+            | PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root }
             | PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root }
             | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
                 let (maximum, deadline) = bounded_output_budget(policy);
@@ -6000,6 +6035,11 @@ struct BoundedHelperLogGuard {
 }
 
 fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
+    // CAD visualization includes triangulated surfaces, kept off the JSON control plane.
+    if matches!(policy, PythonHelperOutputPolicy::BoundedCadCatalog { .. }) {
+        // Two million xyz points at up to 25 bytes per number plus 40k entity records.
+        return (192 * 1024 * 1024, Duration::from_secs(180));
+    }
     // The pilot builds a source mesh and solves two harmonic corrections per box.
     if matches!(policy, PythonHelperOutputPolicy::BoundedAirboxEstimate { .. }) {
         return (BOUNDED_PYTHON_HELPER_LOG_LIMIT, Duration::from_secs(180));
