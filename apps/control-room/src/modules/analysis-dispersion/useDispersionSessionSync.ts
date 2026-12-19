@@ -167,8 +167,13 @@ export function useDispersionSessionSync(): void {
             ]
               .filter(Boolean)
               .join(" · ");
+          const effectiveThicknessNm =
+            mergedPatch.d_nm ?? dispersionModuleStore.get().material.d_nm;
+          const autoModel =
+            mergedPatch.model ??
+            (effectiveThicknessNm >= 15 ? "ks_matrix" : "ks_diagonal");
           dispersionModuleStore.syncMaterialFromStudy(
-            { model: "ks_diagonal", ...mergedPatch },
+            { model: autoModel, ...mergedPatch },
             summary || "Active study",
             false,
           );
