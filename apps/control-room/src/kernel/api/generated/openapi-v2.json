@@ -29551,6 +29551,15 @@
               "integer",
               "null"
             ]
+          },
+          "expected_scene_revision": {
+            "description": "Revision of the CAD catalogue, required for active CAD selections.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -30354,6 +30363,22 @@
               {
                 "$ref": "#/components/schemas/MeshLocalCoverageResource"
               }
+            ]
+          },
+          "excluded_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_hits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "field_origin": {
@@ -95631,6 +95656,105 @@
         ]
       }
     },
+    "/v2/sessions/current/meshing/cad-entities.bin": {
+      "get": {
+        "operationId": "meshing_get_sessions_current_meshing_cad_entities_bin",
+        "parameters": [
+          {
+            "description": "Required committed model/scene revision",
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Prior FMCE ETag",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Single byte range",
+            "in": "header",
+            "name": "Range",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.fullmag.cad-entities.v1": {}
+            },
+            "description": "FMCE v1 CAD entities and sampled xyz coordinates in metres"
+          },
+          "206": {
+            "content": {
+              "application/vnd.fullmag.cad-entities.v1": {}
+            },
+            "description": "Partial FMCE v1 binary"
+          },
+          "304": {
+            "description": "Unchanged CAD catalogue"
+          },
+          "400": {
+            "description": "Missing or malformed revision"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active scene"
+          },
+          "409": {
+            "description": "Stale scene revision or session"
+          },
+          "416": {
+            "description": "Invalid byte range"
+          },
+          "422": {
+            "description": "Unavailable or incomplete CAD geometry"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/current/meshing/capabilities": {
       "get": {
         "operationId": "meshing_get_sessions_current_meshing_capabilities",
@@ -97577,7 +97701,10 @@
             "description": "No active workspace or object"
           },
           "409": {
-            "description": "Object mesh policy changed since the draft revision"
+            "description": "Object mesh policy or CAD scene changed since the draft revision"
+          },
+          "422": {
+            "description": "CAD selection is unavailable or ambiguous"
           }
         },
         "tags": [
@@ -128373,6 +128500,114 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/meshing/cad-entities.bin": {
+      "get": {
+        "operationId": "meshing_get_sessions_session_id_meshing_cad_entities_bin",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Required committed model/scene revision",
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Prior FMCE ETag",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Single byte range",
+            "in": "header",
+            "name": "Range",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.fullmag.cad-entities.v1": {}
+            },
+            "description": "FMCE v1 CAD entities and sampled xyz coordinates in metres"
+          },
+          "206": {
+            "content": {
+              "application/vnd.fullmag.cad-entities.v1": {}
+            },
+            "description": "Partial FMCE v1 binary"
+          },
+          "304": {
+            "description": "Unchanged CAD catalogue"
+          },
+          "400": {
+            "description": "Missing or malformed revision"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active scene"
+          },
+          "409": {
+            "description": "Stale scene revision or session"
+          },
+          "416": {
+            "description": "Invalid byte range"
+          },
+          "422": {
+            "description": "Unavailable or incomplete CAD geometry"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/meshing/capabilities": {
       "get": {
         "operationId": "meshing_get_sessions_session_id_meshing_capabilities",
@@ -130580,7 +130815,10 @@
             "description": "No active workspace or object"
           },
           "409": {
-            "description": "Object mesh policy changed since the draft revision"
+            "description": "Object mesh policy or CAD scene changed since the draft revision"
+          },
+          "422": {
+            "description": "CAD selection is unavailable or ambiguous"
           }
         },
         "tags": [

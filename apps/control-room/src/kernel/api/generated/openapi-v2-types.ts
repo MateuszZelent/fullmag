@@ -4277,6 +4277,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/meshing/cad-entities.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["meshing_get_sessions_current_meshing_cad_entities_bin"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/meshing/capabilities": {
         parameters: {
             query?: never;
@@ -9304,6 +9320,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["meshing_get_sessions_session_id_meshing_builds_latest_successful"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/meshing/cad-entities.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["meshing_get_sessions_session_id_meshing_cad_entities_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -19412,6 +19444,11 @@ export interface components {
              * @description Mesh revision from which the editor started this full policy replacement.
              */
             expected_revision?: number | null;
+            /**
+             * Format: int64
+             * @description Revision of the CAD catalogue, required for active CAD selections.
+             */
+            expected_scene_revision?: number | null;
         };
         MeshObjectConfigResource: {
             /** @description User-authored per-object mesh policy exactly as committed in the scene. */
@@ -19625,6 +19662,10 @@ export interface components {
         MeshRealizedSizeFieldResource: {
             applied?: boolean | null;
             coverage?: null | components["schemas"]["MeshLocalCoverageResource"];
+            /** Format: int64 */
+            excluded_hits?: number | null;
+            /** Format: int64 */
+            expected_hits?: number | null;
             field_origin?: null | components["schemas"]["MeshLocalFieldOriginResource"];
             /** Format: int64 */
             gmsh_field_id?: number | null;
@@ -46226,6 +46267,98 @@ export interface operations {
             };
         };
     };
+    meshing_get_sessions_current_meshing_cad_entities_bin: {
+        parameters: {
+            query: {
+                /** @description Required committed model/scene revision */
+                revision: number;
+            };
+            header?: {
+                /** @description Prior FMCE ETag */
+                "If-None-Match"?: string | null;
+                /** @description Single byte range */
+                Range?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMCE v1 CAD entities and sampled xyz coordinates in metres */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.fullmag.cad-entities.v1": unknown;
+                };
+            };
+            /** @description Partial FMCE v1 binary */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.fullmag.cad-entities.v1": unknown;
+                };
+            };
+            /** @description Unchanged CAD catalogue */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or malformed revision */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active scene */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale scene revision or session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid byte range */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unavailable or incomplete CAD geometry */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     meshing_get_sessions_current_meshing_capabilities: {
         parameters: {
             query?: never;
@@ -47836,8 +47969,15 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Object mesh policy changed since the draft revision */
+            /** @description Object mesh policy or CAD scene changed since the draft revision */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description CAD selection is unavailable or ambiguous */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -67494,6 +67634,101 @@ export interface operations {
             };
         };
     };
+    meshing_get_sessions_session_id_meshing_cad_entities_bin: {
+        parameters: {
+            query: {
+                /** @description Required committed model/scene revision */
+                revision: number;
+            };
+            header?: {
+                /** @description Prior FMCE ETag */
+                "If-None-Match"?: string | null;
+                /** @description Single byte range */
+                Range?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description FMCE v1 CAD entities and sampled xyz coordinates in metres */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.fullmag.cad-entities.v1": unknown;
+                };
+            };
+            /** @description Partial FMCE v1 binary */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.fullmag.cad-entities.v1": unknown;
+                };
+            };
+            /** @description Unchanged CAD catalogue */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or malformed revision */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active scene */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale scene revision or session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid byte range */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unavailable or incomplete CAD geometry */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     meshing_get_sessions_session_id_meshing_capabilities: {
         parameters: {
             query?: never;
@@ -69178,8 +69413,15 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Object mesh policy changed since the draft revision */
+            /** @description Object mesh policy or CAD scene changed since the draft revision */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description CAD selection is unavailable or ambiguous */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
