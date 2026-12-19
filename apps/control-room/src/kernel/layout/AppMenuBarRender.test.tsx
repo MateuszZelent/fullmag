@@ -74,7 +74,9 @@ describe("AppMenuBar", () => {
     // Home leads the main menu; the brand no longer opens a menu of its own.
     expect(html).toContain('aria-current="page"');
     expect(html).not.toContain("fm-header__app-trigger");
-    expect(html).toContain("Command search");
+    // At phone widths the label and shortcut are visually hidden.
+    expect(html).toContain('aria-label="Command search"');
+    expect(html).toContain('aria-keyshortcuts="Control+Shift+P"');
     // The no-session header sits over the start screen, which has no transport.
     expect(html).not.toContain("Runtime controls");
     expect(html).not.toContain("data-run-control");
