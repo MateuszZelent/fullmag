@@ -11,7 +11,8 @@ const initialView = { rotation: -0.65, tilt: 0.62 };
 let { rotation, tilt } = initialView;
 let texture = "skyrmion";
 let moving = !reducedMotion.matches;
-let visible = true;
+// Wait for the first intersection observation before starting playback.
+let visible = false;
 let dragging = null;
 let frame = 0;
 let previousTime = null;
@@ -19,37 +20,12 @@ let phase = 0;
 let width = 0;
 let height = 0;
 
-// Illustrative analytic unit-vector fields, not time-integrated solver data.
-// A radial polar angle interpolates between opposite out-of-plane orientations.
-function magnetization(x, y) {
-  const radius = Math.hypot(x, y);
-  const azimuth = Math.atan2(y, x);
-  if (texture === "wave") {
-    const angle = 6.7 * x - phase;
-    const transverse = 0.84 * Math.sin(angle);
-    const vertical = 0.84 * Math.cos(angle);
-    return [Math.sqrt(1 - 0.84 ** 2), transverse, vertical];
-  }
-  if (texture === "vortex") {
-    const vertical = Math.exp(-((radius / 0.18) ** 2));
-    const planar = Math.sqrt(Math.max(0, 1 - vertical * vertical));
-    return [-Math.sin(azimuth) * planar, Math.cos(azimuth) * planar, vertical];
-  }
-  const polar = Math.PI * Math.max(0, 1 - radius / 0.85);
-  const planar = Math.sin(polar);
-  return [
-    Math.cos(azimuth) * planar,
-    Math.sin(azimuth) * planar,
-    Math.cos(polar),
-  ];
-}
-
 const colorStops = [
-  [0, [244, 151, 117]],
-  [0.35, [248, 210, 156]],
-  [0.5, [233, 243, 212]],
-  [0.72, [112, 218, 204]],
-  [1, [72, 152, 187]],
+  [0, [190, 76, 74]],
+  [0.35, [231, 175, 156]],
+  [0.5, [227, 231, 237]],
+  [0.72, [142, 173, 216]],
+  [1, [77, 125, 196]],
 ];
 
 function fieldColor(value, opacity = 1) {
@@ -68,9 +44,9 @@ function fieldColor(value, opacity = 1) {
 function render() {
   if (!ctx || !width || !height) return;
   ctx.clearRect(0, 0, width, height);
-  const scale = Math.min(width * 0.43, height * 0.39);
+  const scale = Math.min(width * 0.43, height * 0.43);
   const centerX = width * 0.51;
-  const centerY = height * 0.56;
+  const centerY = height * 0.55;
   const cosine = Math.cos(rotation);
   const sine = Math.sin(rotation);
   const tiltCosine = Math.cos(tilt);
@@ -105,14 +81,14 @@ function render() {
   ctx.lineWidth = 0.55;
   for (let i = -10; i <= 10; i++) {
     const coordinate = i * 0.122;
-    ctx.strokeStyle = i === 0 ? "#81b8ba60" : "#81c0bf22";
+    ctx.strokeStyle = i === 0 ? "#75869d73" : "#8090a32a";
     path([project(-1.22, coordinate, -0.16), project(1.22, coordinate, -0.16)]);
     ctx.stroke();
     path([project(coordinate, -1.22, -0.16), project(coordinate, 1.22, -0.16)]);
     ctx.stroke();
   }
-  const top = ring(1.07, -0.02);
-  const bottom = ring(1.07, -0.11);
+  const top = ring(FullMagFieldModel.diskRadius, -0.02);
+  const bottom = ring(FullMagFieldModel.diskRadius, -0.11);
   path([...top.slice(0, 96), ...bottom.slice(0, 96).reverse()]);
   ctx.closePath();
   const edge = ctx.createLinearGradient(
@@ -121,8 +97,8 @@ function render() {
     0,
     centerY + scale * 0.5,
   );
-  edge.addColorStop(0, "#42686d");
-  edge.addColorStop(1, "#1b373e");
+  edge.addColorStop(0, "#8e9ba9");
+  edge.addColorStop(1, "#3d4b5e");
   ctx.fillStyle = edge;
   ctx.fill();
   const plane = ctx.createRadialGradient(
@@ -133,21 +109,31 @@ function render() {
     centerY,
     scale * 1.2,
   );
-  plane.addColorStop(0, "#2b646a");
-  plane.addColorStop(0.55, "#24484e");
-  plane.addColorStop(1, "#17282f");
+  plane.addColorStop(0, "#3c4d64");
+  plane.addColorStop(0.55, "#2c3b50");
+  plane.addColorStop(1, "#1d2737");
   path(top);
   ctx.closePath();
   ctx.fillStyle = plane;
   ctx.fill();
-  ctx.strokeStyle = "#83c9c187";
+  ctx.strokeStyle = "#6f829bb0";
   ctx.lineWidth = 0.95;
   ctx.stroke();
   for (const radius of [0.28, 0.55, 0.8]) {
     path(ring(radius, -0.011));
-    ctx.strokeStyle = "#9ee5df31";
+    ctx.strokeStyle = "#d4ddea36";
     ctx.lineWidth = 0.6;
     ctx.stroke();
+  }
+  if (texture !== "wave") {
+    // Guide lies on the stationary sample, at the core's analytic orbit radius.
+    ctx.save();
+    path(ring(FullMagFieldModel.orbitRadius, 0.015));
+    ctx.strokeStyle = "#e4edf1b0";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 4]);
+    ctx.stroke();
+    ctx.restore();
   }
   // Draw arrows in projected depth order so nearer spins occlude distant ones.
   const spins = [];
@@ -156,7 +142,12 @@ function render() {
       const x = column * 0.09;
       const y = row * 0.09;
       if (Math.hypot(x, y) > 1.025) continue;
-      const [mx, my, mz] = magnetization(x, y);
+      const [mx, my, mz] = FullMagFieldModel.magnetization(
+        texture,
+        x,
+        y,
+        phase,
+      );
       // Center the glyph on its lattice point; length and color show the vector.
       const start = project(x - mx * 0.045, y - my * 0.045, 0.12 - mz * 0.045);
       const end = project(x + mx * 0.085, y + my * 0.085, 0.12 + mz * 0.085);
@@ -181,13 +172,13 @@ function render() {
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
     ctx.lineTo(end.x, end.y);
-    ctx.strokeStyle = "#101b21a8";
+    ctx.strokeStyle = "#121923a8";
     ctx.lineWidth = shaftWidth + 1.35;
     ctx.stroke();
     const gradient = ctx.createLinearGradient(start.x, start.y, end.x, end.y);
     gradient.addColorStop(0, fieldColor(mz, 0.53));
     gradient.addColorStop(0.58, fieldColor(mz));
-    gradient.addColorStop(1, "#eaf6e9");
+    gradient.addColorStop(1, "#f0f3f8");
     ctx.strokeStyle = gradient;
     ctx.lineWidth = shaftWidth;
     ctx.stroke();
@@ -205,7 +196,7 @@ function render() {
       ctx.closePath();
       ctx.fillStyle = fieldColor(mz);
       ctx.fill();
-      ctx.strokeStyle = "#f0fbef75";
+      ctx.strokeStyle = "#eef2f8a0";
       ctx.lineWidth = 0.32;
       ctx.stroke();
     }
@@ -214,9 +205,9 @@ function render() {
   const origin = { x: width * 0.55, y: height - 52 };
   const projectedOrigin = project(0, 0, 0);
   for (const [label, dx, dy, dz, color] of [
-    ["x", 0.23, 0, 0, "#f1a383"],
-    ["y", 0, 0.23, 0, "#92e2d5"],
-    ["z", 0, 0, 0.25, "#b3cde4"],
+    ["x", 0.23, 0, 0, "#a43d3c"],
+    ["y", 0, 0.23, 0, "#3b7657"],
+    ["z", 0, 0, 0.25, "#315c9e"],
   ]) {
     const projectedEnd = project(dx, dy, dz);
     const end = {
@@ -241,16 +232,12 @@ function tick(time) {
   }
   const elapsed = previousTime === null ? 0 : Math.min(40, time - previousTime);
   previousTime = time;
-  if (!dragging) {
-    if (texture === "wave") phase += elapsed * 0.0025;
-    else rotation += elapsed * 0.00012;
-  }
+  phase = FullMagFieldModel.advancePhase(texture, phase, elapsed);
   render();
   frame = requestAnimationFrame(tick);
 }
 function updateMotion() {
   motionButton.textContent = moving ? "Pause motion" : "Play motion";
-  motionButton.setAttribute("aria-pressed", String(moving));
   if (moving && visible && !document.hidden && !frame && ctx)
     frame = requestAnimationFrame(tick);
   if ((!moving || !visible || document.hidden) && frame) {
@@ -325,6 +312,8 @@ if (ctx) {
         );
       document.querySelector("#field-title").textContent =
         textureLabels[texture];
+      document.querySelector("#field-mode").textContent =
+        texture === "wave" ? "Traveling wave" : "Gyrotropic mode";
       render();
     });
   });

@@ -707,6 +707,7 @@ fn b5_t0_voronoi_vortex_hysteresis_4lane_landscape_and_zarr() {
             field_schedule: None,
             schedule_refinements: None,
             adaptive_refinement: None,
+            auto_field_schedule: None,
             minor_loops: None,
             record_electrical: false,
             per_layer_magnetization: false,

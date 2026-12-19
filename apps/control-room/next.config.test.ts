@@ -100,12 +100,12 @@ describe("control-room Next dev proxy config", () => {
   });
 
   it("proxies /docs/:path* to the configured online documentation host when local static files are absent", async () => {
-    expect(controlRoomDocsProxyTarget()).toBe("https://fullmag.mzelent.pl");
+    expect(controlRoomDocsProxyTarget()).toBe("https://docs.fullmag.mzelent.pl");
     const rewrites = await nextConfig.rewrites?.();
     expect(Array.isArray(rewrites)).toBe(true);
     expect(rewrites).toContainEqual({
       source: "/docs/:path*",
-      destination: "https://fullmag.mzelent.pl/:path*",
+      destination: "https://docs.fullmag.mzelent.pl/:path*",
     });
   });
 

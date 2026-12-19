@@ -78,14 +78,33 @@
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "fem_accumulate_cell_nodal_moment_weights",
       "responsibility": "Lumped nodal moment weights for Tet4 and 2x2x2 Gauss-Legendre Hex8 FEM cells."
+    },
+    {
+      "id": "source-8",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class AutoFieldSchedule",
+      "responsibility": "Physics-based automatic field-range and step-size configuration policy."
+    },
+    {
+      "id": "source-9",
+      "path": "crates/fullmag-plan/src/hysteresis_auto.rs",
+      "symbol": "estimate_hysteresis_auto_field_from_inputs",
+      "responsibility": "Deterministic Layer-A physics field bounds and step estimator."
+    },
+    {
+      "id": "source-10",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "resolve_hysteresis_auto_field_runtime",
+      "responsibility": "Layer-B runtime saturation bracketing and adaptive-refinement synthesis on persistent sessions."
     }
   ],
   "public_api": {
     "parameters": [
       {"python": "Hysteresis.outputs", "type": "`Sequence[TimeOutputSpec]`", "default": "`required`", "si_unit": "$1$", "validation": "Field/scalar outputs", "meaning": "Per-point sampling", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`sampling.outputs`"},
-      {"python": "Hysteresis.field_min_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite; required for a uniform sweep", "meaning": "Lower uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_min_mT`"},
-      {"python": "Hysteresis.field_max_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite; required for a uniform sweep", "meaning": "Upper uniform-sweep field bound", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_max_mT`"},
-      {"python": "Hysteresis.field_step_mT", "type": "`float | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite and nonzero; required for a uniform sweep", "meaning": "Uniform-sweep field increment", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_step_mT`"},
+      {"python": "Hysteresis.field_min_mT", "type": "`float | Literal[\"auto\"] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep", "meaning": "Lower sweep field bound (or physics-estimated bound when `\"auto\"`)", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_min_mT` / `auto_field_schedule.auto_min`"},
+      {"python": "Hysteresis.field_max_mT", "type": "`float | Literal[\"auto\"] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep", "meaning": "Upper sweep field bound (or physics-estimated bound when `\"auto\"`)", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_max_mT` / `auto_field_schedule.auto_max`"},
+      {"python": "Hysteresis.field_step_mT", "type": "`float | Literal[\"auto\"] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Finite nonzero number or `\"auto\"`; required for a uniform or auto sweep", "meaning": "Sweep field increment (or physics-estimated nice step when `\"auto\"`)", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_step_mT` / `auto_field_schedule.auto_step`"},
+      {"python": "Hysteresis.auto_field_schedule", "type": "`AutoFieldSchedule | None`", "default": "`None`", "si_unit": "$1$", "validation": "Validated `AutoFieldSchedule` (`mode`, `margin_factor`, `target_points_per_branch`, `angular_policy`, `max_probe_field_mT`)", "meaning": "Fine-grained policy for physics-based automatic bounds, Layer-B saturation probing, and adaptive-step synthesis", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`auto_field_schedule`"},
       {"python": "Hysteresis.field_values_mT", "type": "`Sequence[float] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Non-empty, finite", "meaning": "Explicit field-point schedule", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`field_values_mT`"},
       {"python": "Hysteresis.direction", "type": "`tuple[float, float, float] | None`", "default": "`None`", "si_unit": "$1$", "validation": "Non-zero length-3 vector", "meaning": "Field sweep direction", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`direction`"},
       {"python": "Hysteresis.orientation", "type": "`FieldOrientation | None`", "default": "`None`", "si_unit": "$1$", "validation": "Validated `FieldOrientation`", "meaning": "Structured field-axis orientation", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`orientation`"},

@@ -28635,6 +28635,87 @@ async fn hysteresis_stage_requested_resources_reject_non_hysteresis_stage() {
 }
 
 #[tokio::test]
+async fn hysteresis_plan_endpoint_exposes_auto_field_schedule_and_physics_estimate() {
+    let (app, state, _repo_root) = test_router_with_session_store_state().await;
+    if let Some(snapshot) = state.current_live_state.write().await.as_mut() {
+        snapshot.state_version = 15;
+        let mut scene_doc = sample_scene_document();
+        scene_doc.objects[0].geometry.geometry_params =
+            serde_json::json!({ "size": [500e-9, 500e-9, 10e-9] });
+        scene_doc.objects[0].geometry.bounds_min = Some([-250e-9, -250e-9, -5e-9]);
+        scene_doc.objects[0].geometry.bounds_max = Some([250e-9, 250e-9, 5e-9]);
+        let mut scene = serde_json::to_value(scene_doc).expect("sample scene serializes");
+        scene["study"]["stages"] = serde_json::json!([{
+            "stage_id": "hysteresis-auto-1",
+            "entrypoint_kind": "flat_hysteresis",
+            "kind": "hysteresis",
+            "auto_field_schedule": {
+                "kind": "auto_field_schedule",
+                "mode": "physics_and_probe",
+                "auto_min": true,
+                "auto_max": true,
+                "auto_step": true,
+                "margin_factor": 1.35,
+                "target_points_per_branch": 25,
+                "enable_adaptive_refinement": true,
+                "adaptive_min_step_ratio": 0.1,
+                "angular_policy": "per_variant"
+            },
+            "orientation": {
+                "kind": "preset",
+                "preset_name": "in_plane_x"
+            },
+            "branch_mode": "major_loop",
+            "storage": {
+                "magnetization": "selected",
+                "every_n": 5,
+                "key_events": true,
+                "key_event_threshold_dm": 0.02,
+                "scalar_history": true
+            }
+        }]);
+        snapshot.scene_document = Some(
+            serde_json::from_value(scene).expect("sample scene with auto hysteresis deserializes"),
+        );
+    }
+
+    let plan = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v2/sessions/current/simulation/stages/hysteresis-auto-1/hysteresis/plan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(plan["stage_id"], "hysteresis-auto-1");
+    assert_eq!(plan["auto_field_schedule"]["mode"], "physics_and_probe");
+    assert_eq!(plan["auto_field_schedule"]["auto_min"], true);
+    assert_eq!(plan["auto_field_schedule"]["auto_max"], true);
+    assert_eq!(plan["auto_field_schedule"]["auto_step"], true);
+    let est = &plan["auto_field_estimate"];
+    assert!(est.is_object(), "expected auto_field_estimate: {plan:?}");
+    let est_max = est["estimated_field_max_mT"].as_f64().unwrap();
+    let est_min = est["estimated_field_min_mT"].as_f64().unwrap();
+    let est_step = est["estimated_field_step_mT"].as_f64().unwrap();
+    assert!(
+        est_max > 25.0 && est_max < 250.0,
+        "expected realistic IP thin-film auto bound, got {est_max} mT"
+    );
+    assert!(
+        (est_min + est_max).abs() < 1e-6,
+        "expected symmetric IP bounds without bias, got [{est_min}, {est_max}]"
+    );
+    assert!(est_step > 0.0 && est_step < est_max);
+    assert_eq!(est["demag_enabled"], true);
+    assert!(plan["storage_estimate"]["point_count"].as_u64().unwrap() >= 10);
+}
+
+#[tokio::test]
 async fn hysteresis_progress_endpoint_returns_current_stage_progress() {
     let (app, state, _repo_root) = test_router_with_session_store_state().await;
     if let Some(snapshot) = state.current_live_state.write().await.as_mut() {

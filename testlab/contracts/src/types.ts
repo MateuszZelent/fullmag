@@ -1512,7 +1512,9 @@ export interface PortalStreamMessage {
     | "pipeline_run.updated"
     | "suite_run.updated"
     | "remote.updated"
-    | "campaign.updated";
+    | "campaign.updated"
+    | "provisioner.slots_updated"
+    | "provisioner.builds_updated";
   readonly lab_run_id?: string;
   readonly attempt_id?: string;
   readonly payload: unknown;
@@ -2665,6 +2667,90 @@ export interface ProvisionSlotRecord {
   readonly free_disk_bytes: number | null;
   readonly block_reason: string | null;
   readonly updated_at: string;
+}
+
+export interface BuiltPackageRecord {
+  readonly node_id: string;
+  readonly package_key: string;
+  readonly commit_sha: string;
+  readonly commit_date: string | null;
+  readonly commit_title: string | null;
+  readonly runtime_source_digest: string | null;
+  readonly source_dirty: boolean;
+  readonly build_mode: string;
+  readonly cuda_architectures: string | null;
+  readonly compatible_with_node: boolean;
+  readonly size_bytes: number;
+  readonly built_at: string;
+}
+
+export interface SharedCacheVolumeStatus {
+  readonly role: "packages" | "cargo" | "pnpm";
+  readonly volume_name: string;
+  readonly present: boolean;
+  readonly retained_entries?: number | null;
+  readonly max_entries?: number | null;
+}
+
+export type PostBuildCleanupStatus = "succeeded" | "partial" | "deferred_busy" | "failed";
+
+export interface PostBuildCleanupReport {
+  readonly ran_at: string;
+  readonly trigger: "post_build" | "manual";
+  readonly status: PostBuildCleanupStatus;
+  readonly max_built_versions: number;
+  readonly kept_built_versions: number;
+  readonly evicted_package_keys: readonly string[];
+  readonly removed_dev_tags: readonly string[];
+  readonly removed_slot_images: readonly string[];
+  readonly buildkit_summary: string | null;
+  readonly free_disk_bytes_before: number | null;
+  readonly free_disk_bytes_after: number | null;
+  readonly errors: readonly string[];
+}
+
+export interface NodeBuildInventorySnapshot {
+  readonly node_id: string;
+  readonly active_cuda_architectures: string | null;
+  readonly max_built_versions: number;
+  readonly max_built_bytes: number;
+  readonly free_disk_bytes: number | null;
+  readonly disk_used_pct: number | null;
+  readonly packages: readonly BuiltPackageRecord[];
+  readonly shared_volumes: readonly SharedCacheVolumeStatus[];
+  readonly last_cleanup: PostBuildCleanupReport | null;
+  readonly updated_at: string;
+}
+
+export interface ProvisionerBuildsResponse {
+  readonly slots: readonly ProvisionSlotRecord[];
+  readonly inventories: readonly NodeBuildInventorySnapshot[];
+  readonly max_built_versions_default: number;
+}
+
+export interface BatchRunRequest {
+  readonly scenario_ids: readonly string[];
+  readonly environment_id?: string | null;
+  readonly target_checkout?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly target_dirty?: boolean;
+  readonly force_rerun?: boolean;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+}
+
+export interface BatchRunSkippedItem {
+  readonly scenario_id: string;
+  readonly reason: string;
+}
+
+export interface BatchRunResponse {
+  readonly resolved_commit: string | null;
+  readonly runs: readonly LabRunRecord[];
+  readonly skipped: readonly BatchRunSkippedItem[];
 }
 
 export type ScientificReviewKind = "criteria_change_approval" | "exploratory_fidelity_waiver";

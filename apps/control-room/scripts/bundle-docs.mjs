@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 // 3. Otherwise try running `sphinx-build` if available on the host.
 // 4. Otherwise (unless `--no-fetch` or `FULLMAG_DOCS_NO_FETCH=1` is set),
 //    automatically download the published documentation from
-//    `https://fullmag.mzelent.pl/` (or `FULLMAG_DOCS_URL`).
+//    `https://docs.fullmag.mzelent.pl/` (or `FULLMAG_DOCS_URL`).
 // 5. Overlay tracked `public_docs/site/_static/fullmag-embed.{css,js}` and
 //    ensure every bundled HTML file includes them.
 
@@ -29,7 +29,7 @@ const sphinxStaticDir = resolve(sphinxSourceDir, "_static");
 const defaultBuildDir = resolve(sphinxSourceDir, "_build/html");
 const defaultTargetDir = resolve(controlRoomRoot, "public/docs");
 
-export const DEFAULT_ONLINE_DOCS_URL = "https://fullmag.mzelent.pl/";
+export const DEFAULT_ONLINE_DOCS_URL = "https://docs.fullmag.mzelent.pl/";
 
 // The Sphinx sources and build bookkeeping are not needed to read or search.
 const SKIPPED = new Set(["_sources", ".doctrees", ".buildinfo"]);

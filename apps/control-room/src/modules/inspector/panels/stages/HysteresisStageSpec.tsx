@@ -18,7 +18,7 @@ import {
   Table2,
   Workflow,
 } from "lucide-react";
-import { useCallback, useContext, useMemo, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -28,10 +28,15 @@ import {
   type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
-import type { HysteresisPointSchema, SceneResource } from "@/kernel/api/apiTypes";
+import type {
+  HysteresisAutoFieldEstimateSchema,
+  HysteresisPointSchema,
+  SceneResource,
+} from "@/kernel/api/apiTypes";
 import {
   useHysteresisPointsResource,
   useHysteresisProgressResource,
+  useHysteresisStagePlanResource,
 } from "@/kernel/resources/studyRuntimeResources";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
 import type { StageInitialStateChoice } from "@/kernel/runtime/studyStageInitialState";
@@ -271,9 +276,38 @@ function ConnectedHysteresisStageInspectorPanel({
     ],
   );
 
+  const [estimateRequested, setEstimateRequested] = useState(false);
+  const stagePlanStageId =
+    selection.ref?.type === "study-stage"
+      ? selection.ref.stageId
+      : hydratedDraft.stageId || "";
+  const shouldLoadStagePlan =
+    Boolean(stagePlanStageId) &&
+    (hydratedDraft.fieldScheduleMode === "auto" || estimateRequested);
+  const stagePlanRes = useHysteresisStagePlanResource(stagePlanStageId, {
+    enabled: shouldLoadStagePlan,
+  });
+  const { refetch: refetchStagePlan } = stagePlanRes;
+  const lastSceneRevisionRef = useRef<number | null>(sceneRevision);
+  useEffect(() => {
+    if (sceneRevision === lastSceneRevisionRef.current) {
+      return;
+    }
+    lastSceneRevisionRef.current = sceneRevision;
+    if (shouldLoadStagePlan) {
+      void refetchStagePlan();
+    }
+  }, [refetchStagePlan, sceneRevision, shouldLoadStagePlan]);
+  const handleRequestAutoEstimate = useCallback(() => {
+    setEstimateRequested(true);
+    void refetchStagePlan();
+  }, [refetchStagePlan]);
+
   return (
     <HysteresisStageInspectorPanelView
       algorithmsAvailable={runtimeStatus?.capabilities?.algorithms_available}
+      autoFieldEstimate={stagePlanRes.data?.auto_field_estimate ?? null}
+      autoFieldEstimateLoading={shouldLoadStagePlan && stagePlanRes.status === "loading"}
       hydratedDraft={hydratedDraft}
       lastAuthoringError={lastAuthoringError}
       pipelineStripSteps={pipelineStripSteps}
@@ -283,10 +317,18 @@ function ConnectedHysteresisStageInspectorPanel({
       selection={selection}
       sessionScopeKey={sessionScopeKey}
       validationContext={validationContext}
-      onCommitStage={(nextDraft) =>
-        commitSelectedStageDraft(() => nextDraft, "hysteresis")
-      }
+      onCommitStage={async (nextDraft) => {
+        const committed = await commitSelectedStageDraft(() => nextDraft, "hysteresis");
+        if (
+          committed &&
+          (nextDraft.fieldScheduleMode === "auto" || estimateRequested)
+        ) {
+          void refetchStagePlan();
+        }
+        return committed;
+      }}
       onExecuteCommand={executeStudyCommand}
+      onRequestAutoEstimate={handleRequestAutoEstimate}
       onRunStage={(id, initialChoice) =>
         executeSelectedStage(id, initialChoice, "hysteresis")
       }
@@ -296,11 +338,14 @@ function ConnectedHysteresisStageInspectorPanel({
 
 function HysteresisStageInspectorPanelView({
   algorithmsAvailable,
+  autoFieldEstimate = null,
+  autoFieldEstimateLoading = false,
   hydratedDraft,
   initialDraft,
   lastAuthoringError = null,
   onCommitStage,
   onExecuteCommand,
+  onRequestAutoEstimate,
   onRunStage,
   pipelineStripSteps,
   sceneData = null,
@@ -311,11 +356,14 @@ function HysteresisStageInspectorPanelView({
   validationContext,
 }: InspectorPanelProps & {
   algorithmsAvailable?: readonly string[];
+  autoFieldEstimate?: HysteresisAutoFieldEstimateSchema | null;
+  autoFieldEstimateLoading?: boolean;
   hydratedDraft?: StudyStageDraft;
   initialDraft?: StudyStageDraft;
   lastAuthoringError?: string | null;
   onCommitStage?: (draft: StudyStageDraft) => Promise<boolean>;
   onExecuteCommand?: (commandId: string, input?: Record<string, unknown>) => Promise<void>;
+  onRequestAutoEstimate?: () => void;
   onRunStage?: (stageId: string, initialState?: StageInitialStateChoice) => Promise<void>;
   pipelineStripSteps?: readonly PipelineStripStep[];
   sceneData?: SceneResource | null;
@@ -750,8 +798,187 @@ function HysteresisStageInspectorPanelView({
               structural: true,
               options: [
                 { value: "simple", label: "Uniform range" },
+                { value: "auto", label: "Auto (physics)" },
                 { value: "piecewise", label: "Piecewise segments" },
               ],
+            },
+            {
+              type: "custom",
+              label: "Auto field estimation",
+              wide: true,
+              showWhen: (d) => d.fieldScheduleMode === "auto",
+              render: ({ draft, patchDraft }) => {
+                const est = autoFieldEstimate;
+                const formatEst = (mt: number) =>
+                  `${formatMtInDisplayUnit(String(mt), fieldUnit)} ${fieldUnit}`;
+                return (
+                  <div className="grid gap-2 text-xs">
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Field display unit</span>
+                      <div className="fm-inspector-row__control">
+                        <SegmentedControl
+                          aria-label="Auto hysteresis field unit"
+                          options={[
+                            { value: "mT", label: "mT" },
+                            { value: "T", label: "T" },
+                            { value: "Oe", label: "Oe" },
+                            { value: "kA/m", label: "kA/m" },
+                          ]}
+                          value={fieldUnit}
+                          onValueChange={(next: string) => setFieldUnit(next as FieldDisplayUnit)}
+                        />
+                      </div>
+                    </div>
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Estimation mode</span>
+                      <div className="fm-inspector-row__control">
+                        <SegmentedControl
+                          aria-label="Auto field estimation mode"
+                          options={[
+                            { value: "physics_and_probe", label: "Physics + probe" },
+                            { value: "physics_only", label: "Physics only" },
+                          ]}
+                          value={draft.autoFieldMode || "physics_and_probe"}
+                          onValueChange={(next: string) =>
+                            patchDraft({ autoFieldMode: next })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Safety margin (×)</span>
+                      <div className="fm-inspector-row__control">
+                        <Input
+                          aria-label="Auto field safety margin"
+                          className="h-fm-control-sm font-mono"
+                          value={draft.autoFieldMarginFactor ?? "1.25"}
+                          onChange={(e) =>
+                            patchDraft({ autoFieldMarginFactor: e.target.value })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Points per branch</span>
+                      <div className="fm-inspector-row__control">
+                        <Input
+                          aria-label="Auto field target points per branch"
+                          className="h-fm-control-sm font-mono"
+                          value={draft.autoFieldTargetPoints ?? "21"}
+                          onChange={(e) =>
+                            patchDraft({ autoFieldTargetPoints: e.target.value })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Max probe cap (mT)</span>
+                      <div className="fm-inspector-row__control">
+                        <Input
+                          aria-label="Auto field max probe cap (mT)"
+                          className="h-fm-control-sm font-mono"
+                          placeholder={
+                            est ? String(est.recommended_max_probe_field_mT) : "auto"
+                          }
+                          value={draft.autoFieldMaxProbeMt ?? ""}
+                          onChange={(e) =>
+                            patchDraft({ autoFieldMaxProbeMt: e.target.value })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Refine switching (Hc)</span>
+                      <div className="fm-inspector-row__control">
+                        <SegmentedControl
+                          aria-label="Auto adaptive refinement"
+                          options={[
+                            { value: "on", label: "Auto refine" },
+                            { value: "off", label: "Uniform only" },
+                          ]}
+                          value={(draft.autoFieldAdaptiveRefinement ?? true) ? "on" : "off"}
+                          onValueChange={(next: string) =>
+                            patchDraft({ autoFieldAdaptiveRefinement: next === "on" })
+                          }
+                        />
+                      </div>
+                    </div>
+                    {est ? (
+                      <div className="rounded border border-fm-border p-2 grid gap-1.5 bg-fm-surface-subtle/40">
+                        <div className="flex items-center justify-between gap-2 font-medium">
+                          <span>Physics estimate (Layer A)</span>
+                          <span className="text-xs font-mono text-fm-muted">
+                            {est.dominant_mechanism.replace(/_/g, " ")}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 tabular-nums font-mono text-xs">
+                          <div>
+                            <span className="text-fm-muted block font-sans">Range</span>
+                            <span>
+                              {formatEst(est.estimated_field_min_mT)} …{" "}
+                              {formatEst(est.estimated_field_max_mT)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-fm-muted block font-sans">Coarse / min step</span>
+                            <span>
+                              {formatEst(est.estimated_field_step_mT)} /{" "}
+                              {formatEst(est.estimated_adaptive_min_step_mT)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-fm-muted block font-sans">Demag N (x, y, z)</span>
+                            <span>
+                              {est.demag_enabled
+                                ? est.demag_factors.map((v) => v.toFixed(3)).join(", ")
+                                : "off"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-fm-muted block font-sans">Char. field</span>
+                            <span>{formatEst(est.characteristic_field_mT)}</span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          <Button
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                            onClick={() =>
+                              patchDraft({
+                                fieldScheduleMode: "simple",
+                                fieldMinMt: String(est.estimated_field_min_mT),
+                                fieldMaxMt: String(est.estimated_field_max_mT),
+                                fieldStepMt: String(est.estimated_field_step_mT),
+                              })
+                            }
+                          >
+                            <span>Copy estimate to manual bounds</span>
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 text-xs text-fm-muted">
+                        <span>
+                          {autoFieldEstimateLoading
+                            ? "Computing physics field estimate…"
+                            : "Bounds and step will be estimated from scene materials, geometry, and interactions at plan/run time."}
+                        </span>
+                        {onRequestAutoEstimate && !autoFieldEstimateLoading ? (
+                          <Button
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                            onClick={onRequestAutoEstimate}
+                          >
+                            <span>Preview</span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                );
+              },
             },
             {
               type: "custom",
@@ -836,6 +1063,58 @@ function HysteresisStageInspectorPanelView({
                       />
                     </div>
                   </div>
+                  {autoFieldEstimate ? (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-xs text-fm-muted">
+                      <span className="font-mono">
+                        Physics est.:{" "}
+                        {formatMtInDisplayUnit(
+                          String(autoFieldEstimate.estimated_field_min_mT),
+                          fieldUnit,
+                        )}{" "}
+                        …{" "}
+                        {formatMtInDisplayUnit(
+                          String(autoFieldEstimate.estimated_field_max_mT),
+                          fieldUnit,
+                        )}{" "}
+                        {fieldUnit} (Δ{" "}
+                        {formatMtInDisplayUnit(
+                          String(autoFieldEstimate.estimated_field_step_mT),
+                          fieldUnit,
+                        )}
+                        )
+                      </span>
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                        onClick={() =>
+                          patchDraft({
+                            fieldMinMt: String(autoFieldEstimate.estimated_field_min_mT),
+                            fieldMaxMt: String(autoFieldEstimate.estimated_field_max_mT),
+                            fieldStepMt: String(autoFieldEstimate.estimated_field_step_mT),
+                          })
+                        }
+                      >
+                        <span>Fill</span>
+                      </Button>
+                    </div>
+                  ) : onRequestAutoEstimate ? (
+                    <div className="flex items-center justify-end pt-1">
+                      <Button
+                        disabled={autoFieldEstimateLoading}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                        onClick={onRequestAutoEstimate}
+                      >
+                        <span>
+                          {autoFieldEstimateLoading
+                            ? "Estimating…"
+                            : "Estimate from physics"}
+                        </span>
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               ),
             },
@@ -1099,6 +1378,8 @@ function HysteresisStageInspectorPanelView({
     };
   }, [
     algorithmsAvailable,
+    autoFieldEstimate,
+    autoFieldEstimateLoading,
     fieldUnit,
     handleOpenDiagnosticSheetFromHeader,
     kernel,
@@ -1106,6 +1387,7 @@ function HysteresisStageInspectorPanelView({
     lastAuthoringError,
     launchInitialState,
     onCommitStage,
+    onRequestAutoEstimate,
     onRunStage,
     pipelineStripSteps,
     runCommand,

@@ -1471,6 +1471,7 @@ struct ApiDocPart10;
         crate::schemas::runtime::AntennaInspectionDiscoveryResource,
         crate::schemas::runtime::AntennaInspectionDiscoveryState,
         crate::schemas::runtime::ParallelExecutionTelemetryResource,
+        crate::schemas::hysteresis::HysteresisAutoFieldEstimateSchema,
         crate::schemas::hysteresis::HysteresisStagePlanSchema,
         crate::schemas::hysteresis::HysteresisStorageEstimateSchema,
         crate::schemas::hysteresis::HysteresisProtocolSchema,

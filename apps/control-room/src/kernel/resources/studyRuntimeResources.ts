@@ -1246,12 +1246,14 @@ export function useHysteresisStagePlanResource(
     : `${SIMULATION_STAGE_HYSTERESIS_PLAN_PATH}:none`;
 
   const load = useCallback(
-    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
-      stageId
-        ? api.simulation.stages.hysteresis
-            .plan(stageId, { sessionScopeKey, signal })
-            .catch(ignoreMissingResource<HysteresisStagePlanSchema>)
-        : Promise.resolve(null),
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => {
+      const plan = api.simulation?.stages?.hysteresis?.plan;
+      return stageId && plan
+        ? plan(stageId, { sessionScopeKey, signal }).catch(
+            ignoreMissingResource<HysteresisStagePlanSchema>,
+          )
+        : Promise.resolve(null);
+    },
     [api, stageId],
   );
 

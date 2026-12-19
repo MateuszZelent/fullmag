@@ -15,7 +15,7 @@ export function controlRoomDocsProxyTarget(): string {
   return (
     process.env.FULLMAG_DOCS_PROXY_TARGET ??
     process.env.FULLMAG_DOCS_URL ??
-    "https://fullmag.mzelent.pl"
+    "https://docs.fullmag.mzelent.pl"
   ).replace(/\/+$/, "");
 }
 

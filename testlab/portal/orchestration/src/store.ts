@@ -87,6 +87,8 @@ import {
   type FrozenScenarioPin,
   type FunctionalVerdict,
   type GitHubIssueLinkRecord,
+  type BatchRunSkippedItem,
+  type BuiltPackageRecord,
   type GpuDeviceDescriptor,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
@@ -94,6 +96,7 @@ import {
   type ImporterDiagnosticItem,
   type LabRunRecord,
   type LiveFrameRecord,
+  type NodeBuildInventorySnapshot,
   type NumericCloseAssertion,
   type OracleReferenceResponse,
   type OvfSummaryRecord,
@@ -108,6 +111,8 @@ import {
   type PipelineStageExecutionState,
   type PortalStatusSnapshot,
   type PortalStreamMessage,
+  type PostBuildCleanupReport,
+  type PostBuildCleanupStatus,
   type ProductArea,
   type ProvenanceCompleteness,
   type ProvisionerCheckoutInfo,
@@ -143,6 +148,7 @@ import {
   type ScenarioMode,
   type ScenarioRecord,
   type ScenarioRegressionSummary,
+  type SharedCacheVolumeStatus,
   type ScenarioVersionDiffRecord,
   type ScenarioVersionRecord,
   type ScheduleInput,
@@ -21517,7 +21523,15 @@ export class TestLabStore {
           expiredRecord.attempt_id ? { attempt_id: expiredRecord.attempt_id } : undefined,
         );
 
+        const prevAction =
+          typeof prev.payload?.action === "string" ? prev.payload.action.trim() : "";
+        const isAttemptlessAdminCleanup =
+          prev.lane === "cleanup" &&
+          prev.attempt_id === null &&
+          (prevAction === "evict_slot" || prevAction === "cleanup_build_cache");
+
         if (
+          !isAttemptlessAdminCleanup &&
           prev.lane !== "fast_rpc" &&
           prev.lane !== "reconcile" &&
           (prev.slot_id !== null || prev.attempt_id !== null || prev.lane === "build_up")
@@ -21645,6 +21659,540 @@ export class TestLabStore {
       .prepare("SELECT * FROM provision_slots ORDER BY node_id ASC, slot_id ASC")
       .all() as Array<Record<string, unknown>>;
     return rows.map(mapProvisionSlotRow);
+  }
+
+  notifyProvisionSlotsUpdated(nodeId: string, slots: readonly ProvisionSlotRecord[]): void {
+    const cleanNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+    this.emitStream("provisioner.slots_updated", {
+      node_id: cleanNodeId || null,
+      slots,
+    });
+  }
+
+  upsertProvisionSlotsBatch(slots: readonly ProvisionSlotRecord[]): ProvisionSlotRecord[] {
+    return this.runInTransaction(() => {
+      const upserted: ProvisionSlotRecord[] = [];
+      for (const slot of slots) {
+        upserted.push(this.upsertProvisionSlot(slot));
+      }
+      if (upserted.length > 0) {
+        const slotsByNode = new Map<string, ProvisionSlotRecord[]>();
+        for (const slot of upserted) {
+          const list = slotsByNode.get(slot.node_id) ?? [];
+          list.push(slot);
+          slotsByNode.set(slot.node_id, list);
+        }
+        for (const [nodeIdKey, nodeSlots] of slotsByNode.entries()) {
+          this.notifyProvisionSlotsUpdated(nodeIdKey, nodeSlots);
+        }
+      }
+      return upserted;
+    });
+  }
+
+  nodeExistsForAdminAction(nodeId: string): boolean {
+    const clean = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!clean) return false;
+    const nodeRow = this.db
+      .prepare("SELECT 1 FROM runner_nodes WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    if (nodeRow) return true;
+    const slotRow = this.db
+      .prepare("SELECT 1 FROM provision_slots WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    if (slotRow) return true;
+    const invRow = this.db
+      .prepare("SELECT 1 FROM node_build_inventories WHERE node_id = ? LIMIT 1")
+      .get(clean);
+    return Boolean(invRow);
+  }
+
+  findActiveAdminCleanupProvisionJob(
+    nodeId: string,
+    action: "evict_slot" | "cleanup_build_cache",
+    slotId?: string | null,
+  ): ProvisionJobRecord | null {
+    const cleanNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!cleanNodeId) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE node_id = ?
+            AND lane = 'cleanup'
+            AND attempt_id IS NULL
+            AND status IN ('queued', 'claimed')
+          ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(cleanNodeId) as Array<Record<string, unknown>>;
+    const cleanSlotId = typeof slotId === "string" && slotId.trim().length > 0 ? slotId.trim() : null;
+    for (const row of rows) {
+      const job = mapProvisionJobRow(row);
+      const jobAction = typeof job.payload?.action === "string" ? job.payload.action.trim() : "";
+      if (jobAction !== action) continue;
+      if (action === "evict_slot") {
+        const payloadSlotId =
+          typeof job.payload?.slot_id === "string" && job.payload.slot_id.trim().length > 0
+            ? job.payload.slot_id.trim()
+            : null;
+        if (job.slot_id === cleanSlotId || payloadSlotId === cleanSlotId) {
+          return job;
+        }
+      } else {
+        return job;
+      }
+    }
+    return null;
+  }
+
+  upsertNodeBuildInventory(raw: NodeBuildInventorySnapshot): NodeBuildInventorySnapshot {
+    const nodeId = typeof raw.node_id === "string" ? raw.node_id.trim() : "";
+    if (!nodeId) {
+      throw new ValidationError("Pole node_id inwentarza buildów jest wymagane.");
+    }
+    const activeCuda =
+      typeof raw.active_cuda_architectures === "string" && raw.active_cuda_architectures.trim().length > 0
+        ? raw.active_cuda_architectures.trim()
+        : null;
+    const maxBuiltVersions =
+      typeof raw.max_built_versions === "number" && Number.isFinite(raw.max_built_versions)
+        ? Math.max(1, Math.min(32, Math.trunc(raw.max_built_versions)))
+        : 3;
+    const maxBuiltBytes =
+      typeof raw.max_built_bytes === "number" && Number.isFinite(raw.max_built_bytes) && raw.max_built_bytes >= 0
+        ? Math.trunc(raw.max_built_bytes)
+        : 24 * 1024 ** 3;
+    const freeDiskBytes =
+      typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes) && raw.free_disk_bytes >= 0
+        ? Math.trunc(raw.free_disk_bytes)
+        : null;
+    const diskUsedPct =
+      typeof raw.disk_used_pct === "number" && Number.isFinite(raw.disk_used_pct)
+        ? Math.max(0, Math.min(100, Number(raw.disk_used_pct)))
+        : null;
+
+    let updatedAt = nowIso();
+    if (typeof raw.updated_at === "string" && raw.updated_at.trim().length > 0) {
+      const parsed = Date.parse(raw.updated_at);
+      if (Number.isNaN(parsed)) {
+        throw new ValidationError("Pole updated_at inwentarza buildów musi być znacznikiem ISO-8601.");
+      }
+      updatedAt = new Date(parsed).toISOString();
+    }
+
+    const packages: BuiltPackageRecord[] = [];
+    if (Array.isArray(raw.packages)) {
+      for (const item of raw.packages) {
+        if (!item || typeof item !== "object") continue;
+        const pkgKey = typeof item.package_key === "string" ? item.package_key.trim().toLowerCase() : "";
+        const commitSha = typeof item.commit_sha === "string" ? item.commit_sha.trim().toLowerCase() : "";
+        if (!/^[0-9a-f]{64}$/.test(pkgKey) || !/^[0-9a-f]{40}$/.test(commitSha)) continue;
+        const builtAtRaw = typeof item.built_at === "string" ? Date.parse(item.built_at) : Number.NaN;
+        const builtAt = Number.isNaN(builtAtRaw) ? updatedAt : new Date(builtAtRaw).toISOString();
+        const commitDateRaw = typeof item.commit_date === "string" ? Date.parse(item.commit_date) : Number.NaN;
+        packages.push({
+          node_id: nodeId,
+          package_key: pkgKey,
+          commit_sha: commitSha,
+          commit_date: Number.isNaN(commitDateRaw) ? null : new Date(commitDateRaw).toISOString(),
+          commit_title:
+            typeof item.commit_title === "string" && item.commit_title.trim().length > 0
+              ? item.commit_title.trim().slice(0, 240)
+              : null,
+          runtime_source_digest:
+            typeof item.runtime_source_digest === "string" && item.runtime_source_digest.trim().length > 0
+              ? item.runtime_source_digest.trim().toLowerCase()
+              : null,
+          source_dirty: Boolean(item.source_dirty),
+          build_mode:
+            typeof item.build_mode === "string" && item.build_mode.trim().length > 0
+              ? item.build_mode.trim()
+              : "cuda-fem-gpu",
+          cuda_architectures:
+            typeof item.cuda_architectures === "string" && item.cuda_architectures.trim().length > 0
+              ? item.cuda_architectures.trim()
+              : null,
+          compatible_with_node: Boolean(item.compatible_with_node) && !item.source_dirty,
+          size_bytes:
+            typeof item.size_bytes === "number" && Number.isFinite(item.size_bytes) && item.size_bytes >= 0
+              ? Math.trunc(item.size_bytes)
+              : 0,
+          built_at: builtAt,
+        });
+      }
+    }
+    packages.sort((a, b) => Date.parse(b.built_at) - Date.parse(a.built_at));
+    if (packages.length > 64) {
+      packages.length = 64;
+    }
+
+    const validRoles = new Set(["packages", "cargo", "pnpm"]);
+    const sharedVolumes: SharedCacheVolumeStatus[] = [];
+    if (Array.isArray(raw.shared_volumes)) {
+      for (const vol of raw.shared_volumes) {
+        if (!vol || typeof vol !== "object") continue;
+        if (typeof vol.role !== "string" || !validRoles.has(vol.role)) continue;
+        const volumeName = typeof vol.volume_name === "string" ? vol.volume_name.trim() : "";
+        if (!volumeName) continue;
+        sharedVolumes.push({
+          role: vol.role as "packages" | "cargo" | "pnpm",
+          volume_name: volumeName,
+          present: Boolean(vol.present),
+          ...(typeof vol.retained_entries === "number" && Number.isFinite(vol.retained_entries)
+            ? { retained_entries: Math.max(0, Math.trunc(vol.retained_entries)) }
+            : {}),
+          ...(typeof vol.max_entries === "number" && Number.isFinite(vol.max_entries)
+            ? { max_entries: Math.max(0, Math.trunc(vol.max_entries)) }
+            : {}),
+        });
+      }
+    }
+
+    const validCleanupStatuses = new Set<PostBuildCleanupStatus>([
+      "succeeded",
+      "partial",
+      "deferred_busy",
+      "failed",
+    ]);
+    let lastCleanup: PostBuildCleanupReport | null = null;
+    if (raw.last_cleanup && typeof raw.last_cleanup === "object") {
+      const lc = raw.last_cleanup;
+      const ranAtParsed = typeof lc.ran_at === "string" ? Date.parse(lc.ran_at) : Number.NaN;
+      const status =
+        typeof lc.status === "string" && validCleanupStatuses.has(lc.status as PostBuildCleanupStatus)
+          ? (lc.status as PostBuildCleanupStatus)
+          : "failed";
+      const toStrArr = (value: unknown): string[] =>
+        Array.isArray(value)
+          ? value
+              .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+              .map((v) => v.trim())
+              .slice(0, 64)
+          : [];
+      lastCleanup = {
+        ran_at: Number.isNaN(ranAtParsed) ? updatedAt : new Date(ranAtParsed).toISOString(),
+        trigger: lc.trigger === "manual" ? "manual" : "post_build",
+        status,
+        max_built_versions:
+          typeof lc.max_built_versions === "number" && Number.isFinite(lc.max_built_versions)
+            ? Math.max(1, Math.trunc(lc.max_built_versions))
+            : maxBuiltVersions,
+        kept_built_versions:
+          typeof lc.kept_built_versions === "number" && Number.isFinite(lc.kept_built_versions)
+            ? Math.max(0, Math.trunc(lc.kept_built_versions))
+            : packages.length,
+        evicted_package_keys: toStrArr(lc.evicted_package_keys),
+        removed_dev_tags: toStrArr(lc.removed_dev_tags),
+        removed_slot_images: toStrArr(lc.removed_slot_images),
+        buildkit_summary:
+          typeof lc.buildkit_summary === "string" && lc.buildkit_summary.trim().length > 0
+            ? lc.buildkit_summary.trim().slice(0, 1000)
+            : null,
+        free_disk_bytes_before:
+          typeof lc.free_disk_bytes_before === "number" && Number.isFinite(lc.free_disk_bytes_before)
+            ? Math.trunc(lc.free_disk_bytes_before)
+            : null,
+        free_disk_bytes_after:
+          typeof lc.free_disk_bytes_after === "number" && Number.isFinite(lc.free_disk_bytes_after)
+            ? Math.trunc(lc.free_disk_bytes_after)
+            : null,
+        errors: toStrArr(lc.errors),
+      };
+    }
+
+    const normalized: NodeBuildInventorySnapshot = {
+      node_id: nodeId,
+      active_cuda_architectures: activeCuda,
+      max_built_versions: maxBuiltVersions,
+      max_built_bytes: maxBuiltBytes,
+      free_disk_bytes: freeDiskBytes,
+      disk_used_pct: diskUsedPct,
+      packages,
+      shared_volumes: sharedVolumes,
+      last_cleanup: lastCleanup,
+      updated_at: updatedAt,
+    };
+
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO node_build_inventories (node_id, snapshot_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(node_id) DO UPDATE SET
+             snapshot_json = excluded.snapshot_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(nodeId, JSON.stringify(normalized), updatedAt);
+
+      this.emitStream("provisioner.builds_updated", {
+        node_id: nodeId,
+        inventory: normalized,
+      });
+      return normalized;
+    });
+  }
+
+  listNodeBuildInventories(nodeId?: string): NodeBuildInventorySnapshot[] {
+    const rows =
+      typeof nodeId === "string" && nodeId.trim().length > 0
+        ? (this.db
+            .prepare("SELECT snapshot_json FROM node_build_inventories WHERE node_id = ?")
+            .all(nodeId.trim()) as Array<{ snapshot_json: string }>)
+        : (this.db
+            .prepare("SELECT snapshot_json FROM node_build_inventories ORDER BY node_id ASC")
+            .all() as Array<{ snapshot_json: string }>);
+    const out: NodeBuildInventorySnapshot[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.snapshot_json) as NodeBuildInventorySnapshot;
+        if (parsed && typeof parsed === "object" && typeof parsed.node_id === "string") {
+          out.push(parsed);
+        }
+      } catch {
+        // Ignore malformed legacy rows.
+      }
+    }
+    return out;
+  }
+
+  findExistingBatchByIdempotencyKey(
+    idempotencyKey: string | null | undefined,
+    options: {
+      scenario_ids: readonly string[];
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      requested_lane?: ExecutionLane | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+      requested_by?: string;
+    },
+  ): { resolved_commit: string | null; runs: LabRunRecord[]; skipped: BatchRunSkippedItem[] } | null {
+    const key = typeof idempotencyKey === "string" ? idempotencyKey.trim() : "";
+    if (!key) return null;
+    const prefixStart = `batch:${key}:`;
+    const prefixEnd = `batch:${key};`;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM lab_runs
+          WHERE idempotency_key >= ?
+            AND idempotency_key < ?
+          ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(prefixStart, prefixEnd) as Array<Record<string, unknown>>;
+    if (rows.length === 0) return null;
+
+    const existingRuns = this.hydrateRunsBatch(rows, "full");
+    const uniqueIds = Array.from(
+      new Set(
+        (options.scenario_ids ?? [])
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim()),
+      ),
+    );
+    const frozenItems = this.freezeScenarioIds(uniqueIds);
+    const expectedRunnableIds: string[] = [];
+    const skipped: BatchRunSkippedItem[] = [];
+    for (const pin of frozenItems) {
+      if (pin.missing || !pin.version_id || !this.getScenario(pin.scenario_id)) {
+        skipped.push({ scenario_id: pin.scenario_id, reason: "Scenariusz nie istnieje lub brak wersji." });
+      } else {
+        expectedRunnableIds.push(pin.scenario_id);
+      }
+    }
+
+    const existingScenarioIds = existingRuns.map((r) => r.scenario_id).sort();
+    const expectedSorted = [...expectedRunnableIds].sort();
+    const sameScenarios =
+      existingScenarioIds.length === expectedSorted.length &&
+      existingScenarioIds.every((id, idx) => id === expectedSorted[idx]);
+
+    const first = existingRuns[0]!;
+    const reqKind = isTargetRefKind(options.target_ref_kind) ? options.target_ref_kind : null;
+    const reqRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const reqCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const reqNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const reqLane = isExecutionLane(options.requested_lane) ? options.requested_lane : null;
+    const reqEnv =
+      typeof options.environment_id === "string" && options.environment_id.trim().length > 0
+        ? options.environment_id.trim()
+        : null;
+    const reqProvisionMode = options.provision_mode ?? "reuse_or_build";
+    const reqBy =
+      typeof options.requested_by === "string" && options.requested_by.trim().length > 0
+        ? options.requested_by.trim()
+        : "operator";
+
+    const commitMatches = reqCommit === null || (first.target_commit ?? null) === reqCommit;
+    const envMatches = reqEnv === null || existingRuns.every((r) => r.environment_id === reqEnv);
+    const kindMatches = (first.requested_target_kind ?? null) === reqKind;
+    const expectedRef =
+      reqRef ??
+      (reqKind === "latest_remote_master"
+        ? "master"
+        : reqKind === "commit_sha" && reqCommit
+          ? reqCommit.slice(0, 8)
+          : null);
+    const refMatches =
+      reqKind === "worktree"
+        ? !options.target_checkout || first.target_checkout === options.target_checkout.trim()
+        : (first.requested_ref ?? null) === expectedRef ||
+          (reqKind === "latest_remote_master" && reqRef === null && first.requested_ref === null);
+    const nodeMatches = reqNodeId === null || (first.requested_node_id ?? null) === reqNodeId;
+    const laneMatches = reqLane === null || existingRuns.every((r) => (r.requested_lane ?? null) === reqLane);
+    const dirtyMatches =
+      reqKind === "worktree" ? true : Boolean(first.target_dirty) === Boolean(options.target_dirty);
+    const provisionMatches = (first.provision_mode ?? "reuse_or_build") === reqProvisionMode;
+    const actorMatches = first.requested_by === reqBy;
+
+    if (
+      !sameScenarios ||
+      !commitMatches ||
+      !envMatches ||
+      !kindMatches ||
+      !refMatches ||
+      !nodeMatches ||
+      !laneMatches ||
+      !dirtyMatches ||
+      !provisionMatches ||
+      !actorMatches
+    ) {
+      throw new ConflictError(
+        "Powtórzony klucz idempotencji z inną treścią żądania zbiorczego.",
+        "IDEMPOTENCY_CONFLICT",
+      );
+    }
+
+    return {
+      resolved_commit: first.target_commit ?? null,
+      runs: existingRuns,
+      skipped,
+    };
+  }
+
+  enqueueBatchRuns(options: {
+    scenario_ids: readonly string[];
+    environment_id?: string | null;
+    target_checkout?: string | null;
+    target_commit?: string | null;
+    target_ref_kind?: TargetRefKind | null;
+    target_ref?: string | null;
+    target_node_id?: string | null;
+    requested_lane?: ExecutionLane | null;
+    target_dirty?: boolean;
+    force_rerun?: boolean;
+    machine_id?: string | null;
+    provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+    trigger_source?: RunTriggerSource;
+    requested_by?: string;
+    triggered_by_user_id?: string | null;
+    idempotency_key?: string | null;
+  }): { resolved_commit: string | null; runs: LabRunRecord[]; skipped: BatchRunSkippedItem[] } {
+    const uniqueIds = Array.from(
+      new Set(
+        (options.scenario_ids ?? [])
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim()),
+      ),
+    );
+    if (uniqueIds.length === 0) {
+      throw new ValidationError("Wybierz co najmniej jeden scenariusz do uruchomienia zbiorczego.");
+    }
+    if (uniqueIds.length > 200) {
+      throw new ValidationError("Jedno zlecenie zbiorcze może obejmować maksymalnie 200 scenariuszy.");
+    }
+
+    const explicitEnvId =
+      typeof options.environment_id === "string" && options.environment_id.trim().length > 0
+        ? options.environment_id.trim()
+        : null;
+    if (explicitEnvId && !this.getEnvironment(explicitEnvId)) {
+      throw new ValidationError(`Środowisko '${explicitEnvId}' nie istnieje.`, [
+        {
+          field: "environment_id",
+          code: "ENVIRONMENT_NOT_FOUND",
+          message: `Środowisko '${explicitEnvId}' nie istnieje.`,
+        },
+      ]);
+    }
+
+    const targetCommit =
+      typeof options.target_commit === "string" && options.target_commit.trim().length > 0
+        ? options.target_commit.trim().toLowerCase()
+        : null;
+    const targetRefKind: TargetRefKind | null = isTargetRefKind(options.target_ref_kind)
+      ? options.target_ref_kind
+      : null;
+    const targetRef =
+      typeof options.target_ref === "string" && options.target_ref.trim().length > 0
+        ? options.target_ref.trim()
+        : null;
+    const targetNodeId =
+      typeof options.target_node_id === "string" && options.target_node_id.trim().length > 0
+        ? options.target_node_id.trim()
+        : null;
+    const targetDirty = Boolean(options.target_dirty);
+    const forceRerun = Boolean(options.force_rerun);
+    const firstProvisionMode = options.provision_mode ?? "reuse_or_build";
+    const subsequentProvisionMode =
+      firstProvisionMode === "none" ? "none" : "reuse_or_build";
+
+    this.reconcileExpiredLeases();
+    return this.runInTransaction(() => {
+      const frozenItems = this.freezeScenarioIds(uniqueIds);
+      const runs: LabRunRecord[] = [];
+      const skipped: BatchRunSkippedItem[] = [];
+      let enqueuedIndex = 0;
+
+      for (const pin of frozenItems) {
+        if (pin.missing || !pin.version_id) {
+          skipped.push({ scenario_id: pin.scenario_id, reason: "Scenariusz nie istnieje lub brak wersji." });
+          continue;
+        }
+        const scenario = this.getScenario(pin.scenario_id);
+        if (!scenario) {
+          skipped.push({ scenario_id: pin.scenario_id, reason: "Nie znaleziono scenariusza." });
+          continue;
+        }
+        const { run } = this.enqueueRun({
+          scenario_id: pin.scenario_id,
+          version_id: pin.version_id,
+          environment_id: explicitEnvId,
+          target_checkout: options.target_checkout ?? null,
+          target_commit: targetCommit,
+          requested_target_kind: targetRefKind,
+          requested_ref: targetRef,
+          requested_node_id: targetNodeId,
+          requested_lane: options.requested_lane ?? null,
+          target_dirty: targetDirty,
+          force_rerun: forceRerun,
+          machine_id: options.machine_id ?? targetNodeId,
+          provision_mode: enqueuedIndex === 0 ? firstProvisionMode : subsequentProvisionMode,
+          trigger_source: options.trigger_source ?? "portal",
+          requested_by: options.requested_by ?? "operator",
+          triggered_by_user_id: options.triggered_by_user_id ?? null,
+          idempotency_key: options.idempotency_key ? `batch:${options.idempotency_key}:${pin.scenario_id}` : null,
+        });
+        runs.push(run);
+        enqueuedIndex += 1;
+      }
+
+      return { resolved_commit: targetCommit, runs, skipped };
+    });
   }
 
   private hasTableColumn(tableName: "lab_runs" | "run_attempts", columnName: string): boolean {

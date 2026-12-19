@@ -17244,6 +17244,46 @@ export interface components {
             points_resource_ref: string;
             variant_id: string;
         };
+        HysteresisAutoFieldEstimateSchema: {
+            /** Format: double */
+            anisotropy_field_mT: number;
+            /** Format: double */
+            bias_parallel_offset_mT: number;
+            bounding_extents_m?: number[] | null;
+            /** Format: double */
+            characteristic_field_mT: number;
+            /** Format: double */
+            closure_field_mT: number;
+            demag_enabled: boolean;
+            demag_factors: number[];
+            /** Format: double */
+            dmi_field_mT: number;
+            dominant_mechanism: string;
+            /** Format: double */
+            estimated_adaptive_min_step_mT: number;
+            /** Format: double */
+            estimated_field_max_mT: number;
+            /** Format: double */
+            estimated_field_min_mT: number;
+            /** Format: double */
+            estimated_field_step_mT: number;
+            /** Format: double */
+            exchange_bias_field_mT: number;
+            /** Format: double */
+            exchange_length_m?: number | null;
+            field_axis: number[];
+            /** Format: double */
+            macrospin_field_mT: number;
+            /** Format: double */
+            recommended_max_probe_field_mT: number;
+            /** Format: double */
+            rkky_field_mT: number;
+            /** Format: double */
+            softest_layer_field_mT: number;
+            /** Format: double */
+            vortex_regime_weight: number;
+            warnings?: string[];
+        };
         HysteresisBookmarkPointRequest: {
             label?: string | null;
             /** Format: int32 */
@@ -17390,6 +17430,7 @@ export interface components {
             M_r_minus?: number | null;
             /** Format: double */
             M_r_plus?: number | null;
+            auto_field_resolution?: unknown;
             convergence_quality_summary?: null | components["schemas"]["HysteresisConvergenceQualitySummarySchema"];
             /** Format: double */
             loop_area: number;
@@ -17670,6 +17711,8 @@ export interface components {
         HysteresisStagePlanSchema: {
             adaptive_refinement?: unknown;
             angular_family?: unknown;
+            auto_field_estimate?: null | components["schemas"]["HysteresisAutoFieldEstimateSchema"];
+            auto_field_schedule?: unknown;
             branch_mode?: string | null;
             /** Format: double */
             field_max_mT?: number | null;

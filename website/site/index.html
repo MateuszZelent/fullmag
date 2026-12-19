@@ -7,7 +7,7 @@
       name="description"
       content="FullMag is an open-source computational micromagnetics framework with finite-difference and finite-element engines, Python and Control Room."
     />
-    <meta name="theme-color" content="#101619" />
+    <meta name="theme-color" content="#f4f5f7" />
     <meta
       property="og:title"
       content="FullMag — Computational micromagnetics"
@@ -25,6 +25,7 @@
     <link rel="icon" href="assets/logo.png" type="image/png" />
     <link rel="stylesheet" href="styles.css" />
     <title>FullMag — Computational micromagnetics</title>
+    <script defer src="field-model.js"></script>
     <script defer src="main.js"></script>
   </head>
   <body>
@@ -59,10 +60,9 @@
       <section class="hero shell" aria-labelledby="hero-title">
         <div class="hero-copy">
           <div class="hero-kicker">
-            <span class="signal"></span> Open-source computational
-            micromagnetics
+            Open-source computational micromagnetics
           </div>
-          <h1 id="hero-title">See magnetism<br />in <em>motion.</em></h1>
+          <h1 id="hero-title">Magnetism,<br /><em>resolved.</em></h1>
           <p>
             Model magnetic materials, resolve their dynamics and explore their
             collective excitations. One framework for finite differences, finite
@@ -90,7 +90,7 @@
                 <span class="field-overline">Magnetization field</span
                 ><strong id="field-title">Skyrmion</strong>
               </div>
-              <span class="field-chip">Analytic illustration</span>
+              <span class="field-chip" id="field-mode">Gyrotropic mode</span>
             </div>
             <canvas
               id="field"
@@ -103,7 +103,7 @@
                 ><i></i><span>−1</span><span class="legend-spacer"></span
                 ><span>+1</span>
               </div>
-              <span class="field-hint">Drag or use arrow keys to orbit</span>
+              <span class="field-hint">Drag or use arrow keys to view</span>
             </div>
           </div>
           <div class="field-controls" aria-label="Magnetic texture controls">
@@ -118,21 +118,16 @@
                 Spin wave
               </button>
             </div>
-            <button
-              type="button"
-              id="motion"
-              class="motion-control"
-              aria-pressed="true"
-            >
-              Pause motion
+            <button type="button" id="motion" class="motion-control">
+              Play motion
             </button>
             <button type="button" id="reset-view" class="motion-control">
               Reset view
             </button>
           </div>
           <figcaption>
-            Explore idealized unit-vector fields, with documented FullMag
-            results below.
+            Analytical mode shapes in normalized coordinates. Playback time is
+            schematic.
           </figcaption>
           <noscript
             ><p>Enable JavaScript to explore magnetic textures.</p></noscript
@@ -150,7 +145,7 @@
       </div>
       <section class="section shell" id="engines">
         <div class="section-heading">
-          <h2>Choose the physics.<br />Choose the method.</h2>
+          <h2>Two methods.<br />One framework.</h2>
           <p>
             Use a regular grid for fast FFT-based magnetic calculations, or a
             mesh that conforms to complex boundaries and curved geometry.
@@ -212,7 +207,7 @@
           <div class="section-heading">
             <div>
               <span class="section-label">Control Room</span>
-              <h2>From geometry<br />to discovery.</h2>
+              <h2>A workspace<br />for every study.</h2>
             </div>
             <div>
               <p>
@@ -250,7 +245,7 @@
         <div class="section-heading">
           <div>
             <span class="section-label">Explore the science</span>
-            <h2>Patterns hidden<br />in the field.</h2>
+            <h2>Explore magnetic<br />phenomena.</h2>
           </div>
           <p>
             From equilibrium textures to spin waves and resonances. Explore
@@ -268,7 +263,7 @@
               />
               <div class="showcase-content">
                 <span>Eigenmodes</span>
-                <h3>Resolve the resonances.</h3>
+                <h3>Magnetic resonances</h3>
                 <p>Find frequencies and mode profiles around an equilibrium.</p>
                 <span class="card-link">Explore eigensolve ↗</span>
               </div></a
@@ -284,7 +279,7 @@
               />
               <div class="showcase-content">
                 <span>Spin waves</span>
-                <h3>Trace the dispersion.</h3>
+                <h3>Spin-wave dispersion</h3>
                 <p>Follow collective excitations in magnetic waveguides.</p>
                 <span class="card-link">Explore spin waves ↗</span>
               </div></a
@@ -299,7 +294,7 @@
               />
               <div class="showcase-content">
                 <span>Hysteresis</span>
-                <h3>Follow magnetic history.</h3>
+                <h3>Magnetic switching</h3>
                 <p>Investigate switching and field-dependent states.</p>
                 <span class="card-link">Explore hysteresis ↗</span>
               </div></a
@@ -320,7 +315,7 @@
         <div class="shell code-grid section">
           <div>
             <span class="section-label">Python API</span>
-            <h2>Your model.<br />In code.</h2>
+            <h2>Your model,<br />in Python.</h2>
             <p>
               Describe a study with a readable script. The same model can be
               edited in Python, opened in Control Room and saved with its

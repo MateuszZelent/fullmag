@@ -2700,7 +2700,11 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
 
     kwargs: dict[str, object] = {}
     for key in ("field_min_mT", "field_max_mT", "field_step_mT"):
-        val = _finite_number(stage.get(key))
+        raw_val = stage.get(key)
+        if isinstance(raw_val, str) and raw_val.strip().lower() == "auto":
+            kwargs[key] = "auto"
+            continue
+        val = _finite_number(raw_val)
         if val is not None:
             kwargs[key] = val
     fv = _float_sequence(stage.get("field_values_mT"))
@@ -2790,7 +2794,9 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
             if isinstance(w, Mapping)
         )
     if isinstance(stage.get("adaptive_refinement"), Mapping):
-        kwargs["adaptive_refinement"] = st.AdaptiveRefinement(**dict(stage["adaptive_refinement"]))  # type: ignore[arg-type]
+        kwargs["adaptive_refinement"] = st.AdaptiveRefinement(**{k: v for k, v in stage["adaptive_refinement"].items() if k != "kind"})  # type: ignore[arg-type]
+    if isinstance(stage.get("auto_field_schedule"), Mapping):
+        kwargs["auto_field_schedule"] = st.AutoFieldSchedule(**{k: v for k, v in stage["auto_field_schedule"].items() if k != "kind"})  # type: ignore[arg-type]
     if isinstance(stage.get("minor_loops"), list) and stage["minor_loops"]:
         kwargs["minor_loops"] = tuple(
             st.MinorLoop(**dict(ml))
@@ -4035,6 +4041,7 @@ def _apply_stage(
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
+                "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
             },

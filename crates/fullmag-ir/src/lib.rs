@@ -4277,6 +4277,100 @@ fn validate_hysteresis_adaptive_refinement(
     }
 }
 
+#[allow(non_snake_case)]
+fn validate_hysteresis_auto_field_schedule(
+    policy: &AutoFieldScheduleIR,
+    field_min_mT: Option<f64>,
+    field_max_mT: Option<f64>,
+    field_step_mT: Option<f64>,
+    field_values_mT: Option<&Vec<f64>>,
+    field_schedule: Option<&FieldScheduleIR>,
+    errors: &mut Vec<String>,
+) {
+    if policy.kind != "auto_field_schedule" {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.kind is unsupported".to_string(),
+        );
+    }
+    if !matches!(policy.mode.as_str(), "physics_and_probe" | "physics_only") {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.mode must be 'physics_and_probe' or 'physics_only'"
+                .to_string(),
+        );
+    }
+    if !(policy.auto_min || policy.auto_max || policy.auto_step) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule requires at least one of auto_min, auto_max, or auto_step to be true"
+                .to_string(),
+        );
+    }
+    if !policy.margin_factor.is_finite()
+        || policy.margin_factor < 1.0
+        || policy.margin_factor > 20.0
+    {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.margin_factor must be finite and in [1.0, 20.0]"
+                .to_string(),
+        );
+    }
+    if !(3..=500).contains(&policy.target_points_per_branch) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.target_points_per_branch must be in [3, 500]"
+                .to_string(),
+        );
+    }
+    if !policy.adaptive_min_step_ratio.is_finite()
+        || policy.adaptive_min_step_ratio <= 0.0
+        || policy.adaptive_min_step_ratio >= 1.0
+    {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.adaptive_min_step_ratio must be finite and in (0.0, 1.0)"
+                .to_string(),
+        );
+    }
+    if let Some(cap) = policy.max_probe_field_mT {
+        if !cap.is_finite() || cap <= 0.0 {
+            errors.push(
+                "study.stages[].hysteresis.auto_field_schedule.max_probe_field_mT must be finite and positive"
+                    .to_string(),
+            );
+        }
+    }
+    if !matches!(
+        policy.angular_policy.as_str(),
+        "per_variant" | "shared_envelope"
+    ) {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule.angular_policy must be 'per_variant' or 'shared_envelope'"
+                .to_string(),
+        );
+    }
+    if field_values_mT.is_some() || field_schedule.is_some() {
+        errors.push(
+            "study.stages[].hysteresis.auto_field_schedule cannot be combined with explicit field_values_mT or piecewise field_schedule"
+                .to_string(),
+        );
+    }
+    if policy.auto_min && field_min_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_min_mT and auto_field_schedule.auto_min=true"
+                .to_string(),
+        );
+    }
+    if policy.auto_max && field_max_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_max_mT and auto_field_schedule.auto_max=true"
+                .to_string(),
+        );
+    }
+    if policy.auto_step && field_step_mT.is_some() {
+        errors.push(
+            "study.stages[].hysteresis cannot specify both numeric field_step_mT and auto_field_schedule.auto_step=true"
+                .to_string(),
+        );
+    }
+}
+
 
 pub(crate) struct StudyRootValidationContext<'a> {
     pub energy_terms: &'a [EnergyTermIR],
@@ -5156,6 +5250,7 @@ match &study {
         field_schedule,
         schedule_refinements,
         adaptive_refinement,
+        auto_field_schedule,
         minor_loops,
         dc_bias_current,
         circuit_id,
@@ -5311,6 +5406,17 @@ match &study {
         }
         if let Some(policy) = adaptive_refinement {
             validate_hysteresis_adaptive_refinement(policy, &mut errors);
+        }
+        if let Some(auto_sched) = auto_field_schedule {
+            validate_hysteresis_auto_field_schedule(
+                auto_sched,
+                *field_min_mT,
+                *field_max_mT,
+                *field_step_mT,
+                field_values_mT.as_ref(),
+                field_schedule.as_ref(),
+                &mut errors,
+            );
         }
         if let Some(loops) = minor_loops {
             validate_hysteresis_minor_loops(loops, &mut errors);

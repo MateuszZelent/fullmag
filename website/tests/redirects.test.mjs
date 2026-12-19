@@ -1,65 +1,58 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { documentationRedirect } from "../worker.mjs";
+import { readFileSync } from "node:fs";
 
 const main = "https://fullmag.mzelent.pl";
 const docs = "https://docs.fullmag.mzelent.pl";
+const rules = readFileSync(new URL("../site/_redirects", import.meta.url), "utf8")
+  .trim()
+  .split("\n")
+  .map(line => line.split(/\s+/));
 
-test("documentation routes preserve path and query during the cutover", () => {
+function redirectFor(path) {
+  const request = new URL(path, main);
+  for (const [source, destination, status] of rules) {
+    const splat = source.endsWith("/*") ? source.slice(0, -1) : null;
+    if (splat ? request.pathname.startsWith(splat) : request.pathname === source) {
+      const target = new URL(destination.replace(":splat", splat ? request.pathname.slice(splat.length) : ""));
+      target.search = request.search;
+      return { location: target.href, status: Number(status) };
+    }
+  }
+  return null;
+}
+
+test("legacy Sphinx paths and search parameters retain their destination", () => {
   for (const path of [
-    "/index.html",
-    "/python-api/studies/eigensolve.html",
-    "/physics/exchange.html",
-    "/version-changes/index.html",
-    "/search.html?q=demag%20field",
-    "/searchindex.js",
-    "/_static/fullmag-docs.css",
-    "/_images/field.png",
-    "/_sources/index.md.txt",
-    "/tutorials",
-    "/validation/",
+    "/index.html", "/python-api/studies/eigensolve.html", "/physics/exchange.html",
+    "/version-changes/index.html", "/search.html?q=demag%20field", "/searchindex.js",
+    "/_static/fullmag-docs.css", "/_images/field.png", "/_sources/index.md.txt",
+    "/tutorials", "/validation/",
   ]) {
-    assert.equal(documentationRedirect(main + path), docs + path);
+    assert.deepEqual(redirectFor(path), { location: docs + path, status: 302 });
   }
 });
 
-test("website routes and unknown paths are served by static assets", () => {
-  for (const path of [
-    "/",
-    "/assets/workspace.png",
-    "/styles.css",
-    "/main.js",
-    "/sitemap.xml",
-    "/python-api-lookalike",
-    "/unknown",
-  ]) {
-    assert.equal(documentationRedirect(main + path), null);
+test("website assets and unrelated paths are not redirected", () => {
+  for (const path of ["/", "/assets/workspace.png", "/styles.css", "/main.js", "/sitemap.xml", "/python-api-lookalike", "/unknown"]) {
+    assert.equal(redirectFor(path), null);
   }
 });
 
-test("redirect target cannot be changed by input", () => {
-  const url = documentationRedirect(
-    main + "/physics//other.example?q=https://other.example",
-  );
-  assert.equal(new URL(url).origin, docs);
+test("all redirect rules target only the public documentation host", () => {
+  for (const [source, destination, status] of rules) {
+    assert.ok(source.startsWith("/"));
+    assert.equal(new URL(destination).origin, docs);
+    assert.equal(status, "302");
+  }
+  assert.equal(new URL(redirectFor("/physics//other.example?q=https://other.example").location).origin, docs);
 });
 
-test("worker returns temporary redirects by default and supports permanent migration", async () => {
-  const env = { ASSETS: { fetch: () => new Response("asset") } };
-  const request = new Request(main + "/search.html?q=skyrmion");
-  const temporary = await worker.fetch(request, env);
-  assert.equal(temporary.status, 302);
-  assert.equal(
-    temporary.headers.get("Location"),
-    docs + "/search.html?q=skyrmion",
-  );
-  const permanent = await worker.fetch(request, {
-    ...env,
-    DOCS_REDIRECT_STATUS: "301",
-  });
-  assert.equal(permanent.status, 301);
-  assert.equal(
-    await (await worker.fetch(new Request(main + "/"), env)).text(),
-    "asset",
-  );
+test("Cloudflare is configured for static assets only, without Worker execution", () => {
+  const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  assert.deepEqual(config.assets, { directory: "./dist", not_found_handling: "404-page" });
+  assert.equal(config.main, undefined);
+  assert.equal(config.vars, undefined);
+  assert.equal(config.workers_dev, false);
+  assert.deepEqual(config.routes, [{ pattern: "fullmag.mzelent.pl", custom_domain: true }]);
 });

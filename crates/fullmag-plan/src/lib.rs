@@ -33,6 +33,7 @@ mod fdm;
 mod fem;
 pub mod fem_bdmm;
 mod geometry;
+pub mod hysteresis_auto;
 mod magnetization_textures;
 mod mask_field;
 mod magnetization_textures_v2;

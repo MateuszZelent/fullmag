@@ -2581,6 +2581,7 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -2633,6 +2634,7 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -2703,6 +2705,7 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         }),
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -2767,6 +2770,7 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
             },
         ]),
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -2816,6 +2820,7 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -2876,6 +2881,7 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -2925,6 +2931,7 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 50.0,
             return_mT: -50.0,
@@ -2974,6 +2981,7 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 50.0,
             return_mT: -50.0,
@@ -3029,6 +3037,7 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 25.0,
             return_mT: -25.0,
@@ -3101,6 +3110,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3166,6 +3176,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3233,6 +3244,7 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3300,6 +3312,7 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3367,6 +3380,7 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3485,6 +3499,7 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3563,6 +3578,7 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: Some(vec![MinorLoopIR {
             reversal_mT: 10.0,
             return_mT: 10.0,
@@ -3643,6 +3659,7 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3685,6 +3702,7 @@ fn hysteresis_bias_field_is_optional_finite_and_round_trips() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3785,6 +3803,7 @@ fn hysteresis_dynamics_round_trips_validates_and_rejects_llb() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3866,6 +3885,7 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3912,6 +3932,7 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3962,6 +3983,7 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: false,
@@ -3982,6 +4004,106 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
     assert!(errors
         .iter()
         .any(|error| error.contains("measurement_axis custom vector must not be zero")));
+}
+
+#[test]
+fn hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = StudyIR::Hysteresis {
+        field_min_mT: None,
+        field_max_mT: None,
+        field_step_mT: None,
+        field_values_mT: None,
+        field_unit_provenance: None,
+        direction: Some([1.0, 0.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::field_axis(),
+        angular_family: None,
+        initial_protocol: "positive_saturation".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: Some(AutoFieldScheduleIR::default()),
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        sampling: SamplingIR {
+            outputs: vec![],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    ir.validate().expect("default auto_field_schedule should validate");
+    let json = serde_json::to_string(&ir).expect("auto_field_schedule should serialize");
+    let decoded: ProblemIR =
+        serde_json::from_str(&json).expect("auto_field_schedule should round-trip");
+    assert_eq!(decoded.study, ir.study);
+
+    // Mixed mode: explicit bounds + auto_step must validate.
+    let mut mixed = ir.clone();
+    if let StudyIR::Hysteresis {
+        field_min_mT,
+        field_max_mT,
+        auto_field_schedule,
+        ..
+    } = &mut mixed.study
+    {
+        *field_min_mT = Some(-50.0);
+        *field_max_mT = Some(50.0);
+        *auto_field_schedule = Some(AutoFieldScheduleIR {
+            auto_min: false,
+            auto_max: false,
+            auto_step: true,
+            ..AutoFieldScheduleIR::default()
+        });
+    }
+    mixed.validate().expect("mixed explicit bounds + auto_step must validate");
+
+    // Conflict: both numeric field_min_mT and auto_min=true must be rejected.
+    let mut conflict = ir.clone();
+    if let StudyIR::Hysteresis { field_min_mT, .. } = &mut conflict.study {
+        *field_min_mT = Some(-50.0);
+    }
+    let errs = conflict
+        .validate()
+        .expect_err("numeric field_min_mT + auto_min=true must fail");
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("auto_field_schedule.auto_min=true")));
+
+    // Invalid parameters must be rejected.
+    let mut invalid = ir.clone();
+    if let StudyIR::Hysteresis {
+        auto_field_schedule,
+        ..
+    } = &mut invalid.study
+    {
+        *auto_field_schedule = Some(AutoFieldScheduleIR {
+            mode: "bogus".to_string(),
+            margin_factor: 0.5,
+            target_points_per_branch: 2,
+            adaptive_min_step_ratio: 1.5,
+            max_probe_field_mT: Some(-10.0),
+            angular_policy: "bad".to_string(),
+            ..AutoFieldScheduleIR::default()
+        });
+    }
+    let bad_errs = invalid.validate().expect_err("invalid auto_field_schedule must fail");
+    assert!(bad_errs.iter().any(|e| e.contains("auto_field_schedule.mode")));
+    assert!(bad_errs.iter().any(|e| e.contains("margin_factor")));
+    assert!(bad_errs.iter().any(|e| e.contains("target_points_per_branch")));
+    assert!(bad_errs.iter().any(|e| e.contains("adaptive_min_step_ratio")));
+    assert!(bad_errs.iter().any(|e| e.contains("max_probe_field_mT")));
+    assert!(bad_errs.iter().any(|e| e.contains("angular_policy")));
 }
 
 #[test]

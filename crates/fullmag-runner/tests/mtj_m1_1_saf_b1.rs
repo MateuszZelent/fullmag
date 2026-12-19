@@ -349,6 +349,7 @@ fn make_b1_hysteresis_study(field_values_mt: Vec<f64>, use_direct_minimizer: boo
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: false,
         per_layer_magnetization: true,

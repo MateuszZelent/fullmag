@@ -89,13 +89,13 @@ describe("themeMessage", () => {
 
 describe("onlineDocsUrl", () => {
   it("maps a bundled page to the same page online", () => {
-    expect(onlineDocsUrl("physics/exchange.html")).toBe("https://fullmag.mzelent.pl/physics/exchange.html");
-    expect(onlineDocsUrl("search.html?q=demag")).toBe("https://fullmag.mzelent.pl/search.html?q=demag");
+    expect(onlineDocsUrl("physics/exchange.html")).toBe("https://docs.fullmag.mzelent.pl/physics/exchange.html");
+    expect(onlineDocsUrl("search.html?q=demag")).toBe("https://docs.fullmag.mzelent.pl/search.html?q=demag");
   });
 
   it("falls back to the home page for an empty or unsafe path", () => {
-    expect(onlineDocsUrl("")).toBe("https://fullmag.mzelent.pl/");
-    expect(onlineDocsUrl("../x")).toBe("https://fullmag.mzelent.pl/");
-    expect(onlineDocsUrl("https://evil.example")).toBe("https://fullmag.mzelent.pl/");
+    expect(onlineDocsUrl("")).toBe("https://docs.fullmag.mzelent.pl/");
+    expect(onlineDocsUrl("../x")).toBe("https://docs.fullmag.mzelent.pl/");
+    expect(onlineDocsUrl("https://evil.example")).toBe("https://docs.fullmag.mzelent.pl/");
   });
 });

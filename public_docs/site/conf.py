@@ -63,6 +63,7 @@ copybutton_prompt_is_regexp = True
 
 html_theme = "sphinx_clarity_theme"
 html_title = "FullMag public documentation"
+html_baseurl = "https://docs.fullmag.mzelent.pl/"
 html_theme_options = {
     "header_menu": [
         {"content": "Getting started", "url": "getting-started/index"},

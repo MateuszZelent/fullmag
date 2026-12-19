@@ -61,8 +61,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/MateuszZelent/fullmag"
-Documentation = "https://fullmag.mzelent.pl"
+Homepage = "https://fullmag.mzelent.pl"
+Documentation = "https://docs.fullmag.mzelent.pl"
 Source = "https://github.com/MateuszZelent/fullmag/tree/master/packages/fullmag-py"
 Issues = "https://github.com/MateuszZelent/fullmag/issues"
 

@@ -3,8 +3,10 @@ import { useState } from "react";
 
 import type {
   EnvironmentRecord,
+  NodeBuildInventorySnapshot,
   PipelineRunRecord,
   ProvisionerCheckoutInfo,
+  ProvisionSlotRecord,
   RunnerNodeRecord,
   ScenarioRecord,
   SuiteRunRecord,
@@ -40,6 +42,8 @@ export interface SuitesPipelinesViewProps {
   readonly onSyncRemote: () => void;
   readonly nodes: readonly RunnerNodeRecord[];
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly provisionSlots?: readonly ProvisionSlotRecord[];
+  readonly buildInventories?: readonly NodeBuildInventorySnapshot[];
   readonly onRefresh: () => void;
   readonly onOpenRun: (labRunId: string) => void;
   readonly onNotice: (msg: string) => void;
@@ -204,6 +208,8 @@ export function SuitesPipelinesView(props: SuitesPipelinesViewProps) {
           onSyncRemote={props.onSyncRemote}
           nodes={props.nodes}
           checkouts={props.checkouts}
+          provisionSlots={props.provisionSlots}
+          buildInventories={props.buildInventories}
           environments={props.environments}
           selectedEnvironmentId={props.selectedEnvId}
           onSelectEnvironment={props.onSelectEnvironment}

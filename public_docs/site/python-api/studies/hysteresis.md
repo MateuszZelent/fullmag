@@ -15,10 +15,14 @@ owner: fullmag-public-docs
 Use `study.stages.add_hysteresis_sweep(...)` to trace a quasistatic hysteresis
 loop as a single stage, or `study.stages.add_hysteresis_branch(...)` for an
 explicit one-branch sequence of `add_relax(...)` stages. Choose the initial
-protocol, field schedule, optional constant laboratory-frame `bias_field_mT`,
-per-point `settle_pipeline`, and snapshot `storage` policy. Near a switching
-field, reduce the field step (via `schedule_refinements` or
-`adaptive_refinement`) and verify that the switching field is converged.
+protocol, field schedule (explicit uniform bounds, piecewise segments, or
+physics-based `"auto"` bounds and step sizing via `field_min_mT="auto"`,
+`field_max_mT="auto"`, `field_step_mT="auto"`, and `fm.AutoFieldSchedule`),
+optional constant laboratory-frame `bias_field_mT`, per-point `settle_pipeline`,
+and snapshot `storage` policy. Near a switching field, reduce the field step
+(via `schedule_refinements`, `adaptive_refinement`, or automatic adaptive
+synthesis enabled by default in `AutoFieldSchedule`) and verify that the
+switching field is converged.
 
 **Interaction with earlier script state (`study.b_ext`, `study.solver`, and
 previous stages):**
@@ -77,6 +81,35 @@ against the swept amplitude $h_i$ (not $|\mathbf{H}_{\text{ext}, i}|$), while
 every point record stores the full applied vector $\mathbf{H}_{\text{ext}, i}$
 in $\text{A/m}$.
 
+### Physics-based automatic field bounds and step sizing
+
+Setting `field_min_mT="auto"`, `field_max_mT="auto"`, and/or `field_step_mT="auto"`
+(optionally tuned via `auto_field_schedule=fm.AutoFieldSchedule(...)`) activates
+a two-layer physics estimator:
+
+1. **Layer A (deterministic analytical estimate):** computes the Aharoni (1998)
+   rectangular-prism demagnetizing tensor $\mathbf{N}$, the coupled macrospin
+   anisotropy–demagnetization stiffness tensor $\mathbf{Q}$, the multi-domain /
+   flux-closure demagnetizing scale (using exchange length
+   $l_{\text{ex}} = \sqrt{2 A_{\text{ex}} / (\mu_0 M_s^2)}$), and any authored
+   interfacial/bulk DMI, interlayer RKKY, and exchange-bias couplings, centered
+   around the parallel bias projection
+   $-b_{\parallel} = -\mu_0 \mathbf{H}_{\text{bias}} \cdot \mathbf{u}_H$ and
+   rounded to clean decimal bounds and steps.
+2. **Layer B (runtime saturation bracketing, default `mode="physics_and_probe"`):**
+   reuses the stage's persistent `HysteresisBackendSession` (zero backend
+   rebuilds) to verify actual saturation at the Layer-A seed field, doubling
+   geometrically up to `max_probe_field_mT` when edge domains or non-uniform
+   states are not yet saturated. When `enable_adaptive_refinement=True` and no
+   manual `adaptive_refinement` is authored, the runner automatically
+   synthesizes adaptive switching-region refinement scaled to the softest
+   magnetic layer.
+
+Use `mode="physics_only"` to skip Layer-B runtime probing and sweep directly
+using the analytical Layer-A bounds. You can also mix explicit bounds with
+`field_step_mT="auto"` (for example `field_min_mT=-120, field_max_mT=120,
+field_step_mT="auto"`).
+
 (python-api-studies-hysteresis-symbols-and-si-units)=
 ## Symbols and SI units
 
@@ -123,9 +156,10 @@ Field schedules and `bias_field_mT` are authored and displayed in millitesla
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `Hysteresis.outputs` | `Sequence[TimeOutputSpec]` | `required` | $1$ | Field/scalar outputs | Per-point sampling | FEM/FDM CPU/GPU | `sampling.outputs` |
-| `Hysteresis.field_min_mT` | `float \| None` | `None` | $\text{mT}$ | Finite; required for a uniform sweep | Lower uniform-sweep field bound | FEM/FDM CPU/GPU | `field_min_mT` |
-| `Hysteresis.field_max_mT` | `float \| None` | `None` | $\text{mT}$ | Finite; required for a uniform sweep | Upper uniform-sweep field bound | FEM/FDM CPU/GPU | `field_max_mT` |
-| `Hysteresis.field_step_mT` | `float \| None` | `None` | $\text{mT}$ | Finite and nonzero; required for a uniform sweep | Uniform-sweep field increment | FEM/FDM CPU/GPU | `field_step_mT` |
+| `Hysteresis.field_min_mT` | `float \| Literal["auto"] \| None` | `None` | $\text{mT}$ | Finite number or `"auto"`; required for a uniform or auto sweep | Lower sweep field bound (or physics-estimated bound when `"auto"`) | FEM/FDM CPU/GPU | `field_min_mT` / `auto_field_schedule.auto_min` |
+| `Hysteresis.field_max_mT` | `float \| Literal["auto"] \| None` | `None` | $\text{mT}$ | Finite number or `"auto"`; required for a uniform or auto sweep | Upper sweep field bound (or physics-estimated bound when `"auto"`) | FEM/FDM CPU/GPU | `field_max_mT` / `auto_field_schedule.auto_max` |
+| `Hysteresis.field_step_mT` | `float \| Literal["auto"] \| None` | `None` | $\text{mT}$ | Finite nonzero number or `"auto"`; required for a uniform or auto sweep | Sweep field increment (or physics-estimated nice step when `"auto"`) | FEM/FDM CPU/GPU | `field_step_mT` / `auto_field_schedule.auto_step` |
+| `Hysteresis.auto_field_schedule` | `AutoFieldSchedule \| None` | `None` | $1$ | Validated `AutoFieldSchedule` (`mode`, `margin_factor`, `target_points_per_branch`, `angular_policy`, `max_probe_field_mT`) | Fine-grained policy for physics-based automatic bounds, Layer-B saturation probing, and adaptive-step synthesis | FEM/FDM CPU/GPU | `auto_field_schedule` |
 | `Hysteresis.field_values_mT` | `Sequence[float] \| None` | `None` | $\text{mT}$ | Non-empty, finite | Explicit field-point schedule | FEM/FDM CPU/GPU | `field_values_mT` |
 | `Hysteresis.direction` | `tuple[float, float, float] \| None` | `None` | $1$ | Non-zero length-3 vector | Field sweep direction | FEM/FDM CPU/GPU | `direction` |
 | `Hysteresis.orientation` | `FieldOrientation \| None` | `None` | $1$ | Validated `FieldOrientation` (spherical angles, preset, or vector) | Structured field-axis orientation | FEM/FDM CPU/GPU | `orientation` |
@@ -156,6 +190,7 @@ Field schedules and `bias_field_mT` are authored and displayed in millitesla
 | `MeasurementAxis` | `kind`, `vector=None` | Custom projection axis for $M(B)$ hysteresis loops |
 | `HysteresisAngularFamily` / `HysteresisAngularVariant` | `variants`, `family_id="angular_family"`, `label=""`; `variant_id`, `orientation`, `label=""`, `measurement_axis=None` | Sweep multiple field orientations in one hysteresis specification |
 | `SaturationProbe` | `mode="auto"`, `max_field_mT=300.0`, `susceptibility_threshold=1e-3`, `transverse_threshold=1e-2`, `on_failure="continue_with_warning"` | Automated saturation certification before starting the loop |
+| `AutoFieldSchedule` | `mode="physics_and_probe"`, `auto_min=True`, `auto_max=True`, `auto_step=True`, `margin_factor=1.25`, `target_points_per_branch=21`, `enable_adaptive_refinement=True`, `adaptive_min_step_ratio=0.1`, `angular_policy="per_variant"`, `max_probe_field_mT=None` | Physics-based automatic field bounds, Layer-B saturation bracketing, and coarse/adaptive step sizing |
 | `PiecewiseFieldSchedule` / `FieldSegment` | `segments`; `start`, `stop`, `step`, `segment_id=""`, `label=""`, `endpoint_policy="include_stop"`, `reason=""` | Multi-segment nonuniform field schedule |
 | `FieldWindow` | `center_mT`, `half_width_mT`, `step_mT`, `reason=""`, `priority=None` | Local refinement window around switching fields |
 | `AdaptiveRefinement` | `enabled=True`, `max_passes=1`, `max_insertions_per_pass=16`, `dm_dh_threshold_per_mT=0.02`, `max_step_mT=5.0`, `min_step_mT=0.1`, `include_zero_crossings=True`, `include_high_susceptibility=True`, `include_in_metrics=False` | On-the-fly insertion of points near coercive/high-$\chi$ transitions |
@@ -228,6 +263,48 @@ study.stages.add_hysteresis_sweep(
 study.stages.add_run(until=5.0e-13)
 ```
 
+### Automatic physics-based field bounds and step example
+
+```python
+# %% Automatic field bounds & step sizing for a 500 x 500 x 10 nm Permalloy thin film
+import fullmag as fm
+
+nm = 1.0e-9
+study = fm.study("py_thin_film_auto_hysteresis")
+study.engine("fdm")
+study.device("gpu", precision="double")
+study.mode("strict")
+
+study.universe(mode="manual", size=(500 * nm, 500 * nm, 10 * nm), center=(0.0, 0.0, 0.0))
+study.cell(500 * nm / 64.0, 500 * nm / 64.0, 10 * nm)
+
+film = study.geometry(fm.Box(500 * nm, 500 * nm, 10 * nm), name="py_film")
+film.Ms = 800.0e3
+film.Aex = 13.0e-12
+film.alpha = 0.02
+film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+study.exchange()
+study.demag()
+
+# Layer A estimates in-plane demag/flux-closure bounds (~+/-75 mT vs ~+/-1250 mT OOP);
+# Layer B brackets true saturation on the persistent GPU session and enables adaptive switching refinement.
+study.stages.add_hysteresis_sweep(
+    field_min_mT="auto",
+    field_max_mT="auto",
+    field_step_mT="auto",
+    auto_field_schedule=fm.AutoFieldSchedule(
+        mode="physics_and_probe",
+        margin_factor=1.25,
+        target_points_per_branch=21,
+        enable_adaptive_refinement=True,
+    ),
+    direction=(1.0, 0.0, 0.0),
+    bias_field_mT=(0.0, 0.5, 0.0),
+    branch_mode="major_loop",
+    storage=fm.HysteresisStorage(magnetization="key_events", scalar_history=True),
+)
+```
+
 (python-api-studies-hysteresis-problem-ir)=
 ## ProblemIR
 
@@ -268,8 +345,13 @@ omitted when left at default.
 
 At runtime, `hysteresis_metrics.json` records `bias_field_mT`,
 `bias_field_source` (`"explicit_bias_field_mT"` when authored, omitted
-otherwise), and `magnetization_average_weighting`
-(`moment_weighted_fdm_ms_volume` or `moment_weighted_fem_p1_lumped_ms_volume`).
+otherwise), `magnetization_average_weighting`
+(`moment_weighted_fdm_ms_volume` or `moment_weighted_fem_p1_lumped_ms_volume`),
+and—when automatic field estimation is used—`auto_field_resolution`, pairing the
+requested `AutoFieldSchedule` intent with the Layer-A analytical estimate,
+Layer-B saturation probe outcome, and resolved `resolved_field_min_mT`,
+`resolved_field_max_mT`, `resolved_field_step_mT`, and
+`resolved_adaptive_min_step_mT`.
 
 (python-api-studies-hysteresis-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -355,6 +437,9 @@ multilayer), FEM CPU, and FEM GPU passed on 2026-12-18 on `NVIDIA GeForce RTX
 3. G. Bertotti, *Hysteresis in Magnetism*, Academic Press, San Diego (1998).
 4. A. Vansteenkiste et al., "The design and verification of MuMax3",
    *AIP Advances* 4, 107133 (2014), DOI: `10.1063/1.4899186`.
+5. A. Aharoni, "Demagnetizing factors for rectangular ferromagnetic prisms",
+   *Journal of Applied Physics* 83, 3432–3434 (1998),
+   DOI: `10.1063/1.367113`.
 
 ## Control Room support
 
@@ -362,7 +447,7 @@ Status: Stage authoring, $M(B)$ loop plotting, and snapshot replay are `partial`
 
 | Python/API surface | Control Room path | Status | Transaction |
 | --- | --- | --- | --- |
-| Sweep field bounds, steps, & settle tolerance (`HysteresisStageSpec`) | `Model Explorer -> Stages -> Add stage -> Hysteresis` (`HysteresisStageSpec`) | `partial` | Submit stage draft and trigger stage compute; downstream result resources are invalidated |
+| Sweep field bounds, `Auto (physics)` live estimator, steps, & settle tolerance (`HysteresisStageSpec`) | `Model Explorer -> Stages -> Add stage -> Hysteresis` (`HysteresisStageSpec`) | `partial` | Submit stage draft (manual uniform, `Auto (physics)` with live Layer-A preview & one-click copy to manual bounds, or piecewise segments) and trigger stage compute; downstream result resources are invalidated |
 | Interactive $M(B)$ hysteresis curve & snapshot scrub | `Analysis Plots` (`HysteresisChart`) linked with `PlanarSnapshotNavigator` (2D) & `HysteresisReplayGlyphLayer` (3D) | `inspection-only` | Clicking any point updates `Selection` (`stageId`, `snapshotId`, `field_value_mT`, `branch_id`) for synchronized 2D/3D replay |
 | Arbitrary `SettlePipeline` / `SettleTree` schedules | `Model Explorer -> Stages -> <stage>` | `Python-only` | Stage renders read-only metadata in UI; authored in Python |
 
@@ -387,7 +472,9 @@ Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/stud
 
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 | --- | --- | --- | --- | --- |
-| Constructor, validation, lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/model/study.py#L4100) | [`class Hysteresis`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/model/study.py#L4100) | Hysteresis study schedule, `bias_field_mT`, `dynamics`, settle, and storage lowering | `test_hysteresis_bias_field.py` & API contract tests |
+| Constructor, validation, lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/model/study.py#L4100) | [`class Hysteresis`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/model/study.py#L4100), `class AutoFieldSchedule` | Hysteresis study schedule, `"auto"` field bounds/step, `bias_field_mT`, `dynamics`, settle, and storage lowering | `test_hysteresis_auto_field.py`, `test_hysteresis_bias_field.py` & API contract tests |
+| Layer-A analytical auto estimator | `crates/fullmag-plan/src/hysteresis_auto.rs` | `aharoni_prism_demag_factors`, `estimate_hysteresis_auto_field_from_inputs` | Deterministic Layer-A Aharoni demag, stiffness tensor $\mathbf{Q}$, flux-closure, DMI/RKKY/exchange-bias, and bias-centered bounds/step estimator | `fullmag-plan::hysteresis_auto::tests` (5/5) & OpenAPI v2 live preview |
+| Layer-B runtime saturation bracketing | `crates/fullmag-runner/src/hysteresis.rs` | `resolve_hysteresis_auto_field_runtime` | Persistent-session saturation bracketing, adaptive-refinement synthesis, and `auto_field_resolution` provenance | `hysteresis::tests` & FDM/FEM GPU E2E runs |
 | Settle policy | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/model/study.py#L4059) | `class SettlePipeline`, `SettleTree`, `RelaxStep`, `MinimizeStep`, `DynamicsSettleStep` | Per-point settle program | Ownership & round-trip tests |
 | Stage surface | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/world.py#L7530) | [`add_hysteresis_sweep`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/world.py#L7530) | Stage-first authoring entrypoint inheriting `study.solver(...)` and preserving prior `b_ext` for non-hysteresis stages | `test_hysteresis_bias_field.py` |
 | Branch surface | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/world.py#L7705) | [`add_hysteresis_branch`](https://github.com/MateuszZelent/fullmag/blob/cd615260c06721e63293da2b877113efdbffcfc1/packages/fullmag-py/src/fullmag/world.py#L7705) | Explicit branch builder replacing and restoring prior `b_ext` | `test_hysteresis_bias_field.py` |

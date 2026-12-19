@@ -844,6 +844,8 @@ export type StageRecoveryRetryRequest =
   components["schemas"]["StageRecoveryRetryRequest"];
 export type StageRecoveryRetryResource =
   components["schemas"]["StageRecoveryRetryResource"];
+export type HysteresisAutoFieldEstimateSchema =
+  components["schemas"]["HysteresisAutoFieldEstimateSchema"];
 export type HysteresisStagePlanSchema =
   components["schemas"]["HysteresisStagePlanSchema"];
 export type HysteresisStageSaturationSchema =
