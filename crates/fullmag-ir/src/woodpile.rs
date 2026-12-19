@@ -44,7 +44,15 @@ impl Default for WoodpileSpecIR {
 
 impl WoodpileSpecIR {
     pub fn from_parameters(value: &serde_json::Value) -> Result<Self, String> {
-        let spec: Self = serde_json::from_value(value.clone())
+        // ScriptBuilder retains a named CSG leaf's label in geometry_params.
+        // Keep the scene untouched and deserialize only its geometric properties.
+        let mut parameters = value.clone();
+        if let Some(name) = parameters.as_object_mut().and_then(|fields| fields.remove("name")) {
+            if !name.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                return Err("Invalid Woodpile parameters: name must be a non-empty string".into());
+            }
+        }
+        let spec: Self = serde_json::from_value(parameters)
             .map_err(|error| format!("Invalid Woodpile parameters: {error}"))?;
         spec.validate_parameters()?;
         Ok(spec)

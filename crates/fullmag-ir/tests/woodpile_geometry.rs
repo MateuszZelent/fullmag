@@ -23,6 +23,19 @@ fn woodpile_ir_preserves_flat_canonical_parameters_and_validates_contact() {
 }
 
 #[test]
+fn woodpile_named_boolean_leaf_keeps_metadata_out_of_its_numeric_spec() {
+    let params = json!({"name":"layer_2_30", "layers":1, "rods_per_layer":4});
+    let spec = WoodpileSpecIR::from_parameters(&params).unwrap();
+    assert_eq!((spec.layers, spec.rods_per_layer), (1, 4));
+    assert_eq!(params["name"], "layer_2_30");
+    for invalid in [json!({"name":null}), json!({"name":42}), json!({"name":" "}),
+                    json!({"name":"layer", "raduis":1e-8})] {
+        assert!(WoodpileSpecIR::from_parameters(&invalid).is_err(), "{invalid}");
+    }
+    assert!(serde_json::from_value::<WoodpileSpecIR>(params).is_err());
+}
+
+#[test]
 fn woodpile_geometry_rejects_nonphysical_parameters_and_double_ownership() {
     for params in [
         json!({"layers": 0}), json!({"rods_per_layer": 0}), json!({"length": 5e-8}),
