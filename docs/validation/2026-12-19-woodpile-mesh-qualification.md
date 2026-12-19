@@ -67,6 +67,82 @@ zakończyła się oczekiwanym błędem przypisania. W nowej siatce szczeliny
 2 nm sześć prętów tworzyło sześć składowych, żadna z czterech przekątnych
 w każdym z dziewięciu węzłów nie przecinała materiału w płaszczyźnie środkowej.
 
+## Mniejsza strefa i duże macierze
+
+Po zgrupowaniu pól ponowienie C0.5 przy promieniu 20 nm zatrzymało się na
+limicie pamięci po 228,81 s. W osobnej serii Compact zmniejszono promień
+do 10 nm na wszystkich trzech poziomach. Pozostały te same parametry
+geometrii, przejście 10 nm oraz okno pomiaru rdzenia 12 nm. Nie należy
+łączyć jej z pierwotnym B w jednym porównaniu zbieżności. W D256 i D289
+tło wynosiło 8 nm, cel 3 nm, promień 12 nm. Dane poniżej obejmują
+skrzyżowanie najbliższe początkowi układu, w D256 o współrzędnych
+(−45, −45, 0) nm. Pełne pokrycie oceniono oddzielnie.
+
+| Próba | N | Tet4 M / pow. | N w M | Mediana / p95 [nm] | Jakość M / pow. | Czas [s] | RSS [MiB] | Objętość M [nm³] |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Compact-B | 21297 | 69886 / 55770 | 16703 | 3.417 / 4.211 | 0.02224 / 0.02375 | 26.56 / 33.69 | 264.7 | 1554521 |
+| Compact-C1 | 25140 | 94271 / 55907 | 20550 | 1.708 / 2.430 | 0.02224 / 0.05235 | 12.88 / 17.01 | 284.3 | 1554639 |
+| Compact-C0.5 | 41463 | 212134 / 42396 | 38818 | 0.900 / 1.481 | 0.01094 / 0.00530 | 28.48 / 34.64 | 396.4 | 1554660 |
+| D256 | 305985 | 1108428 / 740782 | 243737 | 5.045 / 5.844 | 0.01555 / 0.00655 | 318.72 / 349.49 | 2177.3 | 46069786 |
+| D289 | 344896 | 1249171 / 835518 | 274814 | 4.978 / 5.758 | 0.00983 / 0.00602 | 368.88 / 403.03 | 2479.1 | 52017328 |
+
+W D256 i D289 generator odrzucił wynik HXT z powodu degeneracji.
+W obu raportach zapisano `conformal_occ_hxt_degenerate_retry_delaunay`.
+Ostateczne siatki powstały algorytmem 1 przy żądanym 10. Miały po jednej
+spójnej składowej każdego materiału i nie zawierały niewłaściwie
+zorientowanych ani zdegenerowanych Tet4. Zmierzono odpowiednio 256/256
+i 289/289 węzłów. Zakresy median to 4,898–5,136 nm i 4,919–5,138 nm.
+Maksymalny błąd obrysu wyniósł 0,198 nm w obu próbach. Cel pola rozmiaru
+nie ustanawia ścisłego ograniczenia najdłuższej krawędzi.
+
+W oddzielnym teście Airbox 32 rozłączne sfery i zewnętrzna ściana
+dały 33 grupy. Gmsh zbudował wspólną siatkę OCC, z 32 markerami brył
+i markerem 0 dla powietrza. Zarejestrowano 12 zapytań odległości
+obejmujących 528 par grup. Test podziału grup weryfikuje każdą parę
+kombinatorycznie. Nie mierzono szerokości 528 szczelin.
+
+## Zmiana wciśnięcia
+
+W pierwszej serii F okno o promieniu 20 nm dla strefy lokalnej nie sięgało
+do narożników na przekątnych przy wciśnięciu 4 nm. W dziewięciu oknach
+zabrakło próbek powietrza. Powtórzenie przy stałym promieniu przeglądu
+30 nm dla wszystkich F zachowało okno rdzenia 12 nm i mierzyło przejście
+wyłącznie między promieniami 10 a 20 nm dla strefy lokalnej. Otrzymano
+poniższe pełne pomiary, za każdym razem dla dziewięciu skrzyżowań.
+
+| Próba | N | Tet4 M / pow. | N w M | Mediana / p95 [nm] | Jakość M / pow. | Czas [s] | RSS [MiB] | Objętość M [nm³] |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| F0.5-A | 21225 | 66255 / 58816 | 16570 | 8.002 / 9.035 | 0.02349 / 0.01815 | 11.13 / 15.30 | 242.9 | 1563542 |
+| F0.5-B | 22076 | 71277 / 59161 | 17427 | 3.427 / 4.204 | 0.04149 / 0.02407 | 12.13 / 16.19 | 278.0 | 1563488 |
+| F0.5-C1 | 26037 | 95379 / 60155 | 21367 | 1.712 / 2.415 | 0.01566 / 0.02702 | 13.45 / 17.58 | 293.9 | 1563484 |
+| F1-A | 20969 | 65883 / 57701 | 16356 | 8.181 / 9.206 | 0.01219 / 0.02226 | 11.01 / 15.11 | 237.6 | 1561744 |
+| F1-B | 21817 | 71057 / 57863 | 17198 | 3.438 / 4.241 | 0.02957 / 0.02687 | 11.74 / 15.66 | 269.9 | 1561708 |
+| F1-C1 | 25677 | 95242 / 58279 | 21029 | 1.709 / 2.438 | 0.02429 / 0.01676 | 13.10 / 17.17 | 293.1 | 1561644 |
+| F4-A | 19737 | 63044 / 52769 | 15174 | 8.409 / 9.288 | 0.00874 / 0.04649 | 10.39 / 14.38 | 237.9 | 1528174 |
+| F4-B | 20507 | 68057 / 52535 | 15996 | 3.449 / 4.158 | 0.04394 / 0.01157 | 11.11 / 15.04 | 262.7 | 1528045 |
+| F4-C1 | 24386 | 92478 / 52678 | 19855 | 1.709 / 2.415 | 0.01183 / 0.04094 | 12.28 / 16.43 | 282.2 | 1528141 |
+| F4-C0.5 | 40778 | 210835 / 39633 | 38130 | 0.900 / 1.474 | 0.01217 / 0.00632 | 27.79 / 33.92 | 379.9 | 1528080 |
+
+| Wciśnięcie [nm] | Pole analityczne w połowie odległości osi [nm²] | Mediana B/A w środku | Zakres B/A w 8 oknach kontrolnych |
+|---:|---:|---:|---:|
+| 0,5 | 177,75 | 0,428 | 0,991–1,046 |
+| 1 | 351 | 0,420 | 0,965–1,038 |
+| 4 | 1296 | 0,410 | 0,988–1,030 |
+
+Lokalność B względem A przeszła przy każdej głębokości. Pole w tabeli
+to wartość nominalna. Z siatki zmierzono położenie przecięć czterech
+półprostych z obrysem. W środkowym węźle przy 0,5 nm błąd spadł
+z 0,236 nm do poniżej 0,001 nm dla B, a dla C1 wyniósł 0,0095 nm.
+Samo zagęszczanie nie gwarantuje monotonicznego spadku błędu obrysu.
+
+Przy wciśnięciach 0,5 i 1 nm dwukrotnie przerwano poziom C0.5 na limicie
+pamięci podczas generowania w Gmsh. W powtórzeniu z żądaniem HXT zanotowano
+odpowiednio 147,72 s i 4149 MiB oraz 145,97 s i 4097 MiB. Nie potwierdzono
+końcowego algorytmu ani siatki. Przy 4 nm najdrobniejszy poziom powstał
+po przejściu z Delaunaya na HXT. Pozostałe zakończone F wykonano
+Delaunayem. Te próby dotyczą geometrii i lokalności. Nie wyznaczono
+z nich zbieżności rozwiązania fizycznego.
+
 ## Powłoka Ni
 
 Źródłem wymiarów jest [praca Guo, Lenz, Gołębiewskiego i współautorów](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/).
@@ -86,6 +162,42 @@ Maksymalny błąd współrzędnej naroża na konturze wewnętrznym wyniósł
 0,019 nm, na zewnętrznym poniżej 0,001 nm. Grubości w 18 przekrojach
 normalnych wyniosły 29,56–30,40 nm przy dopuszczalnych 27–33 nm.
 
+### Osiem podwarstw
+
+Każdy z pięciu wariantów miał tę samą geometrię. Zmierzono 63 skrzyżowania,
+48 zakończeń i 216 odcinków normalnych. Gmsh odrzucił zdegenerowaną próbę HXT
+i zastosował Delaunaya w każdym wariancie. Czas obejmuje ponowienie.
+Statystyki krawędzi podano dla skrzyżowania najbliższego początkowi układu.
+Dwa pierwsze wiersze mają komplet pomiarów oraz **niezaliczoną geometrię**.
+
+| Próba | N | Tet4 Ni / pow. | N w Ni | Mediana / p95 [nm] | Jakość Ni / pow. | Czas [s] | RSS [MiB] | Objętość Ni [nm³] |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R2-base | 116627 | 295606 / 400246 | 95553 | 63.118 / 73.839 | 0.04920 / 0.00302 | 241.39 / 250.73 | 1163.0 | 4135312065 |
+| R2-joints | 238954 | 465730 / 1006617 | 149354 | 40.936 / 44.407 | 0.05038 / 0.00709 | 320.02 / 336.86 | 1899.3 | 4131537757 |
+| R2-caps | 451681 | 491776 / 2332566 | 158145 | 63.122 / 72.528 | 0.04358 / 0.00490 | 440.42 / 466.82 | 3169.9 | 4138471323 |
+| R2-both | 571030 | 657533 / 2919953 | 211675 | 40.867 / 44.926 | 0.04539 / 0.00851 | 539.52 / 570.77 | 3963.3 | 4133396540 |
+| R2-global | 404033 | 1142661 / 1193132 | 367308 | 41.154 / 44.643 | 0.04880 / 0.00152 | 535.26 / 567.06 | 3342.8 | 4143440770 |
+
+| Wariant | Trafienia aktywnych reguł | Grubość min–max [nm] | Maks. błąd wewn. / zewn. [nm] | Wynik |
+|---|---|---|---|---|
+| Tło 60 nm | brak reguł | 28,662–30,571 | 3,019 / 2,929 | 30 przekroczeń przy łukach końców |
+| Skrzyżowania 30 nm | 63/63 | 28,969–30,571 | 3,019 / 2,929 | 30 przekroczeń przy łukach końców |
+| Zakończenia 30 nm | 48/48 | 29,597–30,401 | 1,070 / 0,932 | zaliczono |
+| Obie strefy 30 nm | 111/111 | 29,192–30,401 | 1,070 / 1,296 | zaliczono |
+| Globalnie 30 nm | brak reguł | 29,192–30,452 | 1,070 / 1,296 | zaliczono |
+
+W każdym przypadku wystąpiła jedna spójna powłoka i dwie niemagnetyczne
+składowe, wnęka i otoczenie. Nie wykryto przegrody ani niewłaściwego Tet4.
+Przy tle i samych skrzyżowaniach wszystkie grubości były w granicach
+27–33 nm, ale wewnętrzna powierzchnia przekroczyła tolerancję położenia 3 nm.
+Dlatego potrzebne są osobne pomiary obu powierzchni.
+
+Wariant z obiema regułami zmniejszył liczbę Tet4 w Ni o około 42% względem
+globalnego. W otoczeniu miał około 2,45 razy więcej Tet4. Łącznie wymagał
+o około 41% więcej węzłów i 19% więcej pamięci. Dla tej geometrii samo
+zawężenie reguły do kontaktów i zakończeń nie dało oszczędności całości.
+Warto porównywać osobno obie domeny i obejrzeć strefę przejścia w powietrzu.
+
 ## Identyfikatory prób
 
 | Kontrola | Identyfikator operacji |
@@ -93,8 +205,19 @@ normalnych wyniosły 29,56–30,40 nm przy dopuszczalnych 27–33 nm.
 | A, B | `7739f5a175f04b61944d00daba883dbf` |
 | D9, D8, przed grupowaniem | `a380dd997c834198abf0844d6d22de30` |
 | D9, D8, wspólne pole odległości, dane w tabelach | `1b8d5caacd184ff3995061aa90606411` |
+| F, pierwsza seria dodatniego wciśnięcia | `a54b12fc05cc4d3ba651a5f299a39ff2` |
+| F, ze stałym oknem przeglądu | `f2adfe49ec5c4de2b5995842a96a2d1c` |
 | F, szczelina i styczność | `11fd5fb3925648e88ed88cfecbc93758` |
 | C1, C0.5 i E, pierwsza seria | `af4c2e3d218147d69b0f695c18fee8c3` |
 | R1, przekroczenie czasu | `64f5cd8209b6446cbde95940503edab3` |
 | R1, identyfikacja nakładających się ścian | `fc757f1b4adc4a65babc38a5f752fbae` |
+| R2, obie reguły przed grupowaniem, przekroczenie czasu | `d8234cc7525e47d4be7b4fa9417e71a6` |
+| R2, komplet pięciu wariantów po grupowaniu | `def732c423dc4265ac2dfae66d0f1fdd` |
 | R1, po korekcie | `5fc8db4f448740d68365fed67b51db55` |
+| C0.5, ponowienie pierwotnej próby | `246e90d175f24e37a5abd489507550ae` |
+| Compact, trzy poziomy rozdzielczości | `578ab5877f134d8c9b859a80c7a2d33a` |
+| Macierze 16 × 16 oraz 17 × 17 | `52ad2bbb6530437ba9e88b5c19d8e300` |
+| 214 testów po poprawieniu okna F i renderowania projektu | `51518adfb5204bb290d66a6a912152fd` |
+| 33 grupy ścian i 212 testów siatki łącznie | `8bb2c10d52e54f208f7cd907ec97b953` |
+| 47 testów Rust z zapisem i otwarciem projektu | `8fcfdd1b85c94d9f9eda89017a8a12f7` |
+| 668 testów Control Room, typy, ESLint i React Doctor | `85165ab9fe584450b526ca3b9c855eb9` |

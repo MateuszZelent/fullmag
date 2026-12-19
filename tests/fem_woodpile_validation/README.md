@@ -50,10 +50,10 @@ do interpretacji w raporcie zadania.
 | `Compact-B`, `Compact-C1`, `Compact-C0.5` | Osobna seria z promieniem 10 nm po przekroczeniu budżetu przy 20 nm. Cele 2, 1 i 0,5 nm, tło 5 nm i przejście 10 nm. |
 | `D256`, `D289` | HXT, tło 8 nm, cel 3 nm, promień 12 nm, przejście 10 nm. Siatki 16 × 16 i 17 × 17. Długości 1,6 i 1,7 µm. 34 pręty w D289 tworzą jeden obiekt. Osobną próbą dla wielu grup Airbox jest `test_airbox_feature_refinement.py`. |
 | `E` | Jednolite tło 2 nm w materiale. |
-| `F0.5-A` do `F4-C0.5` | Kombinacje prefiksów `F0.5-`, `F1-`, `F4-` z A, B, C1 i C0.5. Parametry siatki serii Compact. Zmienia się wciśnięcie w nm. |
+| `F0.5-A` do `F4-C0.5` | Kombinacje prefiksów `F0.5-`, `F1-`, `F4-` z A, B, C1 i C0.5. Promień i przejście serii Compact. Okno powietrza i obrzeża 30 nm. Dla F0.5 i F1 z celem 0,5 nm pierwszą próbą jest HXT. Zmienia się wciśnięcie w nm. |
 | `F-gap`, `F-tangent` | Poprzedni wybór skrzyżowania ma zostać odrzucony przed generacją. `F-gap-mesh` osobno buduje szczelinę 2 nm bez starego wyboru. |
 | `R1` | Dwa prostopadłe pręty z powłoką Ni 30 nm. Tło 30 nm i cel 10 nm w węźle. |
-| `R2-base`, `R2-joints`, `R2-caps`, `R2-both`, `R2-global` | Osiem podwarstw. HXT również w R3 dla tego stosu. Tło 60 nm, lokalnie 30 nm dla 63 skrzyżowań lub 48 końców, następnie oba zestawy i wariant globalny 30 nm. |
+| `R2-base`, `R2-joints`, `R2-caps`, `R2-both`, `R2-global` | Osiem podwarstw. W R2 żądamy HXT. W R3 zaczynamy od algorytmu 1, który zakończył wszystkie próby R2 po odrzuceniu HXT. Tło 60 nm, lokalnie 30 nm dla 63 skrzyżowań lub 48 końców, następnie oba zestawy i wariant globalny 30 nm. |
 
 ## Odczyt wyniku
 

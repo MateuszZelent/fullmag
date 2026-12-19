@@ -60,6 +60,8 @@ def _cases():
         for key, local in (("B", 2), ("C1", 1), ("C0.5", .5)):
             result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",),
                                         radius=(10 if prefix else 20) * NM)
+            if prefix in ("F0.5-", "F1-") and key == "C0.5":
+                result[prefix + key] = replace(result[prefix + key], algorithm_3d=10)
             if not prefix:
                 result["Compact-" + key] = replace(result[key], radius=10 * NM)
     result["D9"] = Case(coupon, 5 * NM, 2 * NM, ("layers",))
@@ -300,7 +302,10 @@ def analyze(case, nodes, cells, markers):
 
     shell = bool(case.spec.shell_thickness)
     inner_radius = (200 if shell else 12) * NM
-    outer_radius = case.radius + (100 if shell else 10) * NM
+    # Survey the same physical volume across resolution levels and penetration
+    # depths, including the air outside the diagonal contact corner.
+    outer_radius = (315 if shell else 30) * NM
+    transition_end = case.radius + (100 if shell else 10) * NM
     inner_width_half = _inner_crossing_radius(case.spec) if shell else 0.
     zones = {}
     for hit in case.spec.crossings():
@@ -323,7 +328,7 @@ def analyze(case, nodes, cells, markers):
             center_m=hit.center, analytical_area_m2=hit.area, state=hit.state,
             core=_stats(data, ids[magnetic & (radial <= inner_radius)]),
             rim=_stats(data, ids[magnetic & rim]),
-            transition=_stats(data, ids[magnetic & (radial > case.radius)]),
+            transition=_stats(data, ids[magnetic & (radial > case.radius) & (radial <= transition_end)]),
             air=_stats(data, ids[~magnetic]), diagonals=probes,
             contour_error_m=max(errors) if len(errors) == 4 else None,
             analytical_inner_radius_m=inner_width_half if shell else None,

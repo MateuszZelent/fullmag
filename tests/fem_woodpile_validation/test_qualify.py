@@ -101,6 +101,19 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(data["zones"]["L0:R1/L1:R1"]["core"]["count"], 1)
         self.assertIsNone(data["zones"]["L0:R0/L1:R0"]["core"]["median_m"])
 
+    def test_air_and_contact_window_does_not_shrink_with_the_refinement_field(self):
+        # A 4 nm penetration puts the diagonal corner at 25.46 nm. Check all
+        # phases against the same survey, with a separate 10–20 nm ramp.
+        unit = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+        points = np.vstack([unit + [x, 0., 0.] for x in (0., 14., 24., 27., 31.)]) * 1e-9
+        cells = np.arange(20).reshape(-1, 4)
+        for key in ("F4-B", "F4-C1", "F4-C0.5"):
+            data = analyze(CASES[key], points, cells, np.array([1, 1, 1, 0, 0]))
+            zone = data["zones"]["L0:R1/L1:R1"]
+            self.assertEqual(zone["air"]["count"], 1)
+            self.assertEqual(zone["transition"]["count"], 1)
+            self.assertEqual(zone["core"]["count"], 1)
+
     def test_shell_probes_cross_outer_and_inner_walls(self):
         spec = CASES["R1"].spec
         for line in profile_lines(spec):

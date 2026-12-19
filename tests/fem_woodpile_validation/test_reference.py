@@ -61,7 +61,7 @@ class ReferenceTests(unittest.TestCase):
                 exec(script, namespace)
                 ir = namespace["study"].to_ir(include_geometry_assets=False)
                 workflow = ir["problem_meta"]["runtime_metadata"]["mesh_workflow"]
-                self.assertEqual(workflow["per_geometry"][0]["algorithm_3d"], 10)
+                self.assertEqual(workflow["per_geometry"][0]["algorithm_3d"], 1)
                 material = ir["materials"][0]
                 self.assertEqual(material["saturation_magnetisation"], 400e3)
                 self.assertEqual(material["exchange_stiffness"], 8e-12)

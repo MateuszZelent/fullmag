@@ -305,6 +305,25 @@ ratio from 0.0198 to 0.0023 relative to the all-nine run. Inspect the
 weakest cells even when the spatial selection works. These observations
 describe one mesh generator and configuration. Exact node counts can vary.
 
+### Check coverage and total cost
+
+For 16 or 17 rods in each of two layers, check for 256 or 289 measured
+crossings. A single shared distance field can cover them all. In two
+Gmsh 4.15.2 trials with an 8 nm background, a 3 nm target, a 12 nm
+radius and a 10 nm transition, all crossings had samples. The magnetic
+median longest edges across the two arrays ranged from 4.90 to 5.14 nm
+in 12 nm windows. Gmsh retried both meshes with Delaunay after HXT
+produced degenerate elements. Check the effective algorithm and the
+recorded fallback before comparing timings.
+
+For hollow rods, count tetrahedra on each side of the material boundary.
+In one eight-layer example with a 30 nm Ni shell, a 60 nm background
+and 30 nm targets at the 63 crossings and 48 ends, the mesh contained
+657,533 magnetic and 2,919,953 air tetrahedra. A global 30 nm target
+gave 1,142,661 magnetic and 1,193,132 air tetrahedra. The local rules
+saved magnetic elements but increased the total from 404,033 to
+571,030 nodes. Repeat this comparison for your geometry and airbox.
+
 (python-api-local-rules-limitations)=
 ## Limitations
 

@@ -128,7 +128,8 @@ body.Ms = 400e3
 body.Aex = 8e-12
 body.alpha = .008
 body.m = fm.init.UniformMagnetization({direction!r})
-body.mesh(maximum_element_size={config.hmax!r}, algorithm_3d={config.algorithm_3d}, order=1)
+# Use the effective Delaunay algorithm from the validated shell meshes.
+body.mesh(maximum_element_size={config.hmax!r}, algorithm_3d=1, order=1)
 '''
     for kind in config.targets:
         target = (dict(kind="caps", radius=config.spec.half_height) if kind == "caps" else

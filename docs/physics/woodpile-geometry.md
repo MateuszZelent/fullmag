@@ -404,10 +404,21 @@ mają przejście 10 nm i niezmienione okna pomiarów siatki (12 nm) i pola
 (20 nm). Porównania rozdzielczości prowadzimy wyłącznie wewnątrz serii,
 przy stałym wciśnięciu. Pierwotne C pozostaje osobną próbą.
 
+W pierwszym F przy 4 nm okno równe promieniowi pola wraz z przejściem
+(20 nm) nie obejmowało powietrza przy narożniku. Przed powtórzeniem F
+ustalamy stałe okno przeglądu 30 nm dla pełnych prętów na wszystkich
+poziomach, także dla A. Dzięki temu jest większe od odległości do
+narożnika przy największym wciśnięciu i mniejsze od połowy okresu.
+Pierścień przejścia mierzymy tylko od promienia pola do końca przejścia.
+W F0.5 i F1 dla celu 0,5 nm po przekroczeniu pamięci przez Delaunaya
+wybieramy najpierw HXT i odnotowujemy algorytm faktycznie zastosowany.
+Wyniki przy różnych algorytmach służą ocenie rozdzielczości geometrycznej,
+bez wnioskowania o rzędzie zbieżności metody.
+
 W D256 i D289 badamy kompletność przypisania reguł i pomiarów.
 Przed próbą ustalamy tło 8 nm, cel 3 nm, promień 12 nm i przejście 10 nm,
 aby zmieścić wszystkie węzły w pamięci. Mierzymy każde skrzyżowanie.
-Dla tych dwóch prób oraz całego stosu R2 z odpowiadającym mu R3
+Dla tych dwóch prób oraz całego stosu R2
 żądamy HXT (Gmsh 10) w celu ograniczenia kosztu generacji dużej siatki.
 O zastosowanym algorytmie decyduje raport generatora. Zachowujemy budżet,
 tolerancje oraz przypadki bez pełnego pomiaru jako niezaliczone.
@@ -447,7 +458,10 @@ widma. Porównanie lokalizacji rezonansów wymaga zbieżnego skanu pola,
 zgodnej normalizacji amplitud i potwierdzonego znaczenia danych źródłowych.
 
 Próba techniczna R3 na CPU wykorzystuje skrzyżowanie R1 albo rekonstrukcję
-R2 z lokalnym zagęszczeniem w węzłach i na końcach. Przed rozwiązaniem
+R2 z lokalnym zagęszczeniem w węzłach i na końcach. Wszystkie siatki R2
+wymagały ponowienia z użyciem algorytmu Delaunaya. W R3 wybieramy zatem
+bezpośrednio algorytm 1 stosowany w gotowej siatce. Zachowujemy wymiary,
+pola, progi i budżety R2. Przed rozwiązaniem
 wymagamy testów geometrii oraz grubości z R1 i R2 na użytej siatce.
 Dla statyki wymagamy potwierdzonego maksimum normy iloczynu wektorowego
 zredukowanej magnetyzacji i pola efektywnego do 0,003 A/m w najwyżej

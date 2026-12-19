@@ -132,6 +132,14 @@ number of cells crossed. An unstructured mesh can produce different
 counts along different lines. **End caps** selects both ends of each
 rod on a chosen layer or on all layers when the layer is blank.
 
+Check both surfaces at the rounded ends. In an eight-layer reconstruction
+with a 60 nm background and a 30 nm target at all 63 crossings, every
+sampled thickness was within 3 nm of nominal. The inner surface still
+missed its intended position by up to 3.019 nm. Adding a 30 nm **End
+caps** rule on all layers reduced that error to 1.07 nm across the same
+216 probes. Compare the air and body counts before keeping both rules.
+In this example a global 30 nm mesh needed fewer total nodes.
+
 The editor accepts up to 2,500 rods. Large structures can reach memory
 or meshing limits well before that count. Keep the pitch larger than
 the horizontal diameter, keep crossings clear of the end caps and
