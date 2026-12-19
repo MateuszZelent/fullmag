@@ -174,6 +174,20 @@ impl ReadTransaction {
         })
     }
 
+    /// Observe an initialized store under the same admission checks as a writer.
+    /// Only contention on the native descriptor is safe for the observer to retry.
+    pub(crate) fn acquire_validated(root: &Path) -> Result<Self> {
+        let guard = Self::acquire(root).map_err(|error| {
+            if matches!(error.downcast_ref::<TryLockError>(), Some(TryLockError::WouldBlock)) {
+                writer_busy_error(root, WriterBusyConflict::NativeDescriptor)
+            } else {
+                error
+            }
+        })?;
+        validate_existing_writer_admission(root)?;
+        Ok(guard)
+    }
+
     pub(crate) fn require_root(&self, root: &Path) -> Result<()> {
         if self.root != root {
             bail!("session read transaction belongs to another store");
