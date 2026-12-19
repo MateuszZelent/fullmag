@@ -574,7 +574,7 @@ export function completionProgress(seconds) {
  */
 export function assemblyPlayer(canvas, initialMotion = true) {
   if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
-  if (typeof ResizeObserver === "undefined") return null;
+  if (typeof ResizeObserver === "undefined" || typeof matchMedia !== "function") return null;
   const context = canvas.getContext?.("2d");
   if (!context) return null;
   const draw = createAssemblyRenderer(context);
@@ -754,7 +754,7 @@ export function presentAssembly(dialog, motion, onPresented) {
     return;
   }
   const bar = dialog.querySelector("progress");
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce), (forced-colors: active)");
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce), (forced-colors: active)");
   const pending = () => shell.querySelector("[data-fm-slot-loading]");
   let frame = 0, previous = null, elapsed = 0;
   let cancelled = false, fade = null;
@@ -773,7 +773,7 @@ export function presentAssembly(dialog, motion, onPresented) {
   function reveal(now) {
     frame = 0;
     if (cancelled || document.hidden || pending()) return;
-    if (!motion || !dialog.animate || reduced.matches || !bar || bar.value < 90) {
+    if (!motion || !dialog.animate || !reduced || reduced.matches || !bar || bar.value < 90) {
       paintStartupProgress(bar, 100);
       onPresented();
       return;
