@@ -22,7 +22,17 @@ just docker-dev-control-checks "$PWD" woodpile-qualify-R1
 just docker-dev-control-checks "$PWD" woodpile-qualify-R2-both
 ```
 
-Dla pozostałych prób zastąp końcówkę po `woodpile-qualify-` jednym z poniższych
+Pełny zestaw można wykonać w ośmiu grupach. Każda próba zachowuje osobny
+proces, budżet i wynik. Po błędzie sprawdź raport całej grupy, a po poprawce
+ponów odpowiednie identyfikatory.
+
+```bash
+for group in AB resolution selection scale contact penetration R1 stack; do
+  just docker-dev-control-checks "$PWD" "woodpile-qualify-$group" || break
+done
+```
+
+Dla pojedynczych prób zastąp końcówkę po `woodpile-qualify-` jednym z poniższych
 identyfikatorów. `AB` obejmuje dwie osobne generacje i ich porównanie. Każda
 próba pracuje w procesie potomnym z limitem 600 s i 4096 MiB RSS lub niższym
 limitem środowiska. Kontrola odczytuje szczyt RSS z Linuksa co 0,1 s. Krótkie

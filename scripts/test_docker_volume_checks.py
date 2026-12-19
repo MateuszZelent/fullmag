@@ -767,6 +767,15 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         command, = authoring.WOODPILE_COMMANDS['woodpile-qualify-AB']
         self.assertEqual(command[-5:], ('--output', '-', '--case', 'A', 'B'))
         self.assertNotIn("woodpile-qualify-unknown", authoring.WOODPILE_COMMANDS)
+        batches = ("AB", "resolution", "selection", "scale", "contact", "penetration", "R1", "stack")
+        covered = []
+        for batch in batches:
+            scope = "woodpile-qualify-" + batch
+            cmd, = authoring.WOODPILE_COMMANDS[scope]
+            trials = cmd[cmd.index("--case") + 1:]
+            self.assertGreater(authoring._check_timeout(scope, cmd), 600 * len(trials))
+            covered.extend(trials)
+        self.assertCountEqual(covered, authoring.WOODPILE_CASES)
 
     def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
         import docker_authoring_contract_checks as authoring

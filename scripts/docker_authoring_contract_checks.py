@@ -154,7 +154,16 @@ WOODPILE_CASES = (
     "R1", "R2-base", "R2-joints", "R2-caps", "R2-both", "R2-global",
 )
 WOODPILE_TRIALS = {f"woodpile-qualify-{name}": (name,) for name in WOODPILE_CASES}
-WOODPILE_TRIALS["woodpile-qualify-AB"] = ("A", "B")
+WOODPILE_TRIALS.update({
+    "woodpile-qualify-AB": ("A", "B"),
+    "woodpile-qualify-resolution": ("C1", "C0.5", "E"),
+    "woodpile-qualify-selection": ("D9", "D8"),
+    "woodpile-qualify-scale": ("D256", "D289"),
+    "woodpile-qualify-contact": ("F-gap", "F-tangent", "F-gap-mesh"),
+    "woodpile-qualify-penetration": tuple(case for case in WOODPILE_CASES
+                                         if case.startswith("F") and not case.startswith("F-")),
+    "woodpile-qualify-stack": tuple(case for case in WOODPILE_CASES if case.startswith("R2-")),
+})
 WOODPILE_CONVERGENCE = {f"woodpile-convergence-{device}": device for device in ("cpu", "gpu")}
 WOODPILE_R3 = {f'woodpile-r3-{key}': key for key in (
     'R1-static', 'R1-rf', 'R2-rf',
@@ -274,6 +283,8 @@ def _r3_report(scope, stdout):
 
 
 def _check_timeout(scope, command):
+    if scope in WOODPILE_TRIALS:
+        return 600 * len(WOODPILE_TRIALS[scope]) + 120
     if scope in WOODPILE_R3:
         return 600 + 120
     if scope in WOODPILE_CONVERGENCE:
@@ -649,7 +660,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         if scope in WOODPILE_TRIALS:
             qualification = 'Gmsh mesh measurements only, no solver execution'
         if scope in WOODPILE_CONVERGENCE:
-            qualification = 'Native FEM exchange at t=0 on three coupon meshes, ' + WOODPILE_CONVERGENCE[scope]
+            qualification = 'Native FEM exchange at t=0 on four coupon meshes, ' + WOODPILE_CONVERGENCE[scope]
         if scope in WOODPILE_R3:
             qualification = 'Bounded CPU reconstruction only, no publication reproduction: ' + WOODPILE_R3[scope]
         operation['receipt'].update(inputs, state='running', qualification=qualification)
