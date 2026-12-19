@@ -171,6 +171,17 @@ const ALL_PROVISION_JOB_LANES: readonly ProvisionJobLane[] = [
   "reconcile",
   "build_up",
 ];
+
+function isClientDisconnected(req: IncomingMessage, res: ServerResponse): boolean {
+  return Boolean(
+    (req.destroyed && !req.complete) ||
+      req.socket?.destroyed ||
+      res.socket?.destroyed ||
+      res.destroyed ||
+      res.writableEnded ||
+      (req as IncomingMessage & { aborted?: boolean }).aborted,
+  );
+}
 const VALID_PROVISION_JOB_LANE_SET: ReadonlySet<string> = new Set(ALL_PROVISION_JOB_LANES);
 const VALID_PROVISION_SLOT_STATE_SET: ReadonlySet<string> = new Set<ProvisionSlotState>([
   "empty",
@@ -1382,6 +1393,33 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
 
+            if (method === "POST" && pathname === "/api/admin/maintenance/reset-history") {
+              const body = await readJsonBody<{ confirm?: unknown }>(req);
+              if (body.confirm !== "RESET_EXECUTION_HISTORY") {
+                throw new ValidationError(
+                  "Wymagane jawne potwierdzenie: { confirm: 'RESET_EXECUTION_HISTORY' }.",
+                );
+              }
+              const report = store.resetExecutionHistory();
+              const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+              store.appendSecurityAuditLog({
+                actor_kind: auditCtx.actor_kind ?? "user",
+                actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+                action: "admin.maintenance.reset_history",
+                target_type: "database",
+                target_id: "execution_history",
+                ip_address: auditCtx.ip_address ?? null,
+                metadata: {
+                  db_size_before_bytes: report.db_size_before_bytes,
+                  db_size_after_bytes: report.db_size_after_bytes,
+                  removed_artifact_entries: report.removed_artifact_entries,
+                  deleted_counts: report.deleted_counts,
+                },
+              });
+              replyJson(200, { ok: true, report });
+              return;
+            }
+
             replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
@@ -1689,14 +1727,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               }));
             const batchRes = store.upsertRemoteRefsBatch(validRefs, { emitEvent: false });
             const refsUpserted = batchRes.upserted;
-            let diffsUpserted = 0;
             const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
+            const validDiffs: Array<{
+              readonly base_sha: string;
+              readonly head_sha: string;
+              readonly status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+              readonly ahead_by: number;
+              readonly behind_by: number;
+              readonly changed_files: readonly string[];
+              readonly source: "provisioner_git";
+            }> = [];
             for (const diff of body.diffs ?? []) {
               if (!diff?.base_sha || !diff?.head_sha) continue;
               const diffStatus = allowedDiffStatuses.has(String(diff.status ?? ""))
                 ? (diff.status as "ahead" | "behind" | "diverged" | "identical" | "unknown")
                 : "unknown";
-              store.upsertCommitDiff({
+              validDiffs.push({
                 base_sha: diff.base_sha,
                 head_sha: diff.head_sha,
                 status: diffStatus,
@@ -1705,8 +1751,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 changed_files: Array.isArray(diff.changed_files) ? diff.changed_files : [],
                 source: "provisioner_git",
               });
-              diffsUpserted += 1;
             }
+            const diffsUpserted = store.upsertCommitDiffsBatch(validDiffs);
             if (batchRes.changed > 0 || diffsUpserted > 0) {
               store.notifyRemoteUpdated({
                 refs_changed: batchRes.changed,
@@ -1807,6 +1853,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               leaseTtlS = Math.max(1, Math.trunc(rawTtl));
             }
 
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             store.expireStaleProvisionLeases();
             const tryClaim = (): ProvisionJobRecord | null =>
               store.claimNextProvisionJob({
@@ -4597,6 +4646,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 body.environment_ids,
               );
             }
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             const claimed = store.claimNextUiRecorderSession({
               worker_id: binding.worker_id,
               node_id: body.node_id ?? null,
@@ -4660,6 +4712,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               body.worker_type,
               body.environment_ids,
             );
+            if (isClientDisconnected(req, res)) {
+              return;
+            }
             const assignment = store.claimNextAttempt({
               ...body,
               worker_id: binding.worker_id,
@@ -4670,6 +4725,27 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendNoContent(res);
               return;
             }
+            if (isClientDisconnected(req, res)) {
+              store.releaseUndeliveredClaim(
+                assignment.attempt_id,
+                binding.worker_id,
+                assignment.lease_generation,
+              );
+              return;
+            }
+            res.once("close", () => {
+              if (!res.writableFinished) {
+                try {
+                  store.releaseUndeliveredClaim(
+                    assignment.attempt_id,
+                    binding.worker_id,
+                    assignment.lease_generation,
+                  );
+                } catch {
+                  // Ignore rollback errors if store is already closing during shutdown.
+                }
+              }
+            });
             sendJson(res, 200, { assignment });
             return;
           }
