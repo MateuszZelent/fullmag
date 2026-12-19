@@ -622,9 +622,12 @@ konfiguracji; brak opcji zachowuje listę poprzedniej próby. Obowiązują te sa
 kontrole dokładnych ścieżek, regularności i spójnego capture co przy `up`.
 
 Po przekroczeniu 30 s przez próbkę tego samego właściciela nadzorca przygotowania
-FEM zachowuje dzierżawę i ponawia pełny preflight przed publikacją pierwszego
-zamiaru uruchomienia procesu. Bramka przyznania zasobów nadal wymaga aktualnej
-próbki. Rezerwacja i kontrola jednokrotnego startu należą do ledgera.
+FEM zachowuje dzierżawę i ponawia pełny preflight. Gdy zamiar startu jest już
+zapisany, dopuszcza oczekiwanie tylko dla tej samej aktywnej dzierżawy, jednego
+zgodnego zamiaru, bez anulowania i przy potwierdzonym pozwoleniu `pending`
+bez właściciela uruchomionego procesu. Odczyt takiego stanu nie uprawnia do
+startu. Bramka przyznania zasobów nadal wymaga aktualnej próbki. Rezerwacja
+i kontrola jednokrotnego startu należą do ledgera.
 
 Starsza generacja może zachować przyjęte zadania `relax` i `eigenmodes` oraz
 oczekującą dzierżawę drugiego zadania po takim błędzie. Dla tej generacji wykonaj

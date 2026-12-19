@@ -337,11 +337,8 @@ mod recovery_tests {
         assert!(reconcile(&stale).is_err());
     }
 
-    #[test]
-    fn preparation_prelaunch_stop_between_intent_and_authorization_does_not_invent_an_exit() {
-        let fixture = recovery_fixture();
-        let lease = promote_preparation(&fixture);
-        let launch = fullmag_session::FmsPreparationProcessLaunch {
+    fn preparation_launch(lease: &FmsPreparationResourceLease) -> fullmag_session::FmsPreparationProcessLaunch {
+        fullmag_session::FmsPreparationProcessLaunch {
             schema_version: fullmag_session::FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA.into(),
             launch_id: "prep-launch-stop".into(),
             run_id: lease.run_id.clone(),
@@ -353,7 +350,39 @@ mod recovery_tests {
             supervisor_process_id: 41,
             supervisor_start_token: Some("fixture-publisher".into()),
             created_at: chrono::Utc::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn preparation_prelaunch_retry_observes_only_an_unused_permit_for_the_exact_intent() {
+        let fixture = recovery_fixture();
+        let store = &fixture.store;
+        let lease = promote_preparation(&fixture);
+        let launch = preparation_launch(&lease);
+        let retry = |candidate: &FmsPreparationResourceLease| fixture.context.preparation_intent_can_wait(store, candidate).unwrap();
+        assert!(!retry(&lease));
+        store.commit_preparation_process_launch(&launch).unwrap();
+        assert!(retry(&lease));
+        let mut other = lease.clone();
+        other.preparation_attempt_id.push('x');
+        assert!(!retry(&other));
+        other = lease.clone();
+        other.budget.memory_bytes += 1;
+        assert!(!retry(&other));
+        fixture.ledger.authorize_preparation_launch(
+            store, &lease, &launch, Some("fixture-current".into()),
+        ).unwrap();
+        assert!(!retry(&lease));
+        assert!(fixture.ledger.authorize_preparation_launch(
+            store, &lease, &launch, Some("fixture-current".into()),
+        ).is_err());
+    }
+
+    #[test]
+    fn preparation_prelaunch_stop_between_intent_and_authorization_does_not_invent_an_exit() {
+        let fixture = recovery_fixture();
+        let lease = promote_preparation(&fixture);
+        let launch = preparation_launch(&lease);
         let store = &fixture.store;
         store.commit_preparation_process_launch(&launch).unwrap();
         let revision = store.read_run_catalog(&lease.run_id).unwrap().unwrap().revision;
@@ -362,6 +391,7 @@ mod recovery_tests {
                 &lease.run_id, &lease.task_id, "stop-at-gate", revision, "stop before launch",
             )
             .unwrap();
+        assert!(!fixture.context.preparation_intent_can_wait(store, &lease).unwrap());
         assert!(fixture.context
             .reconcile_cancelled_preparation_before_spawn(store, &lease)
             .unwrap());
@@ -2106,6 +2136,53 @@ impl HostRuntimeAdmission {
             self.expected_runtime_generation_sha256(),
         )?;
         self.ensure_committed_request(&request)
+    }
+
+    /// Observation only. A supervisor waiting for fresh inventory must repeat
+    /// the complete admission protocol before consuming the one-shot permit.
+    pub fn preparation_intent_can_wait(
+        &self,
+        store: &SessionStore,
+        lease: &FmsPreparationResourceLease,
+    ) -> Result<bool> {
+        use fullmag_session::host_resource_ledger::{
+            HostReservationIdentity, HostReservationOwner, HostWorkerLaunchGate,
+        };
+        if lease.state != fullmag_session::FmsResourceLeaseState::Active
+            || lease.host_launch_binding.is_none()
+            || store.read_preparation_resource_lease(
+                &lease.run_id, &lease.resource_id, &lease.lease_token,
+            )?.as_ref() != Some(lease)
+            || store.read_task_cancellation_intent(&lease.run_id, &lease.task_id)?.is_some()
+        {
+            return Ok(false);
+        }
+        let mut launches = store.list_preparation_process_launches(&lease.run_id)?
+            .into_iter().filter(|launch| {
+                launch.task_id == lease.task_id && launch.preparation_attempt_id == lease.preparation_attempt_id
+            });
+        let Some(launch) = launches.next() else { return Ok(false) };
+        launch.validate_for_lease(lease)?;
+        if launches.next().is_some() {
+            return Ok(false);
+        }
+        let identity = HostReservationIdentity {
+            store_id: HostResourceLedger::store_id(store.root())?,
+            run_id: lease.run_id.clone(),
+            task_id: lease.task_id.clone(),
+            resource_id: lease.resource_id.clone(),
+            owner: HostReservationOwner::Preparation {
+                preparation_attempt_id: lease.preparation_attempt_id.clone(),
+            },
+            lease_token: lease.lease_token.clone(),
+        };
+        let observed = self.ledger.read_observation_snapshot()?;
+        let mut matches = observed.reservations.iter().filter(|row| row.identity == identity);
+        Ok(matches.next().is_some_and(|row| {
+            row.state == HostResourceReservationState::Committed
+                && row.preparation_launch_gate == Some(HostWorkerLaunchGate::Pending)
+                && row.preparation_launch_owner.is_none()
+        }) && matches.next().is_none())
     }
 
     /// Resolve a Stop that raced an unstarted supervisor. A launch intent
