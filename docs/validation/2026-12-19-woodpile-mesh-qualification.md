@@ -146,11 +146,63 @@ z nich zbieżności rozwiązania fizycznego.
 ## Powłoka Ni
 
 Źródłem wymiarów jest [praca Guo, Lenz, Gołębiewskiego i współautorów](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/).
-W R0 pobranie `8_sublayers.stl` z [Zenodo](https://zenodo.org/records/18552513)
-kończyło się HTTP 403, również w powtórzeniu 18 grudnia przez API plików.
-Nie uzyskano bajtów modelu do sprawdzenia sumy ani skali. Brakuje porównania
-z oryginalnym STL i odtworzenia modelu MPH. R1–R3 dotyczą rekonstrukcji
-parametrycznej. Przesunięcie podwarstw i liczba prętów są założeniami rekonstrukcji.
+19 grudnia pobrano z [Zenodo, wersja 1](https://zenodo.org/records/18552513)
+STL, MPH i oba pliki FMR dla 14 GHz. Cztery sumy MD5 są zgodne z rekordem.
+[Skrypt kontroli źródeł](../../tests/fem_woodpile_validation/source_sections.py)
+przypina też SHA-256. Wyniki dotyczą konkretnych plików. Siatkę trójkątów
+i czworościanów odczytano z zapisu COMSOL 6.1.0.357 w archiwum MPH bez
+uruchamiania programu. Skrypt nie interpretuje dowolnego modelu COMSOL.
+
+**R0 wykrył rozbieżność geometrii.** Jednostką `geom1` w MPH jest nm.
+Przyjmując nm również dla bezjednostkowego STL, otrzymano zgodny rozstaw
+poprzeczny, wysokość i średnice w prostym odcinku. Zachowano oryginalną
+skalę. Rozpiętość w płaszczyźnie jest o 4,64% mniejsza niż w MPH i R2,
+czyli poza ustaloną tolerancją 2%. Automatyczne skalowanie wszystkich osi
+pogorszyłoby zgodność grubości i wysokości.
+
+| Wielkość | STL | Siatka archiwalna MPH | R2 w Fullmagu |
+|---|---:|---:|---:|
+| Rozpiętość X i Y [nm] | 4110 | 4310 | 4310 |
+| Wysokość [nm] | 3231,32 | 3231,32 | 3174,87 |
+| Pręty od dołu | 4, 4, 3, 3, 4, 4, 3, 3 | 4, 4, 3, 3, 4, 4, 3, 3 | 8 × 3 |
+| Kierunek najniższej podwarstwy | Y | Y | X |
+| Odstępy osi w pionie [nm] | 350 i 357,11 | 350 i 357,11 | 353,55 |
+| Pełny przekrój zewnętrzny [nm] | ok. 310 × 760 | 310 × 760 | 250 × 700 |
+| Pełny przekrój wnęki [nm] | ok. 250 × 700 | 250 × 700 | 190 × 640 |
+
+W STL sprawdzono 447 012 trójkątów bez sklejania wierzchołków tolerancją.
+Dwie spójne powierzchnie o głębokościach 0 i 1 ograniczają jedną powłokę
+o objętości 4,537 µm³. W MPH odczytano 62 002 węzły i 361 713 Tet4.
+Domena 2 ma 149 077 Tet4 o objętości 4,780 µm³. Jej 98 498 ścian granicznych
+porównano ze ścianami pozostałych domen i z listą trójkątów archiwum.
+Domena 1 sięga do brzegu powietrza, domena 3 wypełnia wnękę. Wartości
+odnoszą się do płaskich ścian elementów. Jedna warstwa Ni tworzy zewnętrzną
+i wewnętrzną granicę, bez dodatkowego materiału w środku prętów.
+
+Poniższe sondy przecinają powierzchnie pod tymi samymi współrzędnymi
+względem dolnego pręta równoległego do Y. Przyjęto X osi równe −1500 nm,
+a Z osi ustalono oddzielnie z końcówek każdej siatki. Odsunięcia od osi
+omijają wierzchołki. Liczby oznaczają współrzędne przecięć w nm.
+Nie są to wszędzie pomiary po normalnej.
+
+| Sonda | STL | MPH |
+|---|---|---|
+| Prosty odcinek, względne X przy Y = 1751,73 oraz ΔZ = 2,37 | −154,98 / −124,99 / 124,99 / 154,98 | −154,89 / −124,91 / 124,88 / 154,89 |
+| Pierwsze skrzyżowanie, względne Z przy ΔX = 2,37 oraz Y = −1496,83 | −379,82 / −349,83 / 699,77 / 729,86 | −378,68 / −348,41 / 697,90 / 728,37 |
+| Dodatni koniec, Y przy ΔX = 2,37 oraz ΔZ = 3,17 | 2024,83 / 2054,89 | 2123,89 / 2154,32 |
+
+W węźle obie sondy wykazują wspólną wnękę między drugą i trzecią
+współrzędną. Na końcu zewnętrzny kontur jest przesunięty o 99,43 nm.
+Wynik wyjaśnia różnicę długości, bez przypisywania STL historii operacji CAD.
+
+Dla kątów 0° i 45° wskazano największą z 50 próbek kwadratu modułu
+zespolonego sygnału w każdej serii. Po przeliczeniu drugiej kolumny
+z A/m na µ₀H maksima próbek danych autorów wynoszą odpowiednio
+0,284 i 0,365 T dla FINAL oraz 0,284 i 0,324 T dla CAPS. Są to maksima
+próbek całego zakresu, bez interpolacji i bez identyfikacji konkretnego
+modu. W MPH lista częstotliwości zawiera 14,263 GHz. R3 bada inny układ
+przy 14,26 GHz. R1–R3 pozostają rekonstrukcją parametryczną, a zgodność
+widm z pracą nie została potwierdzona.
 
 W R1 pierwotna interpolacja przyniosła nakładające się trójkąty. Próba
 przejścia przez STL przekroczyła 600 s. Kontrola OCC wykazała zawracanie

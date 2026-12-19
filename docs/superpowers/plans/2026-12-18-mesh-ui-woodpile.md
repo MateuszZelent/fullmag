@@ -111,6 +111,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `f71aaff2f6cb7937e6681fb75f00587e5d961b48` — dwie ścieżki instalacji po jednym wywołaniu Cargo. Test obu katalogów oraz macierz czterech wariantów z atrapą Cargo przeszły.
 - `d139d6b292213dcbd62ce3c8fb84b8898b5c28f3` — ponowienie autoryzacji przed uruchomieniem z tą samą rezerwacją, niezależna obsługa pozostałych zasobów przy Stop. Zweryfikowany zakres testów kontrolera i kod ścieżki Pending. Dwa nowe testy `preparation_prelaunch` czekają na wykonanie w grupie zadania.
 
+- `207df098168ca0c3a2da5b8b530d3c4de9e13447` — zapis przeglądów CAD i archiwum wcześniejszej próby. Kontroler DEV `3efefc89ed374d5ea6f6ecb31fc3aa03` potwierdził uruchomienie usług. Pierwsze przygotowanie zaakceptowanej próbki zakończyło się po upływie limitu weryfikacji uprawnienia. Nie wykonano kroku solvera.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
@@ -152,7 +154,7 @@ Przyjmujemy robocze progi dla tego testu regresji. Błąd arytmetyczny pola anal
 | D | 9 i 8 aktywnych węzłów. Ponadto 16 × 16 i więcej niż 32 grupy.  D9 i D8 zmierzone. Pokrycie 32 896 par przy 257 grupach sprawdzone w teście konstrukcji pola. Zmierzono 256/256 i 289/289 węzłów. Osobna próba Gmsh dla 33 grup wykazała 528 par i 12 zapytań odległości. |
 | E | Globalne 2 nm. Koszt i wynik w porównaniu z B.  Zmierzono siatkę, 185 339 węzłów. Porównanie obserwabli pozostaje otwarte. |
 | F | Wciśnięcia 0,5 / 1 / 4 nm, styczność i szczelina. Powtórzyć A–C.  Odmowa zmiany stanu i próba 2 nm szczeliny potwierdzone. Zmierzono 10 z 12 dodatnich przypadków. Test lokalności B/A przeszedł dla każdego wciśnięcia. Przy 0,5 i 1 nm poziom C0.5 dwukrotnie przekroczył budżet pamięci. |
-| R0 | [Zenodo](https://zenodo.org/records/18552513) zwróciło 403 dla STL. Ponowienie pobrania 18.12 o 20:51 UTC przez API plików potwierdziło ograniczenie ruchu z tej sieci. Nie potwierdzono sumy danych ani skali. Pozostaje rekonstrukcja parametryczna. |
+| R0 | Zgodne sumy czterech plików [Zenodo](https://zenodo.org/records/18552513). Potwierdzone osiem podwarstw, jedna powłoka i wspólna wnęka w przekroju. Odczyt trzech przekrojów z obu źródeł wykazał rozpiętość 4110 zamiast 4310 nm. Kryterium 2% niespełnione. Ujęto różnice R2 i ograniczenia R3. |
 | R1 | Odsunięcie Ni 30 nm. Ciągłość, naroże i grubość po normalnej na odcinku prostym.  Pomiar potwierdzony. 18 sond, zakres 29,56–30,40 nm. |
 | R2 | Osiem podwarstw. Tło, węzły, końce oraz oba zakresy. Oddzielić rekonstrukcję od źródła.  Pierwsza próba obu stref przekroczyła 600 s. Po grupowaniu zmierzono wszystkie pięć wariantów. Tło i same węzły nie spełniły tolerancji położenia końców. Pozostałe trzy warianty przeszły. Dla obu stref potwierdzono 111/111 trafień. |
 | R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Skrypty i logika oceny sprawdzone. Wykonanie wymaga zgodnego pakietu natywnego. |

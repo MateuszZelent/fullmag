@@ -483,13 +483,22 @@ i pozostaje poza zakresem tej kwalifikacji CPU.
 (limitations)=
 ## 11. Granice dowodów
 
-Wymiary z ryciny 1d traktujemy jako **zewnętrzne**, a odstęp osi
-przyjmujemy równy jednej czwartej okresu pionowego. Liczba prętów
-i przesunięcia w przykładzie są założeniami rekonstrukcji. Katalog
-Zenodo wskazuje `8_sublayers.stl`, MD5 `a5e3d052b4354f7976defc5272861817`.
-18 grudnia 2026 żądania HEAD do pliku i API oraz GET pierwszych 84 bajtów
-pliku zwróciły HTTP 403. Bez porównania z oryginalnym STL i modelem MPH
-nie można stwierdzić zgodności rekonstrukcji z modelem publikacji.
+W rekonstrukcji R1–R3 przyjęliśmy pełny przekrój zewnętrzny 250 × 700 nm,
+grubość po normalnej 30 nm i stały odstęp osi równy jednej czwartej okresu.
+Odczyt [oryginałów z Zenodo](https://zenodo.org/records/18552513) z 19 grudnia
+2026 ujawnił istotne różnice. W MPH 14 GHz półosie 125 i 350 nm dotyczą
+**wnęki**. Na zewnątrz półosie wynoszą 155 i 380 nm. Dodawanie 30 nm do
+obu półosi elipsy nie jest tożsame z odsunięciem po normalnej na całym
+obwodzie. Kolejne podwarstwy od dołu mają 4, 4, 3, 3, 4, 4, 3 i 3 pręty,
+na przemian wzdłuż Y oraz X. Odstępy osi wynoszą naprzemiennie 350 nm
+i około 357,11 nm.
+
+STL i archiwalna siatka MPH dają zgodny schemat warstw i wspólną wnękę
+na badanym skrzyżowaniu. Długość zewnętrzna w STL przy założeniu nm
+wynosi 4110 nm, w MPH wynosi 4310 nm. Różnica przekracza próg R0.
+[Raport z trzech przekrojów](../validation/2026-12-19-woodpile-mesh-qualification.md)
+oddziela pomiary plików źródłowych od wyników dla parametrycznych
+próbek. Nie potwierdzono odtworzenia widma publikacji.
 
 (scientific-bibliography)=
 ## 12. Literatura

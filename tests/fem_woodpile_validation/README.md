@@ -144,6 +144,16 @@ zakończeń przy obu ekstremach X i Y sprawdzają naprzemienność ośmiu warstw
 dla modelu wyrównanego do osi. Obrócony lub ucięty model wymaga osobnego
 uzgodnienia układu. Nawet zgodny skrót MPH nie oznacza porównania przekrojów.
 
+Dla czterech oryginałów z rekordu 18552513 przyjmij roboczo nm dla STL
+i uruchom `reference.py R0 <katalog> --unit nm`. Oczekiwane wyjście 1
+odpowiada wykryciu różnicy rozpiętości. W katalogu danych uruchom
+`python3 -B <ścieżka-do-repo>/tests/fem_woodpile_validation/source_sections.py`
+z NumPy i SciPy. Skrypt wymaga dokładnych SHA-256 źródeł, odczytuje
+`geom1` i siatkę z archiwum MPH bez uruchamiania zapisanej w nim logiki.
+Na standardowym wyjściu zwraca przekroje STL i siatki MPH oraz lokalne
+maksima z obu tabel sygnału. Liczby odnoszą się wyłącznie do tych plików.
+Wynik punktowy nie stanowi dowodu zbieżności rozwiązania.
+
 Poniższe polecenia generują tekst edytowalnego skryptu dla wybranego urządzenia.
 Nie wywołują Solve. Przygotowanie siatki i wykonanie obliczeń wymagają
 zarządzanego środowiska Fullmaga i osobnego dowodu wykonania.
