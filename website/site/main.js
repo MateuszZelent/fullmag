@@ -19,31 +19,6 @@ let phase = 0;
 let width = 0;
 let height = 0;
 
-// Illustrative analytic unit-vector fields, not time-integrated solver data.
-// A radial polar angle interpolates between opposite out-of-plane orientations.
-function magnetization(x, y) {
-  const radius = Math.hypot(x, y);
-  const azimuth = Math.atan2(y, x);
-  if (texture === "wave") {
-    const angle = 6.7 * x - phase;
-    const transverse = 0.84 * Math.sin(angle);
-    const vertical = 0.84 * Math.cos(angle);
-    return [Math.sqrt(1 - 0.84 ** 2), transverse, vertical];
-  }
-  if (texture === "vortex") {
-    const vertical = Math.exp(-((radius / 0.18) ** 2));
-    const planar = Math.sqrt(Math.max(0, 1 - vertical * vertical));
-    return [-Math.sin(azimuth) * planar, Math.cos(azimuth) * planar, vertical];
-  }
-  const polar = Math.PI * Math.max(0, 1 - radius / 0.85);
-  const planar = Math.sin(polar);
-  return [
-    Math.cos(azimuth) * planar,
-    Math.sin(azimuth) * planar,
-    Math.cos(polar),
-  ];
-}
-
 const colorStops = [
   [0, [190, 76, 74]],
   [0.35, [231, 175, 156]],
@@ -111,8 +86,8 @@ function render() {
     path([project(coordinate, -1.22, -0.16), project(coordinate, 1.22, -0.16)]);
     ctx.stroke();
   }
-  const top = ring(1.07, -0.02);
-  const bottom = ring(1.07, -0.11);
+  const top = ring(FullMagFieldModel.diskRadius, -0.02);
+  const bottom = ring(FullMagFieldModel.diskRadius, -0.11);
   path([...top.slice(0, 96), ...bottom.slice(0, 96).reverse()]);
   ctx.closePath();
   const edge = ctx.createLinearGradient(
@@ -149,6 +124,16 @@ function render() {
     ctx.lineWidth = 0.6;
     ctx.stroke();
   }
+  if (texture !== "wave") {
+    // Guide lies on the stationary sample, at the core's analytic orbit radius.
+    ctx.save();
+    path(ring(FullMagFieldModel.orbitRadius, 0.015));
+    ctx.strokeStyle = "#e4edf1b0";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 4]);
+    ctx.stroke();
+    ctx.restore();
+  }
   // Draw arrows in projected depth order so nearer spins occlude distant ones.
   const spins = [];
   for (let row = -11; row <= 11; row++) {
@@ -156,7 +141,12 @@ function render() {
       const x = column * 0.09;
       const y = row * 0.09;
       if (Math.hypot(x, y) > 1.025) continue;
-      const [mx, my, mz] = magnetization(x, y);
+      const [mx, my, mz] = FullMagFieldModel.magnetization(
+        texture,
+        x,
+        y,
+        phase,
+      );
       // Center the glyph on its lattice point; length and color show the vector.
       const start = project(x - mx * 0.045, y - my * 0.045, 0.12 - mz * 0.045);
       const end = project(x + mx * 0.085, y + my * 0.085, 0.12 + mz * 0.085);
@@ -241,10 +231,7 @@ function tick(time) {
   }
   const elapsed = previousTime === null ? 0 : Math.min(40, time - previousTime);
   previousTime = time;
-  if (!dragging) {
-    if (texture === "wave") phase += elapsed * 0.0025;
-    else rotation += elapsed * 0.00012;
-  }
+  phase = FullMagFieldModel.advancePhase(texture, phase, elapsed);
   render();
   frame = requestAnimationFrame(tick);
 }
@@ -324,6 +311,8 @@ if (ctx) {
         );
       document.querySelector("#field-title").textContent =
         textureLabels[texture];
+      document.querySelector("#field-mode").textContent =
+        texture === "wave" ? "Traveling wave" : "Gyrotropic mode";
       render();
     });
   });
