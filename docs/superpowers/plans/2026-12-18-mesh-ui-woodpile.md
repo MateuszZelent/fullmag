@@ -81,6 +81,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `a3457c1ad54fd5c9eb14c0d737b196f7161517ba` — próba `8bb2c10d52e54f208f7cd907ec97b953` przeszła 212 testów z Gmsh. Wspólna siatka OCC miała 32 osobne dodatnie markery magnetyczne i powietrze. Grupy 32 brył i granicy zewnętrznej obsłużono 12 zapytaniami odległości dla 528 par.
 
+- `ce24e4e99e383579c6e6479cc0e964715511520e` — odtworzenie edytowanej geometrii bezpośrednio ze sceny. Przed poprawką projekt kończył zapis błędem `Unsupported geometry kind 'Woodpile'`. Po poprawce przeszło 8 testów API Pythona. W skrypcie po zmianie okresu na 94 nm zachowano `object_id`, cele 2 nm i 1,5 nm, wykluczenia i nadpisania obu reguł. Próba Rust `8fcfdd1b85c94d9f9eda89017a8a12f7` potwierdziła dwa pełne zapisy i ponowne otwarcia `.fms` w niezależnych instancjach aplikacji.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

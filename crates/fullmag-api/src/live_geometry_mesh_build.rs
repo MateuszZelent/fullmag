@@ -2059,7 +2059,7 @@ mod tests {
         let scene: SceneDocument = serde_json::from_value(json!({
             "version":"scene.v2",
             "objects":[{
-                "id":"disk", "name":"Disk", "role":"magnet",
+                "id":"disk", "name":"Disk", "role":"magnet", "material_ref":"",
                 "geometry":{"geometry_kind":"Cylinder", "geometry_params":{
                     "radius":disk_radius,"height":1e-8,"axis":[0.0,0.0,1.0]
                 }},
@@ -2292,6 +2292,7 @@ mod tests {
             }],
             "magnetization_assets": [{
                 "id": "mag:uniform",
+                "name": "Uniform",
                 "kind": "preset_texture",
                 "preset_version": 2,
                 "preset_kind": "uniform",

@@ -753,7 +753,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertFalse(any("@latest" in arg for arg in doctor))
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
-        self.assertTrue(any('mesh_realized_size_fields' in cmd for cmd in rust))
+        api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
+        self.assertEqual(api[1:5], ('-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE'))
         python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
         self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
         for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py', 'test_stl_inspection.py'):

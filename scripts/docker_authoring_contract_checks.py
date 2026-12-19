@@ -201,7 +201,10 @@ def _woodpile_commands():
             (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
             (*cargo, 'fullmag-script-cst', '--test', 'surgical_patch_and_corpus', '--', '--test-threads=1', 'local_rule'),
             (*cargo, 'fullmag-script-cst', '--test', 'analyze_and_classify', '--', '--test-threads=1', 'woodpile'),
-            (*cargo, 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
+            # The API unit tests own a private runner queue and temporary SessionStore.
+            # Do not let them discover the live service's socket or session profile.
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
              'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
              'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
