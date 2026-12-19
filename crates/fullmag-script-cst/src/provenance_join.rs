@@ -768,10 +768,7 @@ pub(crate) fn extract_static_bindings_from_sites(
                     continue;
                 };
                 // Multiple named rules on the same body must remain independently editable.
-                let rule_prefix = (site.leaf_name == "local_rule")
-                    .then(|| extract_call_string_kwarg(site.node, source, &["id"]))
-                    .flatten()
-                    .map(|id| format!("local_rule.{id}"));
+                let rule_prefix = local_rule_prefix(site, source);
                 let prefix = cmd_spec
                     .map(|c| {
                         if !c.domain.is_empty() {
@@ -991,6 +988,14 @@ pub(crate) fn is_stage_creation_call(site: &CstSite<'_>) -> bool {
                 | "add_stage"
                 | "add_load_state"
         )
+}
+
+/// Use the same rule key for direct cursor edits and runtime provenance joins.
+pub(crate) fn local_rule_prefix(site: &CstSite<'_>, source: &str) -> Option<String> {
+    if site.leaf_name != "local_rule" {
+        return None;
+    }
+    extract_call_string_kwarg(site.node, source, &["id"]).map(|id| format!("local_rule.{id}"))
 }
 
 /// Canonical exports use `study.objects.mesh.by_id("…").local_rule(…)`.

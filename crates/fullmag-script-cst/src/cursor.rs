@@ -10,7 +10,7 @@ use crate::option_a::{
 };
 use crate::provenance_join::{
     extract_call_string_kwarg, is_known_dsl_attribute, is_probable_dsl_call,
-    is_stage_creation_call, CstSite, CstSiteKind,
+    is_stage_creation_call, local_rule_owner, local_rule_prefix, CstSite, CstSiteKind,
 };
 use crate::schema::DslSchema;
 use crate::{
@@ -97,7 +97,8 @@ pub(crate) fn build_commands_and_static_bindings(
             .handle_var
             .as_deref()
             .and_then(|v| symbols.resolve_handle_entity(v, site.span.start))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| local_rule_owner(site.node, source));
 
         match site.kind {
             CstSiteKind::AttrAssignment => {
@@ -195,6 +196,7 @@ pub(crate) fn build_commands_and_static_bindings(
                     summarize_call_editability(&args, site.scope, site.has_kwargs_splat);
 
                 if let Some(scope_str) = scope_str_opt {
+                    let rule_prefix = local_rule_prefix(site, source);
                     let prefix = cmd_spec
                         .map(|c| {
                             if !c.domain.is_empty() {
@@ -218,14 +220,18 @@ pub(crate) fn build_commands_and_static_bindings(
                                 runtime_trace_index: None,
                             });
                         } else if let Some(kw) = arg.name.as_deref() {
-                            let field_path = cmd_spec
-                                .and_then(|c| {
-                                    c.params
-                                        .iter()
-                                        .find(|p| p.name == kw)
-                                        .and_then(|p| p.scene_field.clone())
-                                })
-                                .unwrap_or_else(|| format!("{prefix}.{kw}"));
+                            let field_path = if let Some(rule) = &rule_prefix {
+                                format!("{rule}.{kw}")
+                            } else {
+                                cmd_spec
+                                    .and_then(|c| {
+                                        c.params
+                                            .iter()
+                                            .find(|p| p.name == kw)
+                                            .and_then(|p| p.scene_field.clone())
+                                    })
+                                    .unwrap_or_else(|| format!("{prefix}.{kw}"))
+                            };
                             bindings.push(ScriptEntityBinding {
                                 scope: scope_str.clone(),
                                 entity_id: entity_id.clone(),

@@ -75,6 +75,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `debbead382f9005395170786366d4d4cb8c7107c` — w próbie `6eb2bfe7aeee42aca0f9ceff52e53dbb` zaliczono 2 testy IR, 2 planera i 6 edycji geometrii, w tym przesunięcie 15 nm i odmowę dla 20 nm. Dwa testy modyfikacji skryptów wykryły brak wiązań `local_rule.<id>.hmax` w analizie statycznej. Zapis kanoniczny z `by_id` utracił też właściciela.
 
+- `57fc1fbe56d38356dbc65033cb9cca1bc8d4910a` — procedury Compact oraz HXT, 28 testów pomiarów i 59 testów kontrolera. Kontrola `85165ab9fe584450b526ca3b9c855eb9` objęła 668 testów w 25 plikach, w tym 2 testy odpowiedzialności za odświeżanie sceny, TypeScript i ESLint. React Doctor przeskanował 84 pliki i zgłosił 19 ostrzeżeń o złożoności, 6 o kluczach wierszy, 1 o ręcznym przerwaniu skanu i 1 o przeszukiwaniu krótkiej listy kluczy starszego pola Box. Przerwanie zeruje stan bieżącego skanu, a `finally` sprawdza jego tożsamość. Lista kluczy ma stały rozmiar, niezależny od liczby skrzyżowań.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
