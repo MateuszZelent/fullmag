@@ -540,3 +540,8 @@ próbek. Nie potwierdzono odtworzenia widma publikacji.
 | `tests/fem_woodpile_validation/r3.py` | `response_evidence` | kontrola punktu RF i odczyt zespolonego pola kartezjańskiego |
 | `tests/fem_woodpile_validation/convergence.py` | `integrate_p1` | całkowanie energii i momentu na siatce solvera |
 | `tests/fem_woodpile_validation/convergence.py` | `run_native` | wiązanie generacji z planem i pomiar statyczny |
+| `examples/fem_woodpile_ni_28.py` | `stack` | układ podwarstw powłoki i wnęki według MPH |
+| `tests/fem_woodpile_validation/source_sections.py` | `mph_mesh` | odczyt jednostki i powierzchni z archiwum MPH |
+| `tests/fem_woodpile_validation/compare_ni_28.py` | `compare` | porównanie granic parametrycznych z węzłami MPH |
+| `tests/fem_woodpile_validation/verify_ni_edges.py` | `intersections` | kontrola krzywych przecięć obu powłok eliptycznych |
+| `tests/fem_woodpile_validation/verify_ni_edges.py` | `loops` | porównanie długości odcinków na dziewięciu zamkniętych konturach |

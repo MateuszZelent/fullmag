@@ -227,8 +227,25 @@ interpoluje pików ani nie potwierdza, że pole wygenerowane w modelu
 odpowiada polu z pracy. Sprawdź położenia maksimum i mapy przestrzenne,
 a także zmianę przy zagęszczeniu skanu pola i siatki.
 
-W pracy opisano siedem warstw w kierunku poziomym. Rekonstrukcja R2 ma
-trzy pręty w każdej podwarstwie, co przy przesunięciu o połowę okresu daje
-sześć różnych rzędów w obu orientacjach. Potwierdzenie rozkładu oraz znaczenia
-powierzchni w danych źródłowych pozostaje otwarte. R1–R3 dla tej rekonstrukcji
-nie dowodzą reprodukcji publikacji.
+Próby R1–R3 powyżej dotyczą regularnej rekonstrukcji. R2 ma 24 pręty
+i sześć różnych rzędów w obu orientacjach. Nie należy jej używać do oceny
+zgodności z geometrią opublikowaną przez autorów.
+
+## Powłoka z modelu MPH o 28 prętach
+
+[Przykład w Pythonie](../../examples/fem_woodpile_ni_28.py) odtwarza układ
+4, 4, 3, 3 powtórzony dwukrotnie i siedem pozycji poprzecznych w obu
+orientacjach. Parametry dotyczą [modelu MPH autorów](https://zenodo.org/records/18552513).
+Plik STL z tego samego zestawu ma inne zakończenia prętów.
+Skrypt `compare_ni_28.py` uruchom w katalogu z oryginalnym plikiem
+`woodpile_14GHz_FULL_ROT.mph` i z `packages/fullmag-py/src` na `PYTHONPATH`.
+Porównuje węzły obu powierzchni z parametrami sceny załadowanej z przykładu.
+
+Dla wariantu A ustaw `refine_joint = False`, dla B ustaw `True`.
+Zachowaj tę samą geometrię, tło i parametry generatora. Zapisz katalog CAD
+w `Ni-28.fmce`, topologie z obu przebudów w `Ni-A.fmmt` i `Ni-B.fmmt`
+oraz odpowiednie dane JSON zgodnie z opisem w `verify_ni_edges.py`.
+Uruchom ten skrypt w katalogu z pomiarami, z włączonymi asercjami.
+Porównuje zamknięte przecięcie w środku i osiem przecięć kontrolnych.
+[Raport](../../docs/validation/2026-12-19-woodpile-mesh-qualification.md) rozdziela wyniki pomiaru geometrii,
+siatkowania i obliczeń.

@@ -121,6 +121,13 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `8de862014d2fadb8c0a070318cfe87d75b89b976` — ścieżki i typy OpenAPI z generatora grupy. Wszystkie trzy SHA-256 zgodne z potwierdzeniem `d37e662d3feace0af64764e6a73627f0352261f77ec15425c87aedd72721cedb`. TypeScript przeszedł w próbie `91d8470f861e4b71a207cb6b38110612`. W tej samej próbie zaobserwowano czerwoną regresję ponawiania Apply, błąd ESLint i dwa zgłoszenia sprzątania subskrypcji.
 
+- `35b413e2e30ec6c429682f19dddef108e7510e86` — przykład Ni, porównanie 49 017 węzłów z MPH oraz dwóch siatek Gmsh. Na wybranym przecięciu 28 → 176 odcinków, na kontrolnych po 28.
+- `2ca7afd2bc62a164ffd9ef03b22992d09b3e62cd` — scalenie bazy `af5ba41d92ad175eff8a240ff74c52f9fa7d2163`. Regeneracja schematu DSL, 45 testów zakończonych bez błędu, w tym 8 pominiętych lokalnie.
+- `3ebf087090d9371c594a9b85c7bfcd2b86896008` — wybór w widoku, trzykrotny Build i ponawianie zapisu tylko w przypiętej sesji. Próba Chromium `51f1a17c17094c2e91808cd52332cb0a` poprzedza poprawkę ponowienia. Kontrola architektury oraz 59 i 78 testów narzędzi przeszły.
+- `55ed92d95171dc04335f5fd58e3b723cf18ffcbe` — odczyt nazwanych elementów CSG i pustego pola wektora presetu w pliku FMS. Regresje na podstawie odmowy otwarcia modelu Ni.
+- `64085260a19fbf8a6a918a81b740f86b988fb067` — ponowna kwalifikacja przy przeterminowanym pomiarze przed zużyciem pozwolenia. Odtworzenie na 28 prętach, kontrola anulowania, tożsamości i jednokrotnego startu.
+- `2cae4796b078342a602baaac0d2e708837f108b2` — po udanym Make i odmowie dopuszczenia Linux odtworzono przekroczenie czasu zapisu stanu usług. Podgląd potwierdził 13 zapisów historii. Z 120 testów 74 wykonano na tmpfs i 46 na ext4. Na obciążonym ext4 jeden test blokad przekroczył 4 s. CI poprzedniego commita zakończyło 36 zadań sukcesem, 14 pominięto.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

@@ -508,6 +508,36 @@
       "responsibility": "całkowanie energii i momentu na siatce solvera"
     },
     {
+      "id": "stack",
+      "path": "examples/fem_woodpile_ni_28.py",
+      "symbol": "stack",
+      "responsibility": "układ podwarstw powłoki i wnęki według MPH"
+    },
+    {
+      "id": "mph_mesh",
+      "path": "tests/fem_woodpile_validation/source_sections.py",
+      "symbol": "mph_mesh",
+      "responsibility": "odczyt jednostki i powierzchni z archiwum MPH"
+    },
+    {
+      "id": "compare",
+      "path": "tests/fem_woodpile_validation/compare_ni_28.py",
+      "symbol": "compare",
+      "responsibility": "porównanie granic parametrycznych z węzłami MPH"
+    },
+    {
+      "id": "intersections",
+      "path": "tests/fem_woodpile_validation/verify_ni_edges.py",
+      "symbol": "intersections",
+      "responsibility": "kontrola krzywych przecięć obu powłok eliptycznych"
+    },
+    {
+      "id": "loops",
+      "path": "tests/fem_woodpile_validation/verify_ni_edges.py",
+      "symbol": "loops",
+      "responsibility": "porównanie długości odcinków na dziewięciu zamkniętych konturach"
+    },
+    {
       "id": "run_native",
       "path": "tests/fem_woodpile_validation/convergence.py",
       "symbol": "run_native",
