@@ -29,8 +29,10 @@ SHA = r"[0-9a-f]{64}"
 FAILURE = re.compile(
     r"runtime service ownership was not confirmed: runtime CLI failed: \[fullmag\] version: "
     r"[A-Za-z0-9._+\-]{1,128} \| build: [0-9TZ:.\-]{16,40} \| commit: (?P<commit>[0-9a-f]{40})"
-    r" \| clean \| source snapshot: (?P<snapshot>" + SHA + r")\nError: native service exited during "
-    r"startup \(exit status: 1\); inspect launcher logs (?P<launcher>" + UUID + r")"
+    r" \| clean \| source snapshot: (?P<snapshot>" + SHA + r")\nError: native service (?:exited during "
+    r"startup \(exit status: 1\); inspect launcher logs (?P<launcher>" + UUID + r")|"
+    r"PID (?P<pid>[1-9][0-9]{0,9}) startup unknown; retained without kill or restart"
+    r"\n\nCaused by:\n    native service discovery timed out; outcome unknown, restart refused)"
 )
 STORE_DIRS = {"runtime-services", "temp", "runs", "scheduler_pools", "live_command_journals",
               "objects", "recovery", "manifests", "objects/sha256", "objects/pins"}
@@ -121,8 +123,27 @@ def process_contract(process, *, stopped=False):
                 and process["shutdown_error"] == SHUTDOWN, "unexpected shutdown observation")
     match = FAILURE.fullmatch(process["error"]) if isinstance(process["error"], str) else None
     require(match is not None, "native CLI error does not identify a clean build and failed launcher")
-    return {"build_commit": match["commit"], "source_snapshot_sha256": match["snapshot"], "launcher_id": match["launcher"],
+    pins = {"build_commit": match["commit"], "source_snapshot_sha256": match["snapshot"],
             "api_pid": process["api_pid"], "api_instance_id": process["api_instance_id"]}
+    if match["pid"] is not None:
+        pins["discovery_pid"] = int(match["pid"])
+    else:
+        pins["launcher_id"] = match["launcher"]
+    return pins
+
+
+def _failed_launch_id(identity, launcher, owner):
+    # Discovery may expire while the service is shutting down after its own
+    # failed startup. The CLI then retains Spawned. Require the exact PID in
+    # all three records, plus the same failed owner and phase log as usual.
+    discovery = "discovery_pid" in identity
+    launch_id = launcher.get("launch_id") if discovery else identity["launcher_id"]
+    require(isinstance(launch_id, str) and re.fullmatch(UUID, launch_id)
+            and (not discovery or identity["discovery_pid"] == owner["pid"])
+            and launcher == {"schema_version": "runtime_service_launch.v1", "launch_id": launch_id,
+                             "state": "spawned" if discovery else "failed", "pid": owner["pid"]},
+            "historical launch is not this failed owner")
+    return launch_id
 
 
 def _validate_launcher(raw, timeout):
@@ -136,7 +157,9 @@ def _validate_launcher(raw, timeout):
         record = json_object(line)
         if record.get("component") != "runtime_service":
             # The native initial sample emits its own structured telemetry in this stream.
-            require(not fresh_sample and phases and phases[-1].get("phase") == "initial_sample"
+            # The service repeats sampling when publication took longer than
+            # the freshness window. Every such record must attest a fresh sample.
+            require(phases and phases[-1].get("phase") == "initial_sample"
                     and phases[-1].get("status") == "start" and record.get("event") == "compute_node_sample_timing"
                     and record.get("outcome") == "fresh"
                     and not ({"phase", "status"} & set(record)),
@@ -378,9 +401,8 @@ def _guest(mode, image):
                 and fence.get("api_pid") == identity["api_pid"],
                 "API failure fence does not match the process and startup error")
         launcher, launch_hash = _record(services / "LAUNCH.json")
-        launch_id = identity["launcher_id"]
-        require(launcher == {"schema_version": "runtime_service_launch.v1", "launch_id": launch_id,
-                             "state": "failed", "pid": owner["pid"]}, "historical launch is not this failed owner")
+        launch_id = _failed_launch_id(identity, launcher, owner)
+        identity["launcher_id"] = launch_id
         owner_dir = owner["owner_token"]
         _names(services, {"LAUNCH.json", "LAUNCH.lock", "OWNER.json", "OWNER.lock",
                           "STARTUP-GATE.lock", owner_dir, "launchers"})
