@@ -325,9 +325,19 @@ def _capsule_occ(occ: Any, spec: WoodpileSpec, scale: float, *, inner: bool) -> 
     # avoids a Boolean on coincident planar end faces at a nearly flat pole.
     a = spec.straight_half_length * scale
     if inner:
-        profile = [normal_profile(spec, (j - 32) * math.pi / 64, inner=True) for j in range(65)]
-        bottom = occ.addPoint(-a, 0.0, profile[0][1] * scale)
-        top = occ.addPoint(-a, 0.0, profile[-1][1] * scale)
+        import numpy as np
+        from scipy.interpolate import make_interp_spline
+
+        angles = np.linspace(-math.pi / 2, math.pi / 2, 65)
+        profile = np.array([normal_profile(spec, angle, inner=True) for angle in angles])
+        # Specify derivatives in metres per radian. Raw direction vectors
+        # on OCC's chord-length interpolant can fold back near a tight pole.
+        slope = spec.radius - spec.shell_thickness * spec.half_height / spec.radius
+        spline = make_interp_spline(angles, profile, k=3,
+                                    bc_type=([(1, [slope, 0.])], [(1, [-slope, 0.])]))
+        knots, multiplicities = np.unique(spline.t, return_counts=True)
+        bottom = occ.addPoint(-a, 0.0, profile[0, 1] * scale)
+        top = occ.addPoint(-a, 0.0, profile[-1, 1] * scale)
 
     def arc(sign: int) -> int:
         if not inner:
@@ -340,11 +350,12 @@ def _capsule_occ(occ: Any, spec: WoodpileSpec, scale: float, *, inner: bool) -> 
                                   angle1=start, angle2=start + math.pi,
                                   zAxis=[1., 0., 0.], xAxis=axis)
         points = [bottom] + [
-            occ.addPoint(-a, sign * rho * scale, z * scale) for rho, z in profile[1:-1]
+            occ.addPoint(-a, sign * rho * scale, z * scale) for rho, z in spline.c[1:-1]
         ] + [top]
         if sign < 0:
             points.reverse()
-        return occ.addSpline(points, tangents=[0., float(sign), 0., 0., -float(sign), 0.])
+        return occ.addBSpline(points, degree=3, knots=knots.tolist(),
+                              multiplicities=multiplicities.tolist())
 
     front, back = arc(1), arc(-1)
     faces = []

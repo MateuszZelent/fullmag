@@ -3231,7 +3231,9 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     _validate_per_object_recipe_operations(per_object_recipes)
     frozen_payload = _validate_domain_mesh_workflow(mesh_workflow)
     from ._gmsh_occ import _requires_rod_provenance
+    from fullmag.model.geometry import contains_woodpile
 
+    needs_woodpile_occ = any(contains_woodpile(g) for g in geometries)
     rod_provenance = {g.geometry_name for g in geometries if _requires_rod_provenance(g)}
     if rod_provenance and len({g.geometry_name for g in geometries}) != len(geometries):
         raise ValueError("woodpile rod ownership requires distinct geometry names")
@@ -3646,7 +3648,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     ):
         single_geometry_occ_direct = (
             len(geometries) == 1 and _imported_source(geometries[0]) is None
-            and not conformal_object_regions and not rod_provenance
+            and not conformal_object_regions and not needs_woodpile_occ
         )
 
     bounds_by_name: dict[str, tuple] = {}
@@ -3657,8 +3659,8 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         from ._gmsh_occ import is_occ_compatible
 
         conformal_occ_direct = is_occ_compatible(geometries)
-        if rod_provenance and not conformal_occ_direct:
-            raise ValueError("woodpile rod ownership requires conformal OCC for all geometries")
+        if needs_woodpile_occ and not conformal_occ_direct:
+            raise ValueError("parametric woodpile requires conformal OCC for all geometries")
         if conformal_object_regions and not conformal_occ_direct:
             raise ValueError(
                 "automatic conformal object-region meshing requires OCC-compatible "
@@ -4487,7 +4489,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                 except Exception as primary_exc:
                     if isinstance(primary_exc, StlTopologyError):
                         raise
-                    if conformal_object_regions or rod_provenance:
+                    if conformal_object_regions or needs_woodpile_occ:
                         raise
                     initial_primary_error = primary_exc
                     component_fallback_error: Exception | None = None

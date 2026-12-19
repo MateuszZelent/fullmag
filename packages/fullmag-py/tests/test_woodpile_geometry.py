@@ -130,8 +130,10 @@ class WoodpileGeometryTests(unittest.TestCase):
                 self.points.append(np.asarray(xyz))
                 return len(self.points) - 1
 
-            def addSpline(self, tags, *, tangents):
-                self.arcs.append((np.asarray(self.points)[tags], np.reshape(tangents, (2, 3))))
+            def addBSpline(self, tags, *, degree, knots, multiplicities):
+                from scipy.interpolate import BSpline
+                self.arcs.append(BSpline(np.repeat(knots, multiplicities),
+                                         np.asarray(self.points)[tags], degree))
                 return len(self.arcs)
 
             def extrude(self, *args):
@@ -141,9 +143,15 @@ class WoodpileGeometryTests(unittest.TestCase):
         with self.assertRaises(StopIteration):
             _capsule_occ(capture, _nickel(), 1e6, inner=True)
         self.assertEqual(len(capture.arcs), 2)
-        for points, tangents in capture.arcs:
+        for sign, curve in zip((1, -1), capture.arcs, strict=True):
+            theta = np.linspace(-math.pi / 2, math.pi / 2, 1025)
+            points = curve(theta)
+            tangents = curve(theta[[0, -1]], 1)
+            np.testing.assert_allclose(tangents[:, 2], 0., atol=1e-12)
             self.assertGreater((points[1] - points[0]) @ tangents[0], 0)
             self.assertGreater((points[-1] - points[-2]) @ tangents[1], 0)
+            ideal = np.array([normal_profile(_nickel(), t, inner=True) for t in theta])
+            np.testing.assert_allclose(points[:, 1:], sign * 1e6 * ideal, rtol=0., atol=1e-6)
 
     def test_viewport_surface_is_closed_and_scaled_to_si(self):
         try:
@@ -404,6 +412,24 @@ class WoodpileOwnershipTests(unittest.TestCase):
                         study_universe=universe, mesh_workflow={"single_geometry_occ_direct": direct})
                 occ.assert_called_once()
 
+    def test_hollow_woodpile_requires_occ_instead_of_reconstructing_the_preview(self):
+        from unittest.mock import patch
+        import fullmag as fm
+        from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+        from fullmag.model.discretization import FEM
+
+        universe = dict(mode="manual", size=[6e-6, 6e-6, 5e-6], airbox_hmax=300e-9)
+        for direct in (True, False):
+            with patch("fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ",
+                       side_effect=ValueError("overlapping facets")) as occ, patch(
+                    "fullmag.meshing.asset_pipeline._import_trimesh",
+                    side_effect=AssertionError("hollow CAD reached STL")):
+                with self.assertRaisesRegex(ValueError, "overlapping facets"):
+                    realize_fem_domain_mesh_asset_from_components_with_report(
+                        [fm.Woodpile(**_nickel().to_dict())], FEM(order=1, maximum_element_size=30e-9),
+                        study_universe=universe, mesh_workflow={"single_geometry_occ_direct": direct})
+                occ.assert_called_once()
+
     def test_partition_report_tracks_all_magnetic_cells_after_airbox(self):
         try:
             import gmsh  # noqa: F401
@@ -457,6 +483,29 @@ class WoodpileOccTests(unittest.TestCase):
         boundary = self.gmsh.model.getBoundary(tags, oriented=False)
         self.assertEqual(set(boundary), set(self.gmsh.model.getEntities(2)))
         self.assertEqual(len(boundary), 4)
+
+    def test_occ_inner_meridians_are_monotone_up_to_both_poles(self):
+        from fullmag.meshing._woodpile import _capsule_occ
+        spec = _nickel()
+        gmsh = self.gmsh
+        _capsule_occ(gmsh.model.occ, spec, 1e6, inner=True)
+        gmsh.model.occ.synchronize()
+        count = 0
+        for dim, tag in gmsh.model.getEntities(1):
+            lo, hi = gmsh.model.getParametrizationBounds(dim, tag)
+            params = np.linspace(float(lo[0]), float(hi[0]), 1025)
+            xyz = np.asarray(gmsh.model.getValue(dim, tag, params)).reshape(-1, 3)
+            if np.ptp(xyz[:, 2]) < .5:
+                continue
+            count += 1
+            if xyz[0, 2] > xyz[-1, 2]:
+                xyz = xyz[::-1]
+            self.assertTrue(np.all(np.diff(xyz[:, 2]) > 0), (tag, xyz[:4]))
+            radius = np.abs(xyz[:, 1])
+            half = np.argmax(radius)
+            self.assertTrue(np.all(np.diff(radius[:half + 1]) >= -1e-10))
+            self.assertTrue(np.all(np.diff(radius[half:]) <= 1e-10))
+        self.assertEqual(count, 4)
 
     def test_connected_shell_has_no_internal_membrane(self):
         spec = _nickel()

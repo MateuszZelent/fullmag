@@ -317,11 +317,20 @@ oddzielnego testu ścieżki integracyjnej.
 | FDM | GPU | Ten generator zgodnych domen nie wprowadza lokalnego AMR ani wyboru urządzenia. |
 
 OCC operuje w skali przekazanej przez generator domeny. Zewnętrzny południk
-jest łukiem elipsy. Wewnętrzny południk interpolujemy z próbek odsunięcia
-po normalnej, niezależnie od docelowej długości krawędzi. Dwa płaty boczne
+jest łukiem elipsy. Wewnętrzny południk interpolujemy z 65 próbek odsunięcia
+po normalnej w równych odstępach kąta $\theta$, niezależnie od docelowej
+długości krawędzi. Na dodatnim południku końcowe pochodne promienia
+po kącie wynoszą odpowiednio $r-t b/r$ i $-(r-t b/r)$, gdzie $r$ i $b$ są
+poziomą i pionową półosią, a $t$ grubością ścianki. Pochodne wysokości są
+zerowe. Przekazujemy do OCC bieguny i węzły kubicznej krzywej B-sklejanej.
+Sprawdzamy monotoniczność wysokości oraz obu ćwiartek promienia na
+krzywych utworzonych w OCC. Dwa płaty boczne
 powstają z wyciągnięcia łuków, a zakończenia z obrotu południka o pół obrotu.
 Zszywamy cztery powierzchnie w zamknięty brzeg jednej bryły przed operacjami
 na prętach. Weryfikacja obejmuje oddzielnie profil i dyskretyzację.
+Wspólna domena z parametrycznym woodpile wymaga OCC. Po błędzie CAD
+lub triangulacji zatrzymujemy budowę z pierwotną przyczyną. Rekonstrukcja
+z STL mogłaby zmienić obie granice powłoki i liczbę wnęk.
 Siatka podglądu nie kwalifikuje objętości w solverze. Backend `auto` dla woodpile wymaga FEM. Jawnie wybrane FDM i hybrid są
 odrzucane. Geometria nie zmienia operatorów MFEM, wyboru urządzenia
 ani zasad odmowy dla wymuszonego GPU.
@@ -369,8 +378,11 @@ oraz użycie ścieżek CSG lub zamrożonej siatki bez zachowania mapy prętów.
 kontrolę źródła R0, wycinek R1, stos R2 i odpowiedź R3. Przyjmujemy dla
 R0 wstępne odchylenie obwiedni do 2% i odchylenie osi zakończeń do 5%
 odstępu warstw. Progi służą do wykrycia błędu skali i orientacji. W R1–R2
-na odsłoniętej ściance wymagamy grubości 30 ± 3 nm. To próg regresji
-geometrycznej, równy jednej dziesiątej grubości. Wyniki węzłów i pomiary
+na odsłoniętej ściance wymagamy grubości 30 ± 3 nm. W pierwszej próbie R1
+trójkąty nakładały się przy biegunie. Zwiększenie liczby odcinków na
+pełen obrót do 20 nie rozwiązało problemu podczas próby diagnostycznej.
+Skorygowaliśmy interpolację krzywej. Pomiar powtórzono z pierwotnymi
+ustawieniami i tolerancjami. Wyniki węzłów i pomiary
 wklęsłości zapisujemy niezależnie od grubości swobodnych ścianek.
 Dla każdego skrzyżowania powłoki z połączonymi wnętrzami wyznaczamy
 promień wewnętrzny w połowie odległości osi przez odwrócenie monotonicznej
