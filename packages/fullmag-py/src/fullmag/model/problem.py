@@ -4413,11 +4413,19 @@ class Problem:
             from ..meshing._cad_entities import requires_cad
 
             if requires_cad(geometry_mesh_workflow):
+                # Scene material references are shared across objects. The DSL
+                # also creates per-magnet material names for solver parameters.
+                from ..runtime.material_assets import canonical_material_assets
+
                 object_ids = self._geometry_object_ids()
+                assets = runtime_metadata.get("material_assets")
+                assignments = canonical_material_assets(assets)["assignments"] if assets is not None else {}
                 geometry_mesh_workflow = {
                     **geometry_mesh_workflow,
                     "geometry_material_ids": {
-                        object_ids.get(m.geometry.geometry_name, m.geometry.geometry_name): m.material.name
+                        object_ids[m.geometry.geometry_name]: assignments.get(
+                            object_ids[m.geometry.geometry_name], m.material.name
+                        )
                         for m in self.magnets
                     },
                 }

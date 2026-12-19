@@ -738,8 +738,11 @@ def _render_mesh_size_fields(target_var: str, mesh_config: dict[str, object]) ->
         if any(not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key)
                for key in params):
             raise ValueError("Invalid size field keyword")
+        # A local rule is serialized again into ProblemIR and the .fms
+        # document. Compact .12g would change angles, thresholds and IDs.
+        literal = format_literal if kind == "LocalRule" else _py_literal
         rendered_params = ", ".join(
-            f"{key}={_py_literal(value)}" for key, value in sorted(params.items())
+            f"{key}={literal(value)}" for key, value in sorted(params.items())
         )
         if kind == "LocalRule":
             lines.append(f"{target_var}.mesh.local_rule({rendered_params})")

@@ -2801,6 +2801,11 @@ pub async fn replace_mesh_object_config(
         ));
     }
     if !cad_rules.is_empty() {
+        if req.expected_revision.is_none() {
+            return Err(ApiError::bad_request(
+                "Active CAD rules require expected_revision from the saved mesh policy.",
+            ));
+        }
         super::cad_entities::inspect(&state, &request_context, &scene, Some(cad_rules)).await?;
     }
 

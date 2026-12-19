@@ -246,6 +246,65 @@ class CadSelections(unittest.TestCase):
             self.assertTrue(kwargs["cad_materials"][stable_id])
             self.assertEqual(descriptor["params"]["Shape"], rule()["target"])
 
+    def test_cad_rule_export_preserves_exact_numbers_and_float_types(self):
+        import ast
+        import json
+        from fullmag.runtime.script_builder.domains.mesh_workflow import _render_mesh_size_fields
+
+        params = rule(angle_deg=35.0, growth=1.2345678901234567)
+        params["transition"] = 1.2345678901234567e-8
+        source, = _render_mesh_size_fields("body", {"size_fields": [{"kind": "LocalRule", "params": params}]})
+        call = ast.parse(source, mode="eval").body
+        restored = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+        self.assertEqual(json.dumps(restored, sort_keys=True), json.dumps(params, sort_keys=True))
+
+    def test_material_identity_survives_auto_compute_and_python_roundtrip(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from test_geometry_mesh_build import GeometryMeshBuildTests
+        from fullmag.meshing.geometry_mesh_build import _sanitize_automatic_scene_document
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+        from fullmag.model import BackendTarget
+
+        request = GeometryMeshBuildTests()._automatic_payload()
+        scene = request["automatic_scene"]
+        original = scene["objects"][0]
+        scene["materials"].append({**deepcopy(scene["materials"][0]), "id": "mat:other"})
+        scene["objects"] = []
+        for index, shift in enumerate((-20e-9, 0., 20e-9)):
+            body = {**deepcopy(original), "id": f"part-{index}" if index else original["id"], "name": f"part_{index}",
+                    "geometry": {"geometry_kind": "Box", "geometry_params": {
+                        "size": [20e-9]*3}}, "transform": {"translation": [shift, 0., 0.]}}
+            if index == 2:
+                body["material_ref"] = "mat:other"
+            scene["objects"].append(body)
+        scene["objects"][0]["object_mesh"] = {"mode": "custom", "size_fields": [
+            {"kind": "LocalRule", "params": rule(mode="material")}]}
+        expected = {o["id"]: o["material_ref"] for o in scene["objects"]}
+        loaded = materialize_loaded_problem(_sanitize_automatic_scene_document(scene),
+                                            lightweight_assets=True, include_authored_stages=False)
+
+        from fullmag.runtime.loader import load_problem_from_script
+        from fullmag.runtime.script_builder import render_scene_document_as_script
+
+        with TemporaryDirectory() as directory:
+            script = Path(directory) / "material-edges.py"
+            script.write_text(render_scene_document_as_script(_sanitize_automatic_scene_document(scene),
+                              include_authored_stages=False), encoding="utf-8")
+            reloaded = load_problem_from_script(script, lightweight_assets=True)
+
+        class Captured(BaseException):
+            pass
+
+        for action in (lambda: build_geometry_only_mesh(request),
+                       lambda: loaded.problem.to_ir(requested_backend=BackendTarget.FEM),
+                       lambda: reloaded.problem.to_ir(requested_backend=BackendTarget.FEM)):
+            with patch("fullmag.model.problem._fem_mesh_cache_dir", return_value=None), patch(
+                "fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ", side_effect=Captured,
+            ) as build, self.assertRaises(Captured):
+                action()
+            self.assertEqual(build.call_args.kwargs["cad_materials"], expected)
+
     def test_scoped_growth_lower_bound_and_conservative_conflict_check(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

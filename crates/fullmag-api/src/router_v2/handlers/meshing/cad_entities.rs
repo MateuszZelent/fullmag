@@ -348,11 +348,13 @@ mod tests {
             assert!(f64::from_le_bytes(coord.try_into().unwrap()).abs() < 1e-7);
         }
         let edge = entities.iter().find(|row| row["level"] == "edge").unwrap();
-        let apply = |revision: u64, id: Value| {
+        let policy_revision = state.current_live_state.read().await.as_ref().unwrap().mesh_revision;
+        let apply = |revision: u64, policy: Option<u64>, id: Value| {
             super::super::mesh::replace_mesh_object_config(
                 State(state.clone()), axum::extract::Path("a".into()),
                 axum::Json(serde_json::from_value(json!({
                     "expected_scene_revision": revision,
+                    "expected_revision": policy,
                     "config":{"mode":"inherit","size_fields":[{"kind":"LocalRule","params":{
                         "id":"edge-a","name":"Edge A","enabled":true,"frame":"object",
                         "hmax":2e-9,"transition":3e-9,"target":{
@@ -364,16 +366,20 @@ mod tests {
                 })).unwrap()),
             )
         };
-        let stale = apply(7, edge["id"].clone()).await.unwrap_err();
+        let absent = apply(8, None, edge["id"].clone()).await.unwrap_err();
+        assert_eq!(absent.status, StatusCode::BAD_REQUEST);
+        let old_policy = apply(8, Some(policy_revision + 1), edge["id"].clone()).await.unwrap_err();
+        assert_eq!(old_policy.status, StatusCode::CONFLICT);
+        let stale = apply(7, Some(policy_revision), edge["id"].clone()).await.unwrap_err();
         assert_eq!(stale.status, StatusCode::CONFLICT);
-        let missing = apply(8, json!("missing")).await.unwrap_err();
+        let missing = apply(8, Some(policy_revision), json!("missing")).await.unwrap_err();
         assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
         let guard = state.current_live_state.read().await;
         let snapshot = guard.as_ref().unwrap();
         assert!(snapshot.fem_mesh.is_none());
         assert_eq!(snapshot.scene_document.as_ref().unwrap(), &box_scene());
         drop(guard);
-        let committed = apply(8, edge["id"].clone()).await.unwrap().0;
+        let committed = apply(8, Some(policy_revision), edge["id"].clone()).await.unwrap().0;
         let config = committed.config.unwrap();
         assert_eq!(config["size_fields"][0]["params"]["target"]["include"][0], edge["id"]);
         check_live_revision(&state, 8).await.unwrap_err();

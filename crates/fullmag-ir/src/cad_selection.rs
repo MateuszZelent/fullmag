@@ -21,6 +21,12 @@ struct CadSelection {
 
 /// Shared by SceneDocument authoring and the Python-authored ProblemIR workflow.
 pub fn validate_cad_local_rule(params: &Value) -> Result<(), String> {
+    if params.as_object().is_none_or(|map| map.keys().any(|key| !matches!(
+        key.as_str(), "id" | "name" | "enabled" | "frame" | "hmax" | "transition" | "target"
+            | "exclude" | "overrides" | "origin" | "field_origin"
+    ))) {
+        return Err("unknown CAD local mesh rule parameter".into());
+    }
     let target: CadSelection = serde_json::from_value(params["target"].clone())
         .map_err(|error| format!("invalid CAD target: {error}"))?;
     if target.kind != "cad"
@@ -138,6 +144,13 @@ mod tests {
         params["enabled"] = json!(false);
         validate_cad_local_rule(&params).unwrap();
         params["enabled"] = json!(true);
+        assert!(validate_cad_local_rule(&params).is_err());
+    }
+
+    #[test]
+    fn cad_entities_reject_unstable_tags_in_the_rule_envelope() {
+        let mut params = rule();
+        params["gmsh_tag"] = json!(4);
         assert!(validate_cad_local_rule(&params).is_err());
     }
 

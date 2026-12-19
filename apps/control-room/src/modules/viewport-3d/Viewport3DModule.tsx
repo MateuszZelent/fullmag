@@ -2004,7 +2004,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
       data-antenna-field-sample-count={antennaFieldOverlay?.count}
       onPointerDown={(event) => { if (event.currentTarget.contains(event.target as Node)) kernel.layout.setFocusedSlot(slotId); }}
     >
-      {cadTool && <CadMeshToolbar tool={cadTool} colors={colors} />}
+      {cadTool && colors && <CadMeshToolbar tool={cadTool} colors={colors} />}
       {!cadTool && localMeshTool && (
         <LocalMeshToolbar tool={localMeshTool}>
           <LocalGradientSuggestion
