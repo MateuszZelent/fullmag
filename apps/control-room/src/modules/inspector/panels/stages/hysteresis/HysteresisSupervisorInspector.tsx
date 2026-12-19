@@ -651,8 +651,8 @@ function HysteresisSupervisorInspectorBody({
                 </p>
                 {advisory.reasons.length > 1 ? (
                   <ul className="m-0 grid list-disc gap-0.5 pl-4 text-[11px] text-[var(--fm-text-secondary)]">
-                    {advisory.reasons.map((reason, idx) => (
-                      <li key={idx}>{reason}</li>
+                    {advisory.reasons.map((reason) => (
+                      <li key={`${event.seq}:${reason}`}>{reason}</li>
                     ))}
                   </ul>
                 ) : null}
