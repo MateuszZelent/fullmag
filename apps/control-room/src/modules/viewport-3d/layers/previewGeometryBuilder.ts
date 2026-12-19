@@ -79,7 +79,7 @@ export function composeTransformMatrix4(
   const mat = new Matrix4();
   if (!transform) return mat;
   const rec = transform as Record<string, unknown>;
-  const translation = vec3FromUnknown(rec.translation ?? rec.offset ?? rec.delta, [0, 0, 0]);
+  const translation = vec3FromUnknown(rec.translation ?? rec.by ?? rec.offset ?? rec.delta, [0, 0, 0]);
   const rotationQuat = quatFromUnknown(
     rec.rotationQuat ?? rec.rotation_quat,
     [0, 0, 0, 1],
