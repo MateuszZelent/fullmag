@@ -91,6 +91,21 @@ it("only shows an opt-in before activation and never requests credentials while 
   expect(host.querySelector("form, a, input")).toBeNull();
 });
 
+it("offers Home navigation only when enabled and supplied by the settings host", async () => {
+  const onOpenMicroLab = vi.fn();
+  await act(async () => root.render(
+    <MicroLabAccountSettings client={api} onOpenMicroLab={onOpenMicroLab} />,
+  ));
+  expect(host.querySelector(".fm-ml-open")).toBeNull();
+  await toggleModule();
+  const open = host.querySelector<HTMLButtonElement>(".fm-ml-open");
+  expect(open?.textContent).toContain("Open MicroLab");
+  await act(async () => open!.click());
+  expect(onOpenMicroLab).toHaveBeenCalledOnce();
+  await act(async () => root.render(<MicroLabAccountSettings client={api} />));
+  expect(host.querySelector(".fm-ml-open")).toBeNull();
+});
+
 describe("MicroLab account in Home settings", () => {
   beforeEach(toggleModule);
 

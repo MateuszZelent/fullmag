@@ -9,11 +9,13 @@ import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 
-import { startScreenStore } from "../model/startScreenState";
 import { MicroLabAccessAction } from "./MicroLabAccess";
 import { MicroLabTokenForm } from "./MicroLabAuthCard";
 
-export function MicroLabAccountSettings({ client }: { readonly client?: MicroLabClient }) {
+export function MicroLabAccountSettings({ client, onOpenMicroLab }: {
+  readonly client?: MicroLabClient;
+  readonly onOpenMicroLab?: () => void;
+}) {
   const enabled = useMicroLabEnabled();
   const sectionId = useId();
   const titleId = `${sectionId}-title`;
@@ -58,8 +60,8 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
         />
       </div>
       {settingError && <p className="fm-ml-auth-form__error" role="alert">{settingError}</p>}
-      {enabled && (
-        <Button className="fm-ml-open" onClick={() => startScreenStore.setSection("microlab")} type="button" variant="secondary">
+      {enabled && onOpenMicroLab && (
+        <Button className="fm-ml-open" onClick={onOpenMicroLab} type="button" variant="secondary">
           Open MicroLab <ArrowUpRight aria-hidden="true" size={14} />
         </Button>
       )}

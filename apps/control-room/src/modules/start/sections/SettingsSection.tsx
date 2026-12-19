@@ -12,6 +12,7 @@ import { Button } from "@/shared/ui/Button";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
 import { OverflowText } from "@/shared/ui/OverflowText";
 import type { ExecutionAvailability } from "../model/executionAvailability";
+import { startScreenStore } from "../model/startScreenState";
 import type { StartPreferencesController } from "../model/useStartPreferences";
 import type {
   ComputeNodeInventorySummary,
@@ -154,7 +155,12 @@ export function SettingsSection({
           <div hidden={page !== "author"}>
             <AuthorSettings authorName={authorName} onDirty={setAuthorDirty} />
           </div>
-          {page === "microlab" && <MicroLabAccountSettings client={microLab} />}
+          {page === "microlab" && (
+            <MicroLabAccountSettings
+              client={microLab}
+              onOpenMicroLab={() => startScreenStore.setSection("microlab")}
+            />
+          )}
           <div hidden={page !== "compute" && page !== "resources"}>
             <ComputeEnvironmentSettings
               canEditNodePolicy={canEditNodePolicy}
