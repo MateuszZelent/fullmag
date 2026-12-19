@@ -860,8 +860,50 @@ fn add_surface_anisotropy_complex(
     }
 }
 
+fn compute_scalar_dmi_nonreciprocal_shift_a_per_m(
+    interfacial_dmi: f64,
+    bulk_dmi: f64,
+    saturation_magnetisation: f64,
+    equilibrium_magnetization: &[Vector3],
+    interface_normal: Option<Vector3>,
+    k: Vector3,
+) -> f64 {
+    if interfacial_dmi == 0.0 && bulk_dmi == 0.0 {
+        return 0.0;
+    }
+    let ms = saturation_magnetisation.max(1e-30);
+    let mut m_sum = [0.0_f64; 3];
+    for m in equilibrium_magnetization {
+        if m.iter().all(|v| v.is_finite()) {
+            m_sum[0] += m[0];
+            m_sum[1] += m[1];
+            m_sum[2] += m[2];
+        }
+    }
+    let m_norm = dot(m_sum, m_sum).sqrt();
+    let m_hat = if m_norm > 1.0e-15 {
+        [m_sum[0] / m_norm, m_sum[1] / m_norm, m_sum[2] / m_norm]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let n_raw = interface_normal.unwrap_or([0.0, 0.0, 1.0]);
+    let n_norm = dot(n_raw, n_raw).sqrt();
+    let n_hat = if n_norm > 1.0e-15 {
+        [n_raw[0] / n_norm, n_raw[1] / n_norm, n_raw[2] / n_norm]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    // Moon et al. (PRB 88, 184404, 2013):
+    //   Interfacial DMI directional vector: (m0 x n_int) . k
+    //   Bulk DMI directional vector:        m0 . k
+    let m_cross_n = cross(m_hat, n_hat);
+    let interfacial_coeff = 2.0 * interfacial_dmi / (MU0 * ms);
+    let bulk_coeff = 2.0 * bulk_dmi / (MU0 * ms);
+    interfacial_coeff * dot(m_cross_n, k) + bulk_coeff * dot(m_hat, k)
+}
+
 /// Scalar-projected DMI nonreciprocal shift weighted properly by the FEM mass matrix
-/// (avoids the missing-mass-matrix 10^24 scaling bug).
+/// (avoids the missing-mass-matrix 10^24 scaling bug and respects directional symmetry).
 fn add_dmi_scalar_complex(
     plan: &FemEigenPlanIR,
     mass: &[Vec<Complex64>],
@@ -877,10 +919,14 @@ fn add_dmi_scalar_complex(
         Some(KSamplingIR::Single { k_vector }) => *k_vector,
         _ => [0.0, 0.0, 0.0],
     };
-    let ms = plan.material.saturation_magnetisation.max(1e-30);
-    let interfacial_coeff = 2.0 * interfacial / (MU0 * ms);
-    let bulk_coeff = 2.0 * bulk / (MU0 * ms);
-    let nonreciprocal_shift = interfacial_coeff * (k[0] + k[1]) + bulk_coeff * (k[0] + k[1] + k[2]);
+    let nonreciprocal_shift = compute_scalar_dmi_nonreciprocal_shift_a_per_m(
+        interfacial,
+        bulk,
+        plan.material.saturation_magnetisation,
+        &plan.equilibrium_magnetization,
+        plan.dmi_interface_normal,
+        k,
+    );
     if nonreciprocal_shift.abs() <= 0.0 {
         return;
     }
@@ -1455,5 +1501,42 @@ mod tests {
         );
         assert!(perp[0][0].abs() < 1e-12);
         assert!((perp[1][1] + coeff).abs() < 1e-12 * coeff);
+    }
+
+    #[test]
+    fn scalar_dmi_shift_obeys_moon_directional_selection_rules() {
+        let m0 = vec![[1.0, 0.0, 0.0]; 4];
+        let d_ind = 1.5e-3;
+        let ms = 8.0e5;
+        // For m0 = +x and n = +z: m0 x n = -y -> interfacial DMI vanishes in BV (k || x)
+        // and is antisymmetric in DE (k || +-y).
+        let bv_shift = compute_scalar_dmi_nonreciprocal_shift_a_per_m(
+            d_ind,
+            0.0,
+            ms,
+            &m0,
+            Some([0.0, 0.0, 1.0]),
+            [4.0e7, 0.0, 0.0],
+        );
+        assert!(bv_shift.abs() < 1.0e-12);
+        let de_plus = compute_scalar_dmi_nonreciprocal_shift_a_per_m(
+            d_ind,
+            0.0,
+            ms,
+            &m0,
+            Some([0.0, 0.0, 1.0]),
+            [0.0, 4.0e7, 0.0],
+        );
+        let de_minus = compute_scalar_dmi_nonreciprocal_shift_a_per_m(
+            d_ind,
+            0.0,
+            ms,
+            &m0,
+            Some([0.0, 0.0, 1.0]),
+            [0.0, -4.0e7, 0.0],
+        );
+        let expected_mag = 2.0 * d_ind * 4.0e7 / (MU0 * ms);
+        assert!((de_plus + expected_mag).abs() < 1.0e-9 * expected_mag);
+        assert!((de_minus - expected_mag).abs() < 1.0e-9 * expected_mag);
     }
 }

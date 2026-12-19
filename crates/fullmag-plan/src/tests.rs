@@ -14287,6 +14287,16 @@ fn fem_bdmm_plans_physical_signed_path_and_rejects_grid_basis_and_gpu() {
     let resolved = execution.provenance.fem_eigen_execution_resolution.unwrap();
     assert_eq!(resolved.resolved_engine, FemEigenEngineIR::FloquetAirboxCpuSchurSlepc);
     assert!(!resolved.fallback_used);
+
+    let mut tracked_ir = ir.clone();
+    let StudyIR::Eigenmodes { mode_tracking, .. } = &mut tracked_ir.study else { unreachable!() };
+    *mode_tracking = Some(fullmag_ir::ModeTrackingIR::default());
+    let tracked_plan = plan(&tracked_ir).expect("FEM BDMM must allow user-configured mode tracking");
+    let BackendPlanIR::FemEigen(tracked_fem) = &tracked_plan.backend_plan else {
+        panic!("FEM expected");
+    };
+    assert!(tracked_fem.mode_tracking.is_some());
+
     let mut gpu = ir.clone();
     gpu.problem_meta.runtime_metadata.insert(
         "runtime_selection".into(), serde_json::json!({"device":"gpu"}),

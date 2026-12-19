@@ -4859,6 +4859,9 @@ pub(super) struct StreamingFourierProjector {
     magnetic_node_volumes_m3: Vec<f64>,
     projection_node_weights_m3: Vec<f64>,
     observable_scale_by_node: Vec<f64>,
+    requested_mode_count: Option<usize>,
+    window_frequency_max_hz: Option<f64>,
+    highest_mode_frequency_hz: Option<f64>,
     modes_v1: Vec<serde_json::Value>,
     modes_v2: Vec<serde_json::Value>,
 }
@@ -5189,9 +5192,28 @@ impl StreamingFourierProjector {
             magnetic_node_volumes_m3: magnetic_node_volumes.to_vec(),
             projection_node_weights_m3,
             observable_scale_by_node,
+            requested_mode_count: None,
+            window_frequency_max_hz: None,
+            highest_mode_frequency_hz: None,
             modes_v1: Vec::new(),
             modes_v2: Vec::new(),
         }))
+    }
+
+    pub(super) fn set_window_completeness_context(
+        &mut self,
+        requested_mode_count: usize,
+        target: &fullmag_ir::EigenTargetIR,
+    ) {
+        self.requested_mode_count = Some(requested_mode_count);
+        if let fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_max_hz, ..
+        } = target
+        {
+            if frequency_max_hz.is_finite() && *frequency_max_hz > 0.0 {
+                self.window_frequency_max_hz = Some(*frequency_max_hz);
+            }
+        }
     }
 
     pub(super) fn project_mode(
@@ -5379,6 +5401,12 @@ impl StreamingFourierProjector {
             mode_entry
         };
 
+        if frequency_hz.is_finite() {
+            self.highest_mode_frequency_hz = Some(match self.highest_mode_frequency_hz {
+                Some(prev) => prev.max(frequency_hz),
+                None => frequency_hz,
+            });
+        }
         self.modes_v1.push(build_mode_entry(&v1_re, &v1_im, false));
         self.modes_v2.push(build_mode_entry(&v2_re, &v2_im, true));
     }
@@ -5397,7 +5425,20 @@ impl StreamingFourierProjector {
     pub(super) fn v2_artifact(&self) -> Result<AuxiliaryArtifact, RunError> {
         let k_grid_meta = serde_json::to_value(&self.config.k_grid).unwrap_or(serde_json::Value::Null);
         let projection_nodes_path = fourier_projection_nodes_path(self.sample_index);
-        let payload = serde_json::json!({
+        let solved_mode_count = self.modes_v2.len();
+        let spectrum_truncated_by_mode_count = match (
+            self.requested_mode_count,
+            self.window_frequency_max_hz,
+            self.highest_mode_frequency_hz,
+        ) {
+            (Some(req_count), Some(win_max_hz), Some(highest_hz))
+                if req_count > 0 && solved_mode_count >= req_count =>
+            {
+                highest_hz < 0.97 * win_max_hz
+            }
+            _ => false,
+        };
+        let mut payload = serde_json::json!({
             "schema_version": "eigen_fourier_spectrum.v2",
             "sample_index": self.sample_index,
             "projection_nodes": {
@@ -5416,11 +5457,30 @@ impl StreamingFourierProjector {
             "region_id": self.config.region_id,
             "phase_origin_m": self.phase_origin_m,
             "total_weight_m3": self.total_v2_weight,
+            "solved_mode_count": solved_mode_count,
+            "spectrum_truncated_by_mode_count": spectrum_truncated_by_mode_count,
             "k_grid": k_grid_meta,
             "components": self.config.components,
             "k_vectors_rad_per_m": self.k_vectors,
             "modes": self.modes_v2,
         });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(req_count) = self.requested_mode_count {
+                obj.insert("requested_mode_count".to_string(), serde_json::json!(req_count));
+            }
+            if let Some(win_max_hz) = self.window_frequency_max_hz {
+                obj.insert(
+                    "window_frequency_max_hz".to_string(),
+                    serde_json::json!(win_max_hz),
+                );
+            }
+            if let Some(highest_hz) = self.highest_mode_frequency_hz {
+                obj.insert(
+                    "highest_mode_frequency_hz".to_string(),
+                    serde_json::json!(highest_hz),
+                );
+            }
+        }
         json_artifact("eigen/fourier_spectrum.v2.json", &payload)
     }
 
@@ -6133,6 +6193,26 @@ mod fourier_projection_tests {
             .as_f64()
             .unwrap();
         assert!((f0_re - 1.0).abs() < 1e-12 && f0_im.abs() < 1e-12);
+        assert_eq!(v2["spectrum_truncated_by_mode_count"], false);
+
+        // 1b) Window completeness metadata flags mode-budget truncation when count saturates below f_max
+        let mut trunc_proj =
+            StreamingFourierProjector::from_outputs(&outputs_single, &mesh, &volumes)
+                .unwrap()
+                .unwrap();
+        trunc_proj.set_window_completeness_context(
+            1,
+            &fullmag_ir::EigenTargetIR::FrequencyWindow {
+                frequency_min_hz: 0.25e9,
+                frequency_max_hz: 3.25e9,
+            },
+        );
+        trunc_proj.project_mode(0, 2.21e9, 0.0, &const_real, &const_imag, false);
+        let trunc_v2: serde_json::Value =
+            serde_json::from_slice(&trunc_proj.v2_artifact().unwrap().bytes).unwrap();
+        assert_eq!(trunc_v2["spectrum_truncated_by_mode_count"], true);
+        assert_eq!(trunc_v2["requested_mode_count"], 1);
+        assert_eq!(trunc_v2["solved_mode_count"], 1);
 
         // 2) Signed k preservation: exp(+i k_* x) peaks at +k_*, vanishes at -k_*, and vice versa
         let wave_plus_re: Vec<Vector3> = nodes

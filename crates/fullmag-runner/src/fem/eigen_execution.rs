@@ -2611,6 +2611,9 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         &plan.mesh_parts,
         artifact_sample_index,
     )?;
+    if let Some(proj) = fourier_projector.as_mut() {
+        proj.set_window_completeness_context(plan.count as usize, &plan.target);
+    }
 
     let (storage_profile, legacy_export) = resolve_modal_storage_profile(outputs);
     let emit_legacy_compat =
