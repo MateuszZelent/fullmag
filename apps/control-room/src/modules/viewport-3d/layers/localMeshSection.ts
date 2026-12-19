@@ -8,9 +8,17 @@ export type SectionInput = {
   axis: number;
   offset: number;
 };
-export type Probe = { start: number[]; end: number[] };
+export type Probe = {
+  start: number[]; end: number[];
+  scan?: { axis: number; span: number; count: number; marker: number };
+};
+type SampledChord = {
+  index: number; offset: number; length: number; cells: number;
+  start: number[]; end: number[];
+};
+type ChordScan = { measured: number; clipped: number; count: number; best: SampledChord | null };
 type Run = { marker: number | null; length: number; cells: number };
-export type MeshSection = { lines: Float32Array; cells: number; runs?: Run[]; probeError?: string };
+export type MeshSection = { lines: Float32Array; cells: number; runs?: Run[]; minimum?: ChordScan; probeError?: string };
 export type SectionReply = MeshSection | { error: string };
 
 /** Plane/tet intersection in SI. Degenerate edge and vertex contacts have no area. */
@@ -71,7 +79,9 @@ export function sectionMesh(input: SectionInput, limit = 100_000): MeshSection {
   const cut: MeshSection = { lines: Float32Array.from(lines), cells };
   if (input.probe) {
     try {
-      cut.runs = lineProbe(input, input.probe.start, input.probe.end);
+      const { start, end, scan } = input.probe;
+      cut.runs = lineProbe(input, start, end);
+      if (scan) cut.minimum = minimumChord(input, start, end, scan, cut.runs);
     } catch (error) {
       cut.probeError = error instanceof Error ? error.message : "Probe failed.";
     }
@@ -138,4 +148,44 @@ export function lineProbe(input: SectionInput, start: number[], end: number[]): 
   }
   if (cursor < 1-eps) runs.push({marker:null,length:(1-cursor)*length,cells:0});
   return runs;
+}
+
+/** The endpoints clip the first and last runs, so neither measures a full chord. */
+function minimumChord(input: SectionInput, start: number[], end: number[],
+                      scan: NonNullable<Probe["scan"]>, middle: Run[]): ChordScan {
+  const { axis, span, count, marker } = scan;
+  if (![0,1,2].includes(axis) || !Number.isInteger(count) || count < 3 || count > 33 || count % 2 !== 1 ||
+      !Number.isSafeInteger(marker) || marker < 0 || !Number.isFinite(span) || span <= 0) {
+    throw new Error("Choose a positive span, an odd count from 3 to 33 and a nonnegative marker.");
+  }
+  const vector = end.map((n,j) => n-start[j]);
+  const length = Math.hypot(...vector);
+  if (Math.hypot(...vector.filter((_,k) => k !== axis)) <= 1e-10*length) {
+    throw new Error("The scan axis cannot be parallel to the probe.");
+  }
+  const result: ChordScan = { count, measured:0, clipped:0, best:null };
+  for (let index=0; index<count; index++) {
+    const offset = (index/(count-1)-.5)*span;
+    const a = [...start], b = [...end];
+    a[axis] += offset;
+    b[axis] += offset;
+    const runs = offset === 0 ? middle : lineProbe(input, a, b);
+    const point = (s: number) => a.map((v,j) => v+vector[j]*(s/length));
+    let cursor = 0, measured = false;
+    for (const [i, run] of runs.entries()) {
+      if (run.marker === marker) {
+        if (i === 0 || i === runs.length-1) result.clipped++;
+        else {
+          measured = true;
+          if (!result.best || run.length < result.best.length) {
+            result.best = { index, offset, length:run.length, cells:run.cells,
+              start:point(cursor), end:point(cursor+run.length) };
+          }
+        }
+      }
+      cursor += run.length;
+    }
+    if (measured) result.measured++;
+  }
+  return result;
 }

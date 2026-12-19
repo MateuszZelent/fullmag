@@ -27,6 +27,22 @@ describe("local mesh cross-sections", () => {
     expect(() => lineProbe(sample,[0,0,0],[1,0,0])).toThrow(/ambiguous/);
     expect(() => lineProbe(sample,[0,0,0],[0,0,0])).toThrow(/distinct/);
   });
+  it("compares complete chords only and tracks misses and clipped probes", () => {
+    const sample = { ...mesh, markers: Uint32Array.of(5) };
+    const scan = { axis:0, span:.5, count:3, marker:5 };
+    const probe = { start:[.5,.25,-2], end:[.5,.25,2], scan };
+    const result = sectionMesh({ ...sample, probe });
+    expect(result.minimum).toEqual({ measured:3, clipped:0, count:3, best:{
+      index:2, length:1, cells:1, offset:.25, start:[.75,.25,0], end:[.75,.25,1],
+    } });
+    expect(sectionMesh({ ...sample, probe:{ ...probe, end:[.5,.25,.5] } }).minimum)
+      .toEqual({ measured:0, clipped:3, count:3, best:null });
+    expect(sectionMesh({ ...sample, probe:{ ...probe, scan:{ ...scan, marker:0 } } }).minimum)
+      .toEqual({ measured:0, clipped:0, count:3, best:null });
+    for (const change of [{ count:4 }, { count:35 }, { marker:-1 }, { span:0 }, { axis:2 }]) {
+      expect(sectionMesh({ ...sample, probe:{ ...probe, scan:{ ...scan, ...change } } }).probeError).toBeTruthy();
+    }
+  });
   it("orders the edges of a quadrilateral and rejects truncation", () => {
     const positions = Float32Array.of(0,0,0, 0,1,0, 1,0,1, 0,0,1);
     const input = { ...mesh, positions, types: Uint32Array.of(1), offsets: Uint32Array.of(0,4), offset:.5 };

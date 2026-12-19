@@ -262,9 +262,18 @@ with coordinates in metres and the same cell numbering as its evidence.
 | Operation | How to use it |
 |---|---|
 | Cut and probe | `section_mesh(mesh, axis=2, offset=0.)` cuts at the midplane. `line_probe(mesh, start=a, end=b)` returns ordered material runs. Move the segment off shared faces if it is ambiguous. |
+| Measure a neck or gap | `minimum_chord(mesh, start=a, end=b, axis=0, span=20*nm, count=5, marker=1)` translates the probe along X from −10 to +10 nm. Choose a nonparallel translation axis and an odd count from 3 to 33. Use marker 0 for air. |
 | Locate defects | `weak_clusters(mesh, threshold=0.1)` groups weak tetrahedra by shared faces. `suggest_quality(mesh, id="q", generation_id=g)` returns arguments for `body.mesh.local_rule(**proposal)` on a breach, or `None` when both checks pass. |
 | Find a change in direction | `suggest_magnetization_angle(mesh, values, id=..., marker=..., part_id=..., field_revision=..., generation_id=..., field_generation_id=..., topology_hash=..., field_topology_hash=...)` takes three components per node in global order. Use the actual identities of the mesh and field. Inspect the returned static point rule before applying it. |
 | Compare resolutions | `compare_resolutions(levels, tolerances=limits)` needs at least two distinct generations with the same `geometry_sha256`, each with `generation_id`, `input_sha256` and `size_fields_realized`. Provide `observables` and per-observable `unit`, `atol` and `rtol` to test physical quantities. `save_convergence(report, path)` writes a new JSON file. |
+
+For a chord scan, extend the endpoints past both sides of the feature.
+The result gives the number of probes with a complete interval in
+`measured`, the number of truncated intervals in `clipped` and the
+shortest complete chord in `best`. Read `length_m`, `offset_m`,
+`start_m`, `end_m` and `cells` from that chord. A value of `None`
+for `best` means no complete intersection was found. Check the probe
+direction and sampling density before interpreting this as thickness.
 
 Compare the median and 95th percentile of each cell's longest edge in the
 selected zone with the same metrics at the eight controls. Check the
@@ -297,6 +306,11 @@ describe one mesh generator and configuration. Exact node counts can vary.
 (python-api-local-rules-limitations)=
 ## Limitations
 
+When meshing a shared domain with a parametric Woodpile, all participating
+geometries must support conformal OCC construction. Fix any reported
+CAD or triangulation error before trying again. An automatic STL conversion
+could change the cavity and is disabled on this path.
+
 A size target cannot guarantee an exact layer count, a particular
 element quality or convergence of a magnetic observable. The largest
 neighbour angle is a heuristic that depends on the edge length. Suggestions
@@ -323,6 +337,7 @@ solution between meshes.
 | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `periodic_images` | Repeat a spatial zone on identified faces |
 | `packages/fullmag-py/src/fullmag/meshing/_local_rules.py` | `install_local_zone` | Install the local size field |
 | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Measure material runs |
+| `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_quality` | Propose a quality refinement |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_magnetization_angle` | Scan a nodal field |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Measure the realized selections |

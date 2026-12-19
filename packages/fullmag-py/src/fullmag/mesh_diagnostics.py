@@ -14,10 +14,10 @@ from typing import Any
 
 import numpy as np
 
-from .meshing._section import line_probe, section_mesh
+from .meshing._section import line_probe, minimum_chord, section_mesh
 from .meshing._suggestions import suggest_magnetization_angle, suggest_quality
 
-__all__ = ["suggest_magnetization_angle", "suggest_quality", "section_mesh", "line_probe", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
+__all__ = ["suggest_magnetization_angle", "suggest_quality", "section_mesh", "line_probe", "minimum_chord", "inspect_stl", "measure_hits", "weak_clusters", "compare_resolutions", "save_convergence"]
 
 _CHUNK = 32768
 _SCHEMA = "fullmag.mesh-convergence.v1"

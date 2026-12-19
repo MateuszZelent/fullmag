@@ -177,6 +177,20 @@ dwóch komórek o dodatniej długości przecięcia wymaga przesunięcia sondy.
 Marker zero oznacza powietrze we wspólnej domenie Fullmaga. Liczba przecięć
 z tetrami nie potwierdza dokładnej liczby warstw w siatce przeciąganej.
 
+Dla karbu, ścianki i szczeliny przesuwamy ten sam odcinek wzdłuż wybranej
+osi świata. Rozkładamy nieparzystą liczbę sond równomiernie od minus do
+plus połowy szerokości skanu. Środkowa sonda pozostaje na miejscu.
+Wśród rozłącznych odcinków wskazanego markera wybieramy najkrótszy,
+którego oba końce leżą wewnątrz sondy. Wykluczamy odcinki ucięte przez
+koniec sondy, również gdy koniec leży dokładnie na granicy. Raportujemy
+liczbę sond z pełnym przecięciem i liczbę uciętych odcinków. Przy remisie
+zachowujemy pierwsze trafienie w kolejności przesunięcia i marszu.
+Brak pełnego przecięcia daje brak wyniku, nigdy szerokość zero.
+Próbkowane minimum długości wzdłuż wybranego kierunku zależy od odstępu
+sond, orientacji i siatki. Pomiar grubości wymaga sond prostopadłych do
+ścianki. Nie jest to globalne minimum odległości ani pola przekroju.
+Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
+
 (symbols-and-si-units)=
 ## 3. Symbols and SI units
 
@@ -264,6 +278,13 @@ z tetrami nie potwierdza dokładnej liczby warstw w siatce przeciąganej.
 | `fm.mesh_diagnostics.line_probe.mesh` | `Tet4 mesh` | required | SI | Complete Tet4 connectivity and cell markers. | Published mesh in world coordinates. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
 | `fm.mesh_diagnostics.line_probe.start` | `Sequence[float]` | required | $\mathrm{m}$ | Three finite coordinates. | First endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
 | `fm.mesh_diagnostics.line_probe.end` | `Sequence[float]` | required | $\mathrm{m}$ | Finite and distinct from start. | Last endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe` |
+| `fm.mesh_diagnostics.minimum_chord.mesh` | `Tet4 mesh` | required | SI | Complete Tet4 connectivity and cell markers. | Published mesh in world coordinates. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.start` | `Sequence[float]` | required | $\mathrm{m}$ | Three finite coordinates. | First endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.end` | `Sequence[float]` | required | $\mathrm{m}$ | Finite and distinct from start. | Last endpoint. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.axis` | `int` | required | $1$ | 0, 1 or 2. Not parallel to the segment. | Translation axis. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.span` | `float` | required | $\mathrm{m}$ | Finite and positive. | Full width of the scan. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.count` | `int` | required | $1$ | Odd integer from 3 to 33. | Number of parallel probes. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `fm.mesh_diagnostics.minimum_chord.marker` | `int` | required | $1$ | Nonnegative integer. | Cell marker to measure, including air at zero. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
 | `study.mesh.save.path` | `str \| Path` | required | $1$ | otherwise `ValueError`; must end in `.fullmag-mesh` and resolve to a strictly valid shared-domain FEM mesh. | Native artifact destination. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::save_mesh_artifact` |
 | `study.mesh.load.path` | `str \| Path` | required | $1$ | Schema, digests, authoring fingerprint, topology fingerprint, markers, and certificates must validate. | Native artifact source. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::load_mesh_artifact` |
 | `study.mesh.load.expected_sha256` | `str \| None` | `None` | $1$ | When provided, 64 lowercase hexadecimal characters must match the full archive. A canonical reference must resolve beneath the script directory. | Opt into canonical transport of the exact native archive. | FEM CPU/GPU | `study.fem_domain_mesh.sha256` | `packages/fullmag-py/src/fullmag/world.py::StudyMeshHandle.load` |
@@ -682,6 +703,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 |---|---|---|---|---|---|
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
+| local-minimum-chord | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. | FEM CPU/GPU | `test_mesh_section.py` |
 | region-world-shape | `packages/fullmag-py/src/fullmag/meshing/_region_geometry.py` | `world_region_shape` | Wspólna rama regionu dla pól i OCC | FEM CPU/GPU | `test_geometry_mesh_build.py` |
 | region-cylinder-field | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_finite_cylinder_field` | Dwie pokrywy cylindra dla obu limitów | FEM CPU/GPU | `test_geometry_mesh_build.py` |
 | local-material-selection | `packages/fullmag-py/src/fullmag/world.py` | `material_pairs` | Rozwinięcie wyboru materiałów do par obiektów | FEM CPU/GPU | `test_local_mesh_rules.py` |

@@ -136,6 +136,12 @@
       "responsibility": "Measure material runs"
     },
     {
+      "id": "local-minimum-chord",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "minimum_chord",
+      "responsibility": "Shortest complete sampled chord for one material marker."
+    },
+    {
       "id": "quality",
       "path": "packages/fullmag-py/src/fullmag/meshing/_suggestions.py",
       "symbol": "suggest_quality",

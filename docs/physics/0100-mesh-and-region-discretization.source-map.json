@@ -528,6 +528,13 @@
       "backend": "FEM CPU/GPU"
     },
     {
+      "id": "local-minimum-chord",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_section.py",
+      "symbol": "minimum_chord",
+      "responsibility": "Shortest complete sampled chord for one material marker.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
       "id": "local-periodic-images",
       "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
       "symbol": "periodic_images",
@@ -931,6 +938,83 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "read only",
         "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::line_probe"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.mesh",
+        "type": "Tet4 mesh",
+        "default": "required",
+        "si_unit": "SI",
+        "validation": "Complete Tet4 connectivity and cell markers.",
+        "meaning": "Published mesh in world coordinates.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.start",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Three finite coordinates.",
+        "meaning": "First endpoint.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.end",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and distinct from start.",
+        "meaning": "Last endpoint.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.axis",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "0, 1 or 2. Not parallel to the segment.",
+        "meaning": "Translation axis.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.span",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Finite and positive.",
+        "meaning": "Full width of the scan.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.count",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Odd integer from 3 to 33.",
+        "meaning": "Number of parallel probes.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "fm.mesh_diagnostics.minimum_chord.marker",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Nonnegative integer.",
+        "meaning": "Cell marker to measure, including air at zero.",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "read only",
+        "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
       }
     ]
   }

@@ -75,16 +75,20 @@ export function SectionControls({ cuts, center, stale }: {
   const [axis, setAxis] = useState(2);
   const [probe, setProbe] = useState(false);
   const [coords, setCoords] = useState<number[]>([]);
+  const [scan, setScan] = useState<Probe["scan"]>();
   function toggle() {
     setProbe(!probe);
-    if (probe) return;
+    if (probe) {
+      setScan(undefined);
+      return;
+    }
     const c = center.map(v => Number((v*1e9).toPrecision(8)));
     const values = [...c,...c];
     values[axis] -= 50;
     values[axis+3] += 50;
     setCoords(values);
   }
-  const line = probe ? { start:coords.slice(0,3).map(v => v*1e-9), end:coords.slice(3).map(v => v*1e-9) } : undefined;
+  const line = probe ? { start:coords.slice(0,3).map(v => v*1e-9), end:coords.slice(3).map(v => v*1e-9), scan } : undefined;
   const { before, after, pending, generation } = cuts;
   return <div className="flex flex-wrap items-center gap-2">
     <label>Section normal <select value={axis} onChange={e => setAxis(Number(e.target.value))}>
@@ -98,6 +102,25 @@ export function SectionControls({ cuts, center, stale }: {
             coords.map((n,j) => i === j ? e.target.valueAsNumber : n))} />
       </label>)}
     </div>}
+    {probe && <label><input type="checkbox" checked={Boolean(scan)} onChange={event => {
+      setScan(event.target.checked ? { axis:(axis+1)%3, span:20e-9, count:5, marker:1 } : undefined);
+    }} /> Scan for minimum thickness</label>}
+    {probe && scan && <fieldset className="grid w-full grid-cols-2 gap-1">
+      <legend>Parallel probes</legend>
+      <label>Shift along <select value={scan.axis} onChange={e => setScan({ ...scan, axis:Number(e.target.value) })}>
+        {["X","Y","Z"].map((s,i) => <option key={s} value={i}>{s}</option>)}
+      </select></label>
+      <label>Span (nm)<input type="number" step="any" min="0" className="w-full rounded border bg-transparent px-1"
+        value={Number.isFinite(scan.span) ? Number((scan.span*1e9).toPrecision(12)) : ""}
+        onChange={e => setScan({ ...scan, span:e.target.valueAsNumber*1e-9 })} /></label>
+      <label>Probes<input type="number" min="3" max="33" step="2" className="w-full rounded border bg-transparent px-1"
+        value={Number.isFinite(scan.count) ? scan.count : ""}
+        onChange={e => setScan({ ...scan, count:e.target.valueAsNumber })} /></label>
+      <label>Marker (0 for air)<input type="number" min="0" step="1" className="w-full rounded border bg-transparent px-1"
+        value={Number.isFinite(scan.marker) ? scan.marker : ""}
+        onChange={e => setScan({ ...scan, marker:e.target.valueAsNumber })} /></label>
+      <p className="col-span-2">Use a probe normal to the wall. Only complete intervals count.</p>
+    </fieldset>}
     <Button size="sm" type="button" disabled={!cuts.available || pending || (probe && coords.some(n => !Number.isFinite(n)))}
       onClick={() => cuts.build(axis,center[axis],false,line)}>{before ? "Replace A" : "Pin section A"}</Button>
     {before && <>
@@ -117,6 +140,13 @@ export function SectionControls({ cuts, center, stale }: {
     {[before, after].map((cut,i) => cut?.probe && <div className="w-full" key={i}>
       <strong>{i ? "B" : "A"} · Probe</strong>
       {cut.probeError && <p role="alert">{cut.probeError}</p>}
+      {cut.minimum && cut.probe.scan && <div>
+        <p>Marker {cut.probe.scan.marker} · {cut.minimum.measured}/{cut.minimum.count} probes with a full interval
+          {" · "}{cut.minimum.clipped} clipped intervals</p>
+        {cut.minimum.best ? <p>Sampled minimum {(cut.minimum.best.length*1e9).toPrecision(5)} nm
+          {" · "}{cut.minimum.best.cells} cells · {"XYZ"[cut.probe.scan.axis]} shift {(cut.minimum.best.offset*1e9).toPrecision(4)} nm</p>
+          : <p>No complete interval. Check the marker or extend the probe.</p>}
+      </div>}
       {cut.runs && <ol className="max-h-24 overflow-auto">
         {cut.runs.map((r,j) => <li key={j}>{r.marker === null ? "Outside" : r.marker === 0 ? "Air" : "Marker " + r.marker}
           {" · "}{(r.length*1e9).toPrecision(5)} nm · {r.cells} cells</li>)}
@@ -129,7 +159,9 @@ export function SectionControls({ cuts, center, stale }: {
 }
 
 function Segments({ cut, color }: { cut: Cut; color: Viewport3DColors["accent"] }) {
-  const probe = cut.probe && !cut.probeError ? Float32Array.from([...cut.probe.start, ...cut.probe.end]) : null;
+  const best = cut.minimum?.best;
+  const probe = cut.probe && !cut.probeError
+    ? Float32Array.from(best ? [...best.start, ...best.end] : [...cut.probe.start, ...cut.probe.end]) : null;
   return <><lineSegments renderOrder={1100} userData={{ meshRuleZone: true }}>
     <bufferGeometry>
       <bufferAttribute attach="attributes-position" args={[cut.lines,3]} />

@@ -101,6 +101,22 @@ If the segment runs along a shared face, offset it slightly and pin the
 section again. Counts depend on the chosen line. Sample several places
 along a curved wall.
 
+For a neck, a coating or a narrow gap, turn on **Scan for minimum
+thickness**. Point the probe through the wall, extend its ends past
+both boundaries and select a different axis under **Shift along**.
+Set the full **Span** in nm, an odd number of probes from 3 to 33
+and the cell **Marker** (0 for air). The middle line is the original
+probe. The remaining lines are equally spaced on either side.
+
+The length list describes the middle line. The viewport highlights
+the shortest complete interval of the chosen marker across the scan.
+Check how many probes crossed it and how many intervals were clipped.
+A missing interval gives no thickness. Repeat with closer spacing
+and check the direction of the probe. An oblique line can overestimate
+wall thickness and the smallest sampled chord can miss a narrower neck.
+**Compare B** keeps the original sampling positions and marker. Check
+that the marker still identifies the same material after a geometry edit.
+
 Sections and probes require tetrahedral volume connectivity. A surface
 preview alone cannot supply it. The viewer limits a section to 100,000
 intersected cells and a probe to 100,000 intersections. Choose a smaller

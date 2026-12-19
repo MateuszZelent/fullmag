@@ -99,3 +99,46 @@ def line_probe(mesh: Any, *, start, end) -> list[dict]:
     if cursor < 1-epsilon:
         runs.append(dict(marker=None, length_m=(1-cursor)*length, cells=0))
     return runs
+
+
+def minimum_chord(mesh: Any, *, start, end, axis: int, span: float, count: int, marker: int) -> dict:
+    """Find the shortest complete chord of one marker on parallel Tet4 probes.
+
+    Positions and span are in metres. Shift the segment by up to half the
+    span either way along a world axis. A missing observation returns no best
+    chord. Probe errors invalidate the scan instead of removing an observation.
+    """
+    if (type(axis) is not int or axis not in range(3) or type(count) is not int
+            or count not in range(3, 34, 2) or type(marker) is not int or marker < 0
+            or isinstance(span, bool) or not np.isfinite(span) or span <= 0):
+        raise ValueError("Expected a world axis, positive span, odd count from 3 to 33 and nonnegative marker")
+    a, b = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    if a.shape != (3,) or b.shape != (3,) or not np.all(np.isfinite([a, b])):
+        raise ValueError("Expected finite 3D endpoints in metres")
+    length = float(np.linalg.norm(b - a))
+    if not length or np.linalg.norm(np.delete(b - a, axis)) <= 1e-10 * length:
+        raise ValueError("Expected distinct endpoints and a scan axis not parallel to the probe")
+    unit = (b - a) / length
+    measured = clipped = 0
+    best = None
+    for index in range(count):
+        delta = np.zeros(3)
+        delta[axis] = (index / (count - 1) - .5) * span
+        runs = line_probe(mesh, start=a + delta, end=b + delta)
+        cursor = 0.
+        found = False
+        for i, run in enumerate(runs):
+            distance = run["length_m"]
+            if run["marker"] == marker:
+                if i == 0 or i == len(runs) - 1:
+                    clipped += 1
+                else:
+                    found = True
+                    if best is None or distance < best["length_m"]:
+                        first = a + delta + unit * cursor
+                        best = dict(index=index, offset_m=float(delta[axis]), length_m=distance,
+                                    cells=run["cells"], start_m=first.tolist(),
+                                    end_m=(first + unit * distance).tolist())
+            cursor += distance
+        measured += int(found)
+    return dict(count=count, measured=measured, clipped=clipped, best=best)
