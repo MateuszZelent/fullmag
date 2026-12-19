@@ -167,6 +167,14 @@ def integrate_p1(nodes, cells, m):
                 median_edge_m=float(np.median(np.concatenate(lengths))))
 
 
+def _maximum_size(target):
+    # The asset uses the Python name. Rust emits the public serialized name.
+    values = [target[key] for key in ("maximum_element_size", "hmax") if key in target]
+    if len(values) != 1 or type(values[0]) not in (int, float):
+        raise ValueError("the global control requires a unique numerical size")
+    return values[0]
+
+
 def assess(case, device, asset, metadata, result):
     if (metadata.get("status") != "completed" or result.get("status") != "completed"
             or metadata.get("accepted_solver_steps") != 0 or metadata.get("scalar_rows") != 1
@@ -189,16 +197,19 @@ def assess(case, device, asset, metadata, result):
         raise ValueError("expected an exchange-only P1 FEM plan")
     mesh = plan["mesh"]
     identity = match_mesh(asset["mesh"], mesh)
-    for report in (asset["build_report"], plan["mesh_build_report"]):
-        coverage = field_coverage(case, report["size_fields_realized"])
+    for index, report in enumerate((asset["build_report"], plan["mesh_build_report"])):
+        # FemSharedDomainBuildReportIR omits an empty Vec on serialization.
+        # Only accept this for a plan corroborated by an explicit empty source list.
+        default_rows = [] if index and asset["build_report"].get("size_fields_realized") == [] else None
+        coverage = field_coverage(case, report.get("size_fields_realized", default_rows))
         if case == CASES["E"]:
             targets = report.get("effective_per_object_targets") or {}
             air = report.get("effective_airbox_target") or {}
             if (not coverage["complete"] or coverage["fields"] or len(targets) != 1
-                    or not math.isclose(next(iter(targets.values())).get("hmax") or 0., case.hmax)
-                    or not math.isclose(air.get("hmax") or 0., 30 * NM)):
+                    or not math.isclose(_maximum_size(next(iter(targets.values()))), case.hmax)
+                    or not math.isclose(_maximum_size(air), 30 * NM)):
                 raise ValueError("the global control must use 2 nm in the body and 30 nm in air without local rules")
-            zone, params = None, {"body_hmax_m": case.hmax, "airbox_hmax_m": air["hmax"]}
+            zone, params = None, {"body_hmax_m": case.hmax, "airbox_hmax_m": _maximum_size(air)}
             continue
         if not coverage["complete"] or coverage["applied"] != 1:
             raise ValueError("the central refinement was not applied")

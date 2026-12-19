@@ -150,6 +150,25 @@ class ConvergenceTests(unittest.TestCase):
         global_meta = copy.deepcopy(meta)
         global_meta["execution_plan"]["backend_plan"]["mesh_build_report"] = global_asset["build_report"]
         self.assertIsNone(assess(CASES["E"], "cpu", global_asset, global_meta, result)["applied_target"])
+        # Rust serializes public size names and omits the empty Vec for the global control.
+        serialized = global_meta["execution_plan"]["backend_plan"]["mesh_build_report"] = {
+            "effective_per_object_targets": {"sample": {"maximum_element_size": 2e-9}},
+            "effective_airbox_target": {"maximum_element_size": 30e-9},
+        }
+        check = assess(CASES["E"], "cpu", global_asset, global_meta, result)
+        self.assertAlmostEqual(check["size_parameters"]["airbox_hmax_m"] / 1e-9, 30)
+        for override in (dict(effective_airbox_target={"maximum_element_size": 31e-9}),
+                         dict(effective_airbox_target={"maximum_element_size": 30e-9, "hmax": 25e-9}),
+                         dict(effective_per_object_targets={"sample": {"maximum_element_size": 4e-9}}),
+                         dict(size_fields_realized=None), dict(size_fields_realized=report["size_fields_realized"])):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "global"):
+                wrong = copy.deepcopy(global_meta)
+                wrong["execution_plan"]["backend_plan"]["mesh_build_report"] = {**serialized, **override}
+                assess(CASES["E"], "cpu", global_asset, wrong, result)
+        with self.assertRaisesRegex(ValueError, "global"):
+            missing = copy.deepcopy(global_asset)
+            del missing["build_report"]["size_fields_realized"]
+            assess(CASES["E"], "cpu", missing, global_meta, result)
         global_asset["build_report"]["effective_per_object_targets"]["sample"]["hmax"] = 5e-9
         with self.assertRaisesRegex(ValueError, "global"):
             assess(CASES["E"], "cpu", global_asset, global_meta, result)
