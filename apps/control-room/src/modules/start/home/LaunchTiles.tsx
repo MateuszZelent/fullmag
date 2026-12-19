@@ -49,11 +49,12 @@ export function LaunchTiles({ disabledReasons, onRunCommand }: LaunchTilesProps)
           const nameId = `fm-start-tile-${tile.id}-name`;
           const descriptionId = `fm-start-tile-${tile.id}-desc`;
           const footId = `fm-start-tile-${tile.id}-foot`;
+          const labelIncludesFoot = solver && reason === null;
           const button = (
             <button
-              aria-describedby={`${descriptionId} ${footId}`}
+              aria-describedby={labelIncludesFoot ? descriptionId : `${descriptionId} ${footId}`}
               aria-keyshortcuts={tile.keys}
-              aria-labelledby={nameId}
+              aria-labelledby={labelIncludesFoot ? `${nameId} ${footId}` : nameId}
               className={tileVariants({ tone: tile.tone })}
               data-command-id={tile.commandId}
               data-disabled={reason !== null ? "true" : undefined}

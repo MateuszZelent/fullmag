@@ -21,6 +21,9 @@ export function emitResourceLoadFailed({
   const failure = normalizeResourceLoadFailure(error);
   bus.emit("resource:load-failed", {
     cause: failure.cause,
+    ...(error instanceof Error && "code" in error && typeof error.code === "string"
+      ? { errorCode: error.code }
+      : {}),
     errorName: failure.errorName,
     resourceKey,
     revision,

@@ -274,6 +274,12 @@ describe("WorkspaceShellClient Home entry surface", () => {
       expect(findByAttribute(container, "data-state", "no-session")).toBeTruthy();
       for (const name of LAUNCH_TILE_NAMES) expect(container.textContent).toContain(name);
       expect(launchTile(container, "start.new-fdm")?.getAttribute("disabled")).toBeNull();
+      for (const method of ["fdm", "fem"]) {
+        const tile = launchTile(container, `start.new-${method}`);
+        const id = `fm-start-tile-${method}`;
+        expect(tile?.getAttribute("aria-labelledby")).toBe(`${id}-name ${id}-foot`);
+        expect(tile?.getAttribute("aria-describedby")).toBe(`${id}-desc`);
+      }
       expect(container.textContent).not.toContain("Save project");
       expect(currentStatus).not.toHaveBeenCalled();
     } finally {

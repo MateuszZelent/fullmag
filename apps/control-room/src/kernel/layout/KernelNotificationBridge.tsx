@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { toastStore, type ToastStore } from "@/shared/ui/toastStore";
 
@@ -16,6 +16,7 @@ export interface KernelNotificationBridgeProps {
   readonly bus: EventBus<KernelEventMap>;
   readonly store?: ToastStore;
   readonly connectionStatusVisible?: boolean;
+  readonly runtimeStatusVisible?: boolean;
 }
 
 /**
@@ -27,8 +28,15 @@ export function KernelNotificationBridge({
   bus,
   store = toastStore,
   connectionStatusVisible = false,
+  runtimeStatusVisible = false,
 }: KernelNotificationBridgeProps): null {
+  const runtimeToastId = useRef<string | null>(null);
   useEffect(() => {
+    // A resource can fail before the first platform health response arrives.
+    if (runtimeStatusVisible && runtimeToastId.current !== null) {
+      store.dismiss(runtimeToastId.current);
+      runtimeToastId.current = null;
+    }
     const offMesh = bus.on("mesh:topology-rendered", (payload) => {
       store.notify(mapMeshTopologyRenderedToToast(payload));
     });
@@ -41,13 +49,19 @@ export function KernelNotificationBridge({
       ) {
         return;
       }
-      store.notify(mapResourceLoadFailedToToast(payload));
+      const runtimeUnavailable =
+        payload.status === 503 &&
+        payload.errorName === "ControlRoomApiError" &&
+        payload.errorCode === "runtime_unavailable";
+      if (runtimeUnavailable && runtimeStatusVisible) return;
+      const toastId = store.notify(mapResourceLoadFailedToToast(payload));
+      if (runtimeUnavailable) runtimeToastId.current = toastId;
     });
     return () => {
       offMesh();
       offResource();
     };
-  }, [bus, store, connectionStatusVisible]);
+  }, [bus, store, connectionStatusVisible, runtimeStatusVisible]);
 
   return null;
 }
