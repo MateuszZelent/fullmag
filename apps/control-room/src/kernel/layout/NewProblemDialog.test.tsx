@@ -132,6 +132,8 @@ describe("NewProblemDialog", () => {
     const { body, dispose } = await mountDialog({ create });
 
     try {
+      expect(findElement(body, (item) => item.tagName === "SUMMARY" && item.textContent === "Output and storage",
+        "Output settings disclosure")).toBeTruthy();
       await act(async () => findRadio(body, "FEM").click());
 
       expect(body.textContent).toContain(
@@ -256,6 +258,23 @@ describe("NewProblemDialog", () => {
       expect(findButton(body, "Create simulation").disabled).toBe(true);
       expect(body.textContent).toContain("CUDA runtime driver not detected.");
       expect(findButton(body, "Switch to Double (f64)")).toBeTruthy();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("keeps the storage fields open as a folder validation error clears", async () => {
+    const { body, dispose } = await mountDialog({ create: vi.fn() });
+    try {
+      const storage = findElement(body, (item) => item.tagName === "DETAILS" &&
+        item.getAttribute("class") === "fm-new-problem__storage", "Storage disclosure");
+      const field = findElement(body, (item) => item.getAttribute("id") === "fm-new-problem-folder", "Project folder");
+      storage.setAttribute("open", "");
+      await act(async () => setInputValue(field, ""));
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      await act(async () => setInputValue(field, "r"));
+      expect(field.getAttribute("aria-invalid")).toBe("false");
+      expect(storage.hasAttribute("open")).toBe(true);
     } finally {
       await dispose();
     }
