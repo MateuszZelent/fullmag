@@ -99,6 +99,44 @@ try {
     true,
   );
   assert.deepEqual(errors, []);
+  const autoplay = await browser.newPage({
+    viewport: { width: 1440, height: 1000 },
+    reducedMotion: "no-preference",
+  });
+  await autoplay.goto(base, { waitUntil: "networkidle" });
+  await autoplay.waitForFunction(() => phase > 0.1);
+  assert.equal(await autoplay.locator("#motion").innerText(), "Pause motion");
+  assert.equal(await autoplay.evaluate(() => rotation), -0.65);
+  assert.equal(await autoplay.evaluate(() => tilt), 0.62);
+
+  await autoplay.evaluate(() =>
+    window.scrollTo({
+      top: document.documentElement.scrollHeight,
+      behavior: "instant",
+    }),
+  );
+  await autoplay.waitForFunction(() => !visible && frame === 0);
+  const offscreenPhase = await autoplay.evaluate(() => phase);
+  await autoplay.waitForTimeout(150);
+  assert.equal(await autoplay.evaluate(() => phase), offscreenPhase);
+  await autoplay.evaluate(() =>
+    window.scrollTo({ top: 0, behavior: "instant" }),
+  );
+  await autoplay.waitForFunction(
+    (previous) => visible && phase !== previous,
+    offscreenPhase,
+  );
+
+  await autoplay.getByRole("button", { name: "Pause motion" }).click();
+  const pausedPhase = await autoplay.evaluate(() => phase);
+  await autoplay.waitForTimeout(150);
+  assert.equal(await autoplay.evaluate(() => phase), pausedPhase);
+  await autoplay.getByRole("button", { name: "Play motion" }).click();
+  await autoplay.waitForFunction((previous) => phase !== previous, pausedPhase);
+  await autoplay.emulateMedia({ reducedMotion: "reduce" });
+  await autoplay.waitForFunction(() => !moving && frame === 0);
+  assert.equal(await autoplay.locator("#motion").innerText(), "Play motion");
+
   const mobile = await browser.newPage({
     viewport: { width: 390, height: 844 },
     isMobile: true,
@@ -134,6 +172,19 @@ try {
       .getByRole("button", { name: "Menu" })
       .getAttribute("aria-expanded"),
     "false",
+  );
+  const mobileAutoplay = await browser.newPage({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    reducedMotion: "no-preference",
+  });
+  await mobileAutoplay.goto(base, { waitUntil: "networkidle" });
+  await mobileAutoplay.locator("#field").scrollIntoViewIfNeeded();
+  await mobileAutoplay.waitForFunction(() => phase > 0.1);
+  assert.equal(
+    await mobileAutoplay.locator("#motion").innerText(),
+    "Pause motion",
   );
   console.log("Desktop and mobile browser smoke checks passed.");
 } finally {

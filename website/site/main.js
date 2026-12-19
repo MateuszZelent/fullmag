@@ -10,8 +10,9 @@ const textureLabels = {
 const initialView = { rotation: -0.65, tilt: 0.62 };
 let { rotation, tilt } = initialView;
 let texture = "skyrmion";
-let moving = false;
-let visible = true;
+let moving = !reducedMotion.matches;
+// Wait for the first intersection observation before starting playback.
+let visible = false;
 let dragging = null;
 let frame = 0;
 let previousTime = null;
