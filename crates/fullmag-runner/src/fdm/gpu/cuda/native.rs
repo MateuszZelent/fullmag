@@ -5583,6 +5583,114 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn supervisor_alloc_ring(&mut self, slot_count: u32) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_supervisor_alloc_ring_v1(self.handle as *mut _, slot_count)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("supervisor_alloc_ring failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_supervisor_save_slot_v1(self.handle as *mut _, slot)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("supervisor_save_slot failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_supervisor_restore_slot_v1(self.handle as *mut _, slot)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("supervisor_restore_slot failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_supervisor_perturb_v1(
+                self.handle as *mut _,
+                angle_rad,
+                mode_flags,
+                seed,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("supervisor_perturb failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_prepare_thermal(&mut self) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_supervisor_prepare_thermal_v1(self.handle as *mut _)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("supervisor_prepare_thermal failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_thermal(
+        &mut self,
+        temperature_k: f64,
+        thermal_seed: u64,
+    ) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_set_thermal_v1(
+                self.handle as *mut _,
+                temperature_k,
+                thermal_seed,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("set_thermal failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_integrator(
+        &mut self,
+        integrator: fullmag_ir::IntegratorChoice,
+    ) -> Result<(), RunError> {
+        let native_integrator = match integrator {
+            fullmag_ir::IntegratorChoice::Heun => {
+                ffi::fullmag_fdm_integrator::FULLMAG_FDM_INTEGRATOR_HEUN
+            }
+            fullmag_ir::IntegratorChoice::Rk4 => {
+                ffi::fullmag_fdm_integrator::FULLMAG_FDM_INTEGRATOR_RK4
+            }
+            fullmag_ir::IntegratorChoice::Rk23 => {
+                ffi::fullmag_fdm_integrator::FULLMAG_FDM_INTEGRATOR_RK23
+            }
+            fullmag_ir::IntegratorChoice::Rk45 => {
+                ffi::fullmag_fdm_integrator::FULLMAG_FDM_INTEGRATOR_DP45
+            }
+            fullmag_ir::IntegratorChoice::Abm3 => {
+                ffi::fullmag_fdm_integrator::FULLMAG_FDM_INTEGRATOR_ABM3
+            }
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_set_integrator_v1(self.handle as *mut _, native_integrator)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("set_integrator failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reconfigure_multilayer_hysteresis_stage(
         &mut self,
         plan: &fullmag_ir::FdmMultilayerPlanIR,

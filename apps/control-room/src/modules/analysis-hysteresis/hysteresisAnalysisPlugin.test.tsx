@@ -5,7 +5,7 @@ import hysteresisAnalysisPlugin, {
 } from "./public";
 
 describe("analysis-hysteresis plugin contract", () => {
-  it("exports default AnalyzeModulePlugin (id: analysis.hysteresis) with 4 right tool panels", () => {
+  it("exports default AnalyzeModulePlugin (id: analysis.hysteresis) with 5 right tool panels", () => {
     expect(hysteresisAnalysisPlugin.id).toBe("analysis.hysteresis");
     expect(hysteresisAnalysisPlugin.label).toBe("Hysteresis");
     expect(hysteresisAnalysisPlugin.supportsBatchFolder).toBe(true);
@@ -21,10 +21,11 @@ describe("analysis-hysteresis plugin contract", () => {
 
     expect(HYSTERESIS_RIGHT_TOOL_PANELS.map((panel) => panel.label)).toEqual([
       "Loop & Branches",
+      "Supervisor",
       "Field State 2D/3D",
       "Compare Runs",
       "Export & Python",
     ]);
-    expect(hysteresisAnalysisPlugin.RightToolPanels.length).toBe(4);
+    expect(hysteresisAnalysisPlugin.RightToolPanels.length).toBe(5);
   });
 });

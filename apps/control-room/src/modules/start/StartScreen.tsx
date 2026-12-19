@@ -9,6 +9,8 @@ import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
 import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
+import { usePlatformBuildIdentity } from "@/kernel/resources/usePlatformBuildIdentity";
+import { useHomeAppearance } from "@/kernel/layout/homeAppearance";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
 import { ControlRoomApiError, isSessionArchiveRequiresImportError } from "@/kernel/api/ControlRoomApi";
@@ -21,6 +23,8 @@ import {
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
 import { createAndActivateScriptProject } from "@/kernel/persistence/ScriptProjectActivation";
 import { useCanUseLocalDesktopFs, useRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
+import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import { importSessionForViewing } from "./model/sessionArchiveImport";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import { useSessionResourceIdentity, useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import type { ModuleProps } from "@/kernel/types";
@@ -59,7 +63,9 @@ import { startScreenStore, type StartScreenHost } from "./model/startScreenState
 import { startSettings } from "./model/startSettings";
 import type { RecentEntry } from "./model/types";
 import type { WorkspaceItem } from "./model/workspaceItems";
-import { ComputeEnvironmentWidget } from "./rail/ComputeEnvironmentWidget";
+import { ComputeDock } from "./rail/ComputeDock";
+import { openSettingsPage } from "./sections/SettingsSection.navigation";
+import { BuildDetails, BuildStamp } from "./ui/BuildDetails";
 import { StartRail } from "./rail/StartRail";
 import { useStartPreferences } from "./model/useStartPreferences";
 import { StartStatusBar } from "./ui/StartStatusBar";
@@ -75,8 +81,7 @@ import { TemplatesSection } from "./sections/TemplatesSection";
 
 const OPEN_SCRIPT_NEEDS_DESKTOP = "Opening a script needs the desktop app or a connected server file browser.";
 
-const SESSION_UNCONFIRMED =
-  "Fullmag could not confirm that no session is running. Retry the session list first.";
+const SESSION_UNCONFIRMED = "Session status unknown. Retry the connection.";
 
 const START_INSPECTOR_MEDIA_QUERY = "(max-width: 1180px)";
 
@@ -134,6 +139,10 @@ export function StartScreen({ kernel }: ModuleProps) {
   // reading and running scripts and revealing files.
   const rawWorkspaceApi = useWorkspaceItems();
   const preferences = useStartPreferences();
+  const appearance = useHomeAppearance();
+  const build = usePlatformBuildIdentity();
+  const apiBuild = build.data;
+  const [buildOpen, setBuildOpen] = useState(false);
   const desktopRecent = useRecentIndex();
   const desktopScripts = useWorkspaceScripts();
   const source = useWorkspaceSource(rawWorkspaceApi, desktopRecent, desktopScripts);
@@ -175,7 +184,6 @@ export function StartScreen({ kernel }: ModuleProps) {
     selectedProjectId,
     selectedScriptId,
     selectedResultId,
-    selectedTemplateId,
     openScriptNonce,
   } = useSyncExternalStore(
     startScreenStore.subscribe,
@@ -345,6 +353,9 @@ export function StartScreen({ kernel }: ModuleProps) {
             },
           });
           if (result.status === "completed") homeView.close();
+          if (result.sessionArchiveImport) {
+            return { message: result.message || "This archive contains a session.", ...result.sessionArchiveImport };
+          }
           return result.status === "failed"
             ? (result.message ?? `Could not open ${file.name}.`)
             : null;
@@ -395,6 +406,9 @@ export function StartScreen({ kernel }: ModuleProps) {
         homeView.close();
         return null;
       }
+      if (result.sessionArchiveImport) {
+        return { message: result.message || "This archive contains a session.", ...result.sessionArchiveImport };
+      }
       return result.status === "failed"
         ? (result.message ?? `Could not open ${path}.`)
         : null;
@@ -412,25 +426,20 @@ export function StartScreen({ kernel }: ModuleProps) {
     }
   };
 
+  const importScope = sessions.state === "ready" ? sessionRequestScopeKey(sessionIdentity) : null;
+  const emptyWorkspace = sessions.state === "no-session" &&
+    sessions.resource.data?.sessions.every((session) => session.status === "preview");
+  const sessionImportKey = !sessions.resource.refreshError && (importScope || emptyWorkspace)
+    ? JSON.stringify([kernel.api.resourceCacheScope, importScope])
+    : null;
   const importStagedSession = async (target: {
     readonly stagedImportToken?: string | null;
     readonly serverPath?: string | null;
   }): Promise<string | null> => {
-    try {
-      await kernel.api.persistence.imports.commitFromPath({
-        ...(target.stagedImportToken
-          ? { staged_import_token: target.stagedImportToken }
-          : {}),
-        ...(target.serverPath ? { server_path: target.serverPath } : {}),
-      });
-      kernel.resources.invalidate(SESSIONS_PATH, `imported:${Date.now()}`);
-      homeView.close();
-      return null;
-    } catch (error) {
-      return error instanceof Error
-        ? error.message
-        : "Could not import the session archive.";
-    }
+    if (!sessionImportKey) return SESSION_UNCONFIRMED;
+    const failure = await importSessionForViewing(kernel, importScope, target);
+    if (!failure) homeView.close();
+    return failure;
   };
 
   const importStl = async (
@@ -714,29 +723,8 @@ export function StartScreen({ kernel }: ModuleProps) {
     getStartInspectorLayout,
     () => false,
   );
-  const showInspector =
-    section === "home"
-      ? Boolean(selectedEntry || selectedScript || selectedResult)
-      : section === "templates"
-        ? true
-        : section === "about"
-          ? !isCompact
-          : false;
+  const showInspector = section === "home" && Boolean(selectedEntry || selectedScript || selectedResult);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const previousSelectedTemplateId = useRef(selectedTemplateId);
-
-  useEffect(() => {
-    const prevTemplateId = previousSelectedTemplateId.current;
-    previousSelectedTemplateId.current = selectedTemplateId;
-    if (
-      isCompact &&
-      section === "templates" &&
-      selectedTemplateId !== null &&
-      selectedTemplateId !== prevTemplateId
-    ) {
-      setDetailsOpen(true);
-    }
-  }, [isCompact, section, selectedTemplateId]);
 
   // The backend reads the selected item's file; only an API item has an id to ask for.
   const selectedApiId =
@@ -771,7 +759,7 @@ export function StartScreen({ kernel }: ModuleProps) {
     // while resources were loading.
     const active = document.activeElement;
     if (!active || active === document.body || active === document.documentElement) {
-      initialFocusRef.current?.focus();
+      initialFocusRef.current?.focus({ preventScroll: true });
     }
   }, []);
 
@@ -852,7 +840,7 @@ export function StartScreen({ kernel }: ModuleProps) {
       projectCreator={projectCreator}
       scriptSaver={scriptSaver}
       section={section}
-      templateId={selectedTemplateId}
+      templateId={null}
       session={recent.state.kind === "ready" ? recent.state.index.continue : undefined}
       index={recent.state}
     />
@@ -872,7 +860,15 @@ export function StartScreen({ kernel }: ModuleProps) {
       open={isCompact && detailsOpen && showInspector}
       onOpenChange={setDetailsOpen}
     >
-      <div className="fm-start" data-inspector={showInspector ? "visible" : "hidden"} data-section={section}>
+      <div
+        className="fm-start"
+        data-inspector={showInspector ? "visible" : "hidden"}
+        data-section={section}
+        data-density={appearance.density}
+        data-glass={appearance.glass ? "on" : "off"}
+        data-motion={appearance.motion ? "on" : "off"}
+        data-home-layout={appearance.homeLayout}
+      >
       <StartRail
         onRunCommand={runCommand}
         ref={railRef}
@@ -892,7 +888,8 @@ export function StartScreen({ kernel }: ModuleProps) {
               browseDisabledReason={browseDisabledReason}
               disabledReasons={disabledReasons}
               initialFocusRef={initialFocusRef}
-              name={authorName}
+              name={appearance.author.name || authorName}
+              layout={appearance.homeLayout}
               recent={recent}
               scripts={scripts}
               results={results}
@@ -911,6 +908,8 @@ export function StartScreen({ kernel }: ModuleProps) {
               activeSessions={activeSessions}
               onOpenActiveSession={(sessionId) => {
                 if (sessionId) {
+                  sessionPreviewSelection.select(null);
+                  analyzeSessionTabs.deactivate();
                   kernel.api.setActiveSessionId(sessionId);
                   homeView.close();
                   return;
@@ -924,7 +923,7 @@ export function StartScreen({ kernel }: ModuleProps) {
                     .find((entry) => entry.session_id === sessionId)
                     ?.session_scope?.trim() ||
                   undefined;
-                void kernel.api.sessions
+                return kernel.api.sessions
                   .delete(
                     sessionId,
                     resolvedScope ? { sessionScopeKey: resolvedScope } : undefined,
@@ -935,23 +934,26 @@ export function StartScreen({ kernel }: ModuleProps) {
                     }
                     kernel.resources.invalidate(SESSIONS_PATH, `deleted:${sessionId}:${Date.now()}`);
                   })
-                  .catch(() => {
+                  .catch((error: unknown) => {
                     kernel.resources.invalidate(
                       SESSIONS_PATH,
                       `delete-failed:${sessionId}:${Date.now()}`,
                     );
+                    throw error;
                   });
               }}
               otherInstances={otherInstances}
               onOpenInstance={embeddedInTab ? undefined : instanceTabs.open}
             />
           ) : section === "templates" ? (
-            <TemplatesSection compute={compute} />
+            <TemplatesSection compute={compute} scriptSaver={scriptSaver} projectCreator={projectCreator} />
           ) : section === "import" ? (
             <ImportSection
               onOpenFile={openFile}
               onOpenServerProject={openServerProjectPath}
               onImportStagedSession={importStagedSession}
+              sessionImportKey={sessionImportKey}
+              sessionName={importScope ? sessionName?.trim() || sessionIdentity?.sessionId || "the current session" : null}
               onCreateFemWorkspace={createFemWorkspace}
               onImportStl={importStl}
               projectCreator={projectCreator}
@@ -962,6 +964,10 @@ export function StartScreen({ kernel }: ModuleProps) {
             />
           ) : section === "settings" ? (
             <SettingsSection
+              preferences={preferences}
+              authorName={authorName}
+              apiBuild={apiBuild}
+              onBuildDetails={() => setBuildOpen(true)}
               microLab={kernel.api.microLab}
               compute={compute}
               nodeInventory={computeProbe.nodeInventory}
@@ -978,8 +984,8 @@ export function StartScreen({ kernel }: ModuleProps) {
               workspace={workspaceApi}
             />
           ) : section === "about" ? (
-            <AboutSection compute={compute} index={recent.state} />
-          ) : renderToolSection(section, kernel, () => runCommand("start.section.settings"))}
+            <AboutSection compute={compute} index={recent.state} apiBuild={apiBuild} onBuildDetails={() => setBuildOpen(true)} />
+          ) : renderToolSection(section, kernel, () => openSettingsPage("microlab"))}
         </div>
       </main>
       {projectInspector ? (
@@ -1007,20 +1013,18 @@ export function StartScreen({ kernel }: ModuleProps) {
         ) : projectInspector
       ) : null}
       {showComputeDock ? (
-        <div className="fm-start__compute-dock">
-          <ComputeEnvironmentWidget
+          <ComputeDock
             compute={compute}
-            defaultCollapsed
             error={computeProbe.error}
             nodeInventory={computeProbe.nodeInventory}
-            onConfigure={() => runCommand("start.section.settings")}
+            onConfigure={() => openSettingsPage("compute")}
             onRefresh={computeProbe.refresh}
             refreshing={computeProbe.refreshing}
             stale={computeProbe.stale}
           />
-        </div>
       ) : null}
-      <StartStatusBar compute={compute} index={recent.state} preferences={preferences}
+      <BuildDetails build={build} open={buildOpen} onOpenChange={setBuildOpen} />
+      <StartStatusBar buildStamp={<BuildStamp build={build} onOpen={() => setBuildOpen(true)} />} compute={compute} index={recent.state} preferences={preferences}
         sessionLabel={sessionIdentity ? `Simulation open: ${sessionName ?? "Untitled simulation"}` : "No active session"} />
       <ScriptImportLimitDialog
         challenge={scriptImportLimitChallenge}

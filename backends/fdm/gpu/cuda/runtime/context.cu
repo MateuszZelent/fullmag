@@ -2588,6 +2588,11 @@ static bool free_multilayer_plan_v2(Context &ctx) {
             free_tracked_vector_field(ctx, layer.h_rotated_dmi) && rotated_dmi_released;
         rotated_dmi_released =
             free_tracked_vector_field(ctx, layer.thermal_noise) && rotated_dmi_released;
+        for (DeviceVectorField &ring_slot : layer.supervisor_ring_slots) {
+            rotated_dmi_released =
+                free_tracked_vector_field(ctx, ring_slot) && rotated_dmi_released;
+        }
+        layer.supervisor_ring_slots.clear();
         free_vector_field(layer.h_ani);
         free_vector_field(layer.tmp);
         free_vector_field(layer.k1);
@@ -4065,6 +4070,12 @@ void context_free_device(Context &ctx) {
     // Cached per-step thermal noise field
     free_vector_field(ctx.thermal_noise);
     ctx.thermal_noise_cache_valid = false;
+    // Hysteresis supervisor VRAM ring buffer slots
+    for (DeviceVectorField &ring_slot : ctx.supervisor_ring_slots) {
+        (void)free_tracked_vector_field(ctx, ring_slot);
+    }
+    ctx.supervisor_ring_slots.clear();
+    ctx.supervisor_ring_slot_count = 0;
     // Regional time-domain field drives
     free_regional_field_drives(ctx);
     free_fft_workspace(ctx);
@@ -6755,6 +6766,281 @@ bool context_configure_multilayer_thermal(
 
     ctx.temperature = temperature;
     ctx.thermal_seed = thermal_seed;
+    ctx.thermal_noise_cache_valid = false;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_supervisor_alloc_ring(Context &ctx, uint32_t slot_count) {
+    if (slot_count == 0u) {
+        return true;
+    }
+    if (slot_count > FULLMAG_FDM_SUPERVISOR_MAX_RING_SLOTS) {
+        ctx.last_error = "supervisor_alloc_ring_v1 slot_count exceeds maximum";
+        return false;
+    }
+    if (ctx.supervisor_ring_slot_count >= slot_count) {
+        return true;
+    }
+    if (ctx.gpu_workspace_step_active || ctx.gpu_workspace_observed_step_count != 0) {
+        ctx.last_error =
+            "supervisor_alloc_ring_v1 must be called during setup before the first step";
+        return false;
+    }
+    const bool setup_extension = ctx.gpu_workspace_setup_complete;
+    const uint32_t previous_count = ctx.supervisor_ring_slot_count;
+
+    if (ctx.has_multilayer_plan_v2) {
+        if (ctx.multilayer_layers.empty()) {
+            ctx.last_error = "supervisor_alloc_ring_v1 requires uploaded multilayer layers";
+            return false;
+        }
+        auto rollback_multilayer_slots = [&]() {
+            for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+                while (layer.supervisor_ring_slots.size() > previous_count) {
+                    (void)free_tracked_vector_field(ctx, layer.supervisor_ring_slots.back());
+                    layer.supervisor_ring_slots.pop_back();
+                }
+            }
+            if (setup_extension) {
+                context_mark_gpu_workspace_setup_complete(ctx);
+            }
+        };
+        for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            layer.supervisor_ring_slots.resize(slot_count);
+            for (uint32_t s = previous_count; s < slot_count; ++s) {
+                if (!alloc_vector_field_cells(
+                        ctx,
+                        layer.supervisor_ring_slots[s],
+                        layer.cell_count,
+                        "cudaMalloc(layer.supervisor_ring_slot)") ||
+                    !zero_vector_field(
+                        ctx,
+                        layer.supervisor_ring_slots[s],
+                        layer.cell_count,
+                        "multilayer supervisor ring slot")) {
+                    rollback_multilayer_slots();
+                    return false;
+                }
+            }
+        }
+        ctx.supervisor_ring_slot_count = slot_count;
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+        return true;
+    }
+
+    if (ctx.cell_count == 0) {
+        ctx.last_error = "supervisor_alloc_ring_v1 requires a non-empty magnetic grid";
+        return false;
+    }
+    auto rollback_single_slots = [&]() {
+        while (ctx.supervisor_ring_slots.size() > previous_count) {
+            (void)free_tracked_vector_field(ctx, ctx.supervisor_ring_slots.back());
+            ctx.supervisor_ring_slots.pop_back();
+        }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+    ctx.supervisor_ring_slots.resize(slot_count);
+    for (uint32_t s = previous_count; s < slot_count; ++s) {
+        if (!alloc_vector_field(ctx, ctx.supervisor_ring_slots[s]) ||
+            !zero_vector_field(
+                ctx,
+                ctx.supervisor_ring_slots[s],
+                ctx.cell_count,
+                "supervisor ring slot")) {
+            rollback_single_slots();
+            return false;
+        }
+    }
+    ctx.supervisor_ring_slot_count = slot_count;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_supervisor_save_slot(Context &ctx, uint32_t slot) {
+    if (slot >= ctx.supervisor_ring_slot_count) {
+        ctx.last_error = "supervisor_save_slot_v1 slot out of bounds";
+        return false;
+    }
+    const size_t elem_bytes = scalar_size(ctx.precision);
+    const bool use_compute_stream =
+        ctx.compute_stream != nullptr && ctx.compute_ready_event != nullptr;
+    if (use_compute_stream &&
+        !context_begin_compute_stream_work(ctx, "context_supervisor_save_slot")) {
+        return false;
+    }
+    const cudaStream_t stream =
+        use_compute_stream ? context_compute_stream(ctx) : nullptr;
+
+    bool ok = true;
+    if (ctx.has_multilayer_plan_v2) {
+        for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            const size_t bytes = static_cast<size_t>(layer.cell_count) * elem_bytes;
+            if (slot >= layer.supervisor_ring_slots.size() ||
+                !vector_field_is_complete(layer.supervisor_ring_slots[slot]) ||
+                !copy_field_d2d_async(
+                    ctx, layer.supervisor_ring_slots[slot], layer.m, bytes, stream)) {
+                ctx.last_error = "supervisor_save_slot_v1 multilayer D2D copy failed";
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        const size_t bytes = static_cast<size_t>(ctx.cell_count) * elem_bytes;
+        if (slot >= ctx.supervisor_ring_slots.size() ||
+            !vector_field_is_complete(ctx.supervisor_ring_slots[slot]) ||
+            !copy_field_d2d_async(
+                ctx, ctx.supervisor_ring_slots[slot], ctx.m, bytes, stream)) {
+            ctx.last_error = "supervisor_save_slot_v1 single-grid D2D copy failed";
+            ok = false;
+        }
+    }
+
+    if (use_compute_stream &&
+        !context_end_compute_stream_work(ctx, "context_supervisor_save_slot")) {
+        return false;
+    }
+    return ok;
+}
+
+bool context_supervisor_restore_slot(Context &ctx, uint32_t slot) {
+    if (slot >= ctx.supervisor_ring_slot_count) {
+        ctx.last_error = "supervisor_restore_slot_v1 slot out of bounds";
+        return false;
+    }
+    const size_t elem_bytes = scalar_size(ctx.precision);
+    const bool use_compute_stream =
+        ctx.compute_stream != nullptr && ctx.compute_ready_event != nullptr;
+    if (use_compute_stream &&
+        !context_begin_compute_stream_work(ctx, "context_supervisor_restore_slot")) {
+        return false;
+    }
+    const cudaStream_t stream =
+        use_compute_stream ? context_compute_stream(ctx) : nullptr;
+
+    bool ok = true;
+    if (ctx.has_multilayer_plan_v2) {
+        for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            const size_t bytes = static_cast<size_t>(layer.cell_count) * elem_bytes;
+            if (slot >= layer.supervisor_ring_slots.size() ||
+                !vector_field_is_complete(layer.supervisor_ring_slots[slot]) ||
+                !copy_field_d2d_async(
+                    ctx, layer.m, layer.supervisor_ring_slots[slot], bytes, stream)) {
+                ctx.last_error = "supervisor_restore_slot_v1 multilayer D2D copy failed";
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        const size_t bytes = static_cast<size_t>(ctx.cell_count) * elem_bytes;
+        if (slot >= ctx.supervisor_ring_slots.size() ||
+            !vector_field_is_complete(ctx.supervisor_ring_slots[slot]) ||
+            !copy_field_d2d_async(
+                ctx, ctx.m, ctx.supervisor_ring_slots[slot], bytes, stream)) {
+            ctx.last_error = "supervisor_restore_slot_v1 single-grid D2D copy failed";
+            ok = false;
+        }
+    }
+
+    if (use_compute_stream &&
+        !context_end_compute_stream_work(ctx, "context_supervisor_restore_slot")) {
+        return false;
+    }
+    if (!ok) {
+        return false;
+    }
+
+    context_reset_integrator_history(ctx);
+    context_invalidate_observables(ctx);
+    return true;
+}
+
+bool context_supervisor_prepare_thermal(Context &ctx) {
+    if (ctx.has_multilayer_plan_v2) {
+        if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+            ctx.last_error =
+                "supervisor_prepare_thermal_v1 multilayer thermal requires FP64 double precision";
+            return false;
+        }
+        bool all_allocated = !ctx.multilayer_layers.empty();
+        for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            if (!vector_field_is_complete(layer.thermal_noise)) {
+                all_allocated = false;
+                break;
+            }
+        }
+        if (all_allocated) {
+            return true;
+        }
+        if (ctx.gpu_workspace_step_active || ctx.gpu_workspace_observed_step_count != 0) {
+            ctx.last_error =
+                "supervisor_prepare_thermal_v1 must be called during setup before the first step";
+            return false;
+        }
+        const bool setup_extension = ctx.gpu_workspace_setup_complete;
+        std::vector<DeviceMultilayerLayer *> newly_allocated;
+        for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+            if (vector_field_is_complete(layer.thermal_noise)) {
+                continue;
+            }
+            (void)free_tracked_vector_field(ctx, layer.thermal_noise);
+            if (!alloc_vector_field_cells(
+                    ctx,
+                    layer.thermal_noise,
+                    layer.cell_count,
+                    "cudaMalloc(layer.thermal_noise)") ||
+                !zero_vector_field(
+                    ctx,
+                    layer.thermal_noise,
+                    layer.cell_count,
+                    "multilayer thermal_noise")) {
+                (void)free_tracked_vector_field(ctx, layer.thermal_noise);
+                for (DeviceMultilayerLayer *prev : newly_allocated) {
+                    (void)free_tracked_vector_field(ctx, prev->thermal_noise);
+                }
+                if (setup_extension) {
+                    context_mark_gpu_workspace_setup_complete(ctx);
+                }
+                return false;
+            }
+            newly_allocated.push_back(&layer);
+        }
+        ctx.thermal_noise_cache_valid = false;
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+        return true;
+    }
+
+    if (ctx.cell_count == 0) {
+        return true;
+    }
+    if (vector_field_is_complete(ctx.thermal_noise)) {
+        return true;
+    }
+    if (ctx.gpu_workspace_step_active || ctx.gpu_workspace_observed_step_count != 0) {
+        ctx.last_error =
+            "supervisor_prepare_thermal_v1 must be called during setup before the first step";
+        return false;
+    }
+    const bool setup_extension = ctx.gpu_workspace_setup_complete;
+    (void)free_tracked_vector_field(ctx, ctx.thermal_noise);
+    if (!alloc_vector_field(ctx, ctx.thermal_noise) ||
+        !zero_vector_field(ctx, ctx.thermal_noise, ctx.cell_count, "thermal_noise")) {
+        (void)free_tracked_vector_field(ctx, ctx.thermal_noise);
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+        return false;
+    }
     ctx.thermal_noise_cache_valid = false;
     if (setup_extension) {
         context_mark_gpu_workspace_setup_complete(ctx);

@@ -34,6 +34,7 @@ mod fem;
 pub mod fem_bdmm;
 mod geometry;
 pub mod hysteresis_auto;
+pub mod hysteresis_supervisor;
 mod magnetization_textures;
 mod mask_field;
 mod magnetization_textures_v2;
@@ -106,6 +107,11 @@ pub use geometry::{
     checked_fdm_grid_cost, FdmGridCost, FDM_GRID_ESTIMATED_BYTES_PER_CELL, FDM_GRID_MAX_BYTES,
     FDM_GRID_MAX_CELLS,
 };
+pub use hysteresis_supervisor::{
+    resolve_and_lower_hysteresis_supervisor, PlannedHysteresisSupervisor,
+    ResolvedSupervisorLowering,
+};
+pub use fullmag_ir::PlannedHysteresisSupervisorIR;
 pub use magnetization_textures::{sample_preset_texture, TextureSamplePoint};
 pub use magnetization_textures_v2::{
     resolve_default_tile_period, sample_preset_texture_versioned,
@@ -459,6 +465,24 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     if problem.validation_profile.execution_mode == ExecutionMode::Hybrid {
         errors.push("execution_mode='hybrid' is not supported by the current planner".to_string());
     }
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    let is_multilayer_fdm = resolved_backend == BackendTarget::Fdm && routes_to_fdm_multilayer(problem);
+    let resolved_supervisor = hysteresis_supervisor::resolve_and_lower_hysteresis_supervisor(
+        problem,
+        resolved_backend,
+        is_multilayer_fdm,
+    )?;
+    let effective_problem: std::borrow::Cow<'_, ProblemIR> = match resolved_supervisor
+        .as_ref()
+        .and_then(|resolved| resolved.lowered_problem.as_ref())
+    {
+        Some(lowered) => std::borrow::Cow::Owned(lowered.clone()),
+        None => std::borrow::Cow::Borrowed(problem),
+    };
+    let problem: &ProblemIR = effective_problem.as_ref();
+
     validate::validate_region_owned_planning(problem, resolved_backend, &mut errors);
 
     if !errors.is_empty() {
@@ -712,6 +736,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                 "Auto-oscillator source: signed_J_A_per_m2={expected_j:.17e}, torque_kind={torque_kind:?}, exchange_mass=lumped"
             ));
         }
+    }
+    if let Some(resolved) = resolved_supervisor {
+        hysteresis_supervisor::attach_hysteresis_supervisor_plan(&mut execution_plan, resolved);
     }
     finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)
 }

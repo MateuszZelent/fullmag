@@ -27,6 +27,7 @@
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
 #include "cpu/mfem/runtime/backend_step.hpp"
 #include "cpu/mfem/runtime/eigen_dense.hpp"
+#include "cpu/mfem/runtime/hysteresis_supervisor.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
@@ -6978,6 +6979,151 @@ int fullmag_fem_backend_set_uniform_damping_v1(
     ctx.stepper.workspace.fsal_valid = false;
     ctx.relaxation.cached_current_stats_valid = false;
     ctx.gpu_state.device.fields.accepted_observables_valid = false;
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_supervisor_alloc_ring_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot_count)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_supervisor_alloc_ring_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_alloc_ring(handle->context, slot_count, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_supervisor_save_slot_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_supervisor_save_slot_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_save_slot(handle->context, slot, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_supervisor_restore_slot_v1(
+    fullmag_fem_backend *handle,
+    uint32_t slot)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_supervisor_restore_slot_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_restore_slot(handle->context, slot, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_supervisor_perturb_v1(
+    fullmag_fem_backend *handle,
+    double angle_rad,
+    uint32_t mode_flags,
+    uint64_t seed)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_supervisor_perturb_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_perturb(
+        handle->context, angle_rad, mode_flags, seed, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_supervisor_prepare_thermal_v1(
+    fullmag_fem_backend *handle)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_supervisor_prepare_thermal_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_prepare_thermal(handle->context, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_thermal_v1(
+    fullmag_fem_backend *handle,
+    double temperature_k,
+    uint64_t thermal_seed)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_thermal_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_set_thermal(
+        handle->context, temperature_k, thermal_seed, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_integrator_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_integrator integrator)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_integrator_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    const int rc = fullmag::fem::supervisor_set_integrator(
+        handle->context, integrator, error);
+    if (rc != FULLMAG_FEM_OK) {
+        fullmag_fem_set_handle_error(handle, error);
+        return rc;
+    }
     handle->last_error.clear();
     fullmag_fem_clear_global_error();
     return FULLMAG_FEM_OK;

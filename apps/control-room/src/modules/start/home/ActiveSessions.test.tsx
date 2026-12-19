@@ -10,6 +10,17 @@ import {
 import { ActiveSessions, type ActiveSession } from "./ActiveSessions";
 import { sessionPillStatus } from "./ActiveSessions.model";
 
+// Keep the dialog inline in the minimal DOM used by this test.
+vi.mock("@/shared/ui/Dialog", () => ({
+  Dialog: ({ children, open }: { children: React.ReactNode; open: boolean }) =>
+    open ? children : null,
+  DialogContent: "section",
+  DialogHeader: "header",
+  DialogTitle: "h2",
+  DialogDescription: "p",
+  DialogFooter: "footer",
+}));
+
 const session = (over: Partial<ActiveSession> = {}): ActiveSession => ({
   sessionId: "session-1",
   name: "fullmag-python-live",
@@ -47,6 +58,36 @@ describe("ActiveSessions", () => {
     expect(html).toContain('data-session-current="false"');
   });
 
+  it("keeps a failed close visible and refuses to retry it against a different epoch", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const onClose = vi.fn(async () => {
+      throw new Error("Session is busy");
+    });
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    const render = (sessionScope: string) =>
+      root.render(
+        <ActiveSessions onOpen={vi.fn()} onClose={onClose} sessions={[session({ sessionScope })]} />,
+      );
+    const button = (text: string) =>
+      findElement(container, (el) => el.tagName === "BUTTON" && el.textContent.trim() === text, text);
+    try {
+      await act(async () => render("epoch-1"));
+      await act(async () => button("Close").click());
+      await act(async () => button("Close simulation").click());
+      expect(container.textContent).toContain("Session is busy");
+      await act(async () => render("epoch-2"));
+      expect(container.textContent).toContain("This session changed or closed");
+      await act(async () => button("Close simulation").click());
+      expect(onClose).toHaveBeenCalledOnce();
+      await act(async () => button("Cancel").click());
+      expect(container.textContent).not.toContain("This session changed or closed");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it("colours lifecycle words by meaning", () => {
     expect(sessionPillStatus("running")).toBe("running");
     expect(sessionPillStatus("failed")).toBe("failed");
@@ -58,7 +99,7 @@ describe("ActiveSessions", () => {
     expect(sessionPillStatus("something_new")).toBe("draft");
   });
 
-  it("forwards sessionId and sessionScope when closing an active session", async () => {
+  it("requires confirmation before closing the selected session in its captured scope", async () => {
     const dom = installSimulationPreparationTestDom();
     const onClose = vi.fn();
     const scope = "session=session-1&epoch=session-1%404&request_scope_epoch=api%3A4";
@@ -82,6 +123,14 @@ describe("ActiveSessions", () => {
       await act(async () => {
         closeButton.click();
       });
+      expect(onClose).not.toHaveBeenCalled();
+      const confirm = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent.trim() === "Close simulation",
+        "Confirm close",
+      );
+      await act(async () => confirm.click());
+      expect(onClose).toHaveBeenCalledOnce();
       expect(onClose).toHaveBeenCalledWith("session-1", scope);
     } finally {
       await act(async () => root.unmount());

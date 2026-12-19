@@ -70,9 +70,14 @@
 @import "../src/design/styles/diagnostic-recorder.css" layer(fm-modules);
 @import "../src/design/styles/material-library.css" layer(fm-modules);
 @import "../src/design/styles/components/visualization-debug.css" layer(fm-modules);
+@import "../src/design/styles/session-assembly.css" layer(fm-modules);
 @import "../src/design/styles/start-screen.css" layer(fm-modules);
 @import "../src/design/styles/start-authoring.css" layer(fm-modules);
 @import "../src/design/styles/start-reference.css" layer(fm-modules);
 @import "../src/design/styles/microlab.css" layer(fm-modules);
 @import "../src/design/styles/dialog-compute-engine.css" layer(fm-modules);
 @import "../src/design/styles/start-compute.css" layer(fm-modules);
+@import "../src/design/styles/start-studio.css" layer(fm-modules);
+@import "../src/design/styles/start-studio-library.css" layer(fm-modules);
+@import "../src/design/styles/start-studio-data.css" layer(fm-modules);
+@import "../src/design/styles/start-studio-settings.css" layer(fm-modules);

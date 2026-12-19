@@ -3098,7 +3098,13 @@ pub async fn patch_authoring_study_runtime(
         scene.study.requested_backend = value;
     }
     if let Some(value) = req.requested_device {
+        let switched_to_cpu = value.trim().eq_ignore_ascii_case("cpu");
         scene.study.requested_device = value;
+        if switched_to_cpu && req.gpu_selection.is_none() {
+            if let Some(resources) = scene.study.compute_resources.as_mut() {
+                resources.gpu = None;
+            }
+        }
     }
     if let Some(value) = req.requested_precision {
         scene.study.requested_precision = value;
@@ -4111,6 +4117,20 @@ fn apply_scene_merge_patch(
     merge_patch_value(&mut scene_value, merge_patch);
     let mut patched: SceneDocument = serde_json::from_value(scene_value)
         .map_err(|error| ApiError::bad_request(format!("invalid scene patch payload: {error}")))?;
+    let patch_sets_cpu = patch_study
+        .and_then(|study| study.get("requested_device"))
+        .and_then(Value::as_str)
+        .is_some_and(|device| device.trim().eq_ignore_ascii_case("cpu"));
+    let patch_requests_gpu_resource = patch_study
+        .and_then(|study| study.get("compute_resources"))
+        .and_then(Value::as_object)
+        .and_then(|resources| resources.get("gpu"))
+        .is_some_and(|gpu| !gpu.is_null());
+    if patch_sets_cpu && !patch_requests_gpu_resource {
+        if let Some(resources) = patched.study.compute_resources.as_mut() {
+            resources.gpu = None;
+        }
+    }
     if !inheriting_run_stage_indices.is_empty() {
         for idx in inheriting_run_stage_indices {
             if let Some(stage) = patched.study.stages.get_mut(idx) {

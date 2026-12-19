@@ -4,7 +4,7 @@
 //! root, stable host identity, topology digest, policy revision, and policy
 //! owner epoch are supplied by the caller. The inventory producer has a
 //! separate lease identity and epoch owned by this ledger. A native session
-//! writer lock serializes all reads and publications across handles/processes.
+//! writer lock serializes publications and fences shared inventory reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -943,6 +943,15 @@ struct HostPolicyHistoryEntry {
 }
 
 impl HostResourceLedgerDocument {
+    fn into_snapshot(self) -> Result<HostResourceLedgerSnapshot> {
+        Ok(HostResourceLedgerSnapshot {
+            policy_history_sha256: self.policy_history_sha256()?,
+            policy: self.policy,
+            reservations: self.reservations,
+            node_policy: self.node_policy,
+        })
+    }
+
     fn policy_history_sha256(&self) -> Result<Option<String>> {
         if self.policy_history.is_empty() {
             return Ok(None);
@@ -1084,6 +1093,15 @@ impl HostResourceLedgerSnapshot {
         }
         Ok(crate::canonical_json_sha256(&value))
     }
+}
+
+/// A single read-only view for platform diagnostics. Admission still requires
+/// a fresh sample and an independent reservation transaction.
+#[derive(Debug)]
+pub struct HostComputeNodeObservation {
+    pub snapshot: ComputeNodeSnapshot,
+    pub host_owner_current: bool,
+    pub ledger: HostResourceLedgerSnapshot,
 }
 
 /// Result of publishing one revision-fenced host observation.
@@ -2478,6 +2496,57 @@ impl HostResourceLedger {
         let application_state_root =
             crate::host_ledger_registry::application_state_root_from_environment()?;
         Self::open_for_application(&application_state_root, root, policy)
+    }
+
+    /// Read the configured host without making browser polling a ledger writer.
+    pub fn observe_compute_node_for_current_application(
+        root: &Path,
+        policy: HostResourceLedgerPolicy,
+    ) -> Result<Option<HostComputeNodeObservation>> {
+        let state_root = crate::host_ledger_registry::application_state_root_from_environment()?;
+        Self::observe_compute_node_for_application(&state_root, root, policy)
+    }
+
+    fn observe_compute_node_for_application(
+        state_root: &Path,
+        root: &Path,
+        policy: HostResourceLedgerPolicy,
+    ) -> Result<Option<HostComputeNodeObservation>> {
+        let root = crate::host_ledger_registry::require_pinned_host_ledger_root(
+            state_root, root, &policy,
+        )?;
+        let ledger = Self::new(canonical_ledger_root(&root, false)?, policy);
+        let _read = crate::writer::ReadTransaction::acquire_validated(&ledger.root)?;
+        let document = ledger.read_document_locked()?;
+        let snapshot = ledger.read_compute_node_snapshot_from_document_locked(&document)?;
+        // v4+ document validation already checks the readiness and snapshot CAS
+        // together. Legacy ledgers keep their readiness in a separate file.
+        if !document.has_runtime_state() && ledger.policy.requires_runtime_readiness() {
+            let readiness = ledger.read_runtime_readiness_locked()?;
+            if let Some(snapshot) = &snapshot {
+                validate_v2_snapshot_static_against_readiness(&ledger.policy, &readiness, snapshot)?;
+            }
+        }
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        if snapshot.node_id != ledger.node_id()
+            || snapshot.runtime_owner_id != ledger.owner_id()
+            || snapshot.owner_epoch != ledger.policy.owner_epoch
+        {
+            bail!("compute-node snapshot does not match the configured host owner");
+        }
+        let host_owner_current = snapshot.schema_version
+            == crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2
+            && ledger.active_inventory_owner_locked()?.is_some_and(|owner| {
+                snapshot.host_owner_id.as_deref() == Some(owner.host_owner_id.as_str())
+                    && snapshot.host_owner_epoch == Some(owner.host_owner_epoch)
+            });
+        Ok(Some(HostComputeNodeObservation {
+            snapshot,
+            host_owner_current,
+            ledger: document.into_snapshot()?,
+        }))
     }
 
     /// Low-level initializer for same-crate persistence tests.
@@ -4165,7 +4234,13 @@ impl HostResourceLedger {
     }
 
     fn read_compute_node_snapshot_locked(&self) -> Result<Option<ComputeNodeSnapshot>> {
-        let document = self.read_document_locked()?;
+        self.read_compute_node_snapshot_from_document_locked(&self.read_document_locked()?)
+    }
+
+    fn read_compute_node_snapshot_from_document_locked(
+        &self,
+        document: &HostResourceLedgerDocument,
+    ) -> Result<Option<ComputeNodeSnapshot>> {
         if document.has_runtime_state() {
             let Some(state) = document.runtime_state.as_ref() else {
                 bail!("v4 host resource ledger is missing runtime state");
@@ -4214,13 +4289,7 @@ impl HostResourceLedger {
     /// lock. Missing or corrupt state is never interpreted as an empty ledger.
     pub fn read(&self) -> Result<HostResourceLedgerSnapshot> {
         let _host_writer = self.writer.acquire()?;
-        let document = self.read_document_locked()?;
-        Ok(HostResourceLedgerSnapshot {
-            policy_history_sha256: document.policy_history_sha256()?,
-            policy: document.policy,
-            reservations: document.reservations,
-            node_policy: document.node_policy,
-        })
+        self.read_document_locked()?.into_snapshot()
     }
 
     /// Observe one validated immutable snapshot without acquiring the writer.
@@ -4253,13 +4322,7 @@ impl HostResourceLedger {
             return Err(anyhow::Error::new(crate::writer::StoreWriterBusy)
                 .context("host ledger observation changed during validation"));
         }
-        let document = validation?;
-        Ok(HostResourceLedgerSnapshot {
-            policy_history_sha256: document.policy_history_sha256()?,
-            policy: document.policy,
-            reservations: document.reservations,
-            node_policy: document.node_policy,
-        })
+        validation?.into_snapshot()
     }
 
     /// Run a controlled runtime-recovery operation while the complete host
@@ -5980,7 +6043,10 @@ fn open_inventory_owner_lock(
         }
     }
 
-    match file.try_lock() {
+    // Only the producer takes an exclusive lease. Concurrent diagnostic
+    // probes must not mistake each other's shared locks for a live producer.
+    let attempt = if create_if_missing { file.try_lock() } else { file.try_lock_shared() };
+    match attempt {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(InventoryOwnerLockAttempt::Busy),
         Err(TryLockError::Error(error)) => {
@@ -8672,6 +8738,71 @@ mod tests {
         assert!(missing
             .to_string()
             .contains("must advance within one boot"));
+    }
+
+    #[test]
+    fn compute_node_observation_shares_read_fences_without_writing_during_startup() {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().join("ledger");
+        let registry = state.path().join(crate::host_ledger_registry::HOST_LEDGER_ROOT_REGISTRY_DIRECTORY);
+        let mut policy = policy();
+        policy.schema_version = HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V2.into();
+        let readiness = v4_readiness(&policy, &"1".repeat(64), &"2".repeat(64));
+        let ledger = HostResourceLedger::initialize_or_upgrade_with_readiness_for_application(
+            state.path(), &root, policy.clone(), readiness,
+        ).unwrap();
+        let observe = || HostResourceLedger::observe_compute_node_for_application(
+            state.path(), &root, policy.clone(),
+        );
+        let owners = || [registry.as_path(), root.as_path()].map(|path| {
+            fs::read(path.join("WRITER.owner.json")).unwrap()
+        });
+        let before = owners();
+        let registry_reader = crate::writer::ReadTransaction::acquire(&registry).unwrap();
+        let ledger_reader = crate::writer::ReadTransaction::acquire(&root).unwrap();
+        assert!(observe().unwrap().is_none());
+        drop(ledger_reader);
+        drop(registry_reader);
+        assert!(observe().unwrap().is_none());
+        assert_eq!(owners(), before);
+
+        let writer = ledger.writer.acquire().unwrap();
+        assert!(observe().unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(writer);
+        fs::write(root.join(HOST_RESOURCE_LEDGER_MARKER_FILE), b"corrupt").unwrap();
+        assert!(!observe().unwrap_err().is::<crate::StoreWriterBusy>());
+    }
+
+    #[test]
+    fn compute_node_observation_distinguishes_the_producer_from_another_reader() {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().join("ledger");
+        let policy = policy();
+        let ledger = HostResourceLedger::initialize_for_application(
+            state.path(), &root, policy.clone(),
+        ).unwrap();
+        let owner = ledger.try_acquire_inventory_owner().unwrap().unwrap();
+        let mut sample = compute_node_snapshot(&policy, ledger.node_id(), chrono::Utc::now(), 1, 1);
+        sample.schema_version = crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2.into();
+        sample.runtime_owner_id = ledger.owner_id();
+        sample.host_owner_id = Some(owner.descriptor().host_owner_id.clone());
+        sample.host_owner_epoch = Some(owner.descriptor().host_owner_epoch);
+        ledger.publish_compute_node_snapshot_with_owner(&owner, &sample).unwrap();
+        let observe = || HostResourceLedger::observe_compute_node_for_application(
+            state.path(), &root, policy.clone(),
+        ).unwrap().unwrap();
+        let observed = observe();
+        assert_eq!(observed.snapshot, sample);
+        assert_eq!(observed.ledger, ledger.read().unwrap());
+        assert!(observed.host_owner_current);
+        drop(owner);
+
+        let peer = File::open(root.join(HOST_INVENTORY_OWNER_LOCK_FILE)).unwrap();
+        peer.try_lock_shared().unwrap();
+        assert!(!observe().host_owner_current);
+        drop(peer);
+        let _next_owner = ledger.try_acquire_inventory_owner().unwrap().unwrap();
+        assert!(!observe().host_owner_current);
     }
 
     #[test]

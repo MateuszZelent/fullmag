@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 
 import { cn } from "@/shared/utils/className";
 
@@ -6,6 +6,8 @@ export interface SegmentedControlOption<T extends string> {
   accessibleLabel?: string;
   disabled?: boolean;
   label: string;
+  /** Optional decorative mark. The label remains the accessible name. */
+  leadingIcon?: ReactNode;
   value: T;
 }
 
@@ -129,6 +131,7 @@ export function SegmentedControl<T extends string>({
             }}
             onKeyDown={(event) => selectByKeyboard(event, index)}
           >
+            {option.leadingIcon && <span aria-hidden="true">{option.leadingIcon}</span>}
             {option.label}
           </button>
         );

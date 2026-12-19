@@ -28,8 +28,8 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
   {
     commandId: "start.new-fdm",
     description:
-      "Structured finite-difference grid. GPU-accelerated, best for large uniform geometries.",
-    foot: "empty problem",
+      "Finite differences on a regular grid.",
+    foot: "Regular grid",
     icon: Grid3x3,
     id: "fdm",
     keys: "Control+N",
@@ -40,8 +40,8 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
   {
     commandId: "start.new-fem",
     description:
-      "Unstructured tetrahedral mesh. Curved bodies, Bloch-periodic eigenmode studies.",
-    foot: "empty problem",
+      "Finite elements on a tetrahedral mesh.",
+    foot: "Tetrahedral mesh",
     icon: Triangle,
     id: "fem",
     keys: "Control+Shift+N",
@@ -65,7 +65,7 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
     commandId: "start.import",
     description:
       "Bring in an existing model from another micromagnetic package or a Fullmag archive.",
-    foot: ".mif · .mx3 · .mph · .fms",
+    foot: ".fms · .py · .mx3 · .stl",
     icon: Import,
     id: "import",
     keys: "Control+I",
@@ -89,7 +89,7 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
     commandId: "start.open-script",
     description:
       "Add a Python script to your recent work. Fullmag lists it with its last use and last run.",
-    foot: ".py · desktop app",
+    foot: ".py · local or server file",
     icon: FileCode2,
     id: "script",
     name: "Open script…",

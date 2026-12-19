@@ -862,6 +862,7 @@ fn make_b1_hysteresis_study(field_values_mt: Vec<f64>, use_direct_minimizer: boo
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

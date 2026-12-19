@@ -715,6 +715,7 @@ fn b5_t0_voronoi_vortex_hysteresis_4lane_landscape_and_zarr() {
             circuit_id: None,
             bias_field_mT: None,
             dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,

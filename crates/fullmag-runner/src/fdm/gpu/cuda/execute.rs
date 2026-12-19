@@ -1779,6 +1779,7 @@ impl CudaFdmSessionKey {
         cuda_device_index: Option<u32>,
         plan: &FdmPlanIR,
         use_adaptive_batch: bool,
+        normalize_integrator: bool,
     ) -> Self {
         Self {
             requested_backend,
@@ -1792,9 +1793,12 @@ impl CudaFdmSessionKey {
                 plan.cell_size[2].to_bits(),
             ],
             precision: plan.precision,
-            integrator: plan
-                .integrator
-                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            integrator: if normalize_integrator {
+                fullmag_ir::IntegratorChoice::Heun
+            } else {
+                plan.integrator
+                    .unwrap_or(fullmag_ir::IntegratorChoice::Heun)
+            },
             enable_exchange: plan.enable_exchange,
             enable_demag: plan.enable_demag,
             use_adaptive_batch,
@@ -1862,6 +1866,13 @@ pub(crate) struct PersistentCudaFdmSession {
     configured_vortex_key: Option<[u64; 4]>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentCudaFdmSessionStats,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
+    supervisor_ring_allocated: bool,
+    supervisor_thermal_prepared: bool,
+    current_integrator: fullmag_ir::IntegratorChoice,
+    current_thermal_k: f64,
+    current_thermal_seed: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1873,7 +1884,82 @@ impl PersistentCudaFdmSession {
             configured_vortex_key: None,
             resident_magnetization: None,
             stats: PersistentCudaFdmSessionStats::default(),
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+            supervisor_ring_allocated: false,
+            supervisor_thermal_prepared: false,
+            current_integrator: fullmag_ir::IntegratorChoice::Heun,
+            current_thermal_k: 0.0,
+            current_thermal_seed: 0,
         }
+    }
+
+    pub(crate) fn configure_supervisor(
+        &mut self,
+        ring_slot_count: u32,
+        needs_thermal_prealloc: bool,
+    ) {
+        self.supervisor_ring_slot_count = ring_slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+    }
+
+    pub(crate) fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_save_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_save_slot(slot)
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_restore_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_restore_slot(slot)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_perturb called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_perturb(angle_rad, mode_flags, seed)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_set_thermal(
+        &mut self,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_set_thermal called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.set_thermal(temperature_k, seed)?;
+        self.current_thermal_k = temperature_k;
+        self.current_thermal_seed = seed;
+        Ok(())
+    }
+
+    pub(crate) fn copy_resident_m(&self, cell_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
+        let backend = self.backend.as_ref().ok_or_else(|| RunError {
+            message: "CUDA FDM copy_resident_m called without active persistent backend".to_string(),
+        })?;
+        backend.copy_m(cell_count)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1881,6 +1967,10 @@ impl PersistentCudaFdmSession {
         self.key = None;
         self.configured_vortex_key = None;
         self.resident_magnetization = None;
+        self.supervisor_ring_allocated = false;
+        self.supervisor_thermal_prepared = false;
+        self.current_thermal_k = 0.0;
+        self.current_thermal_seed = 0;
     }
 
     #[cfg(test)]
@@ -1912,6 +2002,8 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             None,
+            false,
+            false,
         )
     }
 
@@ -1940,6 +2032,36 @@ impl PersistentCudaFdmSession {
             terminal,
             Some(self),
             terminal_vortex,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_cuda_fdm_device_resident(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+        use_device_state: bool,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            &[],
+            None,
+            None,
+            None,
+            Some(self),
+            terminal_vortex,
+            true,
+            use_device_state,
         )
     }
 }
@@ -1968,6 +2090,8 @@ pub(crate) fn execute_cuda_fdm(
         terminal,
         None,
         None,
+        false,
+        false,
     )
 }
 
@@ -1996,6 +2120,8 @@ pub(crate) fn execute_cuda_fdm_with_terminal_vortex(
         terminal,
         None,
         terminal_vortex,
+        false,
+        false,
     )
 }
 
@@ -2030,6 +2156,8 @@ fn execute_cuda_fdm_impl(
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
     terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
     let output_clock = FieldScheduleClock::for_fdm(plan);
@@ -2197,7 +2325,13 @@ fn execute_cuda_fdm_impl(
             message: "FDM CUDA step recovery cannot combine with persistent, terminal, autosave, or vortex state".to_string(),
         });
     }
-    let use_adaptive_batch = !static_probe && solver_recovery.is_none()
+    let supervisor_active = persistent_session.as_deref().is_some_and(|session| {
+        session.supervisor_ring_slot_count > 0 || session.supervisor_needs_thermal_prealloc
+    });
+    let allow_thermal = persistent_session
+        .as_deref()
+        .is_some_and(|session| session.supervisor_needs_thermal_prealloc);
+    let use_adaptive_batch = !static_probe && !supervisor_active && solver_recovery.is_none()
         && adaptive_batch_execution_eligible(
             plan,
             live.is_some(),
@@ -2210,8 +2344,8 @@ fn execute_cuda_fdm_impl(
         && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && plan.frozen_spins.is_none()
-        && plan.temperature.unwrap_or(0.0) <= 0.0
-        && plan.thermal_seed_config.is_none()
+        && (allow_thermal
+            || (plan.temperature.unwrap_or(0.0) <= 0.0 && plan.thermal_seed_config.is_none()))
         && plan.slonczewski_time_expression.is_none()
         && plan.oersted_time_dep_kind == 0
         && plan.elastodynamics.is_none()
@@ -2221,7 +2355,7 @@ fn execute_cuda_fdm_impl(
     // Reused interactive contexts retain their preview capacity. A standalone
     // run with the explicitly disabled cadence and no display selector still
     // uses the same science-output pipeline and can publish progress.
-    let enable_async_preview_pool = persistent_eligible
+    let enable_async_preview_pool = (persistent_eligible && !skip_m_download)
         || !live.as_ref().is_some_and(|consumer| {
             consumer.display_selection.is_none()
                 && consumer.field_cadence.every_n() == u64::MAX
@@ -2250,10 +2384,20 @@ fn execute_cuda_fdm_impl(
             cuda_device_index,
             plan,
             use_adaptive_batch,
+            supervisor_active,
         )
     });
     let mut reused_without_upload = false;
     let mut configured_vortex_key = None;
+    let desired_integrator = plan
+        .integrator
+        .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+    let desired_temp_k = plan.temperature.unwrap_or(0.0);
+    let desired_thermal_seed = plan
+        .thermal_seed_config
+        .as_ref()
+        .and_then(|cfg| cfg.seed)
+        .unwrap_or(0);
     let mut backend = if let (Some(session), Some(key)) =
         (persistent_session.as_deref_mut(), persistent_key.as_ref())
     {
@@ -2269,11 +2413,25 @@ fn execute_cuda_fdm_impl(
             let resident = session.resident_magnetization.take();
             session.key = None;
             session.configured_vortex_key = None;
+            if session.current_integrator != desired_integrator {
+                backend.set_integrator(desired_integrator)?;
+                session.current_integrator = desired_integrator;
+            }
             backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
             if plan.material.alpha_field.is_none() {
                 backend.set_uniform_damping(plan.material.damping)?;
             }
-            let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
+            if session.supervisor_thermal_prepared
+                && (desired_temp_k.to_bits() != session.current_thermal_k.to_bits()
+                    || (desired_temp_k > 0.0
+                        && desired_thermal_seed != session.current_thermal_seed))
+            {
+                backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                session.current_thermal_k = desired_temp_k;
+                session.current_thermal_seed = desired_thermal_seed;
+            }
+            let needs_upload =
+                !use_device_state && resident.as_deref() != Some(plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&plan.initial_magnetization)?;
                 session.stats.magnetization_upload_count += 1;
@@ -2287,7 +2445,21 @@ fn execute_cuda_fdm_impl(
         } else {
             session.clear();
             configured_vortex_key = None;
-            let backend = create_backend()?;
+            let mut backend = create_backend()?;
+            if session.supervisor_ring_slot_count > 0 {
+                backend.supervisor_alloc_ring(session.supervisor_ring_slot_count)?;
+                session.supervisor_ring_allocated = true;
+            }
+            if session.supervisor_needs_thermal_prealloc {
+                backend.supervisor_prepare_thermal()?;
+                session.supervisor_thermal_prepared = true;
+                if desired_temp_k > 0.0 {
+                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                }
+            }
+            session.current_integrator = desired_integrator;
+            session.current_thermal_k = desired_temp_k;
+            session.current_thermal_seed = desired_thermal_seed;
             session.stats.create_count += 1;
             session.stats.create_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             session.stats.magnetization_upload_count += 1;
@@ -2421,7 +2593,9 @@ fn execute_cuda_fdm_impl(
             None => {}
         }
     }
-    let initial_magnetization = if reused_without_upload {
+    let initial_magnetization = if skip_m_download {
+        Vec::new()
+    } else if reused_without_upload {
         plan.initial_magnetization.clone()
     } else {
         backend.copy_m(cell_count)?
@@ -2575,12 +2749,20 @@ fn execute_cuda_fdm_impl(
         } else {
             current_stats.clone()
         };
-    backend.apply_average_m_to_step_stats_from_values(
-        &mut initial_scalar_stats,
-        &initial_magnetization,
-    );
-    if has_active_regional_drive_energy {
-        apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+    if !initial_magnetization.is_empty() {
+        backend.apply_average_m_to_step_stats_from_values(
+            &mut initial_scalar_stats,
+            &initial_magnetization,
+        );
+        if has_active_regional_drive_energy {
+            apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+        }
+    } else {
+        let [mx, my, mz] = backend.average_magnetization()?;
+        initial_scalar_stats.mx = mx;
+        initial_scalar_stats.my = my;
+        initial_scalar_stats.mz = mz;
+        ensure_single_object_scalars(&mut initial_scalar_stats, "free");
     }
     if track_vortex_during_run {
         let vc = backend.snapshot_mtj_observables_v1(false, true)?.1;
@@ -3360,8 +3542,9 @@ fn execute_cuda_fdm_impl(
         }
     }
 
-    let final_magnetization = if let Some(cached) = magnetization_cache.take_for_step(terminal_step)
-    {
+    let final_magnetization = if skip_m_download {
+        Vec::new()
+    } else if let Some(cached) = magnetization_cache.take_for_step(terminal_step) {
         cached
     } else if terminal_step == 0 && !direct_minimizer_ran {
         initial_magnetization.clone()
@@ -3370,17 +3553,26 @@ fn execute_cuda_fdm_impl(
     };
     if let Some(final_stats) = latest_stats.as_mut() {
         final_stats.fsal_reused |= any_fsal_reused;
-        apply_average_m_to_step_stats_with_active_mask(
-            final_stats,
-            &final_magnetization,
-            plan.active_mask.as_deref(),
-            plan.material.ms_field.as_deref(),
-        );
-        if has_active_regional_drive_energy {
-            apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+        if !final_magnetization.is_empty() {
+            apply_average_m_to_step_stats_with_active_mask(
+                final_stats,
+                &final_magnetization,
+                plan.active_mask.as_deref(),
+                plan.material.ms_field.as_deref(),
+            );
+            if has_active_regional_drive_energy {
+                apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+            }
+        } else {
+            let [mx, my, mz] = backend.average_magnetization()?;
+            final_stats.mx = mx;
+            final_stats.my = my;
+            final_stats.mz = mz;
+            ensure_single_object_scalars(final_stats, "free");
         }
     }
-    let accepted_state_snapshot = if plan.spin_transport_plans.is_empty()
+    let accepted_state_snapshot = if !skip_m_download
+        && plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
         && (plan.frozen_spins.is_none() || terminal.is_some())
         && plan.temperature.unwrap_or(0.0) <= 0.0
@@ -3733,7 +3925,11 @@ fn execute_cuda_fdm_impl(
         session.backend = Some(backend);
         session.key = Some(key);
         session.configured_vortex_key = configured_vortex_key;
-        session.resident_magnetization = Some(final_magnetization.clone());
+        session.resident_magnetization = if skip_m_download {
+            None
+        } else {
+            Some(final_magnetization.clone())
+        };
     }
 
     Ok(ExecutedRun {

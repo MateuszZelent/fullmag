@@ -122,6 +122,7 @@ impl LiveFixture {
             terminal_field_budget: 0,
             live_demand,
             last_stats: None,
+            last_hysteresis_progress: None,
         };
         Self {
             root,

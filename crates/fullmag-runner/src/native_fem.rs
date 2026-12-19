@@ -10096,6 +10096,102 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    pub(crate) fn supervisor_alloc_ring(&mut self, slot_count: u32) -> Result<(), RunError> {
+        let rc =
+            unsafe { ffi::fullmag_fem_backend_supervisor_alloc_ring_v1(self.handle, slot_count) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM supervisor_alloc_ring failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let rc = unsafe { ffi::fullmag_fem_backend_supervisor_save_slot_v1(self.handle, slot) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM supervisor_save_slot failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let rc = unsafe { ffi::fullmag_fem_backend_supervisor_restore_slot_v1(self.handle, slot) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM supervisor_restore_slot failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_supervisor_perturb_v1(self.handle, angle_rad, mode_flags, seed)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM supervisor_perturb failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_prepare_thermal(&mut self) -> Result<(), RunError> {
+        let rc = unsafe { ffi::fullmag_fem_backend_supervisor_prepare_thermal_v1(self.handle) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM supervisor_prepare_thermal failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_thermal(
+        &mut self,
+        temperature_k: f64,
+        thermal_seed: u64,
+    ) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_set_thermal_v1(self.handle, temperature_k, thermal_seed)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM set_thermal failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_integrator(
+        &mut self,
+        integrator: fullmag_ir::IntegratorChoice,
+    ) -> Result<(), RunError> {
+        let native_integrator = match integrator {
+            fullmag_ir::IntegratorChoice::Heun => {
+                ffi::fullmag_fem_integrator::FULLMAG_FEM_INTEGRATOR_HEUN
+            }
+            fullmag_ir::IntegratorChoice::Rk4 => {
+                ffi::fullmag_fem_integrator::FULLMAG_FEM_INTEGRATOR_RK4
+            }
+            fullmag_ir::IntegratorChoice::Rk23 => {
+                ffi::fullmag_fem_integrator::FULLMAG_FEM_INTEGRATOR_RK23_BS
+            }
+            fullmag_ir::IntegratorChoice::Rk45 => {
+                ffi::fullmag_fem_integrator::FULLMAG_FEM_INTEGRATOR_RK45_DP54
+            }
+            other => {
+                return Err(RunError {
+                    message: format!(
+                        "native FEM backend does not support integrator {other:?}; supported: Heun, Rk4, Rk23, Rk45"
+                    ),
+                });
+            }
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_set_integrator_v1(self.handle, native_integrator)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM set_integrator failed"));
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn apply_demag_tangent(&mut self, delta_m: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, RunError> {
         let delta_m_flat = delta_m
@@ -11968,6 +12064,7 @@ impl NativeFemSessionKey {
         engine: crate::dispatch::FemEngine,
         execution_mode: fullmag_ir::ExecutionMode,
         plan: &fullmag_ir::FemPlanIR,
+        normalize_integrator: bool,
     ) -> Result<Self, RunError> {
         Ok(Self {
             engine,
@@ -11975,9 +12072,12 @@ impl NativeFemSessionKey {
             mfem_device_string: plan.mfem_device_string.clone(),
             gpu_device_index: plan.gpu_device_index,
             gpu_bb_preconditioner: plan.gpu_bb_preconditioner,
-            integrator: plan
-                .integrator
-                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            integrator: if normalize_integrator {
+                fullmag_ir::IntegratorChoice::Heun
+            } else {
+                plan.integrator
+                    .unwrap_or(fullmag_ir::IntegratorChoice::Heun)
+            },
             fe_order: plan.fe_order,
             node_count: plan.mesh.nodes.len(),
             cell_count: plan.mesh.cell_count(),
@@ -12063,6 +12163,13 @@ pub(crate) struct PersistentNativeFemSession {
     key: Option<NativeFemSessionKey>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentNativeFemSessionStats,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
+    supervisor_ring_allocated: bool,
+    supervisor_thermal_prepared: bool,
+    current_integrator: fullmag_ir::IntegratorChoice,
+    current_thermal_k: f64,
+    current_thermal_seed: u64,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -12249,13 +12356,91 @@ impl PersistentNativeFemSession {
             key: None,
             resident_magnetization: None,
             stats: PersistentNativeFemSessionStats::default(),
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+            supervisor_ring_allocated: false,
+            supervisor_thermal_prepared: false,
+            current_integrator: fullmag_ir::IntegratorChoice::Heun,
+            current_thermal_k: 0.0,
+            current_thermal_seed: 0,
         }
+    }
+
+    pub(crate) fn configure_supervisor(
+        &mut self,
+        ring_slot_count: u32,
+        needs_thermal_prealloc: bool,
+    ) {
+        self.supervisor_ring_slot_count = ring_slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+    }
+
+    pub(crate) fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "FEM supervisor_save_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_save_slot(slot)
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "FEM supervisor_restore_slot called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.supervisor_restore_slot(slot)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "FEM supervisor_perturb called without active persistent backend".to_string(),
+        })?;
+        backend.supervisor_perturb(angle_rad, mode_flags, seed)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_set_thermal(
+        &mut self,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "FEM supervisor_set_thermal called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.set_thermal(temperature_k, seed)?;
+        self.current_thermal_k = temperature_k;
+        self.current_thermal_seed = seed;
+        Ok(())
+    }
+
+    pub(crate) fn copy_resident_m(&self, node_count: usize) -> Result<Vec<[f64; 3]>, RunError> {
+        let backend = self.backend.as_ref().ok_or_else(|| RunError {
+            message: "FEM copy_resident_m called without active persistent backend".to_string(),
+        })?;
+        backend.copy_m(node_count)
     }
 
     pub(crate) fn clear(&mut self) {
         self.backend = None;
         self.key = None;
         self.resident_magnetization = None;
+        self.supervisor_ring_allocated = false;
+        self.supervisor_thermal_prepared = false;
+        self.current_thermal_k = 0.0;
+        self.current_thermal_seed = 0;
     }
 
     #[cfg(test)]
@@ -12264,6 +12449,13 @@ impl PersistentNativeFemSession {
     }
 
     pub(crate) fn is_eligible(plan: &fullmag_ir::FemPlanIR) -> bool {
+        Self::is_eligible_with_supervisor(plan, false)
+    }
+
+    pub(crate) fn is_eligible_with_supervisor(
+        plan: &fullmag_ir::FemPlanIR,
+        allow_thermal: bool,
+    ) -> bool {
         plan.precision == fullmag_ir::ExecutionPrecision::Double
             && plan.spin_transport_plans.is_empty()
             && plan.charge_transport_plans.is_empty()
@@ -12278,8 +12470,8 @@ impl PersistentNativeFemSession {
             && plan.antenna_zeeman_masks.is_empty()
             && plan.mask_field_term_bases.is_empty()
             && plan.current_modules.is_empty()
-            && plan.temperature.unwrap_or(0.0) <= 0.0
-            && plan.thermal_seed_config.is_none()
+            && (allow_thermal
+                || (plan.temperature.unwrap_or(0.0) <= 0.0 && plan.thermal_seed_config.is_none()))
             && plan.time_stage.waveform_origin_time_s() == plan.time_stage.start_time_s
     }
 
@@ -12310,9 +12502,59 @@ impl PersistentNativeFemSession {
         plan: &fullmag_ir::FemPlanIR,
         stage_context: &crate::types::FemStageExecutionContext,
         until_seconds: f64,
+        live: Option<crate::types::LiveStepConsumer<'a>>,
+        execution_mode: fullmag_ir::ExecutionMode,
+        vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        self.execute_relax_with_context_impl(
+            engine_kind,
+            plan,
+            stage_context,
+            until_seconds,
+            live,
+            execution_mode,
+            vortex_terminal,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_relax_with_context_device_resident(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
+        execution_mode: fullmag_ir::ExecutionMode,
+        vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
+        use_device_state: bool,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        self.execute_relax_with_context_impl(
+            engine_kind,
+            plan,
+            stage_context,
+            until_seconds,
+            None,
+            execution_mode,
+            vortex_terminal,
+            true,
+            use_device_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_relax_with_context_impl<'a>(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
         mut live: Option<crate::types::LiveStepConsumer<'a>>,
         execution_mode: fullmag_ir::ExecutionMode,
         vortex_terminal: Option<&mtj_transport::NativeFemVortexTrackerContext>,
+        skip_m_download: bool,
+        use_device_state: bool,
     ) -> Result<crate::types::ExecutedRun, RunError> {
         crate::fem::relax::algorithm::check_algorithm_support(plan.relaxation.as_ref(), engine_kind)?;
         let engine = match engine_kind {
@@ -12336,13 +12578,14 @@ impl PersistentNativeFemSession {
         let runtime_plan = persistent_fem_plan_for_engine(engine, plan)?;
         if runtime_plan.gpu_bb_preconditioner.is_some()
             && (!native_fem_plan_requests_gpu_mfem_device(&runtime_plan)
-                || !runtime_plan.relaxation.as_ref().is_some_and(|control| {
+                || !(runtime_plan.relaxation.as_ref().is_some_and(|control| {
                     matches!(
                         control.algorithm,
                         fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
                             | fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped
                     )
-                }))
+                }) || (self.supervisor_needs_thermal_prealloc
+                    && runtime_plan.relaxation.is_none())))
         {
             return Err(RunError {
                 message: "gpu_bb_preconditioner requires GPU projected_gradient_bb execution"
@@ -12391,7 +12634,23 @@ impl PersistentNativeFemSession {
             });
         }
 
-        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan)?;
+        let supervisor_active =
+            self.supervisor_ring_slot_count > 0 || self.supervisor_needs_thermal_prealloc;
+        let desired_integrator = runtime_plan
+            .integrator
+            .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+        let desired_temp_k = runtime_plan.temperature.unwrap_or(0.0);
+        let desired_thermal_seed = runtime_plan
+            .thermal_seed_config
+            .as_ref()
+            .and_then(|cfg| cfg.seed)
+            .unwrap_or(0);
+        let key = NativeFemSessionKey::from_plan(
+            engine,
+            execution_mode,
+            &runtime_plan,
+            supervisor_active,
+        )?;
         let existing_backend = if self.key.as_ref() == Some(&key) {
             self.backend.take()
         } else {
@@ -12403,12 +12662,24 @@ impl PersistentNativeFemSession {
         let mut backend = if let Some(mut backend) = existing_backend {
             let resident = self.resident_magnetization.take();
             self.key = None;
+            if self.current_integrator != desired_integrator {
+                backend.set_integrator(desired_integrator)?;
+                self.current_integrator = desired_integrator;
+            }
             backend.reconfigure_hysteresis_stage(&runtime_plan)?;
             if runtime_plan.material.alpha_field.is_none() {
                 backend.set_uniform_damping(runtime_plan.material.damping)?;
             }
-            let needs_upload =
-                resident.as_deref() != Some(runtime_plan.initial_magnetization.as_slice());
+            if self.supervisor_thermal_prepared
+                && (desired_temp_k.to_bits() != self.current_thermal_k.to_bits()
+                    || (desired_temp_k > 0.0 && desired_thermal_seed != self.current_thermal_seed))
+            {
+                backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                self.current_thermal_k = desired_temp_k;
+                self.current_thermal_seed = desired_thermal_seed;
+            }
+            let needs_upload = !use_device_state
+                && resident.as_deref() != Some(runtime_plan.initial_magnetization.as_slice());
             if needs_upload {
                 backend.upload_magnetization(&runtime_plan.initial_magnetization)?;
                 self.stats.magnetization_upload_count += 1;
@@ -12440,6 +12711,20 @@ impl PersistentNativeFemSession {
                     execution_mode == fullmag_ir::ExecutionMode::Strict,
                 )?;
             }
+            if self.supervisor_ring_slot_count > 0 {
+                backend.supervisor_alloc_ring(self.supervisor_ring_slot_count)?;
+                self.supervisor_ring_allocated = true;
+            }
+            if self.supervisor_needs_thermal_prealloc {
+                backend.supervisor_prepare_thermal()?;
+                self.supervisor_thermal_prepared = true;
+                if desired_temp_k > 0.0 {
+                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                }
+            }
+            self.current_integrator = desired_integrator;
+            self.current_thermal_k = desired_temp_k;
+            self.current_thermal_seed = desired_thermal_seed;
             self.stats.create_count += 1;
             self.stats.magnetization_upload_count += 1;
             backend
@@ -12530,7 +12815,9 @@ impl PersistentNativeFemSession {
 
         let execution_engine = persistent_fem_execution_engine(&runtime_plan);
         let node_count = runtime_plan.mesh.nodes.len();
-        let initial_magnetization = if reused_without_upload {
+        let initial_magnetization = if skip_m_download {
+            Vec::new()
+        } else if reused_without_upload {
             runtime_plan.initial_magnetization.clone()
         } else {
             backend.copy_m(node_count)?
@@ -12767,38 +13054,44 @@ impl PersistentNativeFemSession {
             preview_handoff = outcome.preview_handoff;
         }
 
-        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
-            &mut backend,
-            engine,
-            &runtime_plan,
-            &fem_mesh_generation_id,
-            node_count,
-            initial_magnetization,
-            field_schedules,
-            live.as_mut(),
-            artifacts,
-            steps,
-            crate::fem::relax::finalize::NativeFemRelaxationFinalization {
-                latest_stats,
-                terminal_stats,
-                backend_completion,
-                cancelled,
-                paused,
-                preview_handoff,
-                fem_gpu_receipt_request: requires_gpu_execution_receipt.then(|| {
-                    if execution_mode == fullmag_ir::ExecutionMode::Strict {
-                        "strict_device".to_string()
-                    } else if native_execution_mode == "hybrid_legacy_sparse" {
-                        "hybrid".to_string()
-                    } else {
-                        "gpu".to_string()
-                    }
-                }),
-            },
-            vortex_terminal,
-            false,
-        )?;
-        self.resident_magnetization = Some(executed.result.final_magnetization.clone());
+        let executed =
+            crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex_and_options(
+                &mut backend,
+                engine,
+                &runtime_plan,
+                &fem_mesh_generation_id,
+                node_count,
+                initial_magnetization,
+                field_schedules,
+                live.as_mut(),
+                artifacts,
+                steps,
+                crate::fem::relax::finalize::NativeFemRelaxationFinalization {
+                    latest_stats,
+                    terminal_stats,
+                    backend_completion,
+                    cancelled,
+                    paused,
+                    preview_handoff,
+                    fem_gpu_receipt_request: requires_gpu_execution_receipt.then(|| {
+                        if execution_mode == fullmag_ir::ExecutionMode::Strict {
+                            "strict_device".to_string()
+                        } else if native_execution_mode == "hybrid_legacy_sparse" {
+                            "hybrid".to_string()
+                        } else {
+                            "gpu".to_string()
+                        }
+                    }),
+                },
+                vortex_terminal,
+                false,
+                skip_m_download,
+            )?;
+        self.resident_magnetization = if skip_m_download {
+            None
+        } else {
+            Some(executed.result.final_magnetization.clone())
+        };
         self.key = Some(key);
         self.backend = Some(backend);
         Ok(executed)
@@ -12903,7 +13196,7 @@ mod tests {
     fn persistent_mechanical_context_changes_with_strain_and_equal_size_mesh() {
         let mut plan = make_test_plan();
         let key = |p: &fullmag_ir::FemPlanIR| NativeFemSessionKey::from_plan(
-            crate::dispatch::FemEngine::CpuNative, fullmag_ir::ExecutionMode::Strict, p,
+            crate::dispatch::FemEngine::CpuNative, fullmag_ir::ExecutionMode::Strict, p, false,
         ).unwrap();
         plan.magnetoelastic = Some(fullmag_ir::FemMagnetoelasticPlanIR {
             b1: 1e6, b2: -4e6, prescribed_strain: Some([0.0; 6]),
@@ -15055,7 +15348,7 @@ mod tests {
     fn persistent_session_distinguishes_demag_factor_precision_and_tolerance() {
         let mut plan = with_poisson_demag(make_exchange_only_plan());
         let key = |p: &FemPlanIR| NativeFemSessionKey::from_plan(
-            crate::dispatch::FemEngine::NativeGpu, fullmag_ir::ExecutionMode::Strict, p,
+            crate::dispatch::FemEngine::NativeGpu, fullmag_ir::ExecutionMode::Strict, p, false,
         ).unwrap();
         plan.demag_solver_policy = Some(FemLinearSolverPolicy {
             gpu_strategy: "cudss".to_string(),

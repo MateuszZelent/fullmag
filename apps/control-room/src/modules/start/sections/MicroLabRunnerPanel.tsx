@@ -28,8 +28,12 @@ import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui/AlertDialog";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
+import {
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
+} from "@/shared/ui/Dialog";
 import { Input } from "@/shared/ui/Input";
 import { RadioGroup, RadioGroupItem } from "@/shared/ui/RadioGroup";
+import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 
 import type { Catalog } from "./microLabActivity";
 import {
@@ -122,6 +126,7 @@ function parseTimeLimit(value: string): boolean {
 export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   const id = useId();
   const [preset] = useState(() => runnerPreset(typeof window === "undefined" ? "" : window.location.hash, catalog));
+  const [reservationOpen, setReservationOpen] = useState(Boolean(preset && !runners.pendingReservation));
   const [preferences, setPreferences] = useState<RunnerPreferences>(() => ({
     ...readRunnerPreferences(accountId, catalog), ...preset,
   }));
@@ -196,6 +201,17 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
 
   useEffect(() => () => probe.current?.abort(), [readinessKey, runners.checkReadiness]);
 
+  function showReservation(open: boolean) {
+    if (!open) {
+      probe.current?.abort();
+      probe.current = null;
+      setChecking(false);
+      setChecked(null);
+      setAttempted(false);
+    }
+    setReservationOpen(open);
+  }
+
   function update(patch: Partial<RunnerPreferences>) {
     const next = { ...preferences, ...patch };
     setConfirmation(null);
@@ -228,7 +244,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   async function reserve(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAttempted(true);
-    if (validation || !readinessFresh || !runners.readiness?.can_reserve || runners.pendingReservation) return;
+    if (validation || !readinessFresh || !runners.readiness?.can_reserve ||
+      runners.readiness.existing_runner_id || runners.submitting || runners.pendingReservation) return;
     const receipt = await runners.reserve({
       project_id: preferences.project!,
       partition: selectedPartition!,
@@ -243,8 +260,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
 
   function confirmReservation(receipt: RunnerReceipt | null) {
     if (!receipt) return;
-    setAttempted(false);
-    setChecked(null);
+    showReservation(false);
     setSaved(writeRunnerPreferences(accountId, preferences));
     setConfirmation(receipt);
   }
@@ -272,7 +288,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     if (!releaseTarget) return;
     await runners.control(releaseTarget.runner_id, {
       action: "release",
-      request_id: crypto.randomUUID(),
+      request_id: safeRandomUuid(),
     });
     setReleaseTarget(null);
   }
@@ -280,63 +296,31 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   async function resume(runner: RunnerSummary) {
     await runners.control(runner.runner_id, {
       action: "resume",
-      request_id: crypto.randomUUID(),
+      request_id: safeRandomUuid(),
     });
   }
 
-  return (
-    <section aria-labelledby={`${id}-title`} className="fm-runner-panel">
-      <header className="fm-runner-panel__header">
-        <div>
-          <span className="fm-runner-panel__eyebrow">PCSS · shared compute</span>
-          <h2 id={`${id}-title`}>Shared runners</h2>
-          <p>Share one PCSS allocation across simulations. Calculations run one at a time.</p>
-        </div>
-        <div className="fm-runner-panel__header-actions">
-          <Badge variant={activeCount ? "success" : "secondary"}>{activeCount} active</Badge>
-          <Button aria-label="Refresh runner list" disabled={runners.loading} onClick={() => void runners.refresh()} size="sm" type="button" variant="secondary">
-            {runners.loading ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <RefreshCw aria-hidden="true" size={14} />}
-            Refresh
-          </Button>
-        </div>
-      </header>
-
-      {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert"><AlertTriangle aria-hidden="true" size={15} />{runners.error}</p>}
-
-      {runners.pendingReservation && (
-        <section className="fm-runner-pending" aria-labelledby={`${id}-pending-title`}>
-          <div className="fm-runner-pending__copy">
-            <Badge variant="warning">Awaiting confirmation</Badge>
-            <h3 id={`${id}-pending-title`}>A reservation request may still be processing</h3>
-            <p>
-              {runners.pendingReservation.request.name} · project #{runners.pendingReservation.request.project_id} · {runners.pendingReservation.request.partition}.
-              The same request ID is saved on this device. It will not be sent again until you choose Retry.
-            </p>
-            <code>{runners.pendingReservation.request.request_id}</code>
-          </div>
-          <Button disabled={runners.submitting} onClick={() => void runners.retryPendingReservation().then(confirmReservation)} type="button" variant="primary">
-            {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <RefreshCw aria-hidden="true" size={14} />}
-            Retry same request
-          </Button>
-        </section>
-      )}
-
-      {confirmation && (
-        <div className="fm-runner-notice fm-runner-notice--success" role="status">
-          <Check aria-hidden="true" size={15} />
-          <span>Reservation <a href={`#runner-${confirmation.runner_id}`}>#{confirmation.task_id}</a> accepted. In each simulation, open Compute Engine → PCSS → Shared runner.</span>
-        </div>
-      )}
-
-      <div className="fm-runner-layout">
-        <section className="fm-runner-reserve" aria-labelledby={`${id}-reserve-title`}>
-          <div className="fm-runner-section-heading">
-            <div className="fm-runner-step">01</div>
-            <div><h3 id={`${id}-reserve-title`}>Reserve a runner</h3><p>Choose the project and resources for this allocation.</p></div>
-          </div>
-
+  const reservationForm = (
+    <Dialog open={reservationOpen} onOpenChange={showReservation}>
+      <DialogTrigger asChild>
+        <Button aria-label="Reserve a runner" disabled={runners.submitting || Boolean(runners.pendingReservation)} size="sm" type="button" variant="primary">
+          <Server aria-hidden="true" size={14} /> Reserve a runner
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="fm-home-dialog fm-ml-launch-sheet fm-runner-dialog">
+        <DialogHeader className="fm-ml-launch-sheet__head">
+          <DialogTitle>Reserve a runner</DialogTitle>
+          <DialogDescription>Choose a project and resources, then check availability on PCSS.</DialogDescription>
+          <DialogClose asChild>
+            <Button className="fm-ml-launch-close" aria-label="Close reservation" size="sm" type="button" variant="ghost">Close</Button>
+          </DialogClose>
+        </DialogHeader>
+        <div className="fm-ml-launch-sheet__body">
+          {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert">{runners.error}</p>}
           {!catalog ? (
             <div className="fm-runner-empty" role="status">Loading MicroLab projects and PCSS queues…</div>
+          ) : runners.pendingReservation && !runners.submitting ? (
+            <div className="fm-runner-empty" role="status">A reservation is awaiting confirmation. Close this form to review and retry the same request.</div>
           ) : !projects.length ? (
             <div className="fm-runner-empty" role="status">This MicroLab account has no project with an available Fullmag scratch directory.</div>
           ) : !partitions.length ? (
@@ -432,7 +416,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                       {runners.readiness.existing_runner_id && (
                         <p>
                           Use the existing allocation from Compute Engine.
-                          {existingRunner && <> <a href={`#runner-${existingRunner.runner_id}`}>View {existingRunner.name}</a>.</>}
+                          {existingRunner && <> <DialogClose asChild><a href={`#runner-${existingRunner.runner_id}`}>View {existingRunner.name}</a></DialogClose>.</>}
                         </p>
                       )}
                     </div>
@@ -452,45 +436,91 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
               </fieldset>
             </form>
           )}
-        </section>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
 
-        <section className="fm-runner-list" aria-labelledby={`${id}-list-title`}>
-          <div className="fm-runner-section-heading">
-            <div className="fm-runner-step">02</div>
-            <div><h3 id={`${id}-list-title`}>Your runners</h3><p>Closing this window leaves allocations running on PCSS.</p></div>
+  return (
+    <section aria-labelledby={`${id}-title`} className="fm-runner-panel">
+      <header className="fm-runner-panel__header">
+        <div>
+          <span className="fm-runner-panel__eyebrow">PCSS · shared compute</span>
+          <h2 id={`${id}-title`}>Shared runners</h2>
+          <p>Share one PCSS allocation across simulations. Calculations run one at a time.</p>
+        </div>
+        <div className="fm-runner-panel__header-actions">
+          <Badge variant={activeCount ? "success" : "secondary"}>{activeCount} active</Badge>
+          <Button aria-label="Refresh runner list" disabled={runners.loading} onClick={() => void runners.refresh()} size="sm" type="button" variant="secondary">
+            {runners.loading ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <RefreshCw aria-hidden="true" size={14} />}
+            Refresh
+          </Button>
+          {reservationForm}
+        </div>
+      </header>
+
+      {runners.error && <p className="fm-runner-notice fm-runner-notice--error" role="alert"><AlertTriangle aria-hidden="true" size={15} />{runners.error}</p>}
+
+      {runners.pendingReservation && (
+        <section className="fm-runner-pending" aria-labelledby={`${id}-pending-title`}>
+          <div className="fm-runner-pending__copy">
+            <Badge variant="warning">Awaiting confirmation</Badge>
+            <h3 id={`${id}-pending-title`}>A reservation request may still be processing</h3>
+            <p>
+              {runners.pendingReservation.request.name} · project #{runners.pendingReservation.request.project_id} · {runners.pendingReservation.request.partition}.
+              The same request ID is saved on this device. It will not be sent again until you choose Retry.
+            </p>
+            <code>{runners.pendingReservation.request.request_id}</code>
           </div>
-          {(runners.loading || (runners.updatedAtMs == null && !runners.error)) && runners.items.length === 0 ? (
-            <div className="fm-runner-empty" role="status"><LoaderCircle aria-hidden="true" className="fm-runner-spin" size={16} /> Loading runner list…</div>
-          ) : runners.items.length === 0 ? (
-            <div className="fm-runner-empty"><Server aria-hidden="true" size={18} /><strong>No shared runners yet</strong><span>Choose a project and partition, then check availability.</span></div>
-          ) : (
-            <ul className="fm-runner-cards" aria-label="Shared PCSS runners">
-              {runners.items.map(runner => (
-                <li className="fm-runner-card" id={`runner-${runner.runner_id}`} key={runner.runner_id}>
-                  <RunnerCard
-                    detailsOpen={openDetails.has(runner.runner_id)}
-                    logOpen={openLogs.has(runner.runner_id)}
-                    nowMs={nowMs}
-                    onDetails={() => void toggleDetails(runner)}
-                    onLog={() => void toggleLog(runner)}
-                    onRelease={() => setReleaseTarget(runner)}
-                    onResume={() => void resume(runner)}
-                    runners={runners}
-                    runner={runner}
-                    projectName={projects.find(project => project.id === runner.project_id)?.name}
-                    sessionNames={sessionNames}
-                  />
-                </li>
-              ))}
-            </ul>
-          )}
-          {runners.hasOlderRunners && (
-            <Button type="button" disabled={runners.loading} size="sm" variant="secondary" onClick={() => void runners.loadOlderRunners()}>
-              Show older runners
-            </Button>
-          )}
+          <Button disabled={runners.submitting} onClick={() => void runners.retryPendingReservation().then(confirmReservation)} type="button" variant="primary">
+            {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <RefreshCw aria-hidden="true" size={14} />}
+            Retry same request
+          </Button>
         </section>
-      </div>
+      )}
+
+      {confirmation && (
+        <div className="fm-runner-notice fm-runner-notice--success" role="status">
+          <Check aria-hidden="true" size={15} />
+          <span>Reservation <a href={`#runner-${confirmation.runner_id}`}>#{confirmation.task_id}</a> accepted. In each simulation, open Compute Engine → PCSS → Shared runner.</span>
+        </div>
+      )}
+
+      <section className="fm-runner-list" aria-labelledby={`${id}-list-title`}>
+        <div className="fm-runner-section-heading">
+          <div><h3 id={`${id}-list-title`}>Your runners</h3><p>Closing this window leaves allocations running on PCSS.</p></div>
+        </div>
+        {(runners.loading || (runners.updatedAtMs == null && !runners.error)) && runners.items.length === 0 ? (
+          <div className="fm-runner-empty" role="status"><LoaderCircle aria-hidden="true" className="fm-runner-spin" size={16} /> Loading runner list…</div>
+        ) : runners.items.length === 0 ? (
+          <div className="fm-runner-empty"><Server aria-hidden="true" size={18} /><strong>No shared runners yet</strong><span>Choose a project and partition, then check availability.</span></div>
+        ) : (
+          <ul className="fm-runner-cards" aria-label="Shared PCSS runners">
+            {runners.items.map(runner => (
+              <li className="fm-runner-card" id={`runner-${runner.runner_id}`} key={runner.runner_id}>
+                <RunnerCard
+                  detailsOpen={openDetails.has(runner.runner_id)}
+                  logOpen={openLogs.has(runner.runner_id)}
+                  nowMs={nowMs}
+                  onDetails={() => void toggleDetails(runner)}
+                  onLog={() => void toggleLog(runner)}
+                  onRelease={() => setReleaseTarget(runner)}
+                  onResume={() => void resume(runner)}
+                  runners={runners}
+                  runner={runner}
+                  projectName={projects.find(project => project.id === runner.project_id)?.name}
+                  sessionNames={sessionNames}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+        {runners.hasOlderRunners && (
+          <Button type="button" disabled={runners.loading} size="sm" variant="secondary" onClick={() => void runners.loadOlderRunners()}>
+            Show older runners
+          </Button>
+        )}
+      </section>
 
       <AlertDialog onOpenChange={open => { if (!open) setReleaseTarget(null); }} open={Boolean(releaseTarget)}>
         <AlertDialogContent>

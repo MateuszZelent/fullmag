@@ -208,7 +208,7 @@ export function ComputeEnvironmentWidget({
           ) : null}
           <Button
             aria-expanded={!collapsed}
-            aria-label={collapsed ? "Expand compute environment" : "Collapse compute environment"}
+            aria-label={collapsed ? "Details for this compute environment" : "Hide compute details"}
             className="fm-start-env__collapse"
             onClick={() => setCollapsed((current) => !current)}
             size="sm"
@@ -224,7 +224,7 @@ export function ComputeEnvironmentWidget({
             )}
           </Button>
           <Button
-            aria-label="Open compute environment settings"
+            aria-label="Configure compute environment"
             className="fm-start-env__cfg"
             onClick={onConfigure}
             size="sm"

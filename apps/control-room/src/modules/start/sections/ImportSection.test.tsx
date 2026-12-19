@@ -9,6 +9,7 @@ async function withImport(run: (context: {
   choose(file: File): Promise<void>;
   creator: ReturnType<typeof vi.fn>;
   open: ReturnType<typeof vi.fn>;
+  importSession: ReturnType<typeof vi.fn>;
   importStl: ReturnType<typeof vi.fn>;
   createFemWorkspace: ReturnType<typeof vi.fn>;
 }) => Promise<void>, disabled: string | null = "Desktop file opening is unavailable.", stlWorkspaceState: "active" | "none" | "unconfirmed" = "active") {
@@ -16,11 +17,15 @@ async function withImport(run: (context: {
   const container = dom.document.createElement("div");
   const root = createRoot(container as unknown as Element);
   const creator = vi.fn(); const open = vi.fn(async () => null);
+  const importSession = vi.fn(async () => null);
   const importStl = vi.fn(async () => null);
   const createFemWorkspace = vi.fn(async () => null);
   try {
     await act(async () => root.render(<ImportSection
       onOpenFile={open}
+      sessionImportKey="server:session-a"
+      sessionName="Current study"
+      onImportStagedSession={importSession}
       onCreateFemWorkspace={createFemWorkspace}
       onImportStl={importStl}
       openDisabledReason={disabled}
@@ -29,7 +34,7 @@ async function withImport(run: (context: {
     />));
     const input = findElement(container, (element) => element.tagName === "INPUT" && Reflect.get(element, "type") === "file", "file chooser");
     expect(input.getAttribute("accept")).toContain(".py");
-    await run({ container, creator, open, importStl, createFemWorkspace, choose: async (file) => {
+    await run({ container, creator, open, importSession, importStl, createFemWorkspace, choose: async (file) => {
       Object.assign(input, { files: [file] });
       await act(async () => input.dispatchEvent(new TestEvent("change", { bubbles: true })));
     } });
@@ -65,11 +70,52 @@ describe("ImportSection Python source", () => {
     });
   });
   it("keeps the existing archive route", async () => {
-    await withImport(async ({ choose, open, creator }) => {
+    await withImport(async ({ container, choose, open, creator }) => {
       const file = { name: "model.fms" } as File;
       await choose(file);
+      expect(open).not.toHaveBeenCalled();
+      const confirm = findElement(container, (el) => el.tagName === "BUTTON" && el.textContent === "Open project", "open reviewed archive");
+      await act(async () => confirm.dispatchEvent(new TestEvent("click", { bubbles: true })));
       expect(open).toHaveBeenCalledWith(file); expect(creator).not.toHaveBeenCalled();
     }, null);
+  });
+
+
+  it("uses the staged token only after confirming a session archive, without a second upload", async () => {
+    await withImport(async ({ container, choose, open, importSession }) => {
+      open.mockResolvedValueOnce({ message: "This archive contains a saved session.", stagedImportToken: "upload-71", serverPath: null });
+      await choose({ name: "session.fms", size: 33 } as File);
+      const click = async (label: string) => {
+        const button = findElement(container, (el) => el.tagName === "BUTTON" && el.textContent === label, label);
+        await act(async () => button.dispatchEvent(new TestEvent("click", { bubbles: true })));
+      };
+      await click("Open project");
+      expect(importSession).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("This archive contains a saved session.");
+      expect(container.textContent).toContain("Current study");
+      expect(container.textContent).toContain("Unsaved work will be lost");
+      expect(container.textContent).toContain("for viewing only");
+      expect(importSession).not.toHaveBeenCalled();
+      await click("Replace session for viewing");
+      expect(importSession).toHaveBeenCalledWith({ stagedImportToken: "upload-71", serverPath: null });
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Drop a file here");
+    }, null);
+  });
+
+  it("keeps an incomplete MuMax3 translation reviewable but prevents direct project creation", async () => {
+    await withImport(async ({ container, choose, creator }) => {
+      const file = pythonFile(new TextEncoder().encode("Xi = 0.05\n"));
+      await choose(Object.assign(file, { name: "incomplete.mx3" }));
+      expect(container.textContent).toContain("script is incomplete");
+      expect(container.textContent).toContain("Xi = 0.05");
+      const action = findElement(container, (el) => el.tagName === "BUTTON" && el.textContent === "Create project…", "blocked project");
+      expect(action.disabled).toBe(true);
+      const source = findElement(container, (el) => el.getAttribute("data-value") === "source", "original source");
+      await act(async () => source.dispatchEvent(new TestEvent("click", { bubbles: true })));
+      expect(findElement(container, (el) => el.tagName === "PRE", "original script").textContent).toBe("Xi = 0.05\n");
+      expect(creator).not.toHaveBeenCalled();
+    });
   });
 
   it("requires an explicit coordinate unit and scale for an STL surface", async () => {
@@ -118,6 +164,26 @@ describe("ImportSection Python source", () => {
       expect(region.getAttribute("tabindex")).toBe("0");
       expect(region.innerHTML).toContain('data-label="Extension"');
       expect(region.innerHTML).toContain('data-label="Status"');
+    });
+  });
+  it("rejects empty or binary script content before review and directs result files to Analyze Studio", async () => {
+    await withImport(async ({ container, choose, open, creator }) => {
+      await choose(pythonFile(new Uint8Array([0])));
+      expect(container.textContent).toContain("binary data");
+      await choose({ name: "trajectory.zarr.zip", size: 2 } as File);
+      expect(container.textContent).toContain("Analyze Studio");
+      expect(open).not.toHaveBeenCalled();
+      expect(creator).not.toHaveBeenCalled();
+    }, null);
+  });
+
+  it("opens a shipped Python example for review only", async () => {
+    await withImport(async ({ container, creator, open }) => {
+      const example = findElement(container, (el) => el.tagName === "BUTTON" && el.textContent.includes("umag-sp4.py"), "example script");
+      await act(async () => example.dispatchEvent(new TestEvent("click", { bubbles: true })));
+      expect(findElement(container, (el) => el.tagName === "PRE", "example source").textContent).toContain("import fullmag");
+      expect(creator).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
     });
   });
 });

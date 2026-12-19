@@ -9,6 +9,7 @@ import {
   toggleWorkspaceFullscreen,
 } from "./workspaceFullscreenPreference";
 
+import { isSessionArchiveRequiresImportError } from "../api/ControlRoomApi";
 import type { CommandContext, CommandContribution } from "../commands/commandTypes";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import { applyAuthoringHistoryWorkspaceTransition } from "../authoring/authoringHistoryWorkspaceRestore";
@@ -593,11 +594,23 @@ export const SHELL_COMMANDS: CommandContribution[] = [
         };
       }
       if (input && ("path" in input || "workspaceItemId" in input)) {
-        const resource = await openAndActivateServerProject(context, input);
-        return {
-          message: `Opened project ${resource.name}.`,
-          status: "completed",
-        };
+        try {
+          const resource = await openAndActivateServerProject(context, input);
+          return {
+            message: `Opened project ${resource.name}.`,
+            status: "completed",
+          };
+        } catch (error) {
+          if (!isSessionArchiveRequiresImportError(error)) throw error;
+          return {
+            status: "failed",
+            message: error.message,
+            sessionArchiveImport: {
+              serverPath: error.details.server_path ?? input.path ?? null,
+              stagedImportToken: error.details.staged_import_token ?? null,
+            },
+          };
+        }
       }
       const canUseDesktopFs = canUseLocalDesktopFsForCommand(context);
       const serverBrowserAvailable =

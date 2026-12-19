@@ -2808,6 +2808,8 @@ def _parser() -> argparse.ArgumentParser:
         stop_mode.add_argument("--preview", action="store_true")
         stop_mode.add_argument("--apply", action="store_true")
         if name == "stop-scheduler-timeout-volume":
+            stop_empty.add_argument("--initial-sample-writer-resume", metavar="RESUME_ATTEMPT",
+                                    help="select only an initial ledger writer conflict with this frontend-only resume")
             stop_mode.add_argument("--confirm-stopped", metavar="STOP_ATTEMPT",
                                    help="confirm a stopped pair under its original lease without sending a signal")
         stop_empty.add_argument("--expected-plan-sha256")
@@ -3030,6 +3032,8 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
     recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
     recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
+    recreate_volume.add_argument("--initial-sample-writer-resume", metavar="RESUME_ATTEMPT",
+                                 help="archive only the corresponding initial ledger writer conflict stop")
     recreate_volume.add_argument("--held-fem-study-plan-sha256", help="original accepted FEM study stop plan for fresh retirement")
     recreate_volume.add_argument("--pending-namespace-read",
         help="full ID of the original never-started control namespace reader for the pinned fresh retirement")
@@ -3463,6 +3467,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     not args.fresh_state or args.retire_only or args.recovery_authorization
                     or args.resume_recreation or args.completed_recreation_attempt):
                 raise _fail("--fresh-storage-root requires a fresh replacement without retained recovery")
+            if args.initial_sample_writer_resume is not None and not (
+                    args.retire_only and args.fresh_state and args.scheduler_timeout_stop
+                    and args.scheduler_timeout_stop_sha256):
+                raise _fail("initial ledger writer resume requires both pre-Ready stop pins and fresh retirement")
             if args.retire_only:
                 if not args.fresh_state or args.recovery_authorization or args.resume_recreation or args.completed_recreation_attempt:
                     raise _fail("retire-only requires fresh-state and cannot combine recovery or continuation")

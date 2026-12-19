@@ -447,7 +447,8 @@ export type RunScopedHysteresisEndpoint =
   | "metrics"
   | "branches"
   | "minor-loops"
-  | "step";
+  | "step"
+  | "supervisor-log";
 
 export interface RunScopedHysteresisRequest {
   runId: string;

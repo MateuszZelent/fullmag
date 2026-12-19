@@ -96,6 +96,42 @@
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "resolve_hysteresis_auto_field_runtime",
       "responsibility": "Layer-B runtime saturation bracketing and adaptive-refinement synthesis on persistent sessions."
+    },
+    {
+      "id": "source-11",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class HysteresisSupervisor",
+      "responsibility": "Public online hysteresis supervisor policy dataclass and preset factory."
+    },
+    {
+      "id": "source-12",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "apply_realism",
+      "responsibility": "Explicit preflight sample realism helper lowering GrainsPreset and NucleationSpot."
+    },
+    {
+      "id": "source-13",
+      "path": "crates/fullmag-ir/src/hysteresis_supervisor.rs",
+      "symbol": "HysteresisSupervisorIR",
+      "responsibility": "Canonical ProblemIR schema for hysteresis supervisor policies and budgets."
+    },
+    {
+      "id": "source-14",
+      "path": "crates/fullmag-plan/src/hysteresis_supervisor.rs",
+      "symbol": "resolve_and_lower_hysteresis_supervisor",
+      "responsibility": "Preset expansion, thermal qualification, Lyapunov gating, and preflight Voronoi/radial lowering."
+    },
+    {
+      "id": "source-15",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "AdaptiveBranchCursor",
+      "responsibility": "Online adaptive field cursor, rollback state machine, and pinned milestone clamping."
+    },
+    {
+      "id": "source-16",
+      "path": "crates/fullmag-runner/src/hysteresis_supervisor.rs",
+      "symbol": "HysteresisSupervisorRecorder",
+      "responsibility": "Structured supervisor log, summary, and append-only live JSONL sidecar writer."
     }
   ],
   "public_api": {
@@ -125,7 +161,8 @@
       {"python": "Hysteresis.dc_bias_current", "type": "`float`", "default": "`0.0`", "si_unit": "$\\text{A}$", "validation": "Finite", "meaning": "DC bias current during the sweep", "backend_support": "MTJ studies", "problem_ir": "`dc_bias_current`"},
       {"python": "Hysteresis.circuit_id", "type": "`str | None`", "default": "`None`", "si_unit": "$1$", "validation": "Nonempty when set", "meaning": "Select an external circuit", "backend_support": "MTJ studies", "problem_ir": "`circuit_id`"},
       {"python": "Hysteresis.bias_field_mT", "type": "`tuple[float, float, float] | None`", "default": "`None`", "si_unit": "$\\text{mT}$", "validation": "Exactly 3 finite values; fixed laboratory-frame vector", "meaning": "Constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every sweep point", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`bias_field_mT`"},
-      {"python": "Hysteresis.dynamics", "type": "`MagneticDynamics | None`", "default": "`None`", "si_unit": "$1$", "validation": "LLG dynamics only (LLB rejected)", "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`dynamics`"}
+      {"python": "Hysteresis.dynamics", "type": "`MagneticDynamics | None`", "default": "`None`", "si_unit": "$1$", "validation": "LLG dynamics only (LLB rejected)", "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`dynamics`"},
+      {"python": "Hysteresis.supervisor", "type": "`str | HysteresisSupervisor | None`", "default": "`None`", "si_unit": "$1$", "validation": "`None`, `\"off\"`, `\"conservative\"`, `\"auto\"`, `\"pbc_realistic\"`, or validated `HysteresisSupervisor`", "meaning": "Online adaptive step, rollback, solver escalation, variational saddle probe, isothermal dwell, and preflight realism policy", "backend_support": "FEM/FDM CPU/GPU", "problem_ir": "`supervisor`"}
     ]
   }
 }

@@ -2725,6 +2725,38 @@
         "build_fn"
       ]
     },
+    "MagnetHandle.apply_realism": {
+      "domain": "runtime_solver",
+      "id": "MagnetHandle.apply_realism",
+      "name": "apply_realism",
+      "owner": "MagnetHandle",
+      "params": [
+        {
+          "annotation": "GrainsPreset | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains parameter for MagnetHandle.apply_realism (GrainsPreset | None).",
+          "name": "grains",
+          "required": false
+        },
+        {
+          "annotation": "NucleationSpot | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot parameter for MagnetHandle.apply_realism (NucleationSpot | None).",
+          "name": "nucleation_spot",
+          "required": false
+        }
+      ],
+      "summary": "Apply model-level polycrystalline Voronoi grains and/or a radial nucleation spot.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "MagnetHandle.load": {
       "domain": "runtime_solver",
       "id": "MagnetHandle.load",
@@ -4751,6 +4783,164 @@
         }
       ],
       "summary": "Distance coordinate of an absorbing layer. All lengths are in metres.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.AdaptiveFieldStep": {
+      "aliases": [
+        "AdaptiveFieldStep"
+      ],
+      "domain": "stages",
+      "id": "fm.AdaptiveFieldStep",
+      "name": "AdaptiveFieldStep",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable shrink parameter for AdaptiveFieldStep (bool).",
+          "name": "enable_shrink",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable grow parameter for AdaptiveFieldStep (bool).",
+          "name": "enable_grow",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Min step mt parameter for AdaptiveFieldStep (float | None).",
+          "name": "min_step_mT",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Max step mt parameter for AdaptiveFieldStep (float | None).",
+          "name": "max_step_mT",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.06,
+          "default_repr": "0.06",
+          "kind": "positional_or_keyword",
+          "meaning": "Max dm parameter for AdaptiveFieldStep (float).",
+          "name": "max_dm",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 15.0,
+          "default_repr": "15.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Max angle deg parameter for AdaptiveFieldStep (deg).",
+          "name": "max_angle_deg",
+          "required": false,
+          "unit": "deg"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.1,
+          "default_repr": "0.1",
+          "kind": "positional_or_keyword",
+          "meaning": "Max structural energy jump rel parameter for AdaptiveFieldStep (float).",
+          "name": "max_structural_energy_jump_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.004,
+          "default_repr": "0.004",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat dm parameter for AdaptiveFieldStep (float).",
+          "name": "flat_dm",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.001,
+          "default_repr": "0.001",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat chi per mt parameter for AdaptiveFieldStep (float).",
+          "name": "flat_chi_per_mT",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 3,
+          "default_repr": "3",
+          "kind": "positional_or_keyword",
+          "meaning": "Flat streak parameter for AdaptiveFieldStep (int).",
+          "name": "flat_streak",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.6,
+          "default_repr": "1.6",
+          "kind": "positional_or_keyword",
+          "meaning": "Grow factor parameter for AdaptiveFieldStep (float).",
+          "name": "grow_factor",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.5,
+          "default_repr": "0.5",
+          "kind": "positional_or_keyword",
+          "meaning": "Shrink factor parameter for AdaptiveFieldStep (float).",
+          "name": "shrink_factor",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Rollback depth parameter for AdaptiveFieldStep (int).",
+          "name": "rollback_depth",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0
+          ],
+          "default_repr": "(0.0,)",
+          "kind": "positional_or_keyword",
+          "meaning": "Preserve exact fields mt parameter for AdaptiveFieldStep (Sequence[float]).",
+          "name": "preserve_exact_fields_mT",
+          "required": false
+        }
+      ],
+      "summary": "Online adaptive field-step and ring-buffer rollback controls for hysteresis sweeps.",
       "surface": [
         "study",
         "flat",
@@ -15573,6 +15763,113 @@
         "build_fn"
       ]
     },
+    "fm.GrainsPreset": {
+      "aliases": [
+        "GrainsPreset"
+      ],
+      "domain": "stages",
+      "id": "fm.GrainsPreset",
+      "name": "GrainsPreset",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 2.5e-08,
+          "default_repr": "2.5e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Grain size m parameter for GrainsPreset (m).",
+          "name": "grain_size_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 1337,
+          "default_repr": "1337",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.03,
+          "default_repr": "0.03",
+          "kind": "positional_or_keyword",
+          "meaning": "Ms std rel parameter for GrainsPreset (float).",
+          "name": "ms_std_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.05,
+          "default_repr": "0.05",
+          "kind": "positional_or_keyword",
+          "meaning": "Ku1 std rel parameter for GrainsPreset (float).",
+          "name": "ku1_std_rel",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "choices": [
+            "cone",
+            "cone_around_axis",
+            "uniform_3d",
+            "in_plane",
+            "uniform_in_plane"
+          ],
+          "choices_ref": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
+          "control": "select",
+          "default": "cone",
+          "default_repr": "'cone'",
+          "kind": "positional_or_keyword",
+          "meaning": "Axis distribution parameter for GrainsPreset (str).",
+          "name": "axis_distribution",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.05,
+          "default_repr": "0.05",
+          "kind": "positional_or_keyword",
+          "meaning": "Cone angle rad parameter for GrainsPreset (rad).",
+          "name": "cone_angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.0,
+          "default_repr": "1.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Gb exchange scale parameter for GrainsPreset (float).",
+          "name": "gb_exchange_scale",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[str] | None",
+          "control": "string_list",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Object ids parameter for GrainsPreset (Sequence[str] | None).",
+          "name": "object_ids",
+          "required": false
+        }
+      ],
+      "summary": "Model-level polycrystalline Voronoi grain disorder preset.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.HarmonicSurfaceTraction": {
       "aliases": [
         "HarmonicSurfaceTraction"
@@ -16006,6 +16303,17 @@
           "validation": "Exactly 3 finite values; fixed laboratory-frame vector"
         },
         {
+          "annotation": "str | HysteresisSupervisor | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Online adaptive step, rollback, solver escalation, variational saddle probe, isothermal dwell, and preflight realism policy",
+          "name": "supervisor",
+          "problem_ir": "`supervisor`",
+          "required": false,
+          "validation": "`None`, `\"off\"`, `\"conservative\"`, `\"auto\"`, `\"pbc_realistic\"`, or validated `HysteresisSupervisor`"
+        },
+        {
           "annotation": "MagneticDynamics | None",
           "control": "expression",
           "default_repr": "None",
@@ -16191,6 +16499,151 @@
         }
       ],
       "summary": "Construct a Fullmag HysteresisStorage model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.HysteresisSupervisor": {
+      "aliases": [
+        "HysteresisSupervisor"
+      ],
+      "domain": "stages",
+      "id": "fm.HysteresisSupervisor",
+      "name": "HysteresisSupervisor",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "conservative",
+            "auto",
+            "pbc_realistic",
+            "custom"
+          ],
+          "choices_ref": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Operational mode governing behavior or qualification scope.",
+          "name": "mode",
+          "required": false
+        },
+        {
+          "annotation": "AdaptiveFieldStep | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Adaptive step parameter for HysteresisSupervisor (AdaptiveFieldStep | None).",
+          "name": "adaptive_step",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Solver escalation parameter for HysteresisSupervisor (str | None).",
+          "name": "solver_escalation",
+          "required": false
+        },
+        {
+          "annotation": "SaddleProbe | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Perturbation probe parameter for HysteresisSupervisor (SaddleProbe | None).",
+          "name": "perturbation_probe",
+          "required": false
+        },
+        {
+          "annotation": "ThermalKickPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal kick parameter for HysteresisSupervisor (ThermalKickPolicy | None).",
+          "name": "thermal_kick",
+          "required": false
+        },
+        {
+          "annotation": "IsothermalPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Isothermal parameter for HysteresisSupervisor (IsothermalPolicy | None).",
+          "name": "isothermal",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "preflight_auto",
+            "restart_auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains policy parameter for HysteresisSupervisor (str | None).",
+          "name": "grains_policy",
+          "required": false
+        },
+        {
+          "annotation": "GrainsPreset | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Grains preset parameter for HysteresisSupervisor (GrainsPreset | None).",
+          "name": "grains_preset",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "choices": [
+            "off",
+            "advise",
+            "preflight_auto",
+            "restart_auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot policy parameter for HysteresisSupervisor (str | None).",
+          "name": "nucleation_spot_policy",
+          "required": false
+        },
+        {
+          "annotation": "NucleationSpot | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Nucleation spot parameter for HysteresisSupervisor (NucleationSpot | None).",
+          "name": "nucleation_spot",
+          "required": false
+        },
+        {
+          "annotation": "SupervisorBudget | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Budget parameter for HysteresisSupervisor (SupervisorBudget | None).",
+          "name": "budget",
+          "required": false
+        }
+      ],
+      "summary": "Online verification, rollback, adaptive stepping, and saddle-escape supervisor for hysteresis sweeps.",
       "surface": [
         "study",
         "flat",
@@ -17044,6 +17497,75 @@
         }
       ],
       "summary": "CSG Boolean intersection: keep only overlapping region.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.IsothermalPolicy": {
+      "aliases": [
+        "IsothermalPolicy"
+      ],
+      "domain": "stages",
+      "id": "fm.IsothermalPolicy",
+      "name": "IsothermalPolicy",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Temperature k parameter for IsothermalPolicy (float).",
+          "name": "temperature_K",
+          "required": true
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 5e-10,
+          "default_repr": "5e-10",
+          "kind": "positional_or_keyword",
+          "meaning": "Dwell time s parameter for IsothermalPolicy (s).",
+          "name": "dwell_time_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-10,
+          "default_repr": "1e-10",
+          "kind": "positional_or_keyword",
+          "meaning": "Average window s parameter for IsothermalPolicy (s).",
+          "name": "average_window_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-13,
+          "default_repr": "1e-13",
+          "kind": "positional_or_keyword",
+          "meaning": "Timestep s parameter for IsothermalPolicy (s).",
+          "name": "timestep_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 42,
+          "default_repr": "42",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Explicit finite-temperature isothermal hysteresis dwell-and-average policy.",
       "surface": [
         "study",
         "flat",
@@ -21434,6 +21956,83 @@
         }
       ],
       "summary": "Construct a Fullmag NormalCurrentElectrode model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.NucleationSpot": {
+      "aliases": [
+        "NucleationSpot"
+      ],
+      "domain": "stages",
+      "id": "fm.NucleationSpot",
+      "name": "NucleationSpot",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "tuple[float, float, float]",
+          "control": "vec3",
+          "default": [
+            0.25,
+            0.25,
+            0.5
+          ],
+          "default_repr": "(0.25, 0.25, 0.5)",
+          "kind": "positional_or_keyword",
+          "meaning": "Position frac parameter for NucleationSpot (tuple[float, float, float]).",
+          "name": "position_frac",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 2e-08,
+          "default_repr": "2e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Radius m parameter for NucleationSpot (m).",
+          "name": "radius_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "str",
+          "choices": [
+            "auto",
+            "ku1",
+            "ms"
+          ],
+          "choices_ref": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Parameter parameter for NucleationSpot (str).",
+          "name": "parameter",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.85,
+          "default_repr": "0.85",
+          "kind": "positional_or_keyword",
+          "meaning": "Scale parameter for NucleationSpot (float).",
+          "name": "scale",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": false
+        }
+      ],
+      "summary": "Model-level radial nucleation defect preset for hysteresis realism.",
       "surface": [
         "study",
         "flat",
@@ -26249,6 +26848,101 @@
         "build_fn"
       ]
     },
+    "fm.SaddleProbe": {
+      "aliases": [
+        "SaddleProbe"
+      ],
+      "domain": "stages",
+      "id": "fm.SaddleProbe",
+      "name": "SaddleProbe",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Policy parameter for SaddleProbe (str).",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.02,
+          "default_repr": "0.02",
+          "kind": "positional_or_keyword",
+          "meaning": "Angle rad parameter for SaddleProbe (rad).",
+          "name": "angle_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Include low k modes parameter for SaddleProbe (bool).",
+          "name": "include_low_k_modes",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "kind": "positional_or_keyword",
+          "meaning": "Min energy drop rel parameter for SaddleProbe (float).",
+          "name": "min_energy_drop_rel",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-22,
+          "default_repr": "1e-22",
+          "kind": "positional_or_keyword",
+          "meaning": "Min energy drop abs j parameter for SaddleProbe (float).",
+          "name": "min_energy_drop_abs_j",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 2,
+          "default_repr": "2",
+          "kind": "positional_or_keyword",
+          "meaning": "Probe every n locked parameter for SaddleProbe (int).",
+          "name": "probe_every_n_locked",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 1337,
+          "default_repr": "1337",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Deterministic variational T=0 saddle-point perturbation probe policy.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.SaturationProbe": {
       "aliases": [
         "SaturationProbe"
@@ -29449,6 +30143,63 @@
         "build_fn"
       ]
     },
+    "fm.SupervisorBudget": {
+      "aliases": [
+        "SupervisorBudget"
+      ],
+      "domain": "stages",
+      "id": "fm.SupervisorBudget",
+      "name": "SupervisorBudget",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 40,
+          "default_repr": "40",
+          "kind": "positional_or_keyword",
+          "meaning": "Max rollbacks per branch parameter for SupervisorBudget (int).",
+          "name": "max_rollbacks_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 16,
+          "default_repr": "16",
+          "kind": "positional_or_keyword",
+          "meaning": "Max probes per branch parameter for SupervisorBudget (int).",
+          "name": "max_probes_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 500,
+          "default_repr": "500",
+          "kind": "positional_or_keyword",
+          "meaning": "Max points per branch parameter for SupervisorBudget (int).",
+          "name": "max_points_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 1,
+          "default_repr": "1",
+          "kind": "positional_or_keyword",
+          "meaning": "Max restarts parameter for SupervisorBudget (int).",
+          "name": "max_restarts",
+          "required": false
+        }
+      ],
+      "summary": "Hard per-branch intervention budgets guaranteeing deterministic supervisor termination.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.SurfaceBoundary": {
       "aliases": [
         "SurfaceBoundary"
@@ -30347,6 +31098,92 @@
         }
       ],
       "summary": "Construct a Fullmag TextureTransform3D model object.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.ThermalKickPolicy": {
+      "aliases": [
+        "ThermalKickPolicy"
+      ],
+      "domain": "stages",
+      "id": "fm.ThermalKickPolicy",
+      "name": "ThermalKickPolicy",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "choices": [
+            "off",
+            "advise",
+            "auto"
+          ],
+          "choices_ref": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "positional_or_keyword",
+          "meaning": "Policy parameter for ThermalKickPolicy (str).",
+          "name": "policy",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 150.0,
+          "default_repr": "150.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Temperature k parameter for ThermalKickPolicy (float).",
+          "name": "temperature_K",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 5e-11,
+          "default_repr": "5e-11",
+          "kind": "positional_or_keyword",
+          "meaning": "Duration s parameter for ThermalKickPolicy (s).",
+          "name": "duration_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1e-13,
+          "default_repr": "1e-13",
+          "kind": "positional_or_keyword",
+          "meaning": "Timestep s parameter for ThermalKickPolicy (s).",
+          "name": "timestep_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Quench to zero k parameter for ThermalKickPolicy (bool).",
+          "name": "quench_to_zero_K",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "number",
+          "default": 271828,
+          "default_repr": "271828",
+          "kind": "positional_or_keyword",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "In-loop finite-temperature kick + T=0 variational quench escape policy.",
       "surface": [
         "study",
         "flat",
@@ -51664,6 +52501,15 @@
           "name": "bias_field_mT",
           "required": false,
           "unit": "mT"
+        },
+        {
+          "annotation": "str | HysteresisSupervisor | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Supervisor parameter for study.stages.add_hysteresis_sweep (str | HysteresisSupervisor | None).",
+          "name": "supervisor",
+          "required": false
         }
       ],
       "summary": "Add a canonical hysteresis sweep stage.",
@@ -54409,7 +55255,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:284",
+      "description": "Promoted choices from fullmag/world.py:292",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -54453,7 +55299,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:281",
+      "description": "Promoted choices from fullmag/world.py:289",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -54808,6 +55654,24 @@
         "schur_reduced"
       ]
     },
+    "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
+      "description": "Promoted choices from fullmag/model/study.py:3827",
+      "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
+      "labels": {
+        "cone": "Cone",
+        "cone_around_axis": "Cone Around Axis",
+        "in_plane": "In Plane",
+        "uniform_3d": "Uniform 3d",
+        "uniform_in_plane": "Uniform In Plane"
+      },
+      "values": [
+        "cone",
+        "cone_around_axis",
+        "uniform_3d",
+        "in_plane",
+        "uniform_in_plane"
+      ]
+    },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
       "description": "Promoted choices from fullmag/model/study.py:403",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
@@ -54886,6 +55750,24 @@
         "key_events",
         "none",
         "selected"
+      ]
+    },
+    "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
+      "description": "Promoted choices from fullmag/model/study.py:3813",
+      "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
+      "labels": {
+        "auto": "Auto (recommended)",
+        "conservative": "Conservative",
+        "custom": "Custom",
+        "off": "Off",
+        "pbc_realistic": "PBC Realistic"
+      },
+      "values": [
+        "off",
+        "conservative",
+        "auto",
+        "pbc_realistic",
+        "custom"
       ]
     },
     "SUPPORTED_INTEGRATORS": {
@@ -55026,6 +55908,20 @@
         "visualization",
         "scientific",
         "qualification"
+      ]
+    },
+    "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
+      "description": "Promoted choices from fullmag/model/study.py:3834",
+      "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
+      "labels": {
+        "auto": "Auto (recommended)",
+        "ku1": "Ku1",
+        "ms": "Ms"
+      },
+      "values": [
+        "auto",
+        "ku1",
+        "ms"
       ]
     },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
@@ -55208,6 +56104,36 @@
         "surface_anisotropy"
       ]
     },
+    "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3821",
+      "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
+      "labels": {
+        "advise": "Advise",
+        "off": "Off",
+        "preflight_auto": "Preflight Auto",
+        "restart_auto": "Restart Auto"
+      },
+      "values": [
+        "off",
+        "advise",
+        "preflight_auto",
+        "restart_auto"
+      ]
+    },
+    "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3820",
+      "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
+      "labels": {
+        "advise": "Advise",
+        "auto": "Auto (recommended)",
+        "off": "Off"
+      },
+      "values": [
+        "off",
+        "advise",
+        "auto"
+      ]
+    },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
       "description": "Promoted choices from fullmag/model/study.py:439",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
@@ -55313,7 +56239,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:272",
+      "description": "Promoted choices from fullmag/world.py:280",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -55335,7 +56261,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:283",
+      "description": "Promoted choices from fullmag/world.py:291",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -55355,7 +56281,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:282",
+      "description": "Promoted choices from fullmag/world.py:290",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -55371,7 +56297,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:271",
+      "description": "Promoted choices from fullmag/world.py:279",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -55676,6 +56602,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "24aec188db1abdcc0547bd57013f9066f76dbae459ad23bd962e71b1a87befa4",
+  "schema_sha256": "e7d351c06913685600697b1e1362b4630781cdd9a16da84d0165dfe50971e74b",
   "schema_version": "dsl_schema.v1"
 }

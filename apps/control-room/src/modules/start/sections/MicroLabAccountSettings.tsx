@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleCheck, LogOut, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { ArrowUpRight, CircleCheck, RefreshCw, ShieldCheck } from "lucide-react";
 import { useId, useState } from "react";
 
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
@@ -9,9 +9,13 @@ import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 
+import { MicroLabAccessAction } from "./MicroLabAccess";
 import { MicroLabTokenForm } from "./MicroLabAuthCard";
 
-export function MicroLabAccountSettings({ client }: { readonly client?: MicroLabClient }) {
+export function MicroLabAccountSettings({ client, onOpenMicroLab }: {
+  readonly client?: MicroLabClient;
+  readonly onOpenMicroLab?: () => void;
+}) {
   const enabled = useMicroLabEnabled();
   const sectionId = useId();
   const titleId = `${sectionId}-title`;
@@ -33,7 +37,7 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
   return (
     <section aria-labelledby={titleId} className="fm-start-section fm-start-account">
       <div className="fm-start-section__head fm-start-account__head">
-        <h2 className="fm-start-section__title" id={titleId}>Integrations</h2>
+        <h2 className="fm-start-section__title" id={titleId}>MicroLab account</h2>
         {enabled && client?.available() ? (
           <AccountStatusBadge client={client} />
         ) : (
@@ -44,7 +48,7 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
         <div className="fm-start-account__toggle-copy">
           <label htmlFor={switchId} id={labelId}>Enable MicroLab</label>
           <span className="fm-start-account__toggle-hint" id={hintId}>
-            Expose the MicroLab Compute Hub, remote GPU sessions, and headless Slurm sweeps.
+            Show remote computing tools in the workspace.
           </span>
         </div>
         <Switch
@@ -56,6 +60,11 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
         />
       </div>
       {settingError && <p className="fm-ml-auth-form__error" role="alert">{settingError}</p>}
+      {enabled && onOpenMicroLab && (
+        <Button className="fm-ml-open" onClick={onOpenMicroLab} type="button" variant="secondary">
+          Open MicroLab <ArrowUpRight aria-hidden="true" size={14} />
+        </Button>
+      )}
       {client?.available() && <MicroLabProfileSettings client={client} />}
       {enabled && (client?.available() ? (
         <MicroLabAccountPanel client={client} />
@@ -87,6 +96,7 @@ function MicroLabProfileSettings({ client }: { readonly client: MicroLabClient }
 
   return (
     <div aria-label="Shared Windows-user MicroLab settings" className="fm-start-account__profile-settings" role="group">
+      <h3>Saved access</h3>
       <label className="fm-start-setting fm-start-account__toggle-row">
         <span className="fm-start-account__toggle-copy">
           <span className="fm-start-account__label">Remember encrypted token on this host</span>
@@ -217,22 +227,8 @@ function ConnectedAccount({
           <RefreshCw aria-hidden="true" data-icon="inline-start" />
           {checking ? "Checking…" : "Check access"}
         </Button>
-        {savedOnHost && (
-          <Button
-            disabled={checking}
-            onClick={() => void forgetHostToken()}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            <Trash2 aria-hidden="true" data-icon="inline-start" />
-            Forget saved host token
-          </Button>
-        )}
-        <Button onClick={() => void signOut()} size="sm" type="button" variant="ghost">
-          <LogOut aria-hidden="true" data-icon="inline-start" />
-          Sign out
-        </Button>
+        {savedOnHost && <MicroLabAccessAction disabled={checking} forget onConfirm={forgetHostToken} />}
+        <MicroLabAccessAction onConfirm={signOut} />
       </div>
     </div>
   );

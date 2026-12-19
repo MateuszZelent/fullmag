@@ -2737,11 +2737,13 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
         if okind == "preset":
             return st.FieldOrientation.preset(str(raw_o["preset_name"]))
         if okind == "sample":
+            theta_val = raw_o.get("theta_deg", raw_o.get("theta"))
+            phi_val = raw_o.get("phi_deg", raw_o.get("phi"))
             return st.FieldOrientation.sample(
-                theta_deg=float(raw_o["theta_deg"]),  # type: ignore[arg-type]
-                phi_deg=float(raw_o["phi_deg"]),  # type: ignore[arg-type]
+                theta_deg=float(theta_val),  # type: ignore[arg-type]
+                phi_deg=float(phi_val),  # type: ignore[arg-type]
             )
-        if okind == "global_vector":
+        if okind in ("global", "global_vector"):
             return st.FieldOrientation.global_vector(
                 tuple(float(c) for c in raw_o["vector"])  # type: ignore[arg-type,union-attr]
             )
@@ -2808,30 +2810,68 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
 
         def _build_step(step: Mapping[str, object]) -> st.SettleStep:
             sk = step.get("kind")
-            body = {k: v for k, v in step.items() if k != "kind"}
+            editor_only_keys = {"kind", "step_id", "branch_id", "_rowId"}
             if sk == "relax":
+                allowed = {
+                    "method", "alpha", "torque_tolerance", "max_steps",
+                    "applies_to", "stop_criteria", "timestep_s",
+                    "max_pseudotime_s", "max_physical_time_s",
+                    "on_non_convergence", "retry_timestep_scale", "retry_max_attempts",
+                }
+                body = {k: v for k, v in step.items() if k in allowed and v is not None}
                 return st.RelaxStep(**body)  # type: ignore[arg-type]
             if sk == "minimize":
+                allowed = {
+                    "method", "torque_tolerance", "energy_tolerance", "max_steps",
+                    "applies_to", "stop_criteria", "timestep_s",
+                    "max_pseudotime_s", "max_physical_time_s",
+                    "on_non_convergence", "retry_timestep_scale", "retry_max_attempts",
+                }
+                body = {k: v for k, v in step.items() if k in allowed and v is not None}
                 return st.MinimizeStep(**body)  # type: ignore[arg-type]
-            if sk == "dynamics":
+            if sk in ("dynamics", "dynamics_settle"):
+                allowed = {
+                    "method", "damping", "max_steps",
+                    "applies_to", "stop_criteria", "timestep_s",
+                    "max_pseudotime_s", "max_physical_time_s",
+                    "on_non_convergence", "retry_timestep_scale", "retry_max_attempts",
+                }
+                body = {k: v for k, v in step.items() if k in allowed and v is not None}
+                if "damping" not in body and step.get("alpha") is not None:
+                    body["damping"] = step["alpha"]
                 return st.DynamicsSettleStep(**body)  # type: ignore[arg-type]
-            raise ValueError(f"Unsupported settle step kind {sk!r}")
+            unknown_keys = [k for k in step.keys() if k not in editor_only_keys]
+            raise ValueError(f"Unsupported settle step kind {sk!r} (keys={unknown_keys})")
 
         if sp.get("kind") == "tree" or "branches" in sp:
-            default_steps = tuple(
-                _build_step(s) for s in (sp.get("default", {}).get("steps") or [])  # type: ignore[union-attr]
-            )
-            branches = tuple(
-                st.SettleBranch(
-                    when=str(b["when"]),
-                    run=st.SettlePipeline(steps=tuple(_build_step(s) for s in (b.get("run", {}).get("steps") or []))),
-                )
-                for b in (sp.get("branches") or [])  # type: ignore[union-attr]
-                if isinstance(b, Mapping)
-            )
+            raw_default = sp.get("default")
+            if isinstance(raw_default, Mapping) and "steps" in raw_default and "kind" not in raw_default:
+                default_list = [s for s in (raw_default.get("steps") or []) if isinstance(s, Mapping)]
+                if not default_list:
+                    raise ValueError("SettleTree requires a default settle step")
+                default_step = _build_step(default_list[0])
+            elif isinstance(raw_default, Mapping):
+                default_step = _build_step(raw_default)
+            else:
+                raise ValueError("SettleTree requires a default settle step")
+            branches_out: list[st.SettleBranch] = []
+            for b in (sp.get("branches") or []):  # type: ignore[union-attr]
+                if not isinstance(b, Mapping):
+                    continue
+                raw_run = b.get("run")
+                if isinstance(raw_run, Mapping) and "steps" in raw_run and "kind" not in raw_run:
+                    run_list = [s for s in (raw_run.get("steps") or []) if isinstance(s, Mapping)]
+                    if not run_list:
+                        raise ValueError("SettleBranch requires a run settle step")
+                    run_step = _build_step(run_list[0])
+                elif isinstance(raw_run, Mapping):
+                    run_step = _build_step(raw_run)
+                else:
+                    raise ValueError("SettleBranch requires a run settle step")
+                branches_out.append(st.SettleBranch(when=str(b["when"]), run=run_step))
             kwargs["settle_pipeline"] = st.SettleTree(
-                default=st.SettlePipeline(steps=default_steps),
-                branches=branches,
+                default=default_step,
+                branches=tuple(branches_out),
             )
         else:
             steps = tuple(
@@ -2851,6 +2891,11 @@ def _build_hysteresis_kwargs(stage: Mapping[str, object]) -> dict[str, object]:
     bias_field = stage.get("bias_field_mT")
     if isinstance(bias_field, Sequence) and not isinstance(bias_field, (str, bytes)):
         kwargs["bias_field_mT"] = tuple(float(component) for component in bias_field)
+    raw_supervisor = stage.get("supervisor")
+    if isinstance(raw_supervisor, st.HysteresisSupervisor):
+        kwargs["supervisor"] = raw_supervisor
+    elif isinstance(raw_supervisor, (str, Mapping)):
+        kwargs["supervisor"] = st.HysteresisSupervisor.from_ir(raw_supervisor)
     return kwargs
 
 
@@ -4044,14 +4089,73 @@ def _apply_stage(
                 "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
+                "supervisor",
+                "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
         if stage_id is not None and not stage_id.startswith("hysteresis-"):
             raise ValueError(
                 "SceneDocument hysteresis stage IDs must use the public generated form"
             )
-        _apply_solver(study, stage)
-        study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage))
+        stage_for_build: dict[str, object] = dict(stage)
+        stage_torque_tol = _finite_number(
+            stage_for_build.get("torque_tolerance", stage_for_build.get("hysteresis_torque_tolerance"))
+        )
+        if stage_torque_tol is not None and stage_torque_tol > 0.0:
+            raw_pipeline = stage_for_build.get("settle_pipeline")
+            if not isinstance(raw_pipeline, Mapping) or not raw_pipeline:
+                stage_for_build["settle_pipeline"] = {
+                    "kind": "sequence",
+                    "steps": [
+                        {
+                            "kind": "relax",
+                            "method": "llg_overdamped",
+                            "alpha": 1.0,
+                            "torque_tolerance": stage_torque_tol,
+                            "max_steps": 10000,
+                            "on_non_convergence": "continue_with_warning",
+                        }
+                    ],
+                }
+            else:
+                pipeline_copy = dict(raw_pipeline)
+                if isinstance(pipeline_copy.get("steps"), list):
+                    patched_steps = []
+                    for step in pipeline_copy["steps"]:
+                        if (
+                            isinstance(step, Mapping)
+                            and step.get("kind") in ("relax", "minimize")
+                            and step.get("torque_tolerance") is None
+                        ):
+                            patched_steps.append({**step, "torque_tolerance": stage_torque_tol})
+                        else:
+                            patched_steps.append(step)
+                    pipeline_copy["steps"] = patched_steps
+                if isinstance(pipeline_copy.get("default"), Mapping):
+                    raw_default = pipeline_copy["default"]
+                    if (
+                        raw_default.get("kind") in ("relax", "minimize")
+                        and raw_default.get("torque_tolerance") is None
+                    ):
+                        pipeline_copy["default"] = {
+                            **raw_default,
+                            "torque_tolerance": stage_torque_tol,
+                        }
+                    elif isinstance(raw_default.get("steps"), list):
+                        patched_default_steps = []
+                        for step in raw_default["steps"]:
+                            if (
+                                isinstance(step, Mapping)
+                                and step.get("kind") in ("relax", "minimize")
+                                and step.get("torque_tolerance") is None
+                            ):
+                                patched_default_steps.append({**step, "torque_tolerance": stage_torque_tol})
+                            else:
+                                patched_default_steps.append(step)
+                        pipeline_copy["default"] = {**raw_default, "steps": patched_default_steps}
+                stage_for_build["settle_pipeline"] = pipeline_copy
+        _apply_solver(study, stage_for_build)
+        study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage_for_build))
         return
 
     if kind == "iv_sweep":

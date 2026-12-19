@@ -2867,6 +2867,7 @@ fn build_hysteresis_problem(
         circuit_id: circuit_opt.map(|c| c.id),
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

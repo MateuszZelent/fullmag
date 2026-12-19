@@ -188,6 +188,14 @@ from fullmag.model.study import (
     DEFAULT_RELAXATION_TORQUE_TOLERANCE_T,
     AdaptiveRefinement,
     AutoFieldSchedule,
+    AdaptiveFieldStep,
+    GrainsPreset,
+    HysteresisSupervisor,
+    IsothermalPolicy,
+    NucleationSpot,
+    SaddleProbe,
+    SupervisorBudget,
+    ThermalKickPolicy,
     Eigenmodes,
     FloquetStability,
     NonlinearDispersion,
@@ -2118,6 +2126,141 @@ class MagnetHandle:
                 conflict_policy=conflict_policy,
             )
         )
+        return self
+
+    def apply_realism(
+        self,
+        grains: GrainsPreset | None = None,
+        nucleation_spot: NucleationSpot | None = None,
+    ) -> "MagnetHandle":
+        """Apply model-level polycrystalline Voronoi grains and/or a radial nucleation spot.
+
+        Lowers directly to existing ``fm.fields.voronoi(...)`` and radial
+        ``MaterialParameterField`` assignments (targeting ``Ku1`` when the
+        magnet has ``Ku1 > 0``, else ``Ms``) without introducing duplicate
+        physics engines.
+        """
+        self._assert_active_context()
+        if grains is not None and not isinstance(grains, GrainsPreset):
+            raise TypeError(
+                f"apply_realism(grains=...) expects GrainsPreset or None, got {type(grains).__name__}"
+            )
+        if nucleation_spot is not None and not isinstance(nucleation_spot, NucleationSpot):
+            raise TypeError(
+                "apply_realism(nucleation_spot=...) expects NucleationSpot or None, "
+                f"got {type(nucleation_spot).__name__}"
+            )
+        if grains is None and nucleation_spot is None:
+            return self
+
+        from fullmag import fields as fm_fields
+        from fullmag.model.domain_frame import geometry_bounds
+
+        target_names = {n for n in (self._object_id, self._name) if n}
+
+        if grains is not None:
+            if grains.object_ids is not None and not (target_names & set(grains.object_ids)):
+                raise ValueError(
+                    f"Magnet '{self._name}' is not included in GrainsPreset.object_ids={grains.object_ids!r}"
+                )
+            if grains.axis_distribution in ("cone", "cone_around_axis"):
+                axis_dist = "cone_around_axis"
+            elif grains.axis_distribution in ("in_plane", "uniform_in_plane"):
+                axis_dist = "uniform_in_plane"
+            else:
+                axis_dist = grains.axis_distribution
+            base_ku1 = float(self.Ku1) if self.Ku1 is not None else 0.0
+            ku1_std = abs(base_ku1) * float(grains.ku1_std_rel)
+            cone_angle_rad: float | None = None
+            cone_axis: tuple[float, float, float] | None = None
+            if axis_dist == "cone_around_axis":
+                if float(grains.cone_angle_rad) > 0.0:
+                    cone_angle_rad = float(grains.cone_angle_rad)
+                if (
+                    isinstance(self._anis_u_value, tuple)
+                    and len(self._anis_u_value) == 3
+                    and all(isinstance(c, (int, float)) for c in self._anis_u_value)
+                ):
+                    cone_axis = (
+                        float(self._anis_u_value[0]),
+                        float(self._anis_u_value[1]),
+                        float(self._anis_u_value[2]),
+                    )
+                else:
+                    cone_axis = (0.0, 0.0, 1.0)
+            vf = fm_fields.voronoi(
+                grain_size=grains.grain_size_m,
+                seed=grains.seed,
+                ms_std=grains.ms_std_rel,
+                ku1_mean=base_ku1,
+                ku1_std=ku1_std,
+                axis_distribution=axis_dist,
+                gb_exchange_scale=grains.gb_exchange_scale,
+                cone_angle_rad=cone_angle_rad,
+                cone_axis=cone_axis,
+            )
+            self.material_fields.add(vf)
+
+        if nucleation_spot is not None:
+            if nucleation_spot.object_id is not None and nucleation_spot.object_id not in target_names:
+                raise ValueError(
+                    f"Magnet '{self._name}' does not match NucleationSpot.object_id={nucleation_spot.object_id!r}"
+                )
+            base_ku1 = float(self.Ku1) if self.Ku1 is not None else 0.0
+            if nucleation_spot.parameter == "auto":
+                param_name = "Ku1" if base_ku1 > 0.0 else "Ms"
+            elif nucleation_spot.parameter == "ku1":
+                if base_ku1 <= 0.0:
+                    raise ValueError(
+                        f"Magnet '{self._name}': NucleationSpot(parameter='ku1') requires Ku1 > 0"
+                    )
+                param_name = "Ku1"
+            else:
+                param_name = "Ms"
+
+            if param_name == "Ku1":
+                outside_val = base_ku1
+                inside_val = base_ku1 * float(nucleation_spot.scale)
+                unit = "J/m^3"
+            else:
+                if self.Ms is None or float(self.Ms) <= 0.0:
+                    raise ValueError(
+                        f"Magnet '{self._name}': NucleationSpot targeting Ms requires Ms > 0"
+                    )
+                outside_val = float(self.Ms)
+                inside_val = outside_val * float(nucleation_spot.scale)
+                unit = "A/m"
+
+            bmin, bmax = geometry_bounds(self._shape)
+            if bmin is None or bmax is None:
+                raise ValueError(
+                    f"Magnet '{self._name}': geometry bounds unavailable for NucleationSpot placement"
+                )
+            center = (
+                bmin[0] + float(nucleation_spot.position_frac[0]) * (bmax[0] - bmin[0]),
+                bmin[1] + float(nucleation_spot.position_frac[1]) * (bmax[1] - bmin[1]),
+                bmin[2] + float(nucleation_spot.position_frac[2]) * (bmax[2] - bmin[2]),
+            )
+            prefix = f"{self._name}:realism:nucleation_spot:"
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if not assignment.assignment_id.startswith(prefix)
+            ]
+            radial = fm_fields.radial(
+                center=center,
+                radius=nucleation_spot.radius_m,
+                inside=inside_val,
+                outside=outside_val,
+                frame="world",
+                unit=unit,
+            )
+            self.set_material_field(
+                param_name,
+                radial,
+                assignment_id=f"{prefix}{param_name.lower()}",
+            )
+
         return self
 
     def surface(self, selector: str) -> CouplingEndpoint:
@@ -7649,6 +7792,7 @@ class StudyStagesBuilder:
         dc_bias_current: float = 0.0,
         circuit_id: str | None = None,
         bias_field_mT: tuple[float, float, float] | None = None,
+        supervisor: str | HysteresisSupervisor | None = None,
     ) -> "StudyStagesBuilder":
         """Add a canonical hysteresis sweep stage.
 
@@ -7659,8 +7803,11 @@ class StudyStagesBuilder:
         Pass ``field_min_mT="auto"``, ``field_max_mT="auto"``,
         ``field_step_mT="auto"``, or ``auto_field_schedule=fm.AutoFieldSchedule(...)``
         to estimate bounds and step from model physics and optional runtime
-        saturation bracketing. Solver settings configured via ``study.solver(...)``
-        before this stage are inherited for damped LLG / dynamics settle steps.
+        saturation bracketing. Pass ``supervisor="off" | "conservative" | "auto" |
+        "pbc_realistic"`` or ``fm.HysteresisSupervisor(...)`` to enable online
+        verification, adaptive field stepping, rollback, and saddle-point escape.
+        Solver settings configured via ``study.solver(...)`` before this stage
+        are inherited for damped LLG / dynamics settle steps.
         """
         from fullmag.model.study import Hysteresis, SaveField, SaveScalar
         s = _state
@@ -7698,6 +7845,7 @@ class StudyStagesBuilder:
             dc_bias_current=dc_bias_current,
             circuit_id=resolved_circuit_id,
             bias_field_mT=bias_field_mT,
+            supervisor=supervisor,
             _table_autosave=s._table_autosave,
         )
         return self.add_stage(stage)
