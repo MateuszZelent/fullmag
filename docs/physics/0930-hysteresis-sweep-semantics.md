@@ -2,8 +2,8 @@
 
 - Status: implementation-audited
 - Owners: Fullmag Core
-- Last updated: 2026-12-18
-- Last implementation audit: 2026-12-18 (commit `cd615260c06721e63293da2b877113efdbffcfc1`)
+- Last updated: 2026-12-19
+- Last implementation audit: 2026-12-19 (worktree `hysteresis-auto-field-20261219`)
 - Related ADRs: `docs/adr/0011-resource-first-api.md`
 - Related specs: `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/frontend-v2/16-charts-analysis-module.md`
 
@@ -149,6 +149,20 @@ or loop-completeness diagnostics.
 | $\chi_{\Delta}$ | Finite-difference differential susceptibility of $m_{\parallel}$ versus field amplitude | $1/\text{mT}$ |
 | $W$ | Hysteresis loop energy loss per unit volume | $\text{J/m}^3$ |
 | $\theta, \phi$ | Field orientation angles | $\text{rad}$ (in UI: $\text{deg}$) |
+| $\mathbf{N} = \operatorname{diag}(N_x, N_y, N_z)$ | Aharoni rectangular-prism demagnetizing tensor ($N_x + N_y + N_z = 1$) | $1$ |
+| $N_{\parallel}, N_{\min}$ | Demagnetizing factor along $\mathbf{u}_H$ ($\mathbf{u}_H^\top \mathbf{N}\mathbf{u}_H$) and minimum principal demagnetizing factor | $1$ |
+| $l_{\text{ex}}$ | Exchange length $\sqrt{2 A_{\text{ex}} / (\mu_0 M_s^2)}$ | $\text{m}$ |
+| $A_{\text{ex}}$ | Exchange stiffness constant | $\text{J/m}$ |
+| $K_{u1}, K_{u2}, K_{c1}, K_{c2}$ | Uniaxial and cubic magnetocrystalline anisotropy constants | $\text{J/m}^3$ |
+| $K_s$ | Interfacial perpendicular anisotropy energy density | $\text{J/m}^2$ |
+| $D$ | Interfacial or bulk Dzyaloshinskii–Moriya interaction constant | $\text{J/m}^2$ |
+| $J_{\text{RKKY}}, J_{\text{eb}}$ | Interlayer RKKY and exchange-bias interface coupling constants | $\text{J/m}^2$ |
+| $\mathbf{Q}$ | Macrospin quadratic anisotropy–demagnetization stiffness tensor | $\text{A/m}$ |
+| $\sigma_{\text{vortex}}$ | Dimensionless multi-domain / flux-closure regime weight in $[0, 1]$ | $1$ |
+| $H_{\text{char}}, H_{\text{est}}$ | Per-material characteristic field and overall Layer-A analytical estimate | $\text{A/m}$ |
+| $c_{\text{margin}}$ | Safety margin multiplier applied to $H_{\text{est}}$ or $H_{\text{sat}}$ ($\ge 1$) | $1$ |
+| $b_{\parallel}$ | Swept-axis projection of the constant bias field $\mu_0 \mathbf{H}_{\text{bias}} \cdot \mathbf{u}_H$ | $\text{mT}$ |
+| $\Delta H_{\text{coarse}}, \Delta H_{\text{min}}$ | Resolved coarse sweep field step and adaptive refinement minimum step | $\text{mT}$ |
 
 Public hysteresis authoring fields named `*_mT` represent the magnetic flux
 density equivalent $\mu_0 H$ in millitesla, matching common micromagnetics UI
@@ -429,6 +443,129 @@ millitesla with the same convention; $1$ nT is `1e-6` mT.
   the weighted point average is
   `sum_i average_weights[i] * m_i / sum_i average_weights[i]`.
 
+### 3.8 Physics-Based Auto Field Bounds and Step (`auto_field_schedule`)
+
+When a user requests `field_min_mT="auto"`, `field_max_mT="auto"`,
+`field_step_mT="auto"`, or an explicit `AutoFieldSchedule`, Fullmag determines
+the hysteresis field window and step size in two auditable layers while
+preserving `"auto"` in `ProblemIR` and recording every resolved value and
+physical contribution in provenance (`auto_field_resolution`).
+
+#### Layer A — Deterministic Analytical Physics Estimator (`estimate_hysteresis_auto_field`)
+From canonical `ProblemIR` inputs (magnetic geometries, periodic boundary
+conditions, active materials, `energy_terms`, `couplings`,
+`interfacial_anisotropies`, `exchange_bias_interfaces`, field axis
+$\mathbf{u}_H$, and explicit `bias_field_mT`), the planner computes:
+
+**1. Demagnetizing tensor $\mathbf{N} = \operatorname{diag}(N_x, N_y, N_z)$:**
+When `EnergyTermIR::Demag` is enabled, each magnetic body's bounding box
+$(L_x, L_y, L_z)$ is evaluated with Aharoni's closed-form rectangular-prism
+demagnetizing factor (Ref. 6), with exact spherical limit
+$N = (1/3, 1/3, 1/3)$ for spheres and exact infinite-axis limits ($N_k = 0$)
+for periodic axes under non-open demag boundaries:
+
+```{math}
+:label: hysteresis-aharoni-demag
+\pi N_z(a, b, c) = \frac{b^2 - c^2}{2bc}\ln\!\left(\frac{r - a}{r + a}\right)
++ \frac{a^2 - c^2}{2ac}\ln\!\left(\frac{r - b}{r + b}\right)
++ \frac{b}{2c}\ln\!\left(\frac{d_{ab} + a}{d_{ab} - a}\right)
++ \frac{a}{2c}\ln\!\left(\frac{d_{ab} + b}{d_{ab} - b}\right)
++ \frac{c}{2a}\ln\!\left(\frac{d_{bc} - b}{d_{bc} + b}\right)
++ \frac{c}{2b}\ln\!\left(\frac{d_{ac} - a}{d_{ac} + a}\right)
++ 2\arctan\!\left(\frac{ab}{cr}\right)
++ \frac{a^3 + b^3 - 2c^3}{3abc}
++ \frac{a^2 + b^2 - 2c^2}{3abc}\,r
++ \frac{c}{ab}(d_{ac} + d_{bc})
+- \frac{d_{ab}^3 + d_{bc}^3 + d_{ac}^3}{3abc}
+```
+
+with $r = \sqrt{a^2 + b^2 + c^2}$, $d_{ij} = \sqrt{i^2 + j^2}$, and cyclic
+permutations $N_x(a, b, c) = N_z(b, c, a)$, $N_y(a, b, c) = N_z(c, a, b)$.
+
+**2. Coupled macrospin anisotropy–demagnetization stiffness tensor $\mathbf{Q}$:**
+For each active magnetic material with $M_s > 0$, uniaxial anisotropy
+$K_{u,\text{eff}} = K_{u1} + \sum K_s / t$ along unit axis $\hat{\mathbf{u}}_K$,
+and demagnetizing tensor $\mathbf{N}$ ($\mathbf{0}$ when demag is disabled):
+
+```{math}
+:label: hysteresis-macrospin-stiffness
+\mathbf{Q} = M_s \mathbf{N} - \frac{2 K_{u,\text{eff}}}{\mu_0 M_s}\,\hat{\mathbf{u}}_K \hat{\mathbf{u}}_K^\top
+```
+
+With ordered eigenvalues $\lambda_{\min} \le \lambda_{\text{mid}} \le \lambda_{\max}$
+and easy eigenvector $\mathbf{e}_1$ corresponding to $\lambda_{\min}$, the
+macrospin switching/saturation scale along $\mathbf{u}_H$ is:
+
+```{math}
+:label: hysteresis-macrospin-field
+H_{\text{macro}}(\mathbf{u}_H) = \max\!\Big(\max(0, \mathbf{u}_H^\top \mathbf{Q}\mathbf{u}_H - \lambda_{\min}),\; (\mathbf{u}_H \cdot \mathbf{e}_1)^2 (\lambda_{\text{mid}} - \lambda_{\min})\Big) + \frac{4|K_{u2}| + 2|K_{c1}| + |K_{c2}|}{\mu_0 M_s}
+```
+
+**3. Multi-domain / flux-closure demagnetizing scale:**
+With exchange length $l_{\text{ex}} = \sqrt{2 A_{\text{ex}} / (\mu_0 M_s^2)}$
+and regime weight
+$\sigma_{\text{vortex}} = \operatorname{clamp}\big((L_{\max}/l_{\text{ex}} - 5) / 15,\; 0,\; 1\big)$,
+the non-uniform flux-closure / vortex annihilation scale along
+$N_{\parallel} = \mathbf{u}_H^\top \mathbf{N}\mathbf{u}_H$ is:
+
+```{math}
+:label: hysteresis-closure-field
+H_{\text{closure}}(\mathbf{u}_H) = \sigma_{\text{vortex}}\, M_s \min\!\big(1,\; 1.8\,N_{\parallel}(1 - N_{\parallel})^2 + N_{\parallel}^2\big)
+```
+
+**4. DMI, interlayer RKKY, and exchange-bias contributions:**
+- $H_D = D_{\max}^2 / (2 \mu_0 M_s A_{\text{ex}})$ (when $A_{\text{ex}} > 0$),
+- $H_{\text{RKKY}} = 2 |J_{\text{RKKY}}| / (\mu_0 M_{s,\min} t_{\min})$,
+- $H_{\text{eb}} = |J_{\text{eb}}| / (\mu_0 M_{s,\min} t_{\min})$.
+
+**5. Characteristic field, bias centering, and nice-step discretization:**
+Per magnetic material,
+$H_{\text{char},k} = \max(H_{\text{macro},k}, H_{\text{closure},k}) + H_{D,k} + H_{\text{RKKY},k} + H_{\text{eb},k}$.
+Across all active magnetic materials, $H_{\text{est}} = \max_k H_{\text{char},k}$
+(with an explicit $10\text{ mT}$ fallback floor when all physical anisotropy,
+demag, and coupling terms vanish) and $H_{\text{soft}} = \min_k H_{\text{char},k}$.
+With safety multiplier $c_{\text{margin}} \ge 1$ and constant bias projection
+$b_{\parallel} = \mu_0 \mathbf{H}_{\text{bias}} \cdot \mathbf{u}_H$ in mT:
+
+```{math}
+:label: hysteresis-auto-bounds
+H_{\text{span,mT}} = \operatorname{nice\_ceil}\!\big(c_{\text{margin}} \cdot 10^3 \mu_0 H_{\text{est}}\big), \qquad
+[h_{\min}, h_{\max}] = [-b_{\parallel} - H_{\text{span,mT}},\; -b_{\parallel} + H_{\text{span,mT}}]
+```
+
+The coarse step $\Delta H_{\text{coarse}}$ snaps
+$(h_{\max} - h_{\min}) / (N_{\text{branch}} - 1)$ onto clean decimal
+increments $\{1, 2, 2.5, 5\} \times 10^k\text{ mT}$. When
+`enable_adaptive_refinement=true` and no explicit `adaptive_refinement` is
+authored, the runner synthesizes an `AdaptiveRefinementIR` whose minimum step
+$\Delta H_{\text{min}}$ is bounded by both `adaptive_min_step_ratio * ΔH_coarse`
+and the softest magnetic layer scale $H_{\text{soft}}$ so narrow free-layer
+switches inside multi-layer stacks are not stepped over.
+
+#### Layer B — Runtime Saturation Bracketing (`resolve_hysteresis_auto_field_runtime`)
+When `auto_field_schedule.mode == "physics_and_probe"` and at least one bound
+(`auto_min` or `auto_max`) is automatic, the runner verifies the Layer-A seed
+$H_{\text{est}}$ directly on the persistent `HysteresisBackendSession` (zero
+backend rebuilds):
+- Starting at $h = -b_{\parallel} + s \cdot H_{\text{est}}$ ($s \in \{+1, -1\}$),
+  the probe evaluates saturation criteria ($1 - |m_{\parallel}|$, $m_{\perp}$,
+  and differential susceptibility $|\Delta m_{\parallel}/\Delta h|$).
+- If the sample is not yet saturated, the trial amplitude doubles geometrically
+  ($2 H_{\text{est}}, 4 H_{\text{est}}, \dots$, up to 6 expansions or
+  `max_probe_field_mT`) until saturation is confirmed or capped.
+- In single-domain regimes ($\sigma_{\text{vortex}} < 0.25$) where the initial
+  trial is already deeply saturated, a single half-field check ($0.5 H_{\text{est}}$)
+  trims excessive high-field tails; in multi-domain/vortex regimes
+  ($\sigma_{\text{vortex}} \ge 0.25$) downward trimming is suppressed so a
+  uniform initial state cannot under-estimate the vortex annihilation field.
+- For symmetric loops ($|b_{\parallel}| \le 10^{-9}$ and no exchange bias),
+  one direction verifies both $\pm H_{\text{span}}$; asymmetric biased loops
+  probe both polarities when both `auto_min` and `auto_max` are requested.
+- When `angular_family` is present, `angular_policy="per_variant"` (default)
+  resolves each orientation variant's own bounds and step along $\mathbf{u}_{H,v}$,
+  whereas `angular_policy="shared_envelope"` takes the union envelope across
+  all variants.
+
 ## 4. API, IR, and Planner Impact
 
 (python-api)=
@@ -515,9 +652,10 @@ are omitted when they keep their default.
 | Python | type | default | SI unit | validation | meaning | backend_support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `Hysteresis.outputs` | `Sequence[TimeOutputSpec]` | required; add_hysteresis_sweep passes the study outputs | $1$ | output specs | scalar and field outputs of the stage | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.sampling.outputs` |
-| `Hysteresis.field_min_mT` | `Optional[float]` | None | $\text{mT}$ ($\mu_0 H$) | finite | lower end of the uniform sweep range | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_min_mT` |
-| `Hysteresis.field_max_mT` | `Optional[float]` | None | $\text{mT}$ ($\mu_0 H$) | finite | upper end of the uniform sweep range | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_max_mT` |
-| `Hysteresis.field_step_mT` | `Optional[float]` | None | $\text{mT}$ ($\mu_0 H$) | finite, not zero | step of the uniform sweep range | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_step_mT` |
+| `Hysteresis.field_min_mT` | `Optional[float or Literal["auto"]]` | None | $\text{mT}$ ($\mu_0 H$) | finite float or "auto" | lower end of the uniform sweep range, or "auto" to estimate from model physics | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_min_mT` |
+| `Hysteresis.field_max_mT` | `Optional[float or Literal["auto"]]` | None | $\text{mT}$ ($\mu_0 H$) | finite float or "auto" | upper end of the uniform sweep range, or "auto" to estimate from model physics | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_max_mT` |
+| `Hysteresis.field_step_mT` | `Optional[float or Literal["auto"]]` | None | $\text{mT}$ ($\mu_0 H$) | finite non-zero float or "auto" | step of the uniform sweep range, or "auto" to derive from resolved span and physics | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_step_mT` |
+| `Hysteresis.auto_field_schedule` | `Optional[AutoFieldSchedule]` | None | $1$ (limits in $\text{mT}$) | mode in physics_and_probe, physics_only; margin_factor >= 1; 3 <= target_points_per_branch <= 500; 0 < adaptive_min_step_ratio < 1; angular_policy in per_variant, shared_envelope | explicit configuration for physics-based automatic bounds, runtime saturation bracketing, and coarse/adaptive stepping | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.auto_field_schedule` |
 | `Hysteresis.field_values_mT` | `Optional[Sequence[float]]` | None | $\text{mT}$ ($\mu_0 H$) | non-empty, finite values | explicit swept amplitudes $\mu_0 h_i$ in sweep order | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.field_values_mT` |
 | `Hysteresis.direction` | `Optional[tuple[float, float, float]]` | None | $1$ | 3 finite values, non-zero norm; normalized by the runner | global direction of $\mathbf{u}_H$ when no orientation is set; default $+z$ | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.direction` |
 | `Hysteresis.orientation` | `Optional[FieldOrientation]` | None | $1$ (angles in $\text{deg}$) | supported preset name, finite sample angles, or global vector | field orientation that resolves $\mathbf{u}_H$; takes precedence over direction | FDM CPU/GPU, FEM CPU/GPU (see support matrix) | `study.orientation` |
@@ -756,6 +894,49 @@ Full external MuMax3 cross-code benchmark comparison (e.g., matching coercivity
 and switching thresholds at equal mesh/tolerances) remains part of the broader
 publication validation suite in section 6.
 
+### 5.4 Physics-Based Automatic Field Estimation & Layer-B Bracketing Evidence
+All auto-field checks below were executed on 2026-12-19 inside the managed
+Docker Compose worktree group (`NVIDIA GeForce RTX 4080 SUPER`, CUDA 12.6):
+
+- **Layer-A analytical estimator (`crates/fullmag-plan/src/hysteresis_auto.rs`, 5/5 passed):**
+  - Exact Aharoni (1998) prism demagnetizing limits (cube $1/3$, ultra-thin film
+    $N_z \to 1$, long rod $N_x \to 0$) with $N_x + N_y + N_z = 1$.
+  - Permalloy $500\times 500\times 10\text{ nm}$ ($M_s = 800\text{ kA/m}$,
+    $A_{\text{ex}} = 13\text{ pJ/m}$) in-plane ($N = (0.030, 0.030, 0.941)$,
+    `demag_flux_closure`, $\pm 75\text{ mT}$) vs. out-of-plane (`demag_shape`,
+    $\pm 1250\text{ mT}$, $> 10\times$ IP).
+  - Thin-film CoFeB/MgO PMA effective anisotropy cancellation
+    $H_{k,\text{eff}} = 2 K_u / (\mu_0 M_s) - M_s (N_z - N_x)$.
+  - Synthetic antiferromagnet RKKY coupling scaling and parallel `bias_field_mT`
+    recentering around $-b_{\parallel}$.
+  - Mixed explicit bounds with `field_step_mT="auto"`.
+- **IR, Python DSL, OpenAPI v2, and Control Room authoring:**
+  - `crates/fullmag-ir/tests/ir_tests.rs` (`hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts`, 24/24 hysteresis IR tests).
+  - `packages/fullmag-py/tests/test_hysteresis_auto_field.py` (14/14 hysteresis Python tests): `"auto"` sentinels, `AutoFieldSchedule`, `ProblemIR` round-trip, canonical script export, and validation rejection of conflicting schedules.
+  - `crates/fullmag-api` (`hysteresis_plan_endpoint_exposes_auto_field_schedule_and_physics_estimate`): live `GET /v2/sessions/current/simulation/stages/{stage_id}/hysteresis/plan` returns `auto_field_schedule` and `auto_field_estimate`.
+  - Control Room Vitest (`StudyStageAuthoringModel.hysteresisAuto.test.ts`, `HysteresisP0AndBudget.dom.test.tsx`, `StudyAndStagesSpecs.dom.test.tsx`, `Wave6ConnectedRoutes.dom.test.tsx`) + live browser verification on `http://127.0.0.1:3475` confirming IP (`-75..75 mT`, `demag flux closure`) vs. OOP (`-1250..1250 mT`, `demag shape`), `"Copy estimate to manual bounds"`, WebGL viewport health, and zero console/page errors.
+- **Layer-B runtime saturation bracketing & real GPU E2E (`fullmag-bin --headless`):**
+  1. **Py $500\times 500\times 10\text{ nm}$ IP (FDM GPU FP64, $64\times 64\times 1$):**
+     Layer A seeded $51.27\text{ mT}$ (`demag_flux_closure`, $\pm 75\text{ mT}$);
+     Layer B probed $51.27\text{ mT}$ ($m_{\parallel}=0.969$) and doubled to
+     $102.54\text{ mT}$ ($m_{\parallel}=0.990$, converged, 2 probe points),
+     resolving $[-150, +150]\text{ mT}$, $\Delta H = 25\text{ mT}$ with
+     synthesized adaptive refinement ($\Delta H_{\min} = 1.0\text{ mT}$),
+     yielding $H_c = 30.07\text{ mT}$, $M_{r+} = 0.872$, $M_{r-} = -0.880$,
+     `loop_area = 64.61 mT`, `create_count=1`, `reuse_count=119`,
+     `fallback_count=0`, `step_device_allocation_count=0`,
+     `hot_loop_full_vector_h2d_bytes=0`, `hot_loop_full_vector_d2h_bytes=0`.
+  2. **Py $500\times 500\times 10\text{ nm}$ OOP (FDM GPU FP64, $32\times 32\times 1$):**
+     Layer A seeded $916.13\text{ mT}$ (`demag_shape`, $\pm 1250\text{ mT}$);
+     Layer B verified OOP saturation at $1832.26\text{ mT}$ (2 probe points),
+     resolving $[-2500, +2500]\text{ mT}$, $\Delta H = 500\text{ mT}$,
+     $H_c \approx 0$, $M_r \approx 0$, `create_count=1`, `reuse_count=47`,
+     `fallback_count=0`, `step_device_allocation_count=0`.
+  3. **Py $80\times 40\times 10\text{ nm}$ IP (FEM GPU FP64, conformal OCC Poisson-Robin airbox):**
+     Completed Layer-A estimation, Layer-B saturation bracketing, and full major
+     loop cleanly on native FEM GPU (`status=completed`, `backend=fem`,
+     `precision=double`).
+
 ## 6. Completeness Checklist
 - [x] Documentation
 - [x] Python API for canonical sweep authoring, piecewise schedules, dense
@@ -771,6 +952,12 @@ publication validation suite in section 6.
   lanes (FDM CPU Newell cache, FDM GPU single-grid & multilayer, FEM CPU & GPU
   with in-place damping updates and dormant `gpu_bb_preconditioner`) and stage
   `study.solver(...)` (`dynamics`) inheritance
+- [x] Physics-based automatic field bounds and step sizing (`field_min_mT="auto"`,
+  `field_max_mT="auto"`, `field_step_mT="auto"`, `AutoFieldSchedule`), Layer-A
+  Aharoni/stiffness/flux-closure/DMI/RKKY/exchange-bias estimator, Layer-B
+  runtime saturation bracketing on persistent sessions, automatic adaptive
+  refinement synthesis, OpenAPI live preview, and Control Room `Auto (physics)`
+  authoring
 - [x] Moment-weighted FEM averaging for both `Tet4` and `Hex8` (`2x2x2`
   Gauss-Legendre lumped weights)
 - [x] Runner execution for average-only major-loop workflow, settle trace,
@@ -854,6 +1041,9 @@ publication validation suite in section 6.
    DOI: `10.1007/978-3-540-85054-0`.
 5. A. Vansteenkiste et al., "The design and verification of MuMax3",
    *AIP Advances* 4, 107133 (2014), DOI: `10.1063/1.4899186`.
+6. A. Aharoni, "Demagnetizing factors for rectangular ferromagnetic prisms",
+   *Journal of Applied Physics* 83, 3432–3434 (1998),
+   DOI: `10.1063/1.367113`.
 
 (source-code-index)=
 ## 9. Source-Code Index
@@ -862,16 +1052,22 @@ The full mapping of equations, symbols, parameters, and lanes is in
 
 | Path | Symbol | Responsibility |
 |---|---|---|
-| `packages/fullmag-py/src/fullmag/model/study.py` | `class Hysteresis` | Public stage object: validation, explicit bias_field_mT and dynamics, to_ir(). |
+| `packages/fullmag-py/src/fullmag/model/study.py` | `class Hysteresis` | Public stage object: validation, explicit bias_field_mT, auto_field_schedule, and dynamics, to_ir(). |
+| `packages/fullmag-py/src/fullmag/model/study.py` | `class AutoFieldSchedule` | Physics-based automatic field-range and step-size configuration policy. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `_normalize_finite_vec3` | Require exactly 3 finite values for bias_field_mT and direction. |
-| `packages/fullmag-py/src/fullmag/world.py` | `add_hysteresis_sweep` | Stage builder attaching study.solver(...) dynamics and preserving prior b_ext for non-hysteresis stages. |
+| `packages/fullmag-py/src/fullmag/world.py` | `add_hysteresis_sweep` | Stage builder accepting numeric or `"auto"` bounds/step, attaching study.solver(...) dynamics, and preserving prior b_ext for non-hysteresis stages. |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_hysteresis_branch` | Branch sweep builder replacing and restoring prior b_ext across branch points. |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py` | `_render_hysteresis_payload_args` | Canonical script export of the stage, bias included. |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder/direct_problem.py` | `_build_hysteresis_kwargs` | Scene/IR import of the stage back to Python keywords. |
-| `crates/fullmag-ir/src/study.rs` | `StudyIR` | Canonical ProblemIR Hysteresis variant, including bias_field_mT, dynamics, and uses_projected_gradient_bb(). |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/stages.py` | `_render_hysteresis_payload_args` | Canonical script export of the stage, bias and auto_field_schedule included. |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/direct_problem.py` | `_build_hysteresis_kwargs` | Scene/IR import of the stage back to Python keywords, including `"auto"` sentinels and `AutoFieldSchedule`. |
+| `crates/fullmag-ir/src/study.rs` | `StudyIR` | Canonical ProblemIR Hysteresis variant, including bias_field_mT, auto_field_schedule, dynamics, and uses_projected_gradient_bb(). |
+| `crates/fullmag-ir/src/study.rs` | `AutoFieldScheduleIR` | Canonical ProblemIR schema for requested automatic field estimation parameters. |
 | `crates/fullmag-ir/src/study_v04.rs` | `StudyIRV04` | v0.4 wire form of the Hysteresis study. |
-| `crates/fullmag-ir/src/lib.rs` | `validate_study_contracts` | ProblemIR validation errors for hysteresis keys, bias finiteness, dynamics, and gpu_bb_preconditioner. |
+| `crates/fullmag-ir/src/lib.rs` | `validate_study_contracts` | ProblemIR validation errors for hysteresis keys, auto_field_schedule, bias finiteness, dynamics, and gpu_bb_preconditioner. |
 | `crates/fullmag-ir/src/bb_pipeline.rs` | `is_gpu_bb_only_pipeline` | Nonexecuted workspace carrier validation accepting PG-BB hysteresis stages with gpu_bb_preconditioner. |
+| `crates/fullmag-plan/src/hysteresis_auto.rs` | `aharoni_prism_demag_factors` | Cancellation-free Aharoni (1998) rectangular-prism demagnetizing factors with periodic-axis handling. |
+| `crates/fullmag-plan/src/hysteresis_auto.rs` | `estimate_hysteresis_auto_field_from_inputs` | Deterministic Layer-A physics field-range and step estimator from geometry, materials, anisotropy, demag, DMI, RKKY, exchange bias, and constant bias. |
+| `crates/fullmag-plan/src/hysteresis_auto.rs` | `estimate_hysteresis_auto_field` | ProblemIR wrapper extracting model inputs and returning `HysteresisAutoFieldEstimate`. |
+| `crates/fullmag-api/src/router_v2/handlers/simulation/runtime.rs` | `estimate_hysteresis_auto_field_for_current_scene` | Live OpenAPI v2 Layer-A physics estimate projection for `GET .../hysteresis/plan`. |
 | `crates/fullmag-engine/src/fdm/cpu/fft.rs` | `PeriodicNewellKernelCacheKey` | Bounded 32 MiB Newell demag kernel cache shared across open-BC and periodic FDM CPU workspaces. |
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_set_uniform_damping_v1` | In-place uniform damping update for persistent single-grid CUDA FDM hysteresis sessions. |
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_set_multilayer_layer_damping_v1` | In-place per-layer damping update for persistent multilayer CUDA FDM hysteresis sessions. |
@@ -887,6 +1083,8 @@ The full mapping of equations, symbols, parameters, and lanes is in
 | `crates/fullmag-runner/src/hysteresis.rs` | `annotate_hysteresis_live_update` | Strip inner settle terminal/preview flags and attach hysteresis point progress metadata. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `append_stage_steps` | Concatenate settle step stats and rebase magnetization_source_step to the outer stage timeline. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_saturation_probe` | Auto-saturation probe points with the bias applied. |
+| `crates/fullmag-runner/src/hysteresis.rs` | `resolve_hysteresis_auto_field_runtime` | Layer-B geometric saturation bracketing, adaptive-refinement synthesis, and `HysteresisAutoFieldResolution` provenance on the persistent session. |
+| `crates/fullmag-runner/src/hysteresis.rs` | `HysteresisAutoFieldResolution` | Auditable provenance artifact pairing requested `AutoFieldScheduleIR`, Layer-A estimate, Layer-B probe results, and resolved schedule. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_angular_family_variant` | Angular-family variant sweeps with fixed laboratory-frame bias applied. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_adaptive_refinement` | Adaptive refinement points with the bias applied. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `run_hysteresis_minor_loops` | Minor-loop reversal and return points with the bias applied. |
@@ -896,4 +1094,6 @@ The full mapping of equations, symbols, parameters, and lanes is in
 | `crates/fullmag-runner/src/hysteresis.rs` | `fem_accumulate_cell_nodal_moment_weights` | Per-cell nodal moment weighting for Tet4 and 2x2x2 Gauss-Legendre Hex8 cells. |
 | `crates/fullmag-runner/src/hysteresis.rs` | `calculate_metrics_with_weighting` | Coercivity, remanence and loop_area from the swept amplitudes h_i. |
 | `packages/fullmag-py/tests/test_hysteresis_bias_field.py` | `class HysteresisBiasFieldTests` | Python tests: IR round trip, finiteness, script export, prior b_ext ignore, branch restore, solver inheritance, angular-family bias. |
+| `packages/fullmag-py/tests/test_hysteresis_auto_field.py` | `class HysteresisAutoFieldTests` | Python tests: `"auto"` sentinels, `AutoFieldSchedule`, `ProblemIR` round-trip, canonical script export, and validation errors. |
 | `crates/fullmag-ir/tests/ir_tests.rs` | `hysteresis_bias_field_is_optional_finite_and_round_trips` | Rust IR test: optional key, finite values, JSON round trip. |
+| `crates/fullmag-ir/tests/ir_tests.rs` | `hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts` | Rust IR test: `AutoFieldScheduleIR` validation, mixed bounds, and conflict rejection. |

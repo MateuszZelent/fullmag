@@ -92,6 +92,74 @@
         "runner-metrics"
       ],
       "evidence_status": "Runtime loop_area is the reduced trapezoid area of m_parallel over h_i in mT, not W in J/m^3; see the page limitations."
+    },
+    {
+      "id": "hysteresis-aharoni-demag",
+      "symbols": [
+        "N_demag"
+      ],
+      "sources": [
+        "plan-aharoni"
+      ],
+      "evidence_status": "Verified via exact analytical prism limits (cube 1/3, thin film Nz->1, rod Nx->0, Nx+Ny+Nz=1) in fullmag-plan::hysteresis_auto::tests."
+    },
+    {
+      "id": "hysteresis-macrospin-stiffness",
+      "symbols": [
+        "Q_stiffness",
+        "Ms",
+        "N_demag",
+        "K_u",
+        "mu0"
+      ],
+      "sources": [
+        "plan-auto-estimator"
+      ],
+      "evidence_status": "Verified via CoFeB/MgO PMA cancellation and IP/OOP thin-film unit tests in fullmag-plan::hysteresis_auto::tests."
+    },
+    {
+      "id": "hysteresis-macrospin-field",
+      "symbols": [
+        "Q_stiffness",
+        "u_H",
+        "K_u",
+        "mu0",
+        "Ms"
+      ],
+      "sources": [
+        "plan-auto-estimator"
+      ],
+      "evidence_status": "Verified via macrospin anisotropy and PMA cancellation unit tests in fullmag-plan::hysteresis_auto::tests."
+    },
+    {
+      "id": "hysteresis-closure-field",
+      "symbols": [
+        "sigma_vortex",
+        "Ms",
+        "N_parallel",
+        "l_ex",
+        "A_ex"
+      ],
+      "sources": [
+        "plan-auto-estimator"
+      ],
+      "evidence_status": "Verified via Permalloy 500x500x10 nm IP/OOP unit tests, Control Room live preview, and real GPU E2E runs on NVIDIA GeForce RTX 4080 SUPER."
+    },
+    {
+      "id": "hysteresis-auto-bounds",
+      "symbols": [
+        "c_margin",
+        "mu0",
+        "H_char",
+        "b_parallel"
+      ],
+      "sources": [
+        "plan-auto-estimator",
+        "plan-auto-ir",
+        "runner-auto-resolve",
+        "api-auto-preview"
+      ],
+      "evidence_status": "Runtime-verified across FDM GPU FP64 (Py 500x500x10 nm IP & OOP), FEM GPU FP64, OpenAPI v2 live preview, and Control Room UI."
     }
   ],
   "symbols": [
@@ -202,6 +270,66 @@
       "latex": "$W$",
       "meaning": "Hysteresis loop energy loss per unit volume",
       "si_unit": "$\\text{J/m}^3$"
+    },
+    {
+      "id": "N_demag",
+      "latex": "$\\mathbf{N} = \\operatorname{diag}(N_x, N_y, N_z)$",
+      "meaning": "Aharoni rectangular-prism demagnetizing tensor ($N_x + N_y + N_z = 1$)",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "N_parallel",
+      "latex": "$N_{\\parallel}, N_{\\min}$",
+      "meaning": "Demagnetizing factor along $\\mathbf{u}_H$ ($\\mathbf{u}_H^\\top \\mathbf{N}\\mathbf{u}_H$) and minimum principal demagnetizing factor",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "l_ex",
+      "latex": "$l_{\\text{ex}}$",
+      "meaning": "Exchange length $\\sqrt{2 A_{\\text{ex}} / (\\mu_0 M_s^2)}$",
+      "si_unit": "$\\text{m}$"
+    },
+    {
+      "id": "A_ex",
+      "latex": "$A_{\\text{ex}}$",
+      "meaning": "Exchange stiffness constant",
+      "si_unit": "$\\text{J/m}$"
+    },
+    {
+      "id": "K_u",
+      "latex": "$K_{u1}, K_{u2}, K_{c1}, K_{c2}$",
+      "meaning": "Uniaxial and cubic magnetocrystalline anisotropy constants",
+      "si_unit": "$\\text{J/m}^3$"
+    },
+    {
+      "id": "Q_stiffness",
+      "latex": "$\\mathbf{Q}$",
+      "meaning": "Macrospin quadratic anisotropy–demagnetization stiffness tensor",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "sigma_vortex",
+      "latex": "$\\sigma_{\\text{vortex}}$",
+      "meaning": "Dimensionless multi-domain / flux-closure regime weight in $[0, 1]$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "H_char",
+      "latex": "$H_{\\text{char}}, H_{\\text{est}}$",
+      "meaning": "Per-material characteristic field and overall Layer-A analytical estimate",
+      "si_unit": "$\\text{A/m}$"
+    },
+    {
+      "id": "c_margin",
+      "latex": "$c_{\\text{margin}}$",
+      "meaning": "Safety margin multiplier applied to $H_{\\text{est}}$ or $H_{\\text{sat}}$ ($\\ge 1$)",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "b_parallel",
+      "latex": "$b_{\\parallel}$",
+      "meaning": "Swept-axis projection of the constant bias field $\\mu_0 \\mathbf{H}_{\\text{bias}} \\cdot \\mathbf{u}_H$",
+      "si_unit": "$\\text{mT}$"
     }
   ],
   "public_api": {
@@ -218,33 +346,43 @@
       },
       {
         "python": "Hysteresis.field_min_mT",
-        "type": "Optional[float]",
+        "type": "Optional[float or Literal[\"auto\"]]",
         "default": "None",
         "si_unit": "$\\text{mT}$ ($\\mu_0 H$)",
-        "validation": "finite",
-        "meaning": "lower end of the uniform sweep range",
+        "validation": "finite float or \"auto\"",
+        "meaning": "lower end of the uniform sweep range, or \"auto\" to estimate from model physics",
         "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
         "problem_ir": "study.field_min_mT"
       },
       {
         "python": "Hysteresis.field_max_mT",
-        "type": "Optional[float]",
+        "type": "Optional[float or Literal[\"auto\"]]",
         "default": "None",
         "si_unit": "$\\text{mT}$ ($\\mu_0 H$)",
-        "validation": "finite",
-        "meaning": "upper end of the uniform sweep range",
+        "validation": "finite float or \"auto\"",
+        "meaning": "upper end of the uniform sweep range, or \"auto\" to estimate from model physics",
         "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
         "problem_ir": "study.field_max_mT"
       },
       {
         "python": "Hysteresis.field_step_mT",
-        "type": "Optional[float]",
+        "type": "Optional[float or Literal[\"auto\"]]",
         "default": "None",
         "si_unit": "$\\text{mT}$ ($\\mu_0 H$)",
-        "validation": "finite, not zero",
-        "meaning": "step of the uniform sweep range",
+        "validation": "finite non-zero float or \"auto\"",
+        "meaning": "step of the uniform sweep range, or \"auto\" to derive from resolved span and physics",
         "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
         "problem_ir": "study.field_step_mT"
+      },
+      {
+        "python": "Hysteresis.auto_field_schedule",
+        "type": "Optional[AutoFieldSchedule]",
+        "default": "None",
+        "si_unit": "$1$ (limits in $\\text{mT}$)",
+        "validation": "mode in physics_and_probe, physics_only; margin_factor >= 1; 3 <= target_points_per_branch <= 500; 0 < adaptive_min_step_ratio < 1; angular_policy in per_variant, shared_envelope",
+        "meaning": "explicit configuration for physics-based automatic bounds, runtime saturation bracketing, and coarse/adaptive stepping",
+        "backend_support": "FDM CPU/GPU, FEM CPU/GPU (see support matrix)",
+        "problem_ir": "study.auto_field_schedule"
       },
       {
         "python": "Hysteresis.field_values_mT",
@@ -463,7 +601,13 @@
       "id": "py-hysteresis",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class Hysteresis",
-      "responsibility": "Public stage object: validation, explicit bias_field_mT and dynamics, to_ir()."
+      "responsibility": "Public stage object: validation, explicit bias_field_mT, auto_field_schedule, and dynamics, to_ir()."
+    },
+    {
+      "id": "py-auto-schedule",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class AutoFieldSchedule",
+      "responsibility": "Physics-based automatic field-range and step-size configuration policy."
     },
     {
       "id": "py-vec3",
@@ -499,7 +643,13 @@
       "id": "ir-study",
       "path": "crates/fullmag-ir/src/study.rs",
       "symbol": "StudyIR",
-      "responsibility": "Canonical ProblemIR Hysteresis variant, including bias_field_mT, dynamics, and uses_projected_gradient_bb()."
+      "responsibility": "Canonical ProblemIR Hysteresis variant, including bias_field_mT, auto_field_schedule, dynamics, and uses_projected_gradient_bb()."
+    },
+    {
+      "id": "ir-auto-schedule",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "AutoFieldScheduleIR",
+      "responsibility": "Canonical ProblemIR schema for requested automatic field estimation parameters."
     },
     {
       "id": "ir-study-v04",
@@ -518,6 +668,30 @@
       "path": "crates/fullmag-ir/src/bb_pipeline.rs",
       "symbol": "is_gpu_bb_only_pipeline",
       "responsibility": "Nonexecuted workspace carrier validation accepting PG-BB hysteresis stages with gpu_bb_preconditioner."
+    },
+    {
+      "id": "plan-aharoni",
+      "path": "crates/fullmag-plan/src/hysteresis_auto.rs",
+      "symbol": "aharoni_prism_demag_factors",
+      "responsibility": "Cancellation-free Aharoni (1998) rectangular-prism demagnetizing factors with periodic-axis handling."
+    },
+    {
+      "id": "plan-auto-estimator",
+      "path": "crates/fullmag-plan/src/hysteresis_auto.rs",
+      "symbol": "estimate_hysteresis_auto_field_from_inputs",
+      "responsibility": "Deterministic Layer-A physics field-range and step estimator from geometry, materials, anisotropy, demag, DMI, RKKY, exchange bias, and constant bias."
+    },
+    {
+      "id": "plan-auto-ir",
+      "path": "crates/fullmag-plan/src/hysteresis_auto.rs",
+      "symbol": "estimate_hysteresis_auto_field",
+      "responsibility": "ProblemIR wrapper extracting model inputs and returning HysteresisAutoFieldEstimate."
+    },
+    {
+      "id": "api-auto-preview",
+      "path": "crates/fullmag-api/src/router_v2/handlers/simulation/runtime.rs",
+      "symbol": "estimate_hysteresis_auto_field_for_current_scene",
+      "responsibility": "Live OpenAPI v2 Layer-A physics estimate projection for GET .../hysteresis/plan."
     },
     {
       "id": "engine-newell-cache",
@@ -610,6 +784,18 @@
       "responsibility": "Auto-saturation probe points with the bias applied."
     },
     {
+      "id": "runner-auto-resolve",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "resolve_hysteresis_auto_field_runtime",
+      "responsibility": "Layer-B geometric saturation bracketing, adaptive-refinement synthesis, and HysteresisAutoFieldResolution provenance on the persistent session."
+    },
+    {
+      "id": "runner-auto-provenance",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisAutoFieldResolution",
+      "responsibility": "Auditable provenance artifact pairing requested AutoFieldScheduleIR, Layer-A estimate, Layer-B probe results, and resolved schedule."
+    },
+    {
       "id": "runner-angular",
       "path": "crates/fullmag-runner/src/hysteresis.rs",
       "symbol": "run_hysteresis_angular_family_variant",
@@ -664,10 +850,22 @@
       "responsibility": "Python tests: IR round trip, finiteness, script export, prior b_ext ignore, branch restore, solver inheritance, angular-family bias."
     },
     {
+      "id": "test-py-auto",
+      "path": "packages/fullmag-py/tests/test_hysteresis_auto_field.py",
+      "symbol": "class HysteresisAutoFieldTests",
+      "responsibility": "Python tests: auto sentinels, AutoFieldSchedule, ProblemIR round-trip, canonical script export, and validation errors."
+    },
+    {
       "id": "test-ir-bias",
       "path": "crates/fullmag-ir/tests/ir_tests.rs",
       "symbol": "hysteresis_bias_field_is_optional_finite_and_round_trips",
       "responsibility": "Rust IR test: optional key, finite values, JSON round trip."
+    },
+    {
+      "id": "test-ir-auto",
+      "path": "crates/fullmag-ir/tests/ir_tests.rs",
+      "symbol": "hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts",
+      "responsibility": "Rust IR test: AutoFieldScheduleIR validation, mixed bounds, and conflict rejection."
     }
   ]
 }
