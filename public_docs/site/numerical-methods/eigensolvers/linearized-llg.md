@@ -540,7 +540,7 @@ operator attestation distinguishes `augmented_robin_cudss_cuda` (open-airbox K0)
   equilibrium handoff fails the R4 torque gate without explicit `equilibrium_acceptance="force"`,
   an uncertified `prism6` mesh violates `validate_pure_prism_topology_certificate_against_mesh`, or
   `check_device_memory_budget` rejects an over-budget `cuDSS` shift factorization.
-* **Unsupported combinations** include FDM eigenmodes, `open_airbox_k0`
+* **Unsupported combinations** for this solver include FDM eigenmodes, `open_airbox_k0`
   with periodic boundaries or nonzero $\mathbf k$, and `FloquetBC`
   without matching face pairs. The planner also rejects an explicit GPU
   request when the device cannot run the selected solver.
@@ -552,7 +552,7 @@ operator attestation distinguishes `augmented_robin_cudss_cuda` (open-airbox K0)
 |---|---|---|---|
 | FEM | CPU | implemented | MFEM shared-domain $(q,\phi)$ assembly, consistent P1 static $h_\parallel$, `open_airbox_k0` / `periodic_airbox_k0` / 3D Floquet / 2.5D waveguide real-split SLEPc `MATSHELL` Schur shift-invert, true-residual KSP gate, and `EigenKProcessPool` |
 | FEM | GPU | partial | The open-airbox solver has an archived RTX 4080 SUPER sphere test. GPU Floquet calculations support individual wave vectors and paths under the conditions in section 2.8. See {doc}`modal-validation` for the limits of CPU–GPU comparisons. |
-| FDM | CPU | unsupported | No native FDM linearized LLG eigensolver is claimed by this reference |
+| FDM | CPU | unsupported | The separate {doc}`bloch-dynamic-matrix` realization supports a bounded layered FDM case |
 | FDM | GPU | unsupported | No native CUDA FDM modal eigensolver is claimed by this reference |
 
 ### 8.1 Quadrature and execution sequence

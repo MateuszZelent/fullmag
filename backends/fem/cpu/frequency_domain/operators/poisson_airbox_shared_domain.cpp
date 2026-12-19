@@ -7150,6 +7150,183 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
     return out_result->status;
 }
 
+namespace {
+
+// The cache owns only the unphased magnetic Hessian. All Bloch constraints,
+// Poisson blocks, projected matrices and their factorizations remain per q.
+// A single entry bounds the lifetime and memory use to the current path.
+struct BdmmAssemblyCacheState {
+    std::uint64_t depth = 0;
+    std::uint64_t hits = 0;
+    std::string key{};
+    PoissonAirboxSharedDomainCsrMatrix a_qq{};
+};
+
+thread_local BdmmAssemblyCacheState bdmm_assembly_cache;
+
+// Keys are exact, process-local copies of the input values. They contain no
+// addresses and do not rely on caller-provided identity strings alone. A
+// bounded key also makes caching optional for very large meshes.
+class BdmmAssemblyCacheKey {
+public:
+    template <typename T>
+    bool scalar(const T &value)
+    {
+        return bytes(&value, 1u);
+    }
+
+    template <typename T>
+    bool bytes(const T *data, std::uint64_t count)
+    {
+        constexpr std::size_t kMaxKeyBytes = 256u * 1024u * 1024u;
+        if (count > (kMaxKeyBytes - value.size()) / sizeof(T) ||
+            (count != 0u && data == nullptr)) {
+            return false;
+        }
+        if (count != 0u) {
+            value.append(reinterpret_cast<const char *>(data),
+                         static_cast<std::size_t>(count) * sizeof(T));
+        }
+        return true;
+    }
+
+    template <typename T>
+    bool span(const T *data, std::uint64_t count)
+    {
+        return scalar(count) && bytes(data, count);
+    }
+
+    bool string(const char *text)
+    {
+        const std::uint64_t size = text != nullptr ? std::strlen(text) : 0u;
+        return scalar(size) && bytes(text, size);
+    }
+
+    std::string value{};
+};
+
+// Limit reuse to the exchange, static-field and dynamic-demag model. More
+// complex interactions have additional input views and retain normal assembly.
+// The payload has already passed the shared-domain contract validation.
+bool make_bdmm_magnetic_hessian_key(
+    const FullmagFemModalSharedDomainPayload &payload,
+    const FullmagFemModalLinearizationDescriptor &descriptor,
+    const std::vector<std::uint8_t> &magnetic_element_mask,
+    double accepted_max_transverse_field_a_per_m,
+    const FullmagFemModalMtjExtensionV1 *mtj_extension,
+    const FullmagFemModalInteractionsExtensionV1 *interactions,
+    std::string &out_key) noexcept
+{
+    constexpr std::uint32_t kSupportedTerms = FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
+        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD | FULLMAG_FEM_MODAL_LINEARIZATION_TERM_DEMAG;
+    constexpr std::uint32_t kSupportedFlags =
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1 |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG;
+    if (mtj_extension != nullptr || payload.mesh == nullptr ||
+        (descriptor.term_presence_mask & ~kSupportedTerms) != 0u ||
+        descriptor.exchange_edges != nullptr || descriptor.exchange_edge_count != 0u ||
+        descriptor.node_count > std::numeric_limits<std::uint64_t>::max() / 6u ||
+        descriptor.tangent_frame_xyz_count != 6u * descriptor.node_count ||
+        descriptor.equilibrium_m0_xyz_count != 3u * descriptor.node_count ||
+        descriptor.effective_field_h_eff0_xyz_count != 3u * descriptor.node_count ||
+        (descriptor.saturation_magnetisation_a_per_m != nullptr &&
+         descriptor.saturation_magnetisation_count != descriptor.node_count)) {
+        return false;
+    }
+    if (interactions != nullptr &&
+        ((interactions->flags & ~kSupportedFlags) != 0u ||
+         interactions->uniform_ku1_j_per_m3 != 0.0 ||
+         interactions->uniform_ku2_j_per_m3 != 0.0 ||
+         interactions->ku1_per_node_j_per_m3 != nullptr ||
+         interactions->ku2_per_node_j_per_m3 != nullptr ||
+         interactions->uniform_kc1_j_per_m3 != 0.0 ||
+         interactions->uniform_kc2_j_per_m3 != 0.0 ||
+         interactions->uniform_kc3_j_per_m3 != 0.0 ||
+         interactions->kc1_per_node_j_per_m3 != nullptr ||
+         interactions->kc2_per_node_j_per_m3 != nullptr ||
+         interactions->kc3_per_node_j_per_m3 != nullptr ||
+         interactions->uniform_interfacial_dmi_j_per_m2 != 0.0 ||
+         interactions->uniform_bulk_dmi_j_per_m2 != 0.0 ||
+         interactions->uniform_rotated_interfacial_dmi_j_per_m2 != 0.0 ||
+         interactions->interfacial_dmi_per_node_j_per_m2 != nullptr ||
+         interactions->bulk_dmi_per_node_j_per_m2 != nullptr ||
+         interactions->surface_anisotropy_ks_j_per_m2 != 0.0 ||
+         interactions->iec_pairs != nullptr || interactions->iec_pair_count != 0u ||
+         (interactions->exchange_stiffness_per_node_j_per_m != nullptr &&
+          interactions->exchange_stiffness_per_node_count != descriptor.node_count))) {
+        return false;
+    }
+    try {
+        // A hit bypasses the native producer, so keep its interaction contract
+        // validation even when the physical inputs match a previously valid entry.
+        char validation_error[256]{};
+        if (!validate_interactions_extension(interactions, descriptor.node_count, validation_error)) {
+            return false;
+        }
+        const fullmag_fem_mesh_desc &mesh = *payload.mesh;
+        BdmmAssemblyCacheKey key;
+        if (!key.scalar(mesh.abi_version) ||
+            !key.span(mesh.nodes_xyz, mesh.nodes_xyz_len) ||
+            !key.span(mesh.cell_types, mesh.cell_types_len) ||
+            !key.span(mesh.cell_offsets, mesh.cell_offsets_len) ||
+            !key.span(mesh.cell_nodes, mesh.cell_nodes_len) ||
+            !key.span(mesh.cell_global_ordinals, mesh.cell_global_ordinals_len) ||
+            !key.span(mesh.cell_markers, mesh.cell_markers_len) ||
+            !key.span(mesh.facet_types, mesh.facet_types_len) ||
+            !key.span(mesh.facet_roles, mesh.facet_roles_len) ||
+            !key.span(mesh.facet_offsets, mesh.facet_offsets_len) ||
+            !key.span(mesh.facet_nodes, mesh.facet_nodes_len) ||
+            !key.span(mesh.facet_global_ordinals, mesh.facet_global_ordinals_len) ||
+            !key.span(mesh.facet_markers, mesh.facet_markers_len) ||
+            !key.span(mesh.periodic_node_pairs, mesh.periodic_node_pairs_len) ||
+            !key.span(mesh.periodic_boundary_pair_markers, mesh.periodic_boundary_pair_markers_len) ||
+            !key.span(magnetic_element_mask.data(), magnetic_element_mask.size()) ||
+            !key.scalar(payload.magnetic_reduced_node_count) ||
+            !key.span(payload.magnetic_reduced_node, descriptor.node_count) ||
+            !key.scalar(descriptor.term_presence_mask) ||
+            !key.span(descriptor.tangent_frame_xyz, descriptor.tangent_frame_xyz_count) ||
+            !key.span(descriptor.equilibrium_m0_xyz, descriptor.equilibrium_m0_xyz_count) ||
+            !key.span(descriptor.effective_field_h_eff0_xyz, descriptor.effective_field_h_eff0_xyz_count) ||
+            !key.scalar(descriptor.saturation_magnetisation_a_per_m != nullptr) ||
+            !key.span(descriptor.saturation_magnetisation_a_per_m,
+                      descriptor.saturation_magnetisation_count) ||
+            !key.scalar(descriptor.uniform_saturation_magnetisation_a_per_m) ||
+            !key.string(descriptor.demag_provider_signature) ||
+            !key.string(descriptor.operator_input_digest) ||
+            !key.scalar(accepted_max_transverse_field_a_per_m) ||
+            !key.scalar(payload.exchange_material_view != nullptr) ||
+            (payload.exchange_material_view != nullptr &&
+             (!key.scalar(payload.exchange_material_view->abi_version) ||
+              !key.scalar(payload.exchange_material_view->struct_size) ||
+              !key.scalar(payload.exchange_material_view->reserved0) ||
+              !key.scalar(payload.exchange_material_view->reserved1) ||
+              !key.string(payload.exchange_material_view->schema_version) ||
+              !key.scalar(payload.exchange_material_view->material_kind) ||
+              !key.scalar(payload.exchange_material_view->exchange_stiffness_j_per_m))) ||
+            !key.scalar(interactions != nullptr) ||
+            (interactions != nullptr &&
+             (!key.scalar(interactions->flags) ||
+              !key.scalar(interactions->exchange_stiffness_per_node_j_per_m != nullptr) ||
+              !key.span(interactions->exchange_stiffness_per_node_j_per_m,
+                        interactions->exchange_stiffness_per_node_count)))) {
+            return false;
+        }
+        out_key = std::move(key.value);
+        return true;
+    } catch (...) {
+        // Cache allocation failures must not change ordinary assembly.
+        return false;
+    }
+}
+
+} // namespace
+
 FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     const FullmagFemModalSharedDomainPayload &payload,
     PoissonAirboxSharedDomainAssemblyResult *out_result,
@@ -7965,9 +8142,28 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         PoissonAirboxSharedDomainCsrMatrix native_magnetic_a_qq{};
         CsrMatrixView magnetic_a_qq{};
         {
-            char native_error[256]{};
-            const FrequencyDomainStatus native_status =
-                assemble_native_magnetic_a_qq(
+            std::string cache_key;
+            const bool cacheable = bdmm_assembly_cache.depth == 1u &&
+                make_bdmm_magnetic_hessian_key(
+                    payload, consistent_descriptor, magnetic_element_mask,
+                    accepted_max_transverse_field_a_per_m, effective_mtj_extension,
+                    interactions_ext, cache_key);
+            bool cache_hit = false;
+            if (cacheable && !bdmm_assembly_cache.key.empty() &&
+                bdmm_assembly_cache.key == cache_key) {
+                try {
+                    native_magnetic_a_qq = bdmm_assembly_cache.a_qq;
+                    if (bdmm_assembly_cache.hits < std::numeric_limits<std::uint64_t>::max()) {
+                        ++bdmm_assembly_cache.hits;
+                    }
+                    cache_hit = true;
+                } catch (...) {
+                    // Retry the ordinary producer if the cached copy cannot be allocated.
+                }
+            }
+            if (!cache_hit) {
+                char native_error[256]{};
+                const FrequencyDomainStatus native_status = assemble_native_magnetic_a_qq(
                     consistent_descriptor,
                     &scalar_space,
                     magnetic_element_mask.data(),
@@ -7985,10 +8181,22 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     periodic_bdr_markers_vec.size(),
                     payload.magnetic_reduced_node,
                     payload.magnetic_reduced_node_count);
-            if (native_status != FrequencyDomainStatus::ok) {
-                copy_error(out_result->error_message, native_error);
-                out_result->status = native_status;
-                return native_status;
+                if (native_status != FrequencyDomainStatus::ok) {
+                    copy_error(out_result->error_message, native_error);
+                    out_result->status = native_status;
+                    return native_status;
+                }
+                if (cacheable) {
+                    // Invalidate the previous key before copying, including
+                    // when allocation fails partway through the copy.
+                    bdmm_assembly_cache.key.clear();
+                    try {
+                        bdmm_assembly_cache.a_qq = native_magnetic_a_qq;
+                        bdmm_assembly_cache.key = std::move(cache_key);
+                    } catch (...) {
+                        bdmm_assembly_cache.a_qq = PoissonAirboxSharedDomainCsrMatrix{};
+                    }
+                }
             }
             magnetic_a_qq = native_magnetic_a_qq.view();
             request.magnetic_a_qq_csr = &magnetic_a_qq;
@@ -8836,3 +9044,42 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_
 extern "C" FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(void *) {}
 
 #endif
+
+namespace fullmag::fem::frequency_domain {
+
+void begin_bdmm_assembly_cache() noexcept
+{
+#if FULLMAG_HAS_MFEM_STACK
+    if (bdmm_assembly_cache.depth == 0u) {
+        bdmm_assembly_cache.hits = 0u;
+    }
+    // Nested scopes suspend reuse until the outer scope resumes.
+    if (bdmm_assembly_cache.depth < std::numeric_limits<std::uint64_t>::max()) {
+        ++bdmm_assembly_cache.depth;
+    }
+#endif
+}
+
+void end_bdmm_assembly_cache() noexcept
+{
+#if FULLMAG_HAS_MFEM_STACK
+    if (bdmm_assembly_cache.depth == 0u) {
+        return;
+    }
+    if (--bdmm_assembly_cache.depth == 0u) {
+        std::string{}.swap(bdmm_assembly_cache.key);
+        bdmm_assembly_cache.a_qq = PoissonAirboxSharedDomainCsrMatrix{};
+    }
+#endif
+}
+
+std::uint64_t bdmm_assembly_cache_hits() noexcept
+{
+#if FULLMAG_HAS_MFEM_STACK
+    return bdmm_assembly_cache.hits;
+#else
+    return 0u;
+#endif
+}
+
+} // namespace fullmag::fem::frequency_domain

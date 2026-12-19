@@ -1788,7 +1788,8 @@ inline bool query_floquet_augmented_shift_inertia(
     double operator_scale,
     double frequency_hz,
     AugmentedShiftSolver *solver,
-    std::int64_t *out_n_neg_complex)
+    std::int64_t *out_n_neg_complex,
+    bool allow_jitter = true)
 {
     if (solver == nullptr || out_n_neg_complex == nullptr ||
         !std::isfinite(frequency_hz) || frequency_hz < 0.0 ||
@@ -1798,6 +1799,7 @@ inline bool query_floquet_augmented_shift_inertia(
     constexpr double kTwoPi = 6.283185307179586476925286766559;
     constexpr double kJitters[] = {0.0, 1.0e-9, -1.0e-9, 1.0e-7, -1.0e-7};
     for (double jitter : kJitters) {
+        if (!allow_jitter && jitter != 0.0) return false;
         double probed_hz = frequency_hz;
         if (jitter != 0.0) {
             const double delta = frequency_hz > 0.0

@@ -3989,6 +3989,16 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
     } else {
         None
     };
+    #[cfg(feature = "fem-native")]
+    let bdmm_scope = if engine == FemEngine::CpuNative
+        && total_samples > 1
+        && parallel_policy.mode == ParallelExecutionModeIR::Serial
+        && super::eigen_bdmm::continuation_eligible(plan)
+    {
+        crate::native_fem::BdmmContinuation::begin()?
+    } else {
+        None
+    };
     let path_solve = match pool_interruption {
         Some((_, accepted_prefix_len)) => run_path_prefix_or_single_controlled(
             &adapter,
@@ -4006,6 +4016,8 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             plan.mode_tracking.as_ref(),
         ),
     };
+    #[cfg(feature = "fem-native")]
+    drop(bdmm_scope);
     #[cfg(feature = "fem-gpu")]
     drop(path_cache);
     let (mut path_result, direct_interruption) = match path_solve {
