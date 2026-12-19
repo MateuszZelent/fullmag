@@ -287,6 +287,7 @@ function ConnectedHysteresisStageInspectorPanel({
   const stagePlanRes = useHysteresisStagePlanResource(stagePlanStageId, {
     enabled: shouldLoadStagePlan,
   });
+  const { refetch: refetchStagePlan } = stagePlanRes;
   const lastSceneRevisionRef = useRef<number | null>(sceneRevision);
   useEffect(() => {
     if (sceneRevision === lastSceneRevisionRef.current) {
@@ -294,9 +295,13 @@ function ConnectedHysteresisStageInspectorPanel({
     }
     lastSceneRevisionRef.current = sceneRevision;
     if (shouldLoadStagePlan) {
-      void stagePlanRes.refetch();
+      void refetchStagePlan();
     }
-  }, [sceneRevision, shouldLoadStagePlan, stagePlanRes.refetch]);
+  }, [refetchStagePlan, sceneRevision, shouldLoadStagePlan]);
+  const handleRequestAutoEstimate = useCallback(() => {
+    setEstimateRequested(true);
+    void refetchStagePlan();
+  }, [refetchStagePlan]);
 
   return (
     <HysteresisStageInspectorPanelView
@@ -318,15 +323,12 @@ function ConnectedHysteresisStageInspectorPanel({
           committed &&
           (nextDraft.fieldScheduleMode === "auto" || estimateRequested)
         ) {
-          void stagePlanRes.refetch();
+          void refetchStagePlan();
         }
         return committed;
       }}
       onExecuteCommand={executeStudyCommand}
-      onRequestAutoEstimate={() => {
-        setEstimateRequested(true);
-        void stagePlanRes.refetch();
-      }}
+      onRequestAutoEstimate={handleRequestAutoEstimate}
       onRunStage={(id, initialChoice) =>
         executeSelectedStage(id, initialChoice, "hysteresis")
       }
@@ -1377,6 +1379,7 @@ function HysteresisStageInspectorPanelView({
   }, [
     algorithmsAvailable,
     autoFieldEstimate,
+    autoFieldEstimateLoading,
     fieldUnit,
     handleOpenDiagnosticSheetFromHeader,
     kernel,
@@ -1384,6 +1387,7 @@ function HysteresisStageInspectorPanelView({
     lastAuthoringError,
     launchInitialState,
     onCommitStage,
+    onRequestAutoEstimate,
     onRunStage,
     pipelineStripSteps,
     runCommand,
