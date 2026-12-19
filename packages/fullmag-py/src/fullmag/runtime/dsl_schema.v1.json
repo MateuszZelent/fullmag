@@ -54170,7 +54170,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3715",
+      "description": "Promoted choices from fullmag/model/study.py:3719",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -54182,7 +54182,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3714",
+      "description": "Promoted choices from fullmag/model/study.py:3718",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -55289,6 +55289,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "c200b9dc1e2fe9d1e563d9bc3f9b092e47b6ec7e1ad63aac61c1f07dfa5bfa01",
+  "schema_sha256": "0b64670b9ba08241f57ee8720c40dbcae1c5e9082b773a6d2514d8a6e44cc04d",
   "schema_version": "dsl_schema.v1"
 }
