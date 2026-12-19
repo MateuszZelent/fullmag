@@ -148,6 +148,40 @@ try {
     ),
     true,
   );
+  const zenodo = "https://zenodo.org/doi/10.5281/zenodo.24697660";
+  assert.equal(
+    await page.locator(".hero-meta a").last().getAttribute("href"),
+    zenodo,
+  );
+  await page.locator("nav").getByRole("link", { name: "Authors" }).click();
+  await page.waitForSelector("#citation");
+  assert.equal(
+    await page.locator('nav [aria-current="page"]').innerText(),
+    "Authors",
+  );
+  assert.equal(await page.locator(".authors-list li").count(), 4);
+  assert.equal(
+    await page.locator("#citation .button").getAttribute("href"),
+    zenodo,
+  );
+  await page.getByRole("button", { name: "Copy BibTeX" }).click();
+  await page.waitForFunction(() =>
+    ["Copied!", "Text selected"].includes(
+      document.querySelector('[data-copy="bibtex"]').textContent,
+    ),
+  );
+  if (
+    (await page.locator('[data-copy="bibtex"]').textContent()) ===
+    "Text selected"
+  ) {
+    assert.match(
+      await page.evaluate(() => getSelection().toString()),
+      /@misc\{fullmag/,
+    );
+  }
+  await page.locator("nav").getByRole("link", { name: "Technology" }).click();
+  await page.waitForSelector("#engines");
+  assert.equal(new URL(page.url()).hash, "#engines");
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -250,6 +284,19 @@ try {
       `The page and benchmark must fit at ${width}px`,
     );
   }
+  await mobile.setViewportSize({ width: 390, height: 844 });
+  await mobile.getByRole("button", { name: "Menu" }).click();
+  await mobile.locator("nav").getByRole("link", { name: "Authors" }).click();
+  await mobile.locator("#citation summary").click();
+  for (const width of [320, 390, 768, 1024, 1181, 1440]) {
+    await mobile.setViewportSize({ width, height: 844 });
+    assert.ok(
+      await mobile.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      `Authors must fit at ${width}px`,
+    );
+  }
   const staticPage = await browser.newPage({
     viewport: { width: 360, height: 800 },
     javaScriptEnabled: false,
@@ -264,6 +311,15 @@ try {
   );
   assert.ok(await staticPage.locator(".model img").isVisible());
 
+  await staticPage
+    .locator("nav")
+    .getByRole("link", { name: "Authors" })
+    .click();
+  await staticPage.locator("summary").click();
+  assert.ok(await staticPage.locator("#bibtex").isVisible());
+  assert.ok(
+    await staticPage.getByRole("link", { name: "Download .bib" }).isVisible(),
+  );
   const mobileAutoplay = await browser.newPage({
     viewport: { width: 390, height: 844 },
     isMobile: true,

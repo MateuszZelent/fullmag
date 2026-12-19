@@ -137,7 +137,7 @@ nav,
 }
 nav {
   margin-inline: auto;
-  gap: clamp(19px, 2.3vw, 42px);
+  gap: clamp(16px, 1.8vw, 36px);
 }
 nav,
 .source-link {
@@ -154,6 +154,12 @@ nav,
 }
 .menu-toggle {
   display: none;
+}
+nav a[aria-current="page"] {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 0.45em;
+  text-decoration-thickness: 2px;
 }
 nav a:hover,
 .source-link:hover,
@@ -978,13 +984,13 @@ pre {
   letter-spacing: -0.015em;
   margin-bottom: 14px;
 }
-.footer-grid > div:not(:first-child) a {
+.footer-grid > div:not(:first-child) > a {
   display: block;
   color: var(--text);
   font-size: 0.82rem;
   margin-block: 9px;
 }
-.footer-grid > div:not(:first-child) a:hover {
+.footer-grid > div:not(:first-child) > a:hover {
   color: var(--blue);
 }
 .funding {

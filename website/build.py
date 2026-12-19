@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from html import escape
 import re
 import shutil
 from pathlib import Path
@@ -19,6 +20,7 @@ FONTS = ROOT / "apps/control-room/public/fonts"
 TUTORIALS = DOCS / "_static/images/tutorials"
 CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
+    "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
@@ -38,9 +40,16 @@ def build(output: Path, docs_base: str) -> None:
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    header = (WEBSITE / "header.html").read_text(encoding="utf-8")
+    footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
+    bibtex = ASSETS["CITATION.bib"].read_text(encoding="utf-8")
     for page in output.glob("*.html"):
         html = page.read_text(encoding="utf-8")
-        page.write_text(html.replace("@@DOCS_BASE@@", docs_base), encoding="utf-8")
+        html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
+        html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
+        html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
+        html = html.replace("@@DOCS_BASE@@", docs_base).replace("@@BIBTEX@@", escape(bibtex))
+        page.write_text(html, encoding="utf-8")
     assets = output / "assets"
     assets.mkdir()
     for name, source in ASSETS.items():

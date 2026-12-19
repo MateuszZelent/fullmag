@@ -157,54 +157,6 @@ if (ctx) {
   canvas.replaceWith("Visualization unavailable");
 }
 
-const menu = document.querySelector(".menu-toggle");
-const navigation = document.querySelector("#navigation");
-function closeMenu() {
-  navigation.removeAttribute("data-open");
-  menu.setAttribute("aria-expanded", "false");
-}
-menu.addEventListener("click", () => {
-  if (navigation.hasAttribute("data-open")) closeMenu();
-  else {
-    navigation.setAttribute("data-open", "");
-    menu.setAttribute("aria-expanded", "true");
-  }
-});
-navigation
-  .querySelectorAll("a")
-  .forEach((link) => link.addEventListener("click", closeMenu));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && navigation.hasAttribute("data-open")) {
-    closeMenu();
-    menu.focus();
-  }
-});
-
-for (const button of document.querySelectorAll("[data-copy]")) {
-  const original = button.textContent;
-  let reset;
-  button.addEventListener("click", async () => {
-    const source = document.getElementById(button.dataset.copy);
-    clearTimeout(reset);
-    try {
-      await navigator.clipboard.writeText(source.textContent);
-      button.textContent = "Copied!";
-    } catch {
-      const selection = window.getSelection();
-      if (selection) {
-        const range = document.createRange();
-        range.selectNodeContents(source);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      button.textContent = "Text selected";
-    }
-    reset = setTimeout(() => {
-      button.textContent = original;
-    }, 1800);
-  });
-}
-
 const steps = [...document.querySelectorAll("[data-step]")];
 const views = steps.map((step) =>
   document.getElementById(step.getAttribute("aria-controls")),

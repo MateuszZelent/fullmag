@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from html import unescape
 from html.parser import HTMLParser
+import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
@@ -9,7 +12,7 @@ import unittest
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build import ASSETS, CURRENT_DOCS, DOCS, LEGACY_DOCS, build
+from build import ASSETS, CURRENT_DOCS, DOCS, LEGACY_DOCS, ROOT, build
 
 
 class SiteLinks(HTMLParser):
@@ -52,6 +55,40 @@ class WebsiteBuildTest(unittest.TestCase):
                 for asset, source in ASSETS.items():
                     self.assertEqual((output / "assets" / asset).read_bytes(), source.read_bytes())
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
+
+    def test_authors_and_citation_match_the_archived_software(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            build(output, CURRENT_DOCS)
+            home = (output / "index.html").read_text(encoding="utf-8")
+            authors = (output / "authors.html").read_text(encoding="utf-8")
+            parsed = SiteLinks()
+            parsed.feed(authors)
+            homepage = SiteLinks()
+            homepage.feed(home)
+            for page in [home, authors]:
+                self.assertNotIn("@@", page)
+                self.assertIn('href="authors.html"', page)
+                self.assertIn('href="https://zenodo.org/doi/10.5281/zenodo.24697660"', page)
+            for link in parsed.links:
+                if link.startswith("./#"):
+                    self.assertIn(link[3:], homepage.ids)
+                elif link.startswith("#"):
+                    self.assertIn(link[1:], parsed.ids)
+                elif not urlsplit(link).scheme:
+                    self.assertTrue((output / link).is_file(), link)
+            record = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
+            names = [" ".join(reversed(entry["name"].split(", "))) for entry in record["creators"]]
+            self.assertEqual(re.findall(r"<li>\s*<div>\s*<h2>(.*?)</h2>", authors), names)
+            normalized = " ".join(authors.split())
+            for entry in record["creators"]:
+                self.assertIn(entry["affiliation"], normalized)
+            self.assertIn(record["title"], normalized)
+            citation = (ROOT / "CITATION.bib").read_text(encoding="utf-8")
+            self.assertIn(citation, unescape(authors))
+            self.assertIn("https://doi.org/10.5281/zenodo.24697660", parsed.links)
+            profiles = {link for link in parsed.links if link.startswith("https://orcid.org/")}
+            self.assertEqual(len(profiles), len(names))
 
     def test_default_preview_links_use_the_documentation_subdomain(self) -> None:
         with TemporaryDirectory() as directory:

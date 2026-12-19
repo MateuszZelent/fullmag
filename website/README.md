@@ -4,6 +4,8 @@ The public site is a small standalone static website. It uses the project’s ex
 
 The product tour uses three Control Room captures from [one periodic film study](../public_docs/site/tutorials/control-room-magnonic-crystal-fmr.md). The mesh and pulse response belong to the FEM GPU calculation. The bulk mode is from the FEM CPU eigensolve. The two boundary diagrams are schematic sections. Check the [published switching times](../public_docs/site/validation/mumag-sp4-fem-fdm-study.md) before editing the comparison with OOMMF.
 
+The homepage and Authors page share `header.html`, `footer.html` and `site/navigation.js`. The author order and affiliations follow [the Zenodo record](../.zenodo.json), and roles follow the [acknowledgements](../public_docs/site/acknowledgements/index.md). The citation and download both use [CITATION.bib](../CITATION.bib). Keep the project DOI for all versions separate from the DOI of a specific release.
+
 ## Preview and verification
 
 From the repository root:
@@ -18,6 +20,7 @@ Open `http://127.0.0.1:4180`. Choose an empty output directory for each packagin
 ```sh
 python -B -m unittest discover -s website/tests -p 'test_*.py' -v
 node --check website/site/main.js
+node --check website/site/navigation.js
 node --check website/site/device.js
 node --test website/tests/*.test.mjs
 # With the preview server running, use the browser smoke checks.
