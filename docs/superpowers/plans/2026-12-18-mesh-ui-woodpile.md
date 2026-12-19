@@ -21,6 +21,14 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 | P1–2 | Porównać etykietę i wynik budowy po wybraniu jednego z dwóch obiektów.  Vitest w `MeshDomainSpecs.dom.test.tsx` potwierdził etykietę Build Domain from Selection. Publikacja obejmuje wspólną domenę. |
 | P1–3 | Zmienić rozstaw, nazwę i orientację, usunąć cel, ponowić przypisanie.  Przeszły `test_selected_layers_follow_owner_and_reject_changes_of_topology`, `test_study_to_ir_preserves_parameters_under_rename` i testy przypisania par. |
 
+## Rozszerzenie z 19.12.2026 • Mesh → Edge
+
+- [ ] Po aktywacji pokazać w jednym widoku wszystkie krzywe CAD, oddzielić wskazanie i wybór. Zweryfikować kliknięcia wielu krawędzi, wyjątki, zmianę poziomu encji i podgląd grubości przed Apply.
+- [ ] Sprawdzić regułę pochodzącą z katalogu zgodnej geometrii przed budową. Porównać Python, zapis sesji, manifest i ponowny odczyt .fms. Zmiana rewizji, utrata lub niejednoznaczność referencji wymaga odmowy.
+- [ ] Zmierzyć rzeczywistą siatkę Gmsh dla dwóch odseparowanych sześcianów. Porównać tło, jedną krawędź, wszystkie 24 i 23 z wyjątkiem. Na środkowych 50% każdej krzywej mierzyć długości boków liniowych czworościanów dokładnie na krawędzi. Wymagać co najmniej 20% spadku mediany na wybranych krawędziach obu obiektów względem tła. Na drugim, nietkniętym obiekcie w próbie pojedynczej dopuścić 15% zmiany. Wykluczona krawędź ma być co najmniej 25% grubsza niż przy zaznaczeniu wszystkich. Pominięcie naroży ogranicza wpływ zgodności na końcach, a margines 15% uwzględnia dyskretną zmianę liczby odcinków.
+- [ ] Dla dwóch prostopadłych prętów po Union sprawdzić wciśnięcia 5 i 3 nm. Niezależnie od generatora sprawdzić oba równania elips na próbkach krzywej z tolerancją 0,01 dla bezwymiarowej reszty i wymagać niezerowej rozpiętości pionowej ponad 1 nm. Dla 25 nm × 10 nm półosi granica odpowiada w przybliżeniu 0,05–0,13 nm błędu normalnego. Sprawdzić ręczne wiązanie i filtr przecięć. Wymagać spadku mediany średnic najbliższych magnetycznych czworościanów o co najmniej 20% przy krzywej względem tła przy tym samym wciśnięciu. Osobno raportować sondy dalekie. Próg jest znacznie słabszy od stosunku celów 1,5 do 12 nm, bo rozmiar tła ogranicza też geometria złącza.
+- [ ] Budżet każdej z dwóch grup pomiarów to 600 s i 4096 MiB RSS procesu testowego. Rejestrować liczbę próbek i koszty, brak próbek jest błędem. Zachować rozróżnienie między testem pola, rzeczywistą siatką i solverem.
+
 ## Kontrole etapów
 
 - `17387ac27784f1cd3777c29ae405a09dbbbc0592` — wykrywanie szczelin. Dwa testy `test_airbox_feature_refinement.GapCoverageTests` przeszły. Dla 257 grup sprawdzono 32 896 par i 18 pól odległości. Test grafu używa atrapy Gmsh. W pełnym module dwa błędy zależności CAD i dwie pominięte próby na hoście wymagają weryfikacji zarządzanej.
@@ -84,6 +92,11 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `ce24e4e99e383579c6e6479cc0e964715511520e` — odtworzenie edytowanej geometrii bezpośrednio ze sceny. Przed poprawką projekt kończył zapis błędem `Unsupported geometry kind 'Woodpile'`. Po poprawce przeszło 8 testów API Pythona. W skrypcie po zmianie okresu na 94 nm zachowano `object_id`, cele 2 nm i 1,5 nm, wykluczenia i nadpisania obu reguł. Próba Rust `8fcfdd1b85c94d9f9eda89017a8a12f7` potwierdziła dwa pełne zapisy i ponowne otwarcia `.fms` w niezależnych instancjach aplikacji.
 
 - `16815d89e118132241d4727afb6c256fbf0de8f0` — izolacja testowej kolejki od gniazda działającej usługi i uzupełnienie danych testowych scen. Przeszło 59 testów kontrolera oraz 47 testów Rust, w tym 34 API, w próbie `8fcfdd1b85c94d9f9eda89017a8a12f7`. Seria Compact i obie macierze D przeszły w limitach. Szczegóły w [raporcie](../../validation/2026-12-19-woodpile-mesh-qualification.md).
+
+- `cf758f464aff85f55b6bd7bce6ede0cfd1e76abc` — rozdzielenie obszaru pomiaru od rampy. Zmierzono A–F i R1–R2 z ograniczeniami opisanymi w raporcie. Pakiet `2c820fcf4f1149c5bdc57ab77418f077` odpowiada tej rewizji. Próba `d8efa8cca20f49bc86fcd9f3e26d2846` wykazała brak natywnego FEM w osobno zbudowanym module Python.
+- `9a5283d3e6bee9a823bce5c644ee17ddf8773b21` — wspólny graf funkcji solvera CLI, API i modułu Python, pełne rozliczenie zamykania procesu. Macierz czterech wywołań Cargo z atrapą i 30 testów bramki pomiarowej przeszły. Obie regresje reprodukowały problem przed poprawką. Ponowna kwalifikacja wymaga przebudowy pakietu.
+
+- `3a76daaa1c87840eeaa8bf9b1aedf6b542ed9e08` — przykład Chromium z jawnym katalogiem wyników w `/state`. Odtworzono `docker_startup_output_mapping_required` i potwierdzono poprawne ścieżki po odczycie przykładu w DSL. Zapis do checkoutu nie jest potrzebny.
 
 ## Przegląd niezależny
 

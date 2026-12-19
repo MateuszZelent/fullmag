@@ -1768,6 +1768,7 @@ Current mesh build and object-mesh resource routes:
 | `/v2/sessions/current/meshing/builds` | `GET` | Read mesh build history. |
 | `/v2/sessions/current/meshing/builds/current` | `GET` | Read the active/current mesh build projection. |
 | `/v2/sessions/current/meshing/builds/latest-successful` | `GET` | Read the latest successful mesh build projection. |
+| `/v2/sessions/current/meshing/cad-entities.bin?revision=…` | `GET` | Read [FMCE v1 CAD entities](mesh-roundtrip-semantics-v1.md#cad-entity-selection) from the current geometric model for preview and selection before building a mesh. A superseded revision is unusable. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields` | `GET` | Reguły i pomiary bieżącej generacji. Pola opcjonalne `pair_components` oraz `pair_component_basis` określają liczbę składowych i sposób jej wyznaczenia przez wspólne trójkąty (`shared_triangles`) albo centroidy elementów Tet4 w szczelinie (`gap_tet4_centroids`). Brak pomiaru nie oznacza zera. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality-gates` | `GET` | Read revision-bound generic mesh gates plus typed mixed-certificate quality evidence. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality/per-element` | `GET` | Read binary `FMMQ` per-element quality arrays for heatmap overlays. |

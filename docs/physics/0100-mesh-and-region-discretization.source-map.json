@@ -101,6 +101,23 @@
         "local-field-selection",
         "local-field-installation"
       ]
+    },
+    {
+      "id": "eq-cad-edge-transition",
+      "symbols": [
+        "h_S",
+        "h_0",
+        "background_b",
+        "d_zone",
+        "transition_t",
+        "cad_w",
+        "cad_L",
+        "cad_g"
+      ],
+      "sources": [
+        "local-field-selection",
+        "local-field-installation"
+      ]
     }
   ],
   "symbols": [
@@ -301,6 +318,24 @@
       "latex": "t",
       "meaning": "Transition width",
       "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "cad_w",
+      "latex": "w",
+      "meaning": "CAD core thickness",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "cad_L",
+      "latex": "L",
+      "meaning": "Effective transition width",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "cad_g",
+      "latex": "g",
+      "meaning": "Growth parameter",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -780,7 +815,7 @@
         "default": "required",
         "si_unit": "SI",
         "validation": "Selector must resolve unambiguously.",
-        "meaning": "Object, region, shape, pair or crossing.",
+        "meaning": "Object, region, shape, CAD entity, pair or crossing.",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
         "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule"

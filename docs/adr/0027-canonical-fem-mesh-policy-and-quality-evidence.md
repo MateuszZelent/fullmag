@@ -83,6 +83,14 @@ separated rods each reported fragment has one owner and a range of
 global cell ordinals. A route that cannot carry this ownership through
 fragmentation must reject the build.
 
+An explicit [CAD selection](../specs/mesh-roundtrip-semantics-v1.md#cad-entity-selection)
+refers to geometry after Boolean operations. It can cover several owners.
+The post-Boolean curve and the pre-Boolean rod pair answer different
+geometric questions. A CAD rule can also supply a lower bound in its core.
+Resolve it with the same eligibility and conflict checks as other bounds.
+The revision-bound binary preview shares selection semantics with the
+generator. Its sampled points never enter the durable query.
+
 Keep disabled entries in the editable policy. Distinguish an exclusion, an
 unresolved selector, a missing report, an empty realized list and an applied
 field whose region contains no measured cell centroids. A sampled quality

@@ -87,6 +87,56 @@ topologię Compute dla tej samej generacji. Mechanizm nie stosuje się do
 lokalnej adaptacji FDM ani do przenoszenia stanu w trakcie kroku czasowego.
 Kwalifikacja wykonania i zbieżności pozostaje otwarta.
 
+### Encje CAD po operacjach boolowskich
+
+Dla wspólnej domeny FEM CPU i GPU źródłem wyboru jest topologia CAD po
+scaleniu i podziale brył. Krawędź to krzywa ograniczająca powierzchnię.
+W woodpile obejmuje to przestrzenne krzywe, wzdłuż których spotykają się
+powierzchnie prętów po Union. Przy zmianie rozstawu osi trzeba ponownie
+wyznaczyć krzywe. Obrys na płaszczyźnie, przekątna trójkąta podglądu i bok
+czworościanu nie definiują takiej krzywej. Odróżniamy też sztuczny szew
+parametryzacji gładkiej powierzchni. Selekcja granicy materiałowej wymaga
+rozpoznania różnych materiałów po stronach wspólnej granicy.
+
+Dla krawędzi, powierzchni i wierzchołków $d$ oznacza odległość od wybranej
+encji. Grubość $w$ wyznacza rdzeń, $g>1$ ogranicza nachylenie pola,
+a $L$ to efektywna szerokość przejścia. Wyznaczamy ją oddzielnie dla
+lokalnego tła $b$ i żądanego maksimum $h_0$.
+
+```{math}
+:label: eq-cad-edge-transition
+
+L=\max\left(t,\frac{\max(0,b-h_0)}{g-1}\right),\qquad
+h_S(d)=h_0+\max(0,b-h_0)\frac{\max(0,d-w)}{L}
+\quad (0\le d\le w+L,\ L>0).
+```
+
+Przy zerowym przejściu efektywnym stosujemy tylko rdzeń. Dalej pole jest
+neutralne. Minimum w rdzeniu jest dolnym ograniczeniem docelowego rozmiaru.
+Sprzeczne granice wymagają odmowy. Współczynnik wzrostu dotyczy funkcji
+rozmiaru. Stosunek długości sąsiednich boków gotowych elementów zależy też
+od krzywizny, zgodności podziału i optymalizacji jakości. Gmsh próbkuje
+krzywe do wyznaczania odległości, dlatego potrzebny jest pomiar na gotowej
+siatce. Wybór domeny ogranicza rozmiar w materiale w całej jej objętości,
+bez rampy poza domeną. Wybór strony strefy zachowuje jeden zestaw węzłów
+na granicy. Nawet przy zakresie tylko w powietrzu zgodność może więc
+wymusić zmianę pierwszej warstwy elementów materiału.
+
+W Pythonie selektor `target.kind="cad"` należy do reguły `local_rule`.
+`level` rozróżnia domenę, powierzchnię, krawędź i wierzchołek. `mode`
+wybiera zbiór bazowy. Dodajemy `include`, następnie odejmujemy `exclude`.
+Kąt progowy `angle_deg` jest w stopniach. Pola `hmin`, `thickness`,
+`growth` i `scope` znajdują się w `target`. Maksimum i żądane przejście
+pozostają na regule. ProblemIR zachowuje wybór, bez numerów encji OCC.
+Utrata albo niejednoznaczność ręcznej referencji wymaga ponownego
+wskazania lub wyłączenia reguły. Widoczność w scenie nie ogranicza zbioru.
+
+Kryterium odbioru obejmuje identyczną geometrię tła i wariantu lokalnego,
+pomiar długości boków przy wybranej i wykluczonej krzywej oraz w oddalonej
+strefie kontrolnej. Sprawdzamy osobno liczbę trafień po Union, zmianę
+położenia krzywych po zmianie przenikania i ponowne rozwiązanie referencji
+po zapisie. FDM CPU i GPU nie mają tej operacji.
+
 ### Położenie i wysokość regionu FEM
 
 Dla regionu w ramie `object` środek w metrach przechodzi przez te same
@@ -211,6 +261,9 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | $h_0$ | Target size in the selected zone | $\mathrm{m}$ |
 | $b$ | Bulk target size | $\mathrm{m}$ |
 | $d$ | Distance from the selected zone | $\mathrm{m}$ |
+| $w$ | CAD core thickness | $\mathrm{m}$ |
+| $L$ | Effective transition width | $\mathrm{m}$ |
+| $g$ | Growth parameter | $1$ |
 | $t$ | Transition width | $\mathrm{m}$ |
 | $m_e$ | Canonical Fullmag volume marker of element $e$ | $1$ |
 | $b_f$ | Canonical Fullmag boundary marker of facet $f$ | $1$ |
@@ -273,7 +326,7 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | `GeometryMeshHandle.material_pairs.exclude` | `Sequence[str]` | () | $1$ | Unikalne ID obiektów, co najmniej jedna para po wykluczeniach. | Pominięte obiekty przed rozwinięciem. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.material_pairs` |
 | `GeometryMeshHandle.local_rule.id` | `str` | required | $1$ | Nonempty and unique on the owner. | Immutable rule identity. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.name` | `str` | required | $1$ | Nonempty. | Editable label. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
-| `GeometryMeshHandle.local_rule.target` | `Mapping` | required | SI | Selector must resolve unambiguously. | Object, region, shape, pair or crossing. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
+| `GeometryMeshHandle.local_rule.target` | `Mapping` | required | SI | Selector must resolve unambiguously. | Object, region, shape, CAD entity, pair or crossing. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.hmax` | `float` | required | $\mathrm{m}$ | Finite and positive. | Maximum target size. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.transition` | `float` | 0 | $\mathrm{m}$ | Finite and nonnegative. | Transition to the background. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |
 | `GeometryMeshHandle.local_rule.frame` | `str` | object | $1$ | world or object. | Frame of manual coordinates. | FEM CPU/GPU | `runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.local_rule` |

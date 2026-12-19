@@ -1,7 +1,7 @@
 # Mesh Round-Trip Semantics v1
 
 Status: canonical  
-Updated: 2026-12-18
+Updated: 2026-12-19
 
 ## 1. Vocabulary
 
@@ -64,6 +64,41 @@ owner and target support before comparing size distributions. A changed
 generation alone proves neither local refinement nor solver convergence.
 See [ADR 0027](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md)
 and [geometry-only builds](../adr/0074-geometry-only-mesh-build.md).
+
+#### CAD entity selection
+
+An object-owned `LocalRule` with `target.kind="cad"` uses the resolved
+geometry of the entire scene. The rule owner provides persistence and
+the reference for object-scoped selection. A visibility change has no
+effect. The query stores the following values in Python, ProblemIR and
+the editable project.
+
+| Key | Meaning |
+|---|---|
+| `level` | `domain`, `boundary`, `edge` or `vertex` in the post-Boolean CAD topology. |
+| `mode` | `manual` starts empty, `all` covers the scene, `object` uses the rule owner, `material` uses identified material boundaries. Edge additionally supports `intersection` and `sharp`. |
+| `include`, `exclude` | Distinct, disjoint stable IDs at the selected level, added and subtracted respectively. An active selection must resolve to a nonempty set. |
+| `angle_deg` | Sharp-edge threshold between zero and 180 degrees. |
+| `hmin`, `thickness` | Positive lengths in metres. The minimum cannot exceed the parent rule's `hmax`. |
+| `growth` | Finite factor above one. The effective transition extends when necessary to bound the slope of the size field. |
+| `scope` | `material`, `air` or `both`. A material domain excludes the air-only case. A one-sided rule retains one conforming surface mesh. |
+
+Reevaluate predicates and resolve each explicit ID against the new CAD
+model after every geometry edit. Never fall back to all curves on an
+empty, missing or ambiguous reference. The legacy `edge` target with
+two points is a spatial segment. Its meaning stays unchanged.
+
+Preview reads the session's revision-bound `meshing/cad-entities.bin`.
+The FMCE v1 payload begins with four ASCII magic bytes and a little-endian
+uint32 UTF-8 header length. The header records the version, revision and
+entities. Each entry supplies an ID, owning object IDs, level, angle or
+null, intersection, material, seam and ambiguity flags, offset and count.
+Offsets and counts refer to XYZ points in the remaining little-endian
+float64 data, in metres. Curves use consecutive points. Surfaces and
+domains use triples of points per triangle. Vertices use individual points.
+Tessellation is for inspection and picking only. The generator resolves
+the same selection against live CAD entities. Applying a choice requires
+the corresponding scene revision and policy revision.
 
 ### 3.2 Derived solver level
 
