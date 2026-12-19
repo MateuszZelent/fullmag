@@ -21,12 +21,14 @@ import {
   isTargetRefKind,
   type ActorRole,
   type AuthoringClientId,
+  type BatchRunRequest,
   type CiIngestRunRequest,
   type CreateCampaignInput,
   type DeclarativeCatalogEntry,
   type DraftCriteriaEvalRequest,
   type ExecutionLane,
   type Mx3ValidBridgeOutput,
+  type NodeBuildInventorySnapshot,
   type PortalStreamMessage,
   type ProvisionerCheckoutInfo,
   type ProvisionJobLane,
@@ -1414,6 +1416,8 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             pathname === "/api/provisioner/remote-snapshot" ||
             pathname === "/api/provisioner/slots" ||
             pathname === "/api/provisioner/slots/sync" ||
+            pathname === "/api/provisioner/builds/sync" ||
+            (method === "GET" && pathname === "/api/provisioner/builds") ||
             /^\/api\/provisioner\/reconcile\/[^/]+\/confirm-clean$/.test(pathname) ||
             /^\/api\/provisioner\/jobs\/[^/]+\/(?:heartbeat|logs|complete)$/.test(pathname);
           const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
@@ -2065,7 +2069,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                       throw new ValidationError("Wymagane pole slots (tablica) lub obiekt slot.");
                     })();
             const now = new Date().toISOString();
-            const upserted: ProvisionSlotRecord[] = [];
+            const normalizedSlots: ProvisionSlotRecord[] = [];
             for (let i = 0; i < rawSlots.length; i += 1) {
               const raw = rawSlots[i];
               if (!isPlainRecord(raw)) {
@@ -2086,30 +2090,29 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               if (!VALID_PROVISION_SLOT_STATE_SET.has(stateStr)) {
                 throw new ValidationError(`Nieprawidłowy stan slotu slots[${i}].state: '${stateStr}'.`);
               }
-              upserted.push(
-                store.upsertProvisionSlot({
-                  node_id: slotNodeId,
-                  slot_id: slotId,
-                  compose_project: composeProject,
-                  state: stateStr as ProvisionSlotState,
-                  current_commit_sha:
-                    typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
-                  frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
-                  leased_attempt_id:
-                    typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
-                  leased_recorder_session_id:
-                    typeof raw.leased_recorder_session_id === "string"
-                      ? raw.leased_recorder_session_id
-                      : null,
-                  free_disk_bytes:
-                    typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
-                      ? raw.free_disk_bytes
-                      : null,
-                  block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
-                  updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
-                }),
-              );
+              normalizedSlots.push({
+                node_id: slotNodeId,
+                slot_id: slotId,
+                compose_project: composeProject,
+                state: stateStr as ProvisionSlotState,
+                current_commit_sha:
+                  typeof raw.current_commit_sha === "string" ? raw.current_commit_sha : null,
+                frontend_ready: raw.frontend_ready === true || raw.frontend_ready === 1,
+                leased_attempt_id:
+                  typeof raw.leased_attempt_id === "string" ? raw.leased_attempt_id : null,
+                leased_recorder_session_id:
+                  typeof raw.leased_recorder_session_id === "string"
+                    ? raw.leased_recorder_session_id
+                    : null,
+                free_disk_bytes:
+                  typeof raw.free_disk_bytes === "number" && Number.isFinite(raw.free_disk_bytes)
+                    ? raw.free_disk_bytes
+                    : null,
+                block_reason: typeof raw.block_reason === "string" ? raw.block_reason : null,
+                updated_at: typeof raw.updated_at === "string" && raw.updated_at.trim() ? raw.updated_at : now,
+              });
             }
+            const upserted = store.upsertProvisionSlotsBatch(normalizedSlots);
             sendJson(res, 200, { ok: true, slots: upserted });
             return;
           }
@@ -2138,6 +2141,188 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             }
             const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
             sendJson(res, 200, { slots: store.listProvisionSlots(nodeIdParam) });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/builds/sync") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<NodeBuildInventorySnapshot>(req);
+            const saved = store.upsertNodeBuildInventory(body);
+            sendJson(res, 200, { ok: true, inventory: saved });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/provisioner/builds") {
+            const authHeader = readHeaderString(req, "authorization");
+            if (authHeader) {
+              let authorizedByProvisioner = false;
+              try {
+                authenticateProvisioner(req);
+                authorizedByProvisioner = true;
+              } catch (provErr) {
+                const rawBearer = authHeader.startsWith("Bearer ")
+                  ? authHeader.slice("Bearer ".length).trim()
+                  : "";
+                if (rawBearer && store.resolveApiToken(rawBearer)) {
+                  auth.requireAuthenticatedPrincipal(req);
+                  authorizedByProvisioner = true;
+                }
+                if (!authorizedByProvisioner) {
+                  throw provErr;
+                }
+              }
+            } else {
+              auth.requireAuthenticatedPrincipal(req);
+            }
+            const nodeIdParam = url.searchParams.get("node_id")?.trim() || undefined;
+            sendJson(res, 200, {
+              slots: store.listProvisionSlots(nodeIdParam),
+              inventories: store.listNodeBuildInventories(nodeIdParam),
+              max_built_versions_default: 3,
+            });
+            return;
+          }
+
+          const evictSlotMatch = pathname.match(/^\/api\/provisioner\/slots\/([^/]+)\/evict$/);
+          if (method === "POST" && evictSlotMatch) {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const slotId = decodeURIComponent(evictSlotMatch[1]!).trim();
+            if (!/^valid-slot-[1-9][0-9]*$/.test(slotId)) {
+              throw new ValidationError(`Nieprawidłowy identyfikator slotu: '${slotId}'.`);
+            }
+            const body = await readJsonBody<{ node_id?: string | null; reason?: string | null }>(req);
+            const allSlots = store.listProvisionSlots(body.node_id?.trim() || undefined);
+            const matchedSlots = allSlots.filter((s) => s.slot_id === slotId);
+            const requestedNodeId = body.node_id?.trim() || (matchedSlots.length === 1 ? matchedSlots[0]!.node_id : "");
+            if (!requestedNodeId) {
+              throw new ValidationError("Podaj pole node_id stacji dla zwalnianego slotu.");
+            }
+            if (!store.nodeExistsForAdminAction(requestedNodeId)) {
+              throw new NotFoundError(`Nie znaleziono zarejestrowanej stacji '${requestedNodeId}'.`);
+            }
+            const slotRecord = matchedSlots.find((s) => s.node_id === requestedNodeId);
+            if (
+              slotRecord &&
+              (slotRecord.state === "leased" ||
+                slotRecord.state === "preparing" ||
+                slotRecord.state === "promoting_frontend" ||
+                slotRecord.state === "resetting" ||
+                slotRecord.state === "evicting")
+            ) {
+              throw new ConflictError(
+                `Slot '${slotId}' na stacji '${requestedNodeId}' jest obecnie zajęty (${slotRecord.state}).`,
+              );
+            }
+            const existingEvict = store.findActiveAdminCleanupProvisionJob(
+              requestedNodeId,
+              "evict_slot",
+              slotId,
+            );
+            if (existingEvict) {
+              sendJson(res, 202, {
+                ok: true,
+                deduplicated: true,
+                job: formatProvisionerJobResponse(existingEvict),
+              });
+              return;
+            }
+            const evictReason = body.reason?.trim() || "manual_ui_evict";
+            const job = store.enqueueProvisionJob({
+              node_id: requestedNodeId,
+              lane: "cleanup",
+              priority: 90,
+              slot_id: slotId,
+              payload: {
+                mode: "cleanup",
+                action: "evict_slot",
+                slot_id: slotId,
+                reason: evictReason,
+                requested_by: adminPrincipal.actorLogin,
+              },
+            });
+            const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+            store.appendSecurityAuditLog({
+              actor_kind: auditCtx.actor_kind ?? "user",
+              actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+              action: "provisioner.slot.evict_requested",
+              target_type: "provision_slot",
+              target_id: `${requestedNodeId}:${slotId}`,
+              ip_address: auditCtx.ip_address ?? null,
+              metadata: {
+                node_id: requestedNodeId,
+                slot_id: slotId,
+                job_id: job.job_id,
+                reason: evictReason,
+              },
+            });
+            sendJson(res, 202, { ok: true, job: formatProvisionerJobResponse(job) });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/builds/cleanup") {
+            const adminPrincipal = auth.requireAdminSession(req);
+            const body = await readJsonBody<{
+              node_id?: string | null;
+              max_built_versions?: number | null;
+            }>(req);
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const requestedNodeId = body.node_id?.trim() || onlineNodes[0]?.node_id || "";
+            if (!requestedNodeId) {
+              throw new ValidationError("Brak dostępnej stacji online do wykonania sprzątania pamięci podręcznej.");
+            }
+            if (!store.nodeExistsForAdminAction(requestedNodeId)) {
+              throw new NotFoundError(`Nie znaleziono zarejestrowanej stacji '${requestedNodeId}'.`);
+            }
+            let maxBuiltVersions: number | undefined;
+            if (body.max_built_versions !== undefined && body.max_built_versions !== null) {
+              if (
+                typeof body.max_built_versions !== "number" ||
+                !Number.isFinite(body.max_built_versions) ||
+                body.max_built_versions < 1 ||
+                body.max_built_versions > 8
+              ) {
+                throw new ValidationError("Pole max_built_versions musi być liczbą całkowitą z zakresu 1..8.");
+              }
+              maxBuiltVersions = Math.trunc(body.max_built_versions);
+            }
+            const existingCleanup = store.findActiveAdminCleanupProvisionJob(
+              requestedNodeId,
+              "cleanup_build_cache",
+            );
+            if (existingCleanup) {
+              sendJson(res, 202, {
+                ok: true,
+                deduplicated: true,
+                job: formatProvisionerJobResponse(existingCleanup),
+              });
+              return;
+            }
+            const job = store.enqueueProvisionJob({
+              node_id: requestedNodeId,
+              lane: "cleanup",
+              priority: 80,
+              payload: {
+                mode: "cleanup",
+                action: "cleanup_build_cache",
+                ...(maxBuiltVersions !== undefined ? { max_built_versions: maxBuiltVersions } : {}),
+                requested_by: adminPrincipal.actorLogin,
+              },
+            });
+            const auditCtx = toSecurityAuditContext(adminPrincipal, req, trustProxy);
+            store.appendSecurityAuditLog({
+              actor_kind: auditCtx.actor_kind ?? "user",
+              actor_id: auditCtx.actor_id ?? adminPrincipal.actorLogin,
+              action: "provisioner.build_cache.cleanup_requested",
+              target_type: "node_build_inventory",
+              target_id: requestedNodeId,
+              ip_address: auditCtx.ip_address ?? null,
+              metadata: {
+                node_id: requestedNodeId,
+                job_id: job.job_id,
+                max_built_versions: maxBuiltVersions ?? 3,
+              },
+            });
+            sendJson(res, 202, { ok: true, job: formatProvisionerJobResponse(job) });
             return;
           }
 
@@ -3377,6 +3562,78 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               ...store.lookupValidationCache(item),
             }));
             replyJson(200, { results });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/runs/batch") {
+            const body = await readJsonBody<
+              BatchRunRequest & {
+                requested_by?: string;
+                triggered_by_user_id?: string | null;
+                idempotency_key?: string | null;
+              }
+            >(req);
+            if (!Array.isArray(body.scenario_ids) || body.scenario_ids.length === 0) {
+              throw new ValidationError("Pole scenario_ids musi zawierać co najmniej jeden scenariusz.");
+            }
+            const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            const effectiveUserId =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.user?.user_id ?? null
+                : body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null;
+
+            const replayedBatch = store.findExistingBatchByIdempotencyKey(idemKey, {
+              scenario_ids: body.scenario_ids,
+              environment_id: body.environment_id ?? null,
+              target_checkout: body.target_checkout ?? null,
+              target_commit: body.target_commit ?? null,
+              target_ref_kind: body.target_ref_kind ?? null,
+              target_ref: body.target_ref ?? null,
+              target_node_id: body.target_node_id ?? null,
+              requested_lane: body.requested_lane ?? null,
+              target_dirty: Boolean(body.target_dirty),
+              force_rerun: Boolean(body.force_rerun),
+              provision_mode: body.provision_mode ?? "reuse_or_build",
+              requested_by: effectiveRequestedBy,
+            });
+            if (replayedBatch) {
+              replyJson(200, replayedBatch);
+              return;
+            }
+
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision({
+                  target_ref_kind: body.target_ref_kind,
+                  target_ref: body.target_ref ?? null,
+                  target_commit: body.target_commit ?? null,
+                  target_checkout: body.target_checkout ?? null,
+                  target_node_id: body.target_node_id ?? null,
+                  target_dirty: body.target_dirty,
+                })
+              : null;
+
+            const batchOut = store.enqueueBatchRuns({
+              scenario_ids: body.scenario_ids,
+              environment_id: body.environment_id ?? null,
+              target_checkout: resolved ? resolved.target_checkout : (body.target_checkout ?? null),
+              target_commit: resolved ? resolved.target_commit : (body.target_commit ?? null),
+              target_ref_kind: resolved ? resolved.target_ref_kind : (body.target_ref_kind ?? null),
+              target_ref: resolved ? resolved.requested_ref : (body.target_ref ?? null),
+              target_node_id: resolved ? resolved.requested_node_id : (body.target_node_id ?? null),
+              requested_lane: body.requested_lane ?? null,
+              target_dirty: resolved ? resolved.target_dirty : Boolean(body.target_dirty),
+              force_rerun: Boolean(body.force_rerun),
+              provision_mode: body.provision_mode ?? "reuse_or_build",
+              trigger_source: "portal",
+              requested_by: effectiveRequestedBy,
+              triggered_by_user_id: effectiveUserId,
+              idempotency_key: idemKey,
+            });
+            replyJson(202, batchOut);
             return;
           }
 

@@ -1389,6 +1389,18 @@ const MIGRATIONS: readonly Migration[] = [
           AND executed_commit_sha IS NOT NULL;
     `,
   },
+  {
+    id: "017_node_build_inventory",
+    sql: `
+      -- Per-node inventory of built Fullmag backend packages in fullmag-shared-packages-v1,
+      -- protected shared volumes status, and latest post-build cleanup report.
+      CREATE TABLE IF NOT EXISTS node_build_inventories (
+        node_id TEXT PRIMARY KEY,
+        snapshot_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export function applyMigrations(
