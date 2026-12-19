@@ -32,7 +32,7 @@ describe("DocsSection", () => {
     expect(html).toContain(">Search<");
     expect(html).toContain(">Contents<");
     expect(html).toContain(
-      'href="https://fullmag.mzelent.pl/index.html"',
+      'href="https://docs.fullmag.mzelent.pl/index.html"',
     );
     expect(html).toContain('data-loading="true"');
     expect(html).toContain("fm-start-docs__skeleton");

@@ -11,8 +11,8 @@ from pathlib import Path
 
 WEBSITE = Path(__file__).resolve().parent
 ROOT = WEBSITE.parent
-CURRENT_DOCS = "https://fullmag.mzelent.pl"
-FUTURE_DOCS = "https://docs.fullmag.mzelent.pl"
+LEGACY_DOCS = "https://fullmag.mzelent.pl"
+CURRENT_DOCS = "https://docs.fullmag.mzelent.pl"
 DOCS = ROOT / "public_docs/site"
 UI = DOCS / "_static/images/ui"
 FONTS = ROOT / "apps/control-room/public/fonts"
@@ -29,7 +29,7 @@ ASSETS = {
 
 
 def build(output: Path, docs_base: str) -> None:
-    if docs_base not in (CURRENT_DOCS, FUTURE_DOCS):
+    if docs_base not in (CURRENT_DOCS, LEGACY_DOCS):
         raise ValueError(f"Unsupported FullMag documentation origin: {docs_base}")
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory must be empty: {output}")
@@ -52,7 +52,7 @@ def build(output: Path, docs_base: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=WEBSITE / "dist")
-    parser.add_argument("--docs-base", choices=[CURRENT_DOCS, FUTURE_DOCS], default=CURRENT_DOCS)
+    parser.add_argument("--docs-base", choices=[CURRENT_DOCS, LEGACY_DOCS], default=CURRENT_DOCS)
     args = parser.parse_args()
     build(args.output, args.docs_base)
 

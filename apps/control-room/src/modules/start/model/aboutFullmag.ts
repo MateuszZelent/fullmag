@@ -73,9 +73,9 @@ export const FULLMAG_FUNDING =
 
 /* ── Rich structured extensions derived from the repository README ────────── */
 
-export const FULLMAG_DOCS_URL = "https://fullmag.mzelent.pl/";
-export const FULLMAG_PYTHON_API_URL = "https://fullmag.mzelent.pl/python-api/index.html";
-export const FULLMAG_CAPABILITY_MATRIX_URL = "https://fullmag.mzelent.pl/architecture/planner-and-capabilities.html";
+export const FULLMAG_DOCS_URL = "https://docs.fullmag.mzelent.pl/";
+export const FULLMAG_PYTHON_API_URL = "https://docs.fullmag.mzelent.pl/python-api/index.html";
+export const FULLMAG_CAPABILITY_MATRIX_URL = "https://docs.fullmag.mzelent.pl/architecture/planner-and-capabilities.html";
 
 export interface ExtendedAuthor extends FullmagAuthor {
   readonly role: string;

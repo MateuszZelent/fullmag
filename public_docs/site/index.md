@@ -65,6 +65,7 @@ source_of_truth: readme.md
     <a class="fm-home-action" href="validation/index.html">Validation</a>
     <a class="fm-home-action" href="acknowledgements/index.html">Acknowledgements &amp; EU Grant</a>
     <a class="fm-home-action" href="changelog/index.html">Changelog</a>
+    <a class="fm-home-action" href="https://fullmag.mzelent.pl/">FullMag website</a>
     <a class="fm-home-action" href="https://github.com/MateuszZelent/fullmag">GitHub</a>
   </div>
 </div>

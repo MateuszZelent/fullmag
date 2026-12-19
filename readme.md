@@ -11,8 +11,8 @@
 
   <p>
     <a href="https://pypi.org/project/fullmag/"><img alt="PyPI fullmag" src="https://img.shields.io/badge/PyPI-pip_install_fullmag-3775A9?style=for-the-badge&amp;logo=pypi&amp;logoColor=white" /></a>
-    <a href="https://fullmag.mzelent.pl/"><img alt="Public Documentation" src="https://img.shields.io/badge/Docs-fullmag.mzelent.pl-1E66F5?style=for-the-badge" /></a>
-    <a href="https://fullmag.mzelent.pl/acknowledgements/index.html"><img alt="EU Horizon Europe MSCA Grant 101208951 CNMA" src="https://img.shields.io/badge/EU_Horizon_Europe-MSCA_101208951_(CNMA)-003399?style=for-the-badge" /></a>
+    <a href="https://docs.fullmag.mzelent.pl/"><img alt="Public Documentation" src="https://img.shields.io/badge/Docs-docs.fullmag.mzelent.pl-1E66F5?style=for-the-badge" /></a>
+    <a href="https://docs.fullmag.mzelent.pl/acknowledgements/index.html"><img alt="EU Horizon Europe MSCA Grant 101208951 CNMA" src="https://img.shields.io/badge/EU_Horizon_Europe-MSCA_101208951_(CNMA)-003399?style=for-the-badge" /></a>
     <a href="https://doi.org/10.5281/zenodo.24697660"><img alt="DOI 10.5281/zenodo.24697660" src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24697660-1682D4?style=for-the-badge" /></a>
     <a href="LICENSE"><img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0--or--later-40A02B?style=for-the-badge" /></a>
   </p>
@@ -25,11 +25,11 @@ resonant modes. Control Room displays the mesh, fields and spectra and can
 export the model as an editable Python script.
 
 [Quick start](#quick-start) · [Eigenmodes and dispersion](#eigenmodes-and-dispersion) ·
-[Python API](https://fullmag.mzelent.pl/python-api/index.html) ·
-[Tutorials](https://fullmag.mzelent.pl/tutorials/index.html) ·
-[Validation](https://fullmag.mzelent.pl/validation/index.html)
+[Python API](https://docs.fullmag.mzelent.pl/python-api/index.html) ·
+[Tutorials](https://docs.fullmag.mzelent.pl/tutorials/index.html) ·
+[Validation](https://docs.fullmag.mzelent.pl/validation/index.html)
 
-[![Control Room with the model tree, viewport and inspector](public_docs/site/_static/images/ui/control-room-workspace-overview.png)](https://fullmag.mzelent.pl/frontend/control-room/index.html)
+[![Control Room with the model tree, viewport and inspector](public_docs/site/_static/images/ui/control-room-workspace-overview.png)](https://docs.fullmag.mzelent.pl/frontend/control-room/index.html)
 
 ## Quick start
 
@@ -83,14 +83,14 @@ out of equilibrium.
 
 | Start with | When you need | First example |
 |---|---|---|
-| Finite differences (FDM) | A regular grid for films, wires or multilayers, with FFT demagnetization | [Relax a film](https://fullmag.mzelent.pl/getting-started/first-fdm-simulation.html) |
-| Finite elements (FEM) | A mesh that follows curved boundaries, local refinement or a magnetic eigenmode calculation | [Mesh and relax the same film](https://fullmag.mzelent.pl/getting-started/first-fem-simulation.html) |
+| Finite differences (FDM) | A regular grid for films, wires or multilayers, with FFT demagnetization | [Relax a film](https://docs.fullmag.mzelent.pl/getting-started/first-fdm-simulation.html) |
+| Finite elements (FEM) | A mesh that follows curved boundaries, local refinement or a magnetic eigenmode calculation | [Mesh and relax the same film](https://docs.fullmag.mzelent.pl/getting-started/first-fem-simulation.html) |
 
 Both engines have CPU and CUDA implementations. The available interactions,
 precision and solvers depend on the mesh and study. FullMag records the
 requested settings and the settings used for the run. An explicit GPU
 request cannot silently switch to CPU. Check the
-[solver guide](https://fullmag.mzelent.pl/getting-started/choosing-a-solver.html)
+[solver guide](https://docs.fullmag.mzelent.pl/getting-started/choosing-a-solver.html)
 and [capability matrix](docs/specs/capability-matrix-v0.md) for your case.
 
 ## Eigenmodes and dispersion
@@ -101,8 +101,8 @@ tells you which modes respond to a particular excitation.
 
 | What you want to calculate | Stage or method | Example |
 |---|---|---|
-| Mode frequencies and profiles along a path | `add_eigenmodes` with `KPath` | [FEM strip tutorial](https://fullmag.mzelent.pl/tutorials/eigensolve.html) |
-| Spin-wave spectrum after a pulse | Time integration and FFT | [FDM waveguide](https://fullmag.mzelent.pl/tutorials/control-room-spin-wave-dispersion.html) |
+| Mode frequencies and profiles along a path | `add_eigenmodes` with `KPath` | [FEM strip tutorial](https://docs.fullmag.mzelent.pl/tutorials/eigensolve.html) |
+| Spin-wave spectrum after a pulse | Time integration and FFT | [FDM waveguide](https://docs.fullmag.mzelent.pl/tutorials/control-room-spin-wave-dispersion.html) |
 | Linear susceptibility | `add_frequency_response` | [Small RF drive](examples/fem_frequency_response_cpu_free_smoke.py) |
 | Free oscillation at finite amplitude | `add_nonlinear_dispersion` | [Larmor orbit](examples/fem_conservative_larmor_orbit.py) |
 | Nonlinear response as drive frequency varies | `add_nonlinear_frequency_response` | [Foldover curve](examples/fem_driven_frc_foldover.py) |
@@ -111,9 +111,9 @@ tells you which modes respond to a particular excitation.
 
 The last four examples require **FEM CPU and double precision**. Use the
 matching Python package and solver from this checkout for new stages.
-For other studies, see [hysteresis](https://fullmag.mzelent.pl/python-api/studies/hysteresis.html),
-[spin transport in a magnetic tunnel junction](https://fullmag.mzelent.pl/tutorials/vortex-mtj-inl-vpw34.html)
-and [phonons and magnetoelastic coupling](https://fullmag.mzelent.pl/examples/magnetoelastic/index.html).
+For other studies, see [hysteresis](https://docs.fullmag.mzelent.pl/python-api/studies/hysteresis.html),
+[spin transport in a magnetic tunnel junction](https://docs.fullmag.mzelent.pl/tutorials/vortex-mtj-inl-vpw34.html)
+and [phonons and magnetoelastic coupling](https://docs.fullmag.mzelent.pl/examples/magnetoelastic/index.html).
 
 | Mode profile | Spectrum |
 |---|---|
@@ -146,17 +146,17 @@ To try a short example in an empty workspace, run
 `just docker-dev-script examples/fdm_cpu_relax_smoke.py "$PWD"`.
 For local FEM mesh generation, install the matching Python extras with
 `python -m pip install "./packages/fullmag-py[meshing]"`.
-See [installation](https://fullmag.mzelent.pl/getting-started/installation.html)
+See [installation](https://docs.fullmag.mzelent.pl/getting-started/installation.html)
 for more options.
 
 ## Inspect saved results
 
 Open **Home → Analyze Studio** to compare runs or process a trajectory.
 For a saved eigenmode spectrum, choose **Eigensolve** and select a mode
-to see its field profile. The [analysis guide](https://fullmag.mzelent.pl/frontend/visualization/charts-and-playback.html)
+to see its field profile. The [analysis guide](https://docs.fullmag.mzelent.pl/frontend/visualization/charts-and-playback.html)
 also covers time traces, hysteresis, FMR and dispersion.
 
-The [start screen guide](https://fullmag.mzelent.pl/frontend/control-room/start-screen.html)
+The [start screen guide](https://docs.fullmag.mzelent.pl/frontend/control-room/start-screen.html)
 explains how to import models, connect to a remote FullMag backend and
 view your MicroLab sessions and tasks.
 
@@ -179,7 +179,7 @@ finally:
     fm.disconnect()
 ```
 
-The [live guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html)
+The [live guide](https://docs.fullmag.mzelent.pl/getting-started/interactive-python.html)
 shows how to edit the model, relax it and stop a run when a condition is met.
 [Example scripts and notebooks](examples/live/) also cover field sweeps and monitoring.
 
@@ -193,7 +193,7 @@ shows how to edit the model, relax it and stop a run when a condition is met.
 | [crates](crates/) and [backends](backends/) | Session API, runtime, native solvers and output |
 | [testlab](testlab/) | FullMagValid, the team’s solver and UI validation platform |
 | [tests/standard_problems](tests/standard_problems/) | Reference cases and comparisons |
-| [public_docs/site](public_docs/site/) | Sphinx documentation, [physics](https://fullmag.mzelent.pl/physics/index.html) and [numerical methods](https://fullmag.mzelent.pl/numerical-methods/index.html) |
+| [public_docs/site](public_docs/site/) | Sphinx documentation, [physics](https://docs.fullmag.mzelent.pl/physics/index.html) and [numerical methods](https://docs.fullmag.mzelent.pl/numerical-methods/index.html) |
 
 <!-- fullmag-version-dashboard:start -->
 <a id="version-dashboard"></a>
@@ -266,7 +266,7 @@ python3 scripts/update_readme_version_dashboard.py --write
 ## Scientific heritage and related micromagnetic packages
 
 The projects below informed FullMag's conventions and benchmarks.
-The [acknowledgements](https://fullmag.mzelent.pl/acknowledgements/index.html)
+The [acknowledgements](https://docs.fullmag.mzelent.pl/acknowledgements/index.html)
 include citations and details of the comparisons.
 
 | Package | Contribution &amp; how it informs FullMag | Key citation |
@@ -285,7 +285,7 @@ Core scientific libraries used directly in FullMag's FEM, meshing, and spectral 
 **Gmsh** ([doi:10.1002/nme.2579](https://doi.org/10.1002/nme.2579)), **hypre**, **libCEED**, and
 **PETSc / SLEPc** (*ACM Trans. Math. Softw.* **31**, 351–362, 2005). Complete attributions,
 algorithmic lineage, and BibTeX references appear on the
-[Acknowledgements &amp; EU Grant page](https://fullmag.mzelent.pl/acknowledgements/index.html).
+[Acknowledgements &amp; EU Grant page](https://docs.fullmag.mzelent.pl/acknowledgements/index.html).
 
 ## Contributing
 
@@ -356,4 +356,4 @@ HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. **101208951
 > however those of the author(s) only and do not necessarily reflect those of the European Union or
 > the European Research Executive Agency (REA). Neither the European Union nor the granting
 > authority can be held responsible for them. See also the public
-> [Acknowledgements page](https://fullmag.mzelent.pl/acknowledgements/index.html).
+> [Acknowledgements page](https://docs.fullmag.mzelent.pl/acknowledgements/index.html).

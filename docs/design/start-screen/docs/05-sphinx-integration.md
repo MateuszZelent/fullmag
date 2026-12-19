@@ -132,7 +132,7 @@ checks that, so neither trusts a message from anywhere else.
 ### 5.4 Online link
 
 `Open online` follows the reader: the `navigated` path is appended to the
-published origin (`https://fullmag.mzelent.pl/`, from `public_docs/site/CNAME`),
+published origin (`https://docs.fullmag.mzelent.pl/`, from `public_docs/site/CNAME`),
 so the link opens the same page. `onlineDocsUrl()` falls back to the home page for
 an empty path, a `..` segment or an absolute URL.
 
