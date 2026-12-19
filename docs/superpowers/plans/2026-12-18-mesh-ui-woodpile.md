@@ -138,6 +138,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `3bd0eddec2736c80343e4e0132fc1416d76eb6bc` — podgląd przesuniętych warstw. Przed poprawką cztery wysokości warstw X miały wartość zero. Po poprawce testy obejmują 56 końców, a Chromium po HMR potwierdziło te pozycje w buforze WebGL. Kontrola `812d49d8d9e04ac3972e8c4ea154b731` obejmuje 700 testów w 29 plikach oraz typy, lint i React Doctor. Próba przeglądarkowa `223e4f4b5609403aa2b23097d12a9fde` zakończyła się później przy pobieraniu katalogu CAD przez proxy QA.
 
+- `972c046429b7eb4a26b251f53a8c4375029928f3` — pełny model Ni. Potwierdzono przypisanie wszystkich Tet4 i węzłów, dziewięć pól z kroku 0, energie, zakres różnicy na granicy i rozmiary na końcach. Przeszło siedem kontroli map źródeł, testy dokumentacji publicznej i kontrola odsyłaczy.
+- `9995ad29ea1397a985eca45f27e4b964fcdfd6f9` — rozliczenie przerwanego procesu sterującego Chromium. Regresja wykazała odmowę dla zakończonego procesu z utraconym wynikiem. Potem przeszło 79 testów i kontroler potwierdził dla `d681d672b33e45049fd673e985b50b15` stan `failed-confirmed`, brak wyniku oraz zwolnienie dzierżawy. Oba modele testowe zachowały rewizję 1 i pustą listę poleceń.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

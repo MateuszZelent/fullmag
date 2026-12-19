@@ -458,6 +458,39 @@ miał 36,60 s przy limicie 30 s. Potwierdzono wyjście procesu i zwolnienie
 obu dzierżaw bez zaakceptowanego kroku. Pomiar początkowy nie daje mapy
 równowagi ani niezależnego punktu widma.
 
+Kolejna próba `fm-1b3f200f-1f81-47d7-a4ef-4861e6d31b0b` zapisała obserwację
+w zadaniu `run-live-52fb9fcd354f713ed28cef41a610d49b9d739f86e7bc38114d4ad981970603a2`.
+SHA-256 drugiego pakietu to
+`d21d779019ce98c1ffe46add6e78503169d792b4ec6f3b39cc173e16c3632f82`.
+Pakiety mają różne identyfikatory. Składniki energii i skróty tablic
+wszystkich dziewięciu pól zgadzają się dokładnie. Proces zakończył się
+przed pierwszym krokiem przy wieku próbki 57,45 s. Obie dzierżawy zwolniono.
+
+### Chwilowa pochodna z pola początkowego
+
+Dla pola efektywnego z pierwszej próby obliczono prawą stronę
+[równania LLG](../physics/llg_conventions.md) w węzłach Ni. Użyto pełnej
+precesji, α = 0,008 oraz γμ₀ = 243 284,935 m/(A·s), bez pola RF.
+Sprawdzono postać uwikłaną Gilberta i prostopadłość pochodnej do m.
+To analiza zapisanego pola w chwili zerowej. Nie wykonuje iteracji
+minimalizatora ani całkowania w czasie.
+
+Dla wartości węzłowych dᵢ = ∂m_z/∂t na czworościanie o objętości V
+całka kwadratu interpolacji P1 wynosi V ((Σdᵢ)² + Σdᵢ²) / 20.
+Wartość skuteczna to pierwiastek z sumy całek podzielonej przez objętość
+danego obszaru. Do końców przypisano elementy o środku z max(|x|, |y|)
+co najmniej 1900 nm.
+
+| Część Ni | Tet4 | Objętość [µm³] | Średnia ∂m_z/∂t [1/ns] | Wartość skuteczna [1/ns] |
+|---|---:|---:|---:|---:|
+| Całość | 220 916 | 4,807651 | 0,00342 | 34,34 |
+| Końce | 28 740 | 0,682429 | 0,03341 | 27,19 |
+| Pozostała część | 192 176 | 4,125222 | −0,00154 | 35,38 |
+
+Pochodne przeciwnego znaku na kolejnych warstwach w dużej mierze znoszą
+się w średniej. Z samej początkowej pochodnej nie można wyznaczyć
+częstotliwości rezonansu ani amplitudy modu na końcach.
+
 ### Wcześniejsza rekonstrukcja regularna
 
 W tabelach poniżej R1–R3 nadal oznaczają
