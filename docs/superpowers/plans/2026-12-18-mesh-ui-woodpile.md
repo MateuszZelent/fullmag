@@ -1,0 +1,116 @@
+# Lokalne reguły siatki FEM i woodpile
+
+Baza audytu i gałęzi `717bd2099f86d8deb130a548910fe81758a9b9a3`. Rejestr z 18.12.2026.
+Każdy wiersz bez wyniku pomiaru lub uruchomionego testu ma status **NOT VERIFIED**.
+Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
+[Pomiary, wyniki i ograniczenia](../../validation/2026-12-19-woodpile-mesh-qualification.md) odróżniają próby na rzeczywistej siatce od testów kontraktu.
+
+## Kolejność i kryteria odbioru
+
+- [ ] Odtworzyć utratę pól. Porównać scenę, skrypt, IR, wejście Gmsh, raport po generacji i identyfikator siatki użytej w Compute.
+- [x] Dodać parametryczny szkielet, powłokę i stabilne reguły. Sprawdzić przesunięcia, obrót, zmianę topologii, odmowy i zgodność starych pól.
+- [ ] Przeprowadzić edycję i pomiary przez Inspector oraz viewport. Odtworzyć zapis, undo/redo, konflikt, anulowanie, błąd i powrót do ostatniej siatki.
+- [ ] Wykonać pomiary poniżej, kwalifikację czterech ścieżek, kontrolę API, przeglądarki i dokumentacji. Przejrzeć diff i dowody, następnie CI, merge i zamknięcie grupy.
+
+| Usterka | Stan i przewidziany dowód |
+| --- | --- |
+| P0–1 | Utrata opcji w migawce Build. Porównać pole wokół centroidu w Gmsh z zapisaną sceną i Compute.  Gmsh potwierdzony w `test_quality_box_reaches_live_gmsh_and_refines_the_ranked_centroid`. Dalszym dowodem jest test zapisu sceny w Rust. |
+| P0–2 | Brak regionów na zwykłej ścieżce. Porównać dwa obiekty o tym samym kształcie w Build, Auto i Compute, również interfejs.  Przeszły `test_interface_fields_reach_build_and_automatic_compute_by_identity` oraz `test_rotated_region_shape_agrees_in_build_auto_compute_and_conformal_occ`. Dotyczą wejścia do realizacji. |
+| P0–3 | Sprawdzić brak tablicy, jawną pustą tablicę, pełny raport i obcą generację.  Vitest w `MeshDomainSpecs.dom.test.tsx` odrzuca obcą rewizję i brak statusu. Testy API mają prefiks `mesh_realized_size_fields`. |
+| P1–1 | Zmienić drugą z dwóch identycznych reguł i odtworzyć po eksporcie oraz cofnięciu.  Vitest sprawdził duplikowanie i cofanie. Python sprawdził `test_editable_dsl_roundtrip_keeps_stable_identity`. Osobne potwierdzenie archiwum jest w teście Rust `woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules`. |
+| P1–2 | Porównać etykietę i wynik budowy po wybraniu jednego z dwóch obiektów.  Vitest w `MeshDomainSpecs.dom.test.tsx` potwierdził etykietę Build Domain from Selection. Publikacja obejmuje wspólną domenę. |
+| P1–3 | Zmienić rozstaw, nazwę i orientację, usunąć cel, ponowić przypisanie.  Przeszły `test_selected_layers_follow_owner_and_reject_changes_of_topology`, `test_study_to_ir_preserves_parameters_under_rename` i testy przypisania par. |
+
+## Kontrole etapów
+
+- `17387ac27784f1cd3777c29ae405a09dbbbc0592` — wykrywanie szczelin. Dwa testy `test_airbox_feature_refinement.GapCoverageTests` przeszły. Dla 257 grup sprawdzono 32 896 par i 18 pól odległości. Test grafu używa atrapy Gmsh. W pełnym module dwa błędy zależności CAD i dwie pominięte próby na hoście wymagają weryfikacji zarządzanej.
+
+- `5c8c4794ef86c786e7da9a4fa7b3d5e26c80a233` — Python, wyrażenia Gmsh, geometria, diagnostyka i próby kwalifikacyjne. W zestawie 50 testów logiki 45 przeszło, 5 prób z zależnościami CAD pominięto. Dodatkowe 12 testów analizy i źródeł referencyjnych przeszło. Regresja wykazała dopuszczenie ponownego użycia siatki pomimo odmiennej polityki interfejsu. Po poprawce test przeszedł. W próbie dwóch identycznych brył na ścieżkach Build i Auto/Compute sprawdzono wejście planera do etapu poprzedzającego Gmsh. Brak jeszcze potwierdzenia po realizacji. Zweryfikowano mapę źródeł 0100.
+
+- `4f475738c6fe7476ee7d2112c051014e74433308` — dedykowany przykład FEM i scenariusz Chromium. Import przykładu bez materializacji, składnia JS i 78 testów kontrolera przeszły. Sesja `woodpile_mesh_qa` ma jeden obiekt `woodpile-coupon`. Uruchomienie przeciw działającej aplikacji pozostaje otwarte.
+
+- `4227715af474b16dee877dce1a132b041b101949` — diagnostyka STL, przekrój i sonda. Z 28 prób 23 przeszły, 5 pominięto z powodu zależności CAD. Sonda zgłasza niejednoznaczność przebiegu po wspólnej ścianie. Powtórzone pobieranie pliku `8_sublayers.stl` z Zenodo dało HTTP 403, odebrano 0 bajtów modelu.
+
+- `5efd2e51f11cd3ae431b14dace6f51adda25148a` — serie wciśnięć, podpowiedzi na podstawie jakości i kierunków magnetyzacji, interfejsy materiałów, weryfikacja składowych kotwicy. 56 z 61 testów Pythona przeszło, 5 pominięto z powodu zależności CAD. Trzy mapy naukowe oraz 63 testy ich kontraktu przeszły. Odświeżono schemat DSL.
+
+- `63cc787b8361dc30271e2b7cb8e944ea6f9651fe` — dziedziczenie, obrazy okresowe i odrzucanie niezgodnych ograniczeń. 67 z 73 testów przeszło, 6 zależnych od bibliotek CAD pominięto.
+- `e93d67e984140badb668c41e83c3edb1a9031182` — kontrolery uruchomień i programy kwalifikacji. Przeszło 136 testów kontrolerów, 24 testy logiki pomiarowej i kontrola składni powłoki. Te wyniki nie potwierdzają uruchomienia solvera.
+- `1b23e5652c95b3d31888ad7a7b827721f0106f92` — Chromium sprawdza odzyskanie stanu przez odczyt po utracie odpowiedzi, odrzucenie zapisu z błędną rewizją oraz zachowanie obrazów. Przeszło 78 testów kontrolera i kontrola składni JS. Weryfikacja w przeglądarce jest jeszcze otwarta.
+
+- `3471205e76457efc96146503f2d8445726b45936` — warunek całego kwadratu na prostym odcinku pręta i rzeczywiste wymiary okien pomiarowych dla punktu, powierzchni i pary. Dwa nowe testy odtworzyły błędy. Po poprawce 46 prób przeszło, 6 pozostało do weryfikacji CAD.
+
+- `7ea8d0170a6a2a0461c30e1788880b647be570be` — próba rzeczywistego kliknięcia po wcześniejszym wyborze z listy. Po utracie dwóch odpowiedzi przeglądarka ma potwierdzić zgodność treści, klucza i jednego ID budowy oraz odczyt z historii. Przeszło 136 testów kontrolerów i kontrola składni.
+- `a172c4ea0bd940c2efa13199bd5ecda3b01375f4` — P0–2 i przypadki 01, 04, 15. Obrót i wysokość cylindra, śledzenie objętości po fragmentacji, stan wnętrza powłoki i odrzucanie niekompletnych pomiarów. 74 z 81 testów Pythona przeszły, 7 pominięto. Przeszło 26 testów procedur pomiarowych i dwie walidacje naukowe. Wymagany test z Gmsh.
+- `00adf9c84f16c7e97d89847e5870077a49b0d279` — GCC 11 przerwał dwie próby budowy zależności MFEM. Obejście dla części hostowej jednego źródła CUDA objęte sześcioma testami recepty. Próby `b7365780da2d49f4a15dd404ebb133e9` i `60248738716a44de8605e9994bfd7b17` zakończone błędem.
+- `04b662460326dc822cd3505b67ecaf59f2453c7c` — sprawdzenie otwarcia bajtów archiwum projektu przez API, zgodności skrótu, wersji i polityki. 78 testów kontrolera i kontrola składni przeszły.
+
+- `7daf8ff36d64963ef178a089858f2927af441236` — aktualizacja odnośnika do ekstraktora geometrii w mapie źródeł. Przeszło siedem lokalnych kontroli map.
+- `2d72a12cf9c1fa2479029deb5c74efd2b10341e2` — dowody pracy w obu motywach i zachowania siatki po zerowym rozmiarze. Kontrola składni JavaScript i 136 testów kontrolerów przeszły. Chromium oczekuje na środowisko DEV.
+
+- `1d471c3c648e090788fd2f6644cb6ca129d7f737` — próba `ca343c890d2f44958d5df30f4f8401c1` wykazała drugi błąd GCC 11 w `nonlininteg_vecconvection_pa.cpp`. Obejście dla części hostowej jednostek CUDA celu MFEM przeszło sześć testów i kompilację obu źródeł.
+- `ca9755b692617d1f54d42459960b1e60aff72371` — kontrola E z pomiarem solvera, progami B/E i kosztem. Przed poprawką trzy błędy testów, po niej 66 testów przeszło. Odróżniamy przekroczony budżet od zmierzonej rozbieżności. Wynik fizyczny oczekuje na pakiet natywny.
+
+- `8be8795556f9a71b34360a6f6a48aec23c779318` — próba `7f355b79c77b4196953b3b75342173dd` zakończyła kompilację CUDA, po czym GCC 11 przerwał kompilację CPU w `bilininteg_dgtrace_ea.cpp`. Nowy test wykrył brak zabezpieczenia celu CPU. Po poprawce przeszło siedem testów MFEM, jedenaście konfiguracji hosta i kontrola środowiska SLEPc.
+
+- `c4ec3089cc0b89e3ed4f2509f3aede21b527e484` — Rust, ADR, macierz i API. Własny obraz zależności `sha256:cbcc6f8685524b4280adbc630b74930538412746ba7860d8ed73f8ff9d0e7bdc`, próba `c1be1f562107464b92f08121854ee749`, potwierdzony cel `86-real`. W `69e5b7426b804162b44d91cfa252d9d5` kompilacja zakończyła się z kodem 0, kontroler zatrzymał publikację po zmianie źródeł. Kontrola mountów Compose przeszła, inspekcja potwierdziła dwa odczyty źródeł RO. Powtórzenie przy stabilnych źródłach w `08e5973d91f7402086085fca54698a48` opublikowało pakiet i uruchomiło API. Stan źródeł pakietu `dirty` wyklucza kwalifikację urządzeń.
+- `dd9baefb3106aa028f04cf2f1369d5cc42c4000e` — UI i generowane OpenAPI. Po korekcie klucza wiersza Inspectora oraz odpinania Escape przeszło 665 testów w 24 plikach. Codegen `34b063193bd6966bd99b9c96ee2a5e4e0e0b88897ee1324df91bdc69d127f11c`. Próba `dbec0888d8244c05ababf29eaa2b6f17` przeszła wraz z TypeScript, Vitest, ESLint i React Doctor dla 83 plików. W kontroli narzędzia pozostało 26 ostrzeżeń. Przeszło także 59 testów kontrolera i walidacja zmienionych dokumentów naukowych do tego SHA. Osobna kontrola `check-design-t1` zgłasza istniejącą rozbieżność wysokości przycisków również na bazie.
+
+- `ae0390aa5860d9c63c146cf64c28df7cb50ef7f8` — po błędzie objętości i operacji OCC na rdzeniu (`1d36f1051be04dd29b68f0a2d4f9f6ab`) zszyto cztery płaty i zastosowano łuk elipsy. `woodpile-meshing-contracts` w Compose, 204 testy w 13 zestawach bez pominięć (`f8197fe6704f4b6d96358cff52ab331e`), w tym niezmieniona tolerancja objętości i brak przegród. Siedem map źródłowych przeszło kontrolę.
+
+- `12ed353d44b8ae5ecc79eb09bdc7e52f115e0a03` — osiem grup kwalifikacji pokrywa 30 identyfikatorów dokładnie raz. Zachowano budżet czasu i RSS dla każdej próby. Przeszło 59 testów kontrolera. A/B w Gmsh 4.15.2 (`7739f5a175f04b61944d00daba883dbf`) dało stosunek median 0,3970 w środku i 0,9723–1,0513 poza środkiem.
+
+- `9b599cf1ea26e6ff69e95ebd1e2291c56356bbdd` — publiczne instrukcje Inspectora, obiektu Woodpile, trwałych pól i przykładu Python. Przykład wykonano do IR i serii wciśnięć. Sprawdzono IA, przykłady, granicę publikacji i mapy źródłowe. D9/D8 (`a380dd997c834198abf0844d6d22de30`) dało 3,32 i 8,45 nm w narożniku. Wariant z wyjątkiem obniżył minimum mean ratio w magnesie z 0,01975 do 0,00231. F-gap i F-tangent odrzucono przy nieaktualnej regule. F-gap-mesh powstał z osobnymi prętami (`11fd5fb3925648e88ed88cfecbc93758`).
+
+- `ef257d7dbd1be62968c794da6f6e76cb877025ef` — R1 po korekcie interpolacji B-sklejanej przeszedł (`5fc8db4f448740d68365fed67b51db55`). Wcześniejsza próba `570f402c4e314c73ae7b06f5d63a6b24` odtworzyła niemonotoniczność przy biegunie. Po poprawce 206 testów w 13 zestawach przeszło bez pominięć (`f28c7956752a45bc92016367dfcfe764`), w tym brak zamiany CAD na STL po błędzie. Siedem map źródłowych przeszło kontrolę.
+
+- `a8629ddb6904f24bad372d75e057f6003e87af34` — przypadki 03, 04 i 07. Równoległe sondy w Pythonie i w UI rozróżniają najkrótszy pełny odcinek, brak trafienia i ucięcie. Przeszło 15 testów Pythona, kontrole dokumentacji i pełny zestaw frontend-woodpile (`ac6ee2eabf094a25babc715c6c2e7290`).
+
+- `06d8e223adc41df754b9d05d1544ab955b4d19fc` — po zgrupowaniu źródeł odległości 9 i 8 punktów otrzymało osobne pomiary przy jednym wspólnym polu na generację (`1b8d5caacd184ff3995061aa90606411`). Przeszło 210 prób w 14 zestawach (`617224307ea24d279a1c17329d0420b8`) i 5 dotychczasowych kontroli jakości. Próba C0.5 przy promieniu 20 nm ponownie przekroczyła 4096 MiB (`246e90d175f24e37a5abd489507550ae`).
+
+- `9bf80ed39487583981af5701e10985d28097309d` — włączenie `master` do `47faa98a035740ec92ad99732dfd5ecf2b9fbdca`. Jedyny konflikt dotyczył skrótu DSL. Odtworzono schemat z obu zestawów źródeł i nowych opisów pól. Test porównujący pełną zawartość ze schematem z generatora przeszedł. Poza schematem zestaw dodanych i usuniętych linii odpowiada zmianom z `master`. Kontrola białych znaków względem gałęzi bazowej przeszła.
+
+## Przegląd niezależny
+
+Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
+
+- Geometria i pomiary. Skrajny obrys, rozłączenie wnętrz, porównanie okien pomiarowych, własność po fragmentacji i warunki pełnego pokrycia. Poprawki przeszły testy logiki i testy CAD dla pojedynczej pary. Próba ośmiu warstw pozostaje otwarta.
+- Kontrakt API. Rozmiar i układ współrzędnych regionu, przestarzała generacja, zmiana polityki interfejsu bez budowy. Dodano regresje Pythona i Rust.
+- Interfejs. Przesunięcie i obrót podglądu, przynależność wybranej powierzchni, spójność markerów z listą, oddzielenie intencji od raportu oraz ponowienie po utracie odpowiedzi. Dodano próby w Vitest i Playwright.
+
+## Przypadki użytkownika
+
+| Nr | Próba i wymagana obserwacja |
+| --- | --- |
+| 01 | Warstwy, wyjątek i lokalne nadpisanie. Liczność trafień i osobny pomiar każdego węzła.  D9/D8 potwierdzone z Gmsh. Odrębny cel po nadpisaniu sprawdzono w `test_equal_balls_share_one_distance_field_with_per_hit_coverage`. |
+| 02 | Kilka zbliżeń tej samej pary. Kotwica rozróżnia składowe albo wymaga nowego wyboru.  `test_pair_anchor_uses_connected_clipped_interfaces_and_rejects_lost_selection` i `test_gap_anchor_components_use_shared_faces_not_corner_contact` przeszły. |
+| 03 | Szczelina. Sondy w powietrzu, brak mostka materiałowego.  F-gap-mesh potwierdza rozłączenie. `test_narrow_gap_control_refines_air_between_spheres` wykazał większą liczbę komórek w szczelinie. |
+| 04 | Przekładka. Liczba przekroczeń elementów wzdłuż normalnej.  `test_probe_separates_air_matter_and_outside` potwierdza długości i liczbę przecięć. Spójność markerów kontroluje `test_missing_extra_and_duplicate_physical_air_are_diagnosed_together`. Liczba Tet4 nie daje gwarancji liczby warstw. |
+| 05 | Cienka warstwa. Niezależna kontrola przekroju i płaszczyzny lub jawna odmowa metody.  `test_fields_cannot_vanish_in_swept_or_be_clamped_by_global_floor` sprawdza jawną odmowę. Narzędzia przekrojów wymagają Tet4. |
+| 06 | Łuk i koniec. Odchyłka od obrysu analitycznego.  `test_capsule_volume_includes_both_caps` i `test_occ_inner_meridians_are_monotone_up_to_both_poles` przeszły. Na zakończeniach R1 wykonano 12 sond. |
+| 07 | Karb. Dwie ściany tego samego właściciela.  `test_minimum_chord_excludes_clipped_hits_and_never_promotes_a_miss` oraz Vitest w `localMeshSection.test.ts` przeszły. Minimum dotyczy skończonego zbioru sond. |
+| 08 | Krawędź i naroże. Pas i kula o różnych rozmiarach.  `test_spatial_queries_obey_frame_owner_and_missing_hits` sprawdza pomiary stref. Dla łamanej stosuje się odcinki. Brak kwalifikacji osobliwego maksimum pola. |
+| 09 | Airbox. Zmiana lokalna i pomiar w dalekim powietrzu.  `test_curvature_control_refines_air_next_to_spheres` oraz `test_owner_transition_uses_body_background_even_with_coarser_air` przeszły. Wpływ rozmiaru domeny na fizykę bada się osobno. |
+| 10 | Wir lub ściana. Statyczna reguła na podstawie pola, bez transferu podczas ewolucji.  `test_angle_proposal_uses_one_part_and_refuses_unmatched_undefined_or_uniform_fields` potwierdza statyczną sugestię. |
+| 11 | Para materiałów. Powierzchnia wspólna i wykluczenia.  `test_material_pairs_install_only_actual_shared_surfaces_for_the_physical_pair` i `test_material_pair_expansion_is_explicit_atomic_and_excludes_only_selected_grains` przeszły. |
+| 12 | Periodyczność. Sprawdzenie obu stron albo udokumentowana odmowa.  `test_explicit_periodic_corner_repeats_zone_and_transition_as_distinct_hits` oraz `test_automatic_scene_keeps_explicit_mesh_pairs_and_rejects_physical_pbc` przeszły. |
+| 13 | STL. Jednostki, zamknięcie, skala, diagnostyka i ręczna strefa.  `test_imported_preflight_and_manual_zone_reach_shared_build_report` potwierdza połączenie importu z ręcznym polem. R0 ma osobną lukę w danych. |
+| 14 | Defekty. Grupa sąsiednich tetów, lokalizacja i ponowne pomiary.  `test_quality_uses_signed_volume_and_face_connected_groups` potwierdza klasyfikację. P0–1 obejmuje rzeczywiste ponowne zagęszczenie. |
+| 15 | Seria wciśnięć. Stałe identyfikatory oraz utrata zgodności przy zmianie typu styku.  `test_penetration_series_keeps_initial_binding_and_blocks_topology_changes` oraz przypadki F ze zmianą stanu przeszły. Porównanie różnych dodatnich wciśnięć pozostaje osobną próbą. |
+
+## Próby i kryteria zadeklarowane przed pomiarem
+
+Parametry kuponu w nm wynoszą 300 × 60 × 20, rozstaw 90, wciśnięcie 2. Kontrola środka dotyczy części wspólnej operandów w płaszczyźnie połowy odległości osi. Dla 2 nm oczekujemy 684 nm². Przekrój sumy nie jest tym polem.
+Przyjmujemy robocze progi dla tego testu regresji. Błąd arytmetyczny pola analitycznego do 10⁻⁹ względnie, odchyłka obrysu siatki do jednego lokalnego h, zero odwróconych tetów i zerowa liczba niezamierzonych przegród. Dla B spadek mediany długości krawędzi w rdzeniu o co najmniej 20% względem A i zmiana mediany poza zasięgiem do 15%. Zapewnia to margines wobec żądanego zmniejszenia h o 60% i toleruje zmianę triangulacji. Brak próbek oznacza brak pomiaru. Dla C względna różnica energii wymiany i momentu pomiędzy dwoma najdrobniejszymi poziomami do 2% przy identycznych warunkach i normalizacji momentu do nasycenia. Próg służy wykrywaniu zmian na poziomie kilku procent, bez kwalifikacji dokładności eksperymentalnej. Raportować też wartości surowe. Budżet jednej próby do 10 min i 4 GiB lub niższy limit grupy, aby równoległa praca pozostała możliwa. Przekroczenie budżetu oznaczyć osobno.
+
+| Próba | Oczekiwany dowód lub luka |
+| --- | --- |
+| A | Tło 5 nm. Dziewięć lokalnych pomiarów, jakość, DOF, czas i pamięć.  Pomiar wykonany. Dziewięć okien, 20 478 węzłów. |
+| B | Jeden środek 2 nm. Porównanie z pozostałymi ośmioma.  Kryterium lokalności spełnione, stosunek median 0,3970. |
+| C | Ten sam zasięg, 1 i 0,5 nm. Obrys, jakość i zbieżność fizyczna.  C1 zmierzony. C0.5 przy promieniu 20 nm dwukrotnie przekroczył budżet pamięci. Zbieżność solvera pozostaje otwarta. |
+| D | 9 i 8 aktywnych węzłów. Ponadto 16 × 16 i więcej niż 32 grupy.  D9 i D8 zmierzone. Pokrycie 32 896 par przy 257 grupach sprawdzone w teście konstrukcji pola. Wielkie siatki wymagają osobnego pomiaru. |
+| E | Globalne 2 nm. Koszt i wynik w porównaniu z B.  Zmierzono siatkę, 185 339 węzłów. Porównanie obserwabli pozostaje otwarte. |
+| F | Wciśnięcia 0,5 / 1 / 4 nm, styczność i szczelina. Powtórzyć A–C.  Odmowa zmiany stanu i próba 2 nm szczeliny potwierdzone. Dodatnie wciśnięcia wymagają oddzielnych serii. |
+| R0 | [Zenodo](https://zenodo.org/records/18552513) zwróciło 403 dla STL. Ponowienie pobrania 18.12 o 20:51 UTC przez API plików potwierdziło ograniczenie ruchu z tej sieci. Nie potwierdzono sumy danych ani skali. Pozostaje rekonstrukcja parametryczna. |
+| R1 | Odsunięcie Ni 30 nm. Ciągłość, naroże i grubość po normalnej na odcinku prostym.  Pomiar potwierdzony. 18 sond, zakres 29,56–30,40 nm. |
+| R2 | Osiem podwarstw. Tło, węzły, końce oraz oba zakresy. Oddzielić rekonstrukcję od źródła.  Pierwsza próba obu stref przekroczyła 600 s przed grupowaniem pól. Nie uzyskano pomiaru. |
+| R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Skrypty i logika oceny sprawdzone. Wykonanie wymaga zgodnego pakietu natywnego. |
