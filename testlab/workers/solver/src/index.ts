@@ -1415,6 +1415,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           targetCommit: assignment.requested_commit_sha ?? null,
           nodeId: assignment.requested_node_id ?? null,
           stageKey: "execution",
+          timeoutS: assignment.timeout_s,
         });
         const ok = res.exitCode === 0;
         const label = `${res.checkoutId}@${res.commitSha.slice(0, 8)}`;

@@ -2346,9 +2346,6 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     if (!static_field_probe && !context_refresh_observables(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
-    if (!context_build_workspace_dependency_identity_v1(*ctx, *plan)) {
-        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
-    }
 
     // Query device info
     context_query_device_info(*ctx);
@@ -2380,7 +2377,15 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 fullmag_fdm_backend *fullmag_fdm_backend_create(
     const fullmag_fdm_plan_desc *plan)
 {
-    return fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{}, true);
+    auto *handle = fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{}, true);
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx && ctx->last_error.empty()) {
+        // A failed identity build leaves the diagnostic on the returned handle.
+        context_build_workspace_dependency_identity_v1(*ctx, *plan);
+    }
+#endif
+    return handle;
 }
 
 static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
@@ -2476,9 +2481,7 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
         }
         fullmag_fdm_commit_operator_residency(*ctx);
     }
-    // The legacy constructor cannot see the v2 rotated-DMI extension.  Rebuild
-    // the dependency identity after importing it so checkpoint/workspace
-    // compatibility is keyed by the complete material interaction state.
+    // Hash only the final state, including the v2 material extensions.
     if (!context_build_workspace_dependency_identity_v1(*ctx, plan->base)) {
         return FULLMAG_FDM_OK;
     }
@@ -5949,9 +5952,16 @@ int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
     const GpuStepTransportAccess step_access(*ctx);
     if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (ctx->has_multilayer_plan_v2) {
-        ctx->last_error =
-            "hysteresis stage reconfigure is unsupported for multilayer v2 handles";
-        return FULLMAG_FDM_ERR_INVALID;
+        if (ctx->mtj_circuit != nullptr) {
+            ctx->last_error =
+                "hysteresis stage reconfigure is unsupported while an MTJ circuit is attached";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (config->has_time_policy != 0 && config->time_policy.adaptive_enabled != 0) {
+            ctx->last_error =
+                "hysteresis stage reconfigure rejects adaptive timestepping on multilayer v2 handles";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
     }
     if (ctx->gpu_transport_rhs.active) {
         ctx->last_error =
@@ -6110,6 +6120,144 @@ int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
 #else
     (void)handle;
     (void)config;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_uniform_damping_v1(
+    fullmag_fdm_backend *handle,
+    double alpha)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot update uniform damping";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!std::isfinite(alpha) || alpha <= 0.0) {
+        ctx->last_error = "uniform damping alpha must be finite and positive";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "uniform damping update is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "set_uniform_damping")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->has_multilayer_plan_v2) {
+        if (ctx->mtj_circuit != nullptr) {
+            ctx->last_error =
+                "uniform damping update is unsupported while an MTJ circuit is attached";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        for (const auto &layer : ctx->multilayer_layers) {
+            if (layer.alpha_field != nullptr) {
+                ctx->last_error =
+                    "uniform damping update is unsupported when a multilayer layer owns alpha_field";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+        bool changed = false;
+        for (auto &layer : ctx->multilayer_layers) {
+            if (layer.material.damping != alpha) {
+                layer.material.damping = alpha;
+                changed = true;
+            }
+        }
+        if (changed) {
+            context_reset_integrator_history(*ctx);
+            context_invalidate_observables(*ctx);
+        }
+        ctx->last_error.clear();
+        return FULLMAG_FDM_OK;
+    }
+    if (ctx->alpha_field != nullptr) {
+        ctx->last_error =
+            "uniform damping update is unsupported when single-grid alpha_field is present";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->alpha != alpha) {
+        ctx->alpha = alpha;
+        context_reset_integrator_history(*ctx);
+        context_invalidate_observables(*ctx);
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)alpha;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+    fullmag_fdm_backend *handle,
+    const double *alphas,
+    uint32_t layer_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !alphas) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2) {
+        ctx->last_error =
+            "multilayer layer damping update requires a multilayer v2 handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->mtj_circuit != nullptr) {
+        ctx->last_error =
+            "multilayer layer damping update is unsupported while an MTJ circuit is attached";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (layer_count != static_cast<uint32_t>(ctx->multilayer_layers.size())) {
+        ctx->last_error = "multilayer layer damping count mismatch";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "multilayer layer damping update is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "set_multilayer_layer_damping")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    for (uint32_t i = 0; i < layer_count; ++i) {
+        if (!std::isfinite(alphas[i]) || alphas[i] <= 0.0) {
+            ctx->last_error =
+                "multilayer layer damping alphas must be finite and positive";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (ctx->multilayer_layers[i].alpha_field != nullptr) {
+            ctx->last_error =
+                "multilayer layer damping update is unsupported when layer owns alpha_field";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+    bool changed = false;
+    for (uint32_t i = 0; i < layer_count; ++i) {
+        if (ctx->multilayer_layers[i].material.damping != alphas[i]) {
+            ctx->multilayer_layers[i].material.damping = alphas[i];
+            changed = true;
+        }
+    }
+    if (changed) {
+        context_reset_integrator_history(*ctx);
+        context_invalidate_observables(*ctx);
+    }
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)alphas;
+    (void)layer_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }

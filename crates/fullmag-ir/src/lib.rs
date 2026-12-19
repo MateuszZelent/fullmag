@@ -1765,13 +1765,9 @@ impl ProblemIR {
                             "fem.gpu_bb_preconditioner requires explicit FEM backend".to_string(),
                         );
                     }
-                    if !matches!(
-                        &self.study,
-                        StudyIR::Relaxation {
-                            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
-                            ..
-                        }
-                    ) && !bb_pipeline::is_gpu_bb_pipeline_carrier(self) {
+                    if !self.study.uses_projected_gradient_bb()
+                        && !bb_pipeline::is_gpu_bb_pipeline_carrier(self)
+                    {
                         errors.push(
                             "fem.gpu_bb_preconditioner requires projected_gradient_bb relaxation"
                                 .to_string(),
@@ -5158,10 +5154,27 @@ match &study {
         minor_loops,
         dc_bias_current,
         circuit_id,
+        bias_field_mT,
+        dynamics,
         ..
     } => {
+        if let Some(dynamics) = dynamics {
+            if dynamics.is_llb() {
+                errors.push(
+                    "study.stages[].hysteresis does not support LLB dynamics; use LLG dynamics"
+                        .to_string(),
+                );
+            } else {
+                validate_study_dynamics(dynamics, &mut errors);
+            }
+        }
         if !dc_bias_current.is_finite() {
             errors.push("study.stages[].hysteresis.dc_bias_current must be finite".to_string());
+        }
+        if bias_field_mT.as_ref().is_some_and(|bias| !vector_is_finite(bias)) {
+            errors.push(
+                "study.stages[].hysteresis.bias_field_mT must contain finite values".to_string(),
+            );
         }
         if circuit_id
             .as_deref()

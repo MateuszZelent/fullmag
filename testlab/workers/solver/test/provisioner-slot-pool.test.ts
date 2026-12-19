@@ -12,10 +12,14 @@ import { createPortalServer, dispatchFastRpcToProvisioner } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
 import {
+  confirmSolverResult,
+  createPortalClient,
   createProvisionerDispatcher,
+  resolveSlotIdleTtlMs,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
+  DEFAULT_IDLE_TTL_MS,
   SlotPoolManager,
   defaultDiskProbe,
   defaultExecCommand,
@@ -1629,8 +1633,132 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       const mismatched = await pool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-rel-3" });
       assert.equal(mismatched.state, "empty");
       assert.equal(releaseProbes, 1);
+
+      // Verify transient git status timeout (exitCode 124 -> cleanGit=false, dirtyGit=false) retries in default readiness probe
+      // and retains the healthy warm_idle slot instead of evicting on probe 1.
+      let gitStatusCalls = 0;
+      const poolGitTimeout = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        releaseProbeRetries: 3,
+        releaseProbeRetryDelayMs: 0,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          if (bin === "git" && args.includes("status")) {
+            gitStatusCalls += 1;
+            if (gitStatusCalls === 2) {
+              // Simulate transient timeout during first releaseSlot probe (call 1 was acquireSlot)
+              return { exitCode: 124, stdout: "", stderr: "timed out" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (bin === "git" && args.includes("rev-parse")) {
+            return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+          }
+          if (bin === "docker" && args[0] === "exec") {
+            if (args.some((a) => a.includes("openapi.json"))) {
+              return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+            }
+            return { exitCode: 0, stdout: "307\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        },
+      });
+      await poolGitTimeout.acquireSlot({ attemptId: "att-git-to", commitSha: sha, needsUi: true });
+      const recovered = await poolGitTimeout.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-git-to" });
+      assert.equal(recovered.state, "warm_idle");
+      assert.equal(recovered.frontend_ready, true);
+      assert.ok(gitStatusCalls >= 3, `Expected retry after transient git status timeout, got ${gitStatusCalls} calls`);
+
+      // Verify genuinely dirty git status (exitCode 0 + modified file output) via default readiness probe
+      // evicts immediately on probe 1 without retrying.
+      let dirtyGitStatusCalls = 0;
+      const poolGitDirty = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        releaseProbeRetries: 3,
+        releaseProbeRetryDelayMs: 0,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+        execCommand: async (bin: string, args: string[]) => {
+          if (bin === "git" && args.includes("status")) {
+            dirtyGitStatusCalls += 1;
+            if (dirtyGitStatusCalls >= 2) {
+              return { exitCode: 0, stdout: " M crates/fullmag-fem/src/lib.rs\n", stderr: "" };
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (bin === "git" && args.includes("rev-parse")) {
+            return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+          }
+          if (bin === "docker" && args[0] === "exec") {
+            if (args.some((a) => a.includes("openapi.json"))) {
+              return { exitCode: 0, stdout: `${sha}\n`, stderr: "" };
+            }
+            return { exitCode: 0, stdout: "307\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        },
+      });
+      await poolGitDirty.acquireSlot({ attemptId: "att-git-dirty", commitSha: sha, needsUi: true });
+      const evictedDirty = await poolGitDirty.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-git-dirty" });
+      assert.equal(evictedDirty.state, "empty");
+      assert.equal(dirtyGitStatusCalls, 2, "Expected immediate eviction on probe 1 without extra git status retries");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("createPortalClient respects caller AbortSignal without cutting it short, and confirmSolverResult retries TimeoutError", async () => {
+    let fetchCalls = 0;
+    const portalRequest = createPortalClient({
+      portalUrl: "http://hub.invalid",
+      token: "tok",
+      defaultTimeoutMs: 40,
+      fetchImpl: async (_url: string, init?: RequestInit) => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          // Wait longer than defaultTimeoutMs (40ms): caller's 60s signal must NOT be aborted by defaultTimeoutMs!
+          await new Promise((r) => setTimeout(r, 80));
+          assert.equal(init?.signal?.aborted, false, "defaultTimeoutMs must not override caller-supplied signal");
+          throw new DOMException("transient timeout", "TimeoutError");
+        }
+        return new Response(
+          JSON.stringify({ ok: true, job: { job_id: "job-confirm-1", status: "completed" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    await confirmSolverResult(portalRequest, "job-confirm-1", { status: "ready" });
+    assert.equal(fetchCalls, 2);
+
+    // Without a caller signal, defaultTimeoutMs (40ms) DOES abort hung requests.
+    const hungClient = createPortalClient({
+      portalUrl: "http://hub.invalid",
+      token: "tok",
+      defaultTimeoutMs: 40,
+      fetchImpl: async (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        }),
+    });
+    await assert.rejects(
+      () => hungClient("/api/provisioner/slots/sync", {}),
+      (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+    );
+  });
+
+  it("defaults warm slot idle TTL to 8 hours and parses bounded env overrides cleanly", () => {
+    assert.equal(DEFAULT_IDLE_TTL_MS, 8 * 60 * 60 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({}), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "14400" }), 14_400_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "10" }), 60_000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "9999999" }), 7 * 24 * 3600 * 1000);
+    assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "not-a-number" }), undefined);
+    assert.equal(resolveSlotIdleTtlMs({ idleTtlMs: 90_000, envIdleTtlS: "3600" }), 90_000);
   });
 });

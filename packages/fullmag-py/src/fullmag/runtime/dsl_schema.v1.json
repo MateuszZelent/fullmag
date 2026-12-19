@@ -918,7 +918,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -1859,46 +1859,57 @@
           "annotation": "str",
           "control": "text",
           "kind": "keyword_only",
-          "meaning": "Id parameter for GeometryMeshHandle.local_rule (str).",
+          "meaning": "Immutable rule identity.",
           "name": "id",
-          "required": true
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.id",
+          "required": true,
+          "validation": "Nonempty and unique on the owner."
         },
         {
           "annotation": "str",
           "control": "text",
           "kind": "keyword_only",
-          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "meaning": "Editable label.",
           "name": "name",
-          "required": true
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.name",
+          "required": true,
+          "validation": "Nonempty."
         },
         {
           "annotation": "Mapping[str, object]",
           "control": "expression",
           "kind": "keyword_only",
-          "meaning": "Target entity, object, or eigenmode selection target.",
+          "meaning": "Object, region, shape, pair or crossing.",
           "name": "target",
-          "required": true
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.target",
+          "required": true,
+          "unit": "SI",
+          "validation": "Selector must resolve unambiguously."
         },
         {
           "alias_of": "maximum_element_size",
           "annotation": "float",
           "control": "quantity",
           "kind": "keyword_only",
-          "meaning": "Maximum finite-element mesh edge length in meters.",
+          "meaning": "Maximum target size.",
           "name": "hmax",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.hmax",
           "required": true,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Finite and positive."
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "keyword_only",
-          "meaning": "Transition parameter for GeometryMeshHandle.local_rule (float).",
+          "meaning": "Transition to the background.",
           "name": "transition",
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.transition",
           "required": false,
-          "unit": "1"
+          "unit": "m",
+          "validation": "Finite and nonnegative."
         },
         {
           "annotation": "str",
@@ -1906,9 +1917,11 @@
           "default": "object",
           "default_repr": "'object'",
           "kind": "keyword_only",
-          "meaning": "Frame parameter for GeometryMeshHandle.local_rule (str).",
+          "meaning": "Frame of manual coordinates.",
           "name": "frame",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.frame",
+          "required": false,
+          "validation": "world or object."
         },
         {
           "annotation": "bool",
@@ -1916,9 +1929,11 @@
           "default": true,
           "default_repr": "True",
           "kind": "keyword_only",
-          "meaning": "Enable or disable this feature or stage.",
+          "meaning": "Whether to apply the rule.",
           "name": "enabled",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.enabled",
+          "required": false,
+          "validation": "Boolean."
         },
         {
           "annotation": "Sequence[str]",
@@ -1926,36 +1941,46 @@
           "default": [],
           "default_repr": "()",
           "kind": "keyword_only",
-          "meaning": "Exclude parameter for GeometryMeshHandle.local_rule (Sequence[str]).",
+          "meaning": "Exceptions for this rule.",
           "name": "exclude",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.exclude",
+          "required": false,
+          "validation": "Unique resolved hit IDs."
         },
         {
           "annotation": "Mapping[str, float] | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Overrides parameter for GeometryMeshHandle.local_rule (Mapping[str, float] | None).",
+          "meaning": "Size by hit ID.",
           "name": "overrides",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.overrides",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive finite values on included hits."
         },
         {
           "annotation": "Mapping[str, object] | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "3D reference origin coordinates (x, y, z) in meters.",
+          "meaning": "Evidence for a static quality rule.",
           "name": "origin",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.origin",
+          "required": false,
+          "validation": "Generation, element index and quality metric."
         },
         {
           "annotation": "Mapping[str, object] | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Field origin parameter for GeometryMeshHandle.local_rule (Mapping[str, object] | None).",
+          "meaning": "Evidence for a static angle rule.",
           "name": "field_origin",
-          "required": false
+          "problem_ir": "runtime_metadata.mesh_workflow.per_geometry[].size_fields[].params.field_origin",
+          "required": false,
+          "unit": "SI",
+          "validation": "Generation, revision, part, angle and edge length."
         }
       ],
       "summary": "Attach a version-independent FEM selection to this object (lengths in m).",
@@ -2013,8 +2038,7 @@
           "kind": "keyword_only",
           "meaning": "Transition parameter for GeometryMeshHandle.material_pairs (float).",
           "name": "transition",
-          "required": false,
-          "unit": "1"
+          "required": false
         },
         {
           "annotation": "Sequence[str]",
@@ -9577,7 +9601,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for DispersiveNep (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Sequence[float]",
@@ -13711,7 +13736,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for FloquetStability (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['last', 'all'] | Sequence[int]",
@@ -15704,6 +15730,7 @@
           "name": "saturation",
           "problem_ir": "`saturation`",
           "required": false,
+          "unit": "mT",
           "validation": "Validated `SaturationProbe` thresholds and failure policy"
         },
         {
@@ -15841,6 +15868,29 @@
           "problem_ir": "`circuit_id`",
           "required": false,
           "validation": "Nonempty when set"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Constant bias $\\mu_0 \\mathbf{H}_{\\text{bias}}$ added at every sweep point",
+          "name": "bias_field_mT",
+          "problem_ir": "`bias_field_mT`",
+          "required": false,
+          "unit": "mT",
+          "validation": "Exactly 3 finite values; fixed laboratory-frame vector"
+        },
+        {
+          "annotation": "MagneticDynamics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Inherited solver defaults (timestep, integrator, $\\gamma$) for LLG settle steps",
+          "name": "dynamics",
+          "problem_ir": "`dynamics`",
+          "required": false,
+          "validation": "LLG dynamics only (LLB rejected)"
         }
       ],
       "summary": "Construct a Fullmag Hysteresis model object.",
@@ -19346,12 +19396,13 @@
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Pitch parameter for MeanderAntennaLayout (float | None).",
+          "meaning": "Pitch parameter for MeanderAntennaLayout (m).",
           "name": "pitch",
-          "required": false
+          "required": false,
+          "unit": "m"
         },
         {
           "annotation": "float | None",
@@ -20917,7 +20968,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearAutoOscillator (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -21009,7 +21061,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearDispersion (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "float | None",
@@ -21163,7 +21216,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Dynamics parameter for NonlinearFrequencyResponse (LLG).",
           "name": "dynamics",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "int",
@@ -23281,12 +23335,12 @@
       "params": [
         {
           "annotation": "Vector3",
-          "control": "quantity",
+          "control": "expression",
           "kind": "positional_or_keyword",
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "Vector3",
@@ -31460,7 +31514,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "A float32 lattice of 3-vectors in tesla (mumax3 ``newVectorMask``).",
@@ -31528,7 +31582,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": true,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "Rebuild a mask from its IR payload (used by exported scripts).",
@@ -31769,11 +31823,13 @@
           "default": 2,
           "default_repr": "2",
           "kind": "positional_or_keyword",
-          "meaning": "Layers parameter for Woodpile (int).",
+          "meaning": "Layer count",
           "min": 1,
           "name": "layers",
+          "problem_ir": "geometry.entries[].layers",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive"
         },
         {
           "annotation": "int",
@@ -31781,11 +31837,13 @@
           "default": 3,
           "default_repr": "3",
           "kind": "positional_or_keyword",
-          "meaning": "Rods per layer parameter for Woodpile (int).",
+          "meaning": "Rods in each layer",
           "min": 1,
           "name": "rods_per_layer",
+          "problem_ir": "geometry.entries[].rods_per_layer",
           "required": false,
-          "unit": "1"
+          "unit": "1",
+          "validation": "Positive, up to 2500 rods overall"
         },
         {
           "annotation": "float",
@@ -31794,11 +31852,13 @@
           "default_repr": "3e-07",
           "exclusive_min": true,
           "kind": "positional_or_keyword",
-          "meaning": "Longitudinal length in meters.",
+          "meaning": "Tip-to-tip length",
           "min": 0,
           "name": "length",
+          "problem_ir": "geometry.entries[].length",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Greater than twice the radius"
         },
         {
           "annotation": "float",
@@ -31807,11 +31867,13 @@
           "default_repr": "3e-08",
           "exclusive_min": true,
           "kind": "positional_or_keyword",
-          "meaning": "Circular or spherical radius in meters.",
+          "meaning": "Horizontal radius",
           "min": 0,
           "name": "radius",
+          "problem_ir": "geometry.entries[].radius",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Positive"
         },
         {
           "annotation": "float",
@@ -31820,11 +31882,13 @@
           "default_repr": "1e-08",
           "exclusive_min": true,
           "kind": "positional_or_keyword",
-          "meaning": "Half height parameter for Woodpile (m).",
+          "meaning": "Vertical half-height",
           "min": 0,
           "name": "half_height",
+          "problem_ir": "geometry.entries[].half_height",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Positive"
         },
         {
           "annotation": "float",
@@ -31833,11 +31897,13 @@
           "default_repr": "9e-08",
           "exclusive_min": true,
           "kind": "positional_or_keyword",
-          "meaning": "Pitch parameter for Woodpile (m).",
+          "meaning": "In-plane spacing",
           "min": 0,
           "name": "pitch",
+          "problem_ir": "geometry.entries[].pitch",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Parallel rods must be disjoint"
         },
         {
           "annotation": "float",
@@ -31846,11 +31912,13 @@
           "default_repr": "1.8e-08",
           "exclusive_min": true,
           "kind": "positional_or_keyword",
-          "meaning": "Axis spacing parameter for Woodpile (m).",
+          "meaning": "Vertical spacing",
           "min": 0,
           "name": "axis_spacing",
+          "problem_ir": "geometry.entries[].axis_spacing",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Positive, only adjacent layers can intersect"
         },
         {
           "annotation": "float",
@@ -31858,11 +31926,13 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Shell thickness parameter for Woodpile (m).",
+          "meaning": "Normal offset, zero for solid rods",
           "min": 0,
           "name": "shell_thickness",
+          "problem_ir": "geometry.entries[].shell_thickness",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Below the smallest radius of curvature"
         },
         {
           "annotation": "float",
@@ -31870,10 +31940,12 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Stagger parameter for Woodpile (m).",
+          "meaning": "Lateral shift on layers 2 and 3 of each repeat",
           "name": "stagger",
+          "problem_ir": "geometry.entries[].stagger",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "Crossings must remain on straight spans"
         },
         {
           "annotation": "Literal['union', 'partition', 'separate']",
@@ -31886,9 +31958,11 @@
           "default": "union",
           "default_repr": "'union'",
           "kind": "positional_or_keyword",
-          "meaning": "Operational mode governing behavior or qualification scope.",
+          "meaning": "Topology",
           "name": "mode",
-          "required": false
+          "problem_ir": "geometry.entries[].mode",
+          "required": false,
+          "validation": "union, partition or separate"
         },
         {
           "annotation": "str",
@@ -31896,9 +31970,11 @@
           "default": "woodpile",
           "default_repr": "'woodpile'",
           "kind": "positional_or_keyword",
-          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "meaning": "Geometry label",
           "name": "name",
-          "required": false
+          "problem_ir": "geometry.entries[].name",
+          "required": false,
+          "validation": "Nonempty"
         }
       ],
       "summary": "Finite FEM stack of orthogonal, elliptically rounded rods (lengths in m).",
@@ -41347,7 +41423,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         },
         {
           "annotation": "tuple[float, float, float]",
@@ -42256,11 +42332,12 @@
       "params": [
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "kind": "positional_or_keyword",
-          "meaning": "Pitch parameter for texture.artificial_spin_ice (float).",
+          "meaning": "Pitch parameter for texture.artificial_spin_ice (m).",
           "name": "pitch",
-          "required": true
+          "required": true,
+          "unit": "m"
         },
         {
           "annotation": "Literal['square', 'kagome']",
@@ -48466,7 +48543,7 @@
           "meaning": "3D reference origin coordinates (x, y, z) in meters.",
           "name": "origin",
           "required": false,
-          "unit": "m"
+          "unit": "1"
         }
       ],
       "summary": "An empty array mask (mumax3 ``newVectorMask``), by default on the FDM grid.",
@@ -51326,9 +51403,10 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (SaturationProbe | None).",
+          "meaning": "Saturation parameter for study.stages.add_hysteresis_sweep (mT).",
           "name": "saturation",
-          "required": false
+          "required": false,
+          "unit": "mT"
         },
         {
           "annotation": "str",
@@ -51443,6 +51521,16 @@
           "meaning": "Circuit id parameter for study.stages.add_hysteresis_sweep (str | None).",
           "name": "circuit_id",
           "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Bias field mt parameter for study.stages.add_hysteresis_sweep (mT).",
+          "name": "bias_field_mT",
+          "required": false,
+          "unit": "mT"
         }
       ],
       "summary": "Add a canonical hysteresis sweep stage.",
@@ -54076,7 +54164,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2013",
+      "description": "Enum choices from fullmag/model/problem.py:2030",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -54132,7 +54220,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2207",
+      "description": "Enum choices from fullmag/model/problem.py:2224",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -54162,7 +54250,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:2007",
+      "description": "Enum choices from fullmag/model/problem.py:2024",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -54176,7 +54264,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:2020",
+      "description": "Enum choices from fullmag/model/problem.py:2037",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -54204,7 +54292,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2025",
+      "description": "Enum choices from fullmag/model/problem.py:2042",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -55431,6 +55519,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "1de4451b5738a221f05898fbc2cfa342161f9e9200e279c5950af4a01c29a5b5",
+  "schema_sha256": "3e9de840339d9bfa8a44ca9ffe0fb7faac7f858fd3f0f7fb5e15495a3d126e35",
   "schema_version": "dsl_schema.v1"
 }

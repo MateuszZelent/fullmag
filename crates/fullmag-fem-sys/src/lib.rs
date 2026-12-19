@@ -4147,6 +4147,10 @@ extern "C" {
         handle: *mut fullmag_fem_backend,
         config: *const fullmag_fem_hysteresis_stage_config_v1,
     ) -> i32;
+    pub fn fullmag_fem_backend_set_uniform_damping_v1(
+        handle: *mut fullmag_fem_backend,
+        alpha: f64,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_gpu_bb_preconditioner(
         handle: *mut fullmag_fem_backend,
         policy: u32,

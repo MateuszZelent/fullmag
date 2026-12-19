@@ -57,11 +57,11 @@ const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_de
 const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
 // Standalone agent, no compiled @testlab/contracts dependency on the host.
-const MAX_SCENARIO_TIMEOUT_S = 86_400;
+const MAX_SCENARIO_TIMEOUT_S = 259_200;
 // Match runner-solver's outage tolerance through claim, renewal and handoff.
 const BUILD_JOB_LEASE_S = 30 * 60;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
-const REPO_SUITE_TIMEOUT_MS = 180_000;
+const DEFAULT_REPO_SUITE_TIMEOUT_MS = 30 * 60 * 1000;
 const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
 const POLL_MS = Math.max(
   20,
@@ -606,9 +606,27 @@ async function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID)
   return checkouts;
 }
 
-function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl = globalThis.fetch } = {}) {
+export function createPortalClient({
+  portalUrl = PORTAL_URL,
+  token = TOKEN,
+  fetchImpl = globalThis.fetch,
+  defaultTimeoutMs = 30_000,
+} = {}) {
   const baseUrl = String(portalUrl).replace(/\/+$/, "");
-  return async function portalRequest(route, body, { signal } = {}) {
+  return async function portalRequest(route, body, { signal, timeoutMs } = {}) {
+    const explicitTimeoutMs =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.trunc(timeoutMs)
+        : null;
+    // When caller supplies its own AbortSignal without an explicit timeoutMs (e.g.
+    // confirmSolverResult's 60s AbortSignal.timeout), honor it without imposing a shorter default.
+    const effectiveTimeoutMs = explicitTimeoutMs ?? (signal ? 0 : defaultTimeoutMs);
+    const timeoutSignal =
+      effectiveTimeoutMs > 0 ? AbortSignal.timeout(effectiveTimeoutMs) : null;
+    const combinedSignal =
+      signal && timeoutSignal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal ?? undefined);
     const res = await fetchImpl(`${baseUrl}${route}`, {
       method: "POST",
       headers: {
@@ -617,7 +635,7 @@ function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl =
         Accept: "application/json",
       },
       body: JSON.stringify(body ?? {}),
-      ...(signal ? { signal } : {}),
+      ...(combinedSignal ? { signal: combinedSignal } : {}),
     });
     if (res.status === 204) return { status: 204, data: null };
     const text = await res.text();
@@ -1567,7 +1585,11 @@ export async function confirmSolverResult(portalRequest, jobId, body) {
     } catch (error) {
       if (error instanceof SyntaxError && Number.isInteger(error.status)) {
         response = { status: error.status };
-      } else if (signal.aborted || (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))) {
+      } else if (
+        signal.aborted ||
+        (error && typeof error === "object" && error.name === "TimeoutError") ||
+        (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))
+      ) {
         reason = "brak odpowiedzi";
       } else {
         reason = "nieprawidłowa odpowiedź";
@@ -1864,6 +1886,11 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         image,
         ...cmd,
       ];
+      const rawSuiteTimeoutS = Number(job.repo_suite_timeout_s ?? payload.repo_suite_timeout_s);
+      const repoSuiteTimeoutMs =
+        Number.isFinite(rawSuiteTimeoutS) && rawSuiteTimeoutS > 0
+          ? Math.min(MAX_SCENARIO_TIMEOUT_S, Math.max(1, Math.round(rawSuiteTimeoutS))) * 1000
+          : DEFAULT_REPO_SUITE_TIMEOUT_MS;
       let combinedOutput = "";
       let timedOut = false;
       let exitCode = 1;
@@ -1873,7 +1900,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           const killTimer = setTimeout(() => {
             timedOut = true;
             pushLog(
-              `[REPO-SUITE] Przekroczono limit czasu ${Math.round(REPO_SUITE_TIMEOUT_MS / 1000)}s — zatrzymywanie kontenera ${containerLabel}.`,
+              `[REPO-SUITE] Przekroczono limit czasu ${Math.round(repoSuiteTimeoutMs / 1000)}s — zatrzymywanie kontenera ${containerLabel}.`,
               "stderr",
               "execution",
             );
@@ -1882,7 +1909,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
             } catch {
               child.kill("SIGKILL");
             }
-          }, REPO_SUITE_TIMEOUT_MS);
+          }, repoSuiteTimeoutMs);
           killTimer.unref?.();
           const pump = (text, stream) => {
             if (combinedOutput.length < REPO_SUITE_MAX_OUTPUT_CHARS) {
@@ -1929,7 +1956,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         duration_ms: durationMs,
         cases,
       };
-      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      await confirmSolverResult(ctx.portalRequest, job.job_id, {
         claimed_by: claimedBy,
         status: "ready",
         result,
@@ -2325,13 +2352,23 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const syncSlotsToHub = (slots) =>
     withSlotSyncLock(async () => {
       if (!Array.isArray(slots) || slots.length === 0) return;
-      await portalRequest("/api/provisioner/slots/sync", {
-        node_id: nodeId,
-        slots,
-      }).catch(() => {});
+      await portalRequest(
+        "/api/provisioner/slots/sync",
+        {
+          node_id: nodeId,
+          slots,
+        },
+        { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
+      ).catch(() => {});
     });
 
   const configuredMaxSlots = Number(config.maxSlots ?? process.env.FULLMAG_PROVISIONER_MAX_SLOTS ?? 2);
+  const configuredIdleTtlMs = resolveSlotIdleTtlMs({
+    idleTtlMs: config.idleTtlMs,
+    envIdleTtlS:
+      process.env.FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S?.trim() ||
+      process.env.FULLMAGVALID_SLOT_IDLE_TTL_S?.trim(),
+  });
   const slotPool =
     config.slotPool ??
     new SlotPoolManager({
@@ -2339,6 +2376,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       projectRoot,
       nodeId,
       maxSlots: Number.isFinite(configuredMaxSlots) ? configuredMaxSlots : 2,
+      ...(configuredIdleTtlMs !== undefined ? { idleTtlMs: configuredIdleTtlMs } : {}),
       execCommand: execCmd,
       gitLock: withGitLock,
     });
@@ -2446,6 +2484,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
 
       try {
         const claimStartedAt = Date.now();
+        const claimTimeoutMs = Math.max(30_000, (Number(loopWaitMs) || 0) + 15_000);
         const claimed = await portalRequest(
           "/api/provisioner/claim",
           {
@@ -2455,7 +2494,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
             wait_ms: loopWaitMs,
             lease_ttl_s: leaseTtlS,
           },
-          { signal },
+          { ...(signal ? { signal } : {}), timeoutMs: claimTimeoutMs },
         );
 
         if (signal?.aborted) break;
@@ -2596,6 +2635,19 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   } catch {
     // Non-fatal offline git fallback
   }
+}
+
+export function resolveSlotIdleTtlMs({ idleTtlMs, envIdleTtlS } = {}) {
+  if (typeof idleTtlMs === "number" && Number.isFinite(idleTtlMs) && idleTtlMs >= 1) {
+    return Math.trunc(idleTtlMs);
+  }
+  if (envIdleTtlS !== undefined && envIdleTtlS !== null && String(envIdleTtlS).trim() !== "") {
+    const parsedS = Number(envIdleTtlS);
+    if (Number.isFinite(parsedS) && parsedS > 0) {
+      return Math.min(7 * 24 * 3600, Math.max(60, Math.trunc(parsedS))) * 1000;
+    }
+  }
+  return undefined;
 }
 
 export function resolveDefaultMaxSlots({ envMaxSlots, gpuCount = 0, hasUiRunner = false } = {}) {

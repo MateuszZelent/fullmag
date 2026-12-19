@@ -577,4 +577,36 @@ describe("validateScenarioDraftInput", () => {
       assert.ok(result.errors.some((error) => error.code === code));
     }
   });
+
+  it("accepts multi-day scenario timeout_s up to 72 hours (259200 s) and rejects above limit", () => {
+    const base = {
+      scenario_id: "long-fem-sweep-72h",
+      title: "Multi-day FEM convergence sweep",
+      goal: "Verify multi-day solver timeout budget up to 72 hours.",
+      mode: "solver_headless" as const,
+      steps: [{ step_id: "s1", action: "Run multi-hour FEM sweep." }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" as const },
+        {
+          assertion_id: "a2",
+          step_id: "s1",
+          kind: "numeric.close" as const,
+          actual: { artifact: "observables.json", field: "mx_final" },
+          reference: { field: "mx_final", source: "analytical-ref" },
+          expected_value: 1.0,
+          unit: "1",
+          atol: 1e-4,
+          rtol: 1e-4,
+        },
+      ],
+    };
+
+    const ok72h = validateScenarioDraftInput({ ...base, timeout_s: 259_200 });
+    assert.equal(ok72h.ok, true, JSON.stringify(ok72h.errors));
+    assert.equal(ok72h.manifest?.timeout_s, 259_200);
+
+    const overLimit = validateScenarioDraftInput({ ...base, timeout_s: 259_201 });
+    assert.equal(overLimit.ok, false);
+    assert.ok(overLimit.errors.some((e) => e.code === "INVALID_TIMEOUT"));
+  });
 });

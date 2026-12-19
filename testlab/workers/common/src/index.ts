@@ -250,6 +250,7 @@ export class WorkerProtocolClient {
       needs_frontend?: boolean;
       mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite" | "exec_solver";
       repo_suite_key?: string | null;
+      timeout_s?: number;
       exec_payload?: {
         script_rel_path: string;
         files: ReadonlyArray<{ path: string; content_base64: string }>;

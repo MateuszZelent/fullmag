@@ -25,6 +25,7 @@ pub struct LiveFieldCadence {
     min_interval: Duration,
     last_admitted_at: Option<Instant>,
     deferred_step: Option<u64>,
+    suppress_full_catalog: bool,
 }
 
 impl LiveFieldCadence {
@@ -35,7 +36,17 @@ impl LiveFieldCadence {
             min_interval,
             last_admitted_at: None,
             deferred_step: None,
+            suppress_full_catalog: false,
         }
+    }
+
+    /// Suppress full-catalog derived-field capture (`eden_*`, `H_*`, etc.) while
+    /// preserving live magnetization cadence. Used by nested hysteresis settle
+    /// steps whose local step counters do not correspond to the outer stage
+    /// observation timeline.
+    pub(crate) fn without_full_catalog(mut self) -> Self {
+        self.suppress_full_catalog = true;
+        self
     }
 
     /// Historical step-only cadence.
@@ -61,7 +72,7 @@ impl LiveFieldCadence {
     /// for the whole run whenever the worker chose a coarser stride. The
     /// worker still drops any single field that exceeds its byte budget.
     pub(crate) fn publishes_full_catalog(&self) -> bool {
-        self.every_n != u64::MAX
+        !self.suppress_full_catalog && self.every_n != u64::MAX
     }
 
     /// Step gate only. Used for decisions that must not depend on wall time,
@@ -180,5 +191,12 @@ mod tests {
         assert!(!cadence.multilayer_field_due(1));
         assert!(!cadence.multilayer_field_due(2));
         assert_eq!(cadence.take_deferred_step(), None);
+    }
+
+    #[test]
+    fn without_full_catalog_disables_catalog_while_preserving_magnetization_cadence() {
+        let mut cadence = LiveFieldCadence::every_n_steps(1).without_full_catalog();
+        assert!(!cadence.publishes_full_catalog());
+        assert!(cadence.heavy_payload_due(1));
     }
 }

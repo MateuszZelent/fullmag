@@ -4015,6 +4015,17 @@ mod cuda_wait_mode_provenance_tests {
     }
 }
 
+/// Cumulative counts for eligible solves that share a single CUDA session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistentCudaFdmSessionStats {
+    pub create_count: usize,
+    pub reuse_count: usize,
+    pub magnetization_upload_count: usize,
+    pub magnetization_upload_skipped_count: usize,
+    pub create_wall_time_ns: u64,
+    pub reuse_wall_time_ns: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmGpuExecutionReceipt {
     pub requested: String,
@@ -4040,6 +4051,8 @@ pub struct FdmGpuExecutionReceipt {
     pub local_pipeline: Option<FdmGpuLocalPipelineTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_workspace: Option<FdmGpuWorkspaceTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_session: Option<PersistentCudaFdmSessionStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision_policy: Option<FdmGpuPrecisionPolicyReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4227,6 +4240,7 @@ impl FdmGpuExecutionReceipt {
             adaptive_numerics: None,
             local_pipeline: None,
             gpu_workspace: None,
+            persistent_session: None,
             precision_policy: None,
             cuda_wait_mode: None,
             validation_state: "unvalidated".to_string(),
@@ -4428,6 +4442,14 @@ mod fdm_gpu_execution_receipt_contract_tests {
                 max_attempt_spin_rotation_radians: 0.5,
             }),
             local_pipeline: None,
+            persistent_session: Some(PersistentCudaFdmSessionStats {
+                create_count: 1,
+                reuse_count: 2,
+                magnetization_upload_count: 1,
+                magnetization_upload_skipped_count: 2,
+                create_wall_time_ns: 5300,
+                reuse_wall_time_ns: 400,
+            }),
             gpu_workspace: Some(FdmGpuWorkspaceTelemetry {
                 accounting_valid: true,
                 setup_complete: true,
@@ -4480,6 +4502,17 @@ mod fdm_gpu_execution_receipt_contract_tests {
 
         let value = serde_json::to_value(provenance).expect("serialize provenance");
         let receipt = &value["fdm_gpu_execution_receipt"];
+        let session = &receipt["persistent_session"];
+        assert_eq!(session["create_count"], 1);
+        assert_eq!(session["reuse_count"], 2);
+        assert_eq!(session["magnetization_upload_count"], 1);
+        assert_eq!(session["magnetization_upload_skipped_count"], 2);
+        assert_eq!(session["create_wall_time_ns"], 5300);
+        assert_eq!(session["reuse_wall_time_ns"], 400);
+        let mut legacy = receipt.clone();
+        legacy.as_object_mut().unwrap().remove("persistent_session");
+        let decoded: FdmGpuExecutionReceipt = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.persistent_session.is_none());
         assert_eq!(receipt["requested"], "gpu");
         assert_eq!(receipt["resolved"], "device_resident");
         assert_eq!(receipt["executed"], "cuda_fdm");

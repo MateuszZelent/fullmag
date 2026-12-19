@@ -2608,6 +2608,12 @@ pub enum StudyIR {
         dc_bias_current: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circuit_id: Option<String>,
+        /// Constant mu0*H_bias in mT added to every point:
+        /// H_i = H_bias + h_i u_H (docs/physics/0930-hysteresis-sweep-semantics.md).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias_field_mT: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamics: Option<DynamicsIR>,
         sampling: SamplingIR,
     },
     IvSweep {
@@ -2896,6 +2902,37 @@ impl StudyIR {
             .expect("this study does not define LLG dynamics")
     }
 
+    /// Return true when this study executes a `projected_gradient_bb` energy
+    /// minimization step (either directly as `Relaxation` or inside a
+    /// `Hysteresis` settle pipeline).
+    pub fn uses_projected_gradient_bb(&self) -> bool {
+        match self {
+            Self::Relaxation {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                ..
+            } => true,
+            Self::Hysteresis {
+                settle_pipeline: Some(pipeline),
+                ..
+            } => {
+                let step_is_pgbb = |step: &SettleStepIR| match step {
+                    SettleStepIR::Minimize { method, .. }
+                    | SettleStepIR::Relax { method, .. }
+                    | SettleStepIR::DynamicsSettle { method, .. } => {
+                        method == "projected_gradient_bb"
+                    }
+                };
+                match pipeline {
+                    SettlePipelineIR::Sequence { steps } => steps.iter().any(step_is_pgbb),
+                    SettlePipelineIR::Tree { default, branches } => {
+                        step_is_pgbb(default) || branches.iter().any(|b| step_is_pgbb(&b.run))
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn optional_dynamics(&self) -> Option<&DynamicsIR> {
         match self {
             StudyIR::AntennaFieldSolve { .. } => None,
@@ -2906,8 +2943,10 @@ impl StudyIR {
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
-            StudyIR::Hysteresis { .. }
-            | StudyIR::IvSweep { .. }
+            StudyIR::Hysteresis { dynamics, .. } => {
+                Some(dynamics.as_ref().unwrap_or_else(|| get_default_dynamics()))
+            }
+            StudyIR::IvSweep { .. }
             | StudyIR::BiasCurrentSweep { .. }
             | StudyIR::RfFrequencySweep { .. } => Some(get_default_dynamics()),
             StudyIR::FieldOnly { .. } => None,

@@ -3832,22 +3832,43 @@ export class TestLabStore {
     return rows.map((row) => this.mapAttemptArtifact(row));
   }
 
-  readAttemptArtifactFile(
+  resolveAttemptArtifactFilePath(
     attemptId: string,
     relativePath: string,
-  ): { record: AttemptArtifactRecord; content: Buffer } | null {
+  ): { record: AttemptArtifactRecord; fullPath: string; sizeBytes: number } | null {
     const safeRel = sanitizeRelativePath(relativePath, "relative_path");
     const row = this.db
       .prepare("SELECT * FROM attempt_artifacts WHERE attempt_id = ? AND relative_path = ?")
       .get(attemptId, safeRel) as Record<string, unknown> | undefined;
     if (!row) return null;
     const record = this.mapAttemptArtifact(row);
-    const attemptDir = path.resolve(this.artifactsDir, "attempts", attemptId);
-    const fullPath = path.resolve(attemptDir, record.relative_path);
-    if (!fullPath.startsWith(`${attemptDir}${path.sep}`) || !existsSync(fullPath)) {
+    const attemptsRoot = path.resolve(this.artifactsDir, "attempts");
+    const attemptDir = path.resolve(attemptsRoot, attemptId);
+    if (!attemptDir.startsWith(`${attemptsRoot}${path.sep}`)) {
       return null;
     }
-    return { record, content: readFileSync(fullPath) };
+    const fullPath = path.resolve(attemptDir, record.relative_path);
+    if (!fullPath.startsWith(`${attemptDir}${path.sep}`)) {
+      return null;
+    }
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      return { record, fullPath, sizeBytes: st.size };
+    } catch {
+      return null;
+    }
+  }
+
+  readAttemptArtifactFile(
+    attemptId: string,
+    relativePath: string,
+  ): { record: AttemptArtifactRecord; content: Buffer } | null {
+    const resolved = this.resolveAttemptArtifactFilePath(attemptId, relativePath);
+    if (!resolved) return null;
+    return { record: resolved.record, content: readFileSync(resolved.fullPath) };
   }
 
   getAttemptResult(attemptId: string): CertifiedAttemptResult | null {
@@ -10804,9 +10825,9 @@ export class TestLabStore {
         ? input.max_actions
         : 25;
     const timeoutS =
-      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 3600
+      typeof input.timeout_s === "number" && Number.isInteger(input.timeout_s) && input.timeout_s >= 10 && input.timeout_s <= 14_400
         ? input.timeout_s
-        : 600;
+        : 1800;
     const author =
       typeof input.author === "string" && input.author.trim().length > 0
         ? input.author.trim()

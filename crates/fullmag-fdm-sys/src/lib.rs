@@ -2743,6 +2743,17 @@ extern "C" {
         config: *const fullmag_fdm_hysteresis_stage_config_v1,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_uniform_damping_v1(
+        handle: *mut fullmag_fdm_backend,
+        alpha: f64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+        handle: *mut fullmag_fdm_backend,
+        alphas: *const f64,
+        layer_count: u32,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_set_regional_field_drives_v1(
         handle: *mut fullmag_fdm_backend,
         drives: *const fullmag_fdm_regional_field_drive_desc_v1,
@@ -5606,6 +5617,10 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_fdm_hysteresis_stage_config_v1,
         ) -> i32 = fullmag_fdm_backend_reconfigure_hysteresis_stage_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, f64) -> i32 =
+            fullmag_fdm_backend_set_uniform_damping_v1;
+        let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, *const f64, u32) -> i32 =
+            fullmag_fdm_backend_set_multilayer_layer_damping_v1;
     }
 
     #[test]

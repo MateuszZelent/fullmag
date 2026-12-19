@@ -234,6 +234,10 @@ pub enum StudyIRV04 {
         dc_bias_current: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circuit_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias_field_mT: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamics: Option<DynamicsIR>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
@@ -535,6 +539,8 @@ impl StudyIRV04 {
                 per_layer_magnetization,
                 dc_bias_current,
                 circuit_id,
+                bias_field_mT,
+                dynamics,
                 sampling,
                 ..
             } => crate::StudyIR::Hysteresis {
@@ -561,6 +567,8 @@ impl StudyIRV04 {
                 per_layer_magnetization: *per_layer_magnetization,
                 dc_bias_current: *dc_bias_current,
                 circuit_id: circuit_id.clone(),
+                bias_field_mT: *bias_field_mT,
+                dynamics: dynamics.clone(),
                 sampling: sampling.clone(),
             },
             Self::IvSweep {
@@ -818,6 +826,12 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "schedule_refinements",
             "adaptive_refinement",
             "minor_loops",
+            "record_electrical",
+            "per_layer_magnetization",
+            "dc_bias_current",
+            "circuit_id",
+            "bias_field_mT",
+            "dynamics",
             "sampling",
             "spatial_representation",
         ],

@@ -2,13 +2,18 @@
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
-Każda wersja badania ma własny limit `timeout_s` od 1 do 86 400 sekund
+Każda wersja badania ma własny limit `timeout_s` od 1 do 259 200 sekund (72 godziny)
 na uruchomienie pojedynczego wariantu. Dla testu trwającego do 12 godzin
 ustaw `timeout_s: 43200` w manifeście albo wpisz 43 200 w polu „Limit czasu (s)”
 w formularzu szkicu. Hub i provisioner przekazują ten sam limit do wykonania
-skryptu w backendzie. MuMax3 korzysta z czasu swojej próby od jej rozpoczęcia,
-również gdy kampania wskazuje konkretny commit Fullmaga. Przypisanie commita
-do kampanii nie dodaje MuMax3 czasu na przygotowanie backendu.
+skryptu w backendzie (w tym zestawów `repo_suite`) oraz barier obliczeniowych
+Playwrighta (`mesh_build_completed`, `simulation_run_completed`). MuMax3 korzysta
+z czasu swojej próby od jej rozpoczęcia, również gdy kampania wskazuje konkretny
+commit Fullmaga. Przypisanie commita do kampanii nie dodaje MuMax3 czasu na
+przygotowanie backendu. Ciepłe sloty provisionera (`valid-slot-*`) pozostają
+aktywne domyślnie przez 8 godzin bezczynności (konfigurowalne przez
+`FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S`), a zimna kompilacja frontendu UI ma
+wydzielony budżet do 15 minut przed startem właściwego `timeout_s`.
 
 W trybach `solver_headless` oraz `ui` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez

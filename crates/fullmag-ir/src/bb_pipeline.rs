@@ -4,6 +4,49 @@ use crate::{BackendTarget, ProblemIR, StudyIR};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+fn hysteresis_settle_pipeline_uses_pgbb(value: Option<&Value>) -> bool {
+    let Some(object) = value.and_then(Value::as_object) else {
+        return false;
+    };
+    match object.get("kind").and_then(Value::as_str) {
+        Some("sequence") => object
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step.as_object()
+                        .and_then(|obj| obj.get("method"))
+                        .and_then(Value::as_str)
+                        == Some("projected_gradient_bb")
+                })
+            }),
+        Some("tree") => {
+            let default_match = object
+                .get("default")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("method"))
+                .and_then(Value::as_str)
+                == Some("projected_gradient_bb");
+            let branch_match = object
+                .get("branches")
+                .and_then(Value::as_array)
+                .is_some_and(|branches| {
+                    branches.iter().any(|branch| {
+                        branch
+                            .as_object()
+                            .and_then(|obj| obj.get("run"))
+                            .and_then(Value::as_object)
+                            .and_then(|run| run.get("method"))
+                            .and_then(Value::as_str)
+                            == Some("projected_gradient_bb")
+                    })
+                });
+            default_match || branch_match
+        }
+        _ => false,
+    }
+}
+
 pub fn is_gpu_bb_only_pipeline(value: &Value) -> bool {
     fn visit(
         value: &Value,
@@ -83,28 +126,53 @@ pub fn is_gpu_bb_only_pipeline(value: &Value) -> bool {
                     },
                 };
                 if enabled {
-                    let algorithms = ["algorithm", "relax_algorithm"]
-                        .iter()
-                        .filter_map(|key| payload.get(*key))
-                        .collect::<Vec<_>>();
-                    if stage_kind != "relax"
-                        || algorithms.is_empty()
-                        || algorithms
+                    if stage_kind == "relax" {
+                        let algorithms = ["algorithm", "relax_algorithm"]
                             .iter()
-                            .any(|v| v.as_str() != Some("projected_gradient_bb"))
-                        || payload
-                            .get("kind")
-                            .is_some_and(|v| v.as_str() != Some("relax"))
-                        || payload.get("entrypoint_kind").is_some_and(|v| {
-                            !matches!(
-                                v.as_str(),
-                                Some("flat_relax" | "study_pipeline_relax" | "build" | "problem")
-                            )
-                        })
-                        || payload
-                            .get("enabled")
-                            .is_some_and(|v| v.as_bool() != Some(true))
-                    {
+                            .filter_map(|key| payload.get(*key))
+                            .collect::<Vec<_>>();
+                        if algorithms.is_empty()
+                            || algorithms
+                                .iter()
+                                .any(|v| v.as_str() != Some("projected_gradient_bb"))
+                            || payload
+                                .get("kind")
+                                .is_some_and(|v| v.as_str() != Some("relax"))
+                            || payload.get("entrypoint_kind").is_some_and(|v| {
+                                !matches!(
+                                    v.as_str(),
+                                    Some("flat_relax" | "study_pipeline_relax" | "build" | "problem")
+                                )
+                            })
+                            || payload
+                                .get("enabled")
+                                .is_some_and(|v| v.as_bool() != Some(true))
+                        {
+                            return false;
+                        }
+                    } else if stage_kind == "hysteresis" {
+                        if !hysteresis_settle_pipeline_uses_pgbb(payload.get("settle_pipeline"))
+                            || payload
+                                .get("kind")
+                                .is_some_and(|v| v.as_str() != Some("hysteresis"))
+                            || payload.get("entrypoint_kind").is_some_and(|v| {
+                                !matches!(
+                                    v.as_str(),
+                                    Some(
+                                        "flat_hysteresis"
+                                            | "study_pipeline_hysteresis"
+                                            | "build"
+                                            | "problem"
+                                    )
+                                )
+                            })
+                            || payload
+                                .get("enabled")
+                                .is_some_and(|v| v.as_bool() != Some(true))
+                        {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                     *count += 1;

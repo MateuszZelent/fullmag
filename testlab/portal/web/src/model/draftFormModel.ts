@@ -135,7 +135,7 @@ export function createNeutralDraftState(
       ui_scope: "interface_only",
       target: "solver-runtime-cpu",
       profile: "solver-cpu-default",
-      timeout_s: "120",
+      timeout_s: "3600",
       inputs: [],
       steps: [
         {
@@ -160,7 +160,7 @@ export function createNeutralDraftState(
       ui_scope: "interface_and_solver",
       target: "application-ui",
       profile: "chromium-headless",
-      timeout_s: "120",
+      timeout_s: "1800",
       inputs: [],
       steps: [
         {
@@ -184,7 +184,7 @@ export function createNeutralDraftState(
     ui_scope: "interface_only",
     target: "application-ui",
     profile: "chromium-headless",
-    timeout_s: "60",
+    timeout_s: "300",
     inputs: [],
     steps: [
       {
@@ -331,7 +331,13 @@ export function formStateFromVersion(
     version.manifest?.profile ??
     (resolvedMode === "ui" ? "chromium-headless" : "solver-cpu-default");
   const resolvedTimeout = String(
-    version.timeout_s ?? version.manifest?.timeout_s ?? (resolvedMode === "ui" ? 60 : 120),
+    version.timeout_s ??
+      version.manifest?.timeout_s ??
+      (resolvedMode === "ui"
+        ? resolvedUiScope === "interface_and_solver"
+          ? 1800
+          : 300
+        : 3600),
   );
   const entrypointName =
     version.entrypoint ??

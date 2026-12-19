@@ -363,3 +363,24 @@ test("attempt log viewer follows light/dark theme tokens with WCAG 2.2 AA contra
     assert.ok(ratio >= 4.5, `${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)} < 4.5`);
   }
 });
+
+test("RunPipelineView renders compressed Playwright video player with explicit dimensions, poster, toggle, and artifact preview", () => {
+  const pipelineSrc = readFileSync(
+    new URL("../src/components/RunPipelineView.tsx", import.meta.url),
+    "utf8",
+  );
+  const cssSrc = readFileSync(new URL("../src/styles/testlab.css", import.meta.url), "utf8");
+
+  assert.match(pipelineSrc, /data-testid="playwright-recording-video"/);
+  assert.match(pipelineSrc, /width=\{960\}/);
+  assert.match(pipelineSrc, /height=\{540\}/);
+  assert.match(pipelineSrc, /preload="metadata"/);
+  assert.match(pipelineSrc, /poster=\{finalViewportUrl \?\? undefined\}/);
+  assert.match(pipelineSrc, /data-testid="playwright-monitor-tab-video"/);
+  assert.match(pipelineSrc, /data-testid="playwright-recording-download"/);
+  assert.match(pipelineSrc, /data-testid="inline-artifact-preview-video"/);
+  assert.match(pipelineSrc, /download=\{art\.relative_path\.split\("\/"\)\.pop\(\) \?\? "artifact"\}/);
+  assert.match(cssSrc, /\.tl-browser-screen__video/);
+  assert.match(cssSrc, /\.tl-artifact-preview__video/);
+  assert.match(cssSrc, /\.tl-browser-mode-toggle/);
+});

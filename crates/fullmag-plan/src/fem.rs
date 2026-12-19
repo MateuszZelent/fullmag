@@ -5888,9 +5888,9 @@ pub(crate) fn plan_fem(
 
     if fem_hints.gpu_bb_preconditioner.is_some()
         && (!runtime_requests_cuda(problem)
-            || !relaxation.as_ref().is_some_and(|control| {
+            || (!relaxation.as_ref().is_some_and(|control| {
                 control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
-            }))
+            }) && !problem.study.uses_projected_gradient_bb()))
     {
         errors.push(
             "fem.gpu_bb_preconditioner requires explicit GPU projected_gradient_bb execution"

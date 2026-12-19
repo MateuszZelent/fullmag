@@ -1914,14 +1914,31 @@ int fullmag_fdm_backend_set_static_external_field_f64(
     uint64_t field_len);
 
 /* Reconfigure uniform H_ext, precession, and stage/adaptive timestep controls
- * on a persistent single-grid handle between hysteresis field points / settle
- * steps without tearing down CUDA allocations, cuFFT plans, or demag kernels.
- * Invalidates FSAL, BB, integrator, and observable caches while keeping the
- * resident device magnetization `m` intact.
+ * on a persistent single-grid or non-circuit multilayer v2 handle between
+ * hysteresis field points / settle steps without tearing down CUDA allocations,
+ * cuFFT plans, or demag kernels. Invalidates FSAL, BB, integrator, and
+ * observable caches while keeping the resident device magnetization `m` intact.
  */
 int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_hysteresis_stage_config_v1 *config);
+
+/* Update uniform Gilbert damping `alpha` in-place on a persistent single-grid
+ * handle without tearing down CUDA allocations or cuFFT plans. Rejects handles
+ * configured with a per-cell `alpha_field`. No-op when `alpha` is unchanged.
+ */
+int fullmag_fdm_backend_set_uniform_damping_v1(
+    fullmag_fdm_backend *handle,
+    double alpha);
+
+/* Update per-layer uniform Gilbert damping `alphas[0..layer_count]` in-place on
+ * a persistent multilayer v2 handle without tearing down CUDA allocations or
+ * cuFFT plans. Rejects layers configured with a per-cell `alpha_field`.
+ */
+int fullmag_fdm_backend_set_multilayer_layer_damping_v1(
+    fullmag_fdm_backend *handle,
+    const double *alphas,
+    uint32_t layer_count);
 
 /* Upload resolved cell-wise regional H-field bases and their time envelopes.
  * The operation is valid before the first solver step and owns device copies
