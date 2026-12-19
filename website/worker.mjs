@@ -1,6 +1,6 @@
 // A dedicated host keeps historical Sphinx paths reachable after the domain cutover.
 const docsHost = "https://docs.fullmag.mzelent.pl";
-const docsSections = new Set([
+export const docsSections = new Set([
   "acknowledgements",
   "architecture",
   "backend",
@@ -20,7 +20,7 @@ const docsSections = new Set([
   "_static",
   "_modules",
 ]);
-const docsRootFiles = new Set([
+export const docsRootFiles = new Set([
   "/index.html",
   "/genindex.html",
   "/search.html",

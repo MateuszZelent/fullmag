@@ -25,7 +25,7 @@ npm run --prefix website test:browser
 
 ## Production deployment and documentation cutover
 
-The website is deployed independently from the existing Sphinx pipeline. Its Worker preserves legacy documentation paths, including search queries and static Sphinx assets. The site's public homepage owns `/`; `/index.html` remains a compatibility URL for existing FullMag applications and documentation bundles.
+The website is deployed independently from the existing Sphinx pipeline. Deploy on the Workers Free plan. Static assets are served directly, and the Worker handles historical documentation URLs. Its Worker preserves legacy documentation paths, including search queries and static Sphinx assets. The site's public homepage owns `/`; `/index.html` remains a compatibility URL for existing FullMag applications and documentation bundles.
 
 The cutover must be coordinated with the DNS zone and GitHub Pages settings because the current GitHub Pages host is also the future website hostname.
 

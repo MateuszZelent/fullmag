@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { documentationRedirect } from "../worker.mjs";
+import { readFileSync } from "node:fs";
+import worker, { documentationRedirect, docsSections, docsRootFiles } from "../worker.mjs";
 
 const main = "https://fullmag.mzelent.pl";
 const docs = "https://docs.fullmag.mzelent.pl";
@@ -62,4 +63,12 @@ test("worker returns temporary redirects by default and supports permanent migra
     await (await worker.fetch(new Request(main + "/"), env)).text(),
     "asset",
   );
+});
+
+
+test("only historical documentation routes invoke the redirect Worker", () => {
+  const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  const expected = [...docsSections].flatMap(section => [`/${section}`, `/${section}/*`]);
+  expected.push(...docsRootFiles);
+  assert.deepEqual(config.assets.run_worker_first, expected);
 });
