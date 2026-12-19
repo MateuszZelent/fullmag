@@ -6,7 +6,7 @@
 dialog.fm-assembly {
   position: fixed;
   inset: 0;
-  z-index: var(--fm-z-modal, 1000);
+  z-index: var(--fm-z-dialog);
   box-sizing: border-box;
   width: 100%;
   height: 100dvh;
@@ -170,6 +170,52 @@ dialog.fm-assembly::backdrop {
   font-size: 14px;
   text-wrap: balance;
 }
+.fm-assembly__milestones {
+  width: min(100%, 28rem);
+  display: grid;
+  gap: 12px;
+}
+.fm-assembly__meter:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4ch;
+  align-items: center;
+  gap: 1rem;
+  color: var(--fm-text-primary);
+  font: 600 13px/1.2 var(--fm-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.fm-assembly__meter::after {
+  content: attr(data-percent) "%";
+  justify-self: end;
+}
+.fm-assembly__meter progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  color: var(--fm-accent);
+  background: color-mix(in srgb, var(--fm-border-control) 35%, transparent);
+  accent-color: var(--fm-accent);
+}
+.fm-assembly__meter progress::-webkit-progress-bar {
+  background: transparent;
+}
+.fm-assembly__meter progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--fm-accent-strong), var(--fm-accent));
+  border-radius: inherit;
+}
+.fm-assembly__meter progress::-moz-progress-bar {
+  background: linear-gradient(90deg, var(--fm-accent-strong), var(--fm-accent));
+  border-radius: inherit;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fm-assembly__meter progress::-webkit-progress-value {
+    transition: width 100ms linear;
+  }
+}
 .fm-assembly__steps {
   list-style: none;
   display: grid;
@@ -177,11 +223,11 @@ dialog.fm-assembly::backdrop {
   gap: 10px;
   padding: 0;
   margin: 0;
-  width: min(100%, 28rem);
+  width: 100%;
 }
 .fm-assembly__steps li {
-  border-top: 3px solid var(--fm-border-control);
-  padding: 12px 4px 0;
+  padding: 0 4px;
+  justify-content: center;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -198,7 +244,6 @@ dialog.fm-assembly::backdrop {
   font: 11px var(--fm-font-mono);
 }
 .fm-assembly__steps li[aria-current] {
-  border-color: var(--fm-accent);
   font-weight: 600;
   color: var(--fm-text-primary);
 }
@@ -207,11 +252,15 @@ dialog.fm-assembly::backdrop {
   color: var(--fm-bg-app);
   border: none;
 }
-.fm-assembly__steps li[data-step="done"] {
-  border-color: var(--fm-success);
+.fm-assembly__steps li[data-step="done"] span,
+.fm-assembly[data-complete] .fm-assembly__steps li[aria-current] span {
+  color: var(--fm-success);
+  background: transparent;
+  border: 1px solid currentColor;
 }
-.fm-assembly__steps li[data-step="error"] {
-  border-color: var(--fm-danger);
+.fm-assembly__steps li[data-step="error"] span {
+  background: var(--fm-danger);
+  color: var(--fm-bg-app);
 }
 .fm-assembly__actions {
   display: flex;
@@ -228,7 +277,7 @@ dialog.fm-assembly::backdrop {
   .fm-assembly__steps li {
     flex-direction: column;
     font-size: 12px;
-    padding: 8px 0 0;
+    padding: 0;
   }
   .fm-assembly__hud span + span {
     display: none;
@@ -254,7 +303,7 @@ dialog.fm-assembly::backdrop {
   dialog.fm-assembly {
     grid-template-rows: auto;
   }
-  .fm-assembly__steps li[aria-current] {
-    border-color: Highlight;
+  .fm-assembly__meter progress {
+    appearance: auto;
   }
 }

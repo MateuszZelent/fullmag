@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, House, Layers3, Pause, Play, RotateCcw, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
 import { useHomeAppearance } from "./homeAppearance";
@@ -11,15 +11,18 @@ import {
   claimAssemblyCanvas,
   createAssemblyRenderer,
   startupFrame,
+  startupProgress,
+  paintStartupProgress,
 } from "./sessionAssembly";
 
 export function AssemblyModel({
   failed,
-  startup = false,
+  onAssembled,
 }: {
   readonly failed: boolean;
-  readonly startup?: boolean;
+  readonly onAssembled?: () => void;
 }) {
+  const startup = !!onAssembled;
   const clock = useRef(0);
   const { motion } = useHomeAppearance();
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -35,9 +38,14 @@ export function AssemblyModel({
 
   useEffect(() => {
     const element = canvas.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const context = element.getContext?.("2d");
-    if (!context) return;
+    const context = element?.getContext?.("2d");
+    // A missing canvas or unmeasurable stage must never trap the user.
+    if (!element || !context || typeof ResizeObserver === "undefined") {
+      onAssembled?.();
+      return;
+    }
+    const bar = startup ? (element.closest("dialog")?.querySelector("progress") ?? null) : null;
+    let finished = false;
     const draw = createAssemblyRenderer(context);
     clock.current = Math.max(clock.current, claimAssemblyCanvas(element));
     phase.current?.removeAttribute("data-assembly-phase");
@@ -73,6 +81,13 @@ export function AssemblyModel({
       );
       // Keep the server-rendered guide until the first non-empty frame.
       if (!element.hasAttribute("data-drawn")) element.setAttribute("data-drawn", "");
+      if (onAssembled && !failed && !finished) {
+        paintStartupProgress(bar, startupProgress(t, false));
+        if (startupProgress(t, true) === 100) {
+          finished = true;
+          onAssembled();
+        }
+      }
       const label = failed ? "Paused" : assemblyPhase(t);
       if (phase.current && phase.current.textContent !== label) phase.current.textContent = label;
     };
@@ -82,6 +97,7 @@ export function AssemblyModel({
       renderFrame(performance.now());
     };
     const update = () => {
+      if (forced.matches) onAssembled?.();
       setAnimated(canAnimate());
       refresh();
     };
@@ -120,7 +136,7 @@ export function AssemblyModel({
       reduced.removeEventListener("change", update);
       forced.removeEventListener("change", update);
     };
-  }, [failed, motion, startup]);
+  }, [failed, motion, onAssembled, startup]);
 
   return (
     <div className="fm-assembly__stage">
@@ -233,6 +249,9 @@ export function SessionAssembly({
 }: Props) {
   const { motion } = useHomeAppearance();
   const cover = useRef<HTMLDialogElement>(null);
+  const [assembled, setAssembled] = useState(false);
+  const finishModel = useCallback(() => setAssembled(true), []);
+  const progress = useRef<HTMLProgressElement>(null);
   const connecting = target === "session";
   const waiting = checking || connecting;
   const failed = !!error;
@@ -247,9 +266,10 @@ export function SessionAssembly({
   }, []);
 
   useEffect(() => {
-    if (waiting) return;
+    if (waiting || !assembled) return;
     const dialog = cover.current;
     const shell = dialog?.parentElement;
+    const bar = progress.current;
     if (
       !dialog ||
       !shell ||
@@ -268,13 +288,20 @@ export function SessionAssembly({
     const reveal = () => {
       frame = 0;
       if (cancelled || pending()) return;
-      if (!motion || !dialog.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      paintStartupProgress(bar, startupProgress(10, true));
+      dialog.setAttribute("data-complete", "");
+      if (
+        !motion ||
+        !dialog.animate ||
+        window.matchMedia("(prefers-reduced-motion: reduce), (forced-colors: active)").matches
+      ) {
         onPresented();
         return;
       }
       const effect = dialog.animate([{ opacity: 1 }, { opacity: 0 }], {
-        duration: 280,
-        easing: "cubic-bezier(.22,.7,.25,1)",
+        delay: 180,
+        duration: 760,
+        easing: "cubic-bezier(.4,0,.2,1)",
         fill: "forwards",
       });
       fade = effect;
@@ -289,8 +316,12 @@ export function SessionAssembly({
       if (pending()) {
         if (frame) cancelAnimationFrame(frame);
         frame = 0;
-        fade?.cancel();
-        fade = undefined;
+        if (fade) {
+          fade.cancel();
+          dialog.removeAttribute("data-complete");
+          paintStartupProgress(bar, startupProgress(10, false));
+          fade = undefined;
+        }
       } else if (!frame && !fade) {
         frame = requestAnimationFrame(() => {
           frame = requestAnimationFrame(reveal);
@@ -305,8 +336,12 @@ export function SessionAssembly({
       observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
       fade?.cancel();
+      if (dialog.isConnected) {
+        dialog.removeAttribute("data-complete");
+        paintStartupProgress(bar, startupProgress(10, false));
+      }
     };
-  }, [motion, onPresented, target, waiting]);
+  }, [assembled, motion, onPresented, target, waiting]);
 
   const detail =
     error === "status-inconsistent"
@@ -338,7 +373,7 @@ export function SessionAssembly({
         <span aria-hidden="true" />
         Fullmag
       </div>
-      <AssemblyModel failed={failed} startup />
+      <AssemblyModel failed={failed} onAssembled={finishModel} />
       <div className="fm-assembly__copy" role="status">
         <h1 id="fm-assembly-title">
           {error
@@ -351,18 +386,29 @@ export function SessionAssembly({
         </h1>
         <p>{detail}</p>
       </div>
-      <ol className="fm-assembly__steps" aria-label="Startup sequence">
-        {["Server", "Session", "Interface"].map((label, index) => (
-          <li
-            key={label}
-            aria-current={index === step ? "step" : undefined}
-            data-step={index < step ? "done" : index > step ? "pending" : error ? "error" : "active"}
-          >
-            <span aria-hidden="true">{index < step ? <Check size={12} /> : index + 1}</span>
-            {label}
-          </li>
-        ))}
-      </ol>
+      <div className="fm-assembly__milestones">
+        <div className="fm-assembly__meter" data-percent="0" suppressHydrationWarning hidden={failed}>
+          <progress
+            ref={progress}
+            max={100}
+            value={0}
+            aria-label="Startup progress"
+            suppressHydrationWarning
+          />
+        </div>
+        <ol className="fm-assembly__steps" aria-label="Startup sequence">
+          {["Server", "Session", "Interface"].map((label, index) => (
+            <li
+              key={label}
+              aria-current={index === step ? "step" : undefined}
+              data-step={index < step ? "done" : index > step ? "pending" : error ? "error" : "active"}
+            >
+              <span aria-hidden="true">{index < step ? <Check size={12} /> : index + 1}</span>
+              {label}
+            </li>
+          ))}
+        </ol>
+      </div>
       <div className="fm-assembly__actions">
         {error && (
           <Button type="button" onClick={onRetry} variant="primary">

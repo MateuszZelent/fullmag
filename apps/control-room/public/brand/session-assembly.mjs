@@ -518,14 +518,34 @@ export function createAssemblyRenderer(ctx) {
   };
 }
 
+const startupIntro = 1.15;
+const startupEnd = 10;
+
 /** Start on the wireframe and settle into the normal orbit speed after assembly. */
 export function startupFrame(seconds) {
-  const end = 10;
-  const intro = 1.15;
+  const end = startupEnd;
+  const intro = startupIntro;
   const speed = 1.85;
   return (
     Math.min(end, intro + Math.max(0, seconds) * speed) + Math.max(0, seconds - (end - intro) / speed)
   );
+}
+
+/** The last tenth is reserved for the confirmed session and mounted interface.
+ * This is progress through the startup sequence, not a byte or time estimate.
+ * @param {number} frame
+ * @param {boolean} ready
+ */
+export function startupProgress(frame, ready) {
+  if (frame >= startupEnd && ready) return 100;
+  return Math.floor(90 * ramp(frame, startupIntro, startupEnd));
+}
+
+/** @param {HTMLProgressElement | null} bar @param {number} value */
+export function paintStartupProgress(bar, value) {
+  if (!bar || bar.value === value) return;
+  bar.value = value;
+  bar.parentElement.dataset.percent = String(value);
 }
 
 /**
@@ -557,6 +577,7 @@ export function startBeforeHydration(appearanceKey) {
     let width = 0,
       height = 0;
     const phase = canvas.parentElement.querySelector("[data-assembly-phase]");
+    let progress = null;
     const drawFrame = (now) => {
       frame = 0;
       if (stopped) return;
@@ -581,6 +602,8 @@ export function startBeforeHydration(appearanceKey) {
       const t = moving ? startupFrame(elapsed) : 11;
       draw(t, width, height, root.dataset.theme === "light", Math.max(0, t - 10) * 0.17, false);
       if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
+      progress ??= canvas.closest("dialog")?.querySelector("progress");
+      paintStartupProgress(progress, startupProgress(t, false));
       const label = assemblyPhase(t);
       if (phase && phase.dataset.assemblyPhase !== label) phase.dataset.assemblyPhase = label;
     };

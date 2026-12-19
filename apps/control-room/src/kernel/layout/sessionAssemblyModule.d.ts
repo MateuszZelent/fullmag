@@ -3,6 +3,8 @@ declare module "*/brand/session-assembly.mjs" {
   export function assemblyPhase(time: number): string;
   export function pieceProgress(time: number, layer: number, piece: number): number;
   export function startupFrame(elapsedSeconds: number): number;
+  export function startupProgress(frame: number, ready: boolean): number;
+  export function paintStartupProgress(bar: HTMLProgressElement | null, value: number): void;
   export function createAssemblyRenderer(
     context: CanvasRenderingContext2D,
   ): (

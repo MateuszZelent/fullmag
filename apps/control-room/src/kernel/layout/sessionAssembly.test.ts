@@ -1,7 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { assemblyPhase, claimAssemblyCanvas, pieceProgress, startupFrame } from "./sessionAssembly";
+import {
+  assemblyPhase,
+  claimAssemblyCanvas,
+  pieceProgress,
+  startupFrame,
+  startupProgress,
+} from "./sessionAssembly";
 
 describe("session assembly", () => {
+  it("finishes only when the last layer has settled and the interface is ready", () => {
+    expect(startupProgress(startupFrame(0), true)).toBe(0);
+    const frames = Array.from({ length: 80 }, (_, n) => startupProgress(startupFrame(n / 10), false));
+    expect(frames).toEqual([...frames].sort((a, b) => a - b));
+    expect(startupProgress(startupFrame(2), true)).toBeLessThan(100);
+    expect(startupProgress(9.99, true)).toBeLessThan(100);
+    expect(startupProgress(10, false)).toBe(90);
+    expect(startupProgress(35, false)).toBe(90);
+    expect(startupProgress(10, true)).toBe(100);
+  });
+
   it("starts drawing geometry immediately and takes over the running sample without a rewind", () => {
     const canvas = {
       setAttribute: (name: string) => {

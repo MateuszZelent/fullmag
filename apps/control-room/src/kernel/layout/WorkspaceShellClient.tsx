@@ -297,6 +297,7 @@ export function WorkspaceShellClient() {
               : `workspace-live:${identity?.sessionId ?? "current"}`
           }
           mode={workspaceSessionMode}
+          presented={presented}
           onStageRecoveryChange={handleStageRecoveryChange}
         />
       ) : (
@@ -326,9 +327,11 @@ export function WorkspaceShellClient() {
 
 function LiveSimulationStartupOverlayHost({
   children,
+  presented,
   onStageRecoveryChange,
 }: {
   readonly children?: ReactNode;
+  readonly presented: boolean;
   readonly onStageRecoveryChange?: (
     state: StageRecoveryResourceState | null,
   ) => void;
@@ -376,12 +379,16 @@ function LiveSimulationStartupOverlayHost({
         managedRecoveryResolved={stageRecoverySettled}
         state={startupState}
       />
-      <StageRecoveryDialogHost
-        preparation={startupState.preparation}
-        refetchPreparation={startupState.refetchPreparation}
-        resource={stageRecovery}
-        stageExecution={stageExecution}
-      />
+      {/* Load recovery data under the startup cover. Mount the alert only when
+          its safe action can receive focus outside the native modal dialog. */}
+      {presented ? (
+        <StageRecoveryDialogHost
+          preparation={startupState.preparation}
+          refetchPreparation={startupState.refetchPreparation}
+          resource={stageRecovery}
+          stageExecution={stageExecution}
+        />
+      ) : null}
       {children}
     </StageRecoveryResourceContext.Provider>
   );
@@ -397,9 +404,11 @@ function LiveSimulationStartupOverlayHost({
  */
 function UnifiedWorkspaceShell({
   mode,
+  presented,
   onStageRecoveryChange,
 }: {
   readonly mode: WorkspaceSessionMode;
+  readonly presented: boolean;
   readonly onStageRecoveryChange?: (
     state: StageRecoveryResourceState | null,
   ) => void;
@@ -483,6 +492,7 @@ function UnifiedWorkspaceShell({
         <SlotHost slotId="overlay" />
         {mode === "live-session" ? (
           <LiveSimulationStartupOverlayHost
+            presented={presented}
             onStageRecoveryChange={onStageRecoveryChange}
           >
             <DeleteObjectImpactDialogHost />

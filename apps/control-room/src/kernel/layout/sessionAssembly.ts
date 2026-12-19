@@ -3,6 +3,8 @@ export {
   createAssemblyRenderer,
   pieceProgress,
   startupFrame,
+  startupProgress,
+  paintStartupProgress,
 } from "../../../public/brand/session-assembly.mjs";
 
 type StartupCanvas = HTMLCanvasElement & { takeAssemblyClock?: () => number };
