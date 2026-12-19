@@ -77,6 +77,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `57fc1fbe56d38356dbc65033cb9cca1bc8d4910a` — procedury Compact oraz HXT, 28 testów pomiarów i 59 testów kontrolera. Kontrola `85165ab9fe584450b526ca3b9c855eb9` objęła 668 testów w 25 plikach, w tym 2 testy odpowiedzialności za odświeżanie sceny, TypeScript i ESLint. React Doctor przeskanował 84 pliki i zgłosił 19 ostrzeżeń o złożoności, 6 o kluczach wierszy, 1 o ręcznym przerwaniu skanu i 1 o przeszukiwaniu krótkiej listy kluczy starszego pola Box. Przerwanie zeruje stan bieżącego skanu, a `finally` sprawdza jego tożsamość. Lista kluczy ma stały rozmiar, niezależny od liczby skrzyżowań.
 
+- `2ded768a86dfa437aeff4524b5f89d10fa1842ae` — poprawka ścieżki statycznej `cursor.rs`. W próbie `f390e6e52fe94ca98ea12ee728a1b7cf` przeszły oba testy niezależnej zmiany reguł i odmowy po utracie celu, a także klasyfikacja woodpile. W API 30 z 34 prób przeszło. Wykryto brak kształtu w bezpośrednim odtwarzaniu projektu, dwa niepełne opisy scen i niezgodne środowisko kolejki testowej.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
