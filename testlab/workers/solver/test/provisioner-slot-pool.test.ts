@@ -1006,8 +1006,11 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     try {
       const entry = "adapters/fullmag-provisioner/server.mjs";
       for (const file of [
-        entry, "adapters/fullmag-provisioner/network-attachments.mjs",
-        "adapters/fullmag-provisioner/slot-pool.mjs", "workers/common/src/gpu-visibility.mjs",
+        entry,
+        "adapters/fullmag-provisioner/build-inventory.mjs",
+        "adapters/fullmag-provisioner/network-attachments.mjs",
+        "adapters/fullmag-provisioner/slot-pool.mjs",
+        "workers/common/src/gpu-visibility.mjs",
       ]) {
         const destination = path.join(repo, "testlab", file);
         mkdirSync(path.dirname(destination), { recursive: true });

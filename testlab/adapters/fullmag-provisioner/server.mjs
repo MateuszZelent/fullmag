@@ -22,6 +22,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
+import {
+  DEFAULT_KEEP_BUILDKIT,
+  DEFAULT_KEEP_DEV_IMAGES,
+  defaultBuildExecCommand,
+  resolveMaxBuiltBytes,
+  resolveMaxBuiltVersions,
+  resolveSharedStorageContext,
+  runPostBuildCleanup,
+  scanBuiltPackages,
+} from "./build-inventory.mjs";
 import { RefcountedNetworkRegistry } from "./network-attachments.mjs";
 import { SlotPoolManager, defaultExecCommand } from "./slot-pool.mjs";
 
@@ -1249,6 +1259,75 @@ export async function executeCleanupJob(job, ctx) {
   cleanupLeaseHeartbeatTimer.unref?.();
 
   try {
+    const cleanupAction = String(payload?.action ?? job?.action ?? "").trim();
+    if (cleanupAction === "cleanup_build_cache") {
+      if (typeof ctx.runBuildCacheCleanup !== "function") {
+        throw new Error("Funkcja sprzątania pamięci podręcznej buildów nie jest skonfigurowana na tej stacji.");
+      }
+      pushLog("[CLEANUP] Rozpoczynanie bezpiecznego sprzątania pamięci podręcznej buildów Fullmaga...");
+      const report = await ctx.runBuildCacheCleanup({
+        trigger: "manual",
+        ...(payload.max_built_versions !== undefined ? { maxBuiltVersions: payload.max_built_versions } : {}),
+      });
+      pushLog(
+        `[CLEANUP] Sprzątanie zakończone (${report.status}): zachowano ${report.kept_built_versions}/${report.max_built_versions} buildów, usunięto ${report.evicted_package_keys.length} pakietów i ${report.removed_slot_images.length} obrazów slotów.`,
+      );
+      await flushLogs();
+      const result = { action: "cleanup_build_cache", report };
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "ready",
+        result,
+      });
+      return result;
+    }
+
+    if (cleanupAction === "evict_slot") {
+      if (!slotId || !ctx.slotPool) {
+        throw new Error("Zadanie evict_slot wymaga poprawnego slot_id oraz aktywnej puli slotów.");
+      }
+      const targetSlot = ctx.slotPool.getSlot(slotId);
+      if (!targetSlot) {
+        throw new Error(`Nieznany slot provisionera: '${slotId}'.`);
+      }
+      const activeRefs = slotAttempts(ctx.networkRegistry, targetSlot.compose_project).size;
+      if (activeRefs > 0) {
+        throw new Error(
+          `Nie można zwolnić slotu ${slotId}: aktywne podłączenia sieciowe Multi-GPU (${activeRefs}).`,
+        );
+      }
+      const evictReason = String(payload.reason || "manual_ui_evict").trim() || "manual_ui_evict";
+      pushLog(`[CLEANUP] Zwalnianie slotu ${slotId} (${evictReason})...`);
+      const evicted = await ctx.slotPool.evictSlot(slotId, evictReason);
+      await ctx.syncBuildsToHub?.().catch(() => {});
+      pushLog(`[CLEANUP] Slot ${slotId} przeszedł do stanu '${evicted.state}'.`);
+      await flushLogs();
+      const result = {
+        action: "evict_slot",
+        slot_id: slotId,
+        slot_state: evicted.state,
+        ...(evicted.block_reason ? { block_reason: evicted.block_reason } : {}),
+      };
+      if (evicted.state !== "empty") {
+        const failureMsg =
+          evicted.block_reason ||
+          `Nie udało się bezpiecznie zwolnić slotu ${slotId} (stan końcowy: ${evicted.state}).`;
+        await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+          claimed_by: claimedBy,
+          status: "failed",
+          error: failureMsg,
+          result,
+        });
+        return result;
+      }
+      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+        claimed_by: claimedBy,
+        status: "ready",
+        result,
+      });
+      return result;
+    }
+
     if (!ephemeralDir && !attachedNetwork && !slotId) {
       throw new Error("Brak ephemeral_dir, attached_network oraz slot_id w zadaniu czyszczenia.");
     }
@@ -1439,8 +1518,9 @@ async function executeReconcileJob(job, ctx) {
       const slot = ctx.slotPool.getSlot(slotId);
       if (slot) {
         const remainingRefs = slotAttempts(ctx.networkRegistry, slot.compose_project).size;
-        const leaseMatchesAttempt =
-          !attemptKey || !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey;
+        const leaseMatchesAttempt = attemptKey
+          ? !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey
+          : !slot.leased_attempt_id;
 
         if (slot.state === "leased") {
           if (leaseMatchesAttempt && remainingRefs === 0) {
@@ -2346,6 +2426,24 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const signal = config.signal ?? null;
   const withGitLock = createSerialMutex();
   const withSlotSyncLock = createSerialMutex();
+  const withBuildCleanupLock = createSerialMutex();
+  const withBuildSyncLock = createSerialMutex();
+  const gitMetaCache = new Map();
+  let cachedStorageContext = null;
+  let lastCleanupReport = null;
+
+  const configuredMaxBuiltVersions = resolveMaxBuiltVersions(
+    config.maxBuiltVersions ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_VERSIONS,
+  );
+  const configuredMaxBuiltBytes = resolveMaxBuiltBytes(
+    config.maxBuiltBytes ?? process.env.FULLMAG_PROVISIONER_MAX_BUILT_BYTES,
+  );
+  const configuredKeepDevImages = Number(
+    config.keepDevImages ?? process.env.FULLMAG_PROVISIONER_KEEP_DEV_IMAGES ?? DEFAULT_KEEP_DEV_IMAGES,
+  );
+  const configuredKeepBuildkit = String(
+    config.keepBuildkit ?? process.env.FULLMAG_PROVISIONER_KEEP_BUILDKIT ?? DEFAULT_KEEP_BUILDKIT,
+  );
 
   const portalRequest = createPortalClient({ portalUrl, token, fetchImpl });
 
@@ -2360,6 +2458,78 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         },
         { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
       ).catch(() => {});
+    });
+
+  const buildExecCmd = config.execCommand ?? defaultBuildExecCommand;
+  let deferredPostBuildCleanup = false;
+  let deferredPostBuildMeta = null;
+
+  async function ensureStorageContext() {
+    if (cachedStorageContext) return cachedStorageContext;
+    cachedStorageContext = await resolveSharedStorageContext({
+      mainRepo: repoDir,
+      execCommand: buildExecCmd,
+    });
+    return cachedStorageContext;
+  }
+
+  const syncBuildsToHub = (explicitInventory = null) =>
+    withBuildSyncLock(async () => {
+      if (config.enableBuildInventory === false) return null;
+      try {
+        let inventory = explicitInventory;
+        if (!inventory) {
+          const storageCtx = await ensureStorageContext();
+          inventory = await scanBuiltPackages({
+            mainRepo: repoDir,
+            nodeId,
+            slots: slotPool.listSlots(),
+            execCommand: buildExecCmd,
+            maxBuiltVersions: configuredMaxBuiltVersions,
+            maxBuiltBytes: configuredMaxBuiltBytes,
+            gitMetaCache,
+            lastCleanup: lastCleanupReport,
+            storageContext: storageCtx,
+          });
+        }
+        await portalRequest(
+          "/api/provisioner/builds/sync",
+          inventory,
+          { ...(signal ? { signal } : {}), timeoutMs: 10_000 },
+        ).catch(() => {});
+        return inventory;
+      } catch {
+        cachedStorageContext = null;
+        return null;
+      }
+    });
+
+  const runBuildCacheCleanup = ({ trigger = "post_build", maxBuiltVersions } = {}) =>
+    withBuildCleanupLock(async () => {
+      const effectiveMaxVersions = resolveMaxBuiltVersions(maxBuiltVersions ?? configuredMaxBuiltVersions);
+      let storageCtx = null;
+      try {
+        storageCtx = await ensureStorageContext();
+      } catch {
+        cachedStorageContext = null;
+      }
+      const { report, inventory } = await runPostBuildCleanup({
+        mainRepo: repoDir,
+        nodeId,
+        slots: slotPool.listSlots(),
+        getSlots: () => slotPool.listSlots(),
+        trigger,
+        maxBuiltVersions: effectiveMaxVersions,
+        maxBuiltBytes: configuredMaxBuiltBytes,
+        keepDevImages: configuredKeepDevImages,
+        keepBuildkit: configuredKeepBuildkit,
+        execCommand: buildExecCmd,
+        gitMetaCache,
+        storageContext: storageCtx,
+      });
+      lastCleanupReport = report;
+      await syncBuildsToHub(inventory);
+      return report;
     });
 
   const configuredMaxSlots = Number(config.maxSlots ?? process.env.FULLMAG_PROVISIONER_MAX_SLOTS ?? 2);
@@ -2385,6 +2555,38 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
   const attemptToSlot = new Map();
 
+  const hasLeasedSlot = () => slotPool.listSlots().some((s) => s && s.state === "leased");
+
+  const schedulePostBuildCleanup = (info) => {
+    if (config.enableBuildInventory === false || config.enablePostBuildCleanup === false) {
+      return;
+    }
+    if (hasLeasedSlot()) {
+      deferredPostBuildCleanup = true;
+      deferredPostBuildMeta = info ?? deferredPostBuildMeta;
+      console.log(
+        JSON.stringify({
+          event: "testlab.fullmag_provisioner.post_build_cleanup_deferred_leased",
+          slot_id: info?.slotId ?? null,
+          reason: info?.reason ?? null,
+        }),
+      );
+      return;
+    }
+    deferredPostBuildCleanup = false;
+    deferredPostBuildMeta = null;
+    void runBuildCacheCleanup({ trigger: "post_build" }).catch((err) => {
+      console.error(
+        JSON.stringify({
+          event: "testlab.fullmag_provisioner.post_build_cleanup_error",
+          slot_id: info?.slotId ?? null,
+          reason: info?.reason ?? null,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    });
+  };
+
   const previousOnSlotChange = slotPool.onSlotChange;
   slotPool.onSlotChange = async (slotRecord) => {
     if (slotRecord?.state === "leased" && slotRecord.leased_attempt_id) {
@@ -2394,6 +2596,17 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       await previousOnSlotChange(slotRecord);
     }
     await syncSlotsToHub([slotRecord]);
+    if (deferredPostBuildCleanup && !hasLeasedSlot()) {
+      schedulePostBuildCleanup(deferredPostBuildMeta);
+    }
+  };
+
+  const previousOnPostBuildCleanup = slotPool.onPostBuildCleanupNeeded;
+  slotPool.onPostBuildCleanupNeeded = (info) => {
+    if (typeof previousOnPostBuildCleanup === "function") {
+      Promise.resolve(previousOnPostBuildCleanup(info)).catch(() => {});
+    }
+    schedulePostBuildCleanup(info);
   };
 
   const networkRegistry =
@@ -2413,6 +2626,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     },
   });
   await syncSlotsToHub(slotPool.listSlots());
+  await syncBuildsToHub().catch(() => {});
 
   const fastRpcConcurrency = Number(config.fastRpcConcurrency ?? 4);
   const cleanupConcurrency = Number(config.cleanupConcurrency ?? 4);
@@ -2421,6 +2635,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   const pollIdleMs = Math.max(10, Math.trunc(Number(config.pollIdleMs ?? POLL_MS)));
   const jobHeartbeatMs = Math.max(200, Math.trunc(Number(config.jobHeartbeatMs ?? 25_000)));
   const reapIdleIntervalMs = Math.max(1000, Math.trunc(Number(config.reapIdleIntervalMs ?? 60_000)));
+  const buildInventoryIntervalMs = Math.max(
+    5_000,
+    Math.trunc(Number(config.buildInventoryIntervalMs ?? 60_000)),
+  );
 
   const ctx = {
     portalUrl,
@@ -2438,7 +2656,14 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     jobHeartbeatMs,
     runnerUiContainer,
     runnerSolverContainer,
-    onBuildSettled: typeof config.onBuildSettled === "function" ? config.onBuildSettled : null,
+    syncBuildsToHub,
+    runBuildCacheCleanup,
+    onBuildSettled: async () => {
+      if (typeof config.onBuildSettled === "function") {
+        await config.onBuildSettled();
+      }
+      await syncBuildsToHub().catch(() => {});
+    },
   };
 
   const dispatcher = createProvisionerDispatcher({
@@ -2473,9 +2698,22 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   };
 
   const reapTimer = setInterval(() => {
-    slotPool.reapExpiredIdleSlots().catch(() => {});
+    slotPool
+      .reapExpiredIdleSlots()
+      .then((evicted) => {
+        if (Array.isArray(evicted) && evicted.length > 0) {
+          void syncBuildsToHub().catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, reapIdleIntervalMs);
   reapTimer.unref?.();
+
+  const buildInventoryTimer = setInterval(() => {
+    if (hasLeasedSlot()) return;
+    void syncBuildsToHub().catch(() => {});
+  }, buildInventoryIntervalMs);
+  buildInventoryTimer.unref?.();
 
   async function runLaneClaimLoop({ poolLane, lanes, leaseTtlS, loopWaitMs }) {
     while (!signal?.aborted) {
@@ -2563,7 +2801,9 @@ export async function runConcurrentProvisionerLoops(config = {}) {
     await dispatcher.drain();
   } finally {
     clearInterval(reapTimer);
+    clearInterval(buildInventoryTimer);
     slotPool.onSlotChange = previousOnSlotChange;
+    slotPool.onPostBuildCleanupNeeded = previousOnPostBuildCleanup;
   }
 }
 
