@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -24,6 +25,8 @@ import {
   defaultDiskProbe,
   defaultExecCommand,
   parseDfPkOutput,
+  sanitizeBuildLogLine,
+  startSlotContainerLogTailer,
 } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
 const slotDigest = "1234567890abcdef";
@@ -1760,5 +1763,216 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "9999999" }), 7 * 24 * 3600 * 1000);
     assert.equal(resolveSlotIdleTtlMs({ envIdleTtlS: "not-a-number" }), undefined);
     assert.equal(resolveSlotIdleTtlMs({ idleTtlMs: 90_000, envIdleTtlS: "3600" }), 90_000);
+  });
+
+  it("defaultExecCommand streams stdout and stderr lines incrementally via onLine without losing trailing partial lines", async () => {
+    const streamed: Array<{ stream: string; line: string }> = [];
+    const res = await defaultExecCommand(
+      process.execPath,
+      [
+        "-e",
+        [
+          "process.stdout.write('part1-');",
+          "setTimeout(() => {",
+          "  process.stdout.write('part2\\nline-two\\ntrailing-no-nl');",
+          "  process.stderr.write('err-line-1\\nerr-tail');",
+          "}, 15);",
+        ].join("\n"),
+      ],
+      {
+        onLine: (line: string, stream: "stdout" | "stderr") => {
+          streamed.push({ stream, line });
+        },
+      },
+    );
+    assert.equal(res.exitCode, 0);
+    assert.deepEqual(
+      streamed.filter((entry) => entry.stream === "stdout").map((entry) => entry.line),
+      ["part1-part2", "line-two", "trailing-no-nl"],
+    );
+    assert.deepEqual(
+      streamed.filter((entry) => entry.stream === "stderr").map((entry) => entry.line),
+      ["err-line-1", "err-tail"],
+    );
+  });
+
+  it("sanitizeBuildLogLine strips ANSI escapes, keeps latest carriage-return update, and caps overly long lines", () => {
+    assert.equal(sanitizeBuildLogLine("\x1b[32mCompiling\x1b[0m fullmag-core"), "Compiling fullmag-core");
+    assert.equal(sanitizeBuildLogLine("Progress 10%\rProgress 80%\r"), "Progress 80%");
+    assert.equal(sanitizeBuildLogLine("   \r\x1b[0m  "), "");
+    const capped = sanitizeBuildLogLine("x".repeat(1200));
+    assert.equal(capped.length, 1000);
+    assert.ok(capped.endsWith("…"));
+  });
+
+  it("startSlotContainerLogTailer tails backend/frontend containers, retries after No such container, throttles pnpm spam, emits heartbeats, and terminates children on stop()", async () => {
+    type FakeChild = EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      killedSignals: string[];
+      kill: (sig?: string) => boolean;
+    };
+    const makeFakeChild = (): FakeChild => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        killedSignals: [] as string[],
+        kill(sig = "SIGTERM") {
+          child.killedSignals.push(sig);
+          child.emit("close", 0);
+          return true;
+        },
+      });
+      return child;
+    };
+
+    const spawned: Array<{ name: string; child: FakeChild }> = [];
+    const logs: Array<{ line: string; stream: string }> = [];
+    let fakeNow = Date.parse("2026-12-19T08:00:00.000Z");
+
+    const tailer = startSlotContainerLogTailer({
+      composeProject: "fullmag-worktree-valid-slot-2-abc",
+      needsUi: true,
+      sinceIso: "2026-12-19T08:00:00.000Z",
+      pollIntervalMs: 30,
+      heartbeatIntervalMs: 60,
+      pnpmThrottleMs: 10_000,
+      now: () => fakeNow,
+      onLog: (line: string, stream = "build") => {
+        logs.push({ line, stream });
+      },
+      spawnImpl: ((_bin: string, args: string[]) => {
+        const name = args[args.length - 1] ?? "";
+        const child = makeFakeChild();
+        spawned.push({ name, child });
+        return child;
+      }) as unknown as typeof import("node:child_process").spawn,
+    });
+
+    try {
+      assert.equal(spawned.length, 2);
+      const firstBackend = spawned.find((s) => s.name.endsWith("-backend-1"))!.child;
+      const firstFrontend = spawned.find((s) => s.name.endsWith("-frontend-1"))!.child;
+
+      // Backend container doesn't exist yet -> daemon error must be suppressed and retried on next poll.
+      firstBackend.stderr.emit(
+        "data",
+        Buffer.from("Error response from daemon: No such container: fullmag-worktree-valid-slot-2-abc-backend-1\n"),
+      );
+      firstBackend.emit("close", 1);
+
+      // Frontend prints noisy pnpm progress bars (including workspace-prefixed lines) -> second one within 10s must be throttled.
+      firstFrontend.stdout.emit("data", Buffer.from("../..                                    | Progress: resolved 749, reused 1, downloaded 0, added 0\n"));
+      fakeNow += 2_000;
+      firstFrontend.stdout.emit("data", Buffer.from("../..                                    | Progress: resolved 749, reused 2, downloaded 0, added 0\n"));
+      firstFrontend.stdout.emit("data", Buffer.from("\x1b[32m▲ Next.js 15.0\x1b[0m\n"));
+
+      // Wait for poll retry to re-attach backend container.
+      await new Promise((r) => setTimeout(r, 45));
+      const backendAttachments = spawned.filter((s) => s.name.endsWith("-backend-1"));
+      assert.ok(backendAttachments.length >= 2, "Expected tailer to retry attaching backend container");
+      const activeBackend = backendAttachments[backendAttachments.length - 1]!.child;
+      activeBackend.stderr.emit("data", Buffer.from("backend-dev: phase=sync state=start files=13961\n"));
+      activeBackend.stderr.emit("data", Buffer.from("   Compiling fullmag-core v0.1.0\n"));
+
+      // Advance fake clock past heartbeat threshold and let heartbeat interval fire.
+      fakeNow += 35_000;
+      await new Promise((r) => setTimeout(r, 80));
+
+      const lines = logs.map((l) => l.line);
+      assert.equal(lines.some((l) => l.includes("No such container")), false);
+      assert.ok(lines.includes("[FRONTEND] ../..                                    | Progress: resolved 749, reused 1, downloaded 0, added 0"));
+      assert.equal(lines.includes("[FRONTEND] ../..                                    | Progress: resolved 749, reused 2, downloaded 0, added 0"), false);
+      assert.ok(lines.includes("[FRONTEND] ▲ Next.js 15.0"));
+      assert.ok(lines.includes("[BACKEND] backend-dev: phase=sync state=start files=13961"));
+      assert.ok(lines.includes("[BACKEND]    Compiling fullmag-core v0.1.0"));
+      assert.ok(lines.some((l) => l.includes("Budowanie i start kontenerów fullmag-worktree-valid-slot-2-abc w toku")));
+
+      tailer.stop();
+      assert.ok(activeBackend.killedSignals.includes("SIGTERM"));
+      assert.ok(firstFrontend.killedSignals.includes("SIGTERM"));
+    } finally {
+      tailer.stop();
+    }
+  });
+
+  it("SlotPoolManager.acquireSlot forwards milestones, launcher onLine output, and container tailer lifecycle (including stop() on failure)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-logs-"));
+    const mainRepo = path.join(root, "fullmag");
+    const logs: Array<{ line: string; stream: string }> = [];
+    let tailerStarts = 0;
+    let tailerStops = 0;
+    let failUp = false;
+
+    const pool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: root,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 30 }),
+      containerLogTailer: ({ composeProject, onLog }: { composeProject: string; onLog: (line: string, stream?: string) => void }) => {
+        tailerStarts += 1;
+        onLog(`[BACKEND] tailing ${composeProject}`, "build");
+        return {
+          markActivity() {},
+          stop() {
+            tailerStops += 1;
+          },
+        };
+      },
+      execCommand: async (_bin: string, args: string[], opts?: { onLine?: (line: string, stream: "stdout" | "stderr") => void }) => {
+        if (args.includes("scripts/docker_dev.py")) {
+          opts?.onLine?.("Container fullmag-backend Starting", "stderr");
+          if (failUp) {
+            opts?.onLine?.("Error: compose up failed", "stderr");
+            return { exitCode: 1, stdout: "", stderr: "compose up failed" };
+          }
+          opts?.onLine?.("{\"status\":\"ready\"}", "stdout");
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+      },
+      checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+        cleanGit: true,
+        backendCommitSha: commitSha,
+        frontendHttpOk: needsUi,
+      }),
+    });
+
+    try {
+      const sha1 = "a".repeat(40);
+      await pool.acquireSlot({
+        attemptId: "att-log-1",
+        commitSha: sha1,
+        needsUi: true,
+        onLog: (line: string, stream = "build") => logs.push({ line, stream }),
+      });
+      assert.equal(tailerStarts, 1);
+      assert.equal(tailerStops, 1);
+      const lines = logs.map((entry) => entry.line);
+      assert.ok(lines.some((l) => l.includes("Przygotowywanie nowego slotu valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("Tworzenie worktree valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("Uruchamianie docker_dev.py up dla grupy")));
+      assert.ok(lines.some((l) => l.includes("[BACKEND] tailing fullmag-worktree-valid-slot-1")));
+      assert.ok(lines.some((l) => l.includes("[LAUNCHER] Container fullmag-backend Starting")));
+      assert.ok(lines.some((l) => l.includes("gotowy do uruchomienia testu")));
+
+      // Verify tailer.stop() is ALWAYS called even when docker_dev.py up fails.
+      failUp = true;
+      await assert.rejects(
+        () =>
+          pool.acquireSlot({
+            attemptId: "att-log-2",
+            commitSha: "b".repeat(40),
+            needsUi: false,
+            onLog: (line: string, stream = "build") => logs.push({ line, stream }),
+          }),
+        /DOCKER_DEV_UP_FAILED/,
+      );
+      assert.equal(tailerStarts, 2);
+      assert.equal(tailerStops, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
