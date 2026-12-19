@@ -20533,6 +20533,135 @@
         ],
         "type": "object"
       },
+      "HysteresisAutoFieldEstimateSchema": {
+        "properties": {
+          "anisotropy_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "bias_parallel_offset_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "bounding_extents_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "characteristic_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "closure_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "demag_enabled": {
+            "type": "boolean"
+          },
+          "demag_factors": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "dmi_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "dominant_mechanism": {
+            "type": "string"
+          },
+          "estimated_adaptive_min_step_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_field_max_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_field_min_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_field_step_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "exchange_bias_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "exchange_length_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_axis": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "macrospin_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "recommended_max_probe_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "rkky_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "softest_layer_field_mT": {
+            "format": "double",
+            "type": "number"
+          },
+          "vortex_regime_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "field_axis",
+          "demag_enabled",
+          "demag_factors",
+          "vortex_regime_weight",
+          "macrospin_field_mT",
+          "closure_field_mT",
+          "anisotropy_field_mT",
+          "dmi_field_mT",
+          "rkky_field_mT",
+          "exchange_bias_field_mT",
+          "bias_parallel_offset_mT",
+          "characteristic_field_mT",
+          "softest_layer_field_mT",
+          "estimated_field_min_mT",
+          "estimated_field_max_mT",
+          "estimated_field_step_mT",
+          "estimated_adaptive_min_step_mT",
+          "recommended_max_probe_field_mT",
+          "dominant_mechanism"
+        ],
+        "type": "object"
+      },
       "HysteresisBookmarkPointRequest": {
         "properties": {
           "label": {
@@ -21070,6 +21199,7 @@
               "null"
             ]
           },
+          "auto_field_resolution": {},
           "convergence_quality_summary": {
             "oneOf": [
               {
@@ -22190,6 +22320,17 @@
         "properties": {
           "adaptive_refinement": {},
           "angular_family": {},
+          "auto_field_estimate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HysteresisAutoFieldEstimateSchema"
+              }
+            ]
+          },
+          "auto_field_schedule": {},
           "branch_mode": {
             "type": [
               "string",

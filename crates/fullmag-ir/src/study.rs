@@ -2599,6 +2599,8 @@ pub enum StudyIR {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive_refinement: Option<AdaptiveRefinementIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_field_schedule: Option<AutoFieldScheduleIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         record_electrical: bool,
@@ -3369,6 +3371,83 @@ pub struct AdaptiveRefinementIR {
     pub include_high_susceptibility: bool,
     #[serde(default = "default_adaptive_refinement_include_in_metrics")]
     pub include_in_metrics: bool,
+}
+
+fn default_auto_field_schedule_kind() -> String {
+    "auto_field_schedule".to_string()
+}
+
+fn default_auto_field_mode() -> String {
+    "physics_and_probe".to_string()
+}
+
+fn default_auto_field_true() -> bool {
+    true
+}
+
+fn default_auto_field_margin_factor() -> f64 {
+    1.25
+}
+
+fn default_auto_field_target_points_per_branch() -> u32 {
+    21
+}
+
+fn default_auto_field_adaptive_min_step_ratio() -> f64 {
+    0.1
+}
+
+fn default_auto_field_angular_policy() -> String {
+    "per_variant".to_string()
+}
+
+/// Requested physics-based automatic hysteresis field bounds and step policy.
+///
+/// Preserves the explicit `"auto"` intent in `ProblemIR` separately from
+/// planner/runtime resolved values recorded in provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(non_snake_case)]
+pub struct AutoFieldScheduleIR {
+    #[serde(default = "default_auto_field_schedule_kind")]
+    pub kind: String,
+    #[serde(default = "default_auto_field_mode")]
+    pub mode: String,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_min: bool,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_max: bool,
+    #[serde(default = "default_auto_field_true")]
+    pub auto_step: bool,
+    #[serde(default = "default_auto_field_margin_factor")]
+    pub margin_factor: f64,
+    #[serde(default = "default_auto_field_target_points_per_branch")]
+    pub target_points_per_branch: u32,
+    #[serde(default = "default_auto_field_true")]
+    pub enable_adaptive_refinement: bool,
+    #[serde(default = "default_auto_field_adaptive_min_step_ratio")]
+    pub adaptive_min_step_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_probe_field_mT: Option<f64>,
+    #[serde(default = "default_auto_field_angular_policy")]
+    pub angular_policy: String,
+}
+
+impl Default for AutoFieldScheduleIR {
+    fn default() -> Self {
+        Self {
+            kind: default_auto_field_schedule_kind(),
+            mode: default_auto_field_mode(),
+            auto_min: true,
+            auto_max: true,
+            auto_step: true,
+            margin_factor: default_auto_field_margin_factor(),
+            target_points_per_branch: default_auto_field_target_points_per_branch(),
+            enable_adaptive_refinement: true,
+            adaptive_min_step_ratio: default_auto_field_adaptive_min_step_ratio(),
+            max_probe_field_mT: None,
+            angular_policy: default_auto_field_angular_policy(),
+        }
+    }
 }
 
 fn default_hysteresis_angular_family_kind() -> String {

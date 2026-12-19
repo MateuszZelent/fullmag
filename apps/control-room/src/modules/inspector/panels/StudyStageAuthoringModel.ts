@@ -319,6 +319,13 @@ export interface StudyStageDraft {
   measurementAxisCustomVector: string;
   fieldScheduleMode: string;
   fieldSegments: string;
+  autoFieldMode?: string;
+  autoFieldMarginFactor?: string;
+  autoFieldTargetPoints?: string;
+  autoFieldAdaptiveRefinement?: boolean;
+  autoFieldAdaptiveMinStepRatio?: string;
+  autoFieldMaxProbeMt?: string;
+  autoFieldAngularPolicy?: string;
   denseWindows: string;
   saturationMode: string;
   maxProbeField: string;
@@ -700,6 +707,13 @@ const DEFAULT_HYSTERESIS_STAGE_DRAFT: StudyStageDraft = {
   measurementAxisCustomVector: "",
   fieldScheduleMode: "simple",
   fieldSegments: "[]",
+  autoFieldMode: "physics_and_probe",
+  autoFieldMarginFactor: "1.25",
+  autoFieldTargetPoints: "21",
+  autoFieldAdaptiveRefinement: true,
+  autoFieldAdaptiveMinStepRatio: "0.1",
+  autoFieldMaxProbeMt: "",
+  autoFieldAngularPolicy: "per_variant",
   denseWindows: "[]",
   saturationMode: "none",
   maxProbeField: "300.0",
@@ -1127,11 +1141,19 @@ export function createStudyStageDraft(
     }
 
     const fieldSchedule = asRecord(record?.field_schedule);
+    const autoFieldSchedule = asRecord(record?.auto_field_schedule);
     let fieldScheduleMode = "simple";
     let fieldSegments = "[]";
     if (fieldSchedule && Array.isArray(fieldSchedule.segments)) {
       fieldScheduleMode = "piecewise";
       fieldSegments = JSON.stringify(fieldSchedule.segments);
+    } else if (
+      autoFieldSchedule ||
+      String(record?.field_min_mT ?? "").trim().toLowerCase() === "auto" ||
+      String(record?.field_max_mT ?? "").trim().toLowerCase() === "auto" ||
+      String(record?.field_step_mT ?? "").trim().toLowerCase() === "auto"
+    ) {
+      fieldScheduleMode = "auto";
     }
 
     const legacyStartField = record?.start_field ?? record?.hysteresis_start_field;
@@ -1195,6 +1217,34 @@ export function createStudyStageDraft(
       ...measurementAxisDraft,
       fieldScheduleMode,
       fieldSegments,
+      autoFieldMode: scalarText(
+        autoFieldSchedule?.mode,
+        DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldMode ?? "physics_and_probe",
+      ),
+      autoFieldMarginFactor: scalarText(
+        autoFieldSchedule?.margin_factor,
+        DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldMarginFactor ?? "1.25",
+      ),
+      autoFieldTargetPoints: scalarText(
+        autoFieldSchedule?.target_points_per_branch,
+        DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldTargetPoints ?? "21",
+      ),
+      autoFieldAdaptiveRefinement:
+        typeof autoFieldSchedule?.enable_adaptive_refinement === "boolean"
+          ? autoFieldSchedule.enable_adaptive_refinement
+          : (DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldAdaptiveRefinement ?? true),
+      autoFieldAdaptiveMinStepRatio: scalarText(
+        autoFieldSchedule?.adaptive_min_step_ratio,
+        DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldAdaptiveMinStepRatio ?? "0.1",
+      ),
+      autoFieldMaxProbeMt: scalarText(
+        autoFieldSchedule?.max_probe_field_mT,
+        "",
+      ),
+      autoFieldAngularPolicy: scalarText(
+        autoFieldSchedule?.angular_policy,
+        DEFAULT_HYSTERESIS_STAGE_DRAFT.autoFieldAngularPolicy ?? "per_variant",
+      ),
       denseWindows: objectText(
         record?.schedule_refinements ?? record?.dense_windows,
       ),
@@ -1731,18 +1781,49 @@ export function studyStageDraftToSceneStage(
       ? parseJsonObjectValue(draft.storagePolicy.trim())
       : null;
 
+    const isAutoFieldSchedule = draft.fieldScheduleMode === "auto";
     const result: JsonObject = {
       ...physicalStageMetadata(draft),
       entrypoint_kind: "flat_hysteresis",
-      field_max_mT: requiredNumber(draft.fieldMaxMt, "field_max_mT"),
-      field_min_mT: requiredSignedNumber(draft.fieldMinMt, "field_min_mT"),
-      field_step_mT: requiredNumber(draft.fieldStepMt, "field_step_mT"),
       kind: "hysteresis",
       stage_id: requiredText(draft.stageId, "hysteresis"),
       measurement_axis: parseMeasurementAxisDraft(draft),
       branch_mode: draft.protocolKind || "major_loop",
       initial_protocol: draft.initialStatePolicy || "positive_saturation",
     };
+
+    if (isAutoFieldSchedule) {
+      const marginVal = Number((draft.autoFieldMarginFactor ?? "1.25").trim());
+      const targetPts = Number((draft.autoFieldTargetPoints ?? "21").trim());
+      const ratioVal = Number((draft.autoFieldAdaptiveMinStepRatio ?? "0.1").trim());
+      const maxProbeRaw = (draft.autoFieldMaxProbeMt ?? "").trim();
+      const maxProbeVal = maxProbeRaw ? Number(maxProbeRaw) : null;
+      const autoSchedule: JsonObject = {
+        kind: "auto_field_schedule",
+        mode: draft.autoFieldMode === "physics_only" ? "physics_only" : "physics_and_probe",
+        auto_min: true,
+        auto_max: true,
+        auto_step: true,
+        margin_factor: Number.isFinite(marginVal) && marginVal >= 1 ? marginVal : 1.25,
+        target_points_per_branch:
+          Number.isFinite(targetPts) && targetPts >= 3 ? Math.round(targetPts) : 21,
+        enable_adaptive_refinement: draft.autoFieldAdaptiveRefinement ?? true,
+        adaptive_min_step_ratio:
+          Number.isFinite(ratioVal) && ratioVal > 0 && ratioVal < 1 ? ratioVal : 0.1,
+        angular_policy:
+          draft.autoFieldAngularPolicy === "shared_envelope"
+            ? "shared_envelope"
+            : "per_variant",
+      };
+      if (maxProbeVal !== null && Number.isFinite(maxProbeVal) && maxProbeVal > 0) {
+        autoSchedule.max_probe_field_mT = maxProbeVal;
+      }
+      result.auto_field_schedule = autoSchedule;
+    } else {
+      result.field_max_mT = requiredNumber(draft.fieldMaxMt, "field_max_mT");
+      result.field_min_mT = requiredSignedNumber(draft.fieldMinMt, "field_min_mT");
+      result.field_step_mT = requiredNumber(draft.fieldStepMt, "field_step_mT");
+    }
 
     if (draft.initialStateRef.trim()) {
       result.initial_state_ref = draft.initialStateRef.trim();
@@ -2129,10 +2210,37 @@ export function validateStudyStageDraft(
   }
   if (draft.kind === "hysteresis") {
     validatePositiveNumber(issues, draft.torqueTolerance, "Torque tolerance", true);
-    validateSignedNumber(issues, draft.fieldMinMt, "Minimum field", true);
-    validateSignedNumber(issues, draft.fieldMaxMt, "Maximum field", true);
-    validatePositiveNumber(issues, draft.fieldStepMt, "Field step", true);
-    validateSimpleHysteresisFieldSchedule(issues, draft);
+    if (draft.fieldScheduleMode === "auto") {
+      const margin = finiteObjectNumber(draft.autoFieldMarginFactor ?? "1.25");
+      if (margin === null || margin < 1.0 || margin > 20.0) {
+        issues.push({
+          message: "Auto schedule safety margin must be between 1.0 and 20.0.",
+          severity: "error",
+        });
+      }
+      const pts = finiteObjectNumber(draft.autoFieldTargetPoints ?? "21");
+      if (pts === null || !Number.isInteger(pts) || pts < 3 || pts > 500) {
+        issues.push({
+          message: "Target points per branch must be an integer between 3 and 500.",
+          severity: "error",
+        });
+      }
+      const ratio = finiteObjectNumber(draft.autoFieldAdaptiveMinStepRatio ?? "0.1");
+      if (ratio === null || ratio <= 0 || ratio >= 1) {
+        issues.push({
+          message: "Adaptive min step ratio must be between 0 and 1.",
+          severity: "error",
+        });
+      }
+      if ((draft.autoFieldMaxProbeMt ?? "").trim()) {
+        validatePositiveNumber(issues, draft.autoFieldMaxProbeMt ?? "", "Max probe cap", true);
+      }
+    } else {
+      validateSignedNumber(issues, draft.fieldMinMt, "Minimum field", true);
+      validateSignedNumber(issues, draft.fieldMaxMt, "Maximum field", true);
+      validatePositiveNumber(issues, draft.fieldStepMt, "Field step", true);
+      validateSimpleHysteresisFieldSchedule(issues, draft);
+    }
     validateHysteresisInitialState(issues, draft);
     validateHysteresisOrientation(issues, draft);
     validateHysteresisMeasurementAxis(issues, draft);
@@ -2973,7 +3081,8 @@ function validateSimpleHysteresisFieldSchedule(
   issues: StudyStageDraftValidation[],
   draft: StudyStageDraft,
 ): void {
-  if (draft.fieldScheduleMode === "piecewise") return;
+  if (draft.fieldScheduleMode === "piecewise" || draft.fieldScheduleMode === "auto") return;
+  if (draft.fieldScheduleMode === "auto") return;
   const fieldMin = finiteObjectNumber(draft.fieldMinMt);
   const fieldMax = finiteObjectNumber(draft.fieldMaxMt);
   const fieldStep = finiteObjectNumber(draft.fieldStepMt);
@@ -3622,6 +3731,7 @@ function validateMinorLoopEnvelope(
       severity: "error",
     });
   }
+  if (draft.fieldScheduleMode === "auto") return;
   const fieldMin = finiteObjectNumber(draft.fieldMinMt);
   const fieldMax = finiteObjectNumber(draft.fieldMaxMt);
   if (fieldMin === null || fieldMax === null) return;

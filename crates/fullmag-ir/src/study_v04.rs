@@ -1,6 +1,7 @@
 use crate::waveguide_mesh::WaveguideCrossSectionMeshIR;
 use crate::{
-    AdaptiveRefinementIR, BiasFieldSweepIR, DynamicsIR, EigenDampingPolicyIR, EigenNormalizationIR,
+    AdaptiveRefinementIR, AutoFieldScheduleIR, BiasFieldSweepIR, DynamicsIR, EigenDampingPolicyIR,
+    EigenNormalizationIR,
     EigenOperatorConfigIR, EigenTargetIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR,
     FieldOrientationIR, FieldScheduleIR, FieldUnitProvenanceIR, FieldWindowIR,
     FrequencyExcitationIR, FrequencyResponseNormalizationIR, FrequencyResponseSolverPolicyIR,
@@ -224,6 +225,8 @@ pub enum StudyIRV04 {
         schedule_refinements: Option<Vec<FieldWindowIR>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive_refinement: Option<AdaptiveRefinementIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_field_schedule: Option<AutoFieldScheduleIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -534,6 +537,7 @@ impl StudyIRV04 {
                 field_schedule,
                 schedule_refinements,
                 adaptive_refinement,
+                auto_field_schedule,
                 minor_loops,
                 record_electrical,
                 per_layer_magnetization,
@@ -562,6 +566,7 @@ impl StudyIRV04 {
                 field_schedule: field_schedule.clone(),
                 schedule_refinements: schedule_refinements.clone(),
                 adaptive_refinement: adaptive_refinement.clone(),
+                auto_field_schedule: auto_field_schedule.clone(),
                 minor_loops: minor_loops.clone(),
                 record_electrical: *record_electrical,
                 per_layer_magnetization: *per_layer_magnetization,

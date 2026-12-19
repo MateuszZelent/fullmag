@@ -22,8 +22,8 @@ use crate::schemas::hysteresis::{
     HysteresisFieldUnitProvenanceSchema, HysteresisMinorLoopSchema, HysteresisOrientationSchema,
     HysteresisPointSchema, HysteresisProgressSchema, HysteresisProtocolSchema,
     HysteresisResolvedSettleStepSchema, HysteresisSettlePipelineSchema,
-    HysteresisSettleTraceEntrySchema, HysteresisStagePlanSchema, HysteresisStageSaturationSchema,
-    HysteresisStorageEstimateSchema,
+    HysteresisAutoFieldEstimateSchema, HysteresisSettleTraceEntrySchema, HysteresisStagePlanSchema,
+    HysteresisStageSaturationSchema, HysteresisStorageEstimateSchema,
 };
 use crate::schemas::preparation::{
     LivePreparationMaterializationRequest, LivePreparationMaterializationResource,
@@ -1016,7 +1016,10 @@ pub async fn get_hysteresis_plan(
     let request_context = crate::capture_current_live_request_context(&state).await?;
     let stage = resolve_hysteresis_scene_stage(&state, &stage_id).await?;
     let site_count = current_hysteresis_storage_site_count(&state).await;
-    let storage_estimate = estimate_hysteresis_storage(&stage.value, site_count);
+    let auto_field_estimate =
+        estimate_hysteresis_auto_field_for_current_scene(&state, &stage.value).await;
+    let storage_estimate =
+        estimate_hysteresis_storage(&stage.value, site_count, auto_field_estimate.as_ref());
     let resource = HysteresisStagePlanSchema {
         revision: stage.revision,
         stage_id: stage.stage_id,
@@ -1032,6 +1035,8 @@ pub async fn get_hysteresis_plan(
         schedule_refinements: stage.value.get("schedule_refinements").cloned(),
         angular_family: stage.value.get("angular_family").cloned(),
         adaptive_refinement: stage.value.get("adaptive_refinement").cloned(),
+        auto_field_schedule: stage.value.get("auto_field_schedule").cloned(),
+        auto_field_estimate,
         minor_loops: stage.value.get("minor_loops").cloned(),
         branch_mode: value_string(stage.value.get("branch_mode")),
         storage_estimate: Some(storage_estimate),
@@ -1040,11 +1045,380 @@ pub async fn get_hysteresis_plan(
     Ok(Json(resource))
 }
 
+async fn estimate_hysteresis_auto_field_for_current_scene(
+    state: &Arc<AppState>,
+    stage: &serde_json::Map<String, Value>,
+) -> Option<HysteresisAutoFieldEstimateSchema> {
+    let guard = state.current_live_state.read().await;
+    let scene = guard.as_ref()?.scene_document.as_ref()?;
+    Some(estimate_hysteresis_auto_field_from_scene(scene, stage))
+}
+
+fn scene_value_vec3(value: Option<&Value>) -> Option<[f64; 3]> {
+    let arr = value?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let out = [arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+fn scene_object_extents(obj: &fullmag_authoring::SceneObject) -> (Option<[f64; 3]>, bool) {
+    let kind = obj.geometry.geometry_kind.trim().to_ascii_lowercase();
+    let is_sphere = kind == "sphere";
+    if let (Some(lo), Some(hi)) = (obj.geometry.bounds_min, obj.geometry.bounds_max) {
+        let ext = [
+            (hi[0] - lo[0]).abs(),
+            (hi[1] - lo[1]).abs(),
+            (hi[2] - lo[2]).abs(),
+        ];
+        if ext.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return (Some(ext), is_sphere);
+        }
+    }
+    let params = &obj.geometry.geometry_params;
+    let scale = obj.transform.scale;
+    let raw = if let Some(size) = scene_value_vec3(params.get("size")) {
+        Some(size)
+    } else if let Some(radii) = scene_value_vec3(params.get("radii")) {
+        Some([2.0 * radii[0], 2.0 * radii[1], 2.0 * radii[2]])
+    } else if let Some(radius) = params.get("radius").and_then(Value::as_f64) {
+        let height = params
+            .get("height")
+            .and_then(Value::as_f64)
+            .unwrap_or(2.0 * radius);
+        Some([2.0 * radius, 2.0 * radius, height])
+    } else if let (Some(length), Some(width), Some(height)) = (
+        params.get("length").and_then(Value::as_f64),
+        params.get("width").and_then(Value::as_f64),
+        params.get("height").and_then(Value::as_f64),
+    ) {
+        Some([length, width, height])
+    } else {
+        None
+    };
+    let scaled = raw
+        .map(|e| [e[0].abs() * scale[0].abs(), e[1].abs() * scale[1].abs(), e[2].abs() * scale[2].abs()])
+        .filter(|e| e.iter().all(|v| v.is_finite() && *v > 0.0));
+    (scaled, is_sphere)
+}
+
+fn stage_field_axis_from_json(stage: &serde_json::Map<String, Value>) -> [f64; 3] {
+    use fullmag_plan::hysteresis_auto::normalize_axis_or_z;
+
+    if let Some(ori) = stage.get("orientation").and_then(Value::as_object) {
+        match ori.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "preset" => match ori.get("preset_name").and_then(Value::as_str).unwrap_or("") {
+                "in_plane_x" => return [1.0, 0.0, 0.0],
+                "in_plane_y" => return [0.0, 1.0, 0.0],
+                "oop_positive" => return [0.0, 0.0, 1.0],
+                "oop_negative" => return [0.0, 0.0, -1.0],
+                _ => {}
+            },
+            "sample" => {
+                let theta = ori
+                    .get("theta_deg")
+                    .or_else(|| ori.get("theta"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .to_radians();
+                let phi = ori
+                    .get("phi_deg")
+                    .or_else(|| ori.get("phi"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .to_radians();
+                return normalize_axis_or_z([
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ]);
+            }
+            "global" | "global_vector" => {
+                if let Some(vec) = scene_value_vec3(ori.get("vector")) {
+                    return normalize_axis_or_z(vec);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(dir) = scene_value_vec3(stage.get("direction")) {
+        return normalize_axis_or_z(dir);
+    }
+    [0.0, 0.0, 1.0]
+}
+
+fn estimate_hysteresis_auto_field_from_scene(
+    scene: &fullmag_authoring::SceneDocument,
+    stage: &serde_json::Map<String, Value>,
+) -> HysteresisAutoFieldEstimateSchema {
+    use fullmag_authoring::{SceneCouplingParameters, ScriptBuilderMagneticInteractionKind};
+    use fullmag_plan::hysteresis_auto::{
+        estimate_hysteresis_auto_field_from_inputs, normalize_axis_or_z, AutoFieldBodyInput,
+        AutoFieldModelInput,
+    };
+
+    let field_axis = stage_field_axis_from_json(stage);
+    let bias_field_m_t = scene_value_vec3(stage.get("bias_field_mT"));
+    let auto_schedule: fullmag_ir::AutoFieldScheduleIR = stage
+        .get("auto_field_schedule")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let mat_by_id: HashMap<&str, &fullmag_authoring::SceneMaterialAsset> = scene
+        .materials
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    let mat_by_name: HashMap<&str, &fullmag_authoring::SceneMaterialAsset> = scene
+        .materials
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+
+    let mut demag_enabled = scene.study.demag_enabled;
+    let mut global_dmi_j_per_m2 = scene
+        .study
+        .rotated_interfacial_dmi
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .unwrap_or(0.0);
+
+    let periodic_axes = match scene.study.pbc.as_ref().and_then(|inner| inner.as_ref()) {
+        Some(pbc) if pbc.demag != fullmag_ir::FdmDemagPeriodicityIR::Open => [
+            pbc.axes[0] == fullmag_ir::AxisBoundary::Periodic,
+            pbc.axes[1] == fullmag_ir::AxisBoundary::Periodic,
+            pbc.axes[2] == fullmag_ir::AxisBoundary::Periodic,
+        ],
+        _ => [false, false, false],
+    };
+
+    let mut max_rkky_j_per_m2 = 0.0_f64;
+    for coupling in &scene.couplings {
+        if !coupling.enabled {
+            continue;
+        }
+        match coupling.parameters {
+            SceneCouplingParameters::Rkky { j1 } if j1.is_finite() => {
+                max_rkky_j_per_m2 = max_rkky_j_per_m2.max(j1.abs());
+            }
+            SceneCouplingParameters::InterlayerExchange { j1, j2 } => {
+                let total = j1.abs() + j2.unwrap_or(0.0).abs();
+                if total.is_finite() {
+                    max_rkky_j_per_m2 = max_rkky_j_per_m2.max(total);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut max_exchange_bias_j_per_m2 = 0.0_f64;
+    let mut exchange_bias_parallel_j_per_m2 = 0.0_f64;
+    for eb_entry in &scene.exchange_bias_interfaces {
+        let Some(eb) = eb_entry.known() else {
+            continue;
+        };
+        if !eb.enabled || !eb.j_eb.is_finite() {
+            continue;
+        }
+        max_exchange_bias_j_per_m2 = max_exchange_bias_j_per_m2.max(eb.j_eb.abs());
+        let dir = normalize_axis_or_z(eb.direction);
+        let proj = eb.j_eb
+            * (dir[0] * field_axis[0] + dir[1] * field_axis[1] + dir[2] * field_axis[2]);
+        if proj.abs() > exchange_bias_parallel_j_per_m2.abs() {
+            exchange_bias_parallel_j_per_m2 = proj;
+        }
+    }
+
+    let mut bodies = Vec::new();
+    for obj in &scene.objects {
+        let Some(mat_asset) = mat_by_id
+            .get(obj.material_ref.as_str())
+            .or_else(|| mat_by_name.get(obj.material_ref.as_str()))
+            .copied()
+        else {
+            continue;
+        };
+        let props = &mat_asset.properties;
+        let ms = props.ms.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if ms <= 0.0 {
+            continue;
+        }
+        let mut uniaxial_axis = [0.0, 0.0, 1.0];
+        let mut stack_ku1 = props.ku1.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let mut stack_dmi = props
+            .dind
+            .filter(|v| v.is_finite())
+            .map(f64::abs)
+            .unwrap_or(0.0)
+            .max(
+                props
+                    .dbulk
+                    .filter(|v| v.is_finite())
+                    .map(f64::abs)
+                    .unwrap_or(0.0),
+            );
+        for entry in &obj.physics_stack {
+            if !entry.enabled {
+                continue;
+            }
+            match entry.kind {
+                ScriptBuilderMagneticInteractionKind::Demag => {
+                    demag_enabled = true;
+                }
+                ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy => {
+                    if let Some(params) = entry.params.as_ref() {
+                        if let Some(axis) = scene_value_vec3(params.get("axis").or_else(|| params.get("u"))) {
+                            uniaxial_axis = normalize_axis_or_z(axis);
+                        }
+                        if let Some(ku) = params
+                            .get("Ku1")
+                            .or_else(|| params.get("ku1"))
+                            .or_else(|| params.get("K"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                        {
+                            if stack_ku1 == 0.0 {
+                                stack_ku1 = ku;
+                            }
+                        }
+                    }
+                }
+                ScriptBuilderMagneticInteractionKind::InterfacialDmi
+                | ScriptBuilderMagneticInteractionKind::RotatedInterfacialDmi
+                | ScriptBuilderMagneticInteractionKind::BulkDmi => {
+                    if let Some(d) = entry
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("D").or_else(|| p.get("d")))
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                    {
+                        stack_dmi = stack_dmi.max(d.abs());
+                        global_dmi_j_per_m2 = global_dmi_j_per_m2.max(d.abs());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut ks_sum = 0.0;
+        let mut ks_normal = None;
+        for ia_entry in &scene.interfacial_anisotropies {
+            let Some(ia) = ia_entry.known() else {
+                continue;
+            };
+            if !ia.enabled || !ia.k_s.is_finite() {
+                continue;
+            }
+            let selector_matches = |id: &str| match &ia.surface_selector {
+                fullmag_authoring::SceneSurfaceSelector::BoxFace { object_id, .. }
+                | fullmag_authoring::SceneSurfaceSelector::AxialCap { object_id, .. } => {
+                    object_id == id
+                }
+                fullmag_authoring::SceneSurfaceSelector::InterfaceMarker {
+                    minus_object_id,
+                    plus_object_id,
+                    ..
+                } => minus_object_id == id || plus_object_id == id,
+                fullmag_authoring::SceneSurfaceSelector::MultilayerFacePair {
+                    lower_object_id,
+                    upper_object_id,
+                    ..
+                } => lower_object_id == id || upper_object_id == id,
+            };
+            if selector_matches(&obj.id)
+                || selector_matches(&obj.name)
+                || scene.objects.len() == 1
+            {
+                ks_sum += ia.k_s;
+                ks_normal = Some(normalize_axis_or_z(ia.normal));
+            }
+        }
+
+        let (extents_m, is_sphere) = scene_object_extents(obj);
+        bodies.push(AutoFieldBodyInput {
+            name: obj.name.clone(),
+            extents_m,
+            is_sphere,
+            ms_a_per_m: ms,
+            a_ex_j_per_m: props.aex.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+            ku1_j_per_m3: stack_ku1,
+            ku2_j_per_m3: props.ku2.filter(|v| v.is_finite()).unwrap_or(0.0),
+            uniaxial_axis,
+            kc1_j_per_m3: props.kc1.filter(|v| v.is_finite()).unwrap_or(0.0),
+            kc2_j_per_m3: props.kc2.filter(|v| v.is_finite()).unwrap_or(0.0),
+            dmi_j_per_m2: stack_dmi,
+            interfacial_ks_j_per_m2: ks_sum,
+            interfacial_normal: ks_normal,
+        });
+    }
+
+    let model = AutoFieldModelInput {
+        bodies,
+        demag_enabled,
+        periodic_axes,
+        global_dmi_j_per_m2,
+        max_rkky_j_per_m2,
+        max_exchange_bias_j_per_m2,
+        exchange_bias_parallel_j_per_m2,
+    };
+    let est = estimate_hysteresis_auto_field_from_inputs(
+        &model,
+        field_axis,
+        bias_field_m_t,
+        value_f64(stage.get("field_min_mT")),
+        value_f64(stage.get("field_max_mT")),
+        &auto_schedule,
+    );
+
+    HysteresisAutoFieldEstimateSchema {
+        field_axis: est.field_axis,
+        demag_enabled: est.demag_enabled,
+        demag_factors: est.demag_factors,
+        bounding_extents_m: est.bounding_extents_m,
+        exchange_length_m: est.exchange_length_m,
+        vortex_regime_weight: est.vortex_regime_weight,
+        macrospin_field_m_t: est.macrospin_field_mT,
+        closure_field_m_t: est.closure_field_mT,
+        anisotropy_field_m_t: est.anisotropy_field_mT,
+        dmi_field_m_t: est.dmi_field_mT,
+        rkky_field_m_t: est.rkky_field_mT,
+        exchange_bias_field_m_t: est.exchange_bias_field_mT,
+        bias_parallel_offset_m_t: est.bias_parallel_offset_mT,
+        characteristic_field_m_t: est.characteristic_field_mT,
+        softest_layer_field_m_t: est.softest_layer_field_mT,
+        estimated_field_min_m_t: est.estimated_field_min_mT,
+        estimated_field_max_m_t: est.estimated_field_max_mT,
+        estimated_field_step_m_t: est.estimated_field_step_mT,
+        estimated_adaptive_min_step_m_t: est.estimated_adaptive_min_step_mT,
+        recommended_max_probe_field_m_t: est.recommended_max_probe_field_mT,
+        dominant_mechanism: est.dominant_mechanism,
+        warnings: est.warnings,
+    }
+}
+
 fn estimate_hysteresis_storage(
     stage: &serde_json::Map<String, Value>,
     site_count: Option<u64>,
+    auto_estimate: Option<&HysteresisAutoFieldEstimateSchema>,
 ) -> HysteresisStorageEstimateSchema {
-    let point_count = Some(materialize_hysteresis_stage_field_values(stage).len() as u64);
+    let mut stage_for_points = stage.clone();
+    if stage.get("auto_field_schedule").is_some() {
+        if let Some(est) = auto_estimate {
+            stage_for_points
+                .entry("field_min_mT".to_string())
+                .or_insert_with(|| Value::from(est.estimated_field_min_m_t));
+            stage_for_points
+                .entry("field_max_mT".to_string())
+                .or_insert_with(|| Value::from(est.estimated_field_max_m_t));
+            stage_for_points
+                .entry("field_step_mT".to_string())
+                .or_insert_with(|| Value::from(est.estimated_field_step_m_t));
+        }
+    }
+    let point_count = Some(materialize_hysteresis_stage_field_values(&stage_for_points).len() as u64);
     let storage = stage.get("storage");
     let (policy, snapshot_count, mut warnings) =
         estimate_hysteresis_snapshot_count(storage, point_count);

@@ -224,6 +224,29 @@ pub struct HysteresisMetrics {
     pub bias_field_mT: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bias_field_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_field_resolution: Option<HysteresisAutoFieldResolution>,
+}
+
+/// Auditable resolution provenance for physics-based automatic hysteresis field schedules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(non_snake_case)]
+pub struct HysteresisAutoFieldResolution {
+    pub requested: fullmag_ir::AutoFieldScheduleIR,
+    pub analytical_estimate: fullmag_plan::hysteresis_auto::HysteresisAutoFieldEstimate,
+    pub probe_executed: bool,
+    pub probe_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_verified_h_sat_pos_mT: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_verified_h_sat_neg_mT: Option<f64>,
+    pub probe_point_count: usize,
+    pub resolved_field_min_mT: f64,
+    pub resolved_field_max_mT: f64,
+    pub resolved_field_step_mT: f64,
+    pub synthesized_adaptive_refinement: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_adaptive_min_step_mT: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +630,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         field_schedule,
         schedule_refinements,
         adaptive_refinement,
+        auto_field_schedule,
         minor_loops,
         record_electrical,
         per_layer_magnetization_flag,
@@ -631,6 +655,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         field_schedule,
         schedule_refinements,
         adaptive_refinement,
+        auto_field_schedule,
         minor_loops,
         record_electrical,
         per_layer_magnetization,
@@ -658,6 +683,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             field_schedule,
             schedule_refinements,
             adaptive_refinement,
+            auto_field_schedule,
             minor_loops,
             *record_electrical,
             *per_layer_magnetization,
@@ -768,17 +794,6 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let u_H = hysteresis_field_axis(orientation.as_ref(), *direction);
     let u_meas = hysteresis_measurement_axis(measurement_axis, u_H, plan)?;
 
-    let sweep_plan = materialize_hysteresis_field_plan(
-        *field_min_mT,
-        *field_max_mT,
-        *field_step_mT,
-        field_values_mT.as_deref(),
-        field_schedule.as_ref(),
-        schedule_refinements.as_deref(),
-        branch_mode,
-    );
-    let sweep_values_mT: Vec<f64> = sweep_plan.iter().map(|entry| entry.field_value_mT).collect();
-
     let mut current_m = match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => fdm.initial_magnetization.clone(),
         BackendPlanIR::FdmMultilayer(multilayer) => multilayer
@@ -808,11 +823,6 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let family_initial_m = current_m.clone();
 
     let mut hysteresis_points = Vec::new();
-    let needs_branch_parent_states = minor_loops.is_some()
-        || adaptive_refinement
-            .as_ref()
-            .is_some_and(|policy| policy.enabled);
-    let mut major_point_states = needs_branch_parent_states.then(Vec::new);
     let mut settle_trace = Vec::new();
     let mut steps_stats = Vec::new();
     let mut global_step_count = 0;
@@ -820,10 +830,87 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     let mut final_execution_provenance = crate::types::ExecutionProvenance::default();
     let mut saturation_result: Option<HysteresisSaturationResult> = None;
     let mut stop_after_saturation_probe = false;
-    let mut preparation_field_mT =
-        hysteresis_preparation_field_mT(initial_protocol, saturation.as_ref(), &sweep_values_mT);
     let averaging = hysteresis_averaging_context(&plan.backend_plan);
     let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
+
+    let mut effective_field_min_mT = *field_min_mT;
+    let mut effective_field_max_mT = *field_max_mT;
+    let mut effective_field_step_mT = *field_step_mT;
+    let mut effective_adaptive_refinement = adaptive_refinement.clone();
+    let mut auto_field_resolution: Option<HysteresisAutoFieldResolution> = None;
+
+    if let Some(auto_cfg) = auto_field_schedule.as_ref() {
+        let shared_family_axes: Option<Vec<[f64; 3]>> = angular_family
+            .as_ref()
+            .filter(|_| auto_cfg.angular_policy == "shared_envelope")
+            .map(|family| {
+                let mut axes = vec![u_H];
+                for variant in &family.variants {
+                    axes.push(hysteresis_field_axis(Some(&variant.orientation), None));
+                }
+                axes
+            });
+        let auto_run = resolve_hysteresis_auto_field_runtime(
+            &plan.backend_plan,
+            &fem_mesh_generation_id,
+            problem,
+            &current_m,
+            u_H,
+            shared_family_axes.as_deref(),
+            resolved_bias.bias_field_mT,
+            *field_min_mT,
+            *field_max_mT,
+            *field_step_mT,
+            initial_protocol,
+            branch_mode,
+            saturation.as_ref(),
+            effective_adaptive_refinement.as_ref(),
+            auto_cfg,
+            settle_pipeline.as_ref(),
+            until_seconds,
+            display_selection,
+            interrupt_requested,
+            initial_snapshot,
+            on_step,
+            &mut performance,
+            backend_session,
+        )?;
+        effective_field_min_mT = Some(auto_run.resolution.resolved_field_min_mT);
+        effective_field_max_mT = Some(auto_run.resolution.resolved_field_max_mT);
+        effective_field_step_mT = Some(auto_run.resolution.resolved_field_step_mT);
+        if effective_adaptive_refinement.is_none() {
+            effective_adaptive_refinement = auto_run.synthesized_adaptive_refinement;
+        }
+        final_status = combine_run_status(final_status, auto_run.status);
+        merge_hysteresis_execution_provenance(
+            &mut final_execution_provenance,
+            &auto_run.execution_provenance,
+        );
+        append_stage_steps(&mut steps_stats, &mut global_step_count, auto_run.steps);
+        settle_trace.extend(auto_run.trace);
+        if saturation.is_none() && auto_run.saturation_result.is_some() {
+            saturation_result = auto_run.saturation_result;
+        }
+        auto_field_resolution = Some(auto_run.resolution);
+    }
+
+    let sweep_plan = materialize_hysteresis_field_plan(
+        effective_field_min_mT,
+        effective_field_max_mT,
+        effective_field_step_mT,
+        field_values_mT.as_deref(),
+        field_schedule.as_ref(),
+        schedule_refinements.as_deref(),
+        branch_mode,
+    );
+    let sweep_values_mT: Vec<f64> = sweep_plan.iter().map(|entry| entry.field_value_mT).collect();
+    let needs_branch_parent_states = minor_loops.is_some()
+        || effective_adaptive_refinement
+            .as_ref()
+            .is_some_and(|policy| policy.enabled);
+    let mut major_point_states = needs_branch_parent_states.then(Vec::new);
+    let mut preparation_field_mT =
+        hysteresis_preparation_field_mT(initial_protocol, saturation.as_ref(), &sweep_values_mT);
 
     if matches!(
         initial_protocol.as_str(),
@@ -1196,12 +1283,13 @@ fn run_planned_hysteresis_with_live_preview_and_session(
             }
             hysteresis_points.push(point);
 
-            let mut partial_metrics = calculate_metrics_with_weighting(
+            let mut partial_metrics = calculate_metrics_with_saturation_result(
                 &hysteresis_points,
                 initial_protocol,
                 saturation.as_ref(),
                 preparation_field_mT,
                 &averaging.weighting,
+                saturation_result.as_ref(),
             );
             attach_hysteresis_electrical_metrics(
                 &mut partial_metrics,
@@ -1211,12 +1299,13 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 resolved_circuit_id.as_deref(),
             );
             attach_hysteresis_bias_provenance(&mut partial_metrics, resolved_bias);
+            partial_metrics.auto_field_resolution = auto_field_resolution.clone();
             write_hysteresis_progress_artifacts(
                 output_dir,
                 &hysteresis_points,
                 &partial_metrics,
                 &settle_trace,
-                adaptive_refinement.as_ref(),
+                effective_adaptive_refinement.as_ref(),
                 stage_id,
             )?;
 
@@ -1261,17 +1350,14 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         }
     }
 
-    let mut metrics = calculate_metrics_with_weighting(
+    let mut metrics = calculate_metrics_with_saturation_result(
         &hysteresis_points,
         initial_protocol,
         saturation.as_ref(),
         preparation_field_mT,
         &averaging.weighting,
+        saturation_result.as_ref(),
     );
-    if let Some(result) = saturation_result.as_ref() {
-        metrics.saturation_status = result.status.clone();
-        metrics.saturation_preparation_field_mT = result.preparation_field_mT;
-    }
     attach_hysteresis_electrical_metrics(
         &mut metrics,
         &hysteresis_points,
@@ -1280,6 +1366,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         resolved_circuit_id.as_deref(),
     );
     attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
+    metrics.auto_field_resolution = auto_field_resolution.clone();
 
     annotate_hysteresis_points_for_artifact(&mut hysteresis_points, stage_id);
     if let Some(states) = major_point_states.as_mut() {
@@ -1298,7 +1385,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         &hysteresis_points,
         &metrics,
         &settle_trace,
-        adaptive_refinement.as_ref(),
+        effective_adaptive_refinement.as_ref(),
         stage_id,
     )?;
     let mut angular_family_variant_runs: Vec<(String, HysteresisAngularFamilyVariantRun)> =
@@ -1314,6 +1401,61 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 {
                     continue;
                 }
+                let variant_sweep_values: Vec<f64> = if let Some(auto_cfg) = auto_field_schedule
+                    .as_ref()
+                    .filter(|cfg| cfg.angular_policy == "per_variant")
+                {
+                    let variant_axis = hysteresis_field_axis(Some(&variant.orientation), None);
+                    let variant_auto = resolve_hysteresis_auto_field_runtime(
+                        &plan.backend_plan,
+                        &fem_mesh_generation_id,
+                        problem,
+                        &family_initial_m,
+                        variant_axis,
+                        None,
+                        resolved_bias.bias_field_mT,
+                        *field_min_mT,
+                        *field_max_mT,
+                        *field_step_mT,
+                        initial_protocol,
+                        branch_mode,
+                        saturation.as_ref(),
+                        effective_adaptive_refinement.as_ref(),
+                        auto_cfg,
+                        settle_pipeline.as_ref(),
+                        until_seconds,
+                        display_selection,
+                        interrupt_requested,
+                        false,
+                        on_step,
+                        &mut performance,
+                        backend_session,
+                    )?;
+                    final_status = combine_run_status(final_status, variant_auto.status);
+                    merge_hysteresis_execution_provenance(
+                        &mut final_execution_provenance,
+                        &variant_auto.execution_provenance,
+                    );
+                    append_stage_steps(
+                        &mut steps_stats,
+                        &mut global_step_count,
+                        variant_auto.steps,
+                    );
+                    materialize_hysteresis_field_plan(
+                        Some(variant_auto.resolution.resolved_field_min_mT),
+                        Some(variant_auto.resolution.resolved_field_max_mT),
+                        Some(variant_auto.resolution.resolved_field_step_mT),
+                        None,
+                        None,
+                        schedule_refinements.as_deref(),
+                        branch_mode,
+                    )
+                    .into_iter()
+                    .map(|entry| entry.field_value_mT)
+                    .collect()
+                } else {
+                    sweep_values_mT.clone()
+                };
                 let variant_run = run_hysteresis_angular_family_variant(
                     variant,
                     plan,
@@ -1321,7 +1463,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     problem,
                     output_dir,
                     &family_initial_m,
-                    &sweep_values_mT,
+                    &variant_sweep_values,
                     measurement_axis,
                     storage.as_ref(),
                     settle_pipeline.as_ref(),
@@ -1350,9 +1492,10 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     }
 
     if !stop_after_saturation_probe {
-        if let (Some(policy), Some(states)) =
-            (adaptive_refinement.as_ref(), major_point_states.as_deref())
-        {
+        if let (Some(policy), Some(states)) = (
+            effective_adaptive_refinement.as_ref(),
+            major_point_states.as_deref(),
+        ) {
             let adaptive_run = run_hysteresis_adaptive_refinement(
                 policy,
                 states,
@@ -1384,17 +1527,14 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     &hysteresis_points,
                     &adaptive_run.artifact.points,
                 );
-                metrics = calculate_metrics_with_weighting(
+                metrics = calculate_metrics_with_saturation_result(
                     &metric_points,
                     initial_protocol,
                     saturation.as_ref(),
                     preparation_field_mT,
                     &averaging.weighting,
+                    saturation_result.as_ref(),
                 );
-                if let Some(result) = saturation_result.as_ref() {
-                    metrics.saturation_status = result.status.clone();
-                    metrics.saturation_preparation_field_mT = result.preparation_field_mT;
-                }
                 attach_hysteresis_electrical_metrics(
                     &mut metrics,
                     &metric_points,
@@ -1403,6 +1543,7 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                     resolved_circuit_id.as_deref(),
                 );
                 attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
+                metrics.auto_field_resolution = auto_field_resolution.clone();
                 write_hysteresis_json_artifact(output_dir, "hysteresis_metrics.json", &metrics)?;
             }
             append_stage_steps(&mut steps_stats, &mut global_step_count, adaptive_run.steps);
@@ -2505,6 +2646,450 @@ fn saturation_probe_should_stop_stage(
     probe.on_failure == "stop_stage"
         && result.status != "saturated"
         && result.status != "probably_saturated"
+}
+
+struct HysteresisAutoFieldRuntimeRun {
+    resolution: HysteresisAutoFieldResolution,
+    synthesized_adaptive_refinement: Option<fullmag_ir::AdaptiveRefinementIR>,
+    saturation_result: Option<HysteresisSaturationResult>,
+    steps: Vec<StepStats>,
+    trace: Vec<HysteresisSettleTraceEntry>,
+    status: RunStatus,
+    execution_provenance: crate::types::ExecutionProvenance,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_hysteresis_auto_field_runtime(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    initial_m: &[[f64; 3]],
+    u_H: [f64; 3],
+    shared_family_axes: Option<&[[f64; 3]]>,
+    bias_field_mT: Option<[f64; 3]>,
+    explicit_min_mT: Option<f64>,
+    explicit_max_mT: Option<f64>,
+    explicit_step_mT: Option<f64>,
+    initial_protocol: &str,
+    branch_mode: &str,
+    saturation: Option<&fullmag_ir::SaturationProbeIR>,
+    explicit_adaptive_refinement: Option<&fullmag_ir::AdaptiveRefinementIR>,
+    auto_cfg: &fullmag_ir::AutoFieldScheduleIR,
+    settle_pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+) -> Result<HysteresisAutoFieldRuntimeRun, RunError> {
+    use fullmag_plan::hysteresis_auto::{
+        estimate_hysteresis_auto_field, nice_ceil_mT, nice_step_mT, round_clean_mT,
+    };
+
+    let mut estimate = estimate_hysteresis_auto_field(
+        problem,
+        u_H,
+        bias_field_mT,
+        explicit_min_mT,
+        explicit_max_mT,
+        auto_cfg,
+    );
+    if let Some(axes) = shared_family_axes {
+        for &axis in axes.iter().skip(1) {
+            let other = estimate_hysteresis_auto_field(
+                problem,
+                axis,
+                bias_field_mT,
+                explicit_min_mT,
+                explicit_max_mT,
+                auto_cfg,
+            );
+            estimate.estimated_field_min_mT =
+                estimate.estimated_field_min_mT.min(other.estimated_field_min_mT);
+            estimate.estimated_field_max_mT =
+                estimate.estimated_field_max_mT.max(other.estimated_field_max_mT);
+            estimate.estimated_field_step_mT =
+                estimate.estimated_field_step_mT.min(other.estimated_field_step_mT);
+            estimate.estimated_adaptive_min_step_mT = estimate
+                .estimated_adaptive_min_step_mT
+                .min(other.estimated_adaptive_min_step_mT);
+            estimate.characteristic_field_mT =
+                estimate.characteristic_field_mT.max(other.characteristic_field_mT);
+            estimate.softest_layer_field_mT =
+                estimate.softest_layer_field_mT.min(other.softest_layer_field_mT);
+            estimate.recommended_max_probe_field_mT = estimate
+                .recommended_max_probe_field_mT
+                .max(other.recommended_max_probe_field_mT);
+        }
+    }
+
+    let b_parallel = estimate.bias_parallel_offset_mT;
+    let mut resolved_min_mT = if auto_cfg.auto_min {
+        estimate.estimated_field_min_mT
+    } else {
+        explicit_min_mT.unwrap_or(estimate.estimated_field_min_mT)
+    };
+    let mut resolved_max_mT = if auto_cfg.auto_max {
+        estimate.estimated_field_max_mT
+    } else {
+        explicit_max_mT.unwrap_or(estimate.estimated_field_max_mT)
+    };
+
+    let mut all_steps = Vec::new();
+    let mut all_trace = Vec::new();
+    let mut all_probe_points = Vec::new();
+    let mut status = RunStatus::Completed;
+    let mut execution_provenance = crate::types::ExecutionProvenance::default();
+    let mut probe_executed = false;
+    let mut probe_status = "not_requested".to_string();
+    let mut verified_pos: Option<f64> = None;
+    let mut verified_neg: Option<f64> = None;
+    let mut saturation_result: Option<HysteresisSaturationResult> = None;
+
+    let run_probe = auto_cfg.mode == "physics_and_probe" && (auto_cfg.auto_min || auto_cfg.auto_max);
+    if run_probe {
+        probe_executed = true;
+        let cap = auto_cfg
+            .max_probe_field_mT
+            .unwrap_or(estimate.recommended_max_probe_field_mT)
+            .max(1.0);
+        let eps_sat = saturation
+            .map(|p| p.transverse_threshold)
+            .unwrap_or(0.01)
+            .clamp(1e-4, 0.25);
+        let eps_trans = saturation
+            .map(|p| p.transverse_threshold)
+            .unwrap_or(0.05)
+            .clamp(1e-4, 0.5);
+        let chi_tol = saturation
+            .map(|p| p.susceptibility_threshold)
+            .unwrap_or(5e-4)
+            .max(1e-7);
+
+        let asymmetric = b_parallel.abs() > 1e-9 || estimate.exchange_bias_field_mT > 1e-9;
+        let primary_sign = if initial_protocol == "negative_saturation" {
+            -1.0
+        } else {
+            1.0
+        };
+        let polarities: Vec<f64> = if auto_cfg.auto_min && auto_cfg.auto_max {
+            if asymmetric && branch_mode != "virgin_curve" {
+                vec![-primary_sign, primary_sign]
+            } else if branch_mode == "virgin_curve" {
+                vec![1.0]
+            } else {
+                vec![primary_sign]
+            }
+        } else if auto_cfg.auto_max {
+            vec![1.0]
+        } else {
+            vec![-1.0]
+        };
+
+        let averaging = hysteresis_averaging_context(backend_plan);
+        let resolved_bias = resolve_hysteresis_bias(problem, backend_plan);
+        let mut worst_status = "saturated".to_string();
+
+        for sign in polarities {
+            let mut probe_m = initial_m.to_vec();
+            let mut trial_amp = estimate.characteristic_field_mT.min(cap).max(1.0);
+            let mut prev_point: Option<(f64, f64)> = None;
+            let mut polarity_sat_amp = trial_amp;
+            let mut polarity_status = "capped_by_limit".to_string();
+
+            for attempt in 0..7usize {
+                let field_value_mT = round_clean_mT(-b_parallel + sign * trial_amp);
+                let h_apm = field_mT_to_h_apm(field_value_mT);
+                let solve_res = run_settle_at_field_with_session(
+                    backend_plan,
+                    fem_mesh_generation_id,
+                    problem,
+                    &probe_m,
+                    hysteresis_applied_field(h_apm, u_H, resolved_bias.bias_h_apm),
+                    Some(HysteresisProgressContext {
+                        point_idx: None,
+                        field_m_t: field_value_mT,
+                        point_role: "saturation_probe",
+                        branch_id: None,
+                    }),
+                    settle_pipeline,
+                    until_seconds,
+                    1,
+                    display_selection,
+                    interrupt_requested,
+                    initial_snapshot,
+                    on_step,
+                    performance,
+                    backend_session,
+                )?;
+                let run_status = solve_res.executed_run.result.status;
+                status = combine_run_status(status, run_status);
+                merge_hysteresis_execution_provenance(
+                    &mut execution_provenance,
+                    &solve_res.executed_run.provenance,
+                );
+                probe_m = solve_res.executed_run.result.final_magnetization.clone();
+                let m_avg = average_hysteresis_magnetization(&probe_m, &averaging);
+                let m_parallel = m_avg[0] * u_H[0] + m_avg[1] * u_H[1] + m_avg[2] * u_H[2];
+                let transverse = [
+                    m_avg[0] - m_parallel * u_H[0],
+                    m_avg[1] - m_parallel * u_H[1],
+                    m_avg[2] - m_parallel * u_H[2],
+                ];
+                let m_transverse = (transverse[0] * transverse[0]
+                    + transverse[1] * transverse[1]
+                    + transverse[2] * transverse[2])
+                    .sqrt();
+                let last_step = solve_res.executed_run.result.steps.last();
+                let pt_status = if run_status == RunStatus::Completed {
+                    settle_status(&solve_res.executed_run.result).to_string()
+                } else {
+                    format!("{:?}", run_status)
+                };
+                all_probe_points.push(HysteresisSaturationProbePoint {
+                    probe_index: all_probe_points.len(),
+                    field_value_mT,
+                    m_parallel,
+                    m_transverse,
+                    torque: last_step.map(|s| s.max_torque_Apm),
+                    status: pt_status.clone(),
+                });
+                all_trace.extend(solve_res.trace);
+                all_steps.extend(solve_res.executed_run.result.steps);
+
+                let chi = prev_point.and_then(|(prev_h, prev_m)| {
+                    let dh = (field_value_mT - prev_h).abs();
+                    if dh > 1e-12 {
+                        Some(((m_parallel - prev_m) / dh).abs())
+                    } else {
+                        None
+                    }
+                });
+                prev_point = Some((field_value_mT, m_parallel));
+
+                let aligned = (sign * m_parallel).clamp(-1.0, 1.0);
+                let dist_ok = (1.0 - aligned) <= eps_sat;
+                let trans_ok = m_transverse <= eps_trans;
+                let chi_ok = chi.is_none_or(|val| val <= chi_tol);
+                let converged = !matches!(
+                    pt_status.as_str(),
+                    "non_converged" | "failed" | "cancelled" | "paused"
+                );
+
+                if converged && dist_ok && trans_ok && chi_ok {
+                    polarity_sat_amp = trial_amp;
+                    polarity_status = "saturated".to_string();
+                    if attempt == 0
+                        && estimate.vortex_regime_weight < 0.25
+                        && (1.0 - aligned) <= 0.2 * eps_sat
+                        && m_transverse <= 0.2 * eps_trans
+                        && trial_amp > 4.0
+                    {
+                        let half_amp = (0.5 * trial_amp).max(1.0);
+                        let half_field_mT = round_clean_mT(-b_parallel + sign * half_amp);
+                        let half_res = run_settle_at_field_with_session(
+                            backend_plan,
+                            fem_mesh_generation_id,
+                            problem,
+                            initial_m,
+                            hysteresis_applied_field(
+                                field_mT_to_h_apm(half_field_mT),
+                                u_H,
+                                resolved_bias.bias_h_apm,
+                            ),
+                            Some(HysteresisProgressContext {
+                                point_idx: None,
+                                field_m_t: half_field_mT,
+                                point_role: "saturation_probe",
+                                branch_id: None,
+                            }),
+                            settle_pipeline,
+                            until_seconds,
+                            1,
+                            display_selection,
+                            interrupt_requested,
+                            false,
+                            on_step,
+                            performance,
+                            backend_session,
+                        )?;
+                        let half_run_status = half_res.executed_run.result.status;
+                        status = combine_run_status(status, half_run_status);
+                        merge_hysteresis_execution_provenance(
+                            &mut execution_provenance,
+                            &half_res.executed_run.provenance,
+                        );
+                        let half_m = half_res.executed_run.result.final_magnetization.clone();
+                        let half_avg = average_hysteresis_magnetization(&half_m, &averaging);
+                        let half_par =
+                            half_avg[0] * u_H[0] + half_avg[1] * u_H[1] + half_avg[2] * u_H[2];
+                        let half_trans = [
+                            half_avg[0] - half_par * u_H[0],
+                            half_avg[1] - half_par * u_H[1],
+                            half_avg[2] - half_par * u_H[2],
+                        ];
+                        let half_trans_norm = (half_trans[0] * half_trans[0]
+                            + half_trans[1] * half_trans[1]
+                            + half_trans[2] * half_trans[2])
+                            .sqrt();
+                        let half_pt_status = if half_run_status == RunStatus::Completed {
+                            settle_status(&half_res.executed_run.result).to_string()
+                        } else {
+                            format!("{:?}", half_run_status)
+                        };
+                        all_probe_points.push(HysteresisSaturationProbePoint {
+                            probe_index: all_probe_points.len(),
+                            field_value_mT: half_field_mT,
+                            m_parallel: half_par,
+                            m_transverse: half_trans_norm,
+                            torque: half_res
+                                .executed_run
+                                .result
+                                .steps
+                                .last()
+                                .map(|s| s.max_torque_Apm),
+                            status: half_pt_status.clone(),
+                        });
+                        all_trace.extend(half_res.trace);
+                        all_steps.extend(half_res.executed_run.result.steps);
+                        let half_aligned = (sign * half_par).clamp(-1.0, 1.0);
+                        if half_run_status == RunStatus::Completed
+                            && (1.0 - half_aligned) <= 0.5 * eps_sat
+                            && half_trans_norm <= 0.5 * eps_trans
+                        {
+                            polarity_sat_amp = half_amp;
+                        }
+                    }
+                    break;
+                }
+
+                if trial_amp >= cap - 1e-9 || attempt == 6 {
+                    polarity_sat_amp = trial_amp;
+                    polarity_status = if converged && trans_ok && chi_ok {
+                        "probably_saturated".to_string()
+                    } else {
+                        "capped_by_limit".to_string()
+                    };
+                    break;
+                }
+                trial_amp = (trial_amp * 2.0).min(cap);
+            }
+
+            if sign > 0.0 {
+                verified_pos = Some(round_clean_mT(polarity_sat_amp));
+            } else {
+                verified_neg = Some(round_clean_mT(polarity_sat_amp));
+            }
+            if polarity_status == "capped_by_limit"
+                || (polarity_status == "probably_saturated" && worst_status == "saturated")
+            {
+                worst_status = polarity_status;
+            }
+        }
+
+        probe_status = worst_status;
+        let h_sat_pos = verified_pos.or(verified_neg).unwrap_or(estimate.characteristic_field_mT);
+        let h_sat_neg = verified_neg.or(verified_pos).unwrap_or(estimate.characteristic_field_mT);
+        if auto_cfg.auto_max {
+            let span_pos = nice_ceil_mT(auto_cfg.margin_factor * h_sat_pos);
+            resolved_max_mT = round_clean_mT(-b_parallel + span_pos);
+        }
+        if auto_cfg.auto_min {
+            let span_neg = nice_ceil_mT(auto_cfg.margin_factor * h_sat_neg);
+            resolved_min_mT = round_clean_mT(-b_parallel - span_neg);
+        }
+
+        let prep_field = all_probe_points.last().map(|pt| pt.field_value_mT);
+        saturation_result = Some(HysteresisSaturationResult {
+            status: probe_status.clone(),
+            reason: format!(
+                "auto_field_schedule Layer-B bracketing probe completed ({} probe point(s))",
+                all_probe_points.len()
+            ),
+            direction: if initial_protocol == "negative_saturation" {
+                -1
+            } else {
+                1
+            },
+            max_probe_field_mT: cap,
+            preparation_field_mT: prep_field,
+            susceptibility_threshold: chi_tol,
+            transverse_threshold: eps_trans,
+            points: all_probe_points,
+        });
+    }
+
+    if resolved_max_mT < resolved_min_mT {
+        std::mem::swap(&mut resolved_min_mT, &mut resolved_max_mT);
+    }
+    let resolved_span = (resolved_max_mT - resolved_min_mT).abs().max(1e-3);
+    let denom = auto_cfg.target_points_per_branch.saturating_sub(1).max(2) as f64;
+    let resolved_step_mT = if auto_cfg.auto_step {
+        nice_step_mT(resolved_span / denom)
+    } else {
+        explicit_step_mT.unwrap_or(estimate.estimated_field_step_mT)
+    };
+
+    let ratio = auto_cfg.adaptive_min_step_ratio.clamp(1e-4, 0.99);
+    let soft_span = (2.0 * auto_cfg.margin_factor * estimate.softest_layer_field_mT).max(1e-3);
+    let soft_min_step = nice_step_mT((soft_span / denom) * ratio);
+    let adaptive_min_step_mT = nice_step_mT(resolved_step_mT * ratio)
+        .min(soft_min_step)
+        .max(1e-3)
+        .min(resolved_step_mT);
+
+    let (synthesized_adaptive, synthesized_flag) =
+        if explicit_adaptive_refinement.is_none() && auto_cfg.enable_adaptive_refinement {
+            let dm_dh_threshold = (2.0 / (0.25 * resolved_span)).clamp(1e-4, 2.0);
+            (
+                Some(fullmag_ir::AdaptiveRefinementIR {
+                    kind: "adaptive_refinement".to_string(),
+                    enabled: true,
+                    max_passes: 2,
+                    max_insertions_per_pass: 16,
+                    dm_dh_threshold_per_mT: round_clean_mT(dm_dh_threshold),
+                    max_step_mT: resolved_step_mT,
+                    min_step_mT: adaptive_min_step_mT,
+                    include_zero_crossings: true,
+                    include_high_susceptibility: true,
+                    include_in_metrics: true,
+                }),
+                true,
+            )
+        } else {
+            (None, false)
+        };
+
+    let probe_point_count = saturation_result
+        .as_ref()
+        .map(|res| res.points.len())
+        .unwrap_or(0);
+    let resolution = HysteresisAutoFieldResolution {
+        requested: auto_cfg.clone(),
+        analytical_estimate: estimate,
+        probe_executed,
+        probe_status,
+        probe_verified_h_sat_pos_mT: verified_pos,
+        probe_verified_h_sat_neg_mT: verified_neg,
+        probe_point_count,
+        resolved_field_min_mT: resolved_min_mT,
+        resolved_field_max_mT: resolved_max_mT,
+        resolved_field_step_mT: resolved_step_mT,
+        synthesized_adaptive_refinement: synthesized_flag,
+        resolved_adaptive_min_step_mT: synthesized_flag.then_some(adaptive_min_step_mT),
+    };
+
+    Ok(HysteresisAutoFieldRuntimeRun {
+        resolution,
+        synthesized_adaptive_refinement: synthesized_adaptive,
+        saturation_result,
+        steps: all_steps,
+        trace: all_trace,
+        status,
+        execution_provenance,
+    })
 }
 
 fn is_hysteresis_key_event(
@@ -7842,6 +8427,24 @@ fn calculate_metrics_with_weighting(
     preparation_field_mT: Option<f64>,
     magnetization_average_weighting: &str,
 ) -> HysteresisMetrics {
+    calculate_metrics_with_saturation_result(
+        points,
+        initial_protocol,
+        saturation,
+        preparation_field_mT,
+        magnetization_average_weighting,
+        None,
+    )
+}
+
+fn calculate_metrics_with_saturation_result(
+    points: &[HysteresisPoint],
+    initial_protocol: &str,
+    saturation: Option<&fullmag_ir::SaturationProbeIR>,
+    preparation_field_mT: Option<f64>,
+    magnetization_average_weighting: &str,
+    saturation_result: Option<&HysteresisSaturationResult>,
+) -> HysteresisMetrics {
     let major_indices = extract_major_loop_slice_indices(points);
     let major_points: Vec<HysteresisPoint> = major_indices
         .iter()
@@ -7910,8 +8513,13 @@ fn calculate_metrics_with_weighting(
     } else {
         loop_area = loop_area.abs();
     }
-    let saturation_status =
-        hysteresis_saturation_status(initial_protocol, saturation, preparation_field_mT);
+    let (saturation_status, resolved_preparation_field_mT) = match saturation_result {
+        Some(result) => (result.status.clone(), result.preparation_field_mT),
+        None => (
+            hysteresis_saturation_status(initial_protocol, saturation, preparation_field_mT),
+            preparation_field_mT,
+        ),
+    };
     let warnings = hysteresis_metric_warnings(
         eval_points,
         H_c_plus,
@@ -7950,7 +8558,7 @@ fn calculate_metrics_with_weighting(
         loop_area,
         magnetization_average_weighting: magnetization_average_weighting.to_string(),
         saturation_status,
-        saturation_preparation_field_mT: preparation_field_mT,
+        saturation_preparation_field_mT: resolved_preparation_field_mT,
         metric_statuses,
         loop_closure_summary,
         max_differential_susceptibility,
@@ -7960,6 +8568,7 @@ fn calculate_metrics_with_weighting(
         electrical_metrics: None,
         bias_field_mT: None,
         bias_field_source: None,
+        auto_field_resolution: None,
     }
 }
 
@@ -8539,6 +9148,7 @@ mod tests {
             field_schedule: None,
             schedule_refinements: None,
             adaptive_refinement: None,
+            auto_field_schedule: None,
             minor_loops: None,
             record_electrical: false,
             per_layer_magnetization: false,
@@ -14264,5 +14874,295 @@ mod tests {
         );
         assert_eq!(stats.fem_native_magnetization_upload_count, 1);
         assert_eq!(stats.fem_native_magnetization_upload_skipped_count, 5);
+    }
+
+    #[test]
+    fn hysteresis_auto_field_physics_and_probe_resolves_loop_and_provenance() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Box {
+            name: "film".to_string(),
+            size: [32e-9, 32e-9, 4e-9],
+        }];
+        problem.regions = vec![fullmag_ir::RegionIR {
+            name: "film_region".to_string(),
+            geometry: "film".to_string(),
+        }];
+        problem.materials = vec![fullmag_ir::MaterialIR {
+            name: "Py".to_string(),
+            saturation_magnetisation: 800e3,
+            exchange_stiffness: 13e-12,
+            damping: 0.5,
+            uniaxial_anisotropy: Some(1.0e4),
+            anisotropy_axis: Some([1.0, 0.0, 0.0]),
+            ..fullmag_ir::MaterialIR::default()
+        }];
+        problem.magnets = vec![fullmag_ir::MagnetIR {
+            object_id: Some("film".to_string()),
+            name: "film".to_string(),
+            region: "film_region".to_string(),
+            material: "Py".to_string(),
+            initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [0.0, 1.0, 0.0],
+            }),
+            absorbing_boundary: None,
+        }];
+        problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: Some(fullmag_ir::FdmHintsIR {
+                cell: [8e-9, 8e-9, 4e-9],
+                default_cell: None,
+                per_magnet: None,
+                demag: None,
+                boundary_correction: None,
+                boundary_phi_floor: None,
+                boundary_delta_min: None,
+                projection_policy: None,
+            }),
+            fem: None,
+            hybrid: None,
+        });
+        problem.study = StudyIR::Hysteresis {
+            field_min_mT: None,
+            field_max_mT: None,
+            field_step_mT: None,
+            field_values_mT: None,
+            field_unit_provenance: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            orientation: None,
+            measurement_axis: fullmag_ir::MeasurementAxisIR::field_axis(),
+            angular_family: None,
+            initial_protocol: "positive_saturation".to_string(),
+            initial_state_ref: None,
+            saturation: None,
+            branch_mode: "major_loop".to_string(),
+            settle_pipeline: Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 10.0,
+                    max_steps: 200,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            }),
+            storage: None,
+            field_schedule: None,
+            schedule_refinements: None,
+            adaptive_refinement: None,
+            auto_field_schedule: Some(fullmag_ir::AutoFieldScheduleIR {
+                target_points_per_branch: 7,
+                ..fullmag_ir::AutoFieldScheduleIR::default()
+            }),
+            minor_loops: None,
+            record_electrical: false,
+            per_layer_magnetization: false,
+            dc_bias_current: 0.0,
+            circuit_id: None,
+            bias_field_mT: Some([0.0, 0.5, 0.0]),
+            dynamics: None,
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![],
+                table_autosave: None,
+                stage_autosave: None,
+            },
+        };
+
+        let plan = fullmag_plan::plan(&problem).expect("auto-field hysteresis should plan");
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("auto-field hysteresis should execute cleanly");
+
+        let metrics_raw =
+            std::fs::read_to_string(output_dir.path().join("hysteresis_metrics.json"))
+                .expect("metrics artifact must exist");
+        let metrics: HysteresisMetrics =
+            serde_json::from_str(&metrics_raw).expect("metrics artifact should parse");
+        let resolution = metrics
+            .auto_field_resolution
+            .expect("auto_field_resolution provenance must be recorded");
+        assert!(resolution.probe_executed, "physics_and_probe must run Layer-B probe");
+        assert!(resolution.probe_point_count >= 1);
+        assert!(resolution.resolved_field_min_mT < 0.0);
+        assert!(resolution.resolved_field_max_mT > 0.0);
+        assert!(resolution.resolved_field_step_mT > 0.0);
+        assert!(resolution.synthesized_adaptive_refinement);
+        if resolution.probe_status == "saturated" {
+            assert_eq!(metrics.saturation_status, "saturated");
+            assert!(
+                metrics
+                    .warnings
+                    .iter()
+                    .all(|w| !w.contains("preparation_from_schedule_unverified")),
+                "verified Layer-B probe must not emit stale unverified-saturation warning: {:?}",
+                metrics.warnings
+            );
+        }
+        assert!(output_dir.path().join("hysteresis_saturation.json").exists());
+        assert!(output_dir
+            .path()
+            .join("hysteresis_adaptive_refinement.json")
+            .exists());
+    }
+
+    #[test]
+    fn hysteresis_auto_field_physics_only_and_bias_recentering() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Box {
+            name: "film".to_string(),
+            size: [32e-9, 32e-9, 4e-9],
+        }];
+        problem.regions = vec![fullmag_ir::RegionIR {
+            name: "film_region".to_string(),
+            geometry: "film".to_string(),
+        }];
+        problem.materials = vec![fullmag_ir::MaterialIR {
+            name: "Py".to_string(),
+            saturation_magnetisation: 800e3,
+            exchange_stiffness: 13e-12,
+            damping: 0.5,
+            uniaxial_anisotropy: Some(1.0e4),
+            anisotropy_axis: Some([1.0, 0.0, 0.0]),
+            ..fullmag_ir::MaterialIR::default()
+        }];
+        problem.magnets = vec![fullmag_ir::MagnetIR {
+            object_id: Some("film".to_string()),
+            name: "film".to_string(),
+            region: "film_region".to_string(),
+            material: "Py".to_string(),
+            initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [1.0, 0.0, 0.0],
+            }),
+            absorbing_boundary: None,
+        }];
+        problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: Some(fullmag_ir::FdmHintsIR {
+                cell: [8e-9, 8e-9, 4e-9],
+                default_cell: None,
+                per_magnet: None,
+                demag: None,
+                boundary_correction: None,
+                boundary_phi_floor: None,
+                boundary_delta_min: None,
+                projection_policy: None,
+            }),
+            fem: None,
+            hybrid: None,
+        });
+        problem.study = StudyIR::Hysteresis {
+            field_min_mT: None,
+            field_max_mT: None,
+            field_step_mT: None,
+            field_values_mT: None,
+            field_unit_provenance: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            orientation: None,
+            measurement_axis: fullmag_ir::MeasurementAxisIR::field_axis(),
+            angular_family: None,
+            initial_protocol: "as_authored".to_string(),
+            initial_state_ref: None,
+            saturation: None,
+            branch_mode: "major_loop".to_string(),
+            settle_pipeline: Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Minimize {
+                    method: "projected_gradient_bb".to_string(),
+                    torque_tolerance: 10.0,
+                    energy_tolerance: 1e-20,
+                    max_steps: 100,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            }),
+            storage: None,
+            field_schedule: None,
+            schedule_refinements: None,
+            adaptive_refinement: None,
+            auto_field_schedule: Some(fullmag_ir::AutoFieldScheduleIR {
+                mode: "physics_only".to_string(),
+                target_points_per_branch: 5,
+                enable_adaptive_refinement: false,
+                ..fullmag_ir::AutoFieldScheduleIR::default()
+            }),
+            minor_loops: None,
+            record_electrical: false,
+            per_layer_magnetization: false,
+            dc_bias_current: 0.0,
+            circuit_id: None,
+            bias_field_mT: Some([20.0, 0.0, 0.0]),
+            dynamics: None,
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![],
+                table_autosave: None,
+                stage_autosave: None,
+            },
+        };
+
+        let plan = fullmag_plan::plan(&problem).expect("physics_only auto hysteresis should plan");
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("physics_only auto hysteresis should succeed");
+
+        let metrics_raw =
+            std::fs::read_to_string(output_dir.path().join("hysteresis_metrics.json"))
+                .expect("metrics artifact must exist");
+        let metrics: HysteresisMetrics =
+            serde_json::from_str(&metrics_raw).expect("metrics artifact should parse");
+        let resolution = metrics
+            .auto_field_resolution
+            .expect("auto_field_resolution must be recorded");
+        assert!(!resolution.probe_executed);
+        assert_eq!(resolution.probe_status, "not_requested");
+        assert!(!resolution.synthesized_adaptive_refinement);
+        let center = 0.5 * (resolution.resolved_field_min_mT + resolution.resolved_field_max_mT);
+        assert!(
+            (center + 20.0).abs() < 1e-6,
+            "bounds must recenter around -bias_parallel (-20 mT), got center={center}"
+        );
     }
 }

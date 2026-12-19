@@ -99,6 +99,8 @@ _HYSTERESIS_HINT_OWNERS: frozenset[str] = frozenset(
         "study.stages.add_hysteresis_branch",
         "fm.HysteresisStorage",
         "HysteresisStorage",
+        "fm.AutoFieldSchedule",
+        "AutoFieldSchedule",
         "fm.SaturationProbe",
         "SaturationProbe",
         "fm.MinorLoop",

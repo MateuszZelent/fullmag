@@ -1945,6 +1945,7 @@ fn synthesize_partial_hysteresis_metrics(
                 .to_string(),
         ],
         convergence_quality_summary: None,
+        auto_field_resolution: None,
     }
 }
 

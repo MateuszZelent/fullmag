@@ -3711,6 +3711,105 @@ class AdaptiveRefinement:
         }
 
 
+SUPPORTED_AUTO_FIELD_SCHEDULE_MODES = ("physics_and_probe", "physics_only")
+SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES = ("per_variant", "shared_envelope")
+
+
+@dataclass(frozen=True, slots=True)
+class AutoFieldSchedule:
+    """Physics-based automatic hysteresis field bounds and step policy.
+
+    When authored directly or triggered via ``field_min_mT="auto"``,
+    ``field_max_mT="auto"``, or ``field_step_mT="auto"``, the planner computes
+    a deterministic Layer-A estimate from model geometry, materials, demag,
+    anisotropy, DMI, RKKY, exchange bias, and constant ``bias_field_mT``.
+    In ``mode="physics_and_probe"`` the runtime additionally verifies
+    saturation via Layer-B bracketing on the persistent backend session.
+    """
+
+    mode: str = "physics_and_probe"
+    auto_min: bool | None = None
+    auto_max: bool | None = None
+    auto_step: bool | None = None
+    margin_factor: float = 1.25
+    target_points_per_branch: int = 21
+    enable_adaptive_refinement: bool = True
+    adaptive_min_step_ratio: float = 0.1
+    max_probe_field_mT: float | None = None
+    angular_policy: str = "per_variant"
+
+    def __post_init__(self) -> None:
+        mode = require_non_empty(str(self.mode), "AutoFieldSchedule.mode").strip().lower()
+        if mode not in SUPPORTED_AUTO_FIELD_SCHEDULE_MODES:
+            raise ValueError(
+                f"AutoFieldSchedule.mode must be one of {SUPPORTED_AUTO_FIELD_SCHEDULE_MODES!r}, got {self.mode!r}"
+            )
+        object.__setattr__(self, "mode", mode)
+        for attr in ("auto_min", "auto_max", "auto_step"):
+            val = getattr(self, attr)
+            if val is not None and not isinstance(val, bool):
+                raise TypeError(f"AutoFieldSchedule.{attr} must be bool or None")
+        if (
+            self.auto_min is False
+            and self.auto_max is False
+            and self.auto_step is False
+        ):
+            raise ValueError(
+                "AutoFieldSchedule requires at least one of auto_min, auto_max, or auto_step to be True"
+            )
+        margin = float(self.margin_factor)
+        if not math.isfinite(margin) or margin < 1.0 or margin > 20.0:
+            raise ValueError("AutoFieldSchedule.margin_factor must be finite and in [1.0, 20.0]")
+        object.__setattr__(self, "margin_factor", margin)
+        if isinstance(self.target_points_per_branch, bool) or not isinstance(
+            self.target_points_per_branch, int
+        ):
+            raise TypeError("AutoFieldSchedule.target_points_per_branch must be an int")
+        if not 3 <= self.target_points_per_branch <= 500:
+            raise ValueError("AutoFieldSchedule.target_points_per_branch must be in [3, 500]")
+        if not isinstance(self.enable_adaptive_refinement, bool):
+            raise TypeError("AutoFieldSchedule.enable_adaptive_refinement must be bool")
+        ratio = float(self.adaptive_min_step_ratio)
+        if not math.isfinite(ratio) or ratio <= 0.0 or ratio >= 1.0:
+            raise ValueError(
+                "AutoFieldSchedule.adaptive_min_step_ratio must be finite and in (0.0, 1.0)"
+            )
+        object.__setattr__(self, "adaptive_min_step_ratio", ratio)
+        if self.max_probe_field_mT is not None:
+            cap = float(self.max_probe_field_mT)
+            if not math.isfinite(cap) or cap <= 0.0:
+                raise ValueError(
+                    "AutoFieldSchedule.max_probe_field_mT must be finite and positive"
+                )
+            object.__setattr__(self, "max_probe_field_mT", cap)
+        angular_policy = require_non_empty(
+            str(self.angular_policy), "AutoFieldSchedule.angular_policy"
+        ).strip().lower()
+        if angular_policy not in SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES:
+            raise ValueError(
+                "AutoFieldSchedule.angular_policy must be one of "
+                f"{SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES!r}, got {self.angular_policy!r}"
+            )
+        object.__setattr__(self, "angular_policy", angular_policy)
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "auto_field_schedule",
+            "mode": self.mode,
+            "auto_min": True if self.auto_min is None else bool(self.auto_min),
+            "auto_max": True if self.auto_max is None else bool(self.auto_max),
+            "auto_step": True if self.auto_step is None else bool(self.auto_step),
+            "margin_factor": float(self.margin_factor),
+            "target_points_per_branch": int(self.target_points_per_branch),
+            "enable_adaptive_refinement": bool(self.enable_adaptive_refinement),
+            "adaptive_min_step_ratio": float(self.adaptive_min_step_ratio),
+            "angular_policy": self.angular_policy,
+        }
+        if self.max_probe_field_mT is not None:
+            payload["max_probe_field_mT"] = float(self.max_probe_field_mT)
+        return payload
+
+
 def _normalize_dense_windows(windows: Sequence[FieldWindow]) -> tuple[FieldWindow, ...]:
     normalized = tuple(windows)
     by_start = sorted(
@@ -4099,9 +4198,9 @@ class SettleTree:
 @dataclass(frozen=True, slots=True)
 class Hysteresis:
     outputs: Sequence[TimeOutputSpec]
-    field_min_mT: float | None = None
-    field_max_mT: float | None = None
-    field_step_mT: float | None = None
+    field_min_mT: float | Literal["auto"] | None = None
+    field_max_mT: float | Literal["auto"] | None = None
+    field_step_mT: float | Literal["auto"] | None = None
     field_values_mT: Sequence[float] | None = None
     direction: tuple[float, float, float] | None = None
     orientation: FieldOrientation | None = None
@@ -4116,6 +4215,7 @@ class Hysteresis:
     field_schedule: PiecewiseFieldSchedule | None = None
     schedule_refinements: Sequence[FieldWindow] | None = None
     adaptive_refinement: AdaptiveRefinement | None = None
+    auto_field_schedule: AutoFieldSchedule | None = None
     minor_loops: Sequence[MinorLoop] | None = None
     record_electrical: bool = False
     per_layer_magnetization: bool = False
@@ -4127,23 +4227,102 @@ class Hysteresis:
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if self.field_min_mT is not None:
-            field_min = float(self.field_min_mT)
-            if not math.isfinite(field_min):
-                raise ValueError("field_min_mT must be finite")
-            object.__setattr__(self, "field_min_mT", field_min)
-        if self.field_max_mT is not None:
-            field_max = float(self.field_max_mT)
-            if not math.isfinite(field_max):
-                raise ValueError("field_max_mT must be finite")
-            object.__setattr__(self, "field_max_mT", field_max)
-        if self.field_step_mT is not None:
-            field_step = float(self.field_step_mT)
-            if not math.isfinite(field_step):
-                raise ValueError("field_step_mT must be finite")
-            if field_step == 0.0:
-                raise ValueError("field_step_mT must not be zero")
-            object.__setattr__(self, "field_step_mT", field_step)
+        def _parse_bound_or_auto(raw: object, name: str, *, non_zero: bool = False) -> tuple[float | None, bool]:
+            if raw is None:
+                return None, False
+            if isinstance(raw, str):
+                if raw.strip().lower() == "auto":
+                    return None, True
+                raise ValueError(f"{name} must be a finite float or 'auto', got {raw!r}")
+            if isinstance(raw, bool):
+                raise TypeError(f"{name} must be a finite float or 'auto', got bool")
+            val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite")
+            if non_zero and val == 0.0:
+                raise ValueError(f"{name} must not be zero")
+            return val, False
+
+        field_min_num, min_is_auto = _parse_bound_or_auto(self.field_min_mT, "field_min_mT")
+        field_max_num, max_is_auto = _parse_bound_or_auto(self.field_max_mT, "field_max_mT")
+        field_step_num, step_is_auto = _parse_bound_or_auto(
+            self.field_step_mT, "field_step_mT", non_zero=True
+        )
+        object.__setattr__(self, "field_min_mT", field_min_num)
+        object.__setattr__(self, "field_max_mT", field_max_num)
+        object.__setattr__(self, "field_step_mT", field_step_num)
+
+        if self.auto_field_schedule is not None and not isinstance(
+            self.auto_field_schedule, AutoFieldSchedule
+        ):
+            raise TypeError("auto_field_schedule must be an AutoFieldSchedule or None")
+
+        if min_is_auto or max_is_auto or step_is_auto or self.auto_field_schedule is not None:
+            if self.field_values_mT is not None or self.field_schedule is not None:
+                raise ValueError(
+                    "auto_field_schedule / 'auto' bounds cannot be combined with explicit "
+                    "field_values_mT or piecewise field_schedule"
+                )
+            base = self.auto_field_schedule or AutoFieldSchedule(
+                auto_min=min_is_auto,
+                auto_max=max_is_auto,
+                auto_step=step_is_auto,
+            )
+            if self.auto_field_schedule is not None:
+                if base.auto_min is True and field_min_num is not None:
+                    raise ValueError(
+                        "cannot specify both numeric field_min_mT and AutoFieldSchedule(auto_min=True)"
+                    )
+                if base.auto_max is True and field_max_num is not None:
+                    raise ValueError(
+                        "cannot specify both numeric field_max_mT and AutoFieldSchedule(auto_max=True)"
+                    )
+                if base.auto_step is True and field_step_num is not None:
+                    raise ValueError(
+                        "cannot specify both numeric field_step_mT and AutoFieldSchedule(auto_step=True)"
+                    )
+                resolved_auto_min = (
+                    True
+                    if min_is_auto
+                    else (
+                        (field_min_num is None)
+                        if base.auto_min is None
+                        else bool(base.auto_min)
+                    )
+                )
+                resolved_auto_max = (
+                    True
+                    if max_is_auto
+                    else (
+                        (field_max_num is None)
+                        if base.auto_max is None
+                        else bool(base.auto_max)
+                    )
+                )
+                resolved_auto_step = (
+                    True
+                    if step_is_auto
+                    else (
+                        (field_step_num is None)
+                        if base.auto_step is None
+                        else bool(base.auto_step)
+                    )
+                )
+                resolved_schedule = AutoFieldSchedule(
+                    mode=base.mode,
+                    auto_min=resolved_auto_min,
+                    auto_max=resolved_auto_max,
+                    auto_step=resolved_auto_step,
+                    margin_factor=base.margin_factor,
+                    target_points_per_branch=base.target_points_per_branch,
+                    enable_adaptive_refinement=base.enable_adaptive_refinement,
+                    adaptive_min_step_ratio=base.adaptive_min_step_ratio,
+                    max_probe_field_mT=base.max_probe_field_mT,
+                    angular_policy=base.angular_policy,
+                )
+            else:
+                resolved_schedule = base
+            object.__setattr__(self, "auto_field_schedule", resolved_schedule)
         if self.field_values_mT is not None and not self.field_values_mT:
             raise ValueError("field_values_mT must not be empty")
         if self.field_values_mT is not None:
@@ -4259,6 +4438,8 @@ class Hysteresis:
             payload["schedule_refinements"] = [w.to_ir() for w in self.schedule_refinements]
         if self.adaptive_refinement is not None:
             payload["adaptive_refinement"] = self.adaptive_refinement.to_ir()
+        if self.auto_field_schedule is not None:
+            payload["auto_field_schedule"] = self.auto_field_schedule.to_ir()
         if self.minor_loops is not None:
             payload["minor_loops"] = [l.to_ir() for l in self.minor_loops]
         if self.record_electrical:

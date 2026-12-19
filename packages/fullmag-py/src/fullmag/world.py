@@ -187,6 +187,7 @@ from fullmag.model.study import (
     FieldOnly,
     DEFAULT_RELAXATION_TORQUE_TOLERANCE_T,
     AdaptiveRefinement,
+    AutoFieldSchedule,
     Eigenmodes,
     FloquetStability,
     NonlinearDispersion,
@@ -7530,9 +7531,9 @@ class StudyStagesBuilder:
     def add_hysteresis_sweep(
         self,
         *,
-        field_min_mT: float | None = None,
-        field_max_mT: float | None = None,
-        field_step_mT: float | None = None,
+        field_min_mT: float | Literal["auto"] | None = None,
+        field_max_mT: float | Literal["auto"] | None = None,
+        field_step_mT: float | Literal["auto"] | None = None,
         field_values_mT: Sequence[float] | None = None,
         direction: tuple[float, float, float] | None = None,
         orientation: FieldOrientation | None = None,
@@ -7547,6 +7548,7 @@ class StudyStagesBuilder:
         field_schedule: PiecewiseFieldSchedule | None = None,
         schedule_refinements: Sequence[FieldWindow] | None = None,
         adaptive_refinement: AdaptiveRefinement | None = None,
+        auto_field_schedule: AutoFieldSchedule | None = None,
         minor_loops: Sequence[MinorLoop] | None = None,
         record_electrical: bool = False,
         per_layer_magnetization: bool = False,
@@ -7556,14 +7558,15 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         """Add a canonical hysteresis sweep stage.
 
-        The stage applies ``H_i = H_bias + h_i u_H`` at every point. When
-        ``bias_field_mT`` is omitted, any nonzero uniform ``study.b_ext(...)``
-        active in the script is inherited as ``H_bias = B_ext / mu_0``. Passing
-        ``bias_field_mT=(bx, by, bz)`` in mT explicitly sets ``mu_0 H_bias`` and
-        overrides any active ``study.b_ext(...)`` (pass ``(0.0, 0.0, 0.0)`` to
-        suppress an inherited ``b_ext``). Solver settings configured via
-        ``study.solver(...)`` before this stage are also inherited for damped
-        LLG / dynamics settle steps.
+        The stage applies ``H_i = H_bias + h_i u_H`` at every point. Any earlier
+        ``study.b_ext(...)`` is ignored during the sweep itself (remaining active
+        for preceding and following non-hysteresis stages); pass
+        ``bias_field_mT=(bx, by, bz)`` in mT to apply an explicit constant offset.
+        Pass ``field_min_mT="auto"``, ``field_max_mT="auto"``,
+        ``field_step_mT="auto"``, or ``auto_field_schedule=fm.AutoFieldSchedule(...)``
+        to estimate bounds and step from model physics and optional runtime
+        saturation bracketing. Solver settings configured via ``study.solver(...)``
+        before this stage are inherited for damped LLG / dynamics settle steps.
         """
         from fullmag.model.study import Hysteresis, SaveField, SaveScalar
         s = _state
@@ -7594,6 +7597,7 @@ class StudyStagesBuilder:
             field_schedule=field_schedule,
             schedule_refinements=schedule_refinements,
             adaptive_refinement=adaptive_refinement,
+            auto_field_schedule=auto_field_schedule,
             minor_loops=minor_loops,
             record_electrical=record_electrical,
             per_layer_magnetization=per_layer_magnetization,

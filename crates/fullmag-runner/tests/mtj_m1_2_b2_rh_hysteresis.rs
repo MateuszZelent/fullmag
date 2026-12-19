@@ -423,6 +423,7 @@ fn b2_vortex_mtj_problem(
         field_schedule: None,
         schedule_refinements: None,
         adaptive_refinement: None,
+        auto_field_schedule: None,
         minor_loops: None,
         record_electrical: true,
         per_layer_magnetization: true,
