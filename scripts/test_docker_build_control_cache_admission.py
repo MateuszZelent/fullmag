@@ -719,6 +719,20 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.assertNotIn("filesystem_before_build", self.operation["receipt"])
         self.control.helper_args.assert_not_called()
 
+    def test_service_pins_and_compose_use_the_current_helper_only_while_starting(self):
+        self.operation["receipt"]["state"] = "starting-services"
+        for name in ("compose.json", "receipt.json"):
+            self.control.write_bytes(self.root + "/" + name, b"service pins\n")
+            cmd = self.capture.call_args.args[0]
+            self.assertEqual(cmd[:3], ["docker", "exec", "-i"])
+            self.assertIn(self.helper, cmd)
+            self.assertIn("terminal.json", cmd[-1])
+            self.assertIn("active", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        self.operation["receipt"]["state"] = "succeeded"
+        self.control.write_bytes(self.root + "/receipt.json", b"final\n")
+        self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
     def test_only_the_two_early_cache_publications_exec_in_the_existing_lease(self):
         for path in (self.root + "/backend-cache.json", "backend/group-storage.json"):
             self.control.write_bytes(path, b"cache profile\n")

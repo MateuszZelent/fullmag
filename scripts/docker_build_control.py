@@ -844,15 +844,19 @@ class BuildControl:
                   f"mv -T -- \"$t\" '{path}'; sync '{parent}'")
         cache_record = (relative == "backend/group-storage.json"
                         or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
-        operation = self._active_operation if cache_record else None
-        leased_cache = operation is not None and operation["receipt"].get("phase") == "development"
-        if leased_cache:
+        operation = self._active_operation
+        starting = (operation is not None and operation["receipt"].get("state") == "starting-services"
+                    and re.fullmatch(r"development/attempts/[0-9a-f]{32}/(compose|receipt)\.json", relative))
+        leased_write = (operation is not None and operation["receipt"].get("phase") == "development"
+                        and (cache_record or starting))
+        if leased_write:
             identifier = self._assert_live_operation_helper(operation)
             token = operation["receipt"].get("attempt")
             if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
                     or operation.get("root") != "development/attempts/" + token
-                    or relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json")):
-                raise ControlOutcomeUnknown("Development cache publication differs from its lease; resources retained")
+                    or (starting and relative.rsplit("/", 1)[0] != operation["root"])
+                    or (cache_record and relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json"))):
+                raise ControlOutcomeUnknown("Development publication differs from its lease; resources retained")
             attempt_path = self.path(operation["root"])
             active = shlex.quote(self.path("active"))
             terminal = shlex.quote(attempt_path + "/terminal.json")
@@ -864,10 +868,10 @@ class BuildControl:
         else:
             command = self.helper_args(script)
         result = bounded_capture(command, data=data, timeout=90)
-        if leased_cache:
+        if leased_write:
             self._assert_live_operation_helper(operation)
             if result.returncode:
-                raise ControlOutcomeUnknown("Development cache publication was not acknowledged; resources retained: "
+                raise ControlOutcomeUnknown("Development publication was not acknowledged; resources retained: "
                                             + result.stderr.decode("utf-8", "replace")[-1024:])
         if result.returncode:
             raise BuildControlError(result.stderr.decode("utf-8", "replace"))

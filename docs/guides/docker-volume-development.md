@@ -256,6 +256,33 @@ dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
 uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
 usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
 
+### Przekroczenie czasu zapisu po odtworzeniu usług z nowym stanem
+
+Osobny przypadek dotyczy GUI po udanej operacji `fresh_state=true`.
+Jeśli zapis `write_bytes` przekroczył 90 s po uruchomieniu obu usług,
+poczekaj na zakończenie backendu. Użyj poniższego podglądu tylko wtedy,
+gdy Make i weryfikacja pakietu zakończyły się poprawnie, a Linux odmówił
+pierwszego dopuszczenia przed startem API. Potrzebne są piny tej konkretnej
+próby, a także numer i SHA-256 pliku `terminal.json` poprzedniej operacji
+`recreate-services`.
+
+```bash
+python3 -B scripts/docker_volume_publication_timeout.py --source-root "$PWD" \
+  --attempt "$attempt" --engine-id "$engine_id" \
+  --receipt-sha256 "$receipt_sha256" --compose-sha256 "$compose_sha256" \
+  --recreation-attempt "$recreation" --recreation-sha256 "$recreation_sha256"
+```
+
+Podgląd sprawdza poprzednie wskaźniki i zakończone operacje, oba archiwa,
+zgodność plików montowanych przez WSL, pusty magazyn nowej próby i pierwotny
+proces kontrolny. Po ocenie wyniku powtórz z `--apply --expected-plan-sha256`
+i sumą planu. Kontroler może jedynie potwierdzić niepowodzenie. Zachowuje
+poprzednie `current.json` i `verified.json`. Dopiero po `failed-confirmed`
+i zwolnieniu blokady przez właściciela ponownie użyj
+`just docker-dev-recreate-volume "$attempt" "$config_sha256" "$PWD" "$port" true`.
+Użyj sumy kanonicznej konfiguracji z podglądu. Ta ścieżka pozostawia stare
+dane i nie ponawia Solve.
+
 ### Przerwanie przygotowania środowiska przed uruchomieniem solvera
 
 W obu przypadkach najpierw sprawdź stan kolejki, właściciela próby,

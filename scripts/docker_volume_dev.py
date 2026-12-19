@@ -3480,7 +3480,8 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
 
 
 def _validate_retained_service(document, actual, service, image_config, *,
-                               expected_started_at=None, allow_legacy_frontend=False):
+                               expected_started_at=None, allow_legacy_frontend=False,
+                               verify_unpublished_binds=False):
     """Reject configuration/mount drift and a replaced observed incarnation."""
     if service == "backend":
         from docker_readonly_result_archive import validate_container as validate_readonly_archive
@@ -3554,6 +3555,10 @@ def _validate_retained_service(document, actual, service, image_config, *,
         # A retained compose document from before this migration may be read
         # only during a controlled recreation that renders the current document;
         # a normal resume must never restart it without the new owner boundary.
+    daemon_binds = expected.get("x-fullmag-daemon-binds", {})
+    if verify_unpublished_binds:
+        from docker_volume_publication_timeout import prestart_aliases
+        daemon_binds = prestart_aliases(expected, actual)
     for mount in expected["volumes"]:
         observed = mounts[mount["target"]]
         if observed.get("Type") != mount["type"] or bool(observed.get("RW")) == bool(mount.get("read_only", False)):
@@ -3563,7 +3568,7 @@ def _validate_retained_service(document, actual, service, image_config, *,
             if observed.get("Name") != name:
                 raise BuildControlError("Retained named-volume identity differs: " + mount["target"])
         elif mount["type"] == "bind":
-            pinned = expected.get("x-fullmag-daemon-binds", {}).get(mount["target"])
+            pinned = daemon_binds.get(mount["target"])
             matches = (observed["Source"] == pinned if pinned is not None else
                        host_path(observed["Source"]) == Path(mount["source"]).resolve())
             if not matches:
@@ -8680,6 +8685,12 @@ def _retained_operation(
     ids = {service: compose_capture(document, "ps", "--all", "--quiet", service).decode().strip()
            for service in ("backend", "frontend")}
     actual = {}
+    from docker_volume_network_failure_reconcile import RECREATED_WRITE_SCHEMA
+    verify_unpublished_binds = (
+        recreate_services and bool(getattr(args, "fresh_state", False))
+        and previous.get("state") == "failed-confirmed" and not getattr(args, "script", None)
+        and previous.get("reconciliation", {}).get("schema") == RECREATED_WRITE_SCHEMA
+    )
     oom_resume = (previous.get('state') == 'succeeded' and not recreate_services
                   and not restart_idle_service and not refresh_frontend_service
                   and not getattr(args, 'restart_backend', False))
@@ -8714,6 +8725,8 @@ def _retained_operation(
             service,
             image_config,
             allow_legacy_frontend=recreate_services or (service == 'frontend' and legacy_oom_recreation),
+            **({"verify_unpublished_binds": True, "expected_started_at": previous[service + "_started_at"]}
+               if verify_unpublished_binds else {}),
         )
     # Stop/retirement must be available even for a legacy mount we would no
     # longer admit on start.
@@ -9589,8 +9602,11 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                         != before.get("State", {}).get("StartedAt")
                     ):
                         raise BuildControlError("Service restarted before fresh session: " + service)
-                    _validate_retained_service(document, observed, service, image_config,
-                                               allow_legacy_frontend=True)
+                    _validate_retained_service(
+                        document, observed, service, image_config, allow_legacy_frontend=True,
+                        **({"verify_unpublished_binds": True, "expected_started_at": previous[service + "_started_at"]}
+                           if verify_unpublished_binds else {}),
+                    )
                     if service == "backend" and observed.get("State", {}).get("Running"):
                         raise BuildControlError("Fresh session requires the backend stopped")
                     actual[service] = observed

@@ -1,4 +1,4 @@
-"""Reconcile a first DEV build whose launcher timed out before Linux storage admission.
+"""Reconcile a DEV build whose launcher timed out before Linux storage admission.
 
 The explicit NVML prestart path handles headless GPU containers that never
 started. This is failure-only. The original helper must own the operation lock through
@@ -37,8 +37,18 @@ NVML_ERROR = (
 )
 
 
-def validate_receipt(receipt, document, control, identity, attempt, *, nvml_prestart=False):
+WRITE_TIMEOUT = "Docker observation exceeded its time/output budget during write_bytes (timeout=90s); daemon resources retained"
+
+
+def validate_receipt(receipt, document, control, identity, attempt, *, nvml_prestart=False, recreated=False):
     error = ERROR
+    if recreated:
+        require(not nvml_prestart and receipt.get("compose_preflight") == "PASS"
+                and receipt.get("ledger_profile") == "group-ledger-v1"
+                and receipt.get("ui_mode") == "gui" and receipt.get("backend_started_at") != NEVER_STARTED
+                and all("x-fullmag-daemon-binds" not in service for service in document["services"].values()),
+                "Expected recreated services before publication of daemon bind pins")
+        error = WRITE_TIMEOUT
     if nvml_prestart:
         backend = "Container " + control.project + "-backend-1"
         rejection = "Error response from daemon: " + NVML_ERROR
@@ -141,8 +151,8 @@ def prestart_aliases(service, record, *, alias_root=_LOCAL_WSL_BIND_MOUNT_ROOT):
     return pins
 
 
-def service_evidence(control, identity, receipt, document, helper_id, *, nvml_prestart=False):
-    if nvml_prestart:
+def service_evidence(control, identity, receipt, document, helper_id, *, nvml_prestart=False, recreated=False):
+    if nvml_prestart or recreated:
         document = deepcopy(document)
     ids = {role: receipt[role + "_container"] for role in ("backend", "frontend")}
     expected = {*ids.values(), helper_id}
@@ -161,7 +171,7 @@ def service_evidence(control, identity, receipt, document, helper_id, *, nvml_pr
                 "Service no longer belongs to the original checkout")
         image, = json.loads(docker_capture("image", "inspect", record["Image"]).stdout)
         require(image["Id"] == record["Image"], "Service image changed")
-        if nvml_prestart:
+        if nvml_prestart or recreated:
             service = document["services"][role]
             service["x-fullmag-daemon-binds"] = prestart_aliases(service, record)
         dev._validate_retained_service(document, record, role, image["Config"],
@@ -209,6 +219,83 @@ def gate_evidence(receipt, document, engine_id, read):
     return {**pins, "backend_log_sha256": digest(log), "package_commit": commit}
 
 
+def recreated_history(control, identity, receipt, read, inventory, token, pin):
+    """Prove a fresh, empty successor without changing any prior publication."""
+    from docker_volume_fresh_runtime import _archive_mapping
+    import docker_volume_recreated_network_history as history
+
+    history._token(token, "recreation")
+    history._sha(pin, "recreation")
+    retained = {}
+
+    def record(path):
+        raw = read(path)
+        retained[path] = digest(raw)
+        return history._json(raw, path)
+
+    def publication(phase, expected):
+        row = record(phase + "/current.json")
+        key = history._token(row.get("attempt"), phase)
+        archive = phase + "/attempts/" + key
+        for path in (phase + "/verified.json", archive + "/receipt.json", archive + "/terminal.json"):
+            record(path)
+            require(retained[path] == retained[phase + "/current.json"], "Prior pointers differ: " + phase)
+        history._group(row, control, phase)
+        require(row.get("schema") == history.RECREATION_SCHEMA and row.get("phase") == phase
+                and row.get("state") == "succeeded" and key == expected, "Unverified previous " + phase)
+        return row
+
+    rec = publication("recreate-services", token)
+    require(retained["recreate-services/current.json"] == pin and rec.get("fresh_state") is True,
+            "The recreation pin is not a successful fresh-state terminal")
+    old = publication("development", rec["inputs"]["attempt"])
+    history._identity_inputs(old["inputs"], identity, "Previous development")
+    previous, failed = old["attempt"], receipt["attempt"]
+    require(len({previous, failed, token}) == 3 and rec["inputs"]["config_sha256"] == old["config_sha256"]
+            and rec["previous_state_root"] == old["state_root"], "Recreation predecessor changed")
+    old_root = history._absolute_state_root(old["state_root"], "previous state")
+    require(old_root.name == previous and str(old_root.with_name(failed)) == receipt["state_root"],
+            "Recreated state is not a fresh sibling")
+    started = history._time(old["finished_at"], "previous development")
+    require(started <= history._time(rec["started_at"], "recreation start")
+            < history._time(rec["finished_at"], "recreation end")
+            < history._time(receipt["started_at"], "new development"), "Unexpected startup order")
+
+    # Older retained attempts may exist but must already be terminal, never successors.
+    names = inventory.decode("ascii").splitlines()
+    require(2 <= len(names) <= 16 and len(set(names)) == len(names)
+            and all(re.fullmatch(r"[a-f0-9]{32}\td", name) for name in names)
+            and {previous + "\td", failed + "\td"} <= set(names), "Unexpected development inventory")
+    for name in names:
+        key = name[:32]
+        if key in (previous, failed):
+            continue
+        row = record("development/attempts/" + key + "/terminal.json")
+        history._group(row, control, "Historical development")
+        history._identity_inputs(row.get("inputs"), identity, "Historical development")
+        require(row.get("schema") == history.RECREATION_SCHEMA and row.get("attempt") == key
+                and row.get("phase") == "development" and row.get("state") in {"succeeded", "failed-confirmed"}
+                and history._time(row["finished_at"], "historical finish") <= old["started_at"],
+                "Unexpected nonterminal or newer development")
+
+    root = "recreate-services/attempts/" + token + "/runtime-control-archive-"
+    archive = record(root + "terminal.json")
+    intent = record(root + "intent.json")
+    removed = {k: history._sha(old[k + "_container"], "previous " + k) for k in ("backend", "frontend")}
+    require(len(set(removed.values())) == 2 and rec["removed_containers"] == list(removed.values())
+            and set(removed.values()).isdisjoint({receipt["backend_container"], receipt["frontend_container"]})
+            and archive == rec["runtime_control_archive"] and archive["state"] == "succeeded"
+            and archive["intent_sha256"] == retained[root + "intent.json"]
+            and intent["previous_state_root"] == str(old_root) and intent["source_root"] == identity["source_root"],
+            "Archive does not prove removal and isolation of the old services")
+    for row, kind in ((archive, "terminal"), (intent, "intent")):
+        history._group(row, control, "Runtime archive")
+        require(row["schema"] == "fullmag.docker-fresh-runtime-archive-" + kind + ".v1"
+                and row["operation_attempt"] == token and row["removed_containers"] == removed
+                and row["mapping"] == _archive_mapping(token, private_ledger=True), "Runtime archive mismatch")
+    return {"recreation_attempt": token, "recreation_sha256": pin, "retained_records": retained}
+
+
 def observe(control, identity, args):
     engine = docker_capture("info", "--format", "{{.ID}}", timeout=240).stdout.decode().strip()
     require(engine == args.engine_id, "Docker engine changed")
@@ -231,8 +318,12 @@ def observe(control, identity, args):
     marker = (args.attempt + "\n").encode()
     require(read("active") == marker, "The original helper no longer owns this operation")
     inventory = probe(journal._attempt_inventory_script(control))
-    require(inventory == (args.attempt + "\td\n").encode(), "Expected the first development attempt only")
-    for path in ("development/current.json", "development/verified.json", root + "/terminal.json",
+    recreation = getattr(args, "recreation_attempt", None)
+    if not recreation:
+        require(inventory == (args.attempt + "\td\n").encode(), "Expected the first development attempt only")
+        for path in ("development/current.json", "development/verified.json"):
+            require(read(path, optional=True) is None, "A later observation exists: " + path)
+    for path in (root + "/terminal.json",
                  root + "/unknown-receipt.json", root + "/handoff-log.json", root + "/provenance.json",
                  root + "/backend-build-receipt.json"):
         require(read(path, optional=True) is None, "A later observation exists: " + path)
@@ -241,8 +332,10 @@ def observe(control, identity, args):
             "Receipt or Compose bytes differ from the operator pins")
     receipt, document = json.loads(original), json.loads(compose)
     prestart = getattr(args, "nvml_prestart", False)
-    validate_receipt(receipt, document, control, identity, args.attempt, nvml_prestart=prestart)
-    services, finished = service_evidence(control, identity, receipt, document, helper_id, nvml_prestart=prestart)
+    validate_receipt(receipt, document, control, identity, args.attempt,
+                     nvml_prestart=prestart, recreated=bool(recreation))
+    services, finished = service_evidence(control, identity, receipt, document, helper_id,
+                                          nvml_prestart=prestart, recreated=bool(recreation))
     if prestart:
         for path in (*gate.GATE_RUNTIME_ABSENT_PATHS, "backend/runtime-provenance.json"):
             require(read(path, optional=True) is None, "Runtime evidence before container start: " + path)
@@ -251,15 +344,37 @@ def observe(control, identity, args):
                     "group_ledger_sha256": digest(read(root + "/group-ledger.json"))}
     else:
         evidence = gate_evidence(receipt, document, engine, read)
+    if recreation:
+        evidence["retained_history"] = recreated_history(
+            control, identity, receipt, read, inventory, recreation, args.recreation_sha256)
     require(read("active") == marker, "Original owner changed during observation")
     return original, {
-        "schema": journal.NVML_PRESTART_SCHEMA if prestart else SCHEMA,
+        "schema": (journal.RECREATED_WRITE_SCHEMA if recreation else
+                   journal.NVML_PRESTART_SCHEMA if prestart else SCHEMA),
         "attempt": args.attempt, "engine_id": engine, "compose_project": control.project,
         "receipt_sha256": args.receipt_sha256, "compose_sha256": args.compose_sha256,
         "config_sha256": digest(canonical(document)), "helper_fingerprint": fingerprint(helper),
         "helper_log_sha256": digest(helper_log.encode()), "service_fingerprints": services,
         "backend_finished_at": finished, **journal._control_volume_evidence(control), **evidence,
     }
+
+
+def select_recreated_helper(control, token):
+    """Match the image selection of the fresh-ledger launcher before inspecting its lease."""
+    from docker_volume_fresh_runtime import pinned_group_archive
+
+    generation = control.read("group-ledger-generation.json")
+    require(generation.get("generation") == token, "Unexpected fresh ledger generation")
+    pinned_group_archive(control, generation)
+    receipt = control.read("image-dev/verified.json")
+    key = receipt.get("attempt")
+    require(isinstance(key, str) and journal.TOKEN.fullmatch(key)
+            and receipt.get("phase") == "image-dev" and receipt.get("state") == "succeeded"
+            and receipt.get("compose_project") == control.project and receipt.get("control_volume") == control.volume
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(receipt.get("image_id")))
+            and receipt == control.read("image-dev/attempts/" + key + "/terminal.json"),
+            "Missing verified development helper image")
+    control.image = receipt["image_id"]
 
 
 def resolve_controller(args):
@@ -274,6 +389,8 @@ def resolve_controller(args):
     for reader in readers or [None]:
         selected, identity, control = journal._identity_and_control(args.source_root, pending_reader=reader)
         require(identity["source_root"] == str(selected), "Selected checkout identity is not canonical")
+    if getattr(args, "recreation_attempt", None):
+        select_recreated_helper(control, args.recreation_attempt)
     return identity, control
 
 
@@ -285,6 +402,10 @@ def reconcile(args):
             and "\x00" not in args.engine_id, "Expected a bounded Docker engine identity")
     if args.apply:
         journal._require_sha(args.expected_plan_sha256, "preview")
+    if getattr(args, "recreation_attempt", None) is not None or getattr(args, "recreation_sha256", None) is not None:
+        require(journal.TOKEN.fullmatch(args.recreation_attempt or "") and not args.nvml_prestart,
+                "Recreated write recovery requires an exact recreation attempt and no prestart flag")
+        journal._require_sha(args.recreation_sha256, "recreation terminal")
     identity, control = resolve_controller(args)
     raw, plan = observe(control, identity, args)
     plan_sha = digest(canonical(plan))
@@ -298,6 +419,7 @@ def reconcile(args):
     summary = journal.publish_failure(
         control, identity, args, plan, raw, proof, canonical(result) + b"\n",
         schema=plan["schema"], observe=lambda: observe(control, identity, args)[1],
+        recreated=plan["schema"] == journal.RECREATED_WRITE_SCHEMA,
     )
     return {**summary, "plan_sha256": plan_sha, "package_commit": plan.get("package_commit"),
             "config_sha256": plan["config_sha256"]}
@@ -308,6 +430,8 @@ def main():
     for key in ("source-root", "attempt", "engine-id", "receipt-sha256", "compose-sha256"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--expected-plan-sha256")
+    parser.add_argument("--recreation-attempt", help="Exact prior fresh-state recreation for a service pin write timeout")
+    parser.add_argument("--recreation-sha256", help="Digest of that recreation's raw terminal receipt")
     parser.add_argument("--nvml-prestart", action="store_true",
                         help="only an initial headless GPU rejection before either service started")
     parser.add_argument("--pending-namespace-read", action="append", metavar="CONTAINER_ID",
