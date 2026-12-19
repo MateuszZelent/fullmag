@@ -316,9 +316,12 @@ oddzielnego testu ścieżki integracyjnej.
 | FDM | CPU | Ten generator zgodnych domen nie konstruuje siatki FDM. |
 | FDM | GPU | Ten generator zgodnych domen nie wprowadza lokalnego AMR ani wyboru urządzenia. |
 
-OCC operuje w skali przekazanej przez generator domeny. Próbki południka
-służą do interpolacji kształtu, niezależnie od docelowej długości krawędzi
-siatki objętościowej. Weryfikacja obejmuje oddzielnie profil i dyskretyzację.
+OCC operuje w skali przekazanej przez generator domeny. Zewnętrzny południk
+jest łukiem elipsy. Wewnętrzny południk interpolujemy z próbek odsunięcia
+po normalnej, niezależnie od docelowej długości krawędzi. Dwa płaty boczne
+powstają z wyciągnięcia łuków, a zakończenia z obrotu południka o pół obrotu.
+Zszywamy cztery powierzchnie w zamknięty brzeg jednej bryły przed operacjami
+na prętach. Weryfikacja obejmuje oddzielnie profil i dyskretyzację.
 Siatka podglądu nie kwalifikuje objętości w solverze. Backend `auto` dla woodpile wymaga FEM. Jawnie wybrane FDM i hybrid są
 odrzucane. Geometria nie zmienia operatorów MFEM, wyboru urządzenia
 ani zasad odmowy dla wymuszonego GPU.

@@ -321,39 +321,49 @@ def normal_profile(spec: WoodpileSpec, theta: float, *, inner: bool = False) -> 
 
 
 def _capsule_occ(occ: Any, spec: WoodpileSpec, scale: float, *, inner: bool) -> DimTag:
-    # Interpolate a regular meridian, never an offset of the triangulated preview.
-    # Tangents align with y at both poles so adjoining halves meet smoothly.
+    # The two extruded faces and both caps use the same meridian. Sewing
+    # avoids a Boolean on coincident planar end faces at a nearly flat pole.
     a = spec.straight_half_length * scale
-    profile = [normal_profile(spec, (j - 32) * math.pi / 64, inner=inner) for j in range(65)]
+    if inner:
+        profile = [normal_profile(spec, (j - 32) * math.pi / 64, inner=True) for j in range(65)]
+        bottom = occ.addPoint(-a, 0.0, profile[0][1] * scale)
+        top = occ.addPoint(-a, 0.0, profile[-1][1] * scale)
 
-    def section(x: float, *, half: bool) -> DimTag:
-        bottom = occ.addPoint(x, 0.0, profile[0][1] * scale)
-        top = occ.addPoint(x, 0.0, profile[-1][1] * scale)
+    def arc(sign: int) -> int:
+        if not inner:
+            # OCC requires the major semiaxis first. Both orientations
+            # start on the pole, so a half turn closes the entire cap.
+            r, h = spec.radius * scale, spec.half_height * scale
+            axis = [0., sign, 0.] if r >= h else [0., 0., -sign]
+            start = -math.pi / 2 if r >= h else 0.
+            return occ.addEllipse(-a, 0., 0., max(r, h), min(r, h),
+                                  angle1=start, angle2=start + math.pi,
+                                  zAxis=[1., 0., 0.], xAxis=axis)
+        points = [bottom] + [
+            occ.addPoint(-a, sign * rho * scale, z * scale) for rho, z in profile[1:-1]
+        ] + [top]
+        if sign < 0:
+            points.reverse()
+        return occ.addSpline(points, tangents=[0., float(sign), 0., 0., -float(sign), 0.])
 
-        def arc(sign: int) -> int:
-            points = [bottom] + [
-                occ.addPoint(x, sign * rho * scale, z * scale) for rho, z in profile[1:-1]
-            ] + [top]
-            if sign < 0:
-                points.reverse()
-            return occ.addSpline(points, tangents=[0., float(sign), 0., 0., -float(sign), 0.])
-
-        wire = occ.addWire([arc(1), occ.addLine(top, bottom) if half else arc(-1)],
-                           checkClosed=True)
-        return 2, occ.addPlaneSurface([wire])
-
-    middle = [tag for tag in occ.extrude([section(-a, half=False)], 2 * a, 0., 0.)
-              if tag[0] == 3]
-    caps = []
-    for side in (-1, 1):
-        cap = occ.revolve([section(side * a, half=True)], side * a, 0., 0.,
-                          0., 0., -side, math.pi)
-        caps.extend(tag for tag in cap if tag[0] == 3)
-    fused, _ = occ.fuse(middle, caps)
-    solids = [tag for tag in fused if tag[0] == 3]
-    if len(solids) != 1:
-        raise ValueError("woodpile capsule did not produce exactly one OCC solid")
-    return solids[0]
+    front, back = arc(1), arc(-1)
+    faces = []
+    for edge in (front, back):
+        sweep = occ.extrude([(1, edge)], 2 * a, 0., 0.)
+        faces.extend(tag for dim, tag in sweep if dim == 2)
+        if edge == front:
+            far = sweep[0]
+    for side, edge in ((-1, (1, front)), (1, far)):
+        cap = occ.revolve([edge], side * a, 0., 0., 0., 0., -side, math.pi)
+        faces.extend(tag for dim, tag in cap if dim == 2)
+    if len(faces) != 4:
+        raise ValueError(f"woodpile capsule expected four boundary surfaces, got {len(faces)}")
+    shell = occ.addSurfaceLoop(faces, sewing=True)
+    tag = occ.addVolume([shell])
+    # Sewing can replace faces to share their edges. OCC preserves the
+    # boundary of the new volume when removing the construction faces.
+    occ.remove([(2, face) for face in faces], recursive=True)
+    return 3, tag
 
 
 def _rod_solids(occ: Any, spec: WoodpileSpec, scale: float, *, inner: bool) -> list[DimTag]:

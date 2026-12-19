@@ -134,11 +134,8 @@ class WoodpileGeometryTests(unittest.TestCase):
                 self.arcs.append((np.asarray(self.points)[tags], np.reshape(tangents, (2, 3))))
                 return len(self.arcs)
 
-            def addWire(self, tags, **kwargs):
-                raise StopIteration
-
             def extrude(self, *args):
-                raise AssertionError("unexpected extrusion")
+                raise StopIteration
 
         capture = Capture()
         with self.assertRaises(StopIteration):
@@ -457,6 +454,9 @@ class WoodpileOccTests(unittest.TestCase):
         self.assertEqual(len(tags), 1)
         volume = self.gmsh.model.occ.getMass(*tags[0])
         self.assertAlmostEqual(volume * 1e-18 / _volume(spec), 1.0, delta=1e-4)
+        boundary = self.gmsh.model.getBoundary(tags, oriented=False)
+        self.assertEqual(set(boundary), set(self.gmsh.model.getEntities(2)))
+        self.assertEqual(len(boundary), 4)
 
     def test_connected_shell_has_no_internal_membrane(self):
         spec = _nickel()
