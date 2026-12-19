@@ -907,11 +907,11 @@ function HysteresisStageInspectorPanelView({
                       <div className="rounded border border-fm-border p-2 grid gap-1.5 bg-fm-surface-subtle/40">
                         <div className="flex items-center justify-between gap-2 font-medium">
                           <span>Physics estimate (Layer A)</span>
-                          <span className="text-[11px] font-mono text-fm-muted">
+                          <span className="text-xs font-mono text-fm-muted">
                             {est.dominant_mechanism.replace(/_/g, " ")}
                           </span>
                         </div>
-                        <div className="grid grid-cols-2 gap-1.5 tabular-nums font-mono text-[11px]">
+                        <div className="grid grid-cols-2 gap-1.5 tabular-nums font-mono text-xs">
                           <div>
                             <span className="text-fm-muted block font-sans">Range</span>
                             <span>
@@ -958,7 +958,7 @@ function HysteresisStageInspectorPanelView({
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-fm-muted">
+                      <div className="flex items-center justify-between gap-2 text-xs text-fm-muted">
                         <span>
                           {autoFieldEstimateLoading
                             ? "Computing physics field estimate…"
@@ -1064,7 +1064,7 @@ function HysteresisStageInspectorPanelView({
                     </div>
                   </div>
                   {autoFieldEstimate ? (
-                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-fm-muted">
+                    <div className="flex items-center justify-between gap-2 pt-1 text-xs text-fm-muted">
                       <span className="font-mono">
                         Physics est.:{" "}
                         {formatMtInDisplayUnit(
