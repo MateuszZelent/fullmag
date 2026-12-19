@@ -565,7 +565,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/bind_release_tag.sh" "$RELEASE_TAG" "$GITHUB_SHA"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
