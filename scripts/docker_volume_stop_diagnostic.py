@@ -2111,7 +2111,11 @@ def _reconcile_read_timeout_attempt(
 
 
 def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
-    held_study = bool(getattr(args, "held_fem_study", False))
+    cancelled = bool(getattr(args, "cancelled_before_spawn", False))
+    if cancelled and (getattr(args, "held_fem_study", False) or not getattr(args, "iteration_attempt", None)
+                      or getattr(args, "held_read_helper", None)):
+        _fail("Cancelled prelaunch recovery requires one pinned iteration and no other recovery mode")
+    held_study = cancelled or bool(getattr(args, "held_fem_study", False))
     reader = getattr(args, "held_read_helper", None)
     if reader is not None and (not held_study or not isinstance(reader, str) or CONTAINER_RE.fullmatch(reader) is None):
         _fail("A pending ledger reader requires the exact container ID and the held FEM study")
@@ -2123,7 +2127,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
         preview = bool(getattr(args, "preview", False))
         if (preview == apply or not getattr(args, "pending_activation", None) or getattr(args, "startup_recovery", False)
                 or getattr(args, "catalog_failure", False) or getattr(args, "resume_attempt", None)
-                or getattr(args, "iteration_attempt", None) or getattr(args, "failed_iteration_attempt", None)
+                or (not cancelled and getattr(args, "iteration_attempt", None)) or getattr(args, "failed_iteration_attempt", None)
                 or getattr(args, "reconcile_read_attempt", None)
                 or (preview and digest is not None)
                 or (not preview and (not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None))):

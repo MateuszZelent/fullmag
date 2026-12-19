@@ -2864,6 +2864,10 @@ def _parser() -> argparse.ArgumentParser:
         "--held-fem-study", action="store_true",
         help="archive a blocked relax/eigenmodes study after an owner-bound sample expired before preparation launch",
     )
+    stop_diagnostic.add_argument(
+        "--cancelled-before-spawn", action="store_true",
+        help="archive a failed FEM scheduler after authenticated manual cancellation before preparation launch",
+    )
     stop_diagnostic.add_argument("--held-read-helper",
         help="full ID of the never-started control reader for this development's group-ledger.json, if retained")
     stop_held = subparsers.add_parser(

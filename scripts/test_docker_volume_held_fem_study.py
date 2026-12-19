@@ -265,3 +265,43 @@ class HeldStudyTests(unittest.TestCase):
             for name in ("active", marker_path, root + "/receipt.json"):
                 with self.subTest(name=name), patch.dict(files, {name: b"changed"}), self.assertRaises(BuildControlError):
                     confirm_helper_release(control, record)
+
+    def test_cancelled_before_spawn_needs_exact_evidence(self):
+        from docker_volume_held_fem_study import verify_cancelled_permit
+        task = {**self.tasks[0], "lifecycle": "cancelled"}
+        stop = dict(schema_version="task_cancellation_intent.v1", task=self.tasks[0],
+                    expected_catalog_revision=1, run_id=self.run_id, request_sha256="b" * 64,
+                    cancellation_id="cancel-live-" + "c" * 64, reason="Interrupted", created_at="2026-01-02T03:04:05Z")
+        lease = dict(heartbeat_sequence=0, acquired_at="a", heartbeat_at="a", released_at="b",
+                     run_id=self.run_id, task_id=task["task_id"], state="released")
+        row = dict(state="released", preparation_launch_gate={"state": "closed"},
+                   host_id="host", request_sha256="d" * 64, identity={"store_id": "store"})
+        proof = dict(schema_version="host_resource_release_proof.v1", kind="preparation_no_spawn",
+                     host_id="host", store_id="store", request_sha256=row["request_sha256"],
+                     released_preparation_lease=lease, unadmitted_task=task)
+        def check(row=row, stop=stop, lease=lease, proof=proof):
+            verify_cancelled_permit(row, lease, task, stop, proof)
+        check()
+        for change in (dict(lease={**lease, "heartbeat_sequence": 1}),
+                       dict(proof={**proof, "kind": "preparation_admission_absent"}),
+                       dict(proof={**proof, "store_id": "another"}),
+                       dict(proof={**proof, "preparation_receipt": {}}),
+                       dict(row={**row, "preparation_launch_gate": {"state": "pending"}}),
+                       dict(stop={**stop, "task": self.tasks[1]})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(**change)
+
+    def test_cancelled_graph_needs_exact_task_and_no_outputs(self):
+        self.intent["specification"]["requested_execution"]["device"] = "cpu"
+        self.plan["schema_version"] = self.intent["specification"]["study"]["plan_version"] = "study_plan.v2"
+        self.plan["steps"] = [dict(step_id="relax", enabled=True,
+                                   kind={"kind": "primitive", "stage_kind": "relax"})]
+        self.repin_plan()
+        task_id = "task-" + hashlib.sha256((self.run_id + "\0relax").encode()).hexdigest()
+        self.catalog.update(revision=3, tasks=[{**self.tasks[0], "task_id": task_id, "lifecycle": "cancelled"}])
+        def verify():
+            return inspect_held_study(self.root, self.intent, self.catalog, task_id, cancelled=True)
+        self.assertEqual(verify()["relax_task"], task_id)
+        self.catalog["tasks"][0]["artifact_ids"] = ["started"]
+        with self.assertRaises(ValueError):
+            verify()
