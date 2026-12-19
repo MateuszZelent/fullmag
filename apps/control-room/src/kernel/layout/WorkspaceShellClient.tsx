@@ -302,7 +302,10 @@ export function WorkspaceShellClient() {
           )}
         </>
       )}
-      <KernelNotificationBridge bus={kernel.bus} />
+      <KernelNotificationBridge
+        bus={kernel.bus}
+        connectionStatusVisible={workspaceSessionMode === null && homeState !== "no-session"}
+      />
       <CommandFeedbackPresenter />
       <ToastHost />
     </StageRecoveryResourceContext.Provider>

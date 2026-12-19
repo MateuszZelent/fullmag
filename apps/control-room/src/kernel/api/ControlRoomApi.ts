@@ -7931,7 +7931,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
 const API_UNAVAILABLE_CODE = "API_UNAVAILABLE";
 const REQUEST_TIMEOUT_CODE = "REQUEST_TIMEOUT";
 export const PERFORMANCE_OBSERVATION_BUSY_CODE = "performance_observation_busy";
-const API_UNAVAILABLE_MESSAGE = "Fullmag API unavailable";
+export const API_UNAVAILABLE_MESSAGE = "Fullmag API unavailable";
 const API_TIMEOUT_MESSAGE = "Fullmag API request timed out";
 const HELD_STUDY_RETIREMENT_MAX_RETRIES = 3;
 const FAST_POLL_TIMEOUT_MS = 15_000;

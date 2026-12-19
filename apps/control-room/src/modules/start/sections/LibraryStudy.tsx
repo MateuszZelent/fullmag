@@ -38,6 +38,7 @@ export function StudyModel({
           alt=""
           draggable={false}
           height={370}
+          loading={className === "fm-library-model--thumb" || !className ? "lazy" : "eager"}
           onError={() => setUnavailable(true)}
           src={`/brand/studies/${study.id}.webp`}
           unoptimized

@@ -297,6 +297,7 @@
   .fm-start__content-inner { padding-block-start:14px; padding-inline:var(--fm-start-gutter); }
   .fm-start-status { flex-wrap:nowrap; gap:10px; overflow-x:auto; padding-inline:8px; }
   .fm-start-status > * { flex-shrink:0; }
+  .fm-start-status .fm-start-telemetry__message[id] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   .fm-start .fm-start-status__item[data-status-text] { display:none; }
   .fm-compute-trigger > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .fm-compute-trigger .fm-compute-reading { display:none; }
@@ -349,6 +350,6 @@
   .fm-overview-hero { grid-template-columns:1fr; }
 }
 
-.fm-study-preview .fm-assembly__stage { flex:none; height:clamp(210px,50dvh,450px); margin-inline:auto; width:calc(100% - 32px); }
+.fm-study-preview .fm-assembly__stage { padding-inline:0; flex:none; height:clamp(210px,50dvh,450px); margin-inline:auto; width:calc(100% - 32px); }
 .fm-study-preview [role="group"] { display:flex; flex-wrap:wrap; gap:4px; }
 .fm-study-preview .fm-dialog__footer { gap:8px; }

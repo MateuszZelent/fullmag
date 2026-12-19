@@ -27,7 +27,9 @@ interface MountedHarness {
   unmount(): void;
 }
 
-function mountNotificationHarness(): MountedHarness {
+function mountNotificationHarness(
+  connectionStatusVisible = false,
+): MountedHarness {
   const bus = new EventBus<KernelEventMap>();
   const store = createToastStore();
   const container = document.createElement("div");
@@ -37,7 +39,11 @@ function mountNotificationHarness(): MountedHarness {
   act(() => {
     root.render(
       <>
-        <KernelNotificationBridge bus={bus} store={store} />
+        <KernelNotificationBridge
+          bus={bus}
+          store={store}
+          connectionStatusVisible={connectionStatusVisible}
+        />
         <ToastHost store={store} />
       </>,
     );
@@ -70,6 +76,46 @@ describe("KernelNotificationBridge", () => {
     harness = null;
     document.body.innerHTML = "";
     vi.useRealTimers();
+  });
+
+  it("uses the connection banner for API outages while retaining all unrelated resource errors", () => {
+    harness = mountNotificationHarness(true);
+    const failure: KernelEventMap["resource:load-failed"] = {
+      cause: "Fullmag API unavailable",
+      errorName: "ControlRoomApiError",
+      resourceKey: "workspace:items",
+      revision: null,
+      situation: "Reading the index",
+      source: "resource-hook",
+      status: 502,
+    };
+    act(() => {
+      for (let i = 0; i < 10; i++) harness?.bus.emit("resource:load-failed", failure);
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.querySelector(".fm-toast")).toBeNull();
+    act(() => {
+      harness?.bus.emit("resource:load-failed", { ...failure, cause: "Access denied", status: 403 });
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.textContent).toContain("Access denied");
+  });
+
+  it("still reports API outages when the connection banner is absent", () => {
+    harness = mountNotificationHarness();
+    act(() => {
+      harness?.bus.emit("resource:load-failed", {
+        cause: "Fullmag API unavailable",
+        errorName: "ControlRoomApiError",
+        resourceKey: "workspace:items",
+        revision: null,
+        situation: "Reading the index",
+        source: "resource-hook",
+        status: 502,
+      });
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.textContent).toContain("Fullmag API unavailable");
   });
 
   it("maps and renders mesh:topology-rendered as a polite success toast", () => {
