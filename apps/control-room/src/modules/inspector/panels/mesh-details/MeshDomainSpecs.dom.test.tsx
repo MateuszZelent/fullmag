@@ -52,6 +52,7 @@ const mocks = vi.hoisted(() => ({
   rankedGeneration: null as string | null,
   previousSuccessGeneration: null as string | null,
   automaticReport: null as unknown,
+  requestAutomaticReport: vi.fn(),
   sizeFieldReport: null as Record<string, unknown> | null,
   objectFieldReport: null as Record<string, unknown> | null,
   previousMeasurements: [] as unknown[],
@@ -424,7 +425,10 @@ vi.mock(
         },
       }),
     useMeshSharedDomainQualityResource: () => ready(null),
-    useMeshSharedDomainReportResource: () => ready(mocks.automaticReport),
+    useMeshSharedDomainReportResource: (options?: { enabled?: boolean }) => {
+      if (options?.enabled !== false) mocks.requestAutomaticReport();
+      return ready(options?.enabled === false ? null : mocks.automaticReport);
+    },
     useMeshSummaryResource: () =>
       ready({
         mesh_summary:
@@ -530,6 +534,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.objectFieldReport = null;
     mocks.previousMeasurements = [];
     mocks.automaticReport = null;
+    mocks.requestAutomaticReport.mockClear();
     mocks.automaticBodyIds = [];
   });
 
@@ -1759,6 +1764,29 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(calledObjectId).toBe("wg-1");
     expect(sentReq.config.maximum_element_size).toBeCloseTo(5e-9, 15);
     expect(sentReq.config).not.toHaveProperty("minimum_element_size");
+  });
+
+  it("does not fetch an automatic report for a manual body until that body opts in", async () => {
+    mocks.discretization = "fem";
+    const render = async (ids: string[]) => {
+      mocks.automaticBodyIds = ids;
+      await act(async () => {
+        harness.root.render(
+          createElement(InspectorEditSessionProvider, null, createElement(ObjectMeshInspectorSpecPanel, {
+            selection: {
+              kind: "object.mesh", label: "Mesh", moduleSource: "explorer",
+              nodeId: "model:object:wg-1:mesh", objectId: "wg-1", ref: null,
+            },
+          })),
+        );
+      });
+    };
+    await render([]);
+    expect(harness.container.textContent).toContain("Automatic body sizing");
+    await render(["other"]);
+    expect(mocks.requestAutomaticReport).not.toHaveBeenCalled();
+    await render(["wg-1"]);
+    expect(mocks.requestAutomaticReport).toHaveBeenCalled();
   });
 
   it("shows revision-matched automatic body settings and clears stale manual values while waiting", async () => {
