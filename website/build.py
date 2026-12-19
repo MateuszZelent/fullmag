@@ -16,14 +16,17 @@ CURRENT_DOCS = "https://docs.fullmag.mzelent.pl"
 DOCS = ROOT / "public_docs/site"
 UI = DOCS / "_static/images/ui"
 FONTS = ROOT / "apps/control-room/public/fonts"
+TUTORIALS = DOCS / "_static/images/tutorials"
+CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
-    "workspace.png": UI / "control-room-workspace-overview.png",
-    "fem-mesh.png": UI / "viewport-3d-fem-mesh-airbox.png",
+    "workspace.png": CRYSTAL / "c06-fem-eigen-mode-3d.png",
+    "mesh.png": CRYSTAL / "b04-fem-shared-domain-mesh.png",
+    "spectrum.png": CRYSTAL / "b08-fem-analyze-fmr-spectrum.png",
     "eigenmode.png": UI / "viewport-3d-eigenmode-spatial-profile.png",
-    "dispersion.png": UI / "charts-dispersion-and-fmr-spectrum.png",
+    "dispersion.png": TUTORIALS / "control-room-spin-wave-dispersion/13-dispersion-skf-2d.png",
     "hysteresis.png": UI / "charts-hysteresis-loop-playback.png",
 }
 

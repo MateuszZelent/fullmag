@@ -20,12 +20,19 @@ try {
   await page.waitForFunction(
     () => document.querySelector("#field").width > 300,
   );
-  assert.equal(await page.locator("#motion").innerText(), "Play motion");
+  assert.equal(
+    await page.locator("#motion").getAttribute("aria-label"),
+    "Play motion",
+  );
   const canvas = page.locator("#field");
   const initial = await canvas.evaluate((element) => element.toDataURL());
   assert.ok(initial.length > 10000, "canvas has visible content");
-  await page.getByRole("button", { name: "Vortex", exact: true }).click();
-  assert.equal(await page.locator("#field-title").innerText(), "Vortex");
+  assert.equal(
+    await page.locator("[data-texture=vortex]").getAttribute("aria-pressed"),
+    "true",
+  );
+  await page.getByRole("button", { name: "Skyrmion", exact: true }).click();
+  assert.equal(await page.locator("#field-title").innerText(), "Skyrmion");
   assert.notEqual(
     await canvas.evaluate((element) => element.toDataURL()),
     initial,
@@ -70,16 +77,59 @@ try {
   assert.equal(await page.locator("#field-title").innerText(), "Spin wave");
   const wave = await canvas.evaluate((element) => element.toDataURL());
   await canvas.focus();
+  const level = await page.evaluate(() => tilt);
+  await page.keyboard.press("ArrowUp");
+  assert.ok((await page.evaluate(() => tilt)) < level);
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => tilt), level);
   await page.keyboard.press("ArrowRight");
   assert.notEqual(
     await canvas.evaluate((element) => element.toDataURL()),
     wave,
   );
+  await page.keyboard.press("ArrowDown");
   await page.getByRole("button", { name: "Reset view" }).click();
+  assert.equal(await page.evaluate(() => tilt), level);
   assert.equal(await canvas.evaluate((element) => element.toDataURL()), wave);
   await page.getByRole("button", { name: "Play motion" }).click();
-  assert.equal(await page.locator("#motion").innerText(), "Pause motion");
+  assert.equal(
+    await page.locator("#motion").getAttribute("aria-label"),
+    "Pause motion",
+  );
   await page.getByRole("button", { name: "Pause motion" }).click();
+  await page.getByRole("link", { name: "Product tour" }).click();
+  const tour = page.getByRole("dialog");
+  assert.ok(await tour.isVisible());
+  assert.equal(await tour.locator("h3").innerText(), "01 Mesh the device");
+  assert.ok(await tour.getByRole("button", { name: "Previous" }).isDisabled());
+  await tour.getByRole("button", { name: "Next" }).click();
+  assert.match(await tour.locator("img").getAttribute("src"), /spectrum\.png$/);
+  await page.keyboard.press("ArrowRight");
+  assert.match(
+    await tour.locator("img").getAttribute("src"),
+    /workspace\.png$/,
+  );
+  await tour.locator("img").evaluate((image) => image.decode());
+  assert.equal(
+    await tour.locator("#open-shot").getAttribute("href"),
+    await tour.locator("img").getAttribute("src"),
+  );
+  await tour.getByRole("button", { name: "Finish" }).click();
+  assert.equal(await tour.isVisible(), false);
+  assert.equal(
+    await page.evaluate(() => document.activeElement.id),
+    "tour-launch",
+  );
+  await page.getByRole("button", { name: "02 Measure the response" }).click();
+  assert.ok(await page.locator("#view-spectrum").isVisible());
+  assert.equal(await page.locator("#view-mesh").isVisible(), false);
+  await page
+    .getByRole("button", { name: "Enlarge view — Measure the response" })
+    .click();
+  assert.equal(await tour.locator("h3").innerText(), "02 Measure the response");
+  await page.keyboard.press("Escape");
+  assert.equal(await tour.isVisible(), false);
+
   await page.getByRole("button", { name: "Copy", exact: true }).click();
   await page.waitForFunction(() =>
     ["Copied!", "Text selected"].includes(
@@ -105,7 +155,14 @@ try {
   });
   await autoplay.goto(base, { waitUntil: "networkidle" });
   await autoplay.waitForFunction(() => phase > 0.1);
-  assert.equal(await autoplay.locator("#motion").innerText(), "Pause motion");
+  assert.equal(
+    await autoplay.locator("#motion").getAttribute("aria-label"),
+    "Pause motion",
+  );
+  await autoplay.getByRole("link", { name: "Product tour" }).click();
+  await autoplay.waitForFunction(() => frame === 0);
+  await autoplay.keyboard.press("Escape");
+  await autoplay.waitForFunction(() => frame !== 0);
   assert.equal(await autoplay.evaluate(() => rotation), -0.65);
   assert.equal(await autoplay.evaluate(() => tilt), 0.62);
 
@@ -135,7 +192,10 @@ try {
   await autoplay.waitForFunction((previous) => phase !== previous, pausedPhase);
   await autoplay.emulateMedia({ reducedMotion: "reduce" });
   await autoplay.waitForFunction(() => !moving && frame === 0);
-  assert.equal(await autoplay.locator("#motion").innerText(), "Play motion");
+  assert.equal(
+    await autoplay.locator("#motion").getAttribute("aria-label"),
+    "Play motion",
+  );
 
   const mobile = await browser.newPage({
     viewport: { width: 390, height: 844 },
@@ -173,6 +233,37 @@ try {
       .getAttribute("aria-expanded"),
     "false",
   );
+  await mobile.getByRole("link", { name: "Product tour" }).click();
+  await mobile.getByRole("button", { name: "Next" }).click();
+  await mobile.getByRole("button", { name: "Previous" }).click();
+  assert.equal(await mobile.locator("#tour-index").textContent(), "1 / 3");
+  await mobile.getByRole("button", { name: "Close tour" }).click();
+  for (const width of [320, 768, 1024, 1920]) {
+    await mobile.setViewportSize({ width, height: 900 });
+    assert.ok(
+      await mobile.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth &&
+          document.querySelector("table").getBoundingClientRect().right <=
+            innerWidth,
+      ),
+      `The page and benchmark must fit at ${width}px`,
+    );
+  }
+  const staticPage = await browser.newPage({
+    viewport: { width: 360, height: 800 },
+    javaScriptEnabled: false,
+  });
+  await staticPage.goto(base);
+  assert.ok(
+    await staticPage.getByRole("link", { name: "Technology" }).isVisible(),
+  );
+  assert.equal(
+    await staticPage.getByRole("button", { name: "Menu" }).count(),
+    0,
+  );
+  assert.ok(await staticPage.locator(".model img").isVisible());
+
   const mobileAutoplay = await browser.newPage({
     viewport: { width: 390, height: 844 },
     isMobile: true,
@@ -183,7 +274,7 @@ try {
   await mobileAutoplay.locator("#field").scrollIntoViewIfNeeded();
   await mobileAutoplay.waitForFunction(() => phase > 0.1);
   assert.equal(
-    await mobileAutoplay.locator("#motion").innerText(),
+    await mobileAutoplay.locator("#motion").getAttribute("aria-label"),
     "Pause motion",
   );
   console.log("Desktop and mobile browser smoke checks passed.");
