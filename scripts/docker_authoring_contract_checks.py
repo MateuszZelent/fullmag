@@ -149,6 +149,7 @@ def _static_probe_tests():
 
 WOODPILE_CASES = (
     "A", "B", "C1", "C0.5", "D9", "D8", "D256", "D289", "E",
+    "Compact-B", "Compact-C1", "Compact-C0.5",
     "F-gap", "F-tangent", "F-gap-mesh",
     *(f"F{p}-{case}" for p in ("0.5", "1", "4") for case in ("A", "B", "C1", "C0.5")),
     "R1", "R2-base", "R2-joints", "R2-caps", "R2-both", "R2-global",
@@ -157,6 +158,7 @@ WOODPILE_TRIALS = {f"woodpile-qualify-{name}": (name,) for name in WOODPILE_CASE
 WOODPILE_TRIALS.update({
     "woodpile-qualify-AB": ("A", "B"),
     "woodpile-qualify-resolution": ("C1", "C0.5", "E"),
+    "woodpile-qualify-compact": ("Compact-B", "Compact-C1", "Compact-C0.5"),
     "woodpile-qualify-selection": ("D9", "D8"),
     "woodpile-qualify-scale": ("D256", "D289"),
     "woodpile-qualify-contact": ("F-gap", "F-tangent", "F-gap-mesh"),

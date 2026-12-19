@@ -69,6 +69,12 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `9bf80ed39487583981af5701e10985d28097309d` — włączenie `master` do `47faa98a035740ec92ad99732dfd5ecf2b9fbdca`. Jedyny konflikt dotyczył skrótu DSL. Odtworzono schemat z obu zestawów źródeł i nowych opisów pól. Test porównujący pełną zawartość ze schematem z generatora przeszedł. Poza schematem zestaw dodanych i usuniętych linii odpowiada zmianom z `master`. Kontrola białych znaków względem gałęzi bazowej przeszła.
 
+- `1a3379a0cbeb2942fdddaee595ee40e92cb01008` — zapis pomiarów A–E, szczeliny i R1, kontrola odnośników i tabel. [PR #874](https://github.com/MateuszZelent/fullmag/pull/874) utworzony z tą rewizją. W pierwszej próbie Rust `53b004261e63435bbc566244493a1d4e` przeszły moduły IR i planera. Test edycji błędnie oczekiwał powodzenia dla węzła wysuniętego na zakończenie pręta przy przesunięciu 20 nm.
+
+- `989f777bbeb943cf41cd45d865692558f70cecaa` — [CI Control Room](https://github.com/MateuszZelent/fullmag/actions/runs/50435785198/job/155620211413) wykryło trzy wywołania odświeżenia poza kontrolerem viewportu. Zmieniono znaczniki, strefy i przeciąganie. Ponowne sprawdzenie czterech wzorców z `viewport3dInvalidation.test.ts` objęło 285 plików. Kontrola architektury przeszła.
+
+- `debbead382f9005395170786366d4d4cb8c7107c` — w próbie `6eb2bfe7aeee42aca0f9ceff52e53dbb` zaliczono 2 testy IR, 2 planera i 6 edycji geometrii, w tym przesunięcie 15 nm i odmowę dla 20 nm. Dwa testy modyfikacji skryptów wykryły brak wiązań `local_rule.<id>.hmax` w analizie statycznej. Zapis kanoniczny z `by_id` utracił też właściciela.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

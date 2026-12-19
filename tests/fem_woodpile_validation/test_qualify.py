@@ -21,6 +21,32 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(CASES["F-tangent"].spec.contact_state, "tangent")
         self.assertAlmostEqual(CASES["F4-C0.5"].spec.penetration / 1e-9, 4)
 
+    def test_secondary_resolution_series_and_scale_use_the_declared_profiles(self):
+        for prefix in ("Compact-", "F0.5-", "F1-", "F4-"):
+            for name in ("B", "C1", "C0.5"):
+                case = CASES[prefix + name]
+                self.assertEqual(case.spec, CASES[prefix + "B"].spec)
+                self.assertEqual(case.local, CASES[name].local)
+                self.assertEqual(case.hmax, CASES[name].hmax)
+                params = author(case)[1]["per_geometry"][0]["size_fields"][0]["params"]
+                self.assertAlmostEqual(params["target"]["radius"] * 1e9, 10)
+                self.assertAlmostEqual(params["transition"] * 1e9, 10)
+        self.assertAlmostEqual(CASES["C0.5"].radius * 1e9, 20)
+        for name, count in (("D256", 256), ("D289", 289)):
+            case = CASES[name]
+            self.assertEqual(len(case.active()), count)
+            self.assertAlmostEqual(case.radius * 1e9, 12)
+            self.assertAlmostEqual(case.hmax * 1e9, 8)
+            self.assertAlmostEqual(case.local * 1e9, 3)
+        for name in ("D256", "D289", "R2-base", "R2-global", "R2-both", "R2-joints", "R2-caps"):
+            from fullmag.meshing._size_field_plan import _mesh_options_from_runtime_metadata
+
+            shape, workflow, universe = author(CASES[name])
+            options = _mesh_options_from_runtime_metadata(
+                workflow, geometries=[shape], default_hmax=universe["airbox_hmax"], component_aware=True,
+            )
+            self.assertEqual(options.algorithm_3d, 10)
+
     def test_dsl_to_field_stack_and_rebinding(self):
         from fullmag.meshing._size_field_plan import _build_field_stack
 

@@ -207,7 +207,7 @@ def assess(case, device, asset, metadata, result):
         params = rule["params"]
         if (rule["rule_id"] != "joints" or rule["owner_object_id"] != "sample"
                 or zone["kind"] != "ball" or zone["state"] != "overlap"
-                or zone["center"] != [0., 0., 0.] or not math.isclose(zone["radius"], 20 * NM)
+                or zone["center"] != [0., 0., 0.] or not math.isclose(zone["radius"], case.radius)
                 or not math.isclose(params["SizeMin"], case.local)
                 or not math.isclose(params["SizeMax"], case.hmax)
                 or not math.isclose(params["Transition"], 10 * NM)):
@@ -334,11 +334,13 @@ def main():
     for key in (*LEVELS, "E"):
         # Keep cleanup in the supervisor even if it must terminate the measured child.
         with tempfile.TemporaryDirectory(prefix="woodpile-static-") as directory:
-            trials[key] = bounded_trial(key, 600, 4096 * 1024**2, measurement=run_native,
+            case_name = "Compact-" + key if key in LEVELS else key
+            trials[key] = bounded_trial(case_name, 600, 4096 * 1024**2, measurement=run_native,
                                         device=device, directory=directory)
     comparison = convergence(trials)
     control = compare_global(trials["B"], trials["E"])
-    report = dict(schema="woodpile.convergence.v1", device=device, trials=trials, comparison=comparison,
+    report = dict(schema="woodpile.convergence.v1", device=device, profile="Compact",
+                  trials=trials, comparison=comparison,
                   global_control=control, absolute_tolerances=ABSOLUTE, relative_tolerance=RELATIVE, wavelength_m=WAVELENGTH)
     print("WOODPILE_CONVERGENCE " + json.dumps(report, allow_nan=False), flush=True)
     global_checked = control["comparable"] is not None or trials["E"]["status"] == "budget_exceeded"

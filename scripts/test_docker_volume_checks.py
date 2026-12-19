@@ -744,6 +744,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                      "src/modules/viewport-3d/layers/LocalMeshLayer.tsx"):
             self.assertIn(path, commands["eslint"])
         self.assertIn("src/modules/viewport-3d/layers/localMeshPicking.test.ts", commands["vitest"])
+        self.assertIn("src/modules/viewport-3d/viewport3dInvalidation.test.ts", commands["vitest"])
         doctor = commands["react-doctor"]
         self.assertNotIn(".", doctor)
         self.assertTrue(set(checks.WOODPILE_FILES).issubset(doctor))
@@ -767,7 +768,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         command, = authoring.WOODPILE_COMMANDS['woodpile-qualify-AB']
         self.assertEqual(command[-5:], ('--output', '-', '--case', 'A', 'B'))
         self.assertNotIn("woodpile-qualify-unknown", authoring.WOODPILE_COMMANDS)
-        batches = ("AB", "resolution", "selection", "scale", "contact", "penetration", "R1", "stack")
+        batches = ("AB", "resolution", "compact", "selection", "scale", "contact", "penetration", "R1", "stack")
         covered = []
         for batch in batches:
             scope = "woodpile-qualify-" + batch

@@ -394,6 +394,24 @@ granic wzdłuż normalnej z tolerancją 3 nm. Brak próbki rdzenia, obrzeża,
 strefy przejścia, zakończenia, brak pomiaru trafienia lub niekompletne
 pokrycie reguły uniemożliwia zaliczenie próby.
 
+Po dwóch przekroczeniach limitu 4096 MiB dla celu 0,5 nm i promienia
+20 nm wydzielamy serię Compact. Promień 10 nm odpowiada pionowej półosi pręta
+i ogranicza objętość najdrobniejszej siatki. Obejmuje środek połączenia.
+Przy wciśnięciu 2 nm narożnik przekroju jest oddalony od środka o około
+18,5 nm, a przy 4 nm o 25,5 nm. Zbieżność w środku nie dowodzi więc
+zbieżności na całym obrzeżu. Nadal mierzymy błąd na obu przekątnych. Serie Compact i F
+mają przejście 10 nm i niezmienione okna pomiarów siatki (12 nm) i pola
+(20 nm). Porównania rozdzielczości prowadzimy wyłącznie wewnątrz serii,
+przy stałym wciśnięciu. Pierwotne C pozostaje osobną próbą.
+
+W D256 i D289 badamy kompletność przypisania reguł i pomiarów.
+Przed próbą ustalamy tło 8 nm, cel 3 nm, promień 12 nm i przejście 10 nm,
+aby zmieścić wszystkie węzły w pamięci. Mierzymy każde skrzyżowanie.
+Dla tych dwóch prób oraz całego stosu R2 z odpowiadającym mu R3
+żądamy HXT (Gmsh 10) w celu ograniczenia kosztu generacji dużej siatki.
+O zastosowanym algorytmie decyduje raport generatora. Zachowujemy budżet,
+tolerancje oraz przypadki bez pełnego pomiaru jako niezaliczone.
+
 W C przyjmujemy wstępnie 13 pJ/m, 800 kA/m i długość fali 300 nm.
 Na trzech siatkach B, C1 i C0.5 zmieniamy tylko cel środkowego węzła.
 Energia solvera ma zgadzać się z niezależnym całkowaniem P1 w granicach

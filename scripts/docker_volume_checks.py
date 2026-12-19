@@ -356,6 +356,7 @@ WOODPILE_TESTS = (
     'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
     'src/modules/explorer/builders/geometryTreeExplorerNodes.test.ts',
     'src/modules/ribbon/ribbonStructure.test.ts',
+    'src/modules/viewport-3d/viewport3dInvalidation.test.ts',
     'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
     'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
     'src/modules/viewport-3d/layers/localMeshSection.test.ts',

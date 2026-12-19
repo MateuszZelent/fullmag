@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, replace
+import faulthandler
 import hashlib
 import json
 import math
@@ -35,6 +36,8 @@ class Case:
     targets: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     stale: bool = False
+    radius: float = 20 * NM
+    algorithm_3d: int = 1
 
     def active(self):
         hits = set()
@@ -55,11 +58,15 @@ def _cases():
         prefix = "" if p == 2 else f"F{p}-"
         result[prefix + "A"] = Case(spec, 5 * NM)
         for key, local in (("B", 2), ("C1", 1), ("C0.5", .5)):
-            result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",))
+            result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",),
+                                        radius=(10 if prefix else 20) * NM)
+            if not prefix:
+                result["Compact-" + key] = replace(result[key], radius=10 * NM)
     result["D9"] = Case(coupon, 5 * NM, 2 * NM, ("layers",))
     result["D8"] = replace(result["D9"], exclude=(CORNER,))
-    result["D256"] = replace(result["D9"], spec=replace(coupon, rods_per_layer=16, length=1.6e-6))
-    result["D289"] = replace(result["D9"], spec=replace(coupon, rods_per_layer=17, length=1.7e-6))
+    for count, length in ((16, 1.6e-6), (17, 1.7e-6)):
+        spec = replace(coupon, rods_per_layer=count, length=length)
+        result[f"D{count**2}"] = Case(spec, 8 * NM, 3 * NM, ("layers",), radius=12 * NM, algorithm_3d=10)
     result["E"] = Case(coupon, 2 * NM)
     for name, distance in (("F-gap", 22), ("F-tangent", 20)):
         result[name] = replace(result["B"], spec=replace(coupon, axis_spacing=distance * NM), stale=True)
@@ -68,12 +75,12 @@ def _cases():
         layers=2, rods_per_layer=1, length=4.31e-6, radius=125 * NM, half_height=350 * NM,
         pitch=1e-6, axis_spacing=math.sqrt(2) * 1e-6 / 4, shell_thickness=30 * NM,
     )
-    result["R1"] = Case(shell, 30 * NM, 10 * NM, ("layers",))
+    result["R1"] = Case(shell, 30 * NM, 10 * NM, ("layers",), radius=215 * NM)
     stack = replace(shell, layers=8, rods_per_layer=3, stagger=.5e-6)
-    result["R2-base"] = Case(stack, 60 * NM)
-    result["R2-global"] = Case(stack, 30 * NM)
+    result["R2-base"] = Case(stack, 60 * NM, radius=215 * NM, algorithm_3d=10)
+    result["R2-global"] = replace(result["R2-base"], hmax=30 * NM)
     for key, targets in (("joints", ("layers",)), ("caps", ("caps",)), ("both", ("layers", "caps"))):
-        result["R2-" + key] = Case(stack, 60 * NM, 30 * NM, targets)
+        result["R2-" + key] = replace(result["R2-base"], local=30 * NM, targets=targets)
     return result
 
 
@@ -98,12 +105,12 @@ def coupon_study(case, *, device="cpu", magnetization=None):
     body.Aex = 13e-12
     body.alpha = .02
     body.m = magnetization if magnetization is not None else fm.init.UniformMagnetization((1., 0., 0.))
-    body.mesh(maximum_element_size=case.hmax)
+    body.mesh(maximum_element_size=case.hmax, algorithm_3d=case.algorithm_3d)
     for kind in case.targets:
         if kind == "caps":
             target = {"kind": "caps", "radius": case.spec.half_height}
         else:
-            target = {"kind": kind, "state": "overlap", "radius": (215 if shell else 20) * NM}
+            target = {"kind": kind, "state": "overlap", "radius": case.radius}
             if shell and kind == "layers":
                 target["inner_state"] = "overlap"
             if kind == "crossing":
@@ -293,7 +300,7 @@ def analyze(case, nodes, cells, markers):
 
     shell = bool(case.spec.shell_thickness)
     inner_radius = (200 if shell else 12) * NM
-    outer_radius = (315 if shell else 30) * NM
+    outer_radius = case.radius + (100 if shell else 10) * NM
     inner_width_half = _inner_crossing_radius(case.spec) if shell else 0.
     zones = {}
     for hit in case.spec.crossings():
@@ -316,7 +323,7 @@ def analyze(case, nodes, cells, markers):
             center_m=hit.center, analytical_area_m2=hit.area, state=hit.state,
             core=_stats(data, ids[magnetic & (radial <= inner_radius)]),
             rim=_stats(data, ids[magnetic & rim]),
-            transition=_stats(data, ids[magnetic & (radial > (215 if shell else 20) * NM)]),
+            transition=_stats(data, ids[magnetic & (radial > case.radius)]),
             air=_stats(data, ids[~magnetic]), diagonals=probes,
             contour_error_m=max(errors) if len(errors) == 4 else None,
             analytical_inner_radius_m=inner_width_half if shell else None,
@@ -397,6 +404,7 @@ def run_case(case):
     return dict(status="measured" if not limits else "failed", violations=limits,
                 gmsh_version=gmsh.__version__, build_seconds=build_seconds,
                 topology_sha256=topology.hexdigest(), build_mode=report.build_mode,
+                algorithm_3d_effective=report.algorithm_3d_effective,
                 fallbacks=report.fallbacks_triggered, fields=coverage, **measurements)
 
 
@@ -457,12 +465,14 @@ def mesh_violations(case, measurements, coverage):
 def _worker(connection, name, measurement, kwargs):
     try:
         try:
+            faulthandler.dump_traceback_later(120, repeat=True)
             result = measurement(CASES[name], **kwargs)
         except Exception as exc:
             result = dict(status="error", reason=f"{type(exc).__name__}: {exc}")
         result["peak_rss_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
         connection.send(result)
     finally:
+        faulthandler.cancel_dump_traceback_later()
         connection.close()
 
 
@@ -510,6 +520,8 @@ def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs
     case = CASES[name]
     return dict(**{**result, "peak_rss_bytes": peak}, elapsed_s=duration, exit_code=worker.exitcode,
                 geometry=case.spec.to_dict(), hmax_m=case.hmax, local_m=case.local,
+                crossing_radius_m=case.radius if {"crossing", "layers"}.intersection(case.targets) else None,
+                algorithm_3d_requested=case.algorithm_3d,
                 expected_active=sorted(case.active()), excluded=list(case.exclude))
 
 
