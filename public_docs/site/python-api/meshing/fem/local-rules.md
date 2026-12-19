@@ -377,6 +377,21 @@ CAD target above. The last four options belong inside the target.
 | Median length along that loop | 75.11 nm | 12.00 nm |
 | Median length on each of eight control loops | 75.11 nm | 75.11 nm |
 | Tetrahedra in nickel and air combined | 500,172 | 524,889 |
+| Nickel tetrahedra | 207,893 | 220,916 |
+| Nickel tetrahedra within 20 nm of the loop | 56 | 4,818 |
+| Median longest edge in this band | 84.42 nm | 19.83 nm |
+| Median longest edge at least 900 nm from the joint centre | 82.64 nm | 82.65 nm |
+| Median longest edge at the rod ends | 81.46 nm | 81.49 nm |
+
+For the band, measure the distance from each nickel tetrahedron's
+centroid to the nearest sample on any of the four arcs. The comparison
+used 32 subdivisions per CAD polyline segment and counted a tetrahedron
+only once. The far-field check uses distance to (0, 0, −353.55) nm.
+The four individual reports can count the same cell near adjacent arcs.
+For the end regions, select nickel tetrahedra with centroid coordinates
+satisfying `max(abs(x), abs(y)) >= 1900e-9` in metres. This selects
+the last 255 nm along either rod direction. These regions are a separate
+control for the locality of the edit.
 
 The loop measurement uses mesh edges whose two endpoints satisfy both
 outer ellipse equations. Each incident-volume report instead measures

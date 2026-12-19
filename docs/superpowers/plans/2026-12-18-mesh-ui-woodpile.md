@@ -128,6 +128,16 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `64085260a19fbf8a6a918a81b740f86b988fb067` — ponowna kwalifikacja przy przeterminowanym pomiarze przed zużyciem pozwolenia. Odtworzenie na 28 prętach, kontrola anulowania, tożsamości i jednokrotnego startu.
 - `2cae4796b078342a602baaac0d2e708837f108b2` — po udanym Make i odmowie dopuszczenia Linux odtworzono przekroczenie czasu zapisu stanu usług. Podgląd potwierdził 13 zapisów historii. Z 120 testów 74 wykonano na tmpfs i 46 na ext4. Na obciążonym ext4 jeden test blokad przekroczył 4 s. CI poprzedniego commita zakończyło 36 zadań sukcesem, 14 pominięto.
 
+- `7d314d14011cf028bf3f2aba9eb4e75950b1b9cb` — instrukcja, pochodzenie interfejsów Ni i pomiar 28 prętów. Sprawdzono 49 017 węzłów źródłowych oraz dziewięć zamkniętych pętli przed zagęszczeniem i po nim.
+- `713dc6f603cdc0591dbe5ace1eaac51d1c06b3bf` — integracja `4e766cede0b83fbb67515e6e0550552a6ccbf322` z gałęzi master. Ponownie wygenerowany schemat DSL obejmuje Woodpile i HysteresisSupervisor. SHA-256 schematu `e7d351c06913685600697b1e1362b4630781cdd9a16da84d0165dfe50971e74b`. Z 68 testów uruchomiono 60, pominięto osiem.
+- `b64b01a714bcba42892237c0c2c12d8811763255` — odczyt dzierżawy tylko podczas zapisu metadanych DEV. Przeszły 32 testy. Po odtworzeniu grupy uruchomienie `01b16714f29946178c1e622894c55635` zakończyło się powodzeniem. Sprawdzono źródła tylko do odczytu i montowania obu usług, następnie wczytano osobno oryginalną powierzchnię i parametryczny model Ni.
+
+- `11e36ceb38bfa5cae9d5c40a71b6594dd3bb2a5c` — ręczna polityka obiektu działa bez odczytu raportu automatycznego. Test regresji, 699 testów Vitest, typy, ESLint i React Doctor w próbie `f4dd05ca50c54013b22908c056fcf098`.
+
+- `cb7ea0795114dc008bbc80c5836d3daba523d490` — ocena kontroli E rozpoznaje nazwy serializowane w Rust i rozróżnia pominięty pusty wektor od braku danych wejściowych. Regresja odtworzyła brak pola. Po zmianie 30 testów prób kwalifikacyjnych przeszło. Wynik testów jednostkowych nie zamyka pomiaru E.
+
+- `3bd0eddec2736c80343e4e0132fc1416d76eb6bc` — podgląd przesuniętych warstw. Przed poprawką cztery wysokości warstw X miały wartość zero. Po poprawce testy obejmują 56 końców, a Chromium po HMR potwierdziło te pozycje w buforze WebGL. Kontrola `812d49d8d9e04ac3972e8c4ea154b731` obejmuje 700 testów w 29 plikach oraz typy, lint i React Doctor. Próba przeglądarkowa `223e4f4b5609403aa2b23097d12a9fde` zakończyła się później przy pobieraniu katalogu CAD przez proxy QA.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
@@ -172,4 +182,4 @@ Przyjmujemy robocze progi dla tego testu regresji. Błąd arytmetyczny pola anal
 | R0 | Zgodne sumy czterech plików [Zenodo](https://zenodo.org/records/18552513). Potwierdzone osiem podwarstw, jedna powłoka i wspólna wnęka w przekroju. Odczyt trzech przekrojów z obu źródeł wykazał rozpiętość 4110 zamiast 4310 nm. Kryterium 2% niespełnione. Ujęto różnice R2 i ograniczenia R3. |
 | R1 | Odsunięcie Ni 30 nm. Ciągłość, naroże i grubość po normalnej na odcinku prostym.  Pomiar potwierdzony. 18 sond, zakres 29,56–30,40 nm. |
 | R2 | Osiem podwarstw. Tło, węzły, końce oraz oba zakresy. Oddzielić rekonstrukcję od źródła.  Pierwsza próba obu stref przekroczyła 600 s. Po grupowaniu zmierzono wszystkie pięć wariantów. Tło i same węzły nie spełniły tolerancji położenia końców. Pozostałe trzy warianty przeszły. Dla obu stref potwierdzono 111/111 trafień. |
-| R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Skrypty i logika oceny sprawdzone. Wykonanie wymaga zgodnego pakietu natywnego. |
+| R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Obie próby R1 przekroczyły 600 s. Na oddzielnej powłoce 28 prętów zmierzono energie i pola w kroku 0 przy 0,794 T i 45°. Brak potwierdzenia równowagi i RF. |

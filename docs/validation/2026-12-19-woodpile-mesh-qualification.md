@@ -101,6 +101,56 @@ i markerem 0 dla powietrza. Zarejestrowano 12 zapytań odległości
 obejmujących 528 par grup. Test podziału grup weryfikuje każdą parę
 kombinatorycznie. Nie mierzono szerokości 528 szczelin.
 
+## Czy solver otrzymał te same elementy?
+
+Próba `d6764c23050c49d4bcaa4b45c77c4605` na CPU obejmowała trzy poziomy
+serii Compact oraz osobną kontrolę globalną E. W trzech próbach lokalnych
+potwierdzono `fem_cpu_native`, podwójną precyzję i brak zmiany urządzenia.
+Porównano współrzędne, kolejność lokalną w Tet4 i na ścianach, role ścian
+oraz markery materiałów. Plan grupował elementy według regionów, więc
+sprawdzano odwzorowanie numeracji. Energia wymiany z solvera zgadzała się
+z niezależną całką z gradientu P1 na siatce planu.
+
+Sonda dotyczy chwili początkowej spirali o długości fali 300 nm, przy
+włączonej wyłącznie wymianie. Okno obserwacji ma promień **20 nm**, a strefa
+zagęszczenia 10 nm. W tabeli powyżej do oceny samej siatki użyto okna
+12 nm, stąd inne mediany najdłuższej krawędzi magnetycznych Tet4.
+
+| Poziom | Węzły | Mediana [nm] | Energia wymiany [J] | Czas [s] | Szczyt RSS [MiB] |
+|---|---:|---:|---:|---:|---:|
+| B | 21 297 | 3,9018 | 8,861165 × 10⁻¹⁸ | 18,54 | 746 |
+| C1 | 25 140 | 1,7661 | 8,861882 × 10⁻¹⁸ | 19,32 | 810 |
+| C0.5 | 41 463 | 0,9041 | 8,862230 × 10⁻¹⁸ | 27,72 | 1066 |
+
+Od C1 do C0.5 zmiana energii wyniosła 0,00392%, momentu 0,00304%,
+momentu zredukowanego 0,00377%, a lokalnej średniej magnetyzacji
+zredukowanej 0,0937%. Wszystkie cztery wartości spełniły kryteria
+dla tej sondy. Osobna kontrola E zakończyła się błędem sprawdzenia
+nazw pól raportu. Dlatego kod wyjścia całej pierwszej próby wyniósł 1.
+Zbieżność sondy nie potwierdza zbieżności relaksacji ani widma Ni.
+
+Próba GPU `2a2f4c6c06764390af45c79b23c02a80` miała ten sam wynik
+kwalifikacji lokalnej i ten sam błąd E. Na wszystkich trzech poziomach
+raport potwierdził `cuda_fem_static_probe` na RTX 3080 (8.6), klasę
+`device_resident` dla sondy i brak zmiany urządzenia. Komunikat
+o przydziale buforów podczas inicjalizacji nie był podstawą tego wniosku.
+Czasy wyniosły 19,42 / 20,18 / 27,43 s, a szczyty RSS procesu
+767 / 830 / 1075 MiB. RSS nie uwzględnia VRAM.
+
+W dodatkowym porównaniu CPU i GPU skróty topologii były identyczne
+na każdym poziomie, osobno przed planowaniem i po nim. Największa
+względna różnica energii wyniosła 2,61 × 10⁻¹⁵. Dla średniego pola
+wymiany bliskiego zeru największa norma różnicy wyniosła
+1,21 × 10⁻¹¹ A/m. W takiej sytuacji względna różnica może przekroczyć
+100%. Są to obserwacje statyczne, bez kwalifikacji przebiegu czasowego.
+
+Niezależna kontrola `static-field-probes` z pakietu
+`b64b01a714bcba42892237c0c2c12d8811763255` przeszła w próbie
+`d2dd2ee8ab1546bfa1d7a0a1d817d6ef`. Uruchomiono dwa zadania FDM
+dla sześcianu, osobno CPU oraz GPU, i 16 testów Rust. Obejmowały
+one pole demagnetyzacji FDM, wykonanie FEM na dwóch czworościanach
+na obu urządzeniach oraz zapis próbki w chwili zerowej.
+
 ## Zmiana wciśnięcia
 
 W pierwszej serii F okno o promieniu 20 nm dla strefy lokalnej nie sięgało
@@ -291,6 +341,62 @@ na przecięciu. Dwie strefy zawierały po jednym słabym elemencie, żadna
 nie zawierała elementu niepoprawnego według raportu. Wynik nie dowodzi
 rozdzielczości przez całą grubość powłoki ani zbieżności rozwiązania.
 
+### Sprawdzenie wszystkich końców i jakości Tet4
+
+Punkty kontrolne leżą na osiach prętów przy współrzędnej ±2155 nm.
+Dla każdej podwarstwy od dołu użyto kierunków Y, X na przemian, a dla
+położeń poprzecznych wartości −1500, −500, 500 i 1500 nm albo −1000,
+0 i 1000 nm. Osiem wysokości wynika ze skoku par 500√2 nm oraz odstępu
+350 nm w parze. Każdy z 56 punktów ma inny najbliższy węzeł powierzchni
+i inny najbliższy środek Tet4 niklu. W A i B maksymalne odległości
+wyniosły odpowiednio 37,91 nm i 20,06 nm, w MPH poniżej 0,001 nm i 39,36 nm.
+Kontrola wykrywa utratę końca, lecz nie gwarantuje prawidłowej topologii
+wewnątrz pręta. Widok edycyjny pokazuje zewnętrzną obwiednię. Poprawiono
+odczyt przesunięcia `Translate.by`, którego pominięcie nakładało na siebie
+cztery poziomy X w podglądzie przed zbudowaniem domeny.
+
+Do porównania odczytano wszystkie Tet4 magnetyczne domeny 2 z MPH oraz
+odpowiadającą im część magnetyczną z FMMT w A i B. Dla każdego Tet4
+przyjęto najdłuższą krawędź h, objętość zorientowaną V oraz miarę
+q = 12(3|V|)^(2/3) / Σℓ² z sumą po sześciu krawędziach. Wszystkie
+objętości zorientowane w obu ośrodkach były dodatnie. Próg q < 0,1
+to pomoc w wyszukiwaniu elementów wymagających obejrzenia.
+
+| Siatka Ni | Tet4 | Mediana h [nm] | q min. | q p5 | q mediana | q < 0,1 | V [µm³] |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MPH | 149077 | 99,53 | 0,0977 | 0,5413 | 0,6671 | 2 | 4,77972 |
+| A | 207893 | 82,65 | 0,0361 | 0,5653 | 0,7358 | 73 | 4,80733 |
+| B | 220916 | 82,20 | 0,0361 | 0,5657 | 0,7390 | 78 | 4,80765 |
+
+W odległości do 20 nm od połączonych czterech łuków zmierzono odpowiednio
+42, 56 oraz 4818 środków Tet4. Odległość przybliżono przez najbliższą
+próbkę po podziale każdego odcinka polilinii CAD na 32 części. Daje to
+inne okno niż pomiar przy pojedynczym trafieniu. Mediany h w tym oknie
+wynoszą 99,78, 84,42 oraz 19,83 nm. W B jeden element o q = 0,0871 leży
+przy (126, 142, −281) nm. Minimum całego niklu w A i B leży przy
+(1364, 862, 1178) nm. Co najmniej 900 nm od środka styku mediana h
+zmieniła się z 82,64 do 82,65 nm. Objętość otoczenia powietrznego
+w MPH wynosi około 90505 µm³, a w A i B około 204 µm³. Porównanie
+rozwiązań wymaga zbadania wpływu warunku na zewnętrznej granicy.
+
+### Rozdzielczość na końcach prętów
+
+Dla punktów leżących do 255 nm od skrajnej płaszczyzny przyjęto
+max(|x|, |y|) ≥ 1900 nm w środku Tet4 niklu. To jawne przybliżenie
+geometryczne, którego nie utożsamiamy z numerami domen CAPS w COMSOL.
+
+| Siatka | Tet4 na końcach | h p5 [nm] | h mediana [nm] | h p95 [nm] |
+|---|---:|---:|---:|---:|
+| MPH | 23981 | 79,33 | 94,48 | 111,69 |
+| A | 28755 | 72,19 | 81,46 | 97,07 |
+| B | 28740 | 72,10 | 81,49 | 96,67 |
+
+Dla Aₑₓ = 8 pJ/m i Mₛ = 400 kA/m długość wymiany
+√(2Aₑₓ / (μ₀ Mₛ²)) wynosi 8,92 nm. W B mediana h w strefie styku wynosi
+2,22 długości wymiany, na końcach 9,13. Ten stosunek opisuje rozdzielczość.
+O zbieżności odpowiedzi z końców mogą rozstrzygnąć dopiero niezależne
+zagęszczenia w tym obszarze i porównanie pól oraz sygnałów.
+
 ### Próba Compute na modelu 28 prętów
 
 Dla generacji B przyjęto polecenie `fm-1548b5c6-91ff-4fd9-8d24-55b2a4881834`
@@ -302,6 +408,55 @@ miał 33,909 s przy granicy 30 s. W dzienniku grupy pozostało jedno pozwolenie
 solverowego. Ten przypadek wymaga weryfikacji ponowienia na tej samej
 dzierżawie po odświeżeniu pomiaru. Obecność generacji w statusie API
 nie dowodzi użycia tej siatki w obliczeniu.
+
+### Fullmag FEM CPU na pełnej powłoce przy 0,794 T i 45°
+
+Pole w płaszczyźnie xy ustawiono równolegle do początkowej magnetyzacji.
+Uruchomiono wymianę, pole Zeemana i rozmagnesowanie Poisson–Robin
+w trybie double, strict, P1. Budowa `fm-c0850247-f435-4bee-bb69-57324b6ec533`
+trwała 475,393 s. Plik FMMT jest identyczny z B, SHA-256
+`b3a91aa22c777c6041738d33de1869336e7b60355adc8092721aa12bef56a560`.
+Po przeniesieniu węzłów magnetycznych przed powietrze potwierdzono
+zgodność współrzędnych 87 978 węzłów i łączności wszystkich 524 889 Tet4
+ze sceną przyjętą do obliczeń. Maska pola wskazała 70 633 węzły Ni.
+
+Dla zadania `run-live-6f325b0d0cb1891d484a0670d5a75e50844359ee968951aa7e227cd5899c4097`
+zapisano obserwację przygotowanego stanu z 19.12.2026 o 23:03:07 UTC.
+SHA-256 pakietu pól to `84998ef36228f5a6c7553a759cd14c0ea41fc55b2f06a6ddc579ac97ac6883ce`.
+Sprawdzono skróty części i połączonych wektorów, identyfikatory planu,
+maskę i zgodność odcisku topologii z certyfikatem. Zlecona i wykonana ścieżka
+obserwacji to `fem_cpu`. Wszystkie wartości dotyczą **kroku 0, czasu 0 s**.
+
+| Energia | Fullmag [J] | Kontrola |
+|---|---:|---|
+| Zeemana | −1,52691008 × 10⁻¹² | −Mₛ (m · B) V z sumy objętości Tet4 niklu |
+| Rozmagnesowania | 1,89204830 × 10⁻¹³ | Całka P1 po Ni z −μ₀ Mₛ m · (H_eff − H_ext − H_ex) / 2 |
+| Wymiany | −3,67 × 10⁻³² | Jednorodne m, oczekiwane zero z dokładnością zaokrąglenia |
+| Razem | −1,33770525 × 10⁻¹² | Suma trzech składników |
+
+Obie niezerowe energie odtworzono z błędem względnym poniżej 10⁻¹².
+To kontrola bilansu dla tego samego pola. Mediana i maksimum μ₀|m × H_eff|
+w węzłach Ni wyniosły 215,88 oraz 244,60 mT. Stan wymaga relaksacji.
+
+**Dwa sposoby odtworzenia pola na granicy.** Całkowanie wyeksportowanej
+gęstości węzłowej `eden_demag` po Ni zwróciło 0,04089904 pJ. Zweryfikowano
+ją punktowo ze wzoru −μ₀ Mₛ m · H_demag / 2. Pole `H_demag` do wizualizacji
+korzysta z obu stron granicy. W polu efektywnym na węzłach Ni pozostaje
+wkład odzyskany od strony magnetycznej. Przy progu różnicy 10⁻⁶ A/m
+rozbieżność wystąpiła na wszystkich 69 898 węzłach powierzchni i żadnym
+z 735 wewnętrznych. To istotne w tak cienkiej powłoce. Do bilansu przyjęto
+globalną energię solvera. Porównaj
+[odzyskiwanie gradientu](../../backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp)
+oraz [składanie pola efektywnego](../../backends/fem/cpu/mfem/interactions/demag_poisson_field.cpp).
+
+Wspólne polecenie Solve odrzucono przed wykonaniem RF. Obsługiwana
+ścieżka odpowiedzi wymaga dostarczonego stanu równowagi.
+Osobna relaksacja `fm-1ab52f10-efa0-4561-9317-8ca39d1bbee9` przeszła
+ponowienie na jednej dzierżawie przygotowania, po czym zapisała obserwację.
+Dalszą pracę zatrzymała kontrola w procesie obliczeniowym. Pomiar stanu hosta
+miał 36,60 s przy limicie 30 s. Potwierdzono wyjście procesu i zwolnienie
+obu dzierżaw bez zaakceptowanego kroku. Pomiar początkowy nie daje mapy
+równowagi ani niezależnego punktu widma.
 
 ### Wcześniejsza rekonstrukcja regularna
 
@@ -317,6 +472,17 @@ niemagnetyczne, w tym wspólną wnękę. Cztery przekątne nie wykazały przegro
 Maksymalny błąd współrzędnej naroża na konturze wewnętrznym wyniósł
 0,019 nm, na zewnętrznym poniżej 0,001 nm. Grubości w 18 przekrojach
 normalnych wyniosły 29,56–30,40 nm przy dopuszczalnych 27–33 nm.
+
+### Kontrola relaksacji na próbce R1
+
+Próbę statyczną dla 0,8 T i 45° oraz próbę z żądaniem odpowiedzi dla
+0,79 T i 45° zatrzymał limit 600 s obejmujący przygotowanie i solver.
+Zapisano odpowiednio 600,74 s i 600,86 s, około 2152 i 2154 MiB RSS.
+Druga próba dodatkowo nie przeszła końcowego sprawdzenia zgodności
+pakietu z checkoutem po zmianie źródeł. Raporty diagnostyczne
+`141062190e7d4ea4adc412de4e656d46` i `9aa450af7972455e8c35543de5f3dcf1`
+nie dostarczają certyfikatu równowagi ani mapy FMR. Składowych z eksportu
+autorów nie traktujemy jako niezależnego wyniku Fullmaga.
 
 ### Osiem podwarstw
 

@@ -200,6 +200,12 @@ produces one connected shell. The 30 nm dimension is an increment to each
 semi-axis. The distance between the two surfaces along a normal can vary.
 The regular eight-layer preset above has a different layout and wall model.
 
+Before building, rotate the view so that both ends and long sides are
+visible. Each direction has 14 rods at four distinct heights. The red
+lines in the object preview follow the display triangles. Use **Mesh →
+Edge** to see the CAD curves. Build the domain and inspect a section
+through the junction to check the cavity and the tetrahedra in nickel.
+
 1. Set `refine_joint = False` for the first build. Leave `penetration` at 410 nm for the reference shape. This gives
    350 nm between the two axes within a pair. Edit the script to change
    that spacing while keeping each pair centred.
@@ -220,9 +226,13 @@ In the reference run the median segment length on this loop fell from
 75.11 to 12.00 nm. It stayed at 75.11 nm on the other eight outer loops
 of this layer pair. The report measures the longest edge per nearby
 tetrahedron, so its medians were higher, between 19.37 and 19.76 nm.
-Check the flagged low-quality elements and refine through the shell before
-using this mesh for a physical prediction. The example requests one
-relaxation step for testing. It does not reproduce a resonance spectrum.
+Inspect the flagged elements and the resolution through the shell.
+If you are studying modes at the rod ends, check those ends separately.
+In the last 255 nm of each rod the median longest tetrahedron edge was
+81.46 nm before and 81.49 nm after this edit. Add a separate rule there
+and compare the observable across successive meshes. The example requests
+one relaxation step for testing. A spectrum needs a converged equilibrium
+and a separate excitation study.
 
 ## Source-code index
 
