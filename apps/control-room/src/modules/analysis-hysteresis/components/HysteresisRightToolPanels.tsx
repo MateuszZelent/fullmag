@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
-import { HysteresisSupervisorInspector } from "@/modules/inspector/panels/stages/hysteresis/HysteresisSupervisorInspector";
 
 import {
   useAnalysisContextSelector,
@@ -29,6 +28,7 @@ import {
 } from "@/kernel/analysis";
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
 import { HYSTERESIS_Y_AXIS_OPTIONS, type YAxisKey } from "@/shared/domain/study/HysteresisChart";
+import { HysteresisSupervisorInspector } from "@/shared/domain/study/HysteresisSupervisorInspector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";

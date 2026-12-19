@@ -2363,14 +2363,14 @@ fn execute_supervised_point_settle(
                 }
             }
             merge_hysteresis_execution_provenance(&mut final_provenance, &executed_run.provenance);
-            let settle_st = settle_status_for_step(&step, &executed_run.result);
+            let settle_status = settle_status_for_step(&step, &executed_run.result);
             let mut entry = settle_trace_entry(
                 progress.point_idx,
                 Some(progress.point_role),
                 progress.field_m_t,
                 settle_idx,
                 &step,
-                settle_st.to_string(),
+                settle_status.to_string(),
                 last_fallback_reason.clone(),
                 retry_attempt,
                 Some(resolved_timestep),
@@ -2391,7 +2391,7 @@ fn execute_supervised_point_settle(
                 used_device_resident = *device_state_synced;
             }
 
-            if settle_st != "non_converged"
+            if settle_status != "non_converged"
                 || settle_step_on_non_convergence(&step) != "retry_with_smaller_dt"
                 || retry_attempt >= settle_step_retry_max_attempts(&step)
             {
