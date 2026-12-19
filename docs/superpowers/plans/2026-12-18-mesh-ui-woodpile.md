@@ -98,6 +98,13 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `3a76daaa1c87840eeaa8bf9b1aedf6b542ed9e08` — przykład Chromium z jawnym katalogiem wyników w `/state`. Odtworzono `docker_startup_output_mapping_required` i potwierdzono poprawne ścieżki po odczycie przykładu w DSL. Zapis do checkoutu nie jest potrzebny.
 
+- `8419cd08b38a42694219a51952241932d84686b4` — kontrakt wyboru CAD związany z rewizją oraz progi akceptacji przed pomiarem. Zweryfikowano spójność noty z kontraktem i przypadkami pomiarowymi.
+- `6eb0730507b95450a0b8114f86f358d5556ff202` — po anulowaniu przed startem uzyskano stan `released` oraz niezmienny dowód `preparation_no_spawn`. Kontroler przeszedł 41 prób. Przypięty plan `497613356729984f6143367821f99ba7cb94f6bec197d0a5cb98919e887fca05` zweryfikował komplet plików i brak wykonania, zamknął uszkodzony backend i zachował pierwotny stan. Archiwizacja `768f397f418e4a49baf83d27898429b1` zakończona statusem `succeeded`.
+- `a5150c233d0a9cbd3c959fb1c6fc54652599daf0` — mniej blokad przy rezerwacji i rozpoznawanie zwolnienia przed startem procesu. Odtworzono błąd na próbie `e7edab581fdd4921a551313c8c4e324e` i sprawdzono dowód zwolnienia rzeczywistej dzierżawy. Przegląd źródeł i diff przeszły. Regresje Rust i nowa aktywacja wymagają nowego backendu, status **NOT VERIFIED**.
+
+- `70b4f2309761b60588bcc92572667b7fac7d2a0a` — katalog OCC i reguły CAD w DSL, IR i API. W siedmiu lekkich zestawach Pythona 67 testów przeszło, 17 pominięto z powodu wymaganych zależności. Pomiar Gmsh i kompilacja Rust pozostają otwarte. Review wykryło potrzebę rozdzielenia próbek materiału i powietrza, poprawy własności wolumenów i łuków na nasadkach. Wprowadzono regresje i poprawki.
+- `f14346704be01d72d2bf6cfabc24e56c704a4b4e` — wybór encji i obszar zagęszczenia w widoku, obsługa wyjątku, narzędzie Edge. Review ujawniło konflikt wyboru R3F w trakcie gestu. Wyłączono równoległy wybór obiektów w trybie CAD i dodano regresję. Przeszło 78 testów kontraktu przeglądarki, 59 testów kontrolera weryfikacji, Node syntax check, kontrole architektury i API oraz walidacja publicznych instrukcji. TypeScript, generator API, działanie w przeglądarce i solverze pozostają **NOT VERIFIED**.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
