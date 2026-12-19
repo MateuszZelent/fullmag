@@ -2221,6 +2221,80 @@ impl HostResourceLedger {
         Ok(true)
     }
 
+    /// Confirm an already published cancellation without granting or releasing a permit.
+    /// A closed gate alone also describes an admission failure and is insufficient.
+    pub fn confirm_cancelled_preparation_without_spawn(
+        &self,
+        store: &SessionStore,
+        expected: &FmsPreparationResourceLease,
+    ) -> Result<bool> {
+        let _host_writer = self.writer.acquire()?;
+        let _store_writer = store.write_transaction()?;
+        let Some(current) = store.read_preparation_resource_lease(
+            &expected.run_id,
+            &expected.resource_id,
+            &expected.lease_token,
+        )? else {
+            return Ok(false);
+        };
+        let mut released = expected.clone();
+        if released.state == FmsResourceLeaseState::Active {
+            released.state = FmsResourceLeaseState::Released;
+            released.released_at = current.released_at;
+        }
+        if current.state != FmsResourceLeaseState::Released || released != current {
+            return Ok(false);
+        }
+        let store_id = Self::store_id(store.root())?;
+        let identity = HostReservationIdentity {
+            store_id: store_id.clone(),
+            run_id: current.run_id.clone(),
+            task_id: current.task_id.clone(),
+            resource_id: current.resource_id.clone(),
+            lease_token: current.lease_token.clone(),
+            owner: HostReservationOwner::Preparation {
+                preparation_attempt_id: current.preparation_attempt_id.clone(),
+            },
+        };
+        let document = self.read_document_locked()?;
+        let Some(row) = document.reservations.iter().find(|row| row.identity == identity) else {
+            return Ok(false);
+        };
+        if row.state != HostResourceReservationState::Released {
+            return Ok(false);
+        }
+        let policy = document.policy_for_reservation(row)?;
+        let proof = read_validated_release_proof(&self.root, policy, row)?;
+        if proof.kind != HostResourceReleaseProofKind::PreparationNoSpawn {
+            return Ok(false);
+        }
+        let catalog = store
+            .read_run_catalog(&current.run_id)?
+            .context("cancelled preparation lost its run catalog")?;
+        let task = catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == current.task_id)
+            .context("cancelled preparation lost its task")?;
+        validate_no_spawn_preparation_lease(&self.root, policy, row, &store_id, &current, task)?;
+        if proof.released_preparation_lease.as_ref() != Some(&current)
+            || proof.unadmitted_task.as_ref() != Some(task)
+            || store
+                .read_task_preparation_receipt(&current.run_id, &current.task_id)?
+                .is_some()
+            || store
+                .list_preparation_process_exit_receipts(&current.run_id)?
+                .iter()
+                .any(|receipt| {
+                    receipt.task_id == current.task_id
+                        && receipt.preparation_attempt_id == current.preparation_attempt_id
+                })
+        {
+            bail!("cancelled preparation no-spawn proof conflicts with its durable task or lease");
+        }
+        Ok(true)
+    }
+
     /// Non-consuming preflight before publishing a one-shot local launch record.
     /// The later authorization must still recheck and consume atomically.
     pub fn preparation_lease_has_pending_launch(
@@ -11615,10 +11689,43 @@ mod tests {
             .ledger
             .release_cancelled_preparation_without_spawn(&fixture.store, &fixture.request.identity,)
             .unwrap());
+        assert!(fixture
+            .ledger
+            .confirm_cancelled_preparation_without_spawn(&fixture.store, &lease)
+            .unwrap());
         assert!(!fixture
             .ledger
             .release_cancelled_preparation_without_spawn(&fixture.store, &fixture.request.identity,)
             .unwrap());
+    }
+
+    #[test]
+    fn cancelled_preparation_requires_the_matching_no_spawn_proof() {
+        let fixture = preparation_admission_fixture();
+        let lease = promote_preparation_fixture(&fixture);
+        let ledger = &fixture.ledger;
+        let store = &fixture.store;
+        cancel_preparation_fixture_task(&fixture);
+        assert!(!ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .unwrap());
+        assert!(ledger
+            .release_cancelled_preparation_without_spawn(store, &fixture.request.identity)
+            .unwrap());
+        assert!(ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .unwrap());
+        let mut other = lease.clone();
+        other.preparation_attempt_id.push_str("-other");
+        assert!(!ledger
+            .confirm_cancelled_preparation_without_spawn(store, &other)
+            .unwrap());
+        let row = ledger.read().unwrap().reservations.remove(0);
+        let proof = release_proof_relative_path(row.release_proof_sha256.as_deref().unwrap()).unwrap();
+        std::fs::write(ledger.root.join(proof), b"{}").unwrap();
+        assert!(ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .is_err());
     }
 
     #[test]

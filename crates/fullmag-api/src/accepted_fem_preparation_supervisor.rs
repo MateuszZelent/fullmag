@@ -33,6 +33,27 @@ pub(crate) struct TerminalPreparationFinalizationPending {
     source: anyhow::Error,
 }
 
+/// Only boundaries at which Stop can win before process creation carry
+/// this context. It requests proof verification, never permission to spawn.
+#[derive(Debug)]
+pub(crate) struct PreparationSpawnRefused;
+
+impl std::fmt::Display for PreparationSpawnRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FEM preparation stopped at the pre-spawn gate")
+    }
+}
+
+pub(crate) fn may_have_lost_launch_to_stop(error: &anyhow::Error) -> bool {
+    error.is::<PreparationSpawnRefused>()
+        && !error.is::<PrelaunchPreparationPending>()
+        && !error.is::<TerminalPreparationFinalizationPending>()
+        && !error.chain().any(|cause| {
+            cause.is::<fullmag_session::PublicationUncertain>()
+                || cause.is::<fullmag_session::StoreWriterBusy>()
+        })
+}
+
 /// A temporary admission refusal before the durable launch barrier. The scheduler
 /// may repeat the complete preflight with its retained lease; this type must
 /// never be used after `commit_preparation_process_launch` succeeds.
@@ -341,7 +362,10 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                 }));
             }
             if active_lease.state != FmsResourceLeaseState::Active {
-                bail!("preparation supervisor found a released lease without a durable process exit");
+                return Err(anyhow::anyhow!(
+                    "preparation supervisor found a released lease without a durable process exit"
+                ))
+                .context(PreparationSpawnRefused);
             }
 
             stage = "read durable preparation process launch intents";
@@ -370,15 +394,20 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                     host.ensure_preparation_lease_committed(store, &active_lease)
                 });
                 defer_sample_expiry(&active_lease, !related_launches.is_empty(), stage, commitment)
-                    .context("preflight: verify host preparation lease commitment")?;
+                    .context("preflight: verify host preparation lease commitment")
+                    .context(PreparationSpawnRefused)?;
                 stage = "verify pending host preparation launch gate";
                 if !retry_store_writer_busy(|| {
                     host.ledger()
                         .preparation_lease_has_pending_launch(store, &active_lease)
                 })
-                .context("preflight: verify pending host preparation launch gate")?
+                .context("preflight: verify pending host preparation launch gate")
+                .context(PreparationSpawnRefused)?
                 {
-                    bail!("host preparation launch gate is not Pending; explicit migration or recovery is required before publishing a launch record");
+                    return Err(anyhow::anyhow!(
+                        "host preparation launch gate is not Pending; explicit migration or recovery is required before publishing a launch record"
+                    ))
+                    .context(PreparationSpawnRefused);
                 }
             }
             stage = "resolve lease-bound CPU placement";
@@ -488,7 +517,8 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
         lease_token,
         "commit durable preparation process launch intent",
         retry_store_writer_busy(|| store.commit_preparation_process_launch(&prelaunch.launch)),
-    )?;
+    )
+    .context(PreparationSpawnRefused)?;
     if host.is_none() && launch_disposition != PreparationProcessLaunchCommitDisposition::Accepted {
         bail!("replayed legacy preparation launch does not authorize another process spawn");
     }
@@ -506,7 +536,10 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
         .read_task_cancellation_intent(run_id, task_id)?
         .is_some()
     {
-        bail!("pending cancellation requires reconciliation before preparation spawn");
+        return Err(anyhow::anyhow!(
+            "pending cancellation requires reconciliation before preparation spawn"
+        ))
+        .context(PreparationSpawnRefused);
     }
     let host_launch_token = host
         .map(|host| {
@@ -519,7 +552,8 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                 )
             })
         })
-        .transpose()?;
+        .transpose()
+        .context(PreparationSpawnRefused)?;
     let spawn_lease = active_lease.clone();
     let observed = observe_preparer(
         preparer_executable,
@@ -958,6 +992,22 @@ mod pre_spawn_store_writer_retry_tests {
     use anyhow::Error;
     use chrono::Utc;
     use fullmag_session::{FmsPreparationProcessLaunch, FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA};
+
+    #[test]
+    fn preparation_prelaunch_only_typed_refusals_can_request_no_spawn_proof() {
+        let released = anyhow::anyhow!(
+            "preparation supervisor found a released lease without a durable process exit"
+        );
+        assert!(!super::may_have_lost_launch_to_stop(&released));
+        assert!(super::may_have_lost_launch_to_stop(
+            &released.context(super::PreparationSpawnRefused)
+        ));
+        let ordinary = anyhow::anyhow!("preparation process observation failed");
+        assert!(!super::may_have_lost_launch_to_stop(&ordinary));
+        let busy = Error::new(fullmag_session::StoreWriterBusy)
+            .context(super::PreparationSpawnRefused);
+        assert!(!super::may_have_lost_launch_to_stop(&busy));
+    }
 
     #[test]
     fn typed_writer_busy_retry_preserves_preparation_launch_identity() {
