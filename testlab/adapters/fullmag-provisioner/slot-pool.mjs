@@ -567,8 +567,9 @@ export class SlotPoolManager {
         : DEFAULT_RELEASE_PROBE_RETRY_DELAY_MS;
 
     this.now = typeof options.now === "function" ? options.now : () => Date.now();
-    this.hasCustomExecCommand = typeof options.execCommand === "function";
-    this.execCommand = this.hasCustomExecCommand ? options.execCommand : defaultExecCommand;
+    this.hasCustomExecCommand =
+      typeof options.execCommand === "function" && options.execCommand !== defaultExecCommand;
+    this.execCommand = typeof options.execCommand === "function" ? options.execCommand : defaultExecCommand;
     this.containerLogTailer =
       typeof options.containerLogTailer === "function" ? options.containerLogTailer : null;
     this.diskProbe =
@@ -853,12 +854,18 @@ export class SlotPoolManager {
           if (!needsUi || (candidate.frontendReady && probe.frontendHttpOk)) {
             const urls = this.#buildSlotUrls(candidate, probe, candidate.frontendReady);
             if (this.resetSession) {
-              await this.resetSession({
-                slotId: candidate.slotId,
-                worktreePath: candidate.worktreePath,
-                composeProject: candidate.composeProject,
-                backendApiUrl: urls.backendApiUrl,
-              });
+              try {
+                await this.resetSession({
+                  slotId: candidate.slotId,
+                  worktreePath: candidate.worktreePath,
+                  composeProject: candidate.composeProject,
+                  backendApiUrl: urls.backendApiUrl,
+                });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                await this.#evictSlotInternal(candidate, `warm_slot_session_reset_failed: ${msg}`);
+                continue;
+              }
             }
             this.#touchSlot(candidate);
             candidate.idleSinceMs = null;

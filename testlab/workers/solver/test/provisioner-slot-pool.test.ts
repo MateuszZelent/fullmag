@@ -16,6 +16,7 @@ import {
   confirmSolverResult,
   createPortalClient,
   createProvisionerDispatcher,
+  resetSlotBackendSessions,
   resolveSlotIdleTtlMs,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
@@ -1974,6 +1975,89 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       );
       assert.equal(tailerStarts, 2);
       assert.equal(tailerStops, 2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resetSlotBackendSessions closes stale sessions in authorized backend containers and SlotPoolManager preserves live tailing when passed defaultExecCommand", async () => {
+    const calls: Array<{ bin: string; args: string[] }> = [];
+    const res = await resetSlotBackendSessions({
+      slotId: "valid-slot-2",
+      composeProject: slotProject(2),
+      execCmd: async (bin: string, args: string[]) => {
+        calls.push({ bin, args });
+        return { exitCode: 0, stdout: JSON.stringify({ closed: ["session-old-1", "session-old-2"] }), stderr: "" };
+      },
+    });
+    assert.deepEqual(res, { closed: ["session-old-1", "session-old-2"] });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.bin, "docker");
+    assert.equal(calls[0]?.args[0], "exec");
+    assert.equal(calls[0]?.args[1], `${slotProject(2)}-backend-1`);
+    assert.ok(calls[0]?.args.some((a) => a.includes("/v2/sessions") && a.includes("purge_files=true")));
+
+    await assert.rejects(
+      () =>
+        resetSlotBackendSessions({
+          slotId: "valid-slot-2",
+          composeProject: "evil-container;rm -rf /",
+          execCmd: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        }),
+      /nieautoryzowaną nazwę kontenera/i,
+    );
+
+    await assert.rejects(
+      () =>
+        resetSlotBackendSessions({
+          slotId: "valid-slot-2",
+          composeProject: slotProject(2),
+          execCmd: async () => ({ exitCode: 2, stdout: "", stderr: "DELETE /v2/sessions/s1 failed with HTTP 500" }),
+        }),
+      /HTTP 500/,
+    );
+
+    const root = mkdtempSync(path.join(os.tmpdir(), "fmv-slot-default-exec-"));
+    try {
+      const mainRepo = path.join(root, "fullmag");
+      const prodPool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: root,
+        nodeId: "eos",
+        execCommand: defaultExecCommand,
+      });
+      assert.equal(prodPool.hasCustomExecCommand, false);
+
+      let resetAttempts = 0;
+      const fallbackPool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: root,
+        nodeId: "eos",
+        maxSlots: 2,
+        diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 30 }),
+        execCommand: async (_bin: string, args: string[]) => ({ exitCode: 0, stdout: storageReply(args), stderr: "" }),
+        checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
+          cleanGit: true,
+          backendCommitSha: commitSha,
+          frontendHttpOk: needsUi,
+        }),
+        resetSession: async () => {
+          resetAttempts += 1;
+          if (resetAttempts === 2) {
+            throw new Error("stale session refused delete");
+          }
+        },
+      });
+      assert.equal(fallbackPool.hasCustomExecCommand, true);
+      const sha = "c".repeat(40);
+      await fallbackPool.acquireSlot({ attemptId: "att-r1", commitSha: sha, needsUi: true });
+      await fallbackPool.releaseSlot({ slotId: "valid-slot-1", attemptId: "att-r1" });
+      assert.equal(resetAttempts, 1);
+
+      // Next warm reuse triggers resetAttempts === 2 (throws) -> evicts broken warm slot and prepares fresh slot cleanly!
+      const lease2 = await fallbackPool.acquireSlot({ attemptId: "att-r2", commitSha: sha, needsUi: true });
+      assert.equal(lease2.reusedWarmSlot, false);
+      assert.equal(resetAttempts, 2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

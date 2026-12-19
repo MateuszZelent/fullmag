@@ -1697,6 +1697,80 @@ export async function confirmSolverResult(portalRequest, jobId, body) {
   });
 }
 
+const RESET_SLOT_SESSIONS_SCRIPT = [
+  "import json, sys, urllib.error, urllib.parse, urllib.request",
+  'base = "http://127.0.0.1:8081"',
+  "try:",
+  '    with urllib.request.urlopen(base + "/v2/sessions", timeout=10) as resp:',
+  '        payload = json.loads(resp.read().decode("utf-8"))',
+  "except urllib.error.HTTPError as err:",
+  "    if err.code == 404:",
+  '        print(json.dumps({"closed": [], "unsupported": True}))',
+  "        sys.exit(0)",
+  '    sys.stderr.write(f"GET /v2/sessions failed with HTTP {err.code}\\n")',
+  "    sys.exit(2)",
+  'sessions = payload.get("sessions") if isinstance(payload, dict) else []',
+  "closed = []",
+  "for entry in sessions or []:",
+  '    sid = entry.get("session_id") if isinstance(entry, dict) else None',
+  "    if not isinstance(sid, str) or not sid.strip():",
+  "        continue",
+  '    url = base + "/v2/sessions/" + urllib.parse.quote(sid.strip(), safe="") + "?purge_files=true"',
+  '    req = urllib.request.Request(url, method="DELETE")',
+  "    try:",
+  "        with urllib.request.urlopen(req, timeout=15) as dresp:",
+  "            if dresp.status not in (200, 202, 204):",
+  '                sys.stderr.write(f"unexpected HTTP {dresp.status} closing {sid}\\n")',
+  "                sys.exit(2)",
+  "            closed.append(sid)",
+  "    except urllib.error.HTTPError as err:",
+  "        if err.code == 404:",
+  "            continue",
+  '        detail = err.read().decode("utf-8", "replace")[:200]',
+  '        sys.stderr.write(f"DELETE /v2/sessions/{sid} failed with HTTP {err.code}: {detail}\\n")',
+  "        sys.exit(2)",
+  'print(json.dumps({"closed": closed}))',
+].join("\n");
+
+/**
+ * Closes and purges all live backend sessions in a warm slot container so each
+ * attempt starts with a clean `/v2/sessions` slate (no leaked tabs or stale
+ * `/v2/sessions/current` bindings from previous runs).
+ *
+ * @param {{
+ *   slotId?: string;
+ *   composeProject: string;
+ *   execCmd?: typeof defaultExecCommand;
+ * }} req
+ * @returns {Promise<{ closed: string[]; unsupported?: boolean }>}
+ */
+export async function resetSlotBackendSessions({ slotId, composeProject, execCmd = defaultExecCommand }) {
+  const project = String(composeProject || "").trim();
+  const backendContainer = `${project}-backend-1`;
+  if (!ALLOWED_BACKEND_CONTAINER_RE.test(backendContainer)) {
+    throw new Error(`Odrzucono nieautoryzowaną nazwę kontenera podczas resetu sesji: '${backendContainer}'`);
+  }
+  const res = await execCmd(
+    "docker",
+    ["exec", backendContainer, "/usr/local/bin/python3", "-c", RESET_SLOT_SESSIONS_SCRIPT],
+    { timeoutMs: 30_000 },
+  );
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout || `exitCode=${res.exitCode}`).trim();
+    throw new Error(`Reset sesji na slocie ${slotId || project} (${backendContainer}) nie powiódł się: ${detail}`);
+  }
+  try {
+    const parsed = JSON.parse(String(res.stdout || "{}").trim() || "{}");
+    const closed = Array.isArray(parsed?.closed) ? parsed.closed.map(String) : [];
+    return {
+      closed,
+      ...(parsed?.unsupported ? { unsupported: true } : {}),
+    };
+  } catch {
+    return { closed: [] };
+  }
+}
+
 export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
@@ -2574,6 +2648,13 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       process.env.FULLMAG_PROVISIONER_SLOT_IDLE_TTL_S?.trim() ||
       process.env.FULLMAGVALID_SLOT_IDLE_TTL_S?.trim(),
   });
+  const hasCustomExecCmd = typeof config.execCmd === "function" && config.execCmd !== defaultExecCommand;
+  const slotResetSession =
+    typeof config.resetSession === "function"
+      ? config.resetSession
+      : hasCustomExecCmd
+        ? null
+        : (req) => resetSlotBackendSessions({ ...req, execCmd });
   const slotPool =
     config.slotPool ??
     new SlotPoolManager({
@@ -2583,6 +2664,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       maxSlots: Number.isFinite(configuredMaxSlots) ? configuredMaxSlots : 2,
       ...(configuredIdleTtlMs !== undefined ? { idleTtlMs: configuredIdleTtlMs } : {}),
       execCommand: execCmd,
+      ...(slotResetSession ? { resetSession: slotResetSession } : {}),
       gitLock: withGitLock,
     });
 
