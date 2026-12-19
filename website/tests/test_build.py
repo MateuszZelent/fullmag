@@ -3,12 +3,13 @@ from __future__ import annotations
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import subprocess
 import sys
 import unittest
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build import ASSETS, CURRENT_DOCS, DOCS, FUTURE_DOCS, build
+from build import ASSETS, CURRENT_DOCS, DOCS, LEGACY_DOCS, build
 
 
 class SiteLinks(HTMLParser):
@@ -29,7 +30,7 @@ class SiteLinks(HTMLParser):
 
 class WebsiteBuildTest(unittest.TestCase):
     def test_build_uses_canonical_assets_and_valid_documentation_links(self) -> None:
-        for docs_base in [CURRENT_DOCS, FUTURE_DOCS]:
+        for docs_base in [CURRENT_DOCS, LEGACY_DOCS]:
             with self.subTest(docs_base=docs_base), TemporaryDirectory() as directory:
                 output = Path(directory) / "site"
                 build(output, docs_base)
@@ -51,6 +52,19 @@ class WebsiteBuildTest(unittest.TestCase):
                 for asset, source in ASSETS.items():
                     self.assertEqual((output / "assets" / asset).read_bytes(), source.read_bytes())
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
+
+    def test_default_preview_links_use_the_documentation_subdomain(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "build.py"),
+                 "--output", str(output)],
+                check=True,
+            )
+            page = (output / "index.html").read_text(encoding="utf-8")
+            self.assertIn(f'href="{CURRENT_DOCS}/python-api/index.html"', page)
+            self.assertIn(f'href="{CURRENT_DOCS}/"', page)
+            self.assertIn('rel="canonical" href="https://fullmag.mzelent.pl/"', page)
 
     def test_refuses_to_overwrite_a_nonempty_output_directory(self) -> None:
         with TemporaryDirectory() as directory:

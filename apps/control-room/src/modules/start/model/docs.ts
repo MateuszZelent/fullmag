@@ -6,7 +6,7 @@
 export const DOCS_BASE = "/docs/";
 
 /** Where the same documentation is published; used when it is not bundled. */
-export const ONLINE_DOCS_URL = "https://fullmag.mzelent.pl/";
+export const ONLINE_DOCS_URL = "https://docs.fullmag.mzelent.pl/";
 
 /** A page of the bundled docs. Anything that could leave `/docs/` is refused. */
 export function docsPageUrl(page = "index.html"): string {

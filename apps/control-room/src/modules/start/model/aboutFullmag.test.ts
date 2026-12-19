@@ -59,7 +59,7 @@ describe("About page content", () => {
     expect(prose).toContain(flat(FULLMAG_LICENSE));
     expect(prose).toContain(flat(FULLMAG_FUNDING));
     expect(FULLMAG_CAPABILITY_MATRIX_URL).toBe(
-      "https://fullmag.mzelent.pl/architecture/planner-and-capabilities.html",
+      "https://docs.fullmag.mzelent.pl/architecture/planner-and-capabilities.html",
     );
   });
 });

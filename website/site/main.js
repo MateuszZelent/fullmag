@@ -10,7 +10,7 @@ const textureLabels = {
 const initialView = { rotation: -0.65, tilt: 0.62 };
 let { rotation, tilt } = initialView;
 let texture = "skyrmion";
-let moving = !reducedMotion.matches;
+let moving = false;
 let visible = true;
 let dragging = null;
 let frame = 0;
@@ -45,11 +45,11 @@ function magnetization(x, y) {
 }
 
 const colorStops = [
-  [0, [244, 151, 117]],
-  [0.35, [248, 210, 156]],
-  [0.5, [233, 243, 212]],
-  [0.72, [112, 218, 204]],
-  [1, [72, 152, 187]],
+  [0, [190, 76, 74]],
+  [0.35, [231, 175, 156]],
+  [0.5, [227, 231, 237]],
+  [0.72, [142, 173, 216]],
+  [1, [77, 125, 196]],
 ];
 
 function fieldColor(value, opacity = 1) {
@@ -68,9 +68,9 @@ function fieldColor(value, opacity = 1) {
 function render() {
   if (!ctx || !width || !height) return;
   ctx.clearRect(0, 0, width, height);
-  const scale = Math.min(width * 0.43, height * 0.39);
+  const scale = Math.min(width * 0.43, height * 0.43);
   const centerX = width * 0.51;
-  const centerY = height * 0.56;
+  const centerY = height * 0.55;
   const cosine = Math.cos(rotation);
   const sine = Math.sin(rotation);
   const tiltCosine = Math.cos(tilt);
@@ -105,7 +105,7 @@ function render() {
   ctx.lineWidth = 0.55;
   for (let i = -10; i <= 10; i++) {
     const coordinate = i * 0.122;
-    ctx.strokeStyle = i === 0 ? "#81b8ba60" : "#81c0bf22";
+    ctx.strokeStyle = i === 0 ? "#75869d73" : "#8090a32a";
     path([project(-1.22, coordinate, -0.16), project(1.22, coordinate, -0.16)]);
     ctx.stroke();
     path([project(coordinate, -1.22, -0.16), project(coordinate, 1.22, -0.16)]);
@@ -121,8 +121,8 @@ function render() {
     0,
     centerY + scale * 0.5,
   );
-  edge.addColorStop(0, "#42686d");
-  edge.addColorStop(1, "#1b373e");
+  edge.addColorStop(0, "#8e9ba9");
+  edge.addColorStop(1, "#3d4b5e");
   ctx.fillStyle = edge;
   ctx.fill();
   const plane = ctx.createRadialGradient(
@@ -133,19 +133,19 @@ function render() {
     centerY,
     scale * 1.2,
   );
-  plane.addColorStop(0, "#2b646a");
-  plane.addColorStop(0.55, "#24484e");
-  plane.addColorStop(1, "#17282f");
+  plane.addColorStop(0, "#3c4d64");
+  plane.addColorStop(0.55, "#2c3b50");
+  plane.addColorStop(1, "#1d2737");
   path(top);
   ctx.closePath();
   ctx.fillStyle = plane;
   ctx.fill();
-  ctx.strokeStyle = "#83c9c187";
+  ctx.strokeStyle = "#6f829bb0";
   ctx.lineWidth = 0.95;
   ctx.stroke();
   for (const radius of [0.28, 0.55, 0.8]) {
     path(ring(radius, -0.011));
-    ctx.strokeStyle = "#9ee5df31";
+    ctx.strokeStyle = "#d4ddea36";
     ctx.lineWidth = 0.6;
     ctx.stroke();
   }
@@ -181,13 +181,13 @@ function render() {
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
     ctx.lineTo(end.x, end.y);
-    ctx.strokeStyle = "#101b21a8";
+    ctx.strokeStyle = "#121923a8";
     ctx.lineWidth = shaftWidth + 1.35;
     ctx.stroke();
     const gradient = ctx.createLinearGradient(start.x, start.y, end.x, end.y);
     gradient.addColorStop(0, fieldColor(mz, 0.53));
     gradient.addColorStop(0.58, fieldColor(mz));
-    gradient.addColorStop(1, "#eaf6e9");
+    gradient.addColorStop(1, "#f0f3f8");
     ctx.strokeStyle = gradient;
     ctx.lineWidth = shaftWidth;
     ctx.stroke();
@@ -205,7 +205,7 @@ function render() {
       ctx.closePath();
       ctx.fillStyle = fieldColor(mz);
       ctx.fill();
-      ctx.strokeStyle = "#f0fbef75";
+      ctx.strokeStyle = "#eef2f8a0";
       ctx.lineWidth = 0.32;
       ctx.stroke();
     }
@@ -214,9 +214,9 @@ function render() {
   const origin = { x: width * 0.55, y: height - 52 };
   const projectedOrigin = project(0, 0, 0);
   for (const [label, dx, dy, dz, color] of [
-    ["x", 0.23, 0, 0, "#f1a383"],
-    ["y", 0, 0.23, 0, "#92e2d5"],
-    ["z", 0, 0, 0.25, "#b3cde4"],
+    ["x", 0.23, 0, 0, "#a43d3c"],
+    ["y", 0, 0.23, 0, "#3b7657"],
+    ["z", 0, 0, 0.25, "#315c9e"],
   ]) {
     const projectedEnd = project(dx, dy, dz);
     const end = {
@@ -250,7 +250,6 @@ function tick(time) {
 }
 function updateMotion() {
   motionButton.textContent = moving ? "Pause motion" : "Play motion";
-  motionButton.setAttribute("aria-pressed", String(moving));
   if (moving && visible && !document.hidden && !frame && ctx)
     frame = requestAnimationFrame(tick);
   if ((!moving || !visible || document.hidden) && frame) {

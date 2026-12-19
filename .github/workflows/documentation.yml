@@ -78,9 +78,9 @@ jobs:
         id: verify
         shell: bash
         env:
-          DMI_URL: https://fullmag.mzelent.pl/physics/interactions/dmi/index.html
-          CHANGELOG_URL: https://fullmag.mzelent.pl/changelog/index.html
-          VERSION_CHANGES_URL: https://fullmag.mzelent.pl/version-changes/index.html
+          DMI_URL: https://docs.fullmag.mzelent.pl/physics/interactions/dmi/index.html
+          CHANGELOG_URL: https://docs.fullmag.mzelent.pl/changelog/index.html
+          VERSION_CHANGES_URL: https://docs.fullmag.mzelent.pl/version-changes/index.html
         run: |
           set -euo pipefail
           dmi_page="$(mktemp)"
@@ -141,7 +141,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
-          VERIFY_URL: https://fullmag.mzelent.pl/changelog/index.html
+          VERIFY_URL: https://docs.fullmag.mzelent.pl/changelog/index.html
         run: |
           set -euo pipefail
           if [[ "$VERIFY_OUTCOME" == "success" ]]; then

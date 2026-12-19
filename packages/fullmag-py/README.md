@@ -5,8 +5,8 @@ Use `fullmag` to write micromagnetic studies in Python or control a running
 model and inspect its `ProblemIR` locally. The native FDM and FEM solvers and
 the browser interface run separately.
 
-[Installation](https://fullmag.mzelent.pl/getting-started/installation.html) ·
-[Python API](https://fullmag.mzelent.pl/python-api/index.html) ·
+[Installation](https://docs.fullmag.mzelent.pl/getting-started/installation.html) ·
+[Python API](https://docs.fullmag.mzelent.pl/python-api/index.html) ·
 [Live examples](https://github.com/MateuszZelent/fullmag/tree/master/examples/live)
 
 ![FullMag Control Room Workspace Overview](https://raw.githubusercontent.com/MateuszZelent/fullmag/master/public_docs/site/_static/images/ui/control-room-workspace-overview.png)
@@ -61,7 +61,7 @@ print(study.to_ir()["study"]["kind"])
 
 For small oscillations around equilibrium, use `study.stages.add_eigenmodes`.
 For the response to a particular RF field, use `add_frequency_response`.
-The [FEM eigensolve tutorial](https://fullmag.mzelent.pl/tutorials/eigensolve.html)
+The [FEM eigensolve tutorial](https://docs.fullmag.mzelent.pl/tutorials/eigensolve.html)
 shows how to save mode profiles and plot dispersion.
 
 The current source checkout also includes `add_nonlinear_dispersion` for free
@@ -91,7 +91,7 @@ the effective coefficients and source snapshot for offline replay.
 
 ## Control a running session
 
-Start [Control Room](https://fullmag.mzelent.pl/getting-started/installation.html)
+Start [Control Room](https://docs.fullmag.mzelent.pl/getting-started/installation.html)
 and use an empty session. Run this in a Python shell or notebook. `fm.connect()`
 uses `FULLMAG_URL` or the default `http://127.0.0.1:3197`.
 
@@ -119,7 +119,7 @@ finally:
 ```
 
 The FDM array has shape `(nz, ny, nx, 3)`. The last axis holds the three
-magnetization components. The [live guide](https://fullmag.mzelent.pl/getting-started/interactive-python.html)
+magnetization components. The [live guide](https://docs.fullmag.mzelent.pl/getting-started/interactive-python.html)
 covers transactions, tables, sweeps and exporting a script.
 
 ## Isolated authoring contexts
@@ -147,7 +147,7 @@ including exception paths. Entering a context does not build a mesh or start a s
 Cite [FullMag on Zenodo](https://doi.org/10.5281/zenodo.24697660) in every publication that
 uses this package or a fork. Include the package version and the solver release or commit.
 If you used a fork, cite it alongside the original FullMag software.
-[Full reference and BibTeX](https://fullmag.mzelent.pl/acknowledgements/index.html#how-to-cite-fullmag)
+[Full reference and BibTeX](https://docs.fullmag.mzelent.pl/acknowledgements/index.html#how-to-cite-fullmag)
 
 ## License and attribution
 
@@ -174,4 +174,4 @@ the open-source micromagnetics community, including **MuMax3** ([doi:10.1063/1.4
 **NeuralMag** ([doi:10.1038/s41524-025-01688-1](https://doi.org/10.1038/s41524-025-01688-1)).
 
 For full institutional attributions, literature references, and citation instructions, see the
-[Acknowledgements &amp; EU Grant page](https://fullmag.mzelent.pl/acknowledgements/index.html).
+[Acknowledgements &amp; EU Grant page](https://docs.fullmag.mzelent.pl/acknowledgements/index.html).
