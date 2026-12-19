@@ -6201,6 +6201,119 @@
         "build_fn"
       ]
     },
+    "fm.AutoFieldSchedule": {
+      "aliases": [
+        "AutoFieldSchedule"
+      ],
+      "domain": "stages",
+      "id": "fm.AutoFieldSchedule",
+      "name": "AutoFieldSchedule",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "physics_and_probe",
+          "default_repr": "'physics_and_probe'",
+          "kind": "positional_or_keyword",
+          "meaning": "Operational mode governing behavior or qualification scope.",
+          "name": "mode",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto min parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_min",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto max parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_max",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "control": "switch",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Auto step parameter for AutoFieldSchedule (bool | None).",
+          "name": "auto_step",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.25,
+          "default_repr": "1.25",
+          "kind": "positional_or_keyword",
+          "meaning": "Margin factor parameter for AutoFieldSchedule (float).",
+          "name": "margin_factor",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 21,
+          "default_repr": "21",
+          "kind": "positional_or_keyword",
+          "meaning": "Target points per branch parameter for AutoFieldSchedule (int).",
+          "name": "target_points_per_branch",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable adaptive refinement parameter for AutoFieldSchedule (bool).",
+          "name": "enable_adaptive_refinement",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.1,
+          "default_repr": "0.1",
+          "kind": "positional_or_keyword",
+          "meaning": "Adaptive min step ratio parameter for AutoFieldSchedule (float).",
+          "name": "adaptive_min_step_ratio",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Max probe field mt parameter for AutoFieldSchedule (float | None).",
+          "name": "max_probe_field_mT",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "per_variant",
+          "default_repr": "'per_variant'",
+          "kind": "positional_or_keyword",
+          "meaning": "Angular policy parameter for AutoFieldSchedule (str).",
+          "name": "angular_policy",
+          "required": false
+        }
+      ],
+      "summary": "Physics-based automatic hysteresis field bounds and step policy.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.BiasCurrentSweep": {
       "aliases": [
         "BiasCurrentSweep"
@@ -15382,40 +15495,40 @@
           "validation": "Field/scalar outputs"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Lower uniform-sweep field bound",
+          "meaning": "Lower sweep field bound (or physics-estimated bound when `\"auto\"`)",
           "name": "field_min_mT",
-          "problem_ir": "`field_min_mT`",
+          "problem_ir": "`field_min_mT` / `auto_field_schedule.auto_min`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite; required for a uniform sweep"
+          "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Upper uniform-sweep field bound",
+          "meaning": "Upper sweep field bound (or physics-estimated bound when `\"auto\"`)",
           "name": "field_max_mT",
-          "problem_ir": "`field_max_mT`",
+          "problem_ir": "`field_max_mT` / `auto_field_schedule.auto_max`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite; required for a uniform sweep"
+          "validation": "Finite number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Uniform-sweep field increment",
+          "meaning": "Sweep field increment (or physics-estimated nice step when `\"auto\"`)",
           "name": "field_step_mT",
-          "problem_ir": "`field_step_mT`",
+          "problem_ir": "`field_step_mT` / `auto_field_schedule.auto_step`",
           "required": false,
           "unit": "mT",
-          "validation": "Finite and nonzero; required for a uniform sweep"
+          "validation": "Finite nonzero number or `\"auto\"`; required for a uniform or auto sweep"
         },
         {
           "annotation": "Sequence[float] | None",
@@ -15599,6 +15712,17 @@
           "problem_ir": "`adaptive_refinement`",
           "required": false,
           "validation": "Positive pass/insertion limits and step bounds"
+        },
+        {
+          "annotation": "AutoFieldSchedule | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Fine-grained policy for physics-based automatic bounds, Layer-B saturation probing, and adaptive-step synthesis",
+          "name": "auto_field_schedule",
+          "problem_ir": "`auto_field_schedule`",
+          "required": false,
+          "validation": "Validated `AutoFieldSchedule` (`mode`, `margin_factor`, `target_points_per_branch`, `angular_policy`, `max_probe_field_mT`)"
         },
         {
           "annotation": "Sequence[MinorLoop] | None",
@@ -50902,8 +51026,8 @@
       "owner": "StudyStagesBuilder",
       "params": [
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field min mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -50912,8 +51036,8 @@
           "unit": "mT"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field max mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -50922,8 +51046,8 @@
           "unit": "mT"
         },
         {
-          "annotation": "float | None",
-          "control": "quantity",
+          "annotation": "float | Literal['auto'] | None",
+          "control": "quantity_or_auto",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Field step mt parameter for study.stages.add_hysteresis_sweep (mT).",
@@ -51083,6 +51207,15 @@
           "kind": "keyword_only",
           "meaning": "Adaptive refinement parameter for study.stages.add_hysteresis_sweep (AdaptiveRefinement | None).",
           "name": "adaptive_refinement",
+          "required": false
+        },
+        {
+          "annotation": "AutoFieldSchedule | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Auto field schedule parameter for study.stages.add_hysteresis_sweep (AutoFieldSchedule | None).",
+          "name": "auto_field_schedule",
           "required": false
         },
         {
@@ -53889,7 +54022,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:283",
+      "description": "Promoted choices from fullmag/world.py:284",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -53933,7 +54066,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:280",
+      "description": "Promoted choices from fullmag/world.py:281",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -54034,6 +54167,30 @@
       "values": [
         "continuous",
         "separate"
+      ]
+    },
+    "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
+      "description": "Promoted choices from fullmag/model/study.py:3715",
+      "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
+      "labels": {
+        "per_variant": "Per Variant",
+        "shared_envelope": "Shared Envelope"
+      },
+      "values": [
+        "per_variant",
+        "shared_envelope"
+      ]
+    },
+    "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
+      "description": "Promoted choices from fullmag/model/study.py:3714",
+      "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
+      "labels": {
+        "physics_and_probe": "Physics And Probe",
+        "physics_only": "Physics Only"
+      },
+      "values": [
+        "physics_and_probe",
+        "physics_only"
       ]
     },
     "SUPPORTED_COLOR_MODES": {
@@ -54769,7 +54926,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:271",
+      "description": "Promoted choices from fullmag/world.py:272",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -54791,7 +54948,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:282",
+      "description": "Promoted choices from fullmag/world.py:283",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -54811,7 +54968,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:281",
+      "description": "Promoted choices from fullmag/world.py:282",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -54827,7 +54984,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:270",
+      "description": "Promoted choices from fullmag/world.py:271",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -55132,6 +55289,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "5c8ca0b574001be71fc9a7bbc0d01746ef348165fe1e7942aaf8dd400411cfb5",
+  "schema_sha256": "c200b9dc1e2fe9d1e563d9bc3f9b092e47b6ec7e1ad63aac61c1f07dfa5bfa01",
   "schema_version": "dsl_schema.v1"
 }

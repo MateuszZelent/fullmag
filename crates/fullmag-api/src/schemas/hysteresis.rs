@@ -238,6 +238,8 @@ pub struct HysteresisMetricsSchema {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub convergence_quality_summary: Option<HysteresisConvergenceQualitySummarySchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_field_resolution: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -440,6 +442,50 @@ pub struct HysteresisFieldUnitProvenanceSchema {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[allow(non_snake_case)]
+pub struct HysteresisAutoFieldEstimateSchema {
+    pub field_axis: [f64; 3],
+    pub demag_enabled: bool,
+    pub demag_factors: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounding_extents_m: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_length_m: Option<f64>,
+    pub vortex_regime_weight: f64,
+    #[serde(rename = "macrospin_field_mT")]
+    pub macrospin_field_m_t: f64,
+    #[serde(rename = "closure_field_mT")]
+    pub closure_field_m_t: f64,
+    #[serde(rename = "anisotropy_field_mT")]
+    pub anisotropy_field_m_t: f64,
+    #[serde(rename = "dmi_field_mT")]
+    pub dmi_field_m_t: f64,
+    #[serde(rename = "rkky_field_mT")]
+    pub rkky_field_m_t: f64,
+    #[serde(rename = "exchange_bias_field_mT")]
+    pub exchange_bias_field_m_t: f64,
+    #[serde(rename = "bias_parallel_offset_mT")]
+    pub bias_parallel_offset_m_t: f64,
+    #[serde(rename = "characteristic_field_mT")]
+    pub characteristic_field_m_t: f64,
+    #[serde(rename = "softest_layer_field_mT")]
+    pub softest_layer_field_m_t: f64,
+    #[serde(rename = "estimated_field_min_mT")]
+    pub estimated_field_min_m_t: f64,
+    #[serde(rename = "estimated_field_max_mT")]
+    pub estimated_field_max_m_t: f64,
+    #[serde(rename = "estimated_field_step_mT")]
+    pub estimated_field_step_m_t: f64,
+    #[serde(rename = "estimated_adaptive_min_step_mT")]
+    pub estimated_adaptive_min_step_m_t: f64,
+    #[serde(rename = "recommended_max_probe_field_mT")]
+    pub recommended_max_probe_field_m_t: f64,
+    pub dominant_mechanism: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HysteresisStagePlanSchema {
     pub revision: u64,
     pub stage_id: String,
@@ -462,6 +508,10 @@ pub struct HysteresisStagePlanSchema {
     pub angular_family: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive_refinement: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_field_schedule: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_field_estimate: Option<HysteresisAutoFieldEstimateSchema>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minor_loops: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

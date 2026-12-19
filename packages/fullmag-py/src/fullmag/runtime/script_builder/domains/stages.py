@@ -2139,6 +2139,10 @@ def _render_hysteresis_payload_args(payload: Mapping[str, object]) -> list[str]:
         args.append(
             f"adaptive_refinement={_render_hysteresis_adaptive_refinement(payload['adaptive_refinement'])}"
         )
+    if "auto_field_schedule" in payload:
+        args.append(
+            f"auto_field_schedule={_render_hysteresis_auto_field_schedule(payload['auto_field_schedule'])}"
+        )
     if "minor_loops" in payload:
         args.append(f"minor_loops={_render_hysteresis_minor_loops(payload['minor_loops'])}")
     if payload.get("record_electrical") is True:
@@ -2290,6 +2294,26 @@ def _render_hysteresis_adaptive_refinement(value: object) -> str:
         f"include_in_metrics={_py_literal(bool(payload.get('include_in_metrics', False)))}",
     ]
     return "fm.AdaptiveRefinement(" + ", ".join(kwargs) + ")"
+
+
+def _render_hysteresis_auto_field_schedule(value: object) -> str:
+    payload = _normalize_mapping(value)
+    kwargs = [
+        f"mode={_py_repr(str(payload.get('mode', 'physics_and_probe')))}",
+        f"auto_min={_py_literal(bool(payload.get('auto_min', True)))}",
+        f"auto_max={_py_literal(bool(payload.get('auto_max', True)))}",
+        f"auto_step={_py_literal(bool(payload.get('auto_step', True)))}",
+        f"margin_factor={_py_number(float(payload.get('margin_factor', 1.25)))}",
+        f"target_points_per_branch={int(payload.get('target_points_per_branch', 21))}",
+        f"enable_adaptive_refinement={_py_literal(bool(payload.get('enable_adaptive_refinement', True)))}",
+        f"adaptive_min_step_ratio={_py_number(float(payload.get('adaptive_min_step_ratio', 0.1)))}",
+        f"angular_policy={_py_repr(str(payload.get('angular_policy', 'per_variant')))}",
+    ]
+    if payload.get("max_probe_field_mT") is not None:
+        kwargs.append(
+            f"max_probe_field_mT={_py_number(float(payload['max_probe_field_mT']))}"
+        )
+    return "fm.AutoFieldSchedule(" + ", ".join(kwargs) + ")"
 
 
 def _render_hysteresis_angular_family(value: object) -> str:
@@ -4894,6 +4918,7 @@ def _render_scene_stage_bootstrap(
                 "initial_protocol", "initial_state_ref", "branch_mode", "orientation",
                 "angular_family", "saturation", "settle_pipeline", "storage",
                 "field_schedule", "schedule_refinements", "adaptive_refinement",
+                "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
             },
@@ -4933,7 +4958,7 @@ def _render_scene_stage_bootstrap(
         unsupported = (
             "orientation", "angular_family", "saturation", "settle_pipeline",
             "storage", "field_schedule", "schedule_refinements",
-            "adaptive_refinement", "minor_loops",
+            "adaptive_refinement", "auto_field_schedule", "minor_loops",
         )
         hysteresis_args = _python_keyword_args(kwargs)
         if any(stage.get(key) not in (None, "", [], {}) for key in unsupported):
