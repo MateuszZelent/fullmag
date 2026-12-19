@@ -1,13 +1,9 @@
+// @vitest-environment jsdom
+// @vitest-environment-options {"url":"http://localhost/home/about"}
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
-
-import {
-  TestEvent,
-  findElement,
-  installSimulationPreparationTestDom,
-} from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AboutInspector } from "../inspector/AboutInspector";
 import { FULLMAG_BIBTEX, FULLMAG_CITATION } from "../model/aboutFullmag";
@@ -44,6 +40,10 @@ describe("FullMag attribution and structure in About", () => {
     );
 
     expect(section).toContain('role="tablist"');
+    expect(section).toContain("Project links");
+    expect(section).toContain("Download BibTeX");
+    expect(section).toContain("License &amp; attribution");
+    expect(section).not.toContain("Active Research");
     expect(section).toContain('aria-label="About section categories"');
     expect(section).toContain('role="tab"');
     expect(section).toContain('aria-selected="true"');
@@ -54,25 +54,19 @@ describe("FullMag attribution and structure in About", () => {
   });
 
   it("intercepts unmodified left-click on Explore Documentation to open bundled docs", async () => {
-    const dom = installSimulationPreparationTestDom();
-    const host = dom.document.createElement("div");
-    dom.document.body.appendChild(host);
-    const root = createRoot(host as unknown as HTMLElement);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
 
     try {
       await act(async () => {
         root.render(<AboutSection compute={null} index={{ kind: "unavailable" }} />);
       });
 
-      const docsLink = findElement(
-        host,
-        (el) => el.tagName === "A" && el.getAttribute("href") === "/home/docs",
-        "Explore Documentation link",
-      );
-
-      const click = Object.assign(new TestEvent("click", { bubbles: true }), {
-        button: 0,
-      });
+      const docsLink = host.querySelector<HTMLAnchorElement>('a[href="/home/docs"]')!;
+      expect(docsLink).not.toBeNull();
+      const click = new MouseEvent("click", { bubbles: true, button: 0, cancelable: true });
       await act(async () => {
         docsLink.dispatchEvent(click);
       });
@@ -85,7 +79,8 @@ describe("FullMag attribution and structure in About", () => {
       await act(async () => {
         root.unmount();
       });
-      dom.restore();
+      host.remove();
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -5,13 +5,11 @@ import {
   Check,
   CircuitBoard,
   Clock,
-  Cpu,
   GitFork,
   History,
   Laptop,
   Layers,
   ListFilter,
-  LogOut,
   Monitor,
   Pause,
   Play,
@@ -32,6 +30,7 @@ import type {
   MicroLabPoolSummary,
   MicroLabWorkspaceResource,
 } from "@/kernel/api/apiTypes";
+import { useHomeAppearance } from "@/kernel/layout/homeAppearance";
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import type { MicroLabQueue, MicroLabQueueSnapshot } from "@/kernel/resources/microLabQueue";
@@ -58,6 +57,9 @@ import {
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
+  Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+} from "@/shared/ui/Dialog";
+import {
   Sheet,
   SheetContent,
   SheetDescription,
@@ -66,6 +68,7 @@ import {
 } from "@/shared/ui/Sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
+import { MicroLabAccessAction, MicroLabConnection } from "./MicroLabAccess";
 import { MicroLabAuthCard } from "./MicroLabAuthCard";
 import { MicroLabRunnerPanel } from "./MicroLabRunnerPanel";
 import { activity, formatRelativeAge, type Workload } from "./microLabActivity";
@@ -80,7 +83,7 @@ import {
 import type { Mode } from "./microLabPreferences";
 import { MicroLabWorkloadInspector } from "./MicroLabWorkloadInspector";
 
-type LauncherSheetMode = Mode | "pool";
+type LaunchMode = Mode | "pool";
 
 interface MicroLabProps {
   readonly client: MicroLabClient;
@@ -162,7 +165,7 @@ export function MicroLabSection(props: MicroLabProps) {
   }
 
   if (!props.client?.available()) {
-    return <MicroLabAuthCard client={props.client} />;
+    return <MicroLabAuthCard client={props.client} onSettings={props.onSettings} />;
   }
 
   return <SignedInOrOnboarding {...props} />;
@@ -196,7 +199,7 @@ function SignedInOrOnboarding({ client, onSettings }: MicroLabProps) {
   } = useMicroLabWorkspace(client);
 
   if (!account || !queue) {
-    return <MicroLabAuthCard client={client} />;
+    return <MicroLabAuthCard client={client} onSettings={onSettings} />;
   }
 
   return (
@@ -289,6 +292,7 @@ function ComputeHub({
   onSettings,
   queue,
 }: ComputeHubProps) {
+  const { motion } = useHomeAppearance();
   const runnerState = useMicroLabRunners(client, true, account.user_id);
   const queueSnapshot: MicroLabQueueSnapshot = useSyncExternalStore(
     queue.subscribe,
@@ -305,19 +309,26 @@ function ComputeHub({
     typeof window !== "undefined" && window.location.hash.startsWith("#shared-runner?") ? "runners" : "all",
   );
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [selectedShard, setSelectedShard] = useState<MicroLabSelectedPoolShard | null>(null);
+  const [shardTarget, setShardTarget] = useState<{ poolId: string; shardId: string } | null>(null);
+  const selectedPool = shardTarget && poolDetails[shardTarget.poolId];
+  const liveShard = selectedPool?.shards.find((shard) => shard.shard_id === shardTarget?.shardId);
+  const selectedShard = selectedPool && liveShard ? { pool: selectedPool, shard: liveShard } : null;
   const [inspectorTab, setInspectorTab] = useState<MicroLabInspectTab | undefined>(undefined);
   const [handledInspectSeq, setHandledInspectSeq] = useState(0);
   const [cancelTarget, setCancelTarget] = useState<Workload | null>(null);
   const [cancelPoolTarget, setCancelPoolTarget] = useState<MicroLabPoolSummary | null>(null);
 
-  // Launch Sheet state
+  // Launch dialog state
   const [launcherOpen, setLauncherOpen] = useState(false);
-  const [launcherMode, setLauncherMode] = useState<LauncherSheetMode>("remote-controlled");
+  const [launcherMode, setLauncherMode] = useState<LaunchMode>("remote-controlled");
   const [launcherDraft, setLauncherDraft] = useState<MicroLabLaunchDraft | null>(null);
   const [launcherDirty, setLauncherDirty] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState<LaunchMode | "close" | null>(null);
   const [launcherWaitingId, setLauncherWaitingId] = useState<number | null>(null);
   const [launchFormSeq, setLaunchFormSeq] = useState(0);
+  const launchGeneration = useRef(0);
+  const launchOpener = useRef<HTMLElement | null>(null);
+  const submittingLaunch = poolSubmitting || queueSnapshot.pending;
 
   // Live clock tick ONLY when degraded/stale or retry countdown is active
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -361,6 +372,12 @@ function ComputeHub({
     clearInspectTarget();
   }, [inspectTarget, clearInspectTarget]);
 
+  const activePools: MicroLabPoolSummary[] = [];
+  const pastPools: MicroLabPoolSummary[] = [];
+  for (const pool of pools) {
+    const active = pool.status === "running" || pool.status === "paused" || pool.status === "provisioning";
+    (active ? activePools : pastPools).push(pool);
+  }
   const interactiveSessions = active.filter(
     (row) => row.kind === "Remote" || row.kind === "WebUI",
   );
@@ -371,7 +388,7 @@ function ComputeHub({
     ? (all.find((row) => row.key === selectedKey) ?? null)
     : null;
 
-  const expiry = formatExpiryCountdown(account.expires_at_ms, account.expiryLabel, nowMs);
+  const expiry = formatExpiryCountdown(account.expires_at_ms, account.expiryLabel, Math.max(nowMs, lastSyncedAtMs ?? 0));
   const staleAge = formatRelativeAge(lastSyncedAtMs, nowMs);
   const retrySeconds =
     nextRetryAtMs != null ? Math.max(1, Math.ceil((nextRetryAtMs - nowMs) / 1_000)) : null;
@@ -384,13 +401,13 @@ function ComputeHub({
     const reducedMotion =
       typeof window !== "undefined" &&
       Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    if (el && typeof el.startViewTransition === "function" && !reducedMotion) {
+    if (motion && el && typeof el.startViewTransition === "function" && !reducedMotion) {
       const transition = el.startViewTransition(() => {
         flushSync(() => {
           setActiveTab(next);
           if (next === "runners") {
             setSelectedKey(null);
-            setSelectedShard(null);
+            setShardTarget(null);
           }
         });
       });
@@ -403,25 +420,49 @@ function ComputeHub({
     setActiveTab(next);
     if (next === "runners") {
       setSelectedKey(null);
-      setSelectedShard(null);
+      setShardTarget(null);
     }
   }
 
-  function openLauncher(mode: LauncherSheetMode, draft: MicroLabLaunchDraft | null = null) {
+  function invalidateLauncher() {
+    launchGeneration.current += 1;
+    setLaunchFormSeq(launchGeneration.current);
+    setConfirmDiscard(null);
+  }
+
+  function openLauncher(mode: LaunchMode, draft: MicroLabLaunchDraft | null = null) {
+    if (submittingLaunch || queue.snapshot().pending) return;
+    invalidateLauncher();
     setLauncherMode(mode);
     setLauncherDraft(draft);
     setLauncherWaitingId(null);
     setLauncherDirty(false);
-    setLaunchFormSeq((n) => n + 1);
     setLauncherOpen(true);
     if (!catalog) {
       void queue.refresh();
     }
   }
 
+  function leaveLauncher(next: LaunchMode | "close", confirmed = false) {
+    if (next === launcherMode || submittingLaunch || queue.snapshot().pending) return;
+    if (launcherDirty && !confirmed) {
+      setConfirmDiscard(next);
+      return;
+    }
+    invalidateLauncher();
+    setLauncherDirty(false);
+    setLauncherDraft(null);
+    if (next === "close") {
+      setLauncherWaitingId(null);
+      setLauncherOpen(false);
+    } else {
+      setLauncherMode(next);
+    }
+  }
+
   function handleCloneToLauncher(workload: Workload) {
     openLauncher(
-      workload.kind === "Headless" ? "headless" : "remote-controlled",
+      workload.kind === "Headless" || workload.kind === "With UI" ? "headless" : "remote-controlled",
       {
         name: workload.name,
         scriptPath: workload.scriptPath,
@@ -452,6 +493,8 @@ function ComputeHub({
         remoteBackends.activate(activeConnId);
         return;
       }
+      if (submittingLaunch) return;
+      invalidateLauncher();
       setLauncherWaitingId(workload.id);
       setLauncherOpen(true);
       if (!waiting.includes(workload.id)) {
@@ -461,14 +504,14 @@ function ComputeHub({
   }
 
   function handleSelectWorkload(workload: Workload) {
-    setSelectedShard(null);
+    setShardTarget(null);
     setInspectorTab(undefined);
     setSelectedKey((prev) => (prev === workload.key ? null : workload.key));
   }
 
   function handleSelectPoolShard(selection: MicroLabSelectedPoolShard | null) {
     if (selection) setSelectedKey(null);
-    setSelectedShard(selection);
+    setShardTarget(selection ? { poolId: selection.pool.pool_id, shardId: selection.shard.shard_id } : null);
   }
 
   async function handleConfirmCancelPool() {
@@ -505,7 +548,7 @@ function ComputeHub({
       icon: ListFilter,
       jobs: active,
       countLabel:
-        active.length || (workspace && workspace.tasks_available ? 0 : workspace ? active.length : "–"),
+        workspace || activePools.length ? active.length + activePools.length : "–",
       empty: workspace ? "No active workloads on this MicroLab account." : null,
     },
     {
@@ -522,7 +565,7 @@ function ComputeHub({
       icon: Layers,
       jobs: headlessWorkloads,
       countLabel:
-        headlessWorkloads.length || (workspace && workspace.tasks_available ? 0 : "–"),
+        workspace?.tasks_available || headlessWorkloads.length || activePools.length ? headlessWorkloads.length + activePools.length : "–",
       empty:
         workspace && workspace.tasks_available ? "No active Fullmag tasks." : null,
     },
@@ -541,7 +584,7 @@ function ComputeHub({
       label: "History",
       icon: History,
       jobs: history,
-      countLabel: history.length,
+      countLabel: history.length + pastPools.length,
       empty: workspace ? "No completed or failed workloads recorded in recent history." : null,
       isHistory: true,
     },
@@ -549,150 +592,111 @@ function ComputeHub({
 
   const waitingJob =
     launcherWaitingId != null
-      ? active.find((row) => row.kind === "Remote" && row.id === launcherWaitingId)
+      ? all.find((row) => row.kind === "Remote" && row.id === launcherWaitingId)
       : undefined;
+  const waitingComplete = launcherWaitingId !== null && !waiting.includes(launcherWaitingId);
+  const availableConnection = launcherWaitingId !== null ? activeConnections[launcherWaitingId] : undefined;
 
   return (
     <div className="fm-ml fm-ml-hub" ref={hubRef}>
-      {/* Compact Connection & Telemetry Strip */}
-      <header className="fm-ml-strip">
-        <div className="fm-ml-strip__identity">
-          <div className="fm-ml-strip__title-row">
-            <span className="fm-ml-strip__eyebrow">PCSS MicroLab</span>
-            {connectionHealth === "paused" ? (
-              <Badge variant="warning">
-                <Pause aria-hidden="true" size={11} />
-                Sync paused · @{account.username}
-              </Badge>
-            ) : connectionHealth === "degraded" ? (
-              <Badge className="fm-ml-stale-badge" variant="warning">
-                Stale{staleAge ? ` · ${staleAge}` : ""} · @{account.username}
-              </Badge>
-            ) : (
-              <Badge variant="success">
-                <span aria-hidden="true" className="fm-ml-live-dot" />
-                Connected · @{account.username}
-              </Badge>
-            )}
-
-            <Badge variant={expiry.urgent ? "warning" : "secondary"}>
-              <Clock aria-hidden="true" size={11} />
-              {expiry.label}
-            </Badge>
-
-            {hostTokenSaved && (
-              <Badge variant="accent">
-                <ShieldCheck aria-hidden="true" size={11} />
-                Host token saved
-              </Badge>
-            )}
+      <header className="fm-prefs-head">
+        <h1>MicroLab</h1>
+        {catalog?.enabled !== false && (
+          <div className="fm-ml-strip__launch">
+            <Button
+              aria-haspopup="dialog"
+              disabled={submittingLaunch}
+              onClick={() => openLauncher("pool")}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <GitFork aria-hidden="true" data-icon="inline-start" size={14} />
+              Parallel Pool
+            </Button>
+            <Button
+              aria-haspopup="dialog"
+              disabled={submittingLaunch}
+              onClick={() => openLauncher("headless")}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <Layers aria-hidden="true" data-icon="inline-start" size={14} />
+              Queue Headless
+            </Button>
+            <Button
+              aria-haspopup="dialog"
+              disabled={submittingLaunch}
+              onClick={() => openLauncher("remote-controlled")}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              <Plus aria-hidden="true" data-icon="inline-start" size={14} />
+              New Session
+            </Button>
           </div>
-
-          <div className="fm-ml-strip__telemetry">
-            <span>
-              <strong>{summary.runningCount}</strong> running ·{" "}
-              <strong>{summary.queuedCount}</strong> queued
-            </span>
-            {(summary.totalGpus > 0 || summary.totalCpus > 0) && (
-              <span className="fm-ml-strip__alloc">
-                <Cpu aria-hidden="true" size={12} />
-                {summary.totalGpus > 0 ? `${summary.totalGpus} GPU · ` : ""}
-                {summary.totalCpus} CPU allocated
-              </span>
-            )}
-          </div>
+        )}
+      </header>
+      <section aria-label="Connection and allocation" className="fm-ml-strip">
+        <MicroLabConnection
+          expiry={account.expiryLabel}
+          lastSync={lastSyncedAtMs}
+          onSettings={onSettings}
+          saved={hostTokenSaved}
+          status={connectionHealth === "paused" ? "Sync paused" : connectionHealth === "degraded" ? "Stale" : "Connected"}
+          username={account.username}
+        />
+        <div className="fm-ml-metric">
+          <strong>{workspace ? `${summary.runningCount} running · ${summary.queuedCount} queued` : "Workloads unavailable"}</strong>
+          {workspace && (summary.totalGpus > 0 || summary.totalCpus > 0) && (
+            <span>{summary.totalGpus} GPU · {summary.totalCpus} CPU requested</span>
+          )}
         </div>
-
+        <div className="fm-ml-metric">
+          <strong>
+            {hostTokenSaved ? <ShieldCheck aria-hidden="true" size={14} /> : <Clock aria-hidden="true" size={14} />}
+            {hostTokenSaved ? "Host token saved" : "Session only"}
+          </strong>
+          <time data-urgent={expiry.urgent} dateTime={new Date(account.expires_at_ms).toISOString()}>
+            {paused ? account.expiryLabel : expiry.label}
+          </time>
+        </div>
         <div className="fm-ml-strip__actions">
+          {lastSyncedAtMs && (
+            <time className="fm-ml-last-sync" dateTime={new Date(lastSyncedAtMs).toISOString()}>
+              Synced {new Date(lastSyncedAtMs).toLocaleTimeString()}
+            </time>
+          )}
           <Button
+            aria-label={paused ? "Resume sync" : "Pause sync"}
             aria-pressed={paused}
             onClick={togglePaused}
-            size="sm"
-            title={paused ? "Resume automatic 15s MicroLab sync" : "Temporarily pause MicroLab polling"}
+            size="icon"
+            title={paused ? "Resume sync" : "Pause sync"}
             type="button"
             variant={paused ? "secondary" : "ghost"}
           >
-            {paused ? (
-              <>
-                <Play aria-hidden="true" data-icon="inline-start" size={13} />
-                Resume sync
-              </>
-            ) : (
-              <>
-                <Pause aria-hidden="true" data-icon="inline-start" size={13} />
-                Pause sync
-              </>
-            )}
+            {paused ? <Play aria-hidden="true" size={15} /> : <Pause aria-hidden="true" size={15} />}
           </Button>
-
-          <Button
-            aria-label="Refresh jobs"
-            disabled={pending !== null}
-            onClick={() => void refresh()}
-            size="sm"
-            title="Refresh jobs"
-            type="button"
-            variant="ghost"
-          >
-            <RefreshCw aria-hidden="true" data-icon="inline-start" size={14} />
-            Refresh
+          <Button aria-label="Refresh jobs" disabled={pending !== null} onClick={() => void refresh()}
+            size="icon" title="Refresh jobs" type="button" variant="ghost">
+            <RefreshCw aria-hidden="true" size={15} />
           </Button>
-
-          <Button
-            aria-label="MicroLab account settings"
-            onClick={onSettings}
-            size="icon"
-            title="Integration settings"
-            type="button"
-            variant="ghost"
-          >
+          <Button aria-label="MicroLab account settings" onClick={onSettings}
+            size="icon" title="MicroLab account settings" type="button" variant="ghost">
             <Settings aria-hidden="true" size={15} />
           </Button>
-
-          <Button
-            aria-label="Sign out of MicroLab"
-            onClick={() => void signOut()}
-            size="icon"
-            title="Sign out of MicroLab"
-            type="button"
-            variant="ghost"
-          >
-            <LogOut aria-hidden="true" size={15} />
-          </Button>
-
-          {catalog?.enabled !== false && (
-            <div className="fm-ml-strip__launch">
-              <Button
-                onClick={() => openLauncher("pool")}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                <GitFork aria-hidden="true" data-icon="inline-start" size={14} />
-                Parallel Pool
-              </Button>
-              <Button
-                onClick={() => openLauncher("headless")}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                <Layers aria-hidden="true" data-icon="inline-start" size={14} />
-                Queue Headless
-              </Button>
-              <Button
-                onClick={() => openLauncher("remote-controlled")}
-                size="sm"
-                type="button"
-                variant="primary"
-              >
-                <Plus aria-hidden="true" data-icon="inline-start" size={14} />
-                New Session
-              </Button>
-            </div>
-          )}
+          <MicroLabAccessAction compact onConfirm={signOut} />
         </div>
-      </header>
+      </section>
+      {catalog?.enabled === false && (
+        <p className="fm-ml-inline-notice" role="status">
+          A verified FullMag release is required to queue jobs on PCSS MicroLab.
+        </p>
+      )}
+      {poolError && !launcherOpen && <p className="fm-ml-auth-form__error" role="alert">{poolError}</p>}
 
       {/* Non-Destructive Outage / Resilience Banner */}
       {(connectionHealth === "degraded" || error) && (
@@ -765,72 +769,55 @@ function ComputeHub({
 
             <div className="fm-ml-tab-stage" ref={tabStageRef}>
               {tabs.map(({ id, label, jobs, empty, isHistory }) => {
-                const visiblePools =
-                  id === "sessions"
-                    ? []
-                    : id === "history"
-                      ? pools.filter(
-                          (p) =>
-                            p.status === "completed" ||
-                            p.status === "failed" ||
-                            p.status === "cancelled",
-                        )
-                      : id === "all"
-                        ? pools.filter(
-                            (p) =>
-                              p.status === "provisioning" ||
-                              p.status === "running" ||
-                              p.status === "paused",
-                          )
-                        : pools;
+                const visiblePools = id === "sessions" || id === "runners" ? [] : isHistory ? pastPools : activePools;
                 return (
                   <TabsContent key={id} value={id}>
                     {id === "runners" ? (
                       <MicroLabRunnerPanel accountId={account.user_id} catalog={catalog ?? null} key={`${account.user_id}:${runnerCatalogKey}`} runners={runnerState} />
                     ) : (
-                    <div className="fm-ml-view">
-                      {visiblePools.length > 0 && (
-                        <MicroLabPoolMonitor
-                          onControlPool={controlPool}
-                          onRequestCancelPool={setCancelPoolTarget}
-                          onSelectShard={handleSelectPoolShard}
-                          poolDetails={poolDetails}
-                          pools={visiblePools}
-                          selectedShardKey={
-                            selectedShard
-                              ? `${selectedShard.pool.pool_id}:${selectedShard.shard.shard_id}`
-                              : null
-                          }
+                      <div className="fm-ml-view">
+                        {visiblePools.length > 0 && (
+                          <MicroLabPoolMonitor
+                            onControlPool={controlPool}
+                            onRequestCancelPool={setCancelPoolTarget}
+                            onSelectShard={handleSelectPoolShard}
+                            poolDetails={poolDetails}
+                            pools={visiblePools}
+                            selectedShardKey={
+                              selectedShard
+                                ? `${selectedShard.pool.pool_id}:${selectedShard.shard.shard_id}`
+                                : null
+                            }
+                          />
+                        )}
+
+                        {id !== "sessions" && !isHistory && workspace?.tasks_available === false && (
+                          <div className="fm-ml-inline-notice" role="status">
+                            <AlertTriangle aria-hidden="true" size={14} />
+                            <span>Fullmag task data is unavailable from MicroLab.</span>
+                          </div>
+                        )}
+
+                        <MicroLabJobs
+                          activeConnections={activeConnections}
+                          caption={`${label} on PCSS MicroLab`}
+                          empty={visiblePools.length > 0 && jobs.length === 0 ? null : empty}
+                          isHistoryView={isHistory}
+                          jobs={jobs}
+                          onCloneToLauncher={handleCloneToLauncher}
+                          onOpenWorkload={handleOpenWorkload}
+                          onRequestCancel={setCancelTarget}
+                          onSelectWorkload={handleSelectWorkload}
+                          queue={queue}
+                          selectedKey={selectedKey}
+                          transfers={transfers}
+                          view={(taskId) => {
+                            const row = all.find((r) => r.sourceKind === "task" && r.id === taskId);
+                            if (row) handleOpenWorkload(row);
+                          }}
+                          waiting={waiting}
                         />
-                      )}
-
-                      {id !== "sessions" && !isHistory && workspace?.tasks_available === false && (
-                        <div className="fm-ml-inline-notice" role="status">
-                          <AlertTriangle aria-hidden="true" size={14} />
-                          <span>Fullmag task data is unavailable from MicroLab.</span>
-                        </div>
-                      )}
-
-                      <MicroLabJobs
-                        activeConnections={activeConnections}
-                        caption={`${label} on PCSS MicroLab`}
-                        empty={visiblePools.length > 0 && jobs.length === 0 ? null : empty}
-                        isHistoryView={isHistory}
-                        jobs={jobs}
-                        onCloneToLauncher={handleCloneToLauncher}
-                        onOpenWorkload={handleOpenWorkload}
-                        onRequestCancel={setCancelTarget}
-                        onSelectWorkload={handleSelectWorkload}
-                        queue={queue}
-                        selectedKey={selectedKey}
-                        transfers={transfers}
-                        view={(taskId) => {
-                          const row = all.find((r) => r.sourceKind === "task" && r.id === taskId);
-                          if (row) handleOpenWorkload(row);
-                        }}
-                        waiting={waiting}
-                      />
-                    </div>
+                      </div>
                     )}
                   </TabsContent>
                 );
@@ -858,7 +845,7 @@ function ComputeHub({
         {selectedShard && !isCompactHub && (
           <div className="fm-ml-detail">
             <MicroLabPoolShardInspector
-              onClose={() => setSelectedShard(null)}
+              onClose={() => setShardTarget(null)}
               selection={selectedShard}
             />
           </div>
@@ -886,7 +873,7 @@ function ComputeHub({
           onOpenChange={(open) => {
             if (!open) {
               setSelectedKey(null);
-              setSelectedShard(null);
+              setShardTarget(null);
             }
           }}
           open
@@ -900,7 +887,7 @@ function ComputeHub({
             </SheetHeader>
             {selectedShard ? (
               <MicroLabPoolShardInspector
-                onClose={() => setSelectedShard(null)}
+                onClose={() => setShardTarget(null)}
                 selection={selectedShard}
               />
             ) : selectedWorkload ? (
@@ -921,44 +908,55 @@ function ComputeHub({
         </Sheet>
       )}
 
-      {/* Slide-Over Launch Sheet */}
-      <Sheet
-        onOpenChange={(open) => {
-          setLauncherOpen(open);
-          if (!open) {
-            setLauncherDirty(false);
-            setLauncherWaitingId(null);
-          }
-        }}
+      {/* Launch configuration */}
+      <Dialog
+        onOpenChange={(open) => { if (!open) leaveLauncher("close"); }}
         open={launcherOpen}
       >
-        <SheetContent
-          className="fm-ml-launch-sheet"
+        <DialogContent
+          className="fm-home-dialog fm-ml-launch-sheet"
+          onOpenAutoFocus={() => {
+            const opener = document.activeElement;
+            launchOpener.current = opener instanceof HTMLElement && hubRef.current?.contains(opener) ? opener : null;
+          }}
+          onCloseAutoFocus={(event) => {
+            // The same dialog is opened by several launch buttons and by the workload inspector.
+            if (launchOpener.current?.isConnected) {
+              event.preventDefault();
+              launchOpener.current.focus({ preventScroll: true });
+            }
+            launchOpener.current = null;
+          }}
+          onEscapeKeyDown={(event) => { if (submittingLaunch) event.preventDefault(); }}
           onInteractOutside={(event) => {
-            if (launcherDirty) {
+            if (launcherDirty || submittingLaunch) {
               event.preventDefault();
             }
           }}
-          side="right"
         >
-          <SheetHeader className="fm-ml-launch-sheet__head">
-            <SheetTitle>
+          <DialogHeader className="fm-ml-launch-sheet__head">
+            <DialogTitle>
               {launcherWaitingId != null
-                ? "Provisioning Remote Session"
+                ? waitingComplete ? "Remote session status" : "Provisioning Remote Session"
                 : launcherMode === "pool"
                   ? "Launch Parallel Headless Sweep Pool"
                   : launcherMode === "headless"
                     ? "Queue Headless Slurm Tasks"
                     : "Launch Interactive Remote Session"}
-            </SheetTitle>
-            <SheetDescription>
+            </DialogTitle>
+            <DialogDescription>
               {launcherWaitingId != null
-                ? "Fullmag will open the Remote workspace tab automatically as soon as the Proxima tunnel is ready."
+                ? waitingComplete
+                  ? "Review the last session status before requesting another allocation."
+                  : "Fullmag will open the Remote workspace tab automatically as soon as the Proxima tunnel is ready."
                 : launcherMode === "pool"
-                  ? "Autonomously dispatch M simulation shards across N warm headless MicroLab workers with work-stealing."
+                  ? "Distribute simulation points across headless MicroLab workers."
                   : "Configure project scratch, PCSS partition, and Slurm resources."}
-            </SheetDescription>
-          </SheetHeader>
+            </DialogDescription>
+            <DialogClose asChild>
+              <Button className="fm-ml-launch-close" disabled={submittingLaunch} size="sm" type="button" variant="ghost">Close</Button>
+            </DialogClose>
+          </DialogHeader>
 
           <div className="fm-ml-launch-sheet__body">
             {launcherWaitingId == null && catalog?.enabled && (
@@ -974,11 +972,9 @@ function ComputeHub({
                   return (
                     <Button
                       aria-pressed={launcherMode === item.id}
+                      disabled={submittingLaunch}
                       key={item.id}
-                      onClick={() => {
-                        setLauncherMode(item.id);
-                        setLauncherDirty(false);
-                      }}
+                      onClick={() => leaveLauncher(item.id)}
                       size="sm"
                       type="button"
                       variant="ghost"
@@ -991,12 +987,33 @@ function ComputeHub({
               </div>
             )}
 
-            {launcherWaitingId != null && waiting.includes(launcherWaitingId) ? (
+            {launcherWaitingId != null && waitingComplete ? (
+              <section aria-label="Remote session status" className="fm-ml-retry">
+                <h3><span role="status">
+                  Remote #{launcherWaitingId} · {availableConnection ? "Connected" : waitingJob?.status ?? "No longer waiting"}
+                </span></h3>
+                {waitingJob?.errorSummary && <p role="alert">{waitingJob.errorSummary}</p>}
+                {!availableConnection && !waitingJob?.errorSummary && (
+                  <p>{waitingJob?.isTerminal
+                    ? "The session ended before a connection was established."
+                    : "The queue is no longer waiting for this session. Check its current status in MicroLab."}</p>
+                )}
+                <div className="fm-prefs-actions">
+                  {availableConnection && (
+                    <Button type="button" onClick={() => {
+                      leaveLauncher("close");
+                      remoteBackends.activate(availableConnection);
+                    }}>Open session</Button>
+                  )}
+                  <Button type="button" onClick={() => openLauncher("remote-controlled")} variant="primary">New request</Button>
+                </div>
+              </section>
+            ) : launcherWaitingId != null ? (
               <LaunchWaitingPanel
                 id={launcherWaitingId}
                 job={waitingJob}
                 onBackground={() => setLauncherOpen(false)}
-                onNewRequest={() => setLauncherWaitingId(null)}
+                onNewRequest={() => openLauncher("remote-controlled")}
               />
             ) : !catalog ? (
               <p className="fm-ml-note fm-ml-sheet-note" role="status">
@@ -1009,6 +1026,8 @@ function ComputeHub({
                   key={`pool:${launchFormSeq}`}
                   onCreatePool={createPool}
                   onCreated={() => {
+                    if (launchGeneration.current !== launchFormSeq) return;
+                    setConfirmDiscard(null);
                     setLauncherDirty(false);
                     setLauncherOpen(false);
                     setActiveTab("headless");
@@ -1024,10 +1043,12 @@ function ComputeHub({
                   key={`${launchFormSeq}:${launcherMode}`}
                   mode={launcherMode}
                   onDirtyChange={setLauncherDirty}
-                  onMode={setLauncherMode}
+                  onMode={leaveLauncher}
                   pending={queueSnapshot.pending}
                   queue={queue}
                   submitted={(id) => {
+                    if (launchGeneration.current !== launchFormSeq) return;
+                    setConfirmDiscard(null);
                     setLauncherDirty(false);
                     void refresh();
                     if (id != null) {
@@ -1046,8 +1067,26 @@ function ComputeHub({
               </p>
             )}
           </div>
-        </SheetContent>
-      </Sheet>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={confirmDiscard !== null} onOpenChange={(open) => { if (!open) setConfirmDiscard(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard launch changes?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmDiscard === "close" ? "Closing the launcher" : "Switching launch modes"} clears unsaved entries in this form.
+              Running jobs are unaffected.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep editing</AlertDialogCancel>
+            <AlertDialogAction disabled={submittingLaunch} variant="danger" onClick={() => { if (confirmDiscard) leaveLauncher(confirmDiscard, true); }}>
+              Discard changes
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Destructive Cancellation Confirmation AlertDialog */}
       <AlertDialog

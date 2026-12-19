@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 describe("DocsSection", () => {
-  it("renders the documentation search landmark, Contents button, Open online link, and loading skeleton without a duplicate Contents chip on index.html", () => {
+  it("renders built-in guides and a chapter link on the server before probing for the full reference", () => {
     startScreenStore.requestDocs("python-api/index.html");
     const html = renderToStaticMarkup(
       createElement(ThemeProvider, null, createElement(DocsSection)),
@@ -29,13 +29,12 @@ describe("DocsSection", () => {
     expect(html).toContain("<search");
     expect(html).toContain('aria-label="Search the documentation"');
     expect(html).not.toContain("fm-start-docs__crumb");
-    expect(html).toContain(">Search<");
-    expect(html).toContain(">Contents<");
+    expect(html).toContain("Your first study");
+    expect(html).toContain("Published docs");
     expect(html).toContain(
-      'href="https://docs.fullmag.mzelent.pl/index.html"',
+      'href="https://docs.fullmag.mzelent.pl/getting-started/index.html"',
     );
-    expect(html).toContain('data-loading="true"');
-    expect(html).toContain("fm-start-docs__skeleton");
+    expect(html).not.toContain("<iframe");
     expect(startScreenStore.getSnapshot().docsRequest).toEqual({
       seq: 1,
       page: "python-api/index.html",
@@ -45,7 +44,7 @@ describe("DocsSection", () => {
   it("never steals focus on ordinary Rail navigation, but focuses search on explicit F1 docsRequest", async () => {
     const dom = installSimulationPreparationTestDom();
     Object.assign(window, {
-      location: { origin: "http://localhost:3241", search: "" },
+      location: new URL("http://localhost:3241/home/docs"),
     });
     vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: true } as Response);
 
@@ -71,6 +70,8 @@ describe("DocsSection", () => {
         "Docs search input",
       );
       expect(dom.document.activeElement).toBe(railItem);
+      expect(host.textContent).toContain("Contents");
+      expect(host.textContent).toContain("Search");
 
       const externalButton = dom.document.createElement("button");
       dom.document.body.appendChild(externalButton);
@@ -91,10 +92,7 @@ describe("DocsSection", () => {
   it("aborts the HEAD /docs/index.html probe cleanly on unmount and honors ?page= deep links", async () => {
     const dom = installSimulationPreparationTestDom();
     Object.assign(window, {
-      location: {
-        origin: "http://localhost:3241",
-        search: "?page=getting-started/index.html",
-      },
+      location: new URL("http://localhost:3241/home/docs?page=getting-started/index.html"),
     });
 
     let capturedSignal: AbortSignal | undefined;
@@ -124,6 +122,7 @@ describe("DocsSection", () => {
         "Current documentation page: getting-started",
       );
       expect(capturedSignal?.aborted).toBe(false);
+      expect(findElement(host, (el) => el.className === "fm-start-docs__skeleton", "Sphinx loading state")).toBeDefined();
 
       await act(async () => {
         root.unmount();

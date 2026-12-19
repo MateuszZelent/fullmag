@@ -1,9 +1,10 @@
 "use client";
 
+import { ChevronRight, GraduationCap } from "lucide-react";
 import { cva } from "class-variance-authority";
-import type { Ref } from "react";
 
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+import { GridSample } from "@/shared/domain/mesh/GridSample";
 import { DisabledReason } from "@/shared/ui/DisabledReason";
 
 import { SectionHeader } from "../ui/SectionHeader";
@@ -26,8 +27,6 @@ const tileVariants = cva("fm-start-tile", {
 export interface LaunchTilesProps {
   /** Keyed by command id; a missing entry means the tile is enabled. */
   readonly disabledReasons: Readonly<Record<string, string | null>>;
-  /** Attached to the first enabled tile, which takes focus on mount. */
-  readonly initialFocusRef?: Ref<HTMLButtonElement>;
   readonly onRunCommand: (commandId: string) => void;
 }
 
@@ -36,17 +35,15 @@ export interface LaunchTilesProps {
  * the error state, because nothing on this screen may block creating or
  * opening a project.
  */
-export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: LaunchTilesProps) {
+export function LaunchTiles({ disabledReasons, onRunCommand }: LaunchTilesProps) {
   const microLab = useMicroLabEnabled();
-  const focusIndex = LAUNCH_TILES.findIndex(
-    (tile) => (disabledReasons[tile.commandId] ?? null) === null,
-  );
   return (
-    <section aria-labelledby="fm-start-launch-title" className="fm-start-section">
-      <SectionHeader id="fm-start-launch-title" title="Start something new" />
+    <section aria-labelledby="fm-start-launch-title" className="fm-start-section fm-overview-quick">
+      <SectionHeader id="fm-start-launch-title" title="Quick start" />
       <div className="fm-start-tiles">
-        {LAUNCH_TILES.map((tile, index) => {
+        {LAUNCH_TILES.map((tile) => {
           const Icon = tile.icon;
+          const solver = tile.id === "fem" || tile.id === "fdm";
           const remote = microLab && tile.id === "remote";
           const reason = disabledReasons[tile.commandId] ?? null;
           const nameId = `fm-start-tile-${tile.id}-name`;
@@ -63,17 +60,17 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
               disabled={reason !== null}
               key={reason === null ? tile.id : undefined}
               onClick={() => onRunCommand(tile.commandId)}
-              ref={index === focusIndex ? initialFocusRef : undefined}
               type="button"
             >
               <span className="fm-start-tile__top">
                 <span aria-hidden="true" className="fm-start-tile__glyph">
-                  <Icon size={18} />
+                  {solver ? <GridSample fem={tile.id === "fem"} /> : <Icon size={17} />}
                 </span>
                 <span className="fm-start-tile__name" id={nameId}>
                   {remote ? "Remote" : tile.name}
                 </span>
               </span>
+              {!solver && <ChevronRight className="fm-quick-arrow" size={14} aria-hidden="true" />}
               <span className="fm-start-tile__desc" id={descriptionId}>
                 {remote ? "Queue a PCSS session or connect to a Fullmag server." : tile.description}
               </span>
@@ -94,11 +91,7 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
             </button>
           );
           return reason !== null ? (
-            <DisabledReason
-              className="fm-start-tile-reason-wrap"
-              key={tile.id}
-              reason={reason}
-            >
+            <DisabledReason className="fm-start-tile-reason-wrap" key={tile.id} reason={reason}>
               {button}
             </DisabledReason>
           ) : (
@@ -106,6 +99,14 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
           );
         })}
       </div>
+      <button
+        className="fm-quick-learn"
+        type="button"
+        onClick={() => onRunCommand("start.section.learn")}
+      >
+        <GraduationCap size={19} aria-hidden="true" /> Learn Fullmag{" "}
+        <ChevronRight size={14} aria-hidden="true" />
+      </button>
     </section>
   );
 }

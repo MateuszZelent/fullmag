@@ -21,6 +21,7 @@ import { ToastHost } from "@/shared/ui/Toast";
 
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
+import { SessionAssembly } from "./SessionAssembly";
 import { StlImportLimitDialogHost } from "./StlImportLimitDialogHost";
 import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
@@ -288,10 +289,14 @@ export function WorkspaceShellClient() {
         <>
           <SlotHost slotId="app-menu" />
           {awaitingSession ? (
-            <SessionReconnectShell
-              canRetry={sessionState !== "loading"}
-              onRetry={onRetry}
-            />
+            <>
+              <RuntimeDegradedBanner />
+              <SessionAssembly
+                collectionReady={sessions.state === "ready"}
+                error={homeState === "loading" || homeState === "no-session" ? null : homeState}
+                onRetry={onRetry}
+              />
+            </>
           ) : (
             <HomeShell state={homeState} onRetry={onRetry} />
           )}
@@ -473,46 +478,6 @@ function UnifiedWorkspaceShell({
         ) : null}
       </div>
     </WorkspaceContentScopeProvider>
-  );
-}
-
-function SessionReconnectShell({
-  canRetry,
-  onRetry,
-}: {
-  readonly canRetry: boolean;
-  readonly onRetry: () => void;
-}) {
-  return (
-    <>
-      <RuntimeDegradedBanner />
-      <section
-        className="grid h-full min-h-0 place-content-center gap-2 bg-fm-app p-8 text-center text-fm-primary"
-        data-state="session-reconnecting"
-        id="fm-main-content"
-      >
-        <div role="status">
-          <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">
-            Connecting to session
-          </h1>
-          <p className="m-0 text-fm-secondary">
-            Waiting for Fullmag to confirm the active session.
-          </p>
-        </div>
-        {canRetry ? (
-          <div>
-            <Button
-              size="sm"
-              type="button"
-              variant="secondary"
-              onClick={onRetry}
-            >
-              Retry
-            </Button>
-          </div>
-        ) : null}
-      </section>
-    </>
   );
 }
 

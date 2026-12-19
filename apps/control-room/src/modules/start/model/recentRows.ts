@@ -246,7 +246,7 @@ export function filterScripts(
   });
 }
 
-/** Result folders have no solver either; the search reads name and path. */
+/** Read only indexed metadata. Search must not fetch a detail resource per row. */
 export function filterResults(
   items: readonly ApiWorkspaceItem[],
   filter: RecentFilter,
@@ -256,7 +256,8 @@ export function filterResults(
   return items.filter((r) => {
     if (filter === "fdm" || filter === "fem") return false;
     if (filter === "pinned" && !r.pinned) return false;
-    return q === "" || `${r.name} ${r.path}`.toLowerCase().includes(q);
+    const runId = typeof r.meta.run_id === "string" ? r.meta.run_id : "";
+    return q === "" || `${r.name} ${r.path} ${runId}`.toLowerCase().includes(q);
   });
 }
 

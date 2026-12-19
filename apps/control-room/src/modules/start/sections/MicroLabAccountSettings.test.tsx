@@ -65,6 +65,14 @@ async function click(label: string) {
   await act(async () => button!.click());
 }
 
+async function confirmAccessChange(label: string) {
+  await click(label);
+  const dialog = document.querySelector('[role="alertdialog"]');
+  expect(dialog).not.toBeNull();
+  const confirm = dialog!.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]');
+  await act(async () => confirm!.click());
+}
+
 async function toggleModule() {
   const button = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
   expect(button).not.toBeNull();
@@ -85,6 +93,16 @@ it("only shows an opt-in before activation and never requests credentials while 
 
 describe("MicroLab account in Home settings", () => {
   beforeEach(toggleModule);
+
+  it("keeps the session active when sign-out is cancelled", async () => {
+    await submit(token);
+    await click("Sign out");
+    expect(api.signOut).not.toHaveBeenCalled();
+    const cancel = document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-cancel"]')!;
+    await act(async () => cancel.click());
+    expect(api.signOut).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("test-user");
+  });
 
   it("pauses without signing out when Settings unmounts and retains the session when re-enabled", async () => {
     await submit(token);
@@ -174,7 +192,7 @@ describe("MicroLab account in Home settings", () => {
     await act(async () => root.render(<MicroLabAccountSettings client={api} />));
     expect(api.check).toHaveBeenCalledWith(handle);
     expect(api.signIn).toHaveBeenCalledTimes(1);
-    await click("Sign out");
+    await confirmAccessChange("Sign out");
     expect(api.signOut).toHaveBeenCalledWith(handle);
     expect(host.textContent).not.toContain("test-user");
     expect(input().value).toBe("");
@@ -242,7 +260,7 @@ describe("MicroLab account in Home settings", () => {
     api.check.mockReturnValueOnce(pending.promise);
     await click("Check access");
     api.signOut.mockRejectedValueOnce(new Error(handle));
-    await click("Sign out");
+    await confirmAccessChange("Sign out");
     await act(async () => pending.resolve(identity()));
     expect(host.textContent).not.toContain("test-user");
     expect(host.textContent).not.toContain(handle);
@@ -348,7 +366,7 @@ describe("MicroLab account in Home settings", () => {
       host_token_saved: false,
       can_resume: false,
     });
-    await click("Forget saved host token");
+    await confirmAccessChange("Forget saved host token");
     expect(localApi.signOut).toHaveBeenCalledWith(null, { forgetHost: true });
     expect(host.textContent).not.toContain("Resume with saved host token");
   });
@@ -389,7 +407,7 @@ describe("Reopening a local window", () => {
     expect(host.textContent).toContain("test-user");
     expect(api.queue).not.toHaveBeenCalled();
     expect(api.signIn).not.toHaveBeenCalled();
-    await click("Sign out");
+    await confirmAccessChange("Sign out");
     await act(async () => { window.dispatchEvent(new Event("online")); });
     expect(api.deviceLogin).toHaveBeenCalledTimes(1);
     expect(input().value).toBe("");
@@ -432,7 +450,7 @@ describe("Reopening a local window", () => {
     expect(api.queue.mock.calls.map((call) => call[1])).toEqual([{ operation: "catalog" }]);
     expect(host.textContent).toContain("test-user");
     expect(host.textContent).not.toContain(handle);
-    await click("Sign out");
+    await confirmAccessChange("Sign out");
     expect(api.signOut).toHaveBeenCalledWith(handle);
     expect(input().value).toBe("");
   });

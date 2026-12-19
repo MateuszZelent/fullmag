@@ -14,9 +14,10 @@ import { startScreenStore } from "../model/startScreenState";
 import {
   LearnSection,
   docsDeepLinkHref,
-  filterKeyGroups,
-  tokenizeShortcutKeys,
 } from "./LearnSection";
+import { filterKeyGroups, tokenizeShortcutKeys } from "./LearnSection.shortcuts";
+import { LESSONS } from "./LearnSection.lessons";
+import { STUDY_TEMPLATES } from "../model/templates";
 import { KEY_GROUPS, LEARN_RESOURCES } from "./LearnSection.model";
 
 afterEach(() => {
@@ -46,7 +47,7 @@ describe("LearnSection", () => {
     });
   });
 
-  it("renders progressive /home/docs?page= links, domain badges, search filter, and collapsible key groups", () => {
+  it("renders progressive links, domain badges, four lessons and the shortcuts action", () => {
     const html = renderToStaticMarkup(createElement(LearnSection));
     expect(html).toContain("Resources");
     for (const resource of LEARN_RESOURCES) {
@@ -68,11 +69,15 @@ describe("LearnSection", () => {
       "changelog/index.html",
     ]);
 
-    expect(html).toContain("<search");
-    expect(html).toContain('aria-label="Filter shortcuts or actions"');
-    expect(html).toContain("<details");
-    expect(html).toContain('class="fm-start-kbd"');
-    expect(html).toContain("MicroLab compute hub");
+    expect(html).toContain("Shortcuts");
+    expect(LESSONS).toHaveLength(4);
+    for (const lesson of LESSONS) {
+      expect(html).toContain(lesson.title);
+      expect(STUDY_TEMPLATES.some((study) => study.id === lesson.studyId)).toBe(true);
+      for (const step of lesson.steps) {
+        expect(step.choices).toContain(step.correct);
+      }
+    }
   });
 
   it("filters keyboard groups by action, keycap, or group title and tokenizes key clusters", () => {
@@ -106,6 +111,7 @@ describe("LearnSection", () => {
 
   it("intercepts unmodified left-clicks on doc cards while preserving modified new-tab clicks", async () => {
     const dom = installSimulationPreparationTestDom();
+    Object.assign(window, { location: new URL("http://localhost:3241/home/learn") });
     const host = dom.document.createElement("div");
     dom.document.body.appendChild(host);
     const root = createRoot(host as unknown as HTMLElement);
