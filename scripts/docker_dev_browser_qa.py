@@ -6637,6 +6637,9 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     )
     attempt = args.reconcile_attempt
     prestart = bool(getattr(args, "reconcile_prestart", False))
+    interrupted = bool(getattr(args, "reconcile_interrupted", False))
+    if interrupted and prestart:
+        raise BuildControlError("Interrupted QA must pin a launched browser")
     if prestart and (not isinstance(cache_project_id, str) or not cache_project_id):
         raise BuildControlError("Prestart reconciliation requires the resolver's cache project identity")
     if not re.fullmatch(r"[0-9a-f]{32}", attempt or ""):
@@ -6669,9 +6672,19 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
             or receipt.get("namespace_registry_sha256") != getattr(control, "namespace_registry_sha256", None)):
         raise BuildControlError("Prestart QA receipt schema/namespace differs")
     required = {"phase": "browser-qa", "attempt": attempt, "compose_project": control.project,
-                "control_volume": control.volume, "state": "starting" if prestart else "outcome-unknown-resources-retained"}
+                "control_volume": control.volume, "state": "starting" if prestart else ("running" if interrupted else "outcome-unknown-resources-retained")}
     if any(receipt.get(key) != value for key, value in required.items()):
         raise BuildControlError("QA reconciliation receipt identity/outcome differs")
+    def require_lost_capture():
+        # A terminated compose client can leave a running receipt even after the
+        # exact browser has stopped. Never consume a still-owned or captured run.
+        _assert_no_qa_controller(selected)
+        for name in ("runner-output.json", "result.json"):
+            if _control_bytes(control, root + "/" + name, optional=True) is not None:
+                raise BuildControlError("Interrupted QA already has captured output")
+
+    if interrupted:
+        require_lost_capture()
     inputs = receipt.get("inputs")
     if not isinstance(inputs, Mapping):
         raise BuildControlError("QA reconciliation inputs are missing")
@@ -7062,6 +7075,8 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     if (observed["Config"].get("Cmd") != service["command"]
             or observed["Config"].get("Entrypoint") != image["Config"].get("Entrypoint")):
         raise BuildControlError("QA reconciliation browser command differs")
+    if interrupted:
+        require_lost_capture()
     evidence = {"schema": "fullmag.browser-qa-reconciliation.v1", "state": "failed-confirmed",
         "attempt": attempt, "compose_project": control.project, "output_lost": True,
         "observed_exit_code": state["ExitCode"], "browser_container_id": observed["Id"],
@@ -7097,12 +7112,19 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         mirror_console(json.dumps({"state": "failed-confirmed", "attempt": attempt,
             "output_lost": True, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
         return
+    no_output = ""
+    if interrupted:
+        _assert_no_qa_controller(selected)
+        no_output = "".join(
+            "test ! -e '" + control.path(root + "/" + name) + "'; "
+            for name in ("runner-output.json", "result.json")
+        )
     # Publish under the original lease, with CAS on all retained inputs. Only
     # the authenticated original helper may remove its own active marker.
     payload = canonical(terminal) + b"\n"
     terminal_path = control.path(root + "/terminal.json")
     script = (
-        "set -eu; test \"$(cat /control/active)\" = '" + attempt + "'; "
+        "set -eu; " + no_output + "test \"$(cat /control/active)\" = '" + attempt + "'; "
         "test \"$(sha256sum '" + control.path(root + "/receipt.json") + "' | cut -d' ' -f1)\" = '" + args.expected_receipt_sha256 + "'; "
         "test \"$(sha256sum '" + control.path(root + "/compose.json") + "' | cut -d' ' -f1)\" = '" + args.expected_compose_sha256 + "'; "
         "if test -e '" + terminal_path + "'; then test \"$(sha256sum '" + terminal_path + "' | cut -d' ' -f1)\" = '" + hashlib.sha256(payload).hexdigest() + "'; exit 0; fi; umask 027; "
@@ -7200,6 +7222,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Inspect one registered saved-results item through its read-only playback resource",
     )
     parser.add_argument("--reconcile-attempt")
+    parser.add_argument("--reconcile-interrupted", action="store_true",
+                        help="Verify a stopped browser whose host controller exited before recording output")
     parser.add_argument("--reconcile-prestart", action="store_true", help="Close an orphaned starting attempt only after proving its browser was never launched")
     parser.add_argument("--expected-receipt-sha256")
     parser.add_argument("--expected-compose-sha256")
@@ -7210,6 +7234,8 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("FULLMAG_BROWSER_QA_IMAGE", DEFAULT_BROWSER_IMAGE),
     )
     args = parser.parse_args(argv)
+    if args.reconcile_interrupted and (not args.reconcile_attempt or args.reconcile_prestart):
+        raise BuildControlError("--reconcile-interrupted requires a launched --reconcile-attempt")
     if args.reconcile_prestart and not args.reconcile_attempt:
         raise BuildControlError("--reconcile-prestart requires --reconcile-attempt and exact evidence pins")
     if args.resume_fdm_grid_attempt is not None:

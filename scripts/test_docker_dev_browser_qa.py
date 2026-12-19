@@ -948,6 +948,39 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         self.assertEqual(case["calls"]["docker"], [])
         self.assertEqual(case["calls"]["cas"], [])
 
+    def test_interrupted_qa_requires_a_dead_controller_and_no_retained_output(self):
+        qa = self.qa
+        for reason in ("implicit", "owner", "runner-output.json", "result.json", "running", "lost"):
+            with self.subTest(reason=reason):
+                case = _browser_qa_reconciliation_fixture(qa, browser_running=reason == "running")
+                root = "browser-qa/attempts/" + case["attempt"] + "/"
+                files = case["control"].documents
+                receipt = json.loads(files[root + "receipt.json"])
+                receipt["state"] = "running"
+                raw = qa.canonical(receipt)
+                files[root + "receipt.json"] = raw
+                case["args"].expected_receipt_sha256 = hashlib.sha256(raw).hexdigest()
+                case["args"].reconcile_interrupted = reason != "implicit"
+                if reason.endswith(".json"):
+                    files[root + reason] = b"{}"
+                with _mock_browser_qa_reconciliation(qa, case), patch.object(
+                    qa, "_assert_no_qa_controller",
+                    side_effect=qa.BuildControlError("active controller") if reason == "owner" else None,
+                ) as absent:
+                    if reason == "lost":
+                        qa.reconcile_browser_qa(case["control"], case["selected"], case["identity"], case["args"])
+                        self.assertGreaterEqual(absent.call_count, 2)
+                        terminal = json.loads(case["calls"]["cas"][0][1])
+                        self.assertEqual(terminal["state"], "failed-confirmed")
+                        self.assertEqual(terminal["verification"], "NOT VERIFIED")
+                        self.assertIn("runner-output.json", case["control"].helper_scripts[0])
+                    else:
+                        with self.assertRaises(qa.BuildControlError):
+                            qa.reconcile_browser_qa(case["control"], case["selected"], case["identity"], case["args"])
+                        self.assertEqual(case["calls"]["docker"], [])
+                        self.assertEqual(case["calls"]["cas"], [])
+                        self.assertEqual(case["control"].writes, [])
+
     def test_reconcile_browser_qa_refuses_running_browser_without_persisting_or_removing(self):
         qa = self.qa
         case = _browser_qa_reconciliation_fixture(qa, browser_running=True)
