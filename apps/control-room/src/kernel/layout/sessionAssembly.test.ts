@@ -4,6 +4,7 @@ import {
   claimAssemblyCanvas,
   pieceProgress,
   startupFrame,
+  startupPrelude,
   startupProgress,
 } from "./sessionAssembly";
 
@@ -19,17 +20,33 @@ describe("session assembly", () => {
     expect(startupProgress(10, true)).toBe(100);
   });
 
+  it("keeps the wireframe turning without assembling any layers while scripts load", () => {
+    expect(startupPrelude(0)).toEqual({ seconds: 0, azimuth: 0 });
+    const first = startupPrelude(0.25);
+    expect(startupProgress(startupFrame(first.seconds), false)).toBeGreaterThan(0);
+    const slow = startupPrelude(8);
+    const later = startupPrelude(60);
+    expect(later.seconds).toBe(slow.seconds);
+    expect(later.azimuth).toBeGreaterThan(slow.azimuth);
+    const frame = startupFrame(later.seconds);
+    expect(assemblyPhase(frame)).toBe("Wireframe");
+    expect(pieceProgress(frame, 0, 0)).toBe(0);
+    expect(startupProgress(frame, false)).toBeLessThan(16);
+  });
+
   it("starts drawing geometry immediately and takes over the running sample without a rewind", () => {
     const canvas = {
       setAttribute: (name: string) => {
         expect(name).toBe("data-interactive");
       },
-      takeAssemblyClock: () => 2.75,
+      takeAssemblyClock: () => startupPrelude(9),
     } as unknown as HTMLCanvasElement;
     expect(assemblyPhase(startupFrame(0))).toBe("Wireframe");
-    const elapsed = claimAssemblyCanvas(canvas);
-    expect(elapsed).toBe(2.75);
-    expect(pieceProgress(startupFrame(elapsed), 1, 0)).toBe(1);
+    const initial = claimAssemblyCanvas(canvas);
+    if (!initial) throw new Error("Missing startup clock");
+    expect(initial).toEqual(startupPrelude(9));
+    const elapsed = initial.seconds;
+    expect(pieceProgress(startupFrame(elapsed + 2), 1, 0)).toBe(1);
     expect(startupFrame(elapsed + 0.1)).toBeGreaterThan(startupFrame(elapsed));
     expect(startupFrame(9) - startupFrame(8)).toBeCloseTo(1);
   });

@@ -23,7 +23,7 @@ export function AssemblyModel({
   readonly onAssembled?: () => void;
 }) {
   const startup = !!onAssembled;
-  const clock = useRef(0);
+  const clock = useRef({ seconds: 0, azimuth: 0 });
   const { motion } = useHomeAppearance();
   const canvas = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLSpanElement>(null);
@@ -47,14 +47,15 @@ export function AssemblyModel({
     const bar = startup ? (element.closest("dialog")?.querySelector("progress") ?? null) : null;
     let finished = false;
     const draw = createAssemblyRenderer(context);
-    clock.current = Math.max(clock.current, claimAssemblyCanvas(element));
+    const prelude = claimAssemblyCanvas(element);
+    if (prelude) clock.current = prelude;
     phase.current?.removeAttribute("data-assembly-phase");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     const forced = window.matchMedia("(forced-colors: active)");
     const root = document.documentElement;
     let previous = 0,
-      time = clock.current,
-      azimuth = 0,
+      time = clock.current.seconds,
+      azimuth = clock.current.azimuth,
       frame = 0,
       width = 0,
       height = 0;
@@ -69,7 +70,8 @@ export function AssemblyModel({
       if (moving && previous && now - previous < 32) return;
       if (moving && previous) time += Math.min(80, now - previous) / 1000;
       previous = now;
-      clock.current = time;
+      clock.current.seconds = time;
+      clock.current.azimuth = azimuth;
       const t = failed ? 3.9 : !canAnimate() ? 11 : startup ? startupFrame(time) : time;
       draw(
         t,

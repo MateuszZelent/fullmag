@@ -521,6 +521,15 @@ export function createAssemblyRenderer(ctx) {
 const startupIntro = 1.15;
 const startupEnd = 10;
 
+/** Draw the wireframe immediately, then keep orbiting until the player can
+ * present the assembly. Download time must never consume the layer sequence.
+ * @param {number} elapsed
+ */
+export function startupPrelude(elapsed) {
+  const seconds = Math.min(0.8, Math.max(0, elapsed));
+  return { seconds, azimuth: Math.max(0, elapsed - seconds) * 0.17 };
+}
+
 /** Start on the wireframe and settle into the normal orbit speed after assembly. */
 export function startupFrame(seconds) {
   const end = startupEnd;
@@ -550,7 +559,7 @@ export function paintStartupProgress(bar, value) {
 
 /**
  * Only the first server-painted canvas belongs to this player. Once React
- * claims it, the same object and elapsed time continue in the interactive player.
+ * claims it, the interactive player continues at the same frame and camera angle.
  * @param {string} appearanceKey
  */
 export function startBeforeHydration(appearanceKey) {
@@ -599,8 +608,9 @@ export function startBeforeHydration(appearanceKey) {
       }
       if (previous && moving) elapsed += Math.min(120, now - previous) / 1000;
       previous = now;
-      const t = moving ? startupFrame(elapsed) : 11;
-      draw(t, width, height, root.dataset.theme === "light", Math.max(0, t - 10) * 0.17, false);
+      const { seconds, azimuth } = startupPrelude(elapsed);
+      const t = startupFrame(seconds);
+      draw(t, width, height, root.dataset.theme === "light", azimuth, false);
       if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
       progress ??= canvas.closest("dialog")?.querySelector("progress");
       paintStartupProgress(progress, startupProgress(t, false));
@@ -629,7 +639,7 @@ export function startBeforeHydration(appearanceKey) {
       forced.removeEventListener("change", refresh);
       document.removeEventListener("visibilitychange", refresh);
       delete canvas.takeAssemblyClock;
-      return elapsed;
+      return startupPrelude(elapsed);
     }
     canvas.takeAssemblyClock = release;
     resize.observe(canvas);
