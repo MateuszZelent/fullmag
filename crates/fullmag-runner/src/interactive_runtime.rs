@@ -6557,6 +6557,7 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
         gpu_selection: None,
+        hysteresis_supervisor: None,
     })
 }
 
@@ -6699,6 +6700,7 @@ fn cuda_execution_provenance(
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
         gpu_selection: None,
+        hysteresis_supervisor: None,
     })
 }
 
@@ -6884,6 +6886,7 @@ fn fem_gpu_execution_provenance(
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
         gpu_selection: None,
+        hysteresis_supervisor: None,
     };
     crate::relaxation::apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());
     crate::relaxation::apply_fem_direct_minimizer_policy_provenance(

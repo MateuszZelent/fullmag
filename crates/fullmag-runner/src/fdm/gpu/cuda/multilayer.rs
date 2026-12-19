@@ -532,12 +532,18 @@ impl CudaMultilayerSessionKey {
     fn from_plan(
         cuda_device_index: Option<u32>,
         plan: &FdmMultilayerPlanIR,
+        supervisor_active: bool,
     ) -> Result<Self, RunError> {
         use std::io::Write;
         let mut normalized = plan.clone();
         normalized.external_field = None;
         normalized.relaxation = None;
         normalized.fixed_timestep = None;
+        if supervisor_active {
+            normalized.temperature = None;
+            normalized.thermal_seed_config = None;
+            normalized.integrator = IntegratorChoice::Heun;
+        }
         for layer in &mut normalized.layers {
             layer.initial_magnetization.clear();
             if layer.material.alpha_field.is_none() {
@@ -570,6 +576,13 @@ pub(crate) struct PersistentCudaMultilayerSession {
     key: Option<CudaMultilayerSessionKey>,
     resident_magnetization: Option<Vec<[f64; 3]>>,
     stats: PersistentCudaMultilayerSessionStats,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
+    supervisor_ring_allocated: bool,
+    supervisor_thermal_prepared: bool,
+    current_integrator: IntegratorChoice,
+    current_thermal_k: f64,
+    current_thermal_seed: u64,
 }
 
 impl PersistentCudaMultilayerSession {
@@ -579,13 +592,100 @@ impl PersistentCudaMultilayerSession {
             key: None,
             resident_magnetization: None,
             stats: PersistentCudaMultilayerSessionStats::default(),
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+            supervisor_ring_allocated: false,
+            supervisor_thermal_prepared: false,
+            current_integrator: IntegratorChoice::Heun,
+            current_thermal_k: 0.0,
+            current_thermal_seed: 0,
         }
+    }
+
+    pub(crate) fn configure_supervisor(
+        &mut self,
+        ring_slot_count: u32,
+        needs_thermal_prealloc: bool,
+    ) {
+        self.supervisor_ring_slot_count = ring_slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+    }
+
+    pub(crate) fn has_active_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub(crate) fn supervisor_save_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message:
+                "CUDA multilayer supervisor_save_slot called without active persistent backend"
+                    .to_string(),
+        })?;
+        backend.supervisor_save_slot(slot)
+    }
+
+    pub(crate) fn supervisor_restore_slot(&mut self, slot: u32) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message:
+                "CUDA multilayer supervisor_restore_slot called without active persistent backend"
+                    .to_string(),
+        })?;
+        backend.supervisor_restore_slot(slot)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_perturb(
+        &mut self,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message:
+                "CUDA multilayer supervisor_perturb called without active persistent backend"
+                    .to_string(),
+        })?;
+        backend.supervisor_perturb(angle_rad, mode_flags, seed)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_set_thermal(
+        &mut self,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message:
+                "CUDA multilayer supervisor_set_thermal called without active persistent backend"
+                    .to_string(),
+        })?;
+        backend.set_thermal(temperature_k, seed)?;
+        self.current_thermal_k = temperature_k;
+        self.current_thermal_seed = seed;
+        Ok(())
+    }
+
+    pub(crate) fn copy_resident_m(
+        &self,
+        plan: &FdmMultilayerPlanIR,
+    ) -> Result<Vec<[f64; 3]>, RunError> {
+        let backend = self.backend.as_ref().ok_or_else(|| RunError {
+            message: "CUDA multilayer copy_resident_m called without active persistent backend"
+                .to_string(),
+        })?;
+        copy_native_multilayer_m(backend, plan)
     }
 
     pub(crate) fn clear(&mut self) {
         self.backend = None;
         self.key = None;
         self.resident_magnetization = None;
+        self.supervisor_ring_allocated = false;
+        self.supervisor_thermal_prepared = false;
+        self.current_thermal_k = 0.0;
+        self.current_thermal_seed = 0;
     }
 
     #[cfg(test)]
@@ -594,15 +694,17 @@ impl PersistentCudaMultilayerSession {
     }
 
     fn is_eligible(
+        &self,
         plan: &FdmMultilayerPlanIR,
         outputs: &[OutputIR],
         artifact_writer: &Option<ArtifactPipelineSender>,
     ) -> bool {
+        let allow_thermal = self.supervisor_needs_thermal_prealloc;
         plan.mtj_circuit.is_none()
             && plan.tier2_spin_transport.is_none()
             && plan.frozen_spins.is_none()
-            && plan.temperature.unwrap_or(0.0) <= 0.0
-            && plan.thermal_seed_config.is_none()
+            && (allow_thermal
+                || (plan.temperature.unwrap_or(0.0) <= 0.0 && plan.thermal_seed_config.is_none()))
             && plan.elastodynamics.is_none()
             && outputs.is_empty()
             && artifact_writer.is_none()
@@ -613,37 +715,59 @@ impl PersistentCudaMultilayerSession {
         plan: &FdmMultilayerPlanIR,
         outputs: &[OutputIR],
         artifact_writer: &Option<ArtifactPipelineSender>,
+        use_device_state: bool,
     ) -> Result<(NativeFdmBackend, Option<CudaMultilayerSessionKey>, bool), RunError> {
         let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
         crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
-        if !Self::is_eligible(plan, outputs, artifact_writer) {
+        if !self.is_eligible(plan, outputs, artifact_writer) {
             self.clear();
             return Ok((NativeFdmBackend::create_multilayer_v2(plan)?, None, false));
         }
-        let key = CudaMultilayerSessionKey::from_plan(cuda_device_index, plan)?;
+        let supervisor_active =
+            self.supervisor_ring_slot_count > 0 || self.supervisor_needs_thermal_prealloc;
+        let key = CudaMultilayerSessionKey::from_plan(cuda_device_index, plan, supervisor_active)?;
         let existing_backend = if self.key.as_ref() == Some(&key) {
             self.backend.take()
         } else {
             self.clear();
             None
         };
+        let desired_temp_k = plan.temperature.unwrap_or(0.0);
+        let desired_thermal_seed = plan
+            .thermal_seed_config
+            .as_ref()
+            .and_then(|cfg| cfg.seed)
+            .unwrap_or(0);
         if let Some(mut backend) = existing_backend {
             let resident = self.resident_magnetization.take();
             self.key = None;
+            if self.current_integrator != plan.integrator {
+                backend.set_integrator(plan.integrator)?;
+                self.current_integrator = plan.integrator;
+            }
             backend.reconfigure_multilayer_hysteresis_stage(plan)?;
-            let matches_resident = resident.as_deref().is_some_and(|cached| {
-                let mut offset = 0usize;
-                for layer in &plan.layers {
-                    let len = layer.initial_magnetization.len();
-                    if cached.get(offset..offset + len)
-                        != Some(layer.initial_magnetization.as_slice())
-                    {
-                        return false;
+            if self.supervisor_thermal_prepared
+                && (desired_temp_k.to_bits() != self.current_thermal_k.to_bits()
+                    || (desired_temp_k > 0.0 && desired_thermal_seed != self.current_thermal_seed))
+            {
+                backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                self.current_thermal_k = desired_temp_k;
+                self.current_thermal_seed = desired_thermal_seed;
+            }
+            let matches_resident = use_device_state
+                || resident.as_deref().is_some_and(|cached| {
+                    let mut offset = 0usize;
+                    for layer in &plan.layers {
+                        let len = layer.initial_magnetization.len();
+                        if cached.get(offset..offset + len)
+                            != Some(layer.initial_magnetization.as_slice())
+                        {
+                            return false;
+                        }
+                        offset += len;
                     }
-                    offset += len;
-                }
-                offset == cached.len()
-            });
+                    offset == cached.len()
+                });
             let reused_without_upload = if matches_resident {
                 self.stats.magnetization_upload_skipped_count += 1;
                 true
@@ -673,7 +797,21 @@ impl PersistentCudaMultilayerSession {
             Ok((backend, Some(key), reused_without_upload))
         } else {
             self.clear();
-            let backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+            let mut backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+            if self.supervisor_ring_slot_count > 0 {
+                backend.supervisor_alloc_ring(self.supervisor_ring_slot_count)?;
+                self.supervisor_ring_allocated = true;
+            }
+            if self.supervisor_needs_thermal_prealloc {
+                backend.supervisor_prepare_thermal()?;
+                self.supervisor_thermal_prepared = true;
+                if desired_temp_k > 0.0 {
+                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                }
+            }
+            self.current_integrator = plan.integrator;
+            self.current_thermal_k = desired_temp_k;
+            self.current_thermal_seed = desired_thermal_seed;
             self.stats.create_count += 1;
             self.stats.magnetization_upload_count += 1;
             Ok((backend, Some(key), false))
@@ -685,13 +823,13 @@ impl PersistentCudaMultilayerSession {
         key: Option<CudaMultilayerSessionKey>,
         backend: NativeFdmBackend,
         status: RunStatus,
-        final_magnetization: &[[f64; 3]],
+        final_magnetization: Option<&[[f64; 3]]>,
     ) {
         if status == RunStatus::Completed {
             if let Some(key) = key {
                 self.backend = Some(backend);
                 self.key = Some(key);
-                self.resident_magnetization = Some(final_magnetization.to_vec());
+                self.resident_magnetization = final_magnetization.map(|m| m.to_vec());
                 return;
             }
         }
@@ -718,6 +856,27 @@ impl PersistentCudaMultilayerSession {
             live,
             artifact_writer,
             Some(self),
+            false,
+            false,
+        )
+    }
+
+    pub(crate) fn execute_cuda_fdm_multilayer_device_resident(
+        &mut self,
+        plan: &FdmMultilayerPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        use_device_state: bool,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_multilayer_with_session(
+            plan,
+            until_seconds,
+            outputs,
+            None,
+            None,
+            Some(self),
+            true,
+            use_device_state,
         )
     }
 }
@@ -745,9 +904,12 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
         live,
         artifact_writer,
         None,
+        false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_cuda_fdm_multilayer_with_session(
     plan: &FdmMultilayerPlanIR,
     until_seconds: f64,
@@ -755,6 +917,8 @@ fn execute_cuda_fdm_multilayer_with_session(
     live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
     mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     if live.is_some() {
         crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
@@ -773,6 +937,8 @@ fn execute_cuda_fdm_multilayer_with_session(
             live,
             artifact_writer,
             persistent_session,
+            skip_m_download,
+            use_device_state,
         );
     }
     if plan
@@ -813,6 +979,8 @@ fn execute_cuda_fdm_multilayer_with_session(
             live,
             artifact_writer,
             persistent_session,
+            skip_m_download,
+            use_device_state,
         );
     }
     if let Some(session) = persistent_session.as_deref_mut() {
@@ -2171,6 +2339,7 @@ fn record_native_prescribed_due_fields(plan: &FdmMultilayerPlanIR, contexts: &[L
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_native_device_resident_cuda_multilayer(
     plan: &FdmMultilayerPlanIR,
     until_seconds: f64,
@@ -2178,6 +2347,8 @@ fn execute_native_device_resident_cuda_multilayer(
     mut live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
     mut persistent_session: Option<&mut PersistentCudaMultilayerSession>,
+    skip_m_download: bool,
+    use_device_state: bool,
 ) -> Result<ExecutedRun, RunError> {
     validate_device_resident_cuda_multilayer_lane(plan)?;
     let (contexts, _) = build_contexts_and_states(
@@ -2186,7 +2357,7 @@ fn execute_native_device_resident_cuda_multilayer(
     )?;
     let (mut backend, persistent_key, reused_without_upload) =
         if let Some(session) = persistent_session.as_deref_mut() {
-            session.acquire_backend(plan, outputs, &artifact_writer)?
+            session.acquire_backend(plan, outputs, &artifact_writer, use_device_state)?
         } else {
             (NativeFdmBackend::create_multilayer_v2(plan)?, None, false)
         };
@@ -2562,9 +2733,13 @@ fn execute_native_device_resident_cuda_multilayer(
         final_stats.mtj_electrical = mtj_elec;
         final_stats.vortex_core = vortex_core;
     }
-    let final_magnetization = match final_observables.as_ref() {
-        Some(observables) => observables.magnetization.clone(),
-        None => copy_native_multilayer_m(&backend, plan)?,
+    let final_magnetization = if skip_m_download {
+        Vec::new()
+    } else {
+        match final_observables.as_ref() {
+            Some(observables) => observables.magnetization.clone(),
+            None => copy_native_multilayer_m(&backend, plan)?,
+        }
     };
     if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
         let magnetization_override = final_observables
@@ -2708,7 +2883,12 @@ fn execute_native_device_resident_cuda_multilayer(
     }
 
     if let Some(session) = persistent_session {
-        session.release_backend(persistent_key, backend, status, &final_magnetization);
+        session.release_backend(
+            persistent_key,
+            backend,
+            status,
+            (!skip_m_download).then_some(final_magnetization.as_slice()),
+        );
     }
 
     Ok(ExecutedRun {

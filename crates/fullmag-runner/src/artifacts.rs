@@ -13875,6 +13875,7 @@ mod tests {
             fem_mechanics_v21_telemetry: None,
             fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
+            hysteresis_supervisor: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14803,6 +14804,7 @@ mod tests {
             fem_mechanics_v21_telemetry: None,
             fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
+            hysteresis_supervisor: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -2616,6 +2616,8 @@ pub enum StudyIR {
         bias_field_mT: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dynamics: Option<DynamicsIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor: Option<crate::HysteresisSupervisorIR>,
         sampling: SamplingIR,
     },
     IvSweep {

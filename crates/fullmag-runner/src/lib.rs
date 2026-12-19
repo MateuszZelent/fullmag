@@ -214,6 +214,7 @@ pub use frequency_response::{
 };
 pub mod frames_index;
 pub mod hysteresis;
+pub mod hysteresis_supervisor;
 pub mod mtj_sweeps;
 pub mod interactive;
 mod interactive_runtime;

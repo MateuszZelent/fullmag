@@ -98,6 +98,9 @@ pub const FULLMAG_FEM_SOT_FORMULA_NONE: u32 = 0;
 pub const FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1: u32 = 1;
 pub const FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_FROZEN_SPINS_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_SUPERVISOR_MAX_RING_SLOTS: u32 = 5;
+pub const FULLMAG_FEM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE: u32 = 1 << 0;
+pub const FULLMAG_FEM_SUPERVISOR_PERTURB_LOW_K_PERIODIC: u32 = 1 << 1;
 pub const FULLMAG_FEM_GPU_EXECUTION_RECEIPT_ABI_V1: u32 = 1;
 pub const FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1: u32 = 1;
 pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT: u32 = 0;
@@ -4151,6 +4154,36 @@ extern "C" {
         handle: *mut fullmag_fem_backend,
         alpha: f64,
     ) -> i32;
+    pub fn fullmag_fem_backend_supervisor_alloc_ring_v1(
+        handle: *mut fullmag_fem_backend,
+        slot_count: u32,
+    ) -> i32;
+    pub fn fullmag_fem_backend_supervisor_save_slot_v1(
+        handle: *mut fullmag_fem_backend,
+        slot: u32,
+    ) -> i32;
+    pub fn fullmag_fem_backend_supervisor_restore_slot_v1(
+        handle: *mut fullmag_fem_backend,
+        slot: u32,
+    ) -> i32;
+    pub fn fullmag_fem_backend_supervisor_perturb_v1(
+        handle: *mut fullmag_fem_backend,
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> i32;
+    pub fn fullmag_fem_backend_supervisor_prepare_thermal_v1(
+        handle: *mut fullmag_fem_backend,
+    ) -> i32;
+    pub fn fullmag_fem_backend_set_thermal_v1(
+        handle: *mut fullmag_fem_backend,
+        temperature_k: f64,
+        thermal_seed: u64,
+    ) -> i32;
+    pub fn fullmag_fem_backend_set_integrator_v1(
+        handle: *mut fullmag_fem_backend,
+        integrator: fullmag_fem_integrator,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_gpu_bb_preconditioner(
         handle: *mut fullmag_fem_backend,
         policy: u32,
@@ -5078,6 +5111,30 @@ mod tests {
             f64,
             f64,
         ) -> i32 = fullmag_fem_backend_restore_accepted_state_v1;
+    }
+
+    #[test]
+    fn hysteresis_supervisor_abi_v1_signatures_match_c() {
+        assert_eq!(FULLMAG_FEM_SUPERVISOR_MAX_RING_SLOTS, 5);
+        assert_eq!(FULLMAG_FEM_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE, 1);
+        assert_eq!(FULLMAG_FEM_SUPERVISOR_PERTURB_LOW_K_PERIODIC, 2);
+
+        let _alloc: unsafe extern "C" fn(*mut fullmag_fem_backend, u32) -> i32 =
+            fullmag_fem_backend_supervisor_alloc_ring_v1;
+        let _save: unsafe extern "C" fn(*mut fullmag_fem_backend, u32) -> i32 =
+            fullmag_fem_backend_supervisor_save_slot_v1;
+        let _restore: unsafe extern "C" fn(*mut fullmag_fem_backend, u32) -> i32 =
+            fullmag_fem_backend_supervisor_restore_slot_v1;
+        let _perturb: unsafe extern "C" fn(*mut fullmag_fem_backend, f64, u32, u64) -> i32 =
+            fullmag_fem_backend_supervisor_perturb_v1;
+        let _prepare_thermal: unsafe extern "C" fn(*mut fullmag_fem_backend) -> i32 =
+            fullmag_fem_backend_supervisor_prepare_thermal_v1;
+        let _set_thermal: unsafe extern "C" fn(*mut fullmag_fem_backend, f64, u64) -> i32 =
+            fullmag_fem_backend_set_thermal_v1;
+        let _set_integrator: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            fullmag_fem_integrator,
+        ) -> i32 = fullmag_fem_backend_set_integrator_v1;
     }
 
     #[test]

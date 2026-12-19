@@ -27,6 +27,7 @@
 #include "gpu/cuda/state/magnetization_state.hpp"
 #include "gpu/cuda/state/residency_state.hpp"
 #include "gpu/cuda/state/runtime_coefficients_state.hpp"
+#include "gpu/cuda/state/supervisor_state.hpp"
 #include "gpu/cuda/transfer/packed_field_download_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
 
@@ -93,6 +94,7 @@ struct FemGpuState {
     FemGpuMeshRegionDeviceState mesh_regions{};
     FemGpuReductionWorkspaceDeviceState reductions{};
     FemGpuRelaxationDeviceState relaxation{};
+    FemGpuSupervisorDeviceState supervisor{};
     uint64_t demag_predictor_invalidation_epoch = 0;
     mutable FemGpuSlonczewskiThicknessCache slonczewski_thickness_cache{};
     mutable FemGpuRegionalDriveCacheState regional_drive_cache{};

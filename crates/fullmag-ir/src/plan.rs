@@ -34,6 +34,26 @@ pub struct ExecutionPlanIR {
     pub provenance: ProvenancePlanIR,
 }
 
+impl ExecutionPlanIR {
+    pub fn hysteresis_supervisor(&self) -> Option<&crate::PlannedHysteresisSupervisorIR> {
+        self.provenance.hysteresis_supervisor.as_ref()
+    }
+
+    pub fn supervisor_ring_buffer_slot_count(&self) -> u32 {
+        self.provenance
+            .hysteresis_supervisor
+            .as_ref()
+            .map_or(0, |plan| plan.ring_buffer_slot_count)
+    }
+
+    pub fn supervisor_needs_thermal_prealloc(&self) -> bool {
+        self.provenance
+            .hysteresis_supervisor
+            .as_ref()
+            .is_some_and(|plan| plan.needs_thermal_prealloc)
+    }
+}
+
 pub const ANTENNA_FIELD_SOLVE_PLAN_SCHEMA_VERSION: &str = "antenna_field_solve_plan.v1";
 
 /// FEM conductor-only payload owned by an antenna field precomputation stage.
@@ -3298,6 +3318,8 @@ pub struct ProvenancePlanIR {
     pub physics_graph: Option<PhysicsGraphRuntimeProvenanceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_selection: Option<GpuSelectionProvenanceIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteresis_supervisor: Option<crate::PlannedHysteresisSupervisorIR>,
 }
 
 #[cfg(test)]

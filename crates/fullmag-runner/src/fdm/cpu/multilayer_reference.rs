@@ -494,6 +494,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         resolved_linear_solver: None,
         fdm_cpu_native_hpc: None,
         gpu_selection: None,
+        hysteresis_supervisor: None,
     };
     provenance.random_seed = resolved_thermal_seed;
     if direct_multilayer_bb {

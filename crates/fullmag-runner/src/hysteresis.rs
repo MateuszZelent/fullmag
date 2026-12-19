@@ -609,8 +609,30 @@ fn run_planned_hysteresis_with_live_preview_and_session(
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     backend_session: &mut HysteresisBackendSession,
 ) -> Result<RunResult, RunError> {
-        crate::validate_execution_plan_mechanics_support(plan)?;
-        let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "hysteresis_numeric_callbacks");
+    crate::validate_execution_plan_mechanics_support(plan)?;
+    if let Some(planned_supervisor) = plan
+        .hysteresis_supervisor()
+        .filter(|sup| sup.active)
+        .cloned()
+    {
+        return run_planned_hysteresis_supervised_inner(
+            problem,
+            plan,
+            fem_mesh_identity,
+            until_seconds,
+            output_dir,
+            field_every_n,
+            display_selection,
+            interrupt_requested,
+            initial_snapshot,
+            stage_id,
+            on_step,
+            backend_session,
+            planned_supervisor,
+            None,
+        );
+    }
+    let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "hysteresis_numeric_callbacks");
         let result = (|| {
     let (
         field_min_mT,
@@ -1664,6 +1686,3940 @@ fn run_planned_hysteresis_with_live_preview_and_session(
         result
 }
 
+// ---------------------------------------------------------------------------
+// Online Supervised Hysteresis Execution Engine
+// ---------------------------------------------------------------------------
+
+struct SupervisedCandidateOutcome {
+    status: RunStatus,
+    trace: Vec<HysteresisSettleTraceEntry>,
+    steps: Vec<StepStats>,
+    final_stats: StepStats,
+    m_avg: [f64; 3],
+    per_layer_m_avg: Option<BTreeMap<String, [f64; 3]>>,
+    mtj_electrical: Option<fullmag_quantities::step_data::MtjElectricalObservablesRow>,
+    vortex_core: Option<fullmag_quantities::step_data::VortexCoreObservablesRow>,
+    provenance: crate::types::ExecutionProvenance,
+    non_converged: bool,
+    converged_step_1: bool,
+    stop_stage_requested: bool,
+    used_device_resident: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SupervisedAcceptedMeta {
+    snapshot: crate::hysteresis_supervisor::PointEnergySnapshot,
+    point_id: usize,
+}
+
+fn saddle_probe_needs_torque_escalation(
+    outcome: &SupervisedCandidateOutcome,
+    torque_tol_apm: Option<f64>,
+) -> bool {
+    outcome.non_converged
+        || torque_tol_apm.is_some_and(|tol| {
+            tol.is_finite()
+                && tol > 0.0
+                && outcome.final_stats.max_torque_Apm.is_finite()
+                && outcome.final_stats.max_torque_Apm > tol
+        })
+}
+
+fn primary_pipeline_torque_tolerance_apm(pipeline: Option<&SettlePipelineIR>) -> Option<f64> {
+    let steps = materialize_settle_steps(pipeline);
+    steps.first().and_then(|planned| match &planned.step {
+        SettleStepIR::Relax {
+            torque_tolerance, ..
+        } => Some(*torque_tolerance),
+        SettleStepIR::Minimize {
+            torque_tolerance, ..
+        } => Some(*torque_tolerance),
+        SettleStepIR::DynamicsSettle { .. } => None,
+    })
+}
+
+fn cfl_safe_overdamped_escalation_dt_s(backend_plan: &BackendPlanIR, base_dt_s: f64) -> f64 {
+    let BackendPlanIR::Fdm(fdm) = backend_plan else {
+        return base_dt_s;
+    };
+    if fdm.interfacial_dmi.is_some()
+        || fdm.bulk_dmi.is_some()
+        || fdm.rotated_interfacial_dmi.is_some()
+        || fdm.material.a_field.is_some()
+        || fdm.material.ms_field.is_some()
+    {
+        return base_dt_s;
+    }
+    let ms = fdm.material.saturation_magnetisation;
+    let gamma = fdm.gyromagnetic_ratio;
+    if !ms.is_finite() || ms <= 0.0 || !gamma.is_finite() || gamma <= 0.0 {
+        return base_dt_s;
+    }
+    let mu0 = crate::MU0;
+    let h_ex_max = if fdm.enable_exchange && fdm.material.exchange_stiffness > 0.0 {
+        let mut inv_dx2_sum = 0.0_f64;
+        for axis in 0..3 {
+            if fdm.grid.cells[axis] > 1 {
+                let d = fdm.cell_size[axis];
+                if d.is_finite() && d > 0.0 {
+                    inv_dx2_sum += 4.0 / (d * d);
+                }
+            }
+        }
+        (2.0 * fdm.material.exchange_stiffness / (mu0 * ms)) * inv_dx2_sum
+    } else {
+        0.0
+    };
+    let ku1_max = fdm
+        .material
+        .ku1_field
+        .as_ref()
+        .map(|f| f.iter().copied().map(f64::abs).fold(0.0_f64, f64::max))
+        .unwrap_or_else(|| fdm.material.uniaxial_anisotropy_ku1.map(f64::abs).unwrap_or(0.0));
+    let h_ani_max = (2.0 * ku1_max / (mu0 * ms))
+        + fdm
+            .material
+            .cubic_anisotropy_kc1
+            .map(|k| 4.0 * k.abs() / (mu0 * ms))
+            .unwrap_or(0.0);
+    // Conservative field bound: exchange + Ms (demag) + anisotropy + 250 mT external headroom.
+    let h_max = h_ex_max + ms + h_ani_max + 2.0e5;
+    // Pure-damping max rate for alpha = 0.5: gamma * alpha / (1 + alpha^2) = 0.4 * gamma.
+    let lambda_max = 0.4 * gamma * h_max;
+    if !lambda_max.is_finite() || lambda_max <= 0.0 {
+        return base_dt_s;
+    }
+    // Explicit Heun stability limit is 2 / lambda_max; use a conservative 15% margin (0.30 / lambda_max),
+    // capped at 1.0 ps so overdamped escalation stays fast without sacrificing numerical stability.
+    let dt_safe = (0.30 / lambda_max).min(1.0e-12);
+    if dt_safe > base_dt_s {
+        dt_safe
+    } else {
+        base_dt_s
+    }
+}
+
+fn primary_pipeline_base_limits(
+    backend_plan: &BackendPlanIR,
+    pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+) -> (Option<f64>, u64, f64, Option<f64>) {
+    let steps = materialize_settle_steps(pipeline);
+    if let Some(first) = steps.first() {
+        let torque_tol = match &first.step {
+            SettleStepIR::Relax {
+                torque_tolerance, ..
+            }
+            | SettleStepIR::Minimize {
+                torque_tolerance, ..
+            } => Some(*torque_tolerance),
+            SettleStepIR::DynamicsSettle { .. } => None,
+        };
+        let max_steps = settle_step_max_steps(&first.step) as u64;
+        let resolved_dt = resolved_settle_timestep(backend_plan, &first.step, None);
+        let dt = if settle_step_timestep_s(&first.step).is_none() {
+            cfl_safe_overdamped_escalation_dt_s(backend_plan, resolved_dt)
+        } else {
+            resolved_dt
+        };
+        let max_time = settle_step_max_physical_time_s(&first.step)
+            .or_else(|| settle_step_max_pseudotime_s(&first.step))
+            .or_else(|| (until_seconds.is_finite() && until_seconds > 0.0).then_some(until_seconds));
+        (torque_tol, max_steps.max(1_000), dt, max_time)
+    } else {
+        let dt = match backend_plan {
+            BackendPlanIR::Fdm(fdm) => fdm.fixed_timestep.unwrap_or(HYSTERESIS_SETTLE_STEP_DT_SECONDS),
+            BackendPlanIR::FdmMultilayer(ml) => {
+                ml.fixed_timestep.unwrap_or(HYSTERESIS_SETTLE_STEP_DT_SECONDS)
+            }
+            BackendPlanIR::Fem(fem) => fem.fixed_timestep.unwrap_or(HYSTERESIS_SETTLE_STEP_DT_SECONDS),
+            _ => HYSTERESIS_SETTLE_STEP_DT_SECONDS,
+        };
+        let dt = cfl_safe_overdamped_escalation_dt_s(backend_plan, dt);
+        (
+            Some(1.0),
+            10_000,
+            dt,
+            (until_seconds.is_finite() && until_seconds > 0.0).then_some(until_seconds),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_supervised_branch_specs(
+    sweep_plan: &[PlannedHysteresisFieldPoint],
+    field_min_mT: Option<f64>,
+    field_max_mT: Option<f64>,
+    field_step_mT: Option<f64>,
+    field_values_mT: Option<&[f64]>,
+    field_schedule: Option<&FieldScheduleIR>,
+    schedule_refinements: Option<&[FieldWindowIR]>,
+    minor_loops: Option<&[fullmag_ir::MinorLoopIR]>,
+    branch_mode: &str,
+    adaptive: &fullmag_ir::AdaptiveFieldStepIR,
+) -> Vec<crate::hysteresis_supervisor::AdaptiveBranchSpec> {
+    use crate::hysteresis_supervisor::AdaptiveBranchSpec;
+
+    let windows = schedule_refinements.unwrap_or(&[]);
+    let fixed_mode = field_values_mT.is_some() || (!adaptive.enable_shrink && !adaptive.enable_grow);
+
+    if fixed_mode {
+        // Partition `sweep_plan` into contiguous segments by `(branch_index, segment_id)`.
+        let mut specs = Vec::new();
+        let mut idx = 0usize;
+        while idx < sweep_plan.len() {
+            let head = &sweep_plan[idx];
+            let mut end = idx + 1;
+            while end < sweep_plan.len()
+                && sweep_plan[end].branch_index == head.branch_index
+                && sweep_plan[end].segment_id == head.segment_id
+            {
+                end += 1;
+            }
+            let slice = &sweep_plan[idx..end];
+            let fields: Vec<f64> = slice.iter().map(|p| p.field_value_mT).collect();
+            let start_mT = fields.first().copied().unwrap_or(0.0);
+            let end_mT = fields.last().copied().unwrap_or(start_mT);
+            let direction = if end_mT >= start_mT { 1.0 } else { -1.0 };
+            let nominal_step = fields
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .find(|d| *d > 1.0e-9)
+                .or(field_step_mT.map(f64::abs))
+                .unwrap_or(5.0);
+            let (min_step, max_step) = AdaptiveBranchSpec::resolve_step_bounds(adaptive, nominal_step);
+            specs.push(AdaptiveBranchSpec {
+                start_mT,
+                end_mT,
+                direction,
+                nominal_step_mT: nominal_step,
+                min_step_mT: min_step,
+                max_step_mT: max_step,
+                protocol_role: head.protocol_role,
+                branch_id: head.branch_id,
+                branch_ids_start: head.branch_ids.clone(),
+                branch_index: head.branch_index,
+                segment_id: head.segment_id.clone(),
+                loop_id: head.loop_id.clone(),
+                skip_duplicate_start: false,
+                pinned_fields_mT: vec![end_mT],
+                dense_windows: Vec::new(),
+                fixed_fields_mT: Some(fields),
+                nominal_point_count: slice.len(),
+            });
+            idx = end;
+        }
+        return specs;
+    }
+
+    let make_leg = |start_mT: f64,
+                    end_mT: f64,
+                    nominal_step_mT: f64,
+                    protocol_role: &'static str,
+                    branch_id: &'static str,
+                    branch_ids_start: Option<Vec<String>>,
+                    branch_index: u32,
+                    segment_id: String,
+                    loop_id: String,
+                    skip_duplicate_start: bool| {
+        let direction = if end_mT >= start_mT { 1.0 } else { -1.0 };
+        let step_abs = nominal_step_mT.abs().max(1.0e-4);
+        let (min_step_mT, max_step_mT) =
+            AdaptiveBranchSpec::resolve_step_bounds(adaptive, step_abs);
+        let pinned_fields_mT = AdaptiveBranchSpec::collect_pinned_fields(
+            start_mT,
+            end_mT,
+            direction,
+            &adaptive.preserve_exact_fields_mT,
+            windows,
+            minor_loops,
+        );
+        let nominal_pts = apply_dense_field_windows(
+            materialize_field_segment(start_mT, end_mT, step_abs * direction),
+            windows,
+        )
+        .len();
+        let nominal_point_count = if skip_duplicate_start {
+            nominal_pts.saturating_sub(1)
+        } else {
+            nominal_pts
+        };
+        AdaptiveBranchSpec {
+            start_mT,
+            end_mT,
+            direction,
+            nominal_step_mT: step_abs,
+            min_step_mT,
+            max_step_mT,
+            protocol_role,
+            branch_id,
+            branch_ids_start,
+            branch_index,
+            segment_id,
+            loop_id,
+            skip_duplicate_start,
+            pinned_fields_mT,
+            dense_windows: windows.to_vec(),
+            fixed_fields_mT: None,
+            nominal_point_count,
+        }
+    };
+
+    if let Some(schedule) = field_schedule {
+        let mut specs = Vec::new();
+        let mut prev_end: Option<f64> = None;
+        for (seg_idx, segment) in schedule.segments.iter().enumerate() {
+            let dir = if segment.stop >= segment.start { 1 } else { -1 };
+            let role = branch_role_for_direction(dir);
+            let bid = branch_id_for_direction(dir);
+            let skip_dup = match segment.endpoint_policy.as_str() {
+                "skip_start" => true,
+                "include_both" => false,
+                _ => prev_end.is_some_and(|p| same_field_value(p, segment.start)),
+            };
+            let seg_id = if segment.segment_id.trim().is_empty() {
+                format!("{role}_{seg_idx}")
+            } else {
+                segment.segment_id.clone()
+            };
+            specs.push(make_leg(
+                segment.start,
+                segment.stop,
+                segment.step,
+                role,
+                bid,
+                None,
+                seg_idx as u32,
+                seg_id,
+                "major_loop_0".to_string(),
+                skip_dup,
+            ));
+            prev_end = Some(segment.stop);
+        }
+        return specs;
+    }
+
+    let min = field_min_mT.unwrap_or(-100.0);
+    let max = field_max_mT.unwrap_or(100.0);
+    let step = field_step_mT.unwrap_or(5.0).abs().max(1.0e-4);
+
+    match branch_mode {
+        "virgin_curve" => vec![make_leg(
+            0.0,
+            max,
+            step,
+            "virgin",
+            "virgin",
+            None,
+            0,
+            "virgin_0".to_string(),
+            "virgin".to_string(),
+            false,
+        )],
+        "virgin_then_major_loop" => vec![
+            make_leg(
+                0.0,
+                max,
+                step,
+                "virgin",
+                "virgin",
+                None,
+                0,
+                "virgin_0".to_string(),
+                "virgin".to_string(),
+                false,
+            ),
+            make_leg(
+                max,
+                min,
+                step,
+                "major_descending",
+                "descending",
+                Some(vec!["descending".to_string(), "virgin".to_string()]),
+                1,
+                "major_descending_0".to_string(),
+                "major_loop_0".to_string(),
+                true,
+            ),
+            make_leg(
+                min,
+                max,
+                step,
+                "major_ascending",
+                "ascending",
+                Some(vec!["ascending".to_string(), "descending".to_string()]),
+                2,
+                "major_ascending_0".to_string(),
+                "major_loop_0".to_string(),
+                true,
+            ),
+        ],
+        "major_loop" | "major_with_minor_loops" => vec![
+            make_leg(
+                max,
+                min,
+                step,
+                "major_descending",
+                "descending",
+                None,
+                0,
+                "major_descending_0".to_string(),
+                "major_loop_0".to_string(),
+                false,
+            ),
+            make_leg(
+                min,
+                max,
+                step,
+                "major_ascending",
+                "ascending",
+                Some(vec!["ascending".to_string(), "descending".to_string()]),
+                1,
+                "major_ascending_0".to_string(),
+                "major_loop_0".to_string(),
+                true,
+            ),
+        ],
+        _ => {
+            let dir = if max >= min { 1 } else { -1 };
+            let role = branch_role_for_direction(dir);
+            let bid = branch_id_for_direction(dir);
+            vec![make_leg(
+                min,
+                max,
+                step,
+                role,
+                bid,
+                None,
+                0,
+                format!("{role}_0"),
+                "major_loop_0".to_string(),
+                false,
+            )]
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_supervised_point_settle(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    cpu_m: &mut Vec<[f64; 3]>,
+    device_state_synced: &mut bool,
+    H_ext: [f64; 3],
+    progress: &HysteresisProgressContext,
+    pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    averaging: &HysteresisAveragingContext,
+    intercept_stop_stage: bool,
+    thermal_zero_override: Option<(f64, u64)>,
+) -> Result<SupervisedCandidateOutcome, RunError> {
+    let steps = materialize_settle_steps(pipeline);
+    let mut accumulated_steps = Vec::new();
+    let mut final_status = RunStatus::Completed;
+    let mut final_provenance = crate::types::ExecutionProvenance::default();
+    let mut trace = Vec::new();
+    let mut previous_non_converged = false;
+    let mut pending_fallback_reason: Option<String> = None;
+    let mut stop_stage_requested = false;
+    let mut used_device_resident = false;
+
+    let pipeline_common_alpha: Option<f64> = {
+        let mut common_bits: Option<u64> = None;
+        let mut mismatch = false;
+        for planned_step in &steps {
+            let alpha_opt = match &planned_step.step {
+                SettleStepIR::Relax { alpha, .. } => Some(*alpha),
+                SettleStepIR::DynamicsSettle { damping, .. } => Some(*damping),
+                SettleStepIR::Minimize { .. } => None,
+            };
+            if let Some(alpha) = alpha_opt.filter(|v| v.is_finite() && *v > 0.0) {
+                let bits = alpha.to_bits();
+                if let Some(prev) = common_bits {
+                    if prev != bits {
+                        mismatch = true;
+                        break;
+                    }
+                } else {
+                    common_bits = Some(bits);
+                }
+            }
+        }
+        if mismatch {
+            None
+        } else {
+            common_bits.map(f64::from_bits)
+        }
+    };
+
+    for (settle_idx, planned_step) in steps.into_iter().enumerate() {
+        if planned_step.run_condition == PlannedSettleStepCondition::OnPreviousNonConverged
+            && !previous_non_converged
+        {
+            continue;
+        }
+        let step = planned_step.step;
+        if !settle_step_applies_to_context(&step, progress) {
+            trace.push(settle_trace_entry(
+                progress.point_idx,
+                Some(progress.point_role),
+                progress.field_m_t,
+                settle_idx,
+                &step,
+                "skipped".to_string(),
+                Some(format!("applies_to_not_matching_{}", progress.point_role)),
+                0,
+                Some(resolved_settle_timestep(backend_plan, &step, None)),
+                None,
+                None,
+            ));
+            continue;
+        }
+        let fallback_reason = planned_step.fallback_reason.clone().or_else(|| {
+            if previous_non_converged {
+                pending_fallback_reason.take()
+            } else {
+                None
+            }
+        });
+        let control = settle_step_relaxation_control(&step)?;
+        let mut retry_attempt = 0u32;
+        let mut retry_timestep_override = None;
+        let mut last_fallback_reason = fallback_reason;
+
+        let executed_run = loop {
+            let step_until_seconds =
+                settle_step_until_seconds(&step, until_seconds, retry_timestep_override);
+            let resolved_timestep =
+                resolved_settle_timestep(backend_plan, &step, retry_timestep_override);
+            let timestep_override =
+                retry_timestep_override.or_else(|| settle_step_timestep_s(&step));
+            let step_alpha_override = match &step {
+                SettleStepIR::Relax { alpha, .. } => {
+                    Some(*alpha).filter(|v| v.is_finite() && *v > 0.0)
+                }
+                SettleStepIR::DynamicsSettle { damping, .. } => {
+                    Some(*damping).filter(|v| v.is_finite() && *v > 0.0)
+                }
+                SettleStepIR::Minimize { .. } => pipeline_common_alpha,
+            };
+            let solve_start = std::time::Instant::now();
+            let options = SupervisorStepOptions {
+                device_resident_no_download: true,
+                use_device_state: *device_state_synced
+                    && backend_session.has_active_persistent_device_backend(backend_plan),
+                thermal_override: thermal_zero_override,
+                integrator_override: None,
+                disable_relaxation_for_heun_dynamics: false,
+            };
+            let exec_res = execute_settle_step_at_field_with_options(
+                backend_plan,
+                fem_mesh_generation_id,
+                problem,
+                cpu_m,
+                H_ext,
+                control.clone(),
+                step_until_seconds,
+                timestep_override,
+                step_alpha_override,
+                u64::MAX,
+                display_selection,
+                interrupt_requested,
+                false,
+                Some((progress.point_idx, progress.field_m_t, settle_idx, &step)),
+                on_step,
+                performance,
+                backend_session,
+                terminal_vortex,
+                options,
+            );
+            let mut executed_run = match exec_res {
+                Ok(run) => run,
+                Err(err) => {
+                    let is_minimizer_line_search_failure =
+                        matches!(step, SettleStepIR::Minimize { .. })
+                            && (err.message.contains("Armijo line search")
+                                || err.message.contains("line search")
+                                || err.message.contains("direct-minimizer"));
+                    let policy = settle_step_on_non_convergence(&step);
+                    let recoverable = is_minimizer_line_search_failure
+                        && (policy == "run_next_algorithm"
+                            || policy == "continue_with_warning"
+                            || intercept_stop_stage);
+                    if !recoverable {
+                        return Err(err);
+                    }
+                    let solve_wall_time_ns = solve_start.elapsed().as_nanos() as u64;
+                    let mut entry = settle_trace_entry(
+                        progress.point_idx,
+                        Some(progress.point_role),
+                        progress.field_m_t,
+                        settle_idx,
+                        &step,
+                        "non_converged".to_string(),
+                        Some(err.message),
+                        retry_attempt,
+                        Some(resolved_timestep),
+                        None,
+                        accumulated_steps.last(),
+                    );
+                    entry.solve_wall_time_ns = Some(solve_wall_time_ns);
+                    trace.push(entry);
+                    break ExecutedRun {
+                        result: RunResult {
+                            status: RunStatus::Completed,
+                            steps: Vec::new(),
+                            final_magnetization: Vec::new(),
+                            completion: Some(StageCompletionIR {
+                                status: "non_converged".to_string(),
+                                converged: false,
+                                reason: Some(StageStopReason::BackendError),
+                                metric: None,
+                                metric_name: None,
+                                metric_value: None,
+                                threshold: None,
+                            }),
+                        },
+                        initial_magnetization: Vec::new(),
+                        field_snapshots: Vec::new(),
+                        field_snapshot_count: 0,
+                        auxiliary_artifacts: Vec::new(),
+                        provenance: crate::types::ExecutionProvenance::default(),
+                    };
+                }
+            };
+            let solve_wall_time_ns = solve_start.elapsed().as_nanos() as u64;
+            // Under supervised execution, direct-minimizer NumericalStagnation
+            // at zero-gradient stationary states (exact equilibrium or symmetric
+            // saddle with max_torque <= torque_tolerance) must not abort the
+            // sweep on RunStatus::Failed: treat already-stationary states as
+            // converged (so Detectors 4 and 5 operate cleanly) and genuine
+            // high-torque stagnation as recoverable non_converged (so Detector 2
+            // escalates in-place to overdamped LLG).
+            if let SettleStepIR::Minimize {
+                torque_tolerance, ..
+            } = &step
+            {
+                let is_stagnation = executed_run
+                    .result
+                    .completion
+                    .as_ref()
+                    .is_some_and(|c| {
+                        c.metric == Some(fullmag_ir::StageMetricKind::NumericalStagnation)
+                    });
+                if executed_run.result.status == RunStatus::Failed && is_stagnation {
+                    let terminal_torque = executed_run
+                        .result
+                        .steps
+                        .last()
+                        .map(|s| s.max_torque_Apm);
+                    executed_run.result.status = RunStatus::Completed;
+                    if let Some(torque) = terminal_torque
+                        .filter(|t| t.is_finite() && *t <= *torque_tolerance)
+                    {
+                        executed_run.result.completion = Some(StageCompletionIR {
+                            status: "completed".to_string(),
+                            converged: true,
+                            reason: Some(StageStopReason::Torque),
+                            metric: Some(fullmag_ir::StageMetricKind::MaxTorqueApm),
+                            metric_name: Some("max_torque_Apm".to_string()),
+                            metric_value: Some(torque),
+                            threshold: Some(*torque_tolerance),
+                        });
+                    } else {
+                        executed_run.result.completion = Some(StageCompletionIR {
+                            status: "non_converged".to_string(),
+                            converged: false,
+                            reason: Some(StageStopReason::BackendError),
+                            metric: Some(fullmag_ir::StageMetricKind::NumericalStagnation),
+                            metric_name: Some("numerical_stagnation".to_string()),
+                            metric_value: Some(1.0),
+                            threshold: Some(0.0),
+                        });
+                    }
+                }
+            }
+            if executed_run
+                .result
+                .steps
+                .iter()
+                .any(|stats| stats.step > 0 || stats.rhs_evals > 0)
+            {
+                let context = crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
+                    problem,
+                    backend_plan,
+                )?;
+                if relaxation_algorithm_is_direct_minimizer(control.algorithm) {
+                    context.observe_energy_evaluation(&mut executed_run.provenance);
+                } else {
+                    context.observe_workflow(&mut executed_run.provenance);
+                }
+            }
+            merge_hysteresis_execution_provenance(&mut final_provenance, &executed_run.provenance);
+            let settle_st = settle_status_for_step(&step, &executed_run.result);
+            let mut entry = settle_trace_entry(
+                progress.point_idx,
+                Some(progress.point_role),
+                progress.field_m_t,
+                settle_idx,
+                &step,
+                settle_st.to_string(),
+                last_fallback_reason.clone(),
+                retry_attempt,
+                Some(resolved_timestep),
+                executed_run.result.completion.as_ref(),
+                executed_run.result.steps.last(),
+            );
+            entry.solve_wall_time_ns = Some(solve_wall_time_ns);
+            trace.push(entry);
+
+            if !executed_run.result.final_magnetization.is_empty() {
+                *cpu_m = executed_run.result.final_magnetization.clone();
+                *device_state_synced =
+                    backend_session.has_active_persistent_device_backend(backend_plan);
+                used_device_resident = false;
+            } else {
+                *device_state_synced =
+                    backend_session.has_active_persistent_device_backend(backend_plan);
+                used_device_resident = *device_state_synced;
+            }
+
+            if settle_st != "non_converged"
+                || settle_step_on_non_convergence(&step) != "retry_with_smaller_dt"
+                || retry_attempt >= settle_step_retry_max_attempts(&step)
+            {
+                break executed_run;
+            }
+            retry_attempt += 1;
+            retry_timestep_override =
+                Some(resolved_timestep * settle_step_retry_timestep_scale(&step)?);
+            last_fallback_reason = Some("retry_with_smaller_dt".to_string());
+        };
+
+        accumulated_steps.extend(executed_run.result.steps.clone());
+        final_status = executed_run.result.status;
+        if final_status != RunStatus::Completed {
+            break;
+        }
+        let settle_st = settle_status_for_step(&step, &executed_run.result);
+        previous_non_converged = settle_st == "non_converged";
+        if previous_non_converged {
+            match settle_step_on_non_convergence(&step) {
+                "continue_with_warning" | "retry_with_smaller_dt" => break,
+                "run_next_algorithm" => {
+                    pending_fallback_reason = Some("previous_step_non_converged".to_string());
+                }
+                "stop_stage" => {
+                    if intercept_stop_stage {
+                        stop_stage_requested = true;
+                        break;
+                    }
+                    return Err(RunError {
+                        message: format!(
+                            "Hysteresis settle step {} did not converge and requested stop_stage",
+                            settle_idx
+                        ),
+                    });
+                }
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "Unsupported hysteresis on_non_convergence policy '{}'",
+                            other
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let final_stats = accumulated_steps.last().cloned().unwrap_or_default();
+    let m_avg = if used_device_resident {
+        [final_stats.mx, final_stats.my, final_stats.mz]
+    } else {
+        average_hysteresis_magnetization(cpu_m, averaging)
+    };
+    let per_layer_m_avg = if used_device_resident {
+        None
+    } else {
+        compute_per_layer_m_avg(backend_plan, cpu_m, averaging.weights.as_deref())
+    };
+    let non_converged = previous_non_converged
+        || trace.last().is_some_and(|e| e.status == "non_converged");
+    let converged_step_1 = !non_converged
+        && trace
+            .iter()
+            .filter(|e| e.status != "skipped")
+            .all(|e| {
+                e.status != "non_converged"
+                    && e.retry_attempt == 0
+                    && e.fallback_reason.is_none()
+            });
+    let vortex_core = final_stats.vortex_core.clone();
+
+    Ok(SupervisedCandidateOutcome {
+        status: final_status,
+        trace,
+        steps: accumulated_steps,
+        final_stats,
+        m_avg,
+        per_layer_m_avg,
+        mtj_electrical: None,
+        vortex_core,
+        provenance: final_provenance,
+        non_converged,
+        converged_step_1,
+        stop_stage_requested,
+        used_device_resident,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_supervised_escalation_step(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    cpu_m: &mut Vec<[f64; 3]>,
+    device_state_synced: &mut bool,
+    H_ext: [f64; 3],
+    progress: &HysteresisProgressContext,
+    level: crate::hysteresis_supervisor::EscalationLevel,
+    base_torque_tol: Option<f64>,
+    base_max_steps: u64,
+    base_dt_s: f64,
+    base_max_time_s: Option<f64>,
+    until_seconds: f64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    averaging: &HysteresisAveragingContext,
+    thermal_zero_override: Option<(f64, u64)>,
+) -> Result<SupervisedCandidateOutcome, RunError> {
+    let (control, alpha, dt, step_ir) = level
+        .build_override(base_torque_tol, base_max_steps, base_dt_s, base_max_time_s)
+        .ok_or_else(|| RunError {
+            message: "Invalid supervisor escalation level".to_string(),
+        })?;
+    let _ = until_seconds;
+    let step_until = settle_step_until_seconds(&step_ir, 0.0, Some(dt));
+    let solve_start = std::time::Instant::now();
+    let options = SupervisorStepOptions {
+        device_resident_no_download: true,
+        use_device_state: *device_state_synced
+            && backend_session.has_active_persistent_device_backend(backend_plan),
+        thermal_override: thermal_zero_override,
+        integrator_override: None,
+        disable_relaxation_for_heun_dynamics: false,
+    };
+    let mut executed = execute_settle_step_at_field_with_options(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        cpu_m,
+        H_ext,
+        control,
+        step_until,
+        Some(dt),
+        Some(alpha),
+        u64::MAX,
+        display_selection,
+        interrupt_requested,
+        false,
+        Some((progress.point_idx, progress.field_m_t, 99, &step_ir)),
+        on_step,
+        performance,
+        backend_session,
+        terminal_vortex,
+        options,
+    )?;
+    let solve_wall_time_ns = solve_start.elapsed().as_nanos() as u64;
+    if executed
+        .result
+        .steps
+        .iter()
+        .any(|stats| stats.step > 0 || stats.rhs_evals > 0)
+    {
+        let context = crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
+            problem,
+            backend_plan,
+        )?;
+        context.observe_workflow(&mut executed.provenance);
+    }
+    let settle_st = settle_status_for_step(&step_ir, &executed.result);
+    let mut entry = settle_trace_entry(
+        progress.point_idx,
+        Some(progress.point_role),
+        progress.field_m_t,
+        0,
+        &step_ir,
+        settle_st.to_string(),
+        Some(format!("supervisor_escalation:{}", level.label())),
+        0,
+        Some(dt),
+        executed.result.completion.as_ref(),
+        executed.result.steps.last(),
+    );
+    entry.solve_wall_time_ns = Some(solve_wall_time_ns);
+    let used_device_resident = if !executed.result.final_magnetization.is_empty() {
+        *cpu_m = executed.result.final_magnetization.clone();
+        *device_state_synced = backend_session.has_active_persistent_device_backend(backend_plan);
+        false
+    } else {
+        *device_state_synced = backend_session.has_active_persistent_device_backend(backend_plan);
+        *device_state_synced
+    };
+    let final_stats = executed.result.steps.last().cloned().unwrap_or_default();
+    let m_avg = if used_device_resident {
+        [final_stats.mx, final_stats.my, final_stats.mz]
+    } else {
+        average_hysteresis_magnetization(cpu_m, averaging)
+    };
+    let per_layer_m_avg = if used_device_resident {
+        None
+    } else {
+        compute_per_layer_m_avg(backend_plan, cpu_m, averaging.weights.as_deref())
+    };
+    let vortex_core = final_stats.vortex_core.clone();
+    Ok(SupervisedCandidateOutcome {
+        status: executed.result.status,
+        trace: vec![entry],
+        steps: executed.result.steps,
+        final_stats,
+        m_avg,
+        per_layer_m_avg,
+        mtj_electrical: None,
+        vortex_core,
+        provenance: executed.provenance,
+        non_converged: settle_st == "non_converged",
+        converged_step_1: false,
+        stop_stage_requested: false,
+        used_device_resident,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_supervised_thermal_kick_and_quench(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    cpu_m: &mut Vec<[f64; 3]>,
+    device_state_synced: &mut bool,
+    H_ext: [f64; 3],
+    progress: &HysteresisProgressContext,
+    kick: &fullmag_ir::ThermalKickPolicyIR,
+    kick_seed: u64,
+    pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    averaging: &HysteresisAveragingContext,
+    allow_quench_escalation: bool,
+) -> Result<SupervisedCandidateOutcome, RunError> {
+    // 1. Run short fixed-step Heun thermal kick at T = kick.temperature_K in-place (0 rebuilds!).
+    let dummy_control = RelaxationControlIR {
+        algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+        stop: RelaxStopIR {
+            torque_tolerance_apm: None,
+            energy_tolerance_j: None,
+            max_steps: None,
+            max_relaxation_time_s: Some(kick.duration_s),
+        },
+    };
+    let kick_options = SupervisorStepOptions {
+        device_resident_no_download: true,
+        use_device_state: *device_state_synced
+            && backend_session.has_active_persistent_device_backend(backend_plan),
+        thermal_override: Some((kick.temperature_K, kick_seed)),
+        integrator_override: Some(fullmag_ir::IntegratorChoice::Heun),
+        disable_relaxation_for_heun_dynamics: true,
+    };
+    let kick_run = execute_settle_step_at_field_with_options(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        cpu_m,
+        H_ext,
+        dummy_control,
+        kick.duration_s,
+        Some(kick.timestep_s),
+        None,
+        u64::MAX,
+        display_selection,
+        interrupt_requested,
+        false,
+        None,
+        on_step,
+        performance,
+        backend_session,
+        None,
+        kick_options,
+    )?;
+    if !kick_run.result.final_magnetization.is_empty() {
+        *cpu_m = kick_run.result.final_magnetization;
+    }
+    *device_state_synced = backend_session.has_active_persistent_device_backend(backend_plan);
+
+    // 2. Immediately disable thermal noise in-place (T = 0, seed = 0).
+    backend_session.supervisor_set_thermal(backend_plan, 0.0, 0)?;
+
+    // 3. Deterministic T=0 quench back to local equilibrium.
+    let mut quench = execute_supervised_point_settle(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        cpu_m,
+        device_state_synced,
+        H_ext,
+        progress,
+        pipeline,
+        until_seconds,
+        display_selection,
+        interrupt_requested,
+        on_step,
+        performance,
+        backend_session,
+        terminal_vortex,
+        averaging,
+        allow_quench_escalation,
+        Some((0.0, 0)),
+    )?;
+    merge_hysteresis_execution_provenance(&mut quench.provenance, &kick_run.provenance);
+    if allow_quench_escalation {
+        let (base_tol, base_max_steps, base_dt, base_max_time) =
+            primary_pipeline_base_limits(backend_plan, pipeline, until_seconds);
+        for level in [
+            crate::hysteresis_supervisor::EscalationLevel::LlgAlpha05,
+            crate::hysteresis_supervisor::EscalationLevel::LlgAlpha01HalfDt,
+        ] {
+            if !saddle_probe_needs_torque_escalation(&quench, base_tol) {
+                break;
+            }
+            let esc = execute_supervised_escalation_step(
+                backend_plan,
+                fem_mesh_generation_id,
+                problem,
+                cpu_m,
+                device_state_synced,
+                H_ext,
+                progress,
+                level,
+                base_tol,
+                base_max_steps,
+                base_dt,
+                base_max_time,
+                until_seconds,
+                display_selection,
+                interrupt_requested,
+                on_step,
+                performance,
+                backend_session,
+                terminal_vortex,
+                averaging,
+                Some((0.0, 0)),
+            )?;
+            merge_hysteresis_execution_provenance(&mut quench.provenance, &esc.provenance);
+            quench.trace.extend(esc.trace);
+            quench.steps.extend(esc.steps);
+            quench.final_stats = esc.final_stats;
+            quench.m_avg = esc.m_avg;
+            quench.per_layer_m_avg = esc.per_layer_m_avg;
+            quench.vortex_core = esc.vortex_core;
+            quench.non_converged = esc.non_converged;
+            quench.used_device_resident = esc.used_device_resident;
+            quench.status = combine_run_status(quench.status, esc.status);
+        }
+    }
+    Ok(quench)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_supervised_isothermal_dwell(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    cpu_m: &mut Vec<[f64; 3]>,
+    device_state_synced: &mut bool,
+    H_ext: [f64; 3],
+    progress: &HysteresisProgressContext,
+    iso: &fullmag_ir::IsothermalPolicyIR,
+    branch_index: u32,
+    attempt_counter: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    averaging: &HysteresisAveragingContext,
+) -> Result<SupervisedCandidateOutcome, RunError> {
+    use crate::hysteresis_supervisor::derive_supervisor_seed;
+
+    let dummy_control = RelaxationControlIR {
+        algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+        stop: RelaxStopIR {
+            torque_tolerance_apm: None,
+            energy_tolerance_j: None,
+            max_steps: None,
+            max_relaxation_time_s: Some(iso.dwell_time_s),
+        },
+    };
+    let mut all_steps = Vec::new();
+    let mut provenance = crate::types::ExecutionProvenance::default();
+    let mut status = RunStatus::Completed;
+    let mut used_device_resident = false;
+    let solve_start = std::time::Instant::now();
+
+    let t_therm = (iso.dwell_time_s - iso.average_window_s).max(0.0);
+    if t_therm > 0.5 * iso.timestep_s {
+        let therm_seed = derive_supervisor_seed(
+            iso.seed,
+            branch_index,
+            attempt_counter.saturating_mul(32),
+            progress.field_m_t,
+        );
+        let opts = SupervisorStepOptions {
+            device_resident_no_download: true,
+            use_device_state: *device_state_synced
+                && backend_session.has_active_persistent_device_backend(backend_plan),
+            thermal_override: Some((iso.temperature_K, therm_seed)),
+            integrator_override: Some(fullmag_ir::IntegratorChoice::Heun),
+            disable_relaxation_for_heun_dynamics: true,
+        };
+        let run = execute_settle_step_at_field_with_options(
+            backend_plan,
+            fem_mesh_generation_id,
+            problem,
+            cpu_m,
+            H_ext,
+            dummy_control.clone(),
+            t_therm,
+            Some(iso.timestep_s),
+            None,
+            u64::MAX,
+            display_selection,
+            interrupt_requested,
+            false,
+            None,
+            on_step,
+            performance,
+            backend_session,
+            None,
+            opts,
+        )?;
+        status = combine_run_status(status, run.result.status);
+        merge_hysteresis_execution_provenance(&mut provenance, &run.provenance);
+        if !run.result.final_magnetization.is_empty() {
+            *cpu_m = run.result.final_magnetization;
+        }
+        *device_state_synced = backend_session.has_active_persistent_device_backend(backend_plan);
+        all_steps.extend(run.result.steps);
+        if status != RunStatus::Completed {
+            let last_stats = all_steps.last().cloned().unwrap_or_default();
+            let m_avg = [last_stats.mx, last_stats.my, last_stats.mz];
+            return Ok(SupervisedCandidateOutcome {
+                status,
+                trace: Vec::new(),
+                steps: all_steps,
+                final_stats: last_stats,
+                m_avg,
+                per_layer_m_avg: None,
+                mtj_electrical: None,
+                vortex_core: None,
+                provenance,
+                non_converged: false,
+                converged_step_1: false,
+                stop_stage_requested: false,
+                used_device_resident: *device_state_synced,
+            });
+        }
+    }
+
+    let total_avg_steps = (iso.average_window_s / iso.timestep_s).round().max(1.0) as usize;
+    let n_chunks = total_avg_steps.clamp(1, 10);
+    let chunk_duration = iso.average_window_s / (n_chunks as f64);
+    let mut m_sum = [0.0_f64; 3];
+    let mut e_ex_sum = 0.0_f64;
+    let mut e_demag_sum = 0.0_f64;
+    let mut e_ani_sum = 0.0_f64;
+    let mut e_dmi_sum = 0.0_f64;
+    let mut e_ext_sum = 0.0_f64;
+    let mut e_tot_sum = 0.0_f64;
+    let mut sample_count = 0usize;
+    let mut last_stats = StepStats::default();
+
+    for chunk_idx in 0..n_chunks {
+        let chunk_seed = derive_supervisor_seed(
+            iso.seed,
+            branch_index,
+            attempt_counter
+                .saturating_mul(32)
+                .saturating_add(1 + chunk_idx as u64),
+            progress.field_m_t,
+        );
+        let is_last = chunk_idx + 1 == n_chunks;
+        let opts = SupervisorStepOptions {
+            device_resident_no_download: true,
+            use_device_state: *device_state_synced
+                && backend_session.has_active_persistent_device_backend(backend_plan),
+            thermal_override: Some((iso.temperature_K, chunk_seed)),
+            integrator_override: Some(fullmag_ir::IntegratorChoice::Heun),
+            disable_relaxation_for_heun_dynamics: true,
+        };
+        let run = execute_settle_step_at_field_with_options(
+            backend_plan,
+            fem_mesh_generation_id,
+            problem,
+            cpu_m,
+            H_ext,
+            dummy_control.clone(),
+            chunk_duration,
+            Some(iso.timestep_s),
+            None,
+            u64::MAX,
+            display_selection,
+            interrupt_requested,
+            false,
+            None,
+            on_step,
+            performance,
+            backend_session,
+            if is_last { terminal_vortex } else { None },
+            opts,
+        )?;
+        status = combine_run_status(status, run.result.status);
+        merge_hysteresis_execution_provenance(&mut provenance, &run.provenance);
+        used_device_resident = if !run.result.final_magnetization.is_empty() {
+            *cpu_m = run.result.final_magnetization;
+            *device_state_synced =
+                backend_session.has_active_persistent_device_backend(backend_plan);
+            false
+        } else {
+            *device_state_synced =
+                backend_session.has_active_persistent_device_backend(backend_plan);
+            *device_state_synced
+        };
+        if let Some(st) = run.result.steps.last() {
+            let chunk_m = if used_device_resident {
+                [st.mx, st.my, st.mz]
+            } else {
+                average_hysteresis_magnetization(cpu_m, averaging)
+            };
+            m_sum[0] += chunk_m[0];
+            m_sum[1] += chunk_m[1];
+            m_sum[2] += chunk_m[2];
+            e_ex_sum += st.e_ex;
+            e_demag_sum += st.e_demag;
+            e_ani_sum += st.e_ani;
+            e_dmi_sum += st.e_dmi;
+            e_ext_sum += st.e_ext;
+            e_tot_sum += st.e_total;
+            sample_count += 1;
+            last_stats = st.clone();
+        }
+        all_steps.extend(run.result.steps);
+        if status != RunStatus::Completed {
+            break;
+        }
+    }
+
+    if sample_count > 0 {
+        let inv = 1.0 / (sample_count as f64);
+        last_stats.mx = m_sum[0] * inv;
+        last_stats.my = m_sum[1] * inv;
+        last_stats.mz = m_sum[2] * inv;
+        last_stats.e_ex = e_ex_sum * inv;
+        last_stats.e_demag = e_demag_sum * inv;
+        last_stats.e_ani = e_ani_sum * inv;
+        last_stats.e_dmi = e_dmi_sum * inv;
+        last_stats.e_ext = e_ext_sum * inv;
+        last_stats.e_total = e_tot_sum * inv;
+    }
+    let m_avg = [last_stats.mx, last_stats.my, last_stats.mz];
+    let per_layer_m_avg = if used_device_resident {
+        None
+    } else {
+        compute_per_layer_m_avg(backend_plan, cpu_m, averaging.weights.as_deref())
+    };
+    let trace_entry = HysteresisSettleTraceEntry {
+        point_id: progress.point_idx,
+        protocol_role: Some(progress.point_role.to_string()),
+        field_value_mT: progress.field_m_t,
+        step_index: 0,
+        solver_steps: Some(all_steps.len() as u64),
+        solve_wall_time_ns: Some(solve_start.elapsed().as_nanos() as u64),
+        algorithm_id: "heun_isothermal_dwell".to_string(),
+        method: "heun_isothermal_dwell".to_string(),
+        status: if status == RunStatus::Completed {
+            "converged".to_string()
+        } else {
+            run_status_debug(status)
+        },
+        stop_reason: Some("max_physical_time".to_string()),
+        metric_name: None,
+        metric_value: None,
+        threshold: None,
+        fallback_reason: None,
+        retry_attempt: 0,
+        resolved_timestep_s: Some(iso.timestep_s),
+        resolved_parameters: Some(serde_json::json!({
+            "temperature_K": iso.temperature_K,
+            "dwell_time_s": iso.dwell_time_s,
+            "average_window_s": iso.average_window_s,
+            "samples": sample_count,
+        })),
+        torque: Some(last_stats.max_torque_Apm),
+        energy: Some(last_stats.e_total),
+    };
+    let vortex_core = last_stats.vortex_core.clone();
+    Ok(SupervisedCandidateOutcome {
+        status,
+        trace: vec![trace_entry],
+        steps: all_steps,
+        final_stats: last_stats,
+        m_avg,
+        per_layer_m_avg,
+        mtj_electrical: None,
+        vortex_core,
+        provenance,
+        non_converged: false,
+        converged_step_1: true,
+        stop_stage_requested: false,
+        used_device_resident,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supervised_branch(
+    spec: crate::hysteresis_supervisor::AdaptiveBranchSpec,
+    planned_sup: &fullmag_ir::PlannedHysteresisSupervisorIR,
+    recorder: &mut crate::hysteresis_supervisor::HysteresisSupervisorRecorder,
+    plan: &ExecutionPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    output_dir: &Path,
+    u_H: [f64; 3],
+    u_meas: [f64; 3],
+    resolved_bias: ResolvedHysteresisBias,
+    averaging: &HysteresisAveragingContext,
+    total_moment_am2: f64,
+    orientation: Option<&FieldOrientationIR>,
+    measurement_axis: &MeasurementAxisIR,
+    initial_protocol: &str,
+    saturation: Option<&fullmag_ir::SaturationProbeIR>,
+    preparation_field_mT: Option<f64>,
+    saturation_result: Option<&HysteresisSaturationResult>,
+    auto_field_resolution: Option<&HysteresisAutoFieldResolution>,
+    storage: Option<&fullmag_ir::HysteresisStorageIR>,
+    settle_pipeline: Option<&SettlePipelineIR>,
+    effective_adaptive_refinement: Option<&AdaptiveRefinementIR>,
+    until_seconds: f64,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    stage_id: Option<&str>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    hysteresis_vortex_params: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    mtj_runtime: &mut Option<HysteresisMtjRuntime>,
+    mtj_r_p_ref_ohm: &mut f64,
+    dc_bias_current: f64,
+    resolved_circuit_id: Option<&str>,
+    per_layer_magnetization_flag: bool,
+    needs_branch_parent_states: bool,
+    variant_index: Option<u32>,
+    minor_loop_index: Option<u32>,
+    write_progress_artifacts: bool,
+    current_m: &mut Vec<[f64; 3]>,
+    device_state_synced: &mut bool,
+    hysteresis_points: &mut Vec<HysteresisPoint>,
+    settle_trace: &mut Vec<HysteresisSettleTraceEntry>,
+    steps_stats: &mut Vec<StepStats>,
+    global_step_count: &mut u64,
+    major_point_states: &mut Option<Vec<HysteresisMajorPointState>>,
+    final_status: &mut RunStatus,
+    final_execution_provenance: &mut crate::types::ExecutionProvenance,
+    last_accepted_snapshot: &mut Option<crate::hysteresis_supervisor::PointEnergySnapshot>,
+    unescaped_lock_in_hit_budget: &mut bool,
+) -> Result<(), RunError> {
+    use crate::hysteresis_supervisor::{
+        build_event_metrics, build_tool_advisory_payload, check_energy_monotonicity_violation,
+        check_overshoot_jump, derive_supervisor_seed, is_anti_aligned_saddle_locked,
+        is_clean_flat_step, is_clean_recovery_step, is_variational_escape_accepted,
+        probe_cadence_satisfied, saddle_detector_enabled, variational_accept_drop_j,
+        vector_diff_norm, AdaptiveBranchCursor, EscalationLevel, HysteresisSupervisorEventMetrics,
+        PointEnergySnapshot, SupervisorRingHistory, HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC,
+        HYSTERESIS_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE,
+    };
+    use fullmag_ir::ToolPolicyIR;
+
+    let already_at_start = !hysteresis_points.is_empty()
+        && spec.skip_duplicate_start
+        && hysteresis_points
+            .last()
+            .is_some_and(|p| same_field_value(p.field_value_mT, spec.start_mT));
+
+    // Promote shared reversal vertex annotations on the last point when skipping duplicate start.
+    if already_at_start {
+        if let Some(last_pt) = hysteresis_points.last_mut() {
+            let mut ids = last_pt
+                .branch_ids
+                .clone()
+                .unwrap_or_else(|| {
+                    last_pt
+                        .branch_id
+                        .clone()
+                        .map(|b| vec![b])
+                        .unwrap_or_default()
+                });
+            if !ids.iter().any(|existing| existing == spec.branch_id) {
+                ids.push(spec.branch_id.to_string());
+                ids.sort();
+            }
+            last_pt.branch_ids = Some(ids);
+            // Shared vertex between virgin leg and major descending belongs primarily to major_loop_0.
+            if last_pt.protocol_role.as_deref() == Some("virgin")
+                && spec.protocol_role == "major_descending"
+            {
+                last_pt.protocol_role = Some(spec.protocol_role.to_string());
+                last_pt.branch_id = Some(spec.branch_id.to_string());
+                last_pt.branch_index = Some(spec.branch_index);
+                last_pt.segment_id = Some(spec.segment_id.clone());
+                last_pt.loop_id = Some(spec.loop_id.clone());
+            }
+        }
+    }
+
+    let mut cursor = AdaptiveBranchCursor::new(spec, already_at_start);
+    let mut history: SupervisorRingHistory<SupervisedAcceptedMeta> =
+        SupervisorRingHistory::new(planned_sup.adaptive_step.rollback_depth);
+
+    // Seed slot 0 with the shared start vertex state so 1-point rollback works on step 1 of this branch.
+    if already_at_start {
+        if let Some(prev_snap) = *last_accepted_snapshot {
+            let save_slot = history.next_save_slot();
+            backend_session.supervisor_save_slot(&plan.backend_plan, save_slot, current_m)?;
+            let last_id = hysteresis_points.last().map(|p| p.point_id).unwrap_or(0);
+            history.push_saved(
+                save_slot,
+                SupervisedAcceptedMeta {
+                    snapshot: prev_snap,
+                    point_id: last_id,
+                },
+            );
+        }
+    }
+
+    let (base_torque_tol, base_max_steps, base_dt_s, base_max_time_s) =
+        primary_pipeline_base_limits(&plan.backend_plan, settle_pipeline, until_seconds);
+    let primary_torque_tol = primary_pipeline_torque_tolerance_apm(settle_pipeline);
+    let thermal_zero_override = planned_sup.needs_thermal_prealloc.then_some((0.0, 0));
+
+    let mut branch_rollbacks: u32 = 0;
+    let mut branch_probes: u32 = 0;
+    let mut branch_accepted_points: u32 = 0;
+    let mut budget_rollback_logged = false;
+    let mut budget_probe_logged = false;
+    let mut flat_streak: u32 = 0;
+    let mut recovery_streak: u32 = 0;
+    let mut locked_streak: u32 = 0;
+    let mut consecutive_rollbacks_at_locus: u32 = 0;
+    let mut attempt_counter: u64 = 0;
+
+    'field_loop: while let Some(field_mT) = cursor.peek_next_field_mT() {
+        if interrupt_requested
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            *final_status = RunStatus::Cancelled;
+            break;
+        }
+        if branch_accepted_points >= planned_sup.budget.max_points_per_branch {
+            recorder.summary.budget_caps_hit += 1;
+            recorder.emit(
+                Some(cursor.spec().branch_id),
+                variant_index,
+                minor_loop_index,
+                field_mT,
+                Some(cursor.current_step_mT()),
+                Some(cursor.current_step_mT()),
+                "budget",
+                "budget_cap",
+                "budget_exhausted",
+                HysteresisSupervisorEventMetrics::default(),
+                format!(
+                    "Reached max_points_per_branch={} on branch '{}'; terminating branch cleanly",
+                    planned_sup.budget.max_points_per_branch,
+                    cursor.spec().branch_id
+                ),
+                None,
+            );
+            break;
+        }
+
+        attempt_counter += 1;
+        let point_idx = hysteresis_points.len();
+        let H_Apm = field_mT_to_h_apm(field_mT);
+        let H_ext = hysteresis_applied_field(H_Apm, u_H, resolved_bias.bias_h_apm);
+        let progress_ctx = HysteresisProgressContext {
+            point_idx: Some(point_idx),
+            field_m_t: field_mT,
+            point_role: cursor.spec().protocol_role,
+            branch_id: Some(cursor.spec().branch_id.to_string()),
+        };
+
+        let mtj_session_active = mtj_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.settle_on_session);
+
+        // Execute candidate solve.
+        let mut cand = if let Some(iso) = planned_sup.isothermal.as_ref() {
+            execute_supervised_isothermal_dwell(
+                &plan.backend_plan,
+                fem_mesh_generation_id,
+                problem,
+                current_m,
+                device_state_synced,
+                H_ext,
+                &progress_ctx,
+                iso,
+                cursor.spec().branch_index,
+                attempt_counter,
+                display_selection,
+                interrupt_requested,
+                on_step,
+                performance,
+                backend_session,
+                hysteresis_vortex_params,
+                averaging,
+            )?
+        } else if mtj_session_active {
+            let runtime = mtj_runtime.as_mut().expect("checked mtj session active");
+            let settled = runtime.settle_point(
+                problem,
+                &plan.backend_plan,
+                H_ext,
+                &progress_ctx,
+                until_seconds,
+                interrupt_requested,
+                on_step,
+                performance,
+            )?;
+            *mtj_r_p_ref_ohm = settled.r_p_ref_ohm;
+            let m_avg = [
+                settled.final_stats.mx,
+                settled.final_stats.my,
+                settled.final_stats.mz,
+            ];
+            let elec = settled.final_stats.mtj_electrical.clone();
+            let vc = settled.final_stats.vortex_core.clone();
+            let non_conv = settled.trace.iter().any(|e| e.status == "non_converged");
+            SupervisedCandidateOutcome {
+                status: settled.status,
+                trace: settled.trace,
+                steps: settled.steps,
+                final_stats: settled.final_stats,
+                m_avg,
+                per_layer_m_avg: Some(settled.per_layer_m_avg),
+                mtj_electrical: elec,
+                vortex_core: vc,
+                provenance: settled.provenance,
+                non_converged: non_conv,
+                converged_step_1: !non_conv,
+                stop_stage_requested: false,
+                used_device_resident: false,
+            }
+        } else {
+            execute_supervised_point_settle(
+                &plan.backend_plan,
+                fem_mesh_generation_id,
+                problem,
+                current_m,
+                device_state_synced,
+                H_ext,
+                &progress_ctx,
+                settle_pipeline,
+                until_seconds,
+                display_selection,
+                interrupt_requested,
+                on_step,
+                performance,
+                backend_session,
+                hysteresis_vortex_params,
+                averaging,
+                planned_sup.solver_escalation == ToolPolicyIR::Auto,
+                thermal_zero_override,
+            )?
+        };
+
+        merge_hysteresis_execution_provenance(final_execution_provenance, &cand.provenance);
+        if cand.status != RunStatus::Completed {
+            *final_status = cand.status;
+            break;
+        }
+
+        let mut cand_m_parallel = hysteresis_project_m_parallel(cand.m_avg, u_meas);
+        let mut cand_snapshot = PointEnergySnapshot::from_step_stats(
+            field_mT,
+            H_ext,
+            cand.m_avg,
+            cand_m_parallel,
+            &cand.final_stats,
+        );
+        let mut had_intervention = false;
+        let mut escalation_level = EscalationLevel::Authored;
+        let prev_entry = history.latest().map(|(s, m)| (s, m.clone()));
+
+        // Helper closure-style rollback for 1-point restore (including MTJ upload when active).
+        let restore_prev_state =
+            |slot: u32,
+             backend_session: &mut HysteresisBackendSession,
+             current_m: &mut Vec<[f64; 3]>,
+             mtj_runtime: &mut Option<HysteresisMtjRuntime>|
+             -> Result<(), RunError> {
+                if let Some(runtime) = mtj_runtime.as_mut().filter(|rt| rt.settle_on_session) {
+                    if let Some(ring) = backend_session.cpu_ring.as_ref() {
+                        ring.restore_slot(slot, current_m)?;
+                    }
+                    runtime.session.upload_flat_magnetization(current_m)?;
+                    Ok(())
+                } else {
+                    backend_session.supervisor_restore_slot(&plan.backend_plan, slot, current_m)
+                }
+            };
+
+        // -------------------------------------------------------------------
+        // DETECTOR 1: Energy Monotonicity Guard (T=0 conservative only)
+        // -------------------------------------------------------------------
+        if planned_sup.energy_lyapunov_enabled && planned_sup.isothermal.is_none() && !mtj_session_active {
+            if let Some((prev_slot, ref prev_meta)) = prev_entry {
+                while let Some((e_prev_at_cand, excess_j)) = check_energy_monotonicity_violation(
+                    &prev_meta.snapshot,
+                    &cand_snapshot,
+                    total_moment_am2,
+                ) {
+                    had_intervention = true;
+                    let mut ev_metrics = build_event_metrics(
+                        &cand_snapshot,
+                        Some(&prev_meta.snapshot),
+                        total_moment_am2,
+                    );
+                    ev_metrics.e_base_j = Some(e_prev_at_cand);
+                    ev_metrics.delta_e_tot_j = Some(excess_j);
+
+                    if planned_sup.solver_escalation == ToolPolicyIR::Auto {
+                        if let Some(next_level) = escalation_level.next() {
+                            escalation_level = next_level;
+                            restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
+                            recorder.summary.solver_escalations += 1;
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(cursor.current_step_mT()),
+                                Some(cursor.current_step_mT()),
+                                "energy_monotonicity",
+                                "escalate_solver",
+                                "escalated",
+                                ev_metrics,
+                                format!(
+                                    "Energy rose by +{excess_j:.3e} J above E(m_{{i-1}}; h_cand); escalating in-place to {}",
+                                    next_level.label()
+                                ),
+                                None,
+                            );
+                            let esc = execute_supervised_escalation_step(
+                                &plan.backend_plan,
+                                fem_mesh_generation_id,
+                                problem,
+                                current_m,
+                                device_state_synced,
+                                H_ext,
+                                &progress_ctx,
+                                next_level,
+                                base_torque_tol,
+                                base_max_steps,
+                                base_dt_s,
+                                base_max_time_s,
+                                until_seconds,
+                                display_selection,
+                                interrupt_requested,
+                                on_step,
+                                performance,
+                                backend_session,
+                                hysteresis_vortex_params,
+                                averaging,
+                                thermal_zero_override,
+                            )?;
+                            merge_hysteresis_execution_provenance(
+                                final_execution_provenance,
+                                &esc.provenance,
+                            );
+                            cand.trace.extend(esc.trace);
+                            cand.steps.extend(esc.steps);
+                            cand.final_stats = esc.final_stats;
+                            cand.m_avg = esc.m_avg;
+                            cand.per_layer_m_avg = esc.per_layer_m_avg;
+                            cand.vortex_core = esc.vortex_core;
+                            cand.non_converged = esc.non_converged;
+                            cand.converged_step_1 = false;
+                            cand.used_device_resident = esc.used_device_resident;
+                            cand.status = combine_run_status(cand.status, esc.status);
+                            cand_m_parallel = hysteresis_project_m_parallel(cand.m_avg, u_meas);
+                            cand_snapshot = PointEnergySnapshot::from_step_stats(
+                                field_mT,
+                                H_ext,
+                                cand.m_avg,
+                                cand_m_parallel,
+                                &cand.final_stats,
+                            );
+                            continue;
+                        }
+                    } else if planned_sup.solver_escalation == ToolPolicyIR::Advise {
+                        recorder.summary.advisories += 1;
+                        recorder.emit(
+                            Some(cursor.spec().branch_id),
+                            variant_index,
+                            minor_loop_index,
+                            field_mT,
+                            Some(cursor.current_step_mT()),
+                            Some(cursor.current_step_mT()),
+                            "energy_monotonicity",
+                            "advise",
+                            "advisory",
+                            ev_metrics.clone(),
+                            format!(
+                                "Energy rose by +{excess_j:.3e} J above E(m_{{i-1}}; h_cand); consider solver escalation"
+                            ),
+                            Some(build_tool_advisory_payload(
+                                "solver_escalation",
+                                vec![format!("Energy rose by +{excess_j:.3e} J at H={field_mT:.3} mT")],
+                            )),
+                        );
+                    }
+
+                    // Escalation exhausted (or disabled): shrink step if permitted.
+                    if planned_sup.adaptive_step.enable_shrink
+                        && cursor.can_shrink()
+                        && branch_rollbacks < planned_sup.budget.max_rollbacks_per_branch
+                    {
+                        restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
+                        let (step_before, step_after) =
+                            cursor.shrink_step(planned_sup.adaptive_step.shrink_factor);
+                        branch_rollbacks += 1;
+                        consecutive_rollbacks_at_locus += 1;
+                        flat_streak = 0;
+                        recovery_streak = 0;
+                        recorder.summary.rollbacks += 1;
+                        recorder.summary.step_shrinks += 1;
+                        recorder.summary.rejected_candidates += 1;
+                        recorder.emit(
+                            Some(cursor.spec().branch_id),
+                            variant_index,
+                            minor_loop_index,
+                            field_mT,
+                            Some(step_before),
+                            Some(step_after),
+                            "energy_monotonicity",
+                            "rollback_and_shrink",
+                            "rejected",
+                            ev_metrics,
+                            format!(
+                                "Energy still rose (+{excess_j:.3e} J) after escalation; rolling back and shrinking dH {step_before:.3} -> {step_after:.3} mT"
+                            ),
+                            None,
+                        );
+                        continue 'field_loop;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // DETECTOR 2: Stall / Non-Convergence Guard (precedes StopStage)
+        // -------------------------------------------------------------------
+        if cand.non_converged || cand.stop_stage_requested {
+            had_intervention = true;
+            if planned_sup.solver_escalation == ToolPolicyIR::Auto && !mtj_session_active {
+                while let Some(next_level) = escalation_level.next() {
+                    escalation_level = next_level;
+                    if let Some((prev_slot, _)) = prev_entry {
+                        restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
+                    }
+                    let ev_metrics = build_event_metrics(
+                        &cand_snapshot,
+                        prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                        total_moment_am2,
+                    );
+                    recorder.summary.solver_escalations += 1;
+                    recorder.emit(
+                        Some(cursor.spec().branch_id),
+                        variant_index,
+                        minor_loop_index,
+                        field_mT,
+                        Some(cursor.current_step_mT()),
+                        Some(cursor.current_step_mT()),
+                        "stall_non_convergence",
+                        "escalate_solver",
+                        "escalated",
+                        ev_metrics,
+                        format!(
+                            "Settle did not converge at H={field_mT:.3} mT; escalating in-place to {}",
+                            next_level.label()
+                        ),
+                        None,
+                    );
+                    let esc = execute_supervised_escalation_step(
+                        &plan.backend_plan,
+                        fem_mesh_generation_id,
+                        problem,
+                        current_m,
+                        device_state_synced,
+                        H_ext,
+                        &progress_ctx,
+                        next_level,
+                        base_torque_tol,
+                        base_max_steps,
+                        base_dt_s,
+                        base_max_time_s,
+                        until_seconds,
+                        display_selection,
+                        interrupt_requested,
+                        on_step,
+                        performance,
+                        backend_session,
+                        hysteresis_vortex_params,
+                        averaging,
+                        thermal_zero_override,
+                    )?;
+                    merge_hysteresis_execution_provenance(
+                        final_execution_provenance,
+                        &esc.provenance,
+                    );
+                    cand.trace.extend(esc.trace);
+                    cand.steps.extend(esc.steps);
+                    cand.final_stats = esc.final_stats;
+                    cand.m_avg = esc.m_avg;
+                    cand.per_layer_m_avg = esc.per_layer_m_avg;
+                    cand.vortex_core = esc.vortex_core;
+                    cand.non_converged = esc.non_converged;
+                    cand.converged_step_1 = false;
+                    cand.used_device_resident = esc.used_device_resident;
+                    cand.status = combine_run_status(cand.status, esc.status);
+                    cand_m_parallel = hysteresis_project_m_parallel(cand.m_avg, u_meas);
+                    cand_snapshot = PointEnergySnapshot::from_step_stats(
+                        field_mT,
+                        H_ext,
+                        cand.m_avg,
+                        cand_m_parallel,
+                        &cand.final_stats,
+                    );
+                    if !cand.non_converged {
+                        cand.stop_stage_requested = false;
+                        break;
+                    }
+                }
+            } else if planned_sup.solver_escalation == ToolPolicyIR::Advise {
+                recorder.summary.advisories += 1;
+                recorder.emit(
+                    Some(cursor.spec().branch_id),
+                    variant_index,
+                    minor_loop_index,
+                    field_mT,
+                    Some(cursor.current_step_mT()),
+                    Some(cursor.current_step_mT()),
+                    "stall_non_convergence",
+                    "advise",
+                    "advisory",
+                    build_event_metrics(
+                        &cand_snapshot,
+                        prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                        total_moment_am2,
+                    ),
+                    format!("Settle did not converge at H={field_mT:.3} mT; consider solver_escalation='auto'"),
+                    Some(build_tool_advisory_payload(
+                        "solver_escalation",
+                        vec![format!("Non-converged settle at H={field_mT:.3} mT")],
+                    )),
+                );
+            }
+
+            if cand.non_converged {
+                if planned_sup.adaptive_step.enable_shrink && cursor.can_shrink() {
+                    if let Some((prev_slot, ref prev_meta)) = prev_entry {
+                        if branch_rollbacks < planned_sup.budget.max_rollbacks_per_branch {
+                            restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
+                            let (step_before, step_after) =
+                                cursor.shrink_step(planned_sup.adaptive_step.shrink_factor);
+                            branch_rollbacks += 1;
+                            consecutive_rollbacks_at_locus += 1;
+                            flat_streak = 0;
+                            recovery_streak = 0;
+                            recorder.summary.rollbacks += 1;
+                            recorder.summary.step_shrinks += 1;
+                            recorder.summary.rejected_candidates += 1;
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(step_before),
+                                Some(step_after),
+                                "stall_non_convergence",
+                                "rollback_and_shrink",
+                                "rejected",
+                                build_event_metrics(
+                                    &cand_snapshot,
+                                    Some(&prev_meta.snapshot),
+                                    total_moment_am2,
+                                ),
+                                format!(
+                                    "Still non-converged after escalation; rolling back and shrinking dH {step_before:.3} -> {step_after:.3} mT"
+                                ),
+                                None,
+                            );
+                            continue 'field_loop;
+                        }
+                    }
+                }
+                if cand.stop_stage_requested {
+                    return Err(RunError {
+                        message: format!(
+                            "Hysteresis settle at H={field_mT:.3} mT did not converge after supervisor escalation and requested stop_stage"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // DETECTOR 3: Overshoot & Switching Jump Detector
+        // -------------------------------------------------------------------
+        if planned_sup.adaptive_step.enable_shrink && cursor.can_shrink() {
+            if let Some((prev_slot, ref prev_meta)) = prev_entry {
+                let check_struct_energy =
+                    planned_sup.isothermal.is_none() && planned_sup.energy_lyapunov_enabled;
+                let ov = check_overshoot_jump(
+                    &prev_meta.snapshot,
+                    &cand_snapshot,
+                    &planned_sup.adaptive_step,
+                    total_moment_am2,
+                    check_struct_energy,
+                );
+                if ov.triggered {
+                    if branch_rollbacks < planned_sup.budget.max_rollbacks_per_branch {
+                        let do_two_point = consecutive_rollbacks_at_locus >= 1
+                            && planned_sup.adaptive_step.rollback_depth >= 2
+                            && branch_accepted_points >= 2
+                            && history.second_latest().is_some();
+                        let (step_before, step_after) =
+                            cursor.shrink_step(planned_sup.adaptive_step.shrink_factor);
+                        let ev_metrics = build_event_metrics(
+                            &cand_snapshot,
+                            Some(&prev_meta.snapshot),
+                            total_moment_am2,
+                        );
+                        if do_two_point {
+                            let _ = history.pop_latest();
+                            hysteresis_points.pop();
+                            branch_accepted_points = branch_accepted_points.saturating_sub(1);
+                            recorder.summary.accepted_points =
+                                recorder.summary.accepted_points.saturating_sub(1);
+                            if let Some(states) = major_point_states.as_mut() {
+                                states.pop();
+                            }
+                            if let Some((slot_m2, meta_m2)) =
+                                history.latest().map(|(s, m)| (s, m.clone()))
+                            {
+                                restore_prev_state(
+                                    slot_m2,
+                                    backend_session,
+                                    current_m,
+                                    mtj_runtime,
+                                )?;
+                                cursor.rewind_to_field(meta_m2.snapshot.field_mT);
+                                *last_accepted_snapshot = Some(meta_m2.snapshot);
+                            }
+                        } else {
+                            restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
+                        }
+                        branch_rollbacks += 1;
+                        consecutive_rollbacks_at_locus += 1;
+                        flat_streak = 0;
+                        recovery_streak = 0;
+                        recorder.summary.rollbacks += 1;
+                        recorder.summary.step_shrinks += 1;
+                        recorder.summary.rejected_candidates += 1;
+                        recorder.emit(
+                            Some(cursor.spec().branch_id),
+                            variant_index,
+                            minor_loop_index,
+                            field_mT,
+                            Some(step_before),
+                            Some(step_after),
+                            "overshoot_jump",
+                            "rollback_and_shrink",
+                            "rejected",
+                            ev_metrics,
+                            format!(
+                                "Overshoot/switching jump (dm={:.4}, angle={:.1} deg, dE_struct_rel={:.4}); {} rollback and shrink dH {step_before:.3} -> {step_after:.3} mT",
+                                ov.dm,
+                                ov.angle_deg,
+                                ov.delta_e_struct_rel,
+                                if do_two_point { "2-point" } else { "1-point" }
+                            ),
+                            None,
+                        );
+                        continue 'field_loop;
+                    } else if !budget_rollback_logged {
+                        budget_rollback_logged = true;
+                        recorder.summary.budget_caps_hit += 1;
+                        recorder.emit(
+                            Some(cursor.spec().branch_id),
+                            variant_index,
+                            minor_loop_index,
+                            field_mT,
+                            Some(cursor.current_step_mT()),
+                            Some(cursor.current_step_mT()),
+                            "budget",
+                            "budget_cap",
+                            "budget_exhausted",
+                            build_event_metrics(
+                                &cand_snapshot,
+                                Some(&prev_meta.snapshot),
+                                total_moment_am2,
+                            ),
+                            format!(
+                                "Reached max_rollbacks_per_branch={} on branch '{}'; accepting point",
+                                planned_sup.budget.max_rollbacks_per_branch,
+                                cursor.spec().branch_id
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // DETECTOR 4: Saddle / PBC Lock-In Detector (T=0 conservative only)
+        // -------------------------------------------------------------------
+        if saddle_detector_enabled(planned_sup) && !mtj_session_active {
+            let min_probe_h = cursor
+                .min_step_mT()
+                .min(cursor.spec().nominal_step_mT)
+                .max(1.0e-3);
+            if is_anti_aligned_saddle_locked(
+                &cand_snapshot,
+                cursor.spec().direction,
+                u_H,
+                min_probe_h,
+                primary_torque_tol,
+                !cand.non_converged,
+            ) {
+                locked_streak += 1;
+                if probe_cadence_satisfied(
+                    locked_streak,
+                    planned_sup.perturbation_probe.probe_every_n_locked,
+                ) {
+                    let auto_stage_a = planned_sup.perturbation_probe.policy == ToolPolicyIR::Auto;
+                    let auto_stage_b = planned_sup.thermal_kick.policy == ToolPolicyIR::Auto
+                        && planned_sup.thermal_kick_qualified;
+
+                    if !auto_stage_a && !auto_stage_b {
+                        recorder.summary.advisories += 1;
+                        recorder.emit(
+                            Some(cursor.spec().branch_id),
+                            variant_index,
+                            minor_loop_index,
+                            field_mT,
+                            Some(cursor.current_step_mT()),
+                            Some(cursor.current_step_mT()),
+                            "saddle_lock_in",
+                            "advise",
+                            "advisory",
+                            build_event_metrics(
+                                &cand_snapshot,
+                                prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                                total_moment_am2,
+                            ),
+                            format!(
+                                "Anti-aligned uniform low-torque lock-in detected at H={field_mT:.3} mT; consider perturbation_probe='auto' or Voronoi grains"
+                            ),
+                            Some(build_tool_advisory_payload(
+                                "perturbation_probe",
+                                vec![format!(
+                                    "Anti-aligned uniform low-torque state at H={field_mT:.3} mT (locked_streak={locked_streak})"
+                                )],
+                            )),
+                        );
+                    } else if branch_probes >= planned_sup.budget.max_probes_per_branch {
+                        *unescaped_lock_in_hit_budget = true;
+                        if !budget_probe_logged {
+                            budget_probe_logged = true;
+                            recorder.summary.budget_caps_hit += 1;
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(cursor.current_step_mT()),
+                                Some(cursor.current_step_mT()),
+                                "budget",
+                                "budget_cap",
+                                "budget_exhausted",
+                                build_event_metrics(
+                                    &cand_snapshot,
+                                    prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                                    total_moment_am2,
+                                ),
+                                format!(
+                                    "Reached max_probes_per_branch={} while still anti-aligned locked on branch '{}'",
+                                    planned_sup.budget.max_probes_per_branch,
+                                    cursor.spec().branch_id
+                                ),
+                                None,
+                            );
+                        }
+                    } else {
+                        had_intervention = true;
+                        branch_probes += 1;
+                        recorder.summary.saddle_probes += 1;
+
+                        let probe_slot = history.probe_scratch_slot();
+                        backend_session.supervisor_save_slot(
+                            &plan.backend_plan,
+                            probe_slot,
+                            current_m,
+                        )?;
+                        let e_base_j = cand_snapshot.e_tot_j;
+                        let accept_drop_j = variational_accept_drop_j(
+                            &cand_snapshot,
+                            total_moment_am2,
+                            planned_sup.perturbation_probe.min_energy_drop_rel,
+                            planned_sup.perturbation_probe.min_energy_drop_abs_j,
+                        );
+
+                        let mut escaped_outcome: Option<(
+                            SupervisedCandidateOutcome,
+                            PointEnergySnapshot,
+                            &'static str,
+                        )> = None;
+                        let mut last_probe_e_j = e_base_j;
+                        let mut last_probe_action = "perturbation_probe";
+
+                        // Stage A: Deterministic Transverse + Low-k Periodic Mode Perturbation
+                        if auto_stage_a {
+                            let mut mode_flags = HYSTERESIS_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE;
+                            if planned_sup.perturbation_probe.include_low_k_modes {
+                                mode_flags |= HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC;
+                            }
+                            let probe_seed = derive_supervisor_seed(
+                                planned_sup.perturbation_probe.seed,
+                                cursor.spec().branch_index,
+                                attempt_counter,
+                                field_mT,
+                            );
+                            backend_session.supervisor_perturb(
+                                &plan.backend_plan,
+                                current_m,
+                                planned_sup.perturbation_probe.angle_rad,
+                                mode_flags,
+                                probe_seed,
+                            )?;
+                            let mut stage_a = execute_supervised_point_settle(
+                                &plan.backend_plan,
+                                fem_mesh_generation_id,
+                                problem,
+                                current_m,
+                                device_state_synced,
+                                H_ext,
+                                &progress_ctx,
+                                settle_pipeline,
+                                until_seconds,
+                                display_selection,
+                                interrupt_requested,
+                                on_step,
+                                performance,
+                                backend_session,
+                                hysteresis_vortex_params,
+                                averaging,
+                                planned_sup.solver_escalation == ToolPolicyIR::Auto,
+                                thermal_zero_override,
+                            )?;
+                            merge_hysteresis_execution_provenance(
+                                final_execution_provenance,
+                                &stage_a.provenance,
+                            );
+                            if planned_sup.solver_escalation == ToolPolicyIR::Auto {
+                                for level in [
+                                    EscalationLevel::LlgAlpha05,
+                                    EscalationLevel::LlgAlpha01HalfDt,
+                                ] {
+                                    if !saddle_probe_needs_torque_escalation(
+                                        &stage_a,
+                                        primary_torque_tol,
+                                    ) {
+                                        break;
+                                    }
+                                    let esc = execute_supervised_escalation_step(
+                                        &plan.backend_plan,
+                                        fem_mesh_generation_id,
+                                        problem,
+                                        current_m,
+                                        device_state_synced,
+                                        H_ext,
+                                        &progress_ctx,
+                                        level,
+                                        base_torque_tol,
+                                        base_max_steps,
+                                        base_dt_s,
+                                        base_max_time_s,
+                                        until_seconds,
+                                        display_selection,
+                                        interrupt_requested,
+                                        on_step,
+                                        performance,
+                                        backend_session,
+                                        hysteresis_vortex_params,
+                                        averaging,
+                                        thermal_zero_override,
+                                    )?;
+                                    merge_hysteresis_execution_provenance(
+                                        final_execution_provenance,
+                                        &esc.provenance,
+                                    );
+                                    stage_a.trace.extend(esc.trace);
+                                    stage_a.steps.extend(esc.steps);
+                                    stage_a.final_stats = esc.final_stats;
+                                    stage_a.m_avg = esc.m_avg;
+                                    stage_a.per_layer_m_avg = esc.per_layer_m_avg;
+                                    stage_a.vortex_core = esc.vortex_core;
+                                    stage_a.non_converged = esc.non_converged;
+                                    stage_a.used_device_resident = esc.used_device_resident;
+                                    stage_a.status = combine_run_status(stage_a.status, esc.status);
+                                }
+                            }
+                            let a_m_par = hysteresis_project_m_parallel(stage_a.m_avg, u_meas);
+                            let a_snap = PointEnergySnapshot::from_step_stats(
+                                field_mT,
+                                H_ext,
+                                stage_a.m_avg,
+                                a_m_par,
+                                &stage_a.final_stats,
+                            );
+                            last_probe_e_j = a_snap.e_tot_j;
+                            if is_variational_escape_accepted(
+                                e_base_j,
+                                a_snap.e_tot_j,
+                                accept_drop_j,
+                            ) {
+                                escaped_outcome = Some((stage_a, a_snap, "perturbation_probe"));
+                            }
+                        }
+
+                        // Stage B: Thermal Kick + Quench back to T=0 (only if Stage A did not escape)
+                        if escaped_outcome.is_none() && auto_stage_b {
+                            backend_session.supervisor_restore_slot(
+                                &plan.backend_plan,
+                                probe_slot,
+                                current_m,
+                            )?;
+                            recorder.summary.thermal_kicks += 1;
+                            last_probe_action = "thermal_kick_quench";
+                            let kick_seed = derive_supervisor_seed(
+                                planned_sup.thermal_kick.seed,
+                                cursor.spec().branch_index,
+                                attempt_counter,
+                                field_mT,
+                            );
+                            let stage_b = execute_supervised_thermal_kick_and_quench(
+                                &plan.backend_plan,
+                                fem_mesh_generation_id,
+                                problem,
+                                current_m,
+                                device_state_synced,
+                                H_ext,
+                                &progress_ctx,
+                                &planned_sup.thermal_kick,
+                                kick_seed,
+                                settle_pipeline,
+                                until_seconds,
+                                display_selection,
+                                interrupt_requested,
+                                on_step,
+                                performance,
+                                backend_session,
+                                hysteresis_vortex_params,
+                                averaging,
+                                planned_sup.solver_escalation == ToolPolicyIR::Auto,
+                            )?;
+                            merge_hysteresis_execution_provenance(
+                                final_execution_provenance,
+                                &stage_b.provenance,
+                            );
+                            let b_m_par = hysteresis_project_m_parallel(stage_b.m_avg, u_meas);
+                            let b_snap = PointEnergySnapshot::from_step_stats(
+                                field_mT,
+                                H_ext,
+                                stage_b.m_avg,
+                                b_m_par,
+                                &stage_b.final_stats,
+                            );
+                            last_probe_e_j = b_snap.e_tot_j;
+                            if is_variational_escape_accepted(
+                                e_base_j,
+                                b_snap.e_tot_j,
+                                accept_drop_j,
+                            ) {
+                                escaped_outcome = Some((stage_b, b_snap, "thermal_kick_quench"));
+                            }
+                        }
+
+                        // Post-probe variational decision.
+                        if let Some((esc_cand, esc_snap, action_name)) = escaped_outcome {
+                            recorder.summary.saddle_escapes += 1;
+                            locked_streak = 0;
+                            let mut ev_metrics = build_event_metrics(
+                                &esc_snap,
+                                Some(&cand_snapshot),
+                                total_moment_am2,
+                            );
+                            ev_metrics.e_base_j = Some(e_base_j);
+                            ev_metrics.e_probe_j = Some(esc_snap.e_tot_j);
+                            ev_metrics.delta_e_tot_j = Some(esc_snap.e_tot_j - e_base_j);
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(cursor.current_step_mT()),
+                                Some(cursor.current_step_mT()),
+                                "saddle_lock_in",
+                                action_name,
+                                "saddle_escaped",
+                                ev_metrics,
+                                format!(
+                                    "Saddle escape via {action_name} at H={field_mT:.3} mT: dE_tot={:.3e} J (< -{accept_drop_j:.3e} J)",
+                                    esc_snap.e_tot_j - e_base_j
+                                ),
+                                None,
+                            );
+
+                            // Optional bisection rollback on escape to pinpoint nucleation onset H_nuc.
+                            let can_bisect = planned_sup.adaptive_step.enable_shrink
+                                && cursor.can_shrink()
+                                && branch_rollbacks < planned_sup.budget.max_rollbacks_per_branch
+                                && branch_probes < planned_sup.budget.max_probes_per_branch;
+                            if can_bisect {
+                                if let Some((prev_slot, ref prev_meta)) = prev_entry {
+                                    let dm_from_prev =
+                                        vector_diff_norm(esc_snap.m_avg, prev_meta.snapshot.m_avg);
+                                    if dm_from_prev > planned_sup.adaptive_step.max_dm {
+                                        restore_prev_state(
+                                            prev_slot,
+                                            backend_session,
+                                            current_m,
+                                            mtj_runtime,
+                                        )?;
+                                        let (step_before, step_after) = cursor
+                                            .shrink_step(planned_sup.adaptive_step.shrink_factor);
+                                        branch_rollbacks += 1;
+                                        consecutive_rollbacks_at_locus += 1;
+                                        flat_streak = 0;
+                                        recovery_streak = 0;
+                                        recorder.summary.rollbacks += 1;
+                                        recorder.summary.step_shrinks += 1;
+                                        recorder.summary.rejected_candidates += 1;
+                                        recorder.emit(
+                                            Some(cursor.spec().branch_id),
+                                            variant_index,
+                                            minor_loop_index,
+                                            field_mT,
+                                            Some(step_before),
+                                            Some(step_after),
+                                            "overshoot_jump",
+                                            "rollback_and_shrink",
+                                            "step_shrunk",
+                                            build_event_metrics(
+                                                &esc_snap,
+                                                Some(&prev_meta.snapshot),
+                                                total_moment_am2,
+                                            ),
+                                            format!(
+                                                "Bisection rollback after saddle escape (dm={dm_from_prev:.4}); shrinking dH {step_before:.3} -> {step_after:.3} mT to resolve nucleation onset"
+                                            ),
+                                            None,
+                                        );
+                                        continue 'field_loop;
+                                    }
+                                }
+                            }
+
+                            cand = esc_cand;
+                            cand_snapshot = esc_snap;
+                            cand_m_parallel = cand_snapshot.m_parallel;
+                        } else {
+                            // Variational criterion not met -> restore bit-exact m_base (zero drift!).
+                            backend_session.supervisor_restore_slot(
+                                &plan.backend_plan,
+                                probe_slot,
+                                current_m,
+                            )?;
+                            recorder.summary.minima_certified += 1;
+                            let mut ev_metrics = build_event_metrics(
+                                &cand_snapshot,
+                                prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                                total_moment_am2,
+                            );
+                            ev_metrics.e_base_j = Some(e_base_j);
+                            ev_metrics.e_probe_j = Some(last_probe_e_j);
+                            ev_metrics.delta_e_tot_j = Some(last_probe_e_j - e_base_j);
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(cursor.current_step_mT()),
+                                Some(cursor.current_step_mT()),
+                                "saddle_lock_in",
+                                last_probe_action,
+                                "minimum_certified",
+                                ev_metrics,
+                                format!(
+                                    "Restored exact m_base at H={field_mT:.3} mT: probe dE_tot={:.3e} J did not drop below -{accept_drop_j:.3e} J",
+                                    last_probe_e_j - e_base_j
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                }
+            } else {
+                locked_streak = 0;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // ACCEPT CANDIDATE POINT
+        // -------------------------------------------------------------------
+        consecutive_rollbacks_at_locus = 0;
+
+        if planned_sup.isothermal.is_some() {
+            recorder.emit(
+                Some(cursor.spec().branch_id),
+                variant_index,
+                minor_loop_index,
+                field_mT,
+                Some(cursor.current_step_mT()),
+                Some(cursor.current_step_mT()),
+                "isothermal",
+                "isothermal_dwell",
+                "accepted",
+                build_event_metrics(
+                    &cand_snapshot,
+                    prev_entry.as_ref().map(|(_, m)| &m.snapshot),
+                    total_moment_am2,
+                ),
+                format!(
+                    "Accepted isothermal dwell point at H={field_mT:.3} mT (m_par={cand_m_parallel:.4})"
+                ),
+                None,
+            );
+        }
+
+        // Save accepted state into the ring buffer (GPU D2D / CPU memcpy, zero alloc).
+        let save_slot = history.next_save_slot();
+        if mtj_session_active {
+            if planned_sup.adaptive_step.enable_shrink
+                || needs_branch_parent_states
+                || field_every_n != u64::MAX
+            {
+                if let Some(runtime) = mtj_runtime.as_ref() {
+                    *current_m = runtime.session.copy_final_m()?;
+                }
+                if let Some(ring) = backend_session.cpu_ring.as_mut() {
+                    ring.save_slot(save_slot, current_m)?;
+                }
+            }
+        } else {
+            backend_session.supervisor_save_slot(&plan.backend_plan, save_slot, current_m)?;
+        }
+        history.push_saved(
+            save_slot,
+            SupervisedAcceptedMeta {
+                snapshot: cand_snapshot,
+                point_id: point_idx,
+            },
+        );
+
+        let point_quality = hysteresis_point_quality(cand.status, &cand.trace);
+        let point_non_converged = cand.non_converged;
+        settle_trace.extend(cand.trace);
+        append_stage_steps(steps_stats, global_step_count, cand.steps);
+        *final_status = combine_run_status(*final_status, cand.status);
+
+        let (m_oop, m_ip) = hysteresis_oop_ip_components(cand.m_avg, hysteresis_sample_normal());
+        let snapshot_context = HysteresisSnapshotDecisionContext {
+            point_idx,
+            field_value_mT: field_mT,
+            previous_field_value_mT: prev_entry.as_ref().map(|(_, m)| m.snapshot.field_mT),
+            next_field_value_mT: None,
+            m_parallel: cand_m_parallel,
+            previous_m_parallel: prev_entry.as_ref().map(|(_, m)| m.snapshot.m_parallel),
+            status: cand.status,
+            non_converged: point_non_converged,
+        };
+        let snapshot_id =
+            if should_store_hysteresis_snapshot(storage, snapshot_context) {
+                Some(format!("hysteresis_point_{:03}", point_idx + 1))
+            } else {
+                None
+            };
+
+        let needs_host_m_now = snapshot_id.is_some()
+            || needs_branch_parent_states
+            || field_every_n != u64::MAX
+            || (mtj_runtime.is_some() && !mtj_session_active)
+            || (per_layer_magnetization_flag
+                && matches!(plan.backend_plan, BackendPlanIR::FdmMultilayer(_)));
+        if needs_host_m_now {
+            if mtj_session_active {
+                if let Some(runtime) = mtj_runtime.as_ref() {
+                    *current_m = runtime.session.copy_final_m()?;
+                }
+            } else if cand.used_device_resident {
+                backend_session
+                    .sync_host_magnetization_if_device_resident(&plan.backend_plan, current_m)?;
+            }
+        }
+
+        // Optional MTJ electrical probe on non-session MTJ runs.
+        if !mtj_session_active {
+            if let Some(runtime) = mtj_runtime.as_mut() {
+                let (e_opt, v_opt, r_p_ref) = runtime.probe_state(current_m, H_ext)?;
+                *mtj_r_p_ref_ohm = r_p_ref;
+                cand.final_stats.mtj_electrical = e_opt.clone();
+                cand.final_stats.vortex_core = v_opt.clone();
+                cand.mtj_electrical = e_opt;
+                cand.vortex_core = v_opt;
+            }
+        }
+        if cand.per_layer_m_avg.is_none() && needs_host_m_now {
+            cand.per_layer_m_avg =
+                compute_per_layer_m_avg(&plan.backend_plan, current_m, averaging.weights.as_deref());
+        }
+
+        if let Some(snapshot_id) = snapshot_id.as_deref() {
+            write_hysteresis_magnetization_snapshot(
+                output_dir,
+                snapshot_id,
+                point_idx,
+                field_mT,
+                hysteresis_magnetization_grid(plan, current_m),
+                current_m,
+                &averaging.weighting,
+                averaging.weights.as_deref(),
+                storage
+                    .map(|policy| policy.magnetization.as_str())
+                    .unwrap_or("unspecified"),
+                HysteresisSnapshotIndexMetadata {
+                    branch_id: Some(cursor.spec().branch_id),
+                    protocol_role: Some(cursor.spec().protocol_role),
+                },
+            )?;
+        }
+
+        let elec_ref = cand.mtj_electrical.as_ref();
+        let vc_ref = cand.vortex_core.as_ref();
+        let branch_ids = if branch_accepted_points == 0 {
+            cursor
+                .spec()
+                .branch_ids_start
+                .clone()
+                .or_else(|| Some(vec![cursor.spec().branch_id.to_string()]))
+        } else {
+            Some(vec![cursor.spec().branch_id.to_string()])
+        };
+        let point = HysteresisPoint {
+            point_id: point_idx,
+            field_value_mT: field_mT,
+            m_parallel: cand_m_parallel,
+            m_oop,
+            m_ip,
+            m_avg: cand.m_avg,
+            per_layer_m_avg: cand.per_layer_m_avg,
+            status: point_quality.run_status.clone(),
+            run_status: point_quality.run_status,
+            settle_status: point_quality.settle_status,
+            has_non_converged_steps: point_quality.has_non_converged_steps,
+            terminal_settle_reason: point_quality.terminal_settle_reason,
+            warning_count: point_quality.warning_count,
+            snapshot_id,
+            protocol_role: Some(cursor.spec().protocol_role.to_string()),
+            segment_id: Some(cursor.spec().segment_id.clone()),
+            loop_id: Some(cursor.spec().loop_id.clone()),
+            branch_id: Some(cursor.spec().branch_id.to_string()),
+            branch_ids,
+            branch_index: Some(cursor.spec().branch_index),
+            parent_branch_id: None,
+            minor_loop_id: None,
+            snapshot_resource_ref: None,
+            snapshot_vector_resource_ref: None,
+            snapshot_json_artifact_ref: None,
+            snapshot_zarr_store_ref: None,
+            snapshot_storage_format: None,
+            field_vector_A_per_m: Some(H_ext),
+            field_orientation: Some(hysteresis_point_field_orientation_value(orientation, u_H)),
+            measurement_axis: Some(hysteresis_point_measurement_axis_value(measurement_axis)),
+            field_display_unit: Some("mT".to_string()),
+            is_reversal_field: None,
+            reversal_index: None,
+            recoil_start_point_id: None,
+            adaptive_inserted: None,
+            refinement_reason: None,
+            refinement_parent_left_point_id: None,
+            refinement_parent_right_point_id: None,
+            mtj_resistance_ohm: elec_ref.map(|e| e.mtj_resistance_ohm),
+            mtj_conductance_s: elec_ref.map(|e| e.mtj_conductance_s),
+            mtj_voltage_v: elec_ref.map(|e| e.mtj_voltage_v),
+            mtj_current_a: elec_ref.map(|e| e.mtj_current_a),
+            mtj_tmr: elec_ref.map(|e| e.mtj_tmr_ratio),
+            mtj_joule_power_w: elec_ref.map(|e| e.mtj_joule_power_w),
+            mtj_breakdown_ratio: elec_ref.map(|e| e.mtj_breakdown_ratio),
+            vortex_core_x_m: vc_ref.map(|v| v.x_m),
+            vortex_core_y_m: vc_ref.map(|v| v.y_m),
+            vortex_core_polarity: vc_ref.map(|v| v.polarity),
+            vortex_core_chirality: vc_ref.map(|v| v.chirality),
+            vortex_core_radius_m: vc_ref.map(|v| v.core_radius_m),
+            vortex_core_local_energy_j: vc_ref.map(|v| v.core_local_energy_j),
+            vortex_multi_core_detected: vc_ref.map(|v| v.multi_core_detected),
+        };
+        if let Some(states) = major_point_states.as_mut() {
+            states.push(HysteresisMajorPointState {
+                point: point.clone(),
+                magnetization: current_m.clone(),
+            });
+        }
+        hysteresis_points.push(point);
+        cursor.commit_accepted_field(field_mT);
+        branch_accepted_points += 1;
+        recorder.summary.accepted_points += 1;
+        *last_accepted_snapshot = Some(cand_snapshot);
+
+        if write_progress_artifacts {
+            let mut partial_metrics = calculate_metrics_with_saturation_result(
+                hysteresis_points,
+                initial_protocol,
+                saturation,
+                preparation_field_mT,
+                &averaging.weighting,
+                saturation_result,
+            );
+            attach_hysteresis_electrical_metrics(
+                &mut partial_metrics,
+                hysteresis_points,
+                *mtj_r_p_ref_ohm,
+                dc_bias_current,
+                resolved_circuit_id,
+            );
+            attach_hysteresis_bias_provenance(&mut partial_metrics, resolved_bias);
+            partial_metrics.auto_field_resolution = auto_field_resolution.cloned();
+            write_hysteresis_progress_artifacts(
+                output_dir,
+                hysteresis_points,
+                &partial_metrics,
+                settle_trace,
+                effective_adaptive_refinement,
+                stage_id,
+            )?;
+
+            let published_step = steps_stats
+                .last()
+                .map(|step| step.step)
+                .unwrap_or(*global_step_count);
+            (*on_step)(StepUpdate {
+                coupled_checkpoint: None,
+                stats: StepStats {
+                    step: published_step,
+                    magnetization_source_step: Some(published_step),
+                    magnetization_source_revision: Some(published_step),
+                    mx: cand.m_avg[0],
+                    my: cand.m_avg[1],
+                    mz: cand.m_avg[2],
+                    e_total: cand.final_stats.e_total,
+                    ..cand.final_stats
+                },
+                grid: hysteresis_magnetization_grid(plan, current_m),
+                fem_mesh_generation_id: fem_mesh_generation_id.clone(),
+                magnetization: if field_every_n == u64::MAX {
+                    None
+                } else {
+                    Some(current_m.iter().flat_map(|v| v.iter().copied()).collect())
+                },
+                preview_field: None,
+                cached_preview_fields: None,
+                hysteresis_field_m_t: Some(field_mT),
+                hysteresis_point_index: Some(point_idx as u32),
+                hysteresis_settle_step_index: None,
+                hysteresis_settle_step_kind: None,
+                hysteresis_settle_step_method: None,
+                scalar_row_due: true,
+                terminal_field_snapshot: false,
+                finished: false,
+                magnetization_carrier: None,
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // DETECTOR 5: Smooth Step Recovery & Flat Plateau Accelerator (post-accept)
+        // -------------------------------------------------------------------
+        if planned_sup.adaptive_step.enable_grow && cursor.can_grow() {
+            if let Some((_, ref prev_meta)) = prev_entry {
+                let check_struct =
+                    planned_sup.isothermal.is_none() && planned_sup.energy_lyapunov_enabled;
+                let nominal_step = cursor.spec().nominal_step_mT;
+                let below_nominal = cursor.current_step_mT() < nominal_step - 1.0e-12;
+                let is_flat = is_clean_flat_step(
+                    &prev_meta.snapshot,
+                    &cand_snapshot,
+                    &planned_sup.adaptive_step,
+                    total_moment_am2,
+                    check_struct,
+                    had_intervention,
+                    cand.converged_step_1,
+                );
+                let is_recovery = below_nominal
+                    && is_clean_recovery_step(
+                        &prev_meta.snapshot,
+                        &cand_snapshot,
+                        &planned_sup.adaptive_step,
+                        total_moment_am2,
+                        check_struct,
+                        had_intervention,
+                        cand.converged_step_1,
+                    );
+
+                if is_flat {
+                    flat_streak += 1;
+                } else {
+                    flat_streak = 0;
+                }
+
+                if below_nominal {
+                    if is_recovery || is_flat {
+                        recovery_streak += 1;
+                        let dm_step = vector_diff_norm(cand_snapshot.m_avg, prev_meta.snapshot.m_avg);
+                        let fast_post_transition = is_flat
+                            || (cursor.current_step_mT() < 0.25 * nominal_step
+                                && dm_step * 2.0 < 0.35 * planned_sup.adaptive_step.max_dm);
+                        let needed = if fast_post_transition {
+                            1
+                        } else {
+                            planned_sup.adaptive_step.flat_streak.clamp(1, 2)
+                        };
+                        if recovery_streak >= needed {
+                            let factor = if fast_post_transition {
+                                planned_sup.adaptive_step.grow_factor.max(2.0)
+                            } else {
+                                planned_sup.adaptive_step.grow_factor
+                            };
+                            let (step_before, step_after) =
+                                cursor.grow_step_capped(factor, nominal_step);
+                            if step_after > step_before + 1.0e-12 {
+                                recovery_streak = 0;
+                                recorder.summary.step_grows += 1;
+                                recorder.emit(
+                                    Some(cursor.spec().branch_id),
+                                    variant_index,
+                                    minor_loop_index,
+                                    field_mT,
+                                    Some(step_before),
+                                    Some(step_after),
+                                    "plateau_accelerator",
+                                    "accelerate_step",
+                                    "step_grown",
+                                    build_event_metrics(
+                                        &cand_snapshot,
+                                        Some(&prev_meta.snapshot),
+                                        total_moment_am2,
+                                    ),
+                                    format!(
+                                        "Smooth post-transition recovery ({needed} clean small-jump steps); restoring dH {step_before:.3} -> {step_after:.3} mT toward nominal {nominal_step:.3} mT"
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        recovery_streak = 0;
+                    }
+                } else {
+                    recovery_streak = 0;
+                    if flat_streak >= planned_sup.adaptive_step.flat_streak {
+                        let (step_before, step_after) =
+                            cursor.grow_step(planned_sup.adaptive_step.grow_factor);
+                        if step_after > step_before + 1.0e-12 {
+                            flat_streak = 0;
+                            recorder.summary.step_grows += 1;
+                            recorder.emit(
+                                Some(cursor.spec().branch_id),
+                                variant_index,
+                                minor_loop_index,
+                                field_mT,
+                                Some(step_before),
+                                Some(step_after),
+                                "plateau_accelerator",
+                                "accelerate_step",
+                                "step_grown",
+                                build_event_metrics(
+                                    &cand_snapshot,
+                                    Some(&prev_meta.snapshot),
+                                    total_moment_am2,
+                                ),
+                                format!(
+                                    "Flat plateau detected ({} consecutive clean steps); accelerating dH {step_before:.3} -> {step_after:.3} mT",
+                                    planned_sup.adaptive_step.flat_streak
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_planned_hysteresis_supervised_inner(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    fem_mesh_identity: Option<&crate::types::StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    stage_id: Option<&str>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    backend_session: &mut HysteresisBackendSession,
+    planned_sup: fullmag_ir::PlannedHysteresisSupervisorIR,
+    prior_recorder: Option<crate::hysteresis_supervisor::HysteresisSupervisorRecorder>,
+) -> Result<RunResult, RunError> {
+    use crate::hysteresis_supervisor::{
+        build_realism_advisory_payload, restart_auto_allowed_by_environment,
+        total_magnetic_moment_am2, HysteresisSupervisorEventMetrics, HysteresisSupervisorRecorder,
+    };
+    use fullmag_ir::{ModelRealismPolicyIR, SupervisorBudgetIR};
+
+    crate::validate_execution_plan_mechanics_support(plan)?;
+    let mut performance = crate::run_performance_integration::start(
+        problem,
+        plan,
+        output_dir,
+        "hysteresis_numeric_callbacks",
+    );
+    let result = (|| {
+        let (
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            direction,
+            orientation,
+            measurement_axis,
+            angular_family,
+            initial_protocol,
+            initial_state_ref,
+            saturation,
+            branch_mode,
+            settle_pipeline,
+            storage,
+            field_schedule,
+            schedule_refinements,
+            adaptive_refinement,
+            auto_field_schedule,
+            minor_loops,
+            record_electrical,
+            per_layer_magnetization_flag,
+            dc_bias_current,
+            circuit_id,
+            sampling,
+        ) = if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            field_values_mT,
+            direction,
+            orientation,
+            measurement_axis,
+            angular_family,
+            initial_protocol,
+            initial_state_ref,
+            saturation,
+            branch_mode,
+            settle_pipeline,
+            storage,
+            field_schedule,
+            schedule_refinements,
+            adaptive_refinement,
+            auto_field_schedule,
+            minor_loops,
+            record_electrical,
+            per_layer_magnetization,
+            dc_bias_current,
+            circuit_id,
+            sampling,
+            ..
+        } = &problem.study
+        {
+            (
+                field_min_mT,
+                field_max_mT,
+                field_step_mT,
+                field_values_mT,
+                direction,
+                orientation,
+                measurement_axis,
+                angular_family,
+                initial_protocol,
+                initial_state_ref,
+                saturation,
+                branch_mode,
+                settle_pipeline,
+                storage,
+                field_schedule,
+                schedule_refinements,
+                adaptive_refinement,
+                auto_field_schedule,
+                minor_loops,
+                *record_electrical,
+                *per_layer_magnetization,
+                *dc_bias_current,
+                circuit_id.as_deref(),
+                sampling,
+            )
+        } else {
+            return Err(RunError {
+                message: "Expected Hysteresis study stage".to_string(),
+            });
+        };
+
+        if dc_bias_current != 0.0 {
+            for planned_step in materialize_settle_steps(settle_pipeline.as_ref()) {
+                let control = settle_step_relaxation_control(&planned_step.step)?;
+                if relaxation_algorithm_is_direct_minimizer(control.algorithm) {
+                    return Err(RunError {
+                        message: format!(
+                            "{}: hysteresis with nonzero dc_bias_current={dc_bias_current:.3e} A forbids conservative direct minimizer '{}'; use damped LLG settle",
+                            fullmag_plan::mtj::ERR_MTJ_HYSTERESIS_NONCONSERVATIVE_BIAS,
+                            control.algorithm.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mtj_electrical_active = match &plan.backend_plan {
+            BackendPlanIR::FdmMultilayer(ml) => ml.mtj_transport.is_some(),
+            BackendPlanIR::Fem(fem) => fem
+                .mtj_interfaces
+                .as_ref()
+                .and_then(|m| m.tunnel_transport.as_ref())
+                .is_some(),
+            _ => false,
+        } && (record_electrical || dc_bias_current != 0.0);
+
+        let sampling_requests_vortex =
+            crate::fdm::multilayer::outputs_request_vortex_core(&sampling.outputs)
+                || sampling.table_autosave.as_ref().is_some_and(|t| {
+                    t.quantities
+                        .iter()
+                        .any(|q| q == "vortex_core" || q.starts_with("vortex_core_"))
+                })
+                || sampling
+                    .stage_autosave
+                    .as_ref()
+                    .and_then(|s| s.table.as_ref())
+                    .is_some_and(|t| {
+                        t.quantities
+                            .iter()
+                            .any(|q| q == "vortex_core" || q.starts_with("vortex_core_"))
+                    });
+        let track_vortex_in_hysteresis = sampling_requests_vortex
+            || problem
+                .problem_meta
+                .runtime_metadata
+                .contains_key("vortex_diagnostics");
+        let hysteresis_vortex_params = if track_vortex_in_hysteresis {
+            Some(match &plan.backend_plan {
+                BackendPlanIR::FdmMultilayer(ml) => {
+                    crate::fdm::multilayer::resolve_vortex_tracker_params(
+                        ml,
+                        Some(&problem.problem_meta.runtime_metadata),
+                    )
+                }
+                _ => {
+                    let (target_object_id, config) =
+                        crate::fdm::multilayer::resolve_vortex_tracker_config(Some(
+                            &problem.problem_meta.runtime_metadata,
+                        ));
+                    crate::fdm::multilayer::ResolvedVortexTrackerParams {
+                        target_layer_index: 0,
+                        target_object_id,
+                        config,
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let resolved_circuit_id: Option<String> = circuit_id.map(str::to_string).or_else(|| {
+            match &plan.backend_plan {
+                BackendPlanIR::FdmMultilayer(ml) => ml
+                    .mtj_circuit
+                    .as_ref()
+                    .filter(|c| c.id != "__implicit_4t_probe__")
+                    .map(|c| c.id.clone()),
+                BackendPlanIR::Fem(fem) => fem
+                    .mtj_interfaces
+                    .as_ref()
+                    .and_then(|m| m.tunnel_transport.as_ref())
+                    .and_then(|tr| tr.external_circuit.as_ref())
+                    .filter(|c| c.id != "__implicit_4t_probe__")
+                    .map(|c| c.id.clone()),
+                _ => None,
+            }
+        });
+        let fem_mesh_generation_id =
+            fem_mesh_identity.map(|identity| identity.generation_id().to_string());
+
+        let u_H = hysteresis_field_axis(orientation.as_ref(), *direction);
+        let u_meas = hysteresis_measurement_axis(measurement_axis, u_H, plan)?;
+
+        let mut current_m = match &plan.backend_plan {
+            BackendPlanIR::Fdm(fdm) => fdm.initial_magnetization.clone(),
+            BackendPlanIR::FdmMultilayer(multilayer) => multilayer
+                .layers
+                .iter()
+                .flat_map(|layer| layer.initial_magnetization.iter().copied())
+                .collect(),
+            BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
+            _ => {
+                return Err(RunError {
+                    message: "Unsupported backend for hysteresis sweep".to_string(),
+                });
+            }
+        };
+        if initial_protocol == "checkpoint" {
+            let Some(initial_state_ref) = initial_state_ref.as_deref() else {
+                return Err(RunError {
+                    message: "Hysteresis checkpoint start requires initial_state_ref".to_string(),
+                });
+            };
+            current_m = load_hysteresis_checkpoint_magnetization(
+                output_dir,
+                initial_state_ref,
+                current_m.len(),
+            )?;
+        }
+        let family_initial_m = current_m.clone();
+
+        // Pre-configure ring buffer slots & thermal pre-allocation ONCE before any session creation.
+        backend_session.configure_supervisor(
+            planned_sup.ring_buffer_slot_count,
+            planned_sup.needs_thermal_prealloc,
+            current_m.len(),
+        )?;
+
+        let mut hysteresis_points = Vec::new();
+        let mut settle_trace = Vec::new();
+        let mut steps_stats = Vec::new();
+        let mut global_step_count = 0u64;
+        let mut final_status = RunStatus::Completed;
+        let mut final_execution_provenance = crate::types::ExecutionProvenance::default();
+        let mut saturation_result: Option<HysteresisSaturationResult> = None;
+        let mut stop_after_saturation_probe = false;
+        let averaging = hysteresis_averaging_context(&plan.backend_plan);
+        let total_moment_am2 =
+            total_magnetic_moment_am2(&plan.backend_plan, averaging.weights.as_deref());
+        let resolved_bias = resolve_hysteresis_bias(problem, &plan.backend_plan);
+
+        let mut effective_field_min_mT = *field_min_mT;
+        let mut effective_field_max_mT = *field_max_mT;
+        let mut effective_field_step_mT = *field_step_mT;
+        let mut effective_adaptive_refinement = adaptive_refinement.clone();
+        let mut auto_field_resolution: Option<HysteresisAutoFieldResolution> = None;
+
+        // Compose cleanly with auto_field_schedule (do not alter Layer-B saturation probe).
+        if let Some(auto_cfg) = auto_field_schedule.as_ref() {
+            let shared_family_axes: Option<Vec<[f64; 3]>> = angular_family
+                .as_ref()
+                .filter(|_| auto_cfg.angular_policy == "shared_envelope")
+                .map(|family| {
+                    let mut axes = vec![u_H];
+                    for variant in &family.variants {
+                        axes.push(hysteresis_field_axis(Some(&variant.orientation), None));
+                    }
+                    axes
+                });
+            let auto_run = resolve_hysteresis_auto_field_runtime(
+                &plan.backend_plan,
+                &fem_mesh_generation_id,
+                problem,
+                &current_m,
+                u_H,
+                shared_family_axes.as_deref(),
+                resolved_bias.bias_field_mT,
+                *field_min_mT,
+                *field_max_mT,
+                *field_step_mT,
+                initial_protocol,
+                branch_mode,
+                saturation.as_ref(),
+                effective_adaptive_refinement.as_ref(),
+                auto_cfg,
+                settle_pipeline.as_ref(),
+                until_seconds,
+                display_selection,
+                interrupt_requested,
+                initial_snapshot,
+                on_step,
+                &mut performance,
+                backend_session,
+            )?;
+            effective_field_min_mT = Some(auto_run.resolution.resolved_field_min_mT);
+            effective_field_max_mT = Some(auto_run.resolution.resolved_field_max_mT);
+            effective_field_step_mT = Some(auto_run.resolution.resolved_field_step_mT);
+            if effective_adaptive_refinement.is_none()
+                && !planned_sup.suppress_auto_posthoc_refinement
+            {
+                effective_adaptive_refinement = auto_run.synthesized_adaptive_refinement;
+            }
+            final_status = combine_run_status(final_status, auto_run.status);
+            merge_hysteresis_execution_provenance(
+                &mut final_execution_provenance,
+                &auto_run.execution_provenance,
+            );
+            append_stage_steps(&mut steps_stats, &mut global_step_count, auto_run.steps);
+            settle_trace.extend(auto_run.trace);
+            if saturation.is_none() && auto_run.saturation_result.is_some() {
+                saturation_result = auto_run.saturation_result;
+            }
+            auto_field_resolution = Some(auto_run.resolution);
+        }
+
+        let sweep_plan = materialize_hysteresis_field_plan(
+            effective_field_min_mT,
+            effective_field_max_mT,
+            effective_field_step_mT,
+            field_values_mT.as_deref(),
+            field_schedule.as_ref(),
+            schedule_refinements.as_deref(),
+            branch_mode,
+        );
+        let sweep_values_mT: Vec<f64> =
+            sweep_plan.iter().map(|entry| entry.field_value_mT).collect();
+        let branch_specs = build_supervised_branch_specs(
+            &sweep_plan,
+            effective_field_min_mT,
+            effective_field_max_mT,
+            effective_field_step_mT,
+            field_values_mT.as_deref(),
+            field_schedule.as_ref(),
+            schedule_refinements.as_deref(),
+            minor_loops.as_deref(),
+            branch_mode,
+            &planned_sup.adaptive_step,
+        );
+        let mut nominal_total_points: usize = branch_specs
+            .iter()
+            .map(|b| b.nominal_point_count)
+            .sum();
+
+        let mut recorder = match prior_recorder {
+            Some(prev) => HysteresisSupervisorRecorder::from_prior_restart(prev, &planned_sup),
+            None => HysteresisSupervisorRecorder::new(&planned_sup, output_dir)?,
+        };
+        let initial_field_mT = branch_specs.first().map(|b| b.start_mT).unwrap_or(0.0);
+        recorder.emit_preflight_events(&planned_sup, initial_field_mT);
+
+        let needs_branch_parent_states = minor_loops.is_some()
+            || effective_adaptive_refinement
+                .as_ref()
+                .is_some_and(|policy| policy.enabled);
+        let mut major_point_states = needs_branch_parent_states.then(Vec::new);
+        let mut preparation_field_mT = hysteresis_preparation_field_mT(
+            initial_protocol,
+            saturation.as_ref(),
+            &sweep_values_mT,
+        );
+
+        let mut device_state_synced = false;
+        if matches!(
+            initial_protocol.as_str(),
+            "positive_saturation" | "negative_saturation"
+        ) && saturation.is_some()
+        {
+            let sign = if initial_protocol == "negative_saturation" {
+                -1.0
+            } else {
+                1.0
+            };
+            let probe_run = run_hysteresis_saturation_probe(
+                &plan.backend_plan,
+                &fem_mesh_generation_id,
+                problem,
+                &current_m,
+                u_H,
+                sign,
+                saturation.as_ref().expect("checked saturation is present"),
+                settle_pipeline.as_ref(),
+                until_seconds,
+                display_selection,
+                interrupt_requested,
+                initial_snapshot,
+                on_step,
+                &mut performance,
+                backend_session,
+            )?;
+            current_m = probe_run.final_magnetization;
+            final_status = probe_run.status;
+            merge_hysteresis_execution_provenance(
+                &mut final_execution_provenance,
+                &probe_run.execution_provenance,
+            );
+            preparation_field_mT = probe_run.result.preparation_field_mT;
+            append_stage_steps(&mut steps_stats, &mut global_step_count, probe_run.steps);
+            settle_trace.extend(probe_run.trace);
+            stop_after_saturation_probe = saturation_probe_should_stop_stage(
+                saturation.as_ref().expect("checked saturation is present"),
+                &probe_run.result,
+            );
+            saturation_result = Some(probe_run.result);
+            device_state_synced =
+                backend_session.has_active_persistent_device_backend(&plan.backend_plan);
+        } else if let Some(prep_field_mT) = preparation_field_mT {
+            if planned_sup.isothermal.is_none() {
+                let preparation_field_Apm = field_mT_to_h_apm(prep_field_mT);
+                let solve_res = run_settle_at_field_with_session(
+                    &plan.backend_plan,
+                    &fem_mesh_generation_id,
+                    problem,
+                    &current_m,
+                    hysteresis_applied_field(
+                        preparation_field_Apm,
+                        u_H,
+                        resolved_bias.bias_h_apm,
+                    ),
+                    Some(HysteresisProgressContext {
+                        point_idx: None,
+                        field_m_t: prep_field_mT,
+                        point_role: "preparation",
+                        branch_id: None,
+                    }),
+                    settle_pipeline.as_ref(),
+                    until_seconds,
+                    field_every_n,
+                    display_selection,
+                    interrupt_requested,
+                    initial_snapshot,
+                    on_step,
+                    &mut performance,
+                    backend_session,
+                )?;
+                final_status = solve_res.executed_run.result.status;
+                merge_hysteresis_execution_provenance(
+                    &mut final_execution_provenance,
+                    &solve_res.executed_run.provenance,
+                );
+                append_stage_steps(
+                    &mut steps_stats,
+                    &mut global_step_count,
+                    solve_res.executed_run.result.steps.clone(),
+                );
+                settle_trace.extend(solve_res.trace);
+                current_m = solve_res.executed_run.result.final_magnetization.clone();
+                device_state_synced =
+                    backend_session.has_active_persistent_device_backend(&plan.backend_plan);
+            }
+        }
+
+        let mut mtj_runtime: Option<HysteresisMtjRuntime> = if mtj_electrical_active {
+            match &plan.backend_plan {
+                BackendPlanIR::FdmMultilayer(ref multilayer) => Some(HysteresisMtjRuntime::create(
+                    problem,
+                    multilayer,
+                    &current_m,
+                    settle_pipeline.as_ref(),
+                    dc_bias_current,
+                    circuit_id,
+                    track_vortex_in_hysteresis,
+                )?),
+                BackendPlanIR::Fem(ref fem_plan) => Some(HysteresisMtjRuntime::create_fem(
+                    problem,
+                    fem_plan,
+                    &current_m,
+                    settle_pipeline.as_ref(),
+                    dc_bias_current,
+                    circuit_id,
+                    track_vortex_in_hysteresis,
+                )?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut mtj_r_p_ref_ohm = 0.0_f64;
+        let mut last_accepted_snapshot = None;
+        let mut unescaped_lock_in_hit_budget = false;
+
+        if !stop_after_saturation_probe {
+            for spec in branch_specs {
+                run_supervised_branch(
+                    spec,
+                    &planned_sup,
+                    &mut recorder,
+                    plan,
+                    &fem_mesh_generation_id,
+                    problem,
+                    output_dir,
+                    u_H,
+                    u_meas,
+                    resolved_bias,
+                    &averaging,
+                    total_moment_am2,
+                    orientation.as_ref(),
+                    measurement_axis,
+                    initial_protocol,
+                    saturation.as_ref(),
+                    preparation_field_mT,
+                    saturation_result.as_ref(),
+                    auto_field_resolution.as_ref(),
+                    storage.as_ref(),
+                    settle_pipeline.as_ref(),
+                    effective_adaptive_refinement.as_ref(),
+                    until_seconds,
+                    field_every_n,
+                    display_selection,
+                    interrupt_requested,
+                    stage_id,
+                    on_step,
+                    &mut performance,
+                    backend_session,
+                    hysteresis_vortex_params.as_ref(),
+                    &mut mtj_runtime,
+                    &mut mtj_r_p_ref_ohm,
+                    dc_bias_current,
+                    resolved_circuit_id.as_deref(),
+                    per_layer_magnetization_flag,
+                    needs_branch_parent_states,
+                    None,
+                    None,
+                    true,
+                    &mut current_m,
+                    &mut device_state_synced,
+                    &mut hysteresis_points,
+                    &mut settle_trace,
+                    &mut steps_stats,
+                    &mut global_step_count,
+                    &mut major_point_states,
+                    &mut final_status,
+                    &mut final_execution_provenance,
+                    &mut last_accepted_snapshot,
+                    &mut unescaped_lock_in_hit_budget,
+                )?;
+                if final_status != RunStatus::Completed {
+                    break;
+                }
+            }
+
+            // Standalone `restart_auto` (capped at `max_restarts = 1`) when unescaped lock-in persists.
+            let wants_restart = unescaped_lock_in_hit_budget
+                && planned_sup.budget.max_restarts > 0
+                && (planned_sup.grains_policy == ModelRealismPolicyIR::RestartAuto
+                    || planned_sup.nucleation_spot_policy == ModelRealismPolicyIR::RestartAuto);
+            if wants_restart && final_status == RunStatus::Completed {
+                if restart_auto_allowed_by_environment() {
+                    recorder.summary.restarts += 1;
+                    let restart_field = hysteresis_points
+                        .last()
+                        .map(|p| p.field_value_mT)
+                        .unwrap_or(0.0);
+                    recorder.emit(
+                        None,
+                        None,
+                        None,
+                        restart_field,
+                        None,
+                        None,
+                        "realism_restart",
+                        "restart_with_realism",
+                        "aborted_for_realism_restart",
+                        HysteresisSupervisorEventMetrics::default(),
+                        "Ideal-symmetry lock-in persisted past probe budget; restarting from point 0 with preflight realism lowered (max_restarts=1)",
+                        None,
+                    );
+                    let mut restarted_problem = problem.clone();
+                    if let StudyIR::Hysteresis {
+                        supervisor: Some(ref mut sup_ir),
+                        ..
+                    } = restarted_problem.study
+                    {
+                        if planned_sup.grains_policy == ModelRealismPolicyIR::RestartAuto {
+                            sup_ir.grains_policy = Some(ModelRealismPolicyIR::PreflightAuto);
+                            if sup_ir.grains_preset.is_none() {
+                                sup_ir.grains_preset = planned_sup.grains_preset.clone();
+                            }
+                        }
+                        if planned_sup.nucleation_spot_policy == ModelRealismPolicyIR::RestartAuto {
+                            sup_ir.nucleation_spot_policy =
+                                Some(ModelRealismPolicyIR::PreflightAuto);
+                            if sup_ir.nucleation_spot.is_none() {
+                                sup_ir.nucleation_spot = planned_sup.nucleation_spot.clone();
+                            }
+                        }
+                        sup_ir.budget = Some(SupervisorBudgetIR {
+                            max_restarts: 0,
+                            ..planned_sup.budget.clone()
+                        });
+                    }
+                    let restarted_plan =
+                        fullmag_plan::plan(&restarted_problem).map_err(|err| RunError {
+                            message: format!(
+                                "Hysteresis supervisor restart_auto re-planning failed: {err}"
+                            ),
+                        })?;
+                    let restarted_sup = restarted_plan
+                        .hysteresis_supervisor()
+                        .cloned()
+                        .ok_or_else(|| RunError {
+                            message: "Restarted hysteresis plan missing resolved supervisor"
+                                .to_string(),
+                        })?;
+                    let mut fresh_session = HysteresisBackendSession::new();
+                    fresh_session.live_field_min_interval = backend_session.live_field_min_interval;
+                    let restarted_stage_asset =
+                        crate::types::StageFemMeshAsset::build_from_backend_plan(
+                            &restarted_plan.backend_plan,
+                        );
+                    return run_planned_hysteresis_supervised_inner(
+                        &restarted_problem,
+                        &restarted_plan,
+                        restarted_stage_asset.as_ref().map(|a| &a.identity).or(fem_mesh_identity),
+                        until_seconds,
+                        output_dir,
+                        field_every_n,
+                        display_selection,
+                        interrupt_requested,
+                        initial_snapshot,
+                        stage_id,
+                        on_step,
+                        &mut fresh_session,
+                        restarted_sup,
+                        Some(recorder),
+                    );
+                } else {
+                    recorder.summary.advisories += 1;
+                    recorder.emit(
+                        None,
+                        None,
+                        None,
+                        hysteresis_points.last().map(|p| p.field_value_mT).unwrap_or(0.0),
+                        None,
+                        None,
+                        "realism_restart",
+                        "advise",
+                        "advisory",
+                        HysteresisSupervisorEventMetrics::default(),
+                        "CAS-pinned session cannot mutate inputs in-place for restart_auto; launch a comparison variant with realism enabled",
+                        Some(build_realism_advisory_payload(
+                            &planned_sup,
+                            vec![
+                                "Unescaped saddle lock-in hit probe budget under restart_auto in CAS-pinned environment".to_string(),
+                            ],
+                        )),
+                    );
+                }
+            }
+
+            // Sync final host magnetization ONCE after primary sweep completes.
+            if let Some(runtime) = mtj_runtime.as_ref().filter(|rt| rt.settle_on_session) {
+                current_m = runtime.session.copy_final_m()?;
+            } else if device_state_synced {
+                backend_session
+                    .sync_host_magnetization_if_device_resident(&plan.backend_plan, &mut current_m)?;
+            }
+        }
+
+        let mut metrics = calculate_metrics_with_saturation_result(
+            &hysteresis_points,
+            initial_protocol,
+            saturation.as_ref(),
+            preparation_field_mT,
+            &averaging.weighting,
+            saturation_result.as_ref(),
+        );
+        attach_hysteresis_electrical_metrics(
+            &mut metrics,
+            &hysteresis_points,
+            mtj_r_p_ref_ohm,
+            dc_bias_current,
+            resolved_circuit_id.as_deref(),
+        );
+        attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
+        metrics.auto_field_resolution = auto_field_resolution.clone();
+
+        annotate_hysteresis_points_for_artifact(&mut hysteresis_points, stage_id);
+        if let Some(states) = major_point_states.as_mut() {
+            for state in states {
+                if let Some(annotated) = hysteresis_points
+                    .iter()
+                    .find(|point| point.point_id == state.point.point_id)
+                {
+                    state.point = annotated.clone();
+                }
+            }
+        }
+
+        write_hysteresis_progress_artifacts(
+            output_dir,
+            &hysteresis_points,
+            &metrics,
+            &settle_trace,
+            effective_adaptive_refinement.as_ref(),
+            stage_id,
+        )?;
+
+        // Angular family variants (also supervised when present).
+        let mut angular_family_variant_runs: Vec<(String, HysteresisAngularFamilyVariantRun)> =
+            Vec::new();
+        if !stop_after_saturation_probe {
+            if let Some(family) = angular_family.as_ref() {
+                let active_variant_id =
+                    active_hysteresis_angular_variant_id(family, orientation.as_ref());
+                for (variant_idx, variant) in family.variants.iter().enumerate() {
+                    if active_variant_id
+                        .as_deref()
+                        .is_some_and(|active_id| active_id == variant.variant_id)
+                    {
+                        continue;
+                    }
+                    let variant_dir_name = sanitize_hysteresis_variant_id(&variant.variant_id);
+                    let variant_dir = output_dir
+                        .join("hysteresis_angular_family")
+                        .join(&variant_dir_name);
+                    fs::create_dir_all(&variant_dir).map_err(|error| RunError {
+                        message: format!(
+                            "Failed to create hysteresis angular-family variant directory '{}': {}",
+                            variant_dir.display(),
+                            error
+                        ),
+                    })?;
+                    let variant_u_H = hysteresis_field_axis(Some(&variant.orientation), None);
+                    let variant_meas_axis = variant
+                        .measurement_axis
+                        .as_ref()
+                        .unwrap_or(measurement_axis);
+                    let variant_u_meas =
+                        hysteresis_measurement_axis(variant_meas_axis, variant_u_H, plan)?;
+                    let (v_min, v_max, v_step) = if let Some(auto_cfg) = auto_field_schedule
+                        .as_ref()
+                        .filter(|cfg| cfg.angular_policy == "per_variant")
+                    {
+                        let variant_auto = resolve_hysteresis_auto_field_runtime(
+                            &plan.backend_plan,
+                            &fem_mesh_generation_id,
+                            problem,
+                            &family_initial_m,
+                            variant_u_H,
+                            None,
+                            resolved_bias.bias_field_mT,
+                            *field_min_mT,
+                            *field_max_mT,
+                            *field_step_mT,
+                            initial_protocol,
+                            branch_mode,
+                            saturation.as_ref(),
+                            effective_adaptive_refinement.as_ref(),
+                            auto_cfg,
+                            settle_pipeline.as_ref(),
+                            until_seconds,
+                            display_selection,
+                            interrupt_requested,
+                            false,
+                            on_step,
+                            &mut performance,
+                            backend_session,
+                        )?;
+                        final_status = combine_run_status(final_status, variant_auto.status);
+                        merge_hysteresis_execution_provenance(
+                            &mut final_execution_provenance,
+                            &variant_auto.execution_provenance,
+                        );
+                        append_stage_steps(
+                            &mut steps_stats,
+                            &mut global_step_count,
+                            variant_auto.steps,
+                        );
+                        (
+                            Some(variant_auto.resolution.resolved_field_min_mT),
+                            Some(variant_auto.resolution.resolved_field_max_mT),
+                            Some(variant_auto.resolution.resolved_field_step_mT),
+                        )
+                    } else {
+                        (
+                            effective_field_min_mT,
+                            effective_field_max_mT,
+                            effective_field_step_mT,
+                        )
+                    };
+                    let variant_sweep_plan = materialize_hysteresis_field_plan(
+                        v_min,
+                        v_max,
+                        v_step,
+                        field_values_mT.as_deref(),
+                        field_schedule.as_ref(),
+                        schedule_refinements.as_deref(),
+                        branch_mode,
+                    );
+                    let variant_specs = build_supervised_branch_specs(
+                        &variant_sweep_plan,
+                        v_min,
+                        v_max,
+                        v_step,
+                        field_values_mT.as_deref(),
+                        field_schedule.as_ref(),
+                        schedule_refinements.as_deref(),
+                        None,
+                        branch_mode,
+                        &planned_sup.adaptive_step,
+                    );
+                    nominal_total_points += variant_specs
+                        .iter()
+                        .map(|b| b.nominal_point_count)
+                        .sum::<usize>();
+                    let mut variant_m = family_initial_m.clone();
+                    let mut variant_synced = false;
+                    let mut variant_points = Vec::new();
+                    let mut variant_trace = Vec::new();
+                    let mut variant_steps = Vec::new();
+                    let mut variant_step_count = 0u64;
+                    let mut variant_status = RunStatus::Completed;
+                    let mut variant_prov = crate::types::ExecutionProvenance::default();
+                    let mut variant_last_snap = None;
+                    let mut variant_lock_flag = false;
+                    let mut variant_mtj: Option<HysteresisMtjRuntime> = None;
+                    let mut variant_rp = 0.0;
+                    let mut variant_parent_states = None;
+
+                    for v_spec in variant_specs {
+                        run_supervised_branch(
+                            v_spec,
+                            &planned_sup,
+                            &mut recorder,
+                            plan,
+                            &fem_mesh_generation_id,
+                            problem,
+                            &variant_dir,
+                            variant_u_H,
+                            variant_u_meas,
+                            resolved_bias,
+                            &averaging,
+                            total_moment_am2,
+                            Some(&variant.orientation),
+                            variant_meas_axis,
+                            "angular_family_variant",
+                            None,
+                            None,
+                            None,
+                            None,
+                            storage.as_ref(),
+                            settle_pipeline.as_ref(),
+                            None,
+                            until_seconds,
+                            field_every_n,
+                            display_selection,
+                            interrupt_requested,
+                            stage_id,
+                            on_step,
+                            &mut performance,
+                            backend_session,
+                            None,
+                            &mut variant_mtj,
+                            &mut variant_rp,
+                            0.0,
+                            None,
+                            per_layer_magnetization_flag,
+                            false,
+                            Some(variant_idx as u32),
+                            None,
+                            false,
+                            &mut variant_m,
+                            &mut variant_synced,
+                            &mut variant_points,
+                            &mut variant_trace,
+                            &mut variant_steps,
+                            &mut variant_step_count,
+                            &mut variant_parent_states,
+                            &mut variant_status,
+                            &mut variant_prov,
+                            &mut variant_last_snap,
+                            &mut variant_lock_flag,
+                        )?;
+                    }
+                    let mut v_metrics = calculate_metrics_with_weighting(
+                        &variant_points,
+                        "angular_family_variant",
+                        None,
+                        None,
+                        &averaging.weighting,
+                    );
+                    attach_hysteresis_bias_provenance(&mut v_metrics, resolved_bias);
+                    annotate_hysteresis_points_for_artifact(&mut variant_points, stage_id);
+                    write_hysteresis_progress_artifacts(
+                        &variant_dir,
+                        &variant_points,
+                        &v_metrics,
+                        &variant_trace,
+                        None,
+                        stage_id,
+                    )?;
+                    final_status = combine_run_status(final_status, variant_status);
+                    merge_hysteresis_execution_provenance(
+                        &mut final_execution_provenance,
+                        &variant_prov,
+                    );
+                    append_stage_steps(
+                        &mut steps_stats,
+                        &mut global_step_count,
+                        variant_steps.clone(),
+                    );
+                    angular_family_variant_runs.push((
+                        variant.variant_id.clone(),
+                        HysteresisAngularFamilyVariantRun {
+                            point_count: variant_points.len(),
+                            points_path: format!(
+                                "hysteresis_angular_family/{variant_dir_name}/hysteresis_points.json"
+                            ),
+                            metrics_path: format!(
+                                "hysteresis_angular_family/{variant_dir_name}/hysteresis_metrics.json"
+                            ),
+                            settle_trace_path: format!(
+                                "hysteresis_angular_family/{variant_dir_name}/hysteresis_settle_trace.json"
+                            ),
+                            status: variant_status,
+                            steps: variant_steps,
+                            execution_provenance: variant_prov,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Explicitly user-authored post-hoc adaptive_refinement remains respected.
+        if !stop_after_saturation_probe {
+            if let (Some(policy), Some(states)) = (
+                effective_adaptive_refinement.as_ref(),
+                major_point_states.as_deref(),
+            ) {
+                let adaptive_run = run_hysteresis_adaptive_refinement(
+                    policy,
+                    states,
+                    plan,
+                    &fem_mesh_generation_id,
+                    problem,
+                    output_dir,
+                    u_H,
+                    u_meas,
+                    &averaging,
+                    storage.as_ref(),
+                    settle_pipeline.as_ref(),
+                    until_seconds,
+                    field_every_n,
+                    display_selection,
+                    interrupt_requested,
+                    stage_id,
+                    on_step,
+                    &mut performance,
+                    backend_session,
+                )?;
+                final_status = combine_run_status(final_status, adaptive_run.status);
+                merge_hysteresis_execution_provenance(
+                    &mut final_execution_provenance,
+                    &adaptive_run.execution_provenance,
+                );
+                if policy.include_in_metrics {
+                    let metric_points = hysteresis_points_with_adaptive_refinement(
+                        &hysteresis_points,
+                        &adaptive_run.artifact.points,
+                    );
+                    metrics = calculate_metrics_with_saturation_result(
+                        &metric_points,
+                        initial_protocol,
+                        saturation.as_ref(),
+                        preparation_field_mT,
+                        &averaging.weighting,
+                        saturation_result.as_ref(),
+                    );
+                    attach_hysteresis_electrical_metrics(
+                        &mut metrics,
+                        &metric_points,
+                        mtj_r_p_ref_ohm,
+                        dc_bias_current,
+                        resolved_circuit_id.as_deref(),
+                    );
+                    attach_hysteresis_bias_provenance(&mut metrics, resolved_bias);
+                    metrics.auto_field_resolution = auto_field_resolution.clone();
+                    write_hysteresis_json_artifact(output_dir, "hysteresis_metrics.json", &metrics)?;
+                }
+                append_stage_steps(&mut steps_stats, &mut global_step_count, adaptive_run.steps);
+                write_hysteresis_json_artifact(
+                    output_dir,
+                    "hysteresis_adaptive_refinement.json",
+                    &adaptive_run.artifact,
+                )?;
+            }
+        }
+
+        if !stop_after_saturation_probe {
+            if let Some(minor_loops) = minor_loops.as_deref() {
+                let artifact = if let Some(states) = major_point_states.as_deref() {
+                    let minor_run = run_hysteresis_minor_loops(
+                        minor_loops,
+                        states,
+                        plan,
+                        &fem_mesh_generation_id,
+                        problem,
+                        output_dir,
+                        u_H,
+                        u_meas,
+                        &averaging,
+                        storage.as_ref(),
+                        settle_pipeline.as_ref(),
+                        until_seconds,
+                        field_every_n,
+                        display_selection,
+                        interrupt_requested,
+                        stage_id,
+                        on_step,
+                        &mut performance,
+                        backend_session,
+                    )?;
+                    final_status = combine_run_status(final_status, minor_run.status);
+                    merge_hysteresis_execution_provenance(
+                        &mut final_execution_provenance,
+                        &minor_run.execution_provenance,
+                    );
+                    append_stage_steps(&mut steps_stats, &mut global_step_count, minor_run.steps);
+                    minor_run.loops
+                } else {
+                    build_hysteresis_minor_loops(minor_loops, &hysteresis_points, stage_id)
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&artifact) {
+                    fs::write(output_dir.join("hysteresis_minor_loops.json"), json).ok();
+                }
+            }
+        }
+
+        if let Some(saturation_result) = saturation_result {
+            if let Ok(json) = serde_json::to_string_pretty(&saturation_result) {
+                fs::write(output_dir.join("hysteresis_saturation.json"), json).ok();
+            }
+        }
+        if let Some(family) = angular_family.as_ref() {
+            let artifact = build_hysteresis_angular_family_artifact(
+                family,
+                orientation.as_ref(),
+                measurement_axis,
+                &hysteresis_points,
+                &angular_family_variant_runs,
+                stage_id,
+            );
+            write_hysteresis_json_artifact(
+                output_dir,
+                "hysteresis_angular_family.json",
+                &artifact,
+            )?;
+        }
+        if (record_electrical || track_vortex_in_hysteresis) && !hysteresis_points.is_empty() {
+            write_hysteresis_electrical_observables_zarr(output_dir, &hysteresis_points)?;
+        }
+
+        // Persist finalized supervisor log + summary and link from execution provenance.
+        recorder.summary.estimated_points_saved =
+            (nominal_total_points as i64) - (recorder.summary.accepted_points as i64);
+        recorder.flush_artifacts()?;
+        final_execution_provenance.hysteresis_supervisor = Some(recorder.summary.clone());
+
+        finalize_hysteresis_execution_provenance(problem, &mut final_execution_provenance)?;
+        write_hysteresis_json_artifact(
+            output_dir,
+            "hysteresis_execution_provenance.json",
+            &final_execution_provenance,
+        )?;
+
+        if mtj_electrical_active {
+            let mut hysteresis_executed = ExecutedRun {
+                result: RunResult {
+                    status: final_status,
+                    steps: steps_stats.clone(),
+                    final_magnetization: current_m.clone(),
+                    completion: None,
+                },
+                initial_magnetization: family_initial_m,
+                field_snapshots: Vec::new(),
+                field_snapshot_count: 0,
+                auxiliary_artifacts: Vec::new(),
+                provenance: final_execution_provenance.clone(),
+            };
+            crate::attach_plan_integrator_resolution(&mut hysteresis_executed, plan);
+            crate::physics_graph_execution::attach_executed_module_ids(
+                problem,
+                &mut hysteresis_executed,
+            )?;
+            crate::artifacts::write_artifacts(
+                output_dir,
+                problem,
+                plan,
+                &hysteresis_executed,
+                None,
+            )
+            .map_err(|error| RunError {
+                message: format!("Failed to write MTJ hysteresis metadata artifacts: {error}"),
+            })?;
+        }
+
+        Ok(RunResult {
+            status: final_status,
+            steps: steps_stats,
+            final_magnetization: current_m,
+            completion: None,
+        })
+    })();
+    crate::run_performance_integration::finish(&mut performance, &result);
+    result
+}
+
 struct HysteresisMtjSettledPoint {
     status: RunStatus,
     trace: Vec<HysteresisSettleTraceEntry>,
@@ -2391,6 +6347,7 @@ fn merge_hysteresis_execution_provenance(
     let previous_gpu_receipt = accumulated.fem_gpu_execution_receipt.take();
     let previous_gpu_selection = accumulated.gpu_selection.take();
     let previous_fem_poisson_demag = accumulated.fem_poisson_demag.take();
+    let previous_supervisor = accumulated.hysteresis_supervisor.take();
     *accumulated = next.clone();
 
     if accumulated.fem_gpu_execution_receipt.is_none() {
@@ -2401,6 +6358,9 @@ fn merge_hysteresis_execution_provenance(
     }
     if accumulated.fem_poisson_demag.is_none() {
         accumulated.fem_poisson_demag = previous_fem_poisson_demag;
+    }
+    if accumulated.hysteresis_supervisor.is_none() {
+        accumulated.hysteresis_supervisor = previous_supervisor;
     }
 
     accumulated
@@ -4414,6 +8374,10 @@ struct HysteresisBackendSession {
     fdm_multilayer_cuda: crate::fdm::gpu::cuda::multilayer::PersistentCudaMultilayerSession,
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     fem_native: crate::native_fem::PersistentNativeFemSession,
+    /// Pre-allocated CPU host ring buffer for FDM CPU & non-persistent fallback lanes.
+    cpu_ring: Option<crate::hysteresis_supervisor::CpuHostRingBuffer>,
+    supervisor_ring_slot_count: u32,
+    supervisor_needs_thermal_prealloc: bool,
     /// Wall-clock gate of the caller's live cadence. Every settle step keeps
     /// it, so a fast minimizer does not copy the full field on each iteration.
     live_field_min_interval: std::time::Duration,
@@ -4430,6 +8394,215 @@ impl HysteresisBackendSession {
                 crate::fdm::gpu::cuda::multilayer::PersistentCudaMultilayerSession::new(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
             fem_native: crate::native_fem::PersistentNativeFemSession::new(),
+            cpu_ring: None,
+            supervisor_ring_slot_count: 0,
+            supervisor_needs_thermal_prealloc: false,
+        }
+    }
+
+    fn configure_supervisor(
+        &mut self,
+        slot_count: u32,
+        needs_thermal_prealloc: bool,
+        spin_count: usize,
+    ) -> Result<(), RunError> {
+        self.supervisor_ring_slot_count = slot_count;
+        self.supervisor_needs_thermal_prealloc = needs_thermal_prealloc;
+        #[cfg(feature = "cuda")]
+        {
+            self.fdm_cuda
+                .configure_supervisor(slot_count, needs_thermal_prealloc);
+            self.fdm_multilayer_cuda
+                .configure_supervisor(slot_count, needs_thermal_prealloc);
+        }
+        #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+        self.fem_native
+            .configure_supervisor(slot_count, needs_thermal_prealloc);
+        self.cpu_ring = if slot_count > 0 {
+            Some(crate::hysteresis_supervisor::CpuHostRingBuffer::new(
+                slot_count, spin_count,
+            )?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn has_active_persistent_device_backend(&self, backend_plan: &BackendPlanIR) -> bool {
+        match backend_plan {
+            BackendPlanIR::Fdm(_) => {
+                #[cfg(feature = "cuda")]
+                {
+                    self.fdm_cuda.has_active_backend()
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    false
+                }
+            }
+            BackendPlanIR::FdmMultilayer(_) => {
+                #[cfg(feature = "cuda")]
+                {
+                    self.fdm_multilayer_cuda.has_active_backend()
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    false
+                }
+            }
+            BackendPlanIR::Fem(_) => {
+                #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+                {
+                    self.fem_native.has_active_backend()
+                }
+                #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+                {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn supervisor_save_slot(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        slot: u32,
+        cpu_m: &[[f64; 3]],
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(_) if self.fdm_cuda.has_active_backend() => {
+                self.fdm_cuda.supervisor_save_slot(slot)
+            }
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::FdmMultilayer(_) if self.fdm_multilayer_cuda.has_active_backend() => {
+                self.fdm_multilayer_cuda.supervisor_save_slot(slot)
+            }
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            BackendPlanIR::Fem(_) if self.fem_native.has_active_backend() => {
+                self.fem_native.supervisor_save_slot(slot)
+            }
+            _ => {
+                let ring = self.cpu_ring.as_mut().ok_or_else(|| RunError {
+                    message: "Supervisor CPU ring buffer not configured".to_string(),
+                })?;
+                ring.save_slot(slot, cpu_m)
+            }
+        }
+    }
+
+    fn supervisor_restore_slot(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        slot: u32,
+        cpu_m: &mut [[f64; 3]],
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(_) if self.fdm_cuda.has_active_backend() => {
+                self.fdm_cuda.supervisor_restore_slot(slot)
+            }
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::FdmMultilayer(_) if self.fdm_multilayer_cuda.has_active_backend() => {
+                self.fdm_multilayer_cuda.supervisor_restore_slot(slot)
+            }
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            BackendPlanIR::Fem(_) if self.fem_native.has_active_backend() => {
+                self.fem_native.supervisor_restore_slot(slot)
+            }
+            _ => {
+                let ring = self.cpu_ring.as_ref().ok_or_else(|| RunError {
+                    message: "Supervisor CPU ring buffer not configured".to_string(),
+                })?;
+                ring.restore_slot(slot, cpu_m)
+            }
+        }
+    }
+
+    fn supervisor_perturb(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        cpu_m: &mut [[f64; 3]],
+        angle_rad: f64,
+        mode_flags: u32,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(_) if self.fdm_cuda.has_active_backend() => {
+                self.fdm_cuda.supervisor_perturb(angle_rad, mode_flags, seed)
+            }
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::FdmMultilayer(_) if self.fdm_multilayer_cuda.has_active_backend() => {
+                self.fdm_multilayer_cuda
+                    .supervisor_perturb(angle_rad, mode_flags, seed)
+            }
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            BackendPlanIR::Fem(_) if self.fem_native.has_active_backend() => {
+                self.fem_native
+                    .supervisor_perturb(angle_rad, mode_flags, seed)
+            }
+            _ => crate::hysteresis_supervisor::perturb_backend_cpu_magnetization_rayon(
+                backend_plan,
+                cpu_m,
+                angle_rad,
+                mode_flags,
+                seed,
+            ),
+        }
+    }
+
+    fn supervisor_set_thermal(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        temperature_k: f64,
+        seed: u64,
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(_) if self.fdm_cuda.has_active_backend() => {
+                self.fdm_cuda.supervisor_set_thermal(temperature_k, seed)
+            }
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::FdmMultilayer(_) if self.fdm_multilayer_cuda.has_active_backend() => {
+                self.fdm_multilayer_cuda
+                    .supervisor_set_thermal(temperature_k, seed)
+            }
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            BackendPlanIR::Fem(_) if self.fem_native.has_active_backend() => {
+                self.fem_native.supervisor_set_thermal(temperature_k, seed)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn sync_host_magnetization_if_device_resident(
+        &self,
+        backend_plan: &BackendPlanIR,
+        cpu_m: &mut Vec<[f64; 3]>,
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(fdm) if self.fdm_cuda.has_active_backend() => {
+                *cpu_m = self
+                    .fdm_cuda
+                    .copy_resident_m(fdm.initial_magnetization.len())?;
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::FdmMultilayer(ml) if self.fdm_multilayer_cuda.has_active_backend() => {
+                *cpu_m = self.fdm_multilayer_cuda.copy_resident_m(ml)?;
+                Ok(())
+            }
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            BackendPlanIR::Fem(fem) if self.fem_native.has_active_backend() => {
+                *cpu_m = self
+                    .fem_native
+                    .copy_resident_m(fem.initial_magnetization.len())?;
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -4477,6 +8650,20 @@ impl HysteresisBackendSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SupervisorStepOptions {
+    /// Use device-resident persistent session with `skip_m_download = true` (zero `copy_m`).
+    device_resident_no_download: bool,
+    /// Persistent backend already holds the current magnetization on device (zero H2D upload).
+    use_device_state: bool,
+    /// Optional in-place `(temperature_K, thermal_seed)` override for thermal kick / isothermal dwell.
+    thermal_override: Option<(f64, u64)>,
+    /// Optional in-place integrator override (e.g. `IntegratorChoice::Heun` for thermal sLLG).
+    integrator_override: Option<fullmag_ir::IntegratorChoice>,
+    /// Run fixed-step dynamics (`relaxation = None`) for thermal kick / isothermal dwell.
+    disable_relaxation_for_heun_dynamics: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_settle_step_at_field(
     backend_plan: &BackendPlanIR,
@@ -4498,6 +8685,51 @@ fn execute_settle_step_at_field(
     backend_session: &mut HysteresisBackendSession,
     terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 ) -> Result<ExecutedRun, RunError> {
+    execute_settle_step_at_field_with_options(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        initial_magnetization,
+        H_ext,
+        control,
+        until_seconds,
+        timestep_override,
+        step_alpha_override,
+        field_every_n,
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        hysteresis_progress,
+        on_step,
+        performance,
+        backend_session,
+        terminal_vortex,
+        SupervisorStepOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_settle_step_at_field_with_options(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    initial_magnetization: &[[f64; 3]],
+    H_ext: [f64; 3],
+    control: RelaxationControlIR,
+    until_seconds: f64,
+    timestep_override: Option<f64>,
+    step_alpha_override: Option<f64>,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    hysteresis_progress: Option<(Option<usize>, f64, usize, &SettleStepIR)>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
+    terminal_vortex: Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    options: SupervisorStepOptions,
+) -> Result<ExecutedRun, RunError> {
     performance.begin_hysteresis_segment();
     let _ = display_selection;
     match backend_plan {
@@ -4507,9 +8739,30 @@ fn execute_settle_step_at_field(
                 mutated_fdm.material.damping = alpha;
                 mutated_fdm.material.alpha_field = None;
             }
-            mutated_fdm.initial_magnetization = initial_magnetization.to_vec();
+            if !options.use_device_state {
+                mutated_fdm.initial_magnetization = initial_magnetization.to_vec();
+            }
             mutated_fdm.external_field = Some(H_ext);
-            mutated_fdm.relaxation = Some(control);
+            mutated_fdm.relaxation = if options.disable_relaxation_for_heun_dynamics {
+                None
+            } else {
+                Some(control)
+            };
+            if let Some(integrator) = options.integrator_override {
+                mutated_fdm.integrator = Some(integrator);
+            }
+            if let Some((temp_k, seed)) = options.thermal_override {
+                if temp_k > 0.0 {
+                    mutated_fdm.temperature = Some(temp_k);
+                    mutated_fdm.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        policy: fullmag_ir::SeedPolicy::Fixed,
+                        seed: Some(seed),
+                    });
+                } else {
+                    mutated_fdm.temperature = None;
+                    mutated_fdm.thermal_seed_config = None;
+                }
+            }
             ensure_fdm_settle_timestep(&mut mutated_fdm);
             if let Some(dt) = timestep_override {
                 mutated_fdm.fixed_timestep = Some(dt);
@@ -4549,7 +8802,17 @@ fn execute_settle_step_at_field(
                         && mutated_fdm.fdm_gpu_charge_transports.is_empty()
                         && !has_dynamic_field_drive =>
                 {
-                    if let Some(vt) = terminal_vortex {
+                    if options.device_resident_no_download {
+                        backend_session.fdm_cuda.execute_cuda_fdm_device_resident(
+                            problem.backend_policy.requested_backend,
+                            &requested_device,
+                            problem.validation_profile.execution_mode,
+                            &mutated_fdm,
+                            until_seconds,
+                            terminal_vortex.map(|vt| &vt.config),
+                            options.use_device_state,
+                        )?
+                    } else if let Some(vt) = terminal_vortex {
                         backend_session.fdm_cuda.execute_cuda_fdm_with_terminal_vortex(
                             problem.backend_policy.requested_backend,
                             &requested_device,
@@ -4578,6 +8841,9 @@ fn execute_settle_step_at_field(
                 }
                 engine => {
                     backend_session.clear_fdm();
+                    if options.use_device_state {
+                        mutated_fdm.initial_magnetization = initial_magnetization.to_vec();
+                    }
                     if let Some(vt) = terminal_vortex {
                         dispatch::execute_fdm_in_mode_with_terminal_vortex(
                             engine,
@@ -4622,9 +8888,30 @@ fn execute_settle_step_at_field(
                 mutated_fem.material.damping = alpha;
                 mutated_fem.material.alpha_field = None;
             }
-            mutated_fem.initial_magnetization = initial_magnetization.to_vec();
+            if !options.use_device_state {
+                mutated_fem.initial_magnetization = initial_magnetization.to_vec();
+            }
             mutated_fem.external_field = Some(H_ext);
-            mutated_fem.relaxation = Some(control);
+            mutated_fem.relaxation = if options.disable_relaxation_for_heun_dynamics {
+                None
+            } else {
+                Some(control)
+            };
+            if let Some(integrator) = options.integrator_override {
+                mutated_fem.integrator = Some(integrator);
+            }
+            if let Some((temp_k, seed)) = options.thermal_override {
+                if temp_k > 0.0 {
+                    mutated_fem.temperature = Some(temp_k);
+                    mutated_fem.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        policy: fullmag_ir::SeedPolicy::Fixed,
+                        seed: Some(seed),
+                    });
+                } else {
+                    mutated_fem.temperature = None;
+                    mutated_fem.thermal_seed_config = None;
+                }
+            }
             ensure_fem_settle_timestep(&mut mutated_fem);
             if let Some(dt) = timestep_override {
                 mutated_fem.fixed_timestep = Some(dt);
@@ -4663,8 +8950,23 @@ fn execute_settle_step_at_field(
                 )
             });
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-            if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
-                let mut executed = if let Some(tracker) = fem_vortex_tracker.as_ref() {
+            if crate::native_fem::PersistentNativeFemSession::is_eligible_with_supervisor(
+                &mutated_fem,
+                backend_session.supervisor_needs_thermal_prealloc,
+            ) {
+                let mut executed = if options.device_resident_no_download {
+                    backend_session
+                        .fem_native
+                        .execute_relax_with_context_device_resident(
+                            engine_kind,
+                            &mutated_fem,
+                            &stage_context,
+                            until_seconds,
+                            fullmag_ir::ExecutionMode::Strict,
+                            fem_vortex_tracker.as_ref(),
+                            options.use_device_state,
+                        )?
+                } else if let Some(tracker) = fem_vortex_tracker.as_ref() {
                     backend_session
                         .fem_native
                         .execute_relax_with_context_and_vortex(
@@ -4697,6 +8999,9 @@ fn execute_settle_step_at_field(
                 return Ok(executed);
             }
             backend_session.clear_fem();
+            if options.use_device_state {
+                mutated_fem.initial_magnetization = initial_magnetization.to_vec();
+            }
             let physics_execution_context =
                 crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
                     problem,
@@ -4728,7 +9033,10 @@ fn execute_settle_step_at_field(
                 } => *dc_bias_current,
                 _ => 0.0,
             };
-            if dc_bias_current != 0.0 && relaxation_algorithm_is_direct_minimizer(control.algorithm) {
+            if dc_bias_current != 0.0
+                && !options.disable_relaxation_for_heun_dynamics
+                && relaxation_algorithm_is_direct_minimizer(control.algorithm)
+            {
                 return Err(RunError {
                     message: format!(
                         "{}: nonzero dc_bias_current={dc_bias_current:.3e} A forbids conservative direct minimizer '{}'",
@@ -4738,29 +9046,31 @@ fn execute_settle_step_at_field(
                 });
             }
             let mut mutated_ml = multilayer.clone();
-            let mut offset = 0usize;
-            for layer in &mut mutated_ml.layers {
-                let count = layer.initial_magnetization.len();
-                let end = offset.checked_add(count).ok_or_else(|| RunError {
-                    message: "Multilayer hysteresis initial magnetization slice overflow"
-                        .to_string(),
-                })?;
-                let slice = initial_magnetization.get(offset..end).ok_or_else(|| RunError {
-                    message: format!(
-                        "Multilayer hysteresis state length mismatch: expected at least {end} cells, got {}",
-                        initial_magnetization.len()
-                    ),
-                })?;
-                layer.initial_magnetization = slice.to_vec();
-                offset = end;
-            }
-            if offset != initial_magnetization.len() {
-                return Err(RunError {
-                    message: format!(
-                        "Multilayer hysteresis state length mismatch: expected {offset} cells, got {}",
-                        initial_magnetization.len()
-                    ),
-                });
+            if !options.use_device_state {
+                let mut offset = 0usize;
+                for layer in &mut mutated_ml.layers {
+                    let count = layer.initial_magnetization.len();
+                    let end = offset.checked_add(count).ok_or_else(|| RunError {
+                        message: "Multilayer hysteresis initial magnetization slice overflow"
+                            .to_string(),
+                    })?;
+                    let slice = initial_magnetization.get(offset..end).ok_or_else(|| RunError {
+                        message: format!(
+                            "Multilayer hysteresis state length mismatch: expected at least {end} cells, got {}",
+                            initial_magnetization.len()
+                        ),
+                    })?;
+                    layer.initial_magnetization = slice.to_vec();
+                    offset = end;
+                }
+                if offset != initial_magnetization.len() {
+                    return Err(RunError {
+                        message: format!(
+                            "Multilayer hysteresis state length mismatch: expected {offset} cells, got {}",
+                            initial_magnetization.len()
+                        ),
+                    });
+                }
             }
             if let Some(alpha) = step_alpha_override.filter(|v| v.is_finite() && *v > 0.0) {
                 for layer in &mut mutated_ml.layers {
@@ -4784,7 +9094,26 @@ fn execute_settle_step_at_field(
                 }
             }
             mutated_ml.external_field = Some(H_ext);
-            mutated_ml.relaxation = Some(control);
+            mutated_ml.relaxation = if options.disable_relaxation_for_heun_dynamics {
+                None
+            } else {
+                Some(control)
+            };
+            if let Some(integrator) = options.integrator_override {
+                mutated_ml.integrator = integrator;
+            }
+            if let Some((temp_k, seed)) = options.thermal_override {
+                if temp_k > 0.0 {
+                    mutated_ml.temperature = Some(temp_k);
+                    mutated_ml.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        policy: fullmag_ir::SeedPolicy::Fixed,
+                        seed: Some(seed),
+                    });
+                } else {
+                    mutated_ml.temperature = None;
+                    mutated_ml.thermal_seed_config = None;
+                }
+            }
             ensure_fdm_multilayer_settle_timestep(&mut mutated_ml);
             if let Some(dt) = timestep_override {
                 mutated_ml.fixed_timestep = Some(dt);
@@ -4815,17 +9144,40 @@ fn execute_settle_step_at_field(
             .without_full_catalog();
             let mut executed = match resolution.engine {
                 #[cfg(feature = "cuda")]
-                dispatch::FdmEngine::CudaFdm => backend_session
-                    .fdm_multilayer_cuda
-                    .execute_cuda_fdm_multilayer(
-                        &mutated_ml,
-                        until_seconds,
-                        multilayer_outputs,
-                        Some((&grid, live_cadence, None, &mut live_on_step)),
-                        None,
-                    )?,
+                dispatch::FdmEngine::CudaFdm => {
+                    if options.device_resident_no_download {
+                        backend_session
+                            .fdm_multilayer_cuda
+                            .execute_cuda_fdm_multilayer_device_resident(
+                                &mutated_ml,
+                                until_seconds,
+                                multilayer_outputs,
+                                options.use_device_state,
+                            )?
+                    } else {
+                        backend_session
+                            .fdm_multilayer_cuda
+                            .execute_cuda_fdm_multilayer(
+                                &mutated_ml,
+                                until_seconds,
+                                multilayer_outputs,
+                                Some((&grid, live_cadence, None, &mut live_on_step)),
+                                None,
+                            )?
+                    }
+                }
                 engine => {
                     backend_session.clear_fdm();
+                    if options.use_device_state {
+                        let mut offset = 0usize;
+                        for layer in &mut mutated_ml.layers {
+                            let count = layer.initial_magnetization.len();
+                            if let Some(slice) = initial_magnetization.get(offset..offset + count) {
+                                layer.initial_magnetization = slice.to_vec();
+                            }
+                            offset += count;
+                        }
+                    }
                     dispatch::execute_fdm_multilayer(
                         engine,
                         &mutated_ml,
@@ -9156,6 +13508,7 @@ mod tests {
             circuit_id: None,
             bias_field_mT: None,
             dynamics: None,
+            supervisor: None,
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -14967,6 +19320,7 @@ mod tests {
             circuit_id: None,
             bias_field_mT: Some([0.0, 0.5, 0.0]),
             dynamics: None,
+            supervisor: None,
             sampling: fullmag_ir::SamplingIR {
                 outputs: vec![],
                 table_autosave: None,
@@ -15120,6 +19474,7 @@ mod tests {
             circuit_id: None,
             bias_field_mT: Some([20.0, 0.0, 0.0]),
             dynamics: None,
+            supervisor: None,
             sampling: fullmag_ir::SamplingIR {
                 outputs: vec![],
                 table_autosave: None,
@@ -15164,5 +19519,743 @@ mod tests {
             (center + 20.0).abs() < 1e-6,
             "bounds must recenter around -bias_parallel (-20 mT), got center={center}"
         );
+    }
+
+    fn ideal_pbc_stoner_wohlfarth_problem(
+        device: &str,
+        supervisor: Option<fullmag_ir::HysteresisSupervisorIR>,
+        bias_field_mT: Option<[f64; 3]>,
+        settle_step: SettleStepIR,
+    ) -> ProblemIR {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": device, "precision": "double"}),
+        );
+        problem.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Box {
+            name: "pbc_film".to_string(),
+            size: [32e-9, 32e-9, 4e-9],
+        }];
+        problem.regions = vec![fullmag_ir::RegionIR {
+            name: "pbc_region".to_string(),
+            geometry: "pbc_film".to_string(),
+        }];
+        // Analytical Stoner-Wohlfarth anisotropy field H_K = 2*Ku1/Ms = 2*20e3/800e3 = 50 mT.
+        problem.materials = vec![fullmag_ir::MaterialIR {
+            name: "UniaxialFilm".to_string(),
+            saturation_magnetisation: 800e3,
+            exchange_stiffness: 13e-12,
+            damping: 0.5,
+            uniaxial_anisotropy: Some(2.0e4),
+            anisotropy_axis: Some([1.0, 0.0, 0.0]),
+            ..fullmag_ir::MaterialIR::default()
+        }];
+        problem.magnets = vec![fullmag_ir::MagnetIR {
+            object_id: Some("pbc_film_obj".to_string()),
+            name: "pbc_film".to_string(),
+            region: "pbc_region".to_string(),
+            material: "UniaxialFilm".to_string(),
+            initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [1.0, 0.0, 0.0],
+            }),
+            absorbing_boundary: None,
+        }];
+        problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+        problem.pbc = Some(fullmag_ir::FdmPeriodicityIR {
+            axes: [
+                fullmag_ir::AxisBoundary::Periodic,
+                fullmag_ir::AxisBoundary::Periodic,
+                fullmag_ir::AxisBoundary::Open,
+            ],
+            demag: fullmag_ir::FdmDemagPeriodicityIR::TruncatedImages,
+            image_counts: Some([2, 2, 0]),
+        });
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: Some(fullmag_ir::FdmHintsIR {
+                cell: [8e-9, 8e-9, 4e-9],
+                default_cell: None,
+                per_magnet: None,
+                demag: None,
+                boundary_correction: None,
+                boundary_phi_floor: None,
+                boundary_delta_min: None,
+                projection_policy: None,
+            }),
+            fem: None,
+            hybrid: None,
+        });
+        problem.study = StudyIR::Hysteresis {
+            field_min_mT: Some(-100.0),
+            field_max_mT: Some(100.0),
+            field_step_mT: Some(20.0),
+            field_values_mT: None,
+            field_unit_provenance: None,
+            direction: Some([1.0, 0.0, 0.0]),
+            orientation: None,
+            measurement_axis: fullmag_ir::MeasurementAxisIR::field_axis(),
+            angular_family: None,
+            initial_protocol: "as_authored".to_string(),
+            initial_state_ref: None,
+            saturation: None,
+            branch_mode: "major_loop".to_string(),
+            settle_pipeline: Some(SettlePipelineIR::Sequence {
+                steps: vec![settle_step],
+            }),
+            storage: None,
+            field_schedule: None,
+            schedule_refinements: None,
+            adaptive_refinement: None,
+            auto_field_schedule: None,
+            minor_loops: None,
+            record_electrical: false,
+            per_layer_magnetization: false,
+            dc_bias_current: 0.0,
+            circuit_id: None,
+            bias_field_mT,
+            dynamics: None,
+            supervisor,
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![],
+                table_autosave: None,
+                stage_autosave: None,
+            },
+        };
+        problem
+    }
+
+    fn default_pg_bb_settle_step(max_steps: u32, on_non_convergence: &str) -> SettleStepIR {
+        SettleStepIR::Minimize {
+            method: "projected_gradient_bb".to_string(),
+            torque_tolerance: 10.0,
+            energy_tolerance: 1e-22,
+            max_steps,
+            applies_to: None,
+            stop_criteria: None,
+            timestep_s: None,
+            max_pseudotime_s: None,
+            max_physical_time_s: None,
+            on_non_convergence: on_non_convergence.to_string(),
+            retry_timestep_scale: None,
+            retry_max_attempts: None,
+        }
+    }
+
+    #[test]
+    fn hysteresis_supervisor_ideal_pbc_stoner_wohlfarth_escapes_lock_in_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorLogArtifact, HysteresisSupervisorSummary,
+            HYSTERESIS_SUPERVISOR_LIVE_JSONL_FILENAME, HYSTERESIS_SUPERVISOR_LOG_FILENAME,
+            HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+
+        let display = || crate::interactive::DisplaySelectionState::default();
+
+        // 1. Unsupervised sweep stays locked on the anti-aligned saddle past H_K = 50 mT.
+        let problem_unsup = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            None,
+            None,
+            default_pg_bb_settle_step(300, "continue_with_warning"),
+        );
+        let plan_unsup = fullmag_plan::plan(&problem_unsup).expect("plan unsupervised PBC");
+        let dir_unsup = tempfile::tempdir().expect("tempdir");
+        let mut on_step_u = |_| StepAction::Continue;
+        let mut sess_u = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_unsup,
+            &plan_unsup,
+            None,
+            0.0,
+            dir_unsup.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step_u,
+            &mut sess_u,
+        )
+        .expect("unsupervised PBC sweep runs");
+        let pts_unsup: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir_unsup.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let min_m_unsup = pts_unsup
+            .iter()
+            .map(|p| p.m_parallel)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_m_unsup > 0.95,
+            "ideal symmetric PBC sweep without supervisor must lock on saddle (got min m_par={min_m_unsup})"
+        );
+        assert!(!dir_unsup.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME).exists());
+
+        // 2. Supervisor Auto detects lock-in, escapes with strict dE_tot < 0, and switches cleanly.
+        let mut sup = fullmag_ir::HysteresisSupervisorIR::auto();
+        sup.adaptive_step = Some(fullmag_ir::AdaptiveFieldStepIR {
+            min_step_mT: Some(5.0),
+            max_step_mT: Some(40.0),
+            ..Default::default()
+        });
+        let problem_sup = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup),
+            None,
+            default_pg_bb_settle_step(300, "continue_with_warning"),
+        );
+        let plan_sup = fullmag_plan::plan(&problem_sup).expect("plan supervised PBC");
+        let dir_sup = tempfile::tempdir().expect("tempdir");
+        let mut on_step_s = |_| StepAction::Continue;
+        let mut sess_s = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_sup,
+            &plan_sup,
+            None,
+            0.0,
+            dir_sup.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step_s,
+            &mut sess_s,
+        )
+        .expect("supervised PBC sweep runs");
+
+        let pts_sup: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir_sup.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let min_m_sup = pts_sup
+            .iter()
+            .map(|p| p.m_parallel)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_m_sup < -0.95,
+            "supervised PBC sweep must escape saddle and switch to -1 (got min m_par={min_m_sup})"
+        );
+        // Pinned 0.0 mT remanence must be preserved on both descending and ascending branches.
+        let zero_mt_count = pts_sup
+            .iter()
+            .filter(|p| p.field_value_mT.abs() < 1e-6)
+            .count();
+        assert!(
+            zero_mt_count >= 2,
+            "pinned 0.0 mT must be hit on descending and ascending branches, got {zero_mt_count}"
+        );
+
+        let summary: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir_sup.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary.saddle_probes >= 1, "must invoke saddle probe");
+        assert!(summary.saddle_escapes >= 1, "must escape saddle lock-in");
+        assert!(summary.preflight_symmetry_risk);
+
+        let log: HysteresisSupervisorLogArtifact = serde_json::from_str(
+            &std::fs::read_to_string(dir_sup.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            log.events
+                .iter()
+                .any(|e| e.outcome == "saddle_escaped" && e.metrics.delta_e_tot_j.is_some_and(|de| de < 0.0)),
+            "must log variational saddle_escaped event with strict dE_tot < 0"
+        );
+        let live_lines = std::fs::read_to_string(
+            dir_sup.path().join(HYSTERESIS_SUPERVISOR_LIVE_JSONL_FILENAME),
+        )
+        .unwrap()
+        .lines()
+        .count();
+        assert_eq!(live_lines, log.events.len(), "live JSONL must match finalized event log");
+
+        let prov: crate::types::ExecutionProvenance = serde_json::from_str(
+            &std::fs::read_to_string(dir_sup.path().join("hysteresis_execution_provenance.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(prov.hysteresis_supervisor.is_some());
+    }
+
+    #[test]
+    fn hysteresis_supervisor_off_matches_none_with_zero_extra_artifacts() {
+        use crate::hysteresis_supervisor::{
+            HYSTERESIS_SUPERVISOR_LIVE_JSONL_FILENAME, HYSTERESIS_SUPERVISOR_LOG_FILENAME,
+            HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let problem_none = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            None,
+            Some([0.0, 2.0, 0.0]),
+            default_pg_bb_settle_step(150, "continue_with_warning"),
+        );
+        let problem_off = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(fullmag_ir::HysteresisSupervisorIR::off()),
+            Some([0.0, 2.0, 0.0]),
+            default_pg_bb_settle_step(150, "continue_with_warning"),
+        );
+        let dir_none = tempfile::tempdir().unwrap();
+        let dir_off = tempfile::tempdir().unwrap();
+        let mut s1 = HysteresisBackendSession::new();
+        let mut s2 = HysteresisBackendSession::new();
+        let mut cb1 = |_| StepAction::Continue;
+        let mut cb2 = |_| StepAction::Continue;
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_none,
+            &fullmag_plan::plan(&problem_none).unwrap(),
+            None,
+            0.0,
+            dir_none.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb1,
+            &mut s1,
+        )
+        .unwrap();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_off,
+            &fullmag_plan::plan(&problem_off).unwrap(),
+            None,
+            0.0,
+            dir_off.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb2,
+            &mut s2,
+        )
+        .unwrap();
+        assert!(!dir_off.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME).exists());
+        assert!(!dir_off.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME).exists());
+        assert!(!dir_off.path().join(HYSTERESIS_SUPERVISOR_LIVE_JSONL_FILENAME).exists());
+        let p_none: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir_none.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let p_off: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir_off.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_none.len(), p_off.len());
+        for (a, b) in p_none.iter().zip(p_off.iter()) {
+            assert_eq!(a.field_value_mT.to_bits(), b.field_value_mT.to_bits());
+            assert_eq!(a.m_parallel.to_bits(), b.m_parallel.to_bits());
+        }
+        let prov: crate::types::ExecutionProvenance = serde_json::from_str(
+            &std::fs::read_to_string(dir_off.path().join("hysteresis_execution_provenance.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(prov.hysteresis_supervisor.is_none());
+    }
+
+    #[test]
+    fn hysteresis_supervisor_adaptive_shrink_grow_escalation_and_budgets_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorSummary, HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        let display = || crate::interactive::DisplaySelectionState::default();
+
+        // 1. Adaptive shrink + plateau grow + pinned 0.0 mT with small transverse bias.
+        let mut sup = fullmag_ir::HysteresisSupervisorIR::auto();
+        sup.adaptive_step = Some(fullmag_ir::AdaptiveFieldStepIR {
+            min_step_mT: Some(5.0),
+            max_step_mT: Some(40.0),
+            flat_streak: 2,
+            ..Default::default()
+        });
+        let problem = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup),
+            Some([0.0, 2.0, 0.0]),
+            default_pg_bb_settle_step(250, "continue_with_warning"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut cb = |_| StepAction::Continue;
+        let mut sess = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &fullmag_plan::plan(&problem).unwrap(),
+            None,
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut sess,
+        )
+        .unwrap();
+        let summary: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary.rollbacks >= 1, "expected overshoot rollback near switching");
+        assert!(summary.step_shrinks >= 1, "expected step shrink near switching");
+        assert!(summary.step_grows >= 1, "expected plateau step growth on saturated tails");
+
+        // 2. Solver escalation runs BEFORE honoring on_non_convergence='stop_stage'.
+        let problem_esc = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(fullmag_ir::HysteresisSupervisorIR::conservative()),
+            Some([0.0, 5.0, 0.0]),
+            default_pg_bb_settle_step(1, "stop_stage"),
+        );
+        let mut problem_esc = problem_esc;
+        if let StudyIR::Hysteresis {
+            field_values_mT, ..
+        } = &mut problem_esc.study
+        {
+            *field_values_mT = Some(vec![100.0, -60.0]);
+        }
+        let dir_esc = tempfile::tempdir().unwrap();
+        let mut cb_e = |_| StepAction::Continue;
+        let mut sess_e = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_esc,
+            &fullmag_plan::plan(&problem_esc).unwrap(),
+            None,
+            0.0,
+            dir_esc.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb_e,
+            &mut sess_e,
+        )
+        .expect("solver_escalation='auto' must rescue non-converged step before stop_stage");
+        let summary_esc: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir_esc.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary_esc.solver_escalations >= 1);
+
+        // 3. Hard per-branch budgets always terminate cleanly.
+        let mut sup_budget = fullmag_ir::HysteresisSupervisorIR::auto();
+        sup_budget.budget = Some(fullmag_ir::SupervisorBudgetIR {
+            max_rollbacks_per_branch: 1,
+            max_probes_per_branch: 1,
+            max_points_per_branch: 4,
+            max_restarts: 0,
+        });
+        let problem_b = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup_budget),
+            Some([0.0, 2.0, 0.0]),
+            default_pg_bb_settle_step(150, "continue_with_warning"),
+        );
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut cb_b = |_| StepAction::Continue;
+        let mut sess_b = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_b,
+            &fullmag_plan::plan(&problem_b).unwrap(),
+            None,
+            0.0,
+            dir_b.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb_b,
+            &mut sess_b,
+        )
+        .expect("hard budget must terminate cleanly");
+        let summary_b: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir_b.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary_b.budget_caps_hit >= 1);
+    }
+
+    #[test]
+    fn hysteresis_supervisor_isothermal_and_restart_auto_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorLogArtifact, HysteresisSupervisorSummary,
+            HYSTERESIS_SUPERVISOR_LOG_FILENAME, HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        let display = || crate::interactive::DisplaySelectionState::default();
+
+        // 1. Mode 2 Isothermal finite-T dwell sweep (no MinimizeStep).
+        let mut sup_iso = fullmag_ir::HysteresisSupervisorIR::custom();
+        sup_iso.isothermal = Some(fullmag_ir::IsothermalPolicyIR {
+            temperature_K: 300.0,
+            dwell_time_s: 2.0e-12,
+            average_window_s: 1.0e-12,
+            timestep_s: 1.0e-13,
+            seed: 42,
+        });
+        let mut problem_iso = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup_iso),
+            None,
+            SettleStepIR::DynamicsSettle {
+                method: "heun_dynamics_settle".to_string(),
+                damping: 0.5,
+                max_steps: 20,
+                applies_to: None,
+                stop_criteria: None,
+                timestep_s: Some(1.0e-13),
+                max_pseudotime_s: None,
+                max_physical_time_s: Some(2.0e-12),
+                on_non_convergence: "continue_with_warning".to_string(),
+                retry_timestep_scale: None,
+                retry_max_attempts: None,
+            },
+        );
+        if let StudyIR::Hysteresis {
+            field_values_mT, ..
+        } = &mut problem_iso.study
+        {
+            *field_values_mT = Some(vec![100.0, 0.0, -100.0]);
+        }
+        let dir_iso = tempfile::tempdir().unwrap();
+        let mut cb_i = |_| StepAction::Continue;
+        let mut sess_i = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_iso,
+            &fullmag_plan::plan(&problem_iso).unwrap(),
+            None,
+            0.0,
+            dir_iso.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb_i,
+            &mut sess_i,
+        )
+        .expect("isothermal sweep must execute cleanly");
+        let summary_iso: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir_iso.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary_iso.regime, "finite_temperature_isothermal");
+        assert!(!summary_iso.energy_lyapunov_enabled);
+
+        // 2. Standalone `restart_auto` (max_restarts = 1) when probe budget is exhausted on lock-in.
+        let mut sup_restart = fullmag_ir::HysteresisSupervisorIR::custom();
+        sup_restart.perturbation_probe =
+            Some(fullmag_ir::SaddleProbeIR::with_policy(fullmag_ir::ToolPolicyIR::Auto));
+        sup_restart.grains_policy = Some(fullmag_ir::ModelRealismPolicyIR::RestartAuto);
+        sup_restart.budget = Some(fullmag_ir::SupervisorBudgetIR {
+            max_rollbacks_per_branch: 4,
+            max_probes_per_branch: 0,
+            max_points_per_branch: 50,
+            max_restarts: 1,
+        });
+        let mut problem_restart = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup_restart),
+            None,
+            default_pg_bb_settle_step(150, "continue_with_warning"),
+        );
+        if let StudyIR::Hysteresis {
+            field_values_mT, ..
+        } = &mut problem_restart.study
+        {
+            *field_values_mT = Some(vec![100.0, -60.0, -100.0]);
+        }
+        let dir_r = tempfile::tempdir().unwrap();
+        let mut cb_r = |_| StepAction::Continue;
+        let mut sess_r = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem_restart,
+            &fullmag_plan::plan(&problem_restart).unwrap(),
+            None,
+            0.0,
+            dir_r.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb_r,
+            &mut sess_r,
+        )
+        .expect("restart_auto sweep must execute cleanly");
+        let summary_r: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir_r.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary_r.restarts, 1, "must perform exactly one realism restart");
+        assert!(
+            !summary_r.preflight_realism_applied.is_empty(),
+            "restarted run must record lowered Voronoi grains realism"
+        );
+        let log_r: HysteresisSupervisorLogArtifact = serde_json::from_str(
+            &std::fs::read_to_string(dir_r.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(log_r
+            .events
+            .iter()
+            .any(|e| e.outcome == "aborted_for_realism_restart"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn hysteresis_supervisor_cuda_fdm_pbc_escape_and_zero_rebuild() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorSummary, HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            return;
+        }
+        let mut sup = fullmag_ir::HysteresisSupervisorIR::auto();
+        sup.adaptive_step = Some(fullmag_ir::AdaptiveFieldStepIR {
+            min_step_mT: Some(5.0),
+            max_step_mT: Some(40.0),
+            ..Default::default()
+        });
+        let problem = ideal_pbc_stoner_wohlfarth_problem(
+            "gpu",
+            Some(sup),
+            None,
+            default_pg_bb_settle_step(300, "continue_with_warning"),
+        );
+        let plan = fullmag_plan::plan(&problem).expect("plan CUDA PBC supervised sweep");
+        let dir = tempfile::tempdir().unwrap();
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut cb = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut session,
+        )
+        .expect("CUDA supervised PBC sweep must succeed");
+
+        let stats = session.stats();
+        assert_eq!(
+            stats.fdm_cuda_create_count, 1,
+            "Zero-Rebuild invariant: CUDA FDM backend must be created ONCE across entire supervised sweep"
+        );
+        assert!(stats.fdm_cuda_reuse_count > 0);
+        assert_eq!(
+            stats.fdm_cuda_magnetization_upload_count, 1,
+            "Zero hot-loop H2D: magnetization uploaded ONCE at creation"
+        );
+
+        let pts: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let min_m = pts
+            .iter()
+            .map(|p| p.m_parallel)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_m < -0.95,
+            "CUDA supervised PBC sweep must escape saddle and switch to -1 (got min m_par={min_m})"
+        );
+
+        let summary: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(summary.saddle_escapes >= 1);
+
+        let prov: crate::types::ExecutionProvenance = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_execution_provenance.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        if let Some(receipt) = prov.fdm_gpu_execution_receipt.as_ref() {
+            assert_eq!(receipt.transfer_counts.hot_loop_full_vector_h2d_count, 0);
+            assert_eq!(receipt.transfer_counts.hot_loop_full_vector_d2h_count, 0);
+            if let Some(ws) = receipt.gpu_workspace.as_ref() {
+                assert_eq!(ws.step_device_allocation_count, 0);
+                assert_eq!(ws.step_fft_plan_creation_count, 0);
+            }
+        }
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn hysteresis_supervisor_native_fem_zero_rebuild_and_artifacts() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorSummary, HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        let _runtime_guard = fem_hysteresis_runtime_lock();
+        let field_values = vec![150.0, 50.0, -50.0, -150.0];
+        let pipeline = two_step_mixed_settle_pipeline();
+        let mut problem = minimal_fem_hysteresis_problem("cpu", field_values, pipeline);
+        if let StudyIR::Hysteresis { supervisor, .. } = &mut problem.study {
+            *supervisor = Some(fullmag_ir::HysteresisSupervisorIR::auto());
+        }
+        let plan = fullmag_plan::plan(&problem).expect("plan supervised native FEM hysteresis");
+        let BackendPlanIR::Fem(ref fem_plan) = plan.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let stage_asset = crate::types::StageFemMeshAsset::build_from_fem_plan(fem_plan);
+        let dir = tempfile::tempdir().unwrap();
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut cb = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            Some(&stage_asset.identity),
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut session,
+        )
+        .expect("supervised native FEM sweep must succeed");
+
+        let stats = session.stats();
+        assert_eq!(
+            stats.fem_native_create_count, 1,
+            "Zero-Rebuild invariant: native FEM backend must be created ONCE"
+        );
+        assert!(stats.fem_native_reuse_count > 0);
+        assert_eq!(stats.fem_native_magnetization_upload_count, 1);
+        let summary: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.mode, "auto");
+        assert_eq!(summary.accepted_points, 4);
     }
 }

@@ -4868,6 +4868,7 @@ mod tests {
             circuit_id: Some("circ".to_string()),
             bias_field_mT: None,
             dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -6885,6 +6886,7 @@ mod tests {
             circuit_id: None,
             bias_field_mT: None,
             dynamics: None,
+            supervisor: None,
             sampling: SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,

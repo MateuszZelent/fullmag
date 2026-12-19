@@ -112,6 +112,17 @@ void reset_metadata(FemGpuState &state)
     state.relaxation.nonlinear_cg_direction_valid = false;
     state.relaxation.accepted_evaluation = {};
     state.relaxation.pgbb_accepted_field = {};
+    state.supervisor.ring_slots.clear();
+    state.supervisor.nodes_xyz = nullptr;
+    state.supervisor.bbox_min[0] = 0.0;
+    state.supervisor.bbox_min[1] = 0.0;
+    state.supervisor.bbox_min[2] = 0.0;
+    state.supervisor.bbox_span[0] = 0.0;
+    state.supervisor.bbox_span[1] = 0.0;
+    state.supervisor.bbox_span[2] = 0.0;
+    state.supervisor.bbox_valid = false;
+    state.supervisor.node_count = 0;
+    state.supervisor.device_bytes = 0;
     state.demag_poisson.scalar_dof_count = 0;
     state.demag_poisson.full_scalar_dof_count = 0;
     state.demag_poisson.hybrid_stage_m_xyz.clear();
@@ -1418,6 +1429,11 @@ void gpu_state_destroy(FemGpuState &state)
     gpu_field_buffers_free(state.fields);
     gpu_rk_workspace_free(state.rk);
     gpu_relaxation_state_free(state.relaxation);
+    for (FemGpuComponentField &ring_slot : state.supervisor.ring_slots) {
+        gpu_device_free_component(ring_slot);
+    }
+    state.supervisor.ring_slots.clear();
+    gpu_device_free_double(state.supervisor.nodes_xyz);
     gpu_local_interaction_workspace_free(state.local_interactions);
     gpu_magnetoelastic_free(state.magnetoelastic);
     gpu_reduction_workspace_free(state.reductions);
