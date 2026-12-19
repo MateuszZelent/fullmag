@@ -87,6 +87,37 @@ def bind_guest(control, records, guest):
             "guest and development differ in scheduler, publication, configuration, or process")
 
 
+def frontend_resume(control, token, previous, sidecar, readiness_sha):
+    """Bind a frontend-only restart to the exact failed backend and its original diagnostic."""
+    require(isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token), "invalid frontend resume attempt")
+    root = "resume/attempts/" + token + "/"
+    raw = _read(control, root + "terminal.json")
+    resumed = decode(raw)
+    require(raw == _read(control, "resume/current.json") == _read(control, root + "receipt.json")
+            and _read(control, root + "process-failure.json") == sidecar
+            and sha(_read(control, root + "readiness-failure.json")) == readiness_sha,
+            "current resume or failure sidecars differ from the selected frontend resume")
+    unchanged = ("schema", "compose_project", "control_volume", "state_root", "config_sha256", "backend_container",
+                 "backend_started_at", "frontend_container", "worker_cgroup", "error", "private_group_storage",
+                 "storage_profile", "ui_mode")
+    inputs = resumed.get("inputs")
+    require(resumed.get("phase") == "resume" and resumed.get("attempt") == token
+            and resumed.get("state") == "failed-confirmed" and token != previous["attempt"]
+            and all(key in previous and resumed.get(key) == previous[key] for key in unchanged)
+            and not {"control_namespace", "namespace_registry_sha256", "startup"}.intersection(resumed)
+            and resumed.get("worker_cgroup_helper") == {"state": "reused-live-incarnation"}
+            and resumed.get("storage_delegation_reused") is True
+            and isinstance(inputs, dict) and inputs.get("attempt") == previous["attempt"]
+            and inputs.get("config_sha256") == previous["config_sha256"]
+            and all(inputs.get(key) == previous["inputs"][key] for key in ("image_id", "source_root", "ui_mode"))
+            and not {"script", "restart_backend", "recovery_authorization"}.intersection(inputs)
+            and isinstance(resumed.get("frontend_started_at"), str) and resumed["frontend_started_at"]
+            and resumed["frontend_started_at"] != previous["frontend_started_at"],
+            "resume did not preserve the exact failed backend while restarting only the frontend")
+    return {"resume_attempt": token, "resume_terminal_sha256": sha(raw),
+            "frontend_started_at": resumed["frontend_started_at"]}
+
+
 def stop_intent(scope, stop_attempt, helper_id, plan_sha256, image, services):
     return {"schema": "fullmag.scheduler-timeout-stop-intent.v1", "scope": scope,
             "stop_attempt": stop_attempt, "helper_container_id": helper_id,

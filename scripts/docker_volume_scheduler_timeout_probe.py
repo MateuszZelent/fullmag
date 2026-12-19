@@ -23,6 +23,7 @@ LIVE_ROOT = "/opt/fullmag/control"
 SERVICE_ROOT = "/opt/fullmag/runtime-control/runtime-service"
 SHUTDOWN = "no pinned runtime service owner was available for authenticated drain"
 SCHEMA = "fullmag.scheduler-timeout-probe.v1"
+WRITER_SCHEMA = "fullmag.initial-sample-writer-probe.v1"
 MAX_BYTES = 1024 * 1024
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 SHA = r"[0-9a-f]{64}"
@@ -155,6 +156,50 @@ def _validate_launcher(raw, timeout):
             "launcher did not complete boot and release followed by an expired first Ready wait")
 
 
+def _validate_initial_writer_failure(raw, config, identity, owner, logs):
+    """Prove the initial sample lost to this API before either scheduler was released."""
+    lines = raw.decode("utf-8").splitlines()
+    require(len(lines) == 7, "unexpected initial sample launcher history")
+    phases = [json_object(line) for line in lines[:5]]
+    expected = [("publish_pools", "start"), ("publish_pools", "complete"),
+                ("boot", "start"), ("boot", "complete"), ("initial_sample", "start")]
+    require([(r.get("phase"), r.get("status")) for r in phases] == expected
+            and all(r.get("schema_version") == "runtime_startup_phase.v1" and r.get("component") == "runtime_service"
+                    and r.get("event") == "startup_phase" and type(r.get("elapsed_ms")) is int and r["elapsed_ms"] >= 0
+                    and type(r.get("remaining_ms")) is int and r["remaining_ms"] > 0 for r in phases)
+            and [r["elapsed_ms"] for r in phases] == sorted(r["elapsed_ms"] for r in phases),
+            "initial sample did not follow only pool publication and boot")
+    timing = json_object(lines[-2])
+    require(timing.get("event") == "compute_node_sample_timing" and timing.get("outcome") == "failed"
+            and not {"phase", "status"}.intersection(timing)
+            and type(timing.get("writer_wait_and_retry_ms")) is int and timing["writer_wait_and_retry_ms"] > 0
+            and type(timing.get("ledger_write_ms")) is int and timing["ledger_write_ms"] == 0,
+            "initial sample is not a failed ledger writer wait")
+    topology = config.get("host_execution", {}).get("policy", {}).get("topology_sha256")
+    require(isinstance(topology, str) and re.fullmatch(SHA, topology), "missing initial ledger topology")
+    prefix = ("native runtime service failed: initial compute-node sample is required before releasing host "
+              "schedulers: compute-node sample rejected: observed_inventory=" + topology + ", expected_inventory="
+              + topology + ", cpu_topology_matches_previous=Some(true), allowed_cpu_ids=")
+    suffix = (": session store writer is busy: root=`/host-ledger/ledger`, conflict=native descriptor, "
+              "observed_owner_pid=" + str(identity["api_pid"]) + ", observed_owner_acquired_at=")
+    require(re.fullmatch(re.escape(prefix) + r"Some\(\{[0-9, ]+\}\), cpu_quota=Some\(Limited \{ capacity_millis: "
+                         r"[0-9]+ \}\), gpu_inventory=\[[^\r\n]*\]" + re.escape(suffix) +
+                         r"[0-9-]{10} [0-9:.]{8,18} UTC, observed_owner_released=false: session store writer is busy",
+                         lines[-1]), "initial ledger conflict does not identify this API and inventory")
+    for child in owner["children"]:
+        role = child["role"]
+        event = json_object(logs[role + ".stdout.jsonl"])
+        prefix = "task" if role == "compute" else "FEM preparation"
+        require(event == {"event": "boot", "generation": None, "git_commit": identity["build_commit"],
+                          "owner_token": owner["owner_token"], "pid": child["pid"], "pool_id": None,
+                          "protocol": "stdin-v1", "role": role, "schema_version": "scheduler_owner_event.v1",
+                          "source_snapshot_sha256": identity["source_snapshot_sha256"]}
+                and logs[role + ".stderr.log"] == (
+                    f"accepted {prefix} scheduler failed: wait for runtime service admission release: "
+                    "failed to fill whole buffer\n").encode(),
+                "scheduler did not exit waiting for the initial admission release")
+
+
 def _store_snapshot(root, config, owner, *, live):
     require(root.resolve(strict=True) == root and root.is_dir(), "invalid accepted store")
     dirs, files = set(), {}
@@ -252,7 +297,7 @@ def _ledger_snapshot(root, config):
             "reservation_count": 0, "directories": sorted(directories), "files": dict(sorted(entries.items()))}
 
 
-def _owner_pids(owner, identity, config):
+def _owner_pids(owner, identity, config, *, initial_writer=False):
     children = owner.get("children")
     require(owner.get("schema_version") == "runtime_service_owner.v1" and owner.get("state") == "failed"
             and owner.get("protocol") == "stdin-v1" and owner.get("target_id") == config.get("target_id") == "docker-all"
@@ -261,9 +306,10 @@ def _owner_pids(owner, identity, config):
             and type(owner.get("pid")) is int and owner["pid"] > 1 and isinstance(owner.get("owner_token"), str)
             and re.fullmatch(UUID, owner["owner_token"]) and isinstance(children, list) and len(children) == 2,
             "historical owner does not identify this failed native build and scheduler pair")
-    require(all(isinstance(c, dict) and c.get("status") == "exited_success" and type(c.get("pid")) is int
+    expected_exit = "exited_failure" if initial_writer else "exited_success"
+    require(all(isinstance(c, dict) and c.get("status") == expected_exit and type(c.get("pid")) is int
                 and c["pid"] > 1 for c in children) and {c["role"] for c in children} == set(ROLE_CONTRACT),
-            "historical scheduler child is missing or did not exit successfully")
+            "historical scheduler child is missing or has an unexpected exit status")
     pids = sorted([owner["pid"], *(c["pid"] for c in children)])
     require(len(set([*pids, identity["api_pid"]])) == 4, "overlapping service process identities")
     return pids
@@ -350,7 +396,7 @@ def _package_proof(control, identity, image):
     return {"build_receipt_sha256": receipt_hash, "runtime_provenance_sha256": provenance_hash}
 
 
-def _guest(mode, image):
+def _guest(mode, image, *, initial_writer=False):
     live, stopped = mode == "live", mode == "stopped"
     control = Path(LIVE_ROOT if live else "/control")
     store = Path(STORE)
@@ -370,7 +416,7 @@ def _guest(mode, image):
         cfg, cfg_hash = _record(service / "docker-all.json")
         require(cfg.get("schema_version") == "runtime_service_config.v2" and cfg.get("store_root") == STORE,
                 "runtime config does not bind the canonical fresh store")
-        pids = _owner_pids(owner, identity, cfg)
+        pids = _owner_pids(owner, identity, cfg, initial_writer=initial_writer)
         fence_path = Path(process["api_failure_fence"])
         fence, fence_hash = _record(service / fence_path.name)
         require(fence.get("schema") == "fullmag.api-runtime-failure-fence.v1" and fence.get("stage") == "runtime_startup"
@@ -391,12 +437,17 @@ def _guest(mode, image):
         require(launch_config == cfg and not _read(launch_root / (launch_id + ".stdout.log")),
                 "failed launcher configuration or stdout differs")
         stderr = _read(launch_root / (launch_id + ".stderr.log"))
-        _validate_launcher(stderr, cfg.get("startup_timeout_seconds"))
         role_logs = {role + tag + suffix for role in ROLE_CONTRACT for tag in ("", "-publisher")
                      for suffix in (".stderr.log", ".stdout.jsonl")}
         _names(services / owner_dir, role_logs)
-        files = {name: sha(_read(services / owner_dir / name)) for name in sorted(role_logs)}
-        observation = {"schema": SCHEMA, "stopped": stopped, **identity, "process": process, "process_sha256": process_hash,
+        logs = {name: _read(services / owner_dir / name) for name in sorted(role_logs)}
+        if initial_writer:
+            _validate_initial_writer_failure(stderr, cfg, identity, owner, logs)
+        else:
+            _validate_launcher(stderr, cfg.get("startup_timeout_seconds"))
+        files = {name: sha(raw) for name, raw in logs.items()}
+        observation = {"schema": WRITER_SCHEMA if initial_writer else SCHEMA, "stopped": stopped,
+                **identity, "process": process, "process_sha256": process_hash,
                 "owner_sha256": owner_hash, "owner_pids": pids, "config_sha256": cfg_hash, "fence_sha256": fence_hash,
                 "launch_sha256": launch_hash, "launch_config_sha256": launch_cfg_hash,
                 "launcher_stderr_sha256": sha(stderr), "scheduler_log_hashes": files,
@@ -429,7 +480,7 @@ def _package_mount(control, backend):
     return f"type=volume,src={name},dst={target},readonly,volume-nocopy,volume-subpath={subpath}"
 
 
-def _observe(control, backend, mode):
+def _observe(control, backend, mode, *, initial_writer=False):
     from docker_build_control import bounded_capture, docker_capture
     from docker_volume_capture_failure_reconcile import _mount_arg
     from docker_volume_offline_reconcile import _read_only_control_args
@@ -447,12 +498,13 @@ def _observe(control, backend, mode):
     _private_mounts(backend, control.volume)
     package_mount = _package_mount(control, backend)
     source = Path(__file__).read_bytes()
+    variant = " initial-writer" if initial_writer else ""
     if mode == "live":
         result = docker_capture("exec", "-i", backend["Id"], "python3", "-I", "-B", "-", "live",
-                                image,
+                                image, *variant.split(),
                                 data=source, timeout=60, allow_failure=True)
     else:
-        args = _read_only_control_args(control, "python3 -I -B - " + mode + " " + image)
+        args = _read_only_control_args(control, "python3 -I -B - " + mode + " " + image + variant)
         index = args.index("--entrypoint")
         require(args[index + 2] == control.image, "inspection helper image position differs")
         args[index + 2] = image
@@ -460,29 +512,31 @@ def _observe(control, backend, mode):
         result = bounded_capture(args, data=source, timeout=60, maximum=MAX_BYTES)
     require(result.returncode == 0, "guest evidence unavailable: " + result.stderr.decode("utf-8", "replace")[-512:])
     observation = json_object(result.stdout)
-    require(observation.get("schema") == SCHEMA and observation.get("stopped") is stopped,
+    require(observation.get("schema") == (WRITER_SCHEMA if initial_writer else SCHEMA)
+            and observation.get("stopped") is stopped,
             "unexpected guest evidence")
     observation["image_id"] = image
     observation["backend_id"] = backend["Id"]
     return observation
 
 
-def probe(control, backend, *, stopped=False):
+def probe(control, backend, *, stopped=False, initial_writer=False):
     """Observe the retained backend or its read-only stopped state using its original image."""
-    return _observe(control, backend, "stopped" if stopped else "live")
+    return _observe(control, backend, "stopped" if stopped else "live", initial_writer=initial_writer)
 
 
 def preflight_offline(control, backend, before):
     """Check cold mounts and historical bytes on the exact image before stopping the live backend."""
-    observed = _observe(control, backend, "offline")
+    observed = _observe(control, backend, "offline", initial_writer=before.get("schema") == WRITER_SCHEMA)
     require(dict(before, runtime_status=None) == observed, "offline mounts returned different live startup evidence")
     return observed
 
 
-def validate_transition(before, after, image):
+def validate_transition(before, after, image, *, initial_writer=False):
     """Verify exact evidence continuity following an observed stop without native drain."""
     require(isinstance(before, dict) and isinstance(after, dict) and set(before) == set(after)
-            and before.get("schema") == after.get("schema") == SCHEMA and before.get("stopped") is False
+            and before.get("schema") == after.get("schema") == (WRITER_SCHEMA if initial_writer else SCHEMA)
+            and before.get("stopped") is False
             and after.get("stopped") is True and before.get("image_id") == image == after.get("image_id")
             and isinstance(before.get("runtime_status"), dict) and after.get("runtime_status") is None,
             "unrelated live/cold proof or image")
@@ -499,10 +553,12 @@ def validate_transition(before, after, image):
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 3 and sys.argv[1] in ("live", "offline", "stopped")
+        require(len(sys.argv) in (3, 4) and sys.argv[3:] in ([], ["initial-writer"])
+                and sys.argv[1] in ("live", "offline", "stopped")
                 and re.fullmatch("sha256:" + SHA, sys.argv[2]),
                 "invalid inspection mode or image")
-        print(json.dumps(_guest(sys.argv[1], sys.argv[2]), sort_keys=True, separators=(",", ":")))
+        print(json.dumps(_guest(sys.argv[1], sys.argv[2], initial_writer=bool(sys.argv[3:])),
+                         sort_keys=True, separators=(",", ":")))
     except (OSError, ValueError, TypeError, KeyError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)
