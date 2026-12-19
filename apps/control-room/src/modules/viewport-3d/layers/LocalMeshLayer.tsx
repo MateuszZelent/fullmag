@@ -8,6 +8,7 @@ import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { readWoodpileParams, validateWoodpile, woodpileMetrics } from "@/shared/domain/geometry/woodpile";
 import type { LocalMeshTarget, MeshVector } from "@/shared/domain/mesh/localRules";
 import { Button } from "@/shared/ui/Button";
+import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import type { Viewport3DPrimitiveRenderModel } from "../viewport3dPrimitiveModel";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import type { Viewport3DTopologyRenderModel } from "../viewport3dRenderModel";
@@ -136,7 +137,7 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
 /** One draw call for every marker on the selected layer pair, including occluded hits. */
 function Markers({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
   const mesh = useRef<InstancedMesh>(null);
-  const invalidate = useThree(s => s.invalidate);
+  const invalidate = useBatchedInvalidate();
   const { hits, spec, matrix, rule } = tool;
   useLayoutEffect(() => {
     if (!mesh.current || !spec) return;
@@ -163,7 +164,7 @@ function Markers({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
 
 function ProceduralZones({ tool, color, extra }: { tool: Tool; color: Viewport3DColors["accent"]; extra: number }) {
   const mesh = useRef<InstancedMesh>(null);
-  const invalidate = useThree(s => s.invalidate);
+  const invalidate = useBatchedInvalidate();
   const { spec, hits, matrix, rule } = tool;
   const target = rule?.target;
   const centers = useMemo(() => {
@@ -232,7 +233,8 @@ function Zone({ target, h, extra, color }: {
 }
 
 export function LocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3DColors }) {
-  const { gl, camera, scene, invalidate } = useThree();
+  const { gl, camera, scene } = useThree();
+  const invalidate = useBatchedInvalidate();
   const { spec, hits, matrix, rule, rules, background, bus, object, setHover, setPicked } = tool;
   const target = rule?.target;
   const world = rule?.frame === "world";
