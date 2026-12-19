@@ -320,7 +320,7 @@ function StepAndEnergySparkline({
       className="grid gap-1.5 rounded-[var(--fm-radius-field,10px)] border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2.5"
       data-testid="supervisor-sparkline"
     >
-      <div className="flex items-center justify-between gap-2 text-[11px]">
+      <div className="flex items-center justify-between gap-2 text-xs">
         <span className="font-medium text-[var(--fm-text-secondary)]">
           ΔH(i) Step Adaptation &amp; {hasEnergyDeltas ? "ΔE_tot Jump" : "|Δm| Jump"}
         </span>
@@ -570,7 +570,7 @@ function HysteresisSupervisorInspectorBody({
       {summary ? (
         <div className="grid grid-cols-3 gap-1.5 rounded-[var(--fm-radius-field,10px)] border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2.5 tabular-nums">
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Rollbacks
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -578,7 +578,7 @@ function HysteresisSupervisorInspectorBody({
             </span>
           </div>
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Saddle escapes
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -586,7 +586,7 @@ function HysteresisSupervisorInspectorBody({
             </span>
           </div>
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Minima certified
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -594,7 +594,7 @@ function HysteresisSupervisorInspectorBody({
             </span>
           </div>
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Escalations
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -602,7 +602,7 @@ function HysteresisSupervisorInspectorBody({
             </span>
           </div>
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Thermal kicks
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -610,7 +610,7 @@ function HysteresisSupervisorInspectorBody({
             </span>
           </div>
           <div>
-            <span className="block text-[10px] text-[var(--fm-text-muted)]">
+            <span className="block text-xs text-[var(--fm-text-muted)]">
               Est. pts saved
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
@@ -648,11 +648,11 @@ function HysteresisSupervisorInspectorBody({
                     {advisory.recommendedTool.replace(/_/g, " ")}
                   </Badge>
                 </div>
-                <p className="m-0 text-[11px] text-[var(--fm-text-primary)]">
+                <p className="m-0 text-xs text-[var(--fm-text-primary)]">
                   {event.message}
                 </p>
                 {advisory.reasons.length > 1 ? (
-                  <ul className="m-0 grid list-disc gap-0.5 pl-4 text-[11px] text-[var(--fm-text-secondary)]">
+                  <ul className="m-0 grid list-disc gap-0.5 pl-4 text-xs text-[var(--fm-text-secondary)]">
                     {advisory.reasons.map((reason) => (
                       <li key={`${event.seq}:${reason}`}>{reason}</li>
                     ))}
@@ -674,7 +674,7 @@ function HysteresisSupervisorInspectorBody({
                 </div>
                 {feedback ? (
                   <p
-                    className={`m-0 text-[11px] ${
+                    className={`m-0 text-xs ${
                       feedback.tone === "ok"
                         ? "text-[var(--fm-ok-text,var(--fm-success-text))]"
                         : "text-[var(--fm-error-text,var(--fm-danger-text))]"
@@ -712,7 +712,7 @@ function HysteresisSupervisorInspectorBody({
               <button
                 key={tab.id}
                 aria-selected={filter === tab.id}
-                className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+                className={`rounded-full border px-2 py-0.5 text-xs transition-colors ${
                   filter === tab.id
                     ? "border-[var(--fm-accent-border,var(--fm-border-strong))] bg-[var(--fm-bg-raised,var(--fm-bg-surface))] font-medium text-[var(--fm-text-primary)]"
                     : "border-[var(--fm-border-subtle)] bg-transparent text-[var(--fm-text-muted)] hover:text-[var(--fm-text-primary)]"
@@ -760,7 +760,7 @@ function HysteresisSupervisorInspectorBody({
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${style.badgeClass}`}
+                        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs font-medium ${style.badgeClass}`}
                       >
                         {style.category === "rollbacks" ? (
                           <RotateCcw aria-hidden="true" className="h-2.5 w-2.5" />
@@ -779,12 +779,12 @@ function HysteresisSupervisorInspectorBody({
                         )}
                         {style.label}
                       </span>
-                      <span className="font-mono text-[10px] text-[var(--fm-text-muted)]">
+                      <span className="font-mono text-xs text-[var(--fm-text-muted)]">
                         #{event.seq}
                       </span>
                     </div>
                     <button
-                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[11px] tabular-nums text-[var(--fm-text-primary)] hover:bg-[var(--fm-bg-raised,var(--fm-bg-subtle))]"
+                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-xs tabular-nums text-[var(--fm-text-primary)] hover:bg-[var(--fm-bg-raised,var(--fm-bg-subtle))]"
                       disabled={!onSelectFieldMt}
                       title="Focus this field on the M(H) curve"
                       type="button"
@@ -798,12 +798,12 @@ function HysteresisSupervisorInspectorBody({
                   </div>
 
                   {event.message ? (
-                    <p className="m-0 text-[11px] text-[var(--fm-text-secondary)]">
+                    <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
                       {event.message}
                     </p>
                   ) : null}
 
-                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] tabular-nums text-[var(--fm-text-muted)]">
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs tabular-nums text-[var(--fm-text-muted)]">
                     {hasStepTransition ? (
                       <span className="inline-flex items-center gap-0.5 text-[var(--fm-text-secondary)]">
                         ΔH: {formatStepMt(event.step_mT_before)}

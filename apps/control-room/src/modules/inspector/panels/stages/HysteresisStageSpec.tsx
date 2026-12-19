@@ -38,12 +38,12 @@ import {
   useHysteresisPointsResource,
   useHysteresisProgressResource,
   useHysteresisStagePlanResource,
-  useHysteresisSupervisorLogResource,
 } from "@/kernel/resources/studyRuntimeResources";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
 import type { StageInitialStateChoice } from "@/kernel/runtime/studyStageInitialState";
 import type { KernelApi } from "@/kernel/types";
 import { buildHysteresisLoadPointIn3DInput } from "@/shared/domain/study/HysteresisChart";
+import { HysteresisSupervisorInspector } from "@/shared/domain/study/HysteresisSupervisorInspector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -90,7 +90,6 @@ import {
   useKernelStudyAuthoring,
 } from "../study/useConnectedStudyAuthoring";
 import { HysteresisDiagnosticTableSheet } from "./HysteresisDiagnosticTableSheet";
-import { HysteresisSupervisorInspector } from "./hysteresis/HysteresisSupervisorInspector";
 import {
   openStageResultInAnalyze,
   StageAutosaveRadixEditor,
@@ -1314,7 +1313,7 @@ function HysteresisStageInspectorPanelView({
                     </div>
 
                     {mode === "off" ? (
-                      <p className="m-0 text-[11px] text-[var(--fm-text-muted)]">
+                      <p className="m-0 text-xs text-[var(--fm-text-muted)]">
                         Zero-overhead baseline sweep. Enable Auto or PBC Realistic for online rollback, plateau acceleration, and variational T = 0 saddle escape.
                       </p>
                     ) : null}
@@ -1324,7 +1323,7 @@ function HysteresisStageInspectorPanelView({
                         {presetSummary.map((item) => (
                           <div
                             key={item.label}
-                            className="flex items-center justify-between gap-2 text-[11px]"
+                            className="flex items-center justify-between gap-2 text-xs"
                           >
                             <span className="text-[var(--fm-text-secondary)]">
                               {item.label}
@@ -1363,7 +1362,7 @@ function HysteresisStageInspectorPanelView({
                         </div>
                         <div className="grid grid-cols-2 gap-2">
                           <label className="grid gap-1">
-                            <span className="text-[11px] text-[var(--fm-text-muted)]">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
                               ΔH min (mT)
                             </span>
                             <Input
@@ -1377,7 +1376,7 @@ function HysteresisStageInspectorPanelView({
                             />
                           </label>
                           <label className="grid gap-1">
-                            <span className="text-[11px] text-[var(--fm-text-muted)]">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
                               ΔH max (mT)
                             </span>
                             <Input
@@ -1391,7 +1390,7 @@ function HysteresisStageInspectorPanelView({
                             />
                           </label>
                           <label className="grid gap-1">
-                            <span className="text-[11px] text-[var(--fm-text-muted)]">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
                               max |Δm|
                             </span>
                             <Input
@@ -1404,7 +1403,7 @@ function HysteresisStageInspectorPanelView({
                             />
                           </label>
                           <label className="grid gap-1">
-                            <span className="text-[11px] text-[var(--fm-text-muted)]">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
                               Rollback depth (1–2)
                             </span>
                             <Select
@@ -1504,7 +1503,7 @@ function HysteresisStageInspectorPanelView({
                         {(draft.supervisorThermalKickPolicy ?? "auto") !== "off" ? (
                           <div className="grid grid-cols-2 gap-2">
                             <label className="grid gap-1">
-                              <span className="text-[11px] text-[var(--fm-text-muted)]">
+                              <span className="text-xs text-[var(--fm-text-muted)]">
                                 T_kick (K)
                               </span>
                               <Input
@@ -1519,7 +1518,7 @@ function HysteresisStageInspectorPanelView({
                               />
                             </label>
                             <label className="grid gap-1">
-                              <span className="text-[11px] text-[var(--fm-text-muted)]">
+                              <span className="text-xs text-[var(--fm-text-muted)]">
                                 Duration (ps)
                               </span>
                               <Input
@@ -1872,14 +1871,9 @@ function HysteresisLiveProgressSummary({
   onOpenSheet: (points: readonly HysteresisPointSchema[]) => void;
   stageId: string;
 }) {
-  // <= 3 lightweight HTTP hooks ONLY while progress tab is active
+  // <= 2 lightweight HTTP hooks ONLY while progress tab is active
   const pointsRes = useHysteresisPointsResource(stageId, { enabled: Boolean(stageId) });
   const progressRes = useHysteresisProgressResource(stageId, { enabled: Boolean(stageId) });
-  const supervisorRes = useHysteresisSupervisorLogResource(stageId, {
-    enabled: Boolean(stageId),
-  });
-  const supervisorSummary = supervisorRes.data?.summary ?? null;
-  const supervisorEventCount = supervisorRes.data?.events?.length ?? 0;
 
   const points = useMemo(
     () => (Array.isArray(pointsRes.data?.points) ? pointsRes.data.points : []),
@@ -1983,27 +1977,6 @@ function HysteresisLiveProgressSummary({
           <span>Open Live Charts</span>
         </Button>
       </div>
-
-      {supervisorSummary || supervisorEventCount > 0 ? (
-        <div className="rounded border border-fm-border p-2.5 grid gap-1.5 tabular-nums">
-          <div className="flex items-center justify-between gap-2 font-medium">
-            <span className="flex items-center gap-1.5">
-              <ShieldCheck size={14} aria-hidden="true" />
-              <span>Supervisor Activity</span>
-            </span>
-            <Badge variant="secondary">
-              {supervisorSummary?.mode ?? "active"} · {supervisorEventCount} events
-            </Badge>
-          </div>
-          {supervisorSummary ? (
-            <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono text-fm-muted">
-              <span>Rollbacks: {supervisorSummary.rollbacks}</span>
-              <span>Escapes: {supervisorSummary.saddle_escapes}</span>
-              <span>Advisories: {supervisorSummary.advisories}</span>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
 
       <div className="rounded border border-fm-border p-2.5 grid gap-1.5">
         <div className="font-medium flex items-center gap-1.5">

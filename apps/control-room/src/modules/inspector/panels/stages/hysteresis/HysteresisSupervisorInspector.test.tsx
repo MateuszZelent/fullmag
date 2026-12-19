@@ -27,7 +27,7 @@ import {
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
 } from "../../StudyStageAuthoringModel";
-import { HysteresisSupervisorInspector } from "./HysteresisSupervisorInspector";
+import { HysteresisSupervisorInspector } from "@/shared/domain/study/HysteresisSupervisorInspector";
 
 const TEST_PALETTE: ResolvedChartThemePalette = {
   theme: "dark",
