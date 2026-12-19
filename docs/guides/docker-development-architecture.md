@@ -305,6 +305,18 @@ Jeżeli działająca grupa pochodzi z pomyślnego `resume-volume`, podaj
 wybraną fazę razem z dokładnym receiptem; nie można podstawić receiptu innej
 kontynuacji lub instancji kontenera.
 
+Dla nieudanego zewnętrznego przygotowania bezpośrednio po pierwszym
+udanym starcie DEV użyj `--runtime-phase initial-development` oraz
+`--preparation-kind failed-external`. Podaj ten sam pełny identyfikator
+operacji development w `--attempt` i `--iteration-attempt`. Kontroler
+ponownie odczyta terminal development i sprawdzi pierwotne identyfikatory
+obu usług, czas startu backendu, cgroup, obraz, źródła i konfigurację.
+Ta ścieżka wymaga zachowania pierwotnej instancji backendu. Najpierw
+sprawdź plan bez `--apply`. Wykonanie wymaga zgodnego SHA-256 planu.
+Po potwierdzonym zatrzymaniu użyj `recreate-volume --fresh-state`
+z tym samym identyfikatorem development, skrótem konfiguracji, katalogiem
+źródeł i portem. Zachowaj archiwum oraz dane anulowanej sesji.
+
 Gdy grupa ma już wcześniejszy rekord recovery, domyślnie podgląd odmawia
 kolejnego drain. `--previous-recovery-sha256 <sha-surowego-rekordu>` pozwala
 zakwalifikować rotację wyłącznie po weryfikacji jego niezmiennego terminalu

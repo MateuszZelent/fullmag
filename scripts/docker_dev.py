@@ -2891,9 +2891,9 @@ def _parser() -> argparse.ArgumentParser:
     cancelled_activation.add_argument("--iteration-attempt", required=True)
     cancelled_activation.add_argument(
         "--runtime-phase",
-        choices=("iteration", "resume"),
+        choices=("iteration", "resume", "initial-development"),
         default="iteration",
-        help="select the exact retained continuation terminal; defaults to legacy iteration",
+        help="select the retained terminal; initial-development requires both attempt pins to match",
     )
     cancelled_activation.add_argument("--activation-attempt", required=True)
     cancelled_activation.add_argument("--config-sha256", required=True)

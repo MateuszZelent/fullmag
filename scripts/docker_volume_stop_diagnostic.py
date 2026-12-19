@@ -387,13 +387,20 @@ def _validate_resume_terminal(
     previous: Mapping[str, object],
     phase: str = "resume",
 ) -> dict[str, object]:
-    if phase not in {"resume", "iteration"}:
+    initial = phase == "initial-development"
+    if initial:
+        if resume_attempt != development_attempt:
+            _fail("Initial development requires the original attempt as both pins")
+    elif phase not in {"resume", "iteration"}:
         _fail("Unsupported backend continuation phase")
     if not isinstance(resume_attempt, str) or ATTEMPT_RE.fullmatch(resume_attempt) is None:
         _fail("Resume attempt is not a complete lowercase identity")
-    relative = phase + "/attempts/" + resume_attempt + "/terminal.json"
+    terminal_phase = "development" if initial else phase
+    relative = terminal_phase + "/attempts/" + resume_attempt + "/terminal.json"
     raw = _read_raw(control, relative)
     receipt = _json(raw, "retained resume terminal")
+    if initial and receipt != previous:
+        _fail("Initial development terminal changed during recovery")
     inputs = receipt.get("inputs")
     previous_inputs = previous.get("inputs")
     expected_state_root = previous.get("state_root")
@@ -404,6 +411,8 @@ def _validate_resume_terminal(
     # development terminal. Its successful linked resume is then the identity
     # authority; validate that complete existing contract before adopting IDs.
     if expected_backend is None or expected_frontend is None:
+        if initial:
+            _fail("Initial development terminal must pin both service containers")
         from docker_volume_activate import _validate_linked_runtime_terminal
         _validate_linked_runtime_terminal(
             receipt, phase=phase, original_attempt=development_attempt,
@@ -415,15 +424,15 @@ def _validate_resume_terminal(
     cgroup = receipt.get("worker_cgroup")
     if (
         receipt.get("schema") != "fullmag.docker-build-operation.v1"
-        or receipt.get("phase") != phase
+        or receipt.get("phase") != terminal_phase
         or receipt.get("state") != "succeeded"
         or receipt.get("attempt") != resume_attempt
         or receipt.get("compose_project") != control.project
         or receipt.get("control_volume") != control.volume
         or receipt.get("config_sha256") != config_sha256
         or not isinstance(inputs, Mapping)
-        or inputs.get("attempt") != development_attempt
-        or inputs.get("config_sha256") != config_sha256
+        or (not initial and inputs.get("attempt") != development_attempt)
+        or (not initial and inputs.get("config_sha256") != config_sha256)
         or not isinstance(expected_state_root, str)
         or not expected_state_root
         or receipt.get("state_root") != expected_state_root
