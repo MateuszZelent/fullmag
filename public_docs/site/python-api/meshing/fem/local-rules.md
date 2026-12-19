@@ -355,6 +355,34 @@ ratio from 0.0198 to 0.0023 relative to the all-nine run. Inspect the
 weakest cells even when the spatial selection works. These observations
 describe one mesh generator and configuration. Exact node counts can vary.
 
+### Check a four-arc selection on the nickel shell
+
+The script `examples/fem_woodpile_ni_28.py` reconstructs the 28 rods of
+`woodpile_14GHz_FULL_ROT.mph` in the [source archive](https://zenodo.org/records/18552513).
+It subtracts the union of the inner rods from the union of the outer rods.
+The outer semi-axes exceed the inner semi-axes by 30 nm. The regular
+`shell_thickness` parameter instead measures an offset along the normal.
+
+Set `refine_joint = False` for the baseline and `True` for the local rule.
+With `penetration = 410.` in nm, a manual four-arc selection on the outer
+central joint of layers 2 and 3 gave the following results. Use the CAD
+catalog for the current model to choose IDs. Keep the 80 nm material and
+300 nm air background fixed. Set `hmax=12e-9`, `transition=120e-9`,
+`hmin=4e-9`, `thickness=20e-9`, `growth=1.5` and `scope="both"` as in the
+CAD target above. The last four options belong inside the target.
+
+| Measurement | Background | Local rule |
+|---|---:|---:|
+| Segments on selected outer loop | 28 | 176 |
+| Median length along that loop | 75.11 nm | 12.00 nm |
+| Median length on each of eight control loops | 75.11 nm | 75.11 nm |
+| Tetrahedra in nickel and air combined | 500,172 | 524,889 |
+
+The loop measurement uses mesh edges whose two endpoints satisfy both
+outer ellipse equations. Each incident-volume report instead measures
+the longest edge per tetrahedron. Neither measurement establishes that
+the discretization resolves the magnetic response through the wall.
+
 ### Check coverage and total cost
 
 For 16 or 17 rods in each of two layers, check for 256 or 289 measured

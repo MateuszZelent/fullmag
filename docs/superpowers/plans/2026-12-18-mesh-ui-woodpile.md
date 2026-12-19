@@ -117,6 +117,10 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `d682830abff59f27fa560e2248f8ec6c2b14a411` — 86 testów odzyskiwania. Kontroler potwierdził dla `b881e5a6231e4a1cbb37055cf3c2da44` zwolnienie blokady, zachowanie oryginalnych zapisów oraz zakończenie backendu kodem 0. Solver nie wystartował. SHA-256 potwierdzenia `68fc1b20cdd71dfa9e56a10e1ed0839399e6836e78e5035a431b2c26bf2fbff7`.
 - `7b5276097f0eed8018c95a76ccf542034a0baa7e` — odczyt rekordów procesu podczas publikacji i ograniczony czas oczekiwania na sprawdzenie uprawnień w prywatnej grupie DEV. 59 testów kontrolera i kontrola wyboru regresji. Testy Rust wymagają odbudowanej grupy.
 
+- `8f692f3da6615bf43b6100c4c3ceb23138f14057` — zachowanie jednorodnego stanu początkowego próbki po eksporcie do projektu. Import przez działające API potwierdził równoważność Pythona i odczyt geometrii. W sesji QA zbudowano 120 028 Tet4, w tym 64 431 w materiale. Osobna próba ponownego otwarcia w edytorze wykazała odmowę projekcji pustego `value` w presecie.
+
+- `8de862014d2fadb8c0a070318cfe87d75b89b976` — ścieżki i typy OpenAPI z generatora grupy. Wszystkie trzy SHA-256 zgodne z potwierdzeniem `d37e662d3feace0af64764e6a73627f0352261f77ec15425c87aedd72721cedb`. TypeScript przeszedł w próbie `91d8470f861e4b71a207cb6b38110612`. W tej samej próbie zaobserwowano czerwoną regresję ponawiania Apply, błąd ESLint i dwa zgłoszenia sprzątania subskrypcji.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

@@ -190,6 +190,40 @@ avoid tangency of either the outer surfaces or the inner cores.
 For more than two layers, axis spacing must exceed the half-height
 to prevent overlap of nonadjacent layers.
 
+## Open the 28-rod nickel model
+
+To follow the geometry of the [archived COMSOL model](https://zenodo.org/records/18552513),
+open `examples/fem_woodpile_ni_28.py` from the Fullmag checkout. The eight
+sublayers contain 4, 4, 3, 3, 4, 4, 3 and 3 rods from bottom to top.
+The outside and the cavity each form a union. Subtracting the cavity
+produces one connected shell. The 30 nm dimension is an increment to each
+semi-axis. The distance between the two surfaces along a normal can vary.
+The regular eight-layer preset above has a different layout and wall model.
+
+1. Set `refine_joint = False` for the first build. Leave `penetration` at 410 nm for the reference shape. This gives
+   350 nm between the two axes within a pair. Edit the script to change
+   that spacing while keeping each pair centred.
+2. Build the background mesh. Use **Mesh → Edge** and **Intersection Edges**
+   to inspect the inner and outer contours. The reference build had
+   86 joints and 688 intersection arcs. A global selection can be expensive.
+3. For one joint, choose **Manual**. Select the four outer arcs of the
+   central crossing of sublayers 2 and 3, counting from zero. The joint
+   is centred at (0, 0, −353.55) nm. Use the list and the 3D highlight
+   to distinguish the inner contour. Review manual selections after
+   changing the geometry.
+4. Try **Max size** 12 nm, **Min size** 4 nm, **Thickness** 20 nm,
+   **Transition** 120 nm, **Growth** 1.5 and **Both**. With 80 nm in nickel
+   and 300 nm in air, the growth limit extended the transition to 136 nm
+   in nickel and 576 nm in air. Apply and rebuild.
+
+In the reference run the median segment length on this loop fell from
+75.11 to 12.00 nm. It stayed at 75.11 nm on the other eight outer loops
+of this layer pair. The report measures the longest edge per nearby
+tetrahedron, so its medians were higher, between 19.37 and 19.76 nm.
+Check the flagged low-quality elements and refine through the shell before
+using this mesh for a physical prediction. The example requests one
+relaxation step for testing. It does not reproduce a resonance spectrum.
+
 ## Source-code index
 
 | Repository path | Stable symbol | Responsibility |

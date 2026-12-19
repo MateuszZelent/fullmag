@@ -204,6 +204,110 @@ modu. W MPH lista częstotliwości zawiera 14,263 GHz. R3 bada inny układ
 przy 14,26 GHz. R1–R3 pozostają rekonstrukcją parametryczną, a zgodność
 widm z pracą nie została potwierdzona.
 
+### Model parametryczny o 28 prętach
+
+[Przykład Fullmaga](../../examples/fem_woodpile_ni_28.py) odtwarza układ
+z pliku `woodpile_14GHz_FULL_ROT.mph`. W sekwencji `geom1` półosie
+`elp4` są o `d_sh` większe od półosi `elp5`. Odcinek prosty ma
+`a_xy · (s − 1/2) + q = 4000 nm`. Do jego końców dochodzą dwie
+połówki elipsoidy. Powłoka Ni jest różnicą brył zadaną przez
+`Difference(Union(...), Union(...))`. Najpierw łączymy wszystkie
+zewnętrzne bryły prętów, a potem odejmujemy sumę ich wnętrz.
+Przesunięcie półosi o 30 nm nie daje w każdym punkcie grubości
+30 nm wzdłuż normalnej. Zwykła opcja `Woodpile.shell_thickness`
+stosuje odsunięcie po normalnej i pozostaje osobnym wariantem modelu.
+
+Cztery pary zaczynają się podwarstwą Y. Odstęp środków par wynosi
+`1000/√2 nm`. Zmienna `penetration` określa przenikanie zewnętrznych
+obrysów w parze, w nm. Dla 410 nm odstęp osi w parze wynosi 350 nm,
+a do następnej pary około 357,107 nm. Przy zmianie tego parametru
+stałe pozostają środki par. Daje to 86 skrzyżowań sąsiednich warstw
+(16 + 12 + 9 + 12 + 16 + 12 + 9). Jedno skrzyżowanie może zawierać wiele
+krawędzi CAD, w tym osobne krzywe wewnętrzne i zewnętrzne.
+
+[Kontrola powierzchni](../../tests/fem_woodpile_validation/compare_ni_28.py)
+czyta geometrię za pośrednictwem publicznego skryptu Fullmaga. Dla każdego
+wierzchołka obu powierzchni MPH oblicza najmniejszą spośród 28 wartości
+`hypot(ρ/r, Δz/h) − 1`, gdzie ρ uwzględnia odległość poza końcem prostego
+odcinka. Maksymalne wartości bezwzględne wyniosły 3,816 × 10⁻⁶
+na zewnątrz (26 005 punktów) oraz 1,234 × 10⁻⁶ wewnątrz (23 012 punktów),
+po zaokrągleniu w górę. To bezwymiarowa reszta równania powierzchni.
+Regresja stosuje próg 10⁻⁵ ustalony po pomiarze. Nie jest to dowód
+zgodności wnętrz trójkątów, siatki objętościowej ani rozwiązania FMR.
+
+W katalogu danych Zenodo uruchom skrypt z `packages/fullmag-py/src` na
+`PYTHONPATH`. Nie wymaga licencji COMSOL. Weryfikacja obejmuje SHA-256
+pliku MPH i odczyt obu granic domeny 2. Scenariusz jednego kroku relaksacji
+przy 0,2 T, z prostopadłościennym obszarem powietrza, służy wyłącznie
+do kontroli przepływu danych. W działającym API na rewizji sceny 2 katalog FMCE zawierał 1 domenę,
+224 powierzchnie, 1368 krzywych i 912 wierzchołków. Z 1368 krzywych
+680 było szwami lub gładkimi połączeniami. Dla każdej z 688 pozostałych
+sprawdzono 33 próbki względem równań obu prętów (reszta poniżej 0,003).
+Każde z 86 skrzyżowań miało po 4 odcinki zewnętrzne i 4 wewnętrzne.
+W teście przed poprawką walidatora trzeba było przenieść `name` z parametrów
+każdej podwarstwy do pola `geometry_name`. Wymiary pozostały bez zmian.
+
+### Pomiar przy rzeczywistym skrzyżowaniu modelu o 28 prętach
+
+Przed odczytaniem pomiarów A i B wybieramy zewnętrzne skrzyżowanie
+środkowych prętów podwarstw 2 i 3, z numeracją od zera. Środek
+to (0, 0, −353,553) nm. Reguła dotyczy czterech fragmentów jednej
+krzywej. Tło 80 nm w materiale i 300 nm w powietrzu pozostaje stałe.
+Przyjmujemy cel 12 nm, minimum 4 nm, grubość 20 nm, przejście 120 nm
+i wzrost 1,5 w obu ośrodkach. Generator może wydłużyć przejście ze
+względu na ograniczenie wzrostu. Budżet to 600 s na generator i 4 GiB
+RSS procesu, jak w pozostałych pomiarach. Raportujemy osobno czas API.
+
+Na krawędzi Tet4 oba końce muszą leżeć na obu zewnętrznych elipsach
+z resztą równania poniżej 0,003, tak jak w kontroli CAD. To wyklucza
+wnękę i krawędzie po jednej stronie złącza. Sprawdzamy, czy długość
+łamanej odtwarza obwód CAD z błędem do 5%. Wymagamy zmniejszenia mediany
+długości odcinków o co najmniej 20% względem A. Spośród ośmiu pozostałych
+skrzyżowań tej pary najbliższe leży 1000 nm od wybranego. Na każdym z nich
+dopuszczamy zmianę mediany do 15%, aby uwzględnić różny podział łuków
+w niestrukturalnej triangulacji. Brak danych nie spełnia kryterium.
+
+| Wariant | Węzły | Tet4 | Czas polecenia Build | Odcinki pętli | Mediana | Długość / obwód CAD |
+|---|---:|---:|---:|---:|---:|---:|
+| A, tło | 83 818 | 500 172 | 437,781 s | 28 | 75,1142 nm | 0,99021 |
+| B, cztery łuki | 87 978 | 524 889 | 515,859 s | 176 | 11,9963 nm | 1,00009 |
+
+Na wybranej pętli mediana spadła o 84,0%. Na każdym z ośmiu pozostałych
+skrzyżowań pozostało 28 odcinków o medianie 75,1142 nm. Wszystkie pętle
+były zamknięte. Kryteria geometrii obwodu i lokalności zostały spełnione.
+Wzrost 1,5 wydłużył przejście ze 120 do 136 nm w niklu i 576 nm w powietrzu.
+Generacje A i B to odpowiednio `8208731424423996906` oraz
+`10629602356987563260`. [Skrypt pomiarowy](../../tests/fem_woodpile_validation/verify_ni_edges.py)
+sprawdza krawędzie wspólnej siatki
+FMMT, po usunięciu powtórzeń par indeksów. Czas od przyjęcia przez API
+do zakończenia obejmuje również publikację wyniku. Nie zmierzono
+szczytowego RSS procesu, więc budżet pamięci pozostaje niezweryfikowany.
+
+Raport Build dla każdego z czterech łuków potwierdził zastosowanie pola.
+W strefach było od 1809 do 1857 czworościanów, w tym 544–562 w powietrzu.
+Strefy mogą się nakładać. Mediany **najdłuższej krawędzi czworościanu**
+wyniosły 19,37–19,76 nm. Jest to inna miara niż długość odcinka leżącego
+na przecięciu. Dwie strefy zawierały po jednym słabym elemencie, żadna
+nie zawierała elementu niepoprawnego według raportu. Wynik nie dowodzi
+rozdzielczości przez całą grubość powłoki ani zbieżności rozwiązania.
+
+### Próba Compute na modelu 28 prętów
+
+Dla generacji B przyjęto polecenie `fm-1548b5c6-91ff-4fd9-8d24-55b2a4881834`
+z żądaniem i rozstrzygnięciem FEM CPU double. Definicję uruchomienia
+przygotowano. Proces przygotowania domeny nie otrzymał zgody na start.
+Po zapisie zamiaru i zajętym zapisie magazynu odczyt stanu węzła obliczeniowego
+miał 33,909 s przy granicy 30 s. W dzienniku grupy pozostało jedno pozwolenie
+`pending`, bez właściciela uruchomionego procesu, bez wyniku i bez kroku
+solverowego. Ten przypadek wymaga weryfikacji ponowienia na tej samej
+dzierżawie po odświeżeniu pomiaru. Obecność generacji w statusie API
+nie dowodzi użycia tej siatki w obliczeniu.
+
+### Wcześniejsza rekonstrukcja regularna
+
+W tabelach poniżej R1–R3 nadal oznaczają
+wcześniejszą, regularną rekonstrukcję.
+
 W R1 pierwotna interpolacja przyniosła nakładające się trójkąty. Próba
 przejścia przez STL przekroczyła 600 s. Kontrola OCC wykazała zawracanie
 promienia południka przy biegunie. Po poprawce interpolacji i wyłączeniu
@@ -249,6 +353,33 @@ globalnego. W otoczeniu miał około 2,45 razy więcej Tet4. Łącznie wymagał
 o około 41% więcej węzłów i 19% więcej pamięci. Dla tej geometrii samo
 zawężenie reguły do kontaktów i zakończeń nie dało oszczędności całości.
 Warto porównywać osobno obie domeny i obejrzeć strefę przejścia w powietrzu.
+
+## Wybór w widoku 3D i rzeczywista przebudowa
+
+Próba Chromium `51f1a17c17094c2e91808cd52332cb0a` dotyczyła
+[próbki 3 × 3](../../examples/fem_woodpile_mesh_qa.py) z sześciu pełnych
+prętów. Weryfikacja modelu z 28 prętów powyżej używała bezpośrednio API.
+W próbce wskaźnik wybrał środkowe skrzyżowanie, a potem dwie krawędzie
+CAD, z których jedną wykluczono. Katalog zawierał 90 krawędzi, w tym
+36 łuków przecięć. Tryb automatyczny pomijał szwy. Podgląd obejmował
+strefę 4 nm. W pięciu ujęciach zapisano stan początkowy, edycję, porównanie,
+ponowne otwarcie i wybór krawędzi. Sprawdzono oba motywy, widoczny canvas
+1009 × 594 i aktywny WebGL. Kontrole obejmowały anulowanie przed wysłaniem,
+odmowę nieaktualnej rewizji, utratę odpowiedzi z identycznym ponowieniem
+oraz odczyt reguł z archiwum przez API i odświeżenie działającej sesji.
+
+| Polityka | Tet4 | Mediana w promieniu 20 nm | Wybrany łuk | Wykluczony łuk | Daleko od skrzyżowań |
+|---|---:|---:|---:|---:|---:|
+| Tło | 120 028 | 6,7899 | 4,7799 | 4,7799 | 7,4834 |
+| + środkowe skrzyżowanie | 148 956 | 2,7199 | 1,9166 | 4,7799 | 7,3958 |
+| + reguła Edge | 152 517 | 2,6185 | 1,4377 | 4,7799 | 7,4231 |
+
+Podano mediany długości unikalnych krawędzi Tet4 w nm. Do łuku zaliczamy
+odcinki, których oba końce leżą do 0,05 nm od łamanej CAD. Na łuku w środku
+było kolejno 6, 15 i 20 odcinków, na wykluczonym po 6. Do pomiaru daleko
+od złączy wybieramy środki odcinków ponad 50 nm od najbliższego skrzyżowania
+w obszarze |x|, |y| < 150 nm i |z| < 19 nm. Zmiana w otoczeniu może
+obejmować również wykluczoną krzywą, jeśli leży wewnątrz innej strefy.
 
 ## Identyfikatory prób
 
