@@ -579,6 +579,8 @@ export class SlotPoolManager {
         : (req) => this.#defaultCheckReadiness(req);
     this.resetSession = typeof options.resetSession === "function" ? options.resetSession : null;
     this.onSlotChange = typeof options.onSlotChange === "function" ? options.onSlotChange : null;
+    this.onPostBuildCleanupNeeded =
+      typeof options.onPostBuildCleanupNeeded === "function" ? options.onPostBuildCleanupNeeded : null;
     this.gitLock =
       typeof options.gitLock === "function" ? options.gitLock : (fn) => this.#withDefaultGitMetadataLock(fn);
 
@@ -600,6 +602,7 @@ export class SlotPoolManager {
         updatedAt: initialIso,
         lastUsedSeq: 0,
         idleSinceMs: null,
+        pendingPostBuildCleanup: false,
       };
       this.#slots.push(slot);
       this.#slotById.set(slotId, slot);
@@ -1119,11 +1122,21 @@ export class SlotPoolManager {
 
     this.#touchSlot(slot);
     slot.idleSinceMs = this.now();
-    return this.#transitionSlot(slot, {
+    const settledRecord = await this.#transitionSlot(slot, {
       state: "warm_idle",
       freeDiskBytes,
       blockReason: null,
     });
+    if (slot.pendingPostBuildCleanup) {
+      slot.pendingPostBuildCleanup = false;
+      this.#notifyPostBuildCleanup({
+        slotId: slot.slotId,
+        composeProject: slot.composeProject,
+        commitSha: slot.currentCommitSha,
+        reason: "warm_idle_after_fresh_build",
+      });
+    }
+    return settledRecord;
   }
 
   /**
@@ -1440,6 +1453,7 @@ export class SlotPoolManager {
       const urls = this.#buildSlotUrls(slot, probe, needsUi);
       this.#touchSlot(slot);
       slot.idleSinceMs = null;
+      slot.pendingPostBuildCleanup = true;
       await this.#transitionSlot(slot, {
         state: "leased",
         currentCommitSha: commitSha,
@@ -1594,7 +1608,9 @@ export class SlotPoolManager {
       });
     }
 
-    return this.#transitionSlot(slot, {
+    const wasPendingCleanup = Boolean(slot.pendingPostBuildCleanup);
+    slot.pendingPostBuildCleanup = false;
+    const emptyRecord = await this.#transitionSlot(slot, {
       state: "empty",
       currentCommitSha: null,
       frontendReady: false,
@@ -1602,6 +1618,27 @@ export class SlotPoolManager {
       leasedRecorderSessionId: null,
       blockReason: null,
     });
+    if (wasPendingCleanup) {
+      this.#notifyPostBuildCleanup({
+        slotId: slot.slotId,
+        composeProject: slot.composeProject,
+        commitSha: null,
+        reason: "evicted_after_fresh_build",
+      });
+    }
+    return emptyRecord;
+  }
+
+  #notifyPostBuildCleanup(info) {
+    if (typeof this.onPostBuildCleanupNeeded !== "function") return;
+    try {
+      const maybePromise = this.onPostBuildCleanupNeeded(info);
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {});
+      }
+    } catch {
+      // Post-build cleanup scheduling must never fail slot release or eviction.
+    }
   }
 
   async #safeCheckReadiness({ slot, commitSha, needsUi }) {

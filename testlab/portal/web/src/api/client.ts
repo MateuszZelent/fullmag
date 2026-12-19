@@ -6,6 +6,8 @@ import type {
   AttemptLogEntry,
   AttemptStageRecord,
   AuthUserRecord,
+  BatchRunRequest,
+  BatchRunResponse,
   CertifiedAttemptResult,
   ComparisonCampaignRecord,
   CreateCampaignInput,
@@ -24,7 +26,9 @@ import type {
   PlannerCapabilityCell,
   PortalStatusSnapshot,
   ProductArea,
+  ProvisionerBuildsResponse,
   ProvisionerCheckoutInfo,
+  ProvisionJobRecord,
   ReconcileAttemptInput,
   RbacRole,
   ReferenceArtifactInput,
@@ -603,6 +607,46 @@ export const testlabApi = {
     nodes?: RunnerNodeRecord[];
   }> {
     return apiRequest("/api/provisioner/checkouts");
+  },
+
+  async listProvisionerBuilds(nodeId?: string): Promise<ProvisionerBuildsResponse> {
+    const q = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : "";
+    return apiRequest<ProvisionerBuildsResponse>(`/api/provisioner/builds${q}`);
+  },
+
+  async evictProvisionerSlot(
+    slotId: string,
+    nodeId?: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; job: ProvisionJobRecord }> {
+    return apiRequest(`/api/provisioner/slots/${encodeURIComponent(slotId)}/evict`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(nodeId ? { node_id: nodeId } : {}),
+        ...(reason ? { reason } : {}),
+      }),
+    });
+  },
+
+  async triggerBuildCacheCleanup(
+    nodeId?: string,
+    maxBuiltVersions?: number,
+  ): Promise<{ ok: boolean; job: ProvisionJobRecord }> {
+    return apiRequest("/api/provisioner/builds/cleanup", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(nodeId ? { node_id: nodeId } : {}),
+        ...(typeof maxBuiltVersions === "number" ? { max_built_versions: maxBuiltVersions } : {}),
+      }),
+    });
+  },
+
+  async runBatch(input: BatchRunRequest, idempotencyKey?: string): Promise<BatchRunResponse> {
+    return apiRequest<BatchRunResponse>("/api/runs/batch", {
+      method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+      body: JSON.stringify(input),
+    });
   },
 
   async listSuites(): Promise<TestSuiteRecord[]> {

@@ -1,14 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BatchRunRequest,
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
   HubUpdateStatusSnapshot,
   LabRunRecord,
+  NodeBuildInventorySnapshot,
   PipelineRunRecord,
   PortalStatusSnapshot,
   PortalStreamMessage,
   ProvisionerCheckoutInfo,
+  ProvisionSlotRecord,
   RunnerNodeRecord,
   ScenarioDetailRecord,
   ScenarioMode,
@@ -216,6 +219,12 @@ export function App() {
   const [provisionerAvailable, setProvisionerAvailable] = useState(false);
   const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
   const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
+  const [provisionSlots, setProvisionSlots] = useState<ProvisionSlotRecord[]>([]);
+  const [buildInventories, setBuildInventories] = useState<NodeBuildInventorySnapshot[]>([]);
+  const buildsRequestSeq = useRef(0);
+  const [cleaningNodeId, setCleaningNodeId] = useState<string | null>(null);
+  const [evictingSlotKey, setEvictingSlotKey] = useState<string | null>(null);
+  const [batchQueueing, setBatchQueueing] = useState(false);
   const selectedCheckout = targetRevision.kind === "worktree" ? targetRevision.checkoutId : null;
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
@@ -608,6 +617,12 @@ export function App() {
       setCheckouts([]);
       setRunnerNodes([]);
     });
+    const buildsSeq = ++buildsRequestSeq.current;
+    void support("zbudowane wersje", testlabApi.listProvisionerBuilds(), data => {
+      if (buildsSeq !== buildsRequestSeq.current) return;
+      setProvisionSlots([...data.slots]);
+      setBuildInventories([...data.inventories]);
+    });
 
     try {
       const [envData, scenarioData] = await Promise.all([
@@ -660,11 +675,16 @@ export function App() {
 
   const markSessionExpired = useCallback(() => {
     accessRequest.current++;
+    buildsRequestSeq.current++;
     setRetryId(null);
     setCancelRequest(null);
     setTokensModalOpen(false);
     setHubUpdateModalOpen(false);
     setHubUpdateStatus(null);
+    setProvisionSlots([]);
+    setBuildInventories([]);
+    setCleaningNodeId(null);
+    setEvictingSlotKey(null);
     setAuthStatus((prev) => ({
       auth_mode: "github_oauth",
       authenticated: false,
@@ -883,17 +903,43 @@ export function App() {
       }
     };
 
+    let buildsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const onBuildsOrSlotsUpdated = () => {
+      if (disposed) return;
+      if (buildsRefreshTimer !== null) {
+        clearTimeout(buildsRefreshTimer);
+      }
+      buildsRefreshTimer = setTimeout(() => {
+        buildsRefreshTimer = null;
+        if (disposed) return;
+        const seq = ++buildsRequestSeq.current;
+        void testlabApi
+          .listProvisionerBuilds()
+          .then((data) => {
+            if (disposed || seq !== buildsRequestSeq.current) return;
+            setProvisionSlots([...data.slots]);
+            setBuildInventories([...data.inventories]);
+          })
+          .catch(() => {});
+      }, 300);
+    };
+
     es.addEventListener("run.updated", onRunUpdated as EventListener);
     es.addEventListener("pipeline_run.updated", onPipelineRunUpdated as EventListener);
     es.addEventListener("suite_run.updated", onSuiteRunUpdated as EventListener);
     es.addEventListener("remote.updated", onRemoteUpdated as EventListener);
     es.addEventListener("campaign.updated", onCampaignUpdated as EventListener);
+    es.addEventListener("provisioner.slots_updated", onBuildsOrSlotsUpdated as EventListener);
+    es.addEventListener("provisioner.builds_updated", onBuildsOrSlotsUpdated as EventListener);
 
     return () => {
       disposed = true;
       window.clearTimeout(statusTimer);
       if (remoteRefreshTimer !== null) {
         clearTimeout(remoteRefreshTimer);
+      }
+      if (buildsRefreshTimer !== null) {
+        clearTimeout(buildsRefreshTimer);
       }
       es.close();
       setStream(null);
@@ -956,6 +1002,11 @@ export function App() {
     setRemoteStatus(null);
     setRunnerNodes([]);
     setCheckouts([]);
+    buildsRequestSeq.current++;
+    setProvisionSlots([]);
+    setBuildInventories([]);
+    setCleaningNodeId(null);
+    setEvictingSlotKey(null);
     setSelectedScenario(null);
     setSelectedVersionId(null);
     setSelectedRunId(null);
@@ -1463,6 +1514,80 @@ export function App() {
     }
   }, [environments, selectedEnvId, selectedVersionObj, isStudyStudioMode]);
 
+  const handleSelectBuiltCommit = useCallback((commitSha: string) => {
+    const clean = commitSha.trim().toLowerCase();
+    setTargetRevision((prev) => ({
+      ...prev,
+      kind: "commit_sha",
+      commitSha: clean,
+    }));
+    notify(`Ustawiono cel rewizji na zbudowaną wersję ${clean.slice(0, 8)}.`);
+  }, [notify]);
+
+  const handleEvictProvisionerSlot = useCallback(async (slotId: string, nodeId: string) => {
+    const key = `${nodeId}:${slotId}`;
+    setEvictingSlotKey(key);
+    try {
+      await testlabApi.evictProvisionerSlot(slotId, nodeId);
+      notify(`Zlecono zwolnienie slotu ${slotId} na stacji '${nodeId}'.`);
+      const seq = ++buildsRequestSeq.current;
+      void testlabApi.listProvisionerBuilds().then((data) => {
+        if (seq !== buildsRequestSeq.current) return;
+        setProvisionSlots([...data.slots]);
+        setBuildInventories([...data.inventories]);
+      }).catch(() => {});
+    } catch (error) {
+      reportProblem(
+        `Nie udało się zwolnić slotu ${slotId}. ${error instanceof Error ? error.message : ""}`,
+      );
+    } finally {
+      setEvictingSlotKey((prev) => (prev === key ? null : prev));
+    }
+  }, [notify, reportProblem]);
+
+  const handleCleanupBuildCache = useCallback(async (nodeId: string) => {
+    setCleaningNodeId(nodeId);
+    try {
+      await testlabApi.triggerBuildCacheCleanup(nodeId, 3);
+      notify(`Zlecono sprzątanie pamięci podręcznej na stacji '${nodeId}' (limit: max 3 zbudowane wersje).`);
+      const seq = ++buildsRequestSeq.current;
+      void testlabApi.listProvisionerBuilds().then((data) => {
+        if (seq !== buildsRequestSeq.current) return;
+        setProvisionSlots([...data.slots]);
+        setBuildInventories([...data.inventories]);
+      }).catch(() => {});
+    } catch (error) {
+      reportProblem(
+        `Nie udało się zlecić sprzątania pamięci podręcznej. ${error instanceof Error ? error.message : ""}`,
+      );
+    } finally {
+      setCleaningNodeId((prev) => (prev === nodeId ? null : prev));
+    }
+  }, [notify, reportProblem]);
+
+  const handleRunBatch = useCallback(async (request: BatchRunRequest) => {
+    setBatchQueueing(true);
+    try {
+      const idemKey = createClientIdempotencyKey("batch");
+      const res = await testlabApi.runBatch(request, idemKey);
+      const pin = res.resolved_commit ? ` @ ${res.resolved_commit.slice(0, 8)}` : "";
+      notify(
+        `Zakolejkowano serię ${formatPolishCount(res.runs.length, ["test", "testy", "testów"])}${pin} (wspólny build i slot).` +
+          (res.skipped.length > 0 ? ` Pominięto: ${res.skipped.length}.` : ""),
+      );
+      void refreshPortal();
+      if (res.runs[0]) {
+        handleOpenRunInQueue(res.runs[0].lab_run_id);
+      }
+    } catch (error) {
+      reportProblem(
+        `Nie udało się zakolejkować serii testów. ${error instanceof Error ? error.message : ""}`,
+      );
+    } finally {
+      setBatchQueueing(false);
+    }
+  }, [handleOpenRunInQueue, notify, refreshPortal, reportProblem]);
+
   if (authLoading) {
     return (
       <div className="tl-auth-gate" data-testid="auth-loading-gate">
@@ -1562,6 +1687,8 @@ export function App() {
           nodes={runnerNodes}
           workers={workers}
           checkouts={checkouts}
+          provisionSlots={provisionSlots}
+          buildInventories={buildInventories}
           selectedEnvironmentId={selectedEnvId}
           onSelectEnvironment={setSelectedEnvId}
           provisionMode={provisionMode}
@@ -1572,6 +1699,7 @@ export function App() {
       </Suspense>
     </ViewBoundary>
   );
+
   const content = (
     readOnly && !editing && !writing && (centerTab === "wizard" || centerTab === "draft") ? (
       <section className="tl-empty-state" aria-labelledby="read-only-heading">
@@ -1587,7 +1715,8 @@ export function App() {
         revisionControls={
           <TargetRevisionBar value={targetRevision} onChange={setTargetRevision}
             remoteStatus={remoteStatus} syncingRemote={syncingRemote} onSyncRemote={() => void handleSyncRemote()}
-            nodes={runnerNodes} checkouts={checkouts} hideExecutionControls />
+            nodes={runnerNodes} checkouts={checkouts} provisionSlots={provisionSlots}
+            buildInventories={buildInventories} hideExecutionControls />
         }
         targetRevision={targetRevision}
         checkouts={checkouts}
@@ -1688,6 +1817,8 @@ export function App() {
         onSyncRemote={() => void handleSyncRemote()}
         nodes={runnerNodes}
         checkouts={checkouts}
+        provisionSlots={provisionSlots}
+        buildInventories={buildInventories}
         onRefresh={() => void refreshPortal()}
         onOpenRun={handleOpenRunInQueue}
         onNotice={notify}
@@ -1714,6 +1845,13 @@ export function App() {
         provisionerAvailable={provisionerAvailable}
         provisionerReason={provisionerReason}
         checkouts={checkouts}
+        provisionSlots={provisionSlots}
+        buildInventories={buildInventories}
+        remoteStatus={remoteStatus}
+        activeTargetCommitSha={targetRevision.kind === "commit_sha" ? targetRevision.commitSha : null}
+        canAdmin={Boolean(authStatus?.is_admin && !readOnly)}
+        cleaningNodeId={cleaningNodeId}
+        evictingSlotKey={evictingSlotKey}
         selectedCheckout={selectedCheckout}
         selectedNode={targetRevision.nodeId}
         selectedEnvironment={selectedEnvId}
@@ -1721,6 +1859,9 @@ export function App() {
           setTargetRevision(prev => ({ ...prev, kind: "worktree", checkoutId, nodeId }));
         }}
         onSelectEnvironment={setSelectedEnvId}
+        onSelectBuiltCommit={handleSelectBuiltCommit}
+        onEvictSlot={(slotId, nodeId) => void handleEvictProvisionerSlot(slotId, nodeId)}
+        onCleanupBuildCache={(nodeId) => void handleCleanupBuildCache(nodeId)}
         onRefresh={refreshWorkspace}
       />
     ) : studioOpen && selectedScenario ? (
@@ -1800,6 +1941,8 @@ export function App() {
         selectedEnvironmentId={selectedEnvId}
         onSelectEnvironment={setSelectedEnvId}
         checkouts={checkouts}
+        provisionSlots={provisionSlots}
+        buildInventories={buildInventories}
         provisionMode={provisionMode}
         onSelectProvisionMode={setProvisionMode}
       />
@@ -1808,7 +1951,14 @@ export function App() {
         filters={catalogFilters[activeMode]}
         onFilter={filters => setCatalogFilters(prev => ({ ...prev, [activeMode]: filters }))}
         onOpen={openCatalogItem}
-        onNew={handleStartNewDraft} />
+        onNew={handleStartNewDraft}
+        remoteStatus={remoteStatus}
+        provisionSlots={provisionSlots}
+        buildInventories={buildInventories}
+        environments={environments}
+        selectedEnvironmentId={selectedEnvId}
+        batchQueueing={batchQueueing}
+        onRunBatch={handleRunBatch} />
     )
   );
   const compactSections = compact && sheet === "left" && (

@@ -80,3 +80,193 @@
 .tl-resources-table .tl-table td { font-size: 13px; }
 .tl-resources-table button.tl-pill { min-height: 32px; padding: 5px 12px; }
 .tl-resources-table:focus-visible { outline-offset: -2px; }
+
+/* Built Fullmag versions & post-build cache governance (Modern Web Guidance responsive-table) */
+.tl-builds-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.tl-builds-section-head h2 { margin-bottom: 0; }
+.tl-builds-metrics {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.tl-builds-node-bar {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--fm-border-default);
+  background: var(--fm-bg-panel);
+}
+.tl-builds-node-bar__facts,
+.tl-builds-shared-vols {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12.5px;
+}
+.tl-builds-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 560;
+  color: var(--fm-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.tl-builds-shared-vols__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fm-text-secondary);
+  font-weight: 560;
+}
+.tl-builds-cleanup-line {
+  font-size: 12px;
+  color: var(--fm-text-secondary);
+}
+.tl-builds-empty {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--fm-border-default);
+  background: var(--fm-bg-panel);
+}
+.tl-builds-table-wrap {
+  container-type: inline-size;
+  overflow: auto;
+  max-inline-size: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--fm-border-default);
+  background: var(--fm-bg-panel);
+}
+.tl-builds-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.tl-builds-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--fm-bg-surface);
+}
+.tl-builds-table th,
+.tl-builds-table td {
+  padding: 10px 12px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--fm-border-subtle);
+}
+.tl-builds-table tbody tr:last-child :is(th, td) {
+  border-bottom: 0;
+}
+.tl-builds-table tbody th {
+  font-weight: 500;
+}
+.tl-builds-ver-cell,
+.tl-builds-ready-cell,
+.tl-builds-profile-cell {
+  display: grid;
+  gap: 4px;
+}
+.tl-builds-ver-cell__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tl-builds-ver-cell__title {
+  font-size: 12px;
+  color: var(--fm-text-secondary);
+  max-width: 34ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tl-builds-submeta {
+  font-size: 11.5px;
+  color: var(--fm-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tl-builds-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tl-builds-details {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--fm-border-subtle);
+  background: var(--fm-bg-surface);
+}
+.tl-builds-slot-list {
+  display: grid;
+  gap: 6px;
+  padding-block: 6px;
+}
+.tl-builds-slot-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--fm-bg-panel);
+  border: 1px solid var(--fm-border-subtle);
+}
+.tl-builds-cleanup-detail {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+@container (width < 720px) {
+  .tl-builds-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .tl-builds-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+  }
+  .tl-builds-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--fm-border-subtle);
+    border-radius: 10px;
+    background: var(--fm-bg-surface);
+  }
+  .tl-builds-table tbody th,
+  .tl-builds-table tbody td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 0;
+    border-bottom: 0;
+  }
+  .tl-builds-table tbody th::before,
+  .tl-builds-table tbody td::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+    font-size: 11.5px;
+    color: var(--fm-text-muted);
+  }
+}
