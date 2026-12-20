@@ -77814,6 +77814,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required or MicroLab module disabled"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -77977,6 +77987,16 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required or MicroLab module disabled"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -78067,6 +78087,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required or MicroLab module disabled"
           },
           "404": {
             "content": {

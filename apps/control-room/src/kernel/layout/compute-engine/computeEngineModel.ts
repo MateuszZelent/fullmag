@@ -703,6 +703,24 @@ function formatRequestedDeviceTag(device: MicroLabRequestedDevice): string {
   }
 }
 
+const SLURM_TIME_LIMIT_RE = /^(?:(\d{1,3})-)?(\d{1,2}):([0-5]\d):([0-5]\d)$/;
+
+/**
+ * Matches backend `pools::is_valid_slurm_time_limit` (`HH:MM:SS` with 1-2 digit
+ * hours or `D-HH:MM:SS`) bounded to `1..=604_800` seconds (up to 7 days).
+ */
+export function isValidSlurmTimeLimit(raw: string): boolean {
+  const match = SLURM_TIME_LIMIT_RE.exec(raw.trim());
+  if (!match) return false;
+  const days = match[1] !== undefined ? Number(match[1]) : 0;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  if (match[1] !== undefined && hours > 23) return false;
+  const totalSeconds = days * 86_400 + hours * 3_600 + minutes * 60 + seconds;
+  return totalSeconds >= 1 && totalSeconds <= 604_800;
+}
+
 export function computeStudySweepPoolPreview(input: {
   readonly sweep: ActiveStudySweepSummary;
   readonly requestedMaxWorkers: number;
@@ -715,6 +733,15 @@ export function computeStudySweepPoolPreview(input: {
     1,
     Math.min(MAX_SWEEP_WORKERS, Math.round(input.requestedMaxWorkers || 1)),
   );
+  const matchingServerPlan =
+    serverPlan &&
+    !serverPlan.pilot_only &&
+    serverPlan.sweep_node_id === sweep.sweepNodeId &&
+    serverPlan.requested_max_workers === clampedRequested &&
+    serverPlan.partition === partition &&
+    serverPlan.requested_device === requestedDevice
+      ? serverPlan
+      : null;
   const localPolicy =
     sweep.statePolicyKind === "pipelined_continuation"
       ? {
@@ -730,20 +757,17 @@ export function computeStudySweepPoolPreview(input: {
     sweep.hasStatelessDownstreamStage,
   );
 
-  const totalCases = serverPlan?.total_cases ?? sweep.totalCases;
-  const statePolicy = serverPlan?.state_policy ?? sweep.statePolicyKind;
+  const totalCases = matchingServerPlan?.total_cases ?? sweep.totalCases;
+  const statePolicy = matchingServerPlan?.state_policy ?? sweep.statePolicyKind;
   const effectiveMaxWorkers =
-    serverPlan && !serverPlan.pilot_only
-      ? serverPlan.effective_max_workers
-      : localEstimate.effectiveWorkers;
-  const clampingReason =
-    serverPlan && !serverPlan.pilot_only
-      ? (serverPlan.clamping_reason ?? null)
-      : localEstimate.clampedReason;
+    matchingServerPlan?.effective_max_workers ?? localEstimate.effectiveWorkers;
+  const clampingReason = matchingServerPlan
+    ? (matchingServerPlan.clamping_reason ?? null)
+    : localEstimate.clampedReason;
   const invalidationScope: ResolvedSweepInvalidationScope =
-    serverPlan?.invalidation_scope ?? sweep.invalidationScope;
+    matchingServerPlan?.invalidation_scope ?? sweep.invalidationScope;
   const sharedMeshPinned =
-    serverPlan?.shared_mesh_pinned ??
+    matchingServerPlan?.shared_mesh_pinned ??
     (invalidationScope === "spectral_only" || invalidationScope === "equilibrium_fixed_mesh");
 
   const isSequentialContinuation =
@@ -762,8 +786,8 @@ export function computeStudySweepPoolPreview(input: {
         ? "Pipelined Continuation requires at least one stateless downstream stage (such as Eigenmodes or Frequency Response) after the sequential prefix; clamped to 1 serial worker."
         : null;
 
-  const stagesPerCase = serverPlan?.stages_per_case ?? sweep.stageCount;
-  const totalDagShards = serverPlan?.total_dag_shards ?? totalCases * stagesPerCase;
+  const stagesPerCase = matchingServerPlan?.stages_per_case ?? sweep.stageCount;
+  const totalDagShards = matchingServerPlan?.total_dag_shards ?? totalCases * stagesPerCase;
 
   return {
     totalCases,

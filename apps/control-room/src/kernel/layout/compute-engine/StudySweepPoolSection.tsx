@@ -32,25 +32,19 @@ import { Button } from "@/shared/ui/Button";
 import {
   buildSubmitStudySweepDagRequest,
   computeStudySweepPoolPreview,
+  isValidSlurmTimeLimit,
   validateGpuPartitionChoice,
   type ActiveStudySweepSummary,
 } from "./computeEngineModel";
 import type { useEngineProjects } from "./useEngineProjects";
 
-const SLURM_TIME_RE = /^\d{2,3}:[0-5]\d:[0-5]\d$/;
+const PLAN_DEBOUNCE_MS = 150;
 
 function parseNumericInput(raw: string): number {
   const trimmed = raw.trim();
   if (!trimmed) return 0;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function isValidSlurmTime(value: string): boolean {
-  if (!SLURM_TIME_RE.test(value.trim())) return false;
-  const [h, m, s] = value.trim().split(":").map(Number);
-  const totalSeconds = (h ?? 0) * 3600 + (m ?? 0) * 60 + (s ?? 0);
-  return totalSeconds >= 1 && totalSeconds <= 604_800;
 }
 
 function formatWallDuration(seconds: number): string {
@@ -109,8 +103,14 @@ export function StudySweepPoolSection({
   const [memoryGb, setMemoryGb] = useState<number>(defaults.memory_gb);
   const [timeLimit, setTimeLimit] = useState<string>(defaults.per_compute_time_limit);
 
-  const [serverPlan, setServerPlan] = useState<StudySweepDagPlanPreview | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
+  const [serverPlanState, setServerPlanState] = useState<{
+    readonly key: string;
+    readonly plan: StudySweepDagPlanPreview;
+  } | null>(null);
+  const [planErrorState, setPlanErrorState] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
   const [activeRun, setActiveRun] = useState<StudySweepDagRunResponse | null>(null);
   const [actionBusy, setActionBusy] = useState<"pilot" | "launch" | "retry" | null>(null);
 
@@ -119,35 +119,56 @@ export function StudySweepPoolSection({
       ? (catalog.partitions as MicroLabPoolPartition[])
       : (["proxima", "proxima-cpu", "standard"] as const);
 
+  const retryResourceProblem =
+    !Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > MAX_SWEEP_WORKERS
+      ? `Parallel workers must be between 1 and ${MAX_SWEEP_WORKERS}.`
+      : !Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 2048
+        ? "Choose 1 to 2048 GB of memory per worker."
+        : !isValidSlurmTimeLimit(timeLimit)
+          ? "Use HH:MM:SS or D-HH:MM:SS (up to 7-00:00:00)."
+          : null;
+
   const gpuPartitionProblem = validateGpuPartitionChoice(requestedDevice, partition);
   const validationProblem = !signedIn
     ? "Sign in to MicroLab to plan and launch PCSS study sweep pools."
-    : !sessionId
-      ? "Open a committed Fullmag session before launching a study sweep pool."
-      : sweep.sceneRevision === null
-        ? "Commit or reload the scene so the sweep pool can pin a scene revision."
-        : !projectId
-          ? "Select a PCSS project to store sweep pool scratch and Zarr outputs."
-          : catalog.projects.length > 0 && !catalog.projects.some((p) => p.id === projectId)
-            ? "The selected project is unavailable. Choose an available PCSS project."
-            : catalog.partitions.length > 0 && !catalog.partitions.includes(partition)
-              ? "Select an available PCSS partition."
-              : gpuPartitionProblem
-                ? gpuPartitionProblem
-                : !Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > MAX_SWEEP_WORKERS
-                  ? `Parallel workers must be between 1 and ${MAX_SWEEP_WORKERS}.`
-                  : !Number.isInteger(numCpus) || numCpus < 1 || numCpus > 256
-                    ? "Allocate 1 to 256 CPUs per worker."
-                    : !Number.isInteger(memoryGb) || memoryGb < 1 || memoryGb > 2048
-                      ? "Choose 1 to 2048 GB of memory per worker."
-                      : !isValidSlurmTime(timeLimit)
-                        ? "Use HH:MM:SS for a walltime limit up to 168:00:00."
-                        : null;
+    : catalog.loading
+      ? "Loading your PCSS projects…"
+      : catalog.error
+        ? catalog.error
+        : !sessionId
+          ? "Open a committed Fullmag session before launching a study sweep pool."
+          : sweep.sceneRevision === null
+            ? "Commit or reload the scene so the sweep pool can pin a scene revision."
+            : !projectId
+              ? "Select a PCSS project to store sweep pool scratch and Zarr outputs."
+              : catalog.projects.length > 0 && !catalog.projects.some((p) => p.id === projectId)
+                ? "The selected project is unavailable. Choose an available PCSS project."
+                : catalog.partitions.length > 0 && !catalog.partitions.includes(partition)
+                  ? "Select an available PCSS partition."
+                  : gpuPartitionProblem
+                    ? gpuPartitionProblem
+                    : !Number.isInteger(numCpus) || numCpus < 1 || numCpus > 256
+                      ? "Allocate 1 to 256 CPUs per worker."
+                      : retryResourceProblem;
 
   const planSweep = engine.planStudySweep;
   const launchSweep = engine.launchStudySweep;
   const getSweepRun = engine.getStudySweepRun;
   const retrySweepCases = engine.retryStudySweepCases;
+
+  const planRequestKey = JSON.stringify([
+    sessionId ?? null,
+    sweep.sceneRevision,
+    sweep.sweepNodeId,
+    projectId,
+    partition,
+    requestedDevice,
+    maxWorkers,
+    numCpus,
+    memoryGb,
+    timeLimit.trim(),
+    defaults.output_directory ?? null,
+  ]);
 
   useEffect(() => {
     if (
@@ -175,19 +196,27 @@ export function StudySweepPoolSection({
       sweepNodeId: sweep.sweepNodeId,
       outputDirectory: defaults.output_directory,
     });
-    void Promise.resolve(planSweep(request, controller.signal))
-      .then((preview) => {
-        if (controller.signal.aborted) return;
-        setServerPlan(preview ?? null);
-        setPlanError(null);
-      })
-      .catch((cause) => {
-        if (controller.signal.aborted) return;
-        setPlanError(
-          cause instanceof Error ? cause.message : "Could not validate study sweep plan.",
-        );
-      });
-    return () => controller.abort();
+    const timer = window.setTimeout(() => {
+      void Promise.resolve(planSweep(request, controller.signal))
+        .then((preview) => {
+          if (controller.signal.aborted) return;
+          setServerPlanState(preview ? { key: planRequestKey, plan: preview } : null);
+          setPlanErrorState(null);
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted) return;
+          setServerPlanState(null);
+          setPlanErrorState({
+            key: planRequestKey,
+            message:
+              cause instanceof Error ? cause.message : "Could not validate study sweep plan.",
+          });
+        });
+    }, PLAN_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [
     signedIn,
     sessionId,
@@ -203,6 +232,7 @@ export function StudySweepPoolSection({
     defaults.output_directory,
     validationProblem,
     planSweep,
+    planRequestKey,
   ]);
 
   const activePoolId = activeRun?.pool_id ?? null;
@@ -215,20 +245,35 @@ export function StudySweepPoolSection({
   useEffect(() => {
     if (!activePoolId || !activeRunNonTerminal || typeof getSweepRun !== "function") return;
     const controller = new AbortController();
+    let inFlight = false;
     const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       void Promise.resolve(getSweepRun(activePoolId, controller.signal))
         .then((next) => {
           if (!controller.signal.aborted && next) {
             setActiveRun(next);
           }
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
     }, 3_500);
     return () => {
       window.clearInterval(timer);
       controller.abort();
     };
   }, [activePoolId, activeRunNonTerminal, getSweepRun]);
+
+  const serverPlan =
+    !validationProblem && serverPlanState?.key === planRequestKey
+      ? serverPlanState.plan
+      : null;
+  const planError =
+    !validationProblem && planErrorState?.key === planRequestKey
+      ? planErrorState.message
+      : null;
 
   const preview = computeStudySweepPoolPreview({
     sweep,
@@ -284,7 +329,7 @@ export function StudySweepPoolSection({
   }
 
   async function handleRetryFailed() {
-    if (!activeRun || typeof retrySweepCases !== "function") return;
+    if (!activeRun || retryResourceProblem || typeof retrySweepCases !== "function") return;
     setActionBusy("retry");
     try {
       const response = await retrySweepCases(activeRun.pool_id, {
@@ -560,7 +605,12 @@ export function StudySweepPoolSection({
               <div className="fm-ce__line">
                 {activeRunFailedCount > 0 && (
                   <Button
-                    disabled={busy || !activeRunTerminal || typeof retrySweepCases !== "function"}
+                    disabled={
+                      busy ||
+                      !activeRunTerminal ||
+                      Boolean(retryResourceProblem) ||
+                      typeof retrySweepCases !== "function"
+                    }
                     onClick={() => void handleRetryFailed()}
                     size="sm"
                     type="button"

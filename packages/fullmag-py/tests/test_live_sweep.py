@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import socket
 import struct
 import threading
@@ -658,14 +659,104 @@ def test_sweep_writes_parametric_zarr_preserving_descending_order_and_provenance
     assert list(struct.unpack("<3d", raw_axis)) == pytest.approx(descending_fields)
 
     assert len(manifest["cases"]) == 3
+    eq_scalar_names = (
+        "e_total_j",
+        "e_zeeman_j",
+        "e_demag_j",
+        "e_exchange_j",
+        "e_anisotropy_j",
+        "e_dmi_j",
+        "max_torque_a_per_m",
+    )
     for idx, slot in enumerate(manifest["cases"]):
         assert slot["case_index"] == idx
         assert slot["status"] == "completed"
         assert slot["requested_execution"]["device"] == "auto"
         assert slot["resolved_execution"]["device"] == "gpu"
+        # Every completed slot MUST materialize m_avg and all 7 equilibrium scalar chunks
+        # (filled with NaN when omitted) for Rust ParametricCubeWriter::load_snapshot() parity.
+        m_avg_chunk = (
+            zarr_dir / "parametric_cube" / "equilibrium_scalars" / "m_avg" / "c" / str(idx) / "0"
+        )
+        assert m_avg_chunk.is_file()
+        m_avg_vals = struct.unpack("<3d", m_avg_chunk.read_bytes())
+        assert all(math.isnan(v) for v in m_avg_vals)
+        for scalar_name in eq_scalar_names:
+            scalar_chunk = (
+                zarr_dir / "parametric_cube" / "equilibrium_scalars" / scalar_name / "c" / str(idx)
+            )
+            assert scalar_chunk.is_file()
+            (val,) = struct.unpack("<1d", scalar_chunk.read_bytes())
+            assert math.isnan(val)
+
+    # eigenmodes_dm metadata matches parametric_cube_writer.rs:2889-2911
+    eigen_dm_meta = json.loads(
+        (zarr_dir / "fields" / "eigenmodes_dm" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert eigen_dm_meta["fill_value"] == [0.0, 0.0]
+    assert eigen_dm_meta["attributes"]["fullmag_chunk_key_format"] == "{case_index}.{k_index}.{mode_index}.0.0"
+    assert eigen_dm_meta["attributes"]["complex_layout"] == "interleaved_re_im_f32_le"
+    assert eigen_dm_meta["attributes"]["variable_node_count"] is False
 
     staging_dir = zarr_dir / ".staging"
     assert not staging_dir.exists() or not any(staging_dir.iterdir())
+
+    # Re-running against an already-initialized parametric_zarr must fail closed.
+    with StagingWorkerSession(expected_token="tok-zarr", resolved_device="gpu") as worker:
+        with pytest.raises(FileExistsError):
+            fm.sweep(
+                _point,
+                groups=[SweepTarget(url=worker.url, token="tok-zarr", worker_id="w-zarr")],
+                H=descending_fields,
+                parametric_zarr=zarr_dir,
+            )
+
+
+def test_sweep_parametric_zarr_writes_finite_scalars_and_caps_long_axis_names(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FULLMAG_URL", raising=False)
+    zarr_dir = tmp_path / "finite_scalars.zarr"
+    long_axis = "B_" + ("x" * 160)
+
+    def scalar_point(**kwargs: float) -> dict[str, Any]:
+        val = next(iter(kwargs.values()))
+        return {
+            "m_avg": [1.0, 0.0, 0.0],
+            "e_total_j": -1.5e-18 * val,
+            "e_zeeman_j": -0.5e-18 * val,
+        }
+
+    with StagingWorkerSession(expected_token="tok-fin", resolved_device="gpu") as worker:
+        fm.sweep(
+            scalar_point,
+            groups=[SweepTarget(url=worker.url, token="tok-fin", worker_id="w-fin")],
+            points=[{long_axis: 0.25}, {long_axis: 0.10}],
+            parametric_zarr=zarr_dir,
+        )
+
+    manifest = json.loads(
+        (zarr_dir / "fullmag-study-manifest.v1.json").read_text(encoding="utf-8")
+    )
+    axis_name = manifest["axes"][0]["name"]
+    assert len(axis_name) <= 128
+
+    m0 = struct.unpack(
+        "<3d",
+        (zarr_dir / "parametric_cube" / "equilibrium_scalars" / "m_avg" / "c" / "0" / "0").read_bytes(),
+    )
+    assert list(m0) == pytest.approx([1.0, 0.0, 0.0])
+    (e_tot0,) = struct.unpack(
+        "<1d",
+        (zarr_dir / "parametric_cube" / "equilibrium_scalars" / "e_total_j" / "c" / "0").read_bytes(),
+    )
+    assert e_tot0 == pytest.approx(-1.5e-18 * 0.25)
+    # Omitted scalar e_dmi_j must still be materialized as NaN chunk.
+    (e_dmi0,) = struct.unpack(
+        "<1d",
+        (zarr_dir / "parametric_cube" / "equilibrium_scalars" / "e_dmi_j" / "c" / "0").read_bytes(),
+    )
+    assert math.isnan(e_dmi0)
 
 
 def test_sweep_writes_partial_and_failed_parametric_zarr_with_failed_case_indices(

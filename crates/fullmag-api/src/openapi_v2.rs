@@ -3021,6 +3021,11 @@ mod tests {
                 "#/components/schemas/ApiErrorResponse"
             );
             assert!(resp_401["headers"]["WWW-Authenticate"].is_object());
+            assert_eq!(
+                op["responses"]["403"]["content"][json]["schema"]["$ref"],
+                "#/components/schemas/ApiErrorResponse",
+                "{method} {path} must document 403 ApiErrorResponse"
+            );
         }
 
         // 3. Registered study sweep schemas must never expose secrets.

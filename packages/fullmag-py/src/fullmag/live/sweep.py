@@ -210,6 +210,17 @@ def sweep(
 
     prepared_shared = _expand_file_spec(shared_files) if shared_files is not None else []
     resolved_output_dir = Path(output_dir) if output_dir is not None else None
+    resolved_parametric_zarr = Path(parametric_zarr) if parametric_zarr is not None else None
+    if resolved_parametric_zarr is not None:
+        if resolved_parametric_zarr.exists() and not resolved_parametric_zarr.is_dir():
+            raise ValueError(
+                f"parametric_zarr path exists and is not a directory: {resolved_parametric_zarr}"
+            )
+        if (resolved_parametric_zarr / "fullmag-study-manifest.v1.json").exists():
+            raise FileExistsError(
+                f"parametric_zarr store {resolved_parametric_zarr} already initialized; "
+                "remove it or choose a new path"
+            )
 
     work: "queue.Queue[tuple[int, Mapping[str, Any]]]" = queue.Queue()
     for item in enumerate(resolved):
@@ -1115,18 +1126,25 @@ def _atomic_write_bytes(zarr_root: Path, target_path: Path, data: bytes) -> None
 
 
 def _atomic_write_json(zarr_root: Path, target_path: Path, payload: Any) -> None:
-    encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    encoded = (
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
     _atomic_write_bytes(zarr_root, target_path, encoded)
+
+
+_MAX_AXIS_NAME_LEN = 128
 
 
 def _sanitize_axis_name(raw_name: str, index: int, used: set[str]) -> str:
     candidate = raw_name if _AXIS_NAME_RE.match(raw_name) else re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
     if not candidate or not (candidate[0].isalpha() or candidate[0] == "_"):
         candidate = f"axis_{index:02d}_{candidate}" if candidate else f"axis_{index:02d}"
-    base = candidate
+    base = candidate[:_MAX_AXIS_NAME_LEN]
+    candidate = base
     suffix = 1
     while candidate in used:
-        candidate = f"{base}_{suffix}"
+        tag = f"_{suffix}"
+        candidate = f"{base[: _MAX_AXIS_NAME_LEN - len(tag)]}{tag}"
         suffix += 1
     used.add(candidate)
     return candidate
@@ -1185,6 +1203,11 @@ def _write_parametric_cube_zarr(
 ) -> None:
     if zarr_root.exists() and not zarr_root.is_dir():
         raise ValueError(f"parametric_zarr path exists and is not a directory: {zarr_root}")
+    if (zarr_root / "fullmag-study-manifest.v1.json").exists():
+        raise FileExistsError(
+            f"parametric_zarr store {zarr_root} already initialized; "
+            "remove it or choose a new path"
+        )
     zarr_root.mkdir(parents=True, exist_ok=True)
 
     case_count = len(points)
@@ -1419,10 +1442,16 @@ def _write_parametric_cube_zarr(
             shape=[case_count, k_count, mode_count, 0, 3],
             chunk_shape=[1, 1, 1, 1, 3],
             data_type="complex64",
-            fill_value=["NaN", "NaN"],
+            fill_value=[0.0, 0.0],
             chunk_key_encoding_name="v2",
             chunk_key_separator=".",
-            attributes={"si_unit": "1", "component_order": ["x", "y", "z"]},
+            attributes={
+                "fullmag_chunk_key_format": "{case_index}.{k_index}.{mode_index}.0.0",
+                "complex_layout": "interleaved_re_im_f32_le",
+                "component_order": ["x", "y", "z"],
+                "si_unit": "1",
+                "variable_node_count": False,
+            },
         ),
     )
 
@@ -1447,44 +1476,54 @@ def _write_parametric_cube_zarr(
         )
         if res.ok:
             completed_cases += 1
-            if isinstance(res.value, Mapping):
-                m_avg = res.value.get("m_avg")
+            value_map = res.value if isinstance(res.value, Mapping) else {}
+            m_avg = value_map.get("m_avg")
+            if (
+                isinstance(m_avg, (list, tuple))
+                and len(m_avg) == 3
+                and all(
+                    not isinstance(c, bool)
+                    and isinstance(c, (int, float))
+                    and math.isfinite(float(c))
+                    for c in m_avg
+                )
+            ):
+                m_avg_vec = (float(m_avg[0]), float(m_avg[1]), float(m_avg[2]))
+            else:
+                m_avg_vec = (float("nan"), float("nan"), float("nan"))
+            # Always materialize m_avg and all 7 equilibrium scalar chunks for every
+            # completed slot so Rust ParametricCubeWriter::load_snapshot() never hits NotFound.
+            _atomic_write_bytes(
+                zarr_root,
+                zarr_root
+                / "parametric_cube"
+                / "equilibrium_scalars"
+                / "m_avg"
+                / "c"
+                / str(res.index)
+                / "0",
+                struct.pack("<3d", *m_avg_vec),
+            )
+            for scalar_name, _ in _EQUILIBRIUM_SCALAR_SPECS:
+                sval = value_map.get(scalar_name)
                 if (
-                    isinstance(m_avg, (list, tuple))
-                    and len(m_avg) == 3
-                    and all(
-                        not isinstance(c, bool) and isinstance(c, (int, float)) and math.isfinite(float(c))
-                        for c in m_avg
-                    )
+                    not isinstance(sval, bool)
+                    and isinstance(sval, (int, float))
+                    and math.isfinite(float(sval))
                 ):
-                    _atomic_write_bytes(
-                        zarr_root,
-                        zarr_root
-                        / "parametric_cube"
-                        / "equilibrium_scalars"
-                        / "m_avg"
-                        / "c"
-                        / str(res.index)
-                        / "0",
-                        struct.pack("<3d", float(m_avg[0]), float(m_avg[1]), float(m_avg[2])),
-                    )
-                for scalar_name, _ in _EQUILIBRIUM_SCALAR_SPECS:
-                    sval = res.value.get(scalar_name)
-                    if (
-                        not isinstance(sval, bool)
-                        and isinstance(sval, (int, float))
-                        and math.isfinite(float(sval))
-                    ):
-                        _atomic_write_bytes(
-                            zarr_root,
-                            zarr_root
-                            / "parametric_cube"
-                            / "equilibrium_scalars"
-                            / scalar_name
-                            / "c"
-                            / str(res.index),
-                            struct.pack("<1d", float(sval)),
-                        )
+                    scalar_f64 = float(sval)
+                else:
+                    scalar_f64 = float("nan")
+                _atomic_write_bytes(
+                    zarr_root,
+                    zarr_root
+                    / "parametric_cube"
+                    / "equilibrium_scalars"
+                    / scalar_name
+                    / "c"
+                    / str(res.index),
+                    struct.pack("<1d", scalar_f64),
+                )
             slot: dict[str, Any] = {
                 "case_index": res.index,
                 "status": "completed",
@@ -1555,8 +1594,8 @@ def _write_parametric_cube_zarr(
         "cases": case_slots,
     }
 
-    # 5. Single authoritative commit barrier: publish manifest FIRST, then parametric_cube/zarr.json.
-    _atomic_write_json(zarr_root, zarr_root / "fullmag-study-manifest.v1.json", manifest)
+    # 5. Initial barrier matching Rust ParametricCubeWriter::initialize_study_zarr:
+    # write parametric_cube/zarr.json first, then publish authoritative fullmag-study-manifest.v1.json.
     _atomic_write_json(
         zarr_root,
         zarr_root / "parametric_cube" / "zarr.json",
@@ -1582,6 +1621,7 @@ def _write_parametric_cube_zarr(
             }
         ),
     )
+    _atomic_write_json(zarr_root, zarr_root / "fullmag-study-manifest.v1.json", manifest)
 
     staging_dir = zarr_root / ".staging"
     try:

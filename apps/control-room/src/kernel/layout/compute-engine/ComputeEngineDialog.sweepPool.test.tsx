@@ -14,6 +14,7 @@ import { ComputeEngineDialog } from "./ComputeEngineDialog";
 import {
   createDefaultRemoteEnginePolicy,
   FALLBACK_STAGE_CATALOG,
+  isValidSlurmTimeLimit,
 } from "./computeEngineModel";
 
 let activeScene: Record<string, unknown> = {};
@@ -588,6 +589,158 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     expect(document.body.textContent).toContain("Forced GPU execution requires the 'proxima' GPU partition");
     expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
     expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+  });
+
+  it("accepts D-HH:MM:SS after Pilot Apply sizing (1-06:00:00) and rejects 100:00:00 while gating Retry Failed Cases", async () => {
+    expect(isValidSlurmTimeLimit("02:00:00")).toBe(true);
+    expect(isValidSlurmTimeLimit("1-06:00:00")).toBe(true);
+    expect(isValidSlurmTimeLimit("7-00:00:00")).toBe(true);
+    expect(isValidSlurmTimeLimit("100:00:00")).toBe(false);
+    expect(isValidSlurmTimeLimit("00:00:00")).toBe(false);
+    expect(isValidSlurmTimeLimit("7-00:00:01")).toBe(false);
+
+    activeScene = makeSweepScene({ policyKind: "independent", count: 30, maxWorkers: 20 });
+    setupEngine();
+    mockLaunchStudySweep.mockResolvedValueOnce({
+      pool_id: "pool-pilot-long",
+      plan: {
+        sweep_node_id: "sweep_bias_field",
+        total_cases: 30,
+        effective_max_workers: 1,
+        requested_max_workers: 20,
+        dag_effective_max_parallelism: 30,
+        shared_mesh_pinned: true,
+        invalidation_scope: "equilibrium_fixed_mesh",
+        state_policy: "independent",
+        clamping_reason: "pilot_only_single_case",
+        stages_per_case: 2,
+        total_dag_shards: 2,
+        pilot_only: true,
+        requested_device: "gpu",
+        partition: "proxima",
+        sequential_prefix_stage_ids: [],
+      },
+      pool: makePoolDetail({
+        pool_id: "pool-pilot-long",
+        status: "failed",
+        total_tasks: 2,
+        completed_tasks: 1,
+        failed_tasks: 1,
+      }),
+      pilot_sizing: {
+        pilot_case_id: "case_0000",
+        measured_wall_ms: 90_000_000,
+        recommended_memory_gb: 64,
+        recommended_time_limit: "1-06:00:00",
+        recommended_workers: 16,
+        estimated_full_sweep_wall_s: 108_000,
+      },
+    });
+
+    await mountDialog();
+    await act(async () => {
+      findButtonByText("Run Pilot (#0)").click();
+    });
+
+    // Apply sizing writes D-HH:MM:SS ("1-06:00:00"), which must stay valid for Launch, Pilot, and Retry.
+    await act(async () => {
+      findButtonByText("Apply sizing").click();
+    });
+    const walltimeInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Sweep walltime"]',
+    )!;
+    expect(walltimeInput.value).toBe("1-06:00:00");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(false);
+    expect(findButtonByText("Retry Failed Cases").disabled).toBe(false);
+
+    // Setting "100:00:00" (3-digit hours rejected by backend pools.rs) disables Launch, Pilot, and Retry.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(walltimeInput, "100:00:00");
+      walltimeInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("Use HH:MM:SS or D-HH:MM:SS");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+    expect(findButtonByText("Retry Failed Cases").disabled).toBe(true);
+    expect(mockRetryStudySweepCases).not.toHaveBeenCalled();
+
+    // Restoring valid walltime re-enables Retry, while setting invalid RAM (0 GB) disables Retry again.
+    await act(async () => {
+      setter?.call(walltimeInput, "1-06:00:00");
+      walltimeInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(findButtonByText("Retry Failed Cases").disabled).toBe(false);
+
+    const ramInput = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Sweep RAM per worker"]',
+    )!;
+    await act(async () => {
+      setter?.call(ramInput, "0");
+      ramInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(findButtonByText("Retry Failed Cases").disabled).toBe(true);
+  });
+
+  it("invalidates stale serverPlan immediately when max_workers changes or when /plan fails", async () => {
+    vi.useFakeTimers();
+    try {
+      activeScene = makeSweepScene({ policyKind: "independent", count: 30, maxWorkers: 20 });
+      setupEngine();
+      mockPlanStudySweep
+        .mockResolvedValueOnce({
+          sweep_node_id: "sweep_bias_field",
+          total_cases: 30,
+          effective_max_workers: 20,
+          requested_max_workers: 20,
+          dag_effective_max_parallelism: 30,
+          shared_mesh_pinned: true,
+          invalidation_scope: "equilibrium_fixed_mesh",
+          state_policy: "independent",
+          clamping_reason: null,
+          stages_per_case: 2,
+          total_dag_shards: 60,
+          pilot_only: false,
+          requested_device: "gpu",
+          partition: "proxima",
+          sequential_prefix_stage_ids: [],
+        })
+        .mockRejectedValueOnce(new Error("Stale scene revision"));
+
+      await mountDialog();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(mockPlanStudySweep).toHaveBeenCalledTimes(1);
+      expect(document.body.textContent).toContain(
+        "30 cases · effective 20 parallel workers on proxima GPU",
+      );
+
+      // Editing max_workers to 8 immediately drops the stale 20-worker server plan before /plan responds.
+      const workersInput = document.querySelector<HTMLInputElement>(
+        'input[aria-label="Sweep max workers"]',
+      )!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(workersInput, "8");
+        workersInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(document.body.textContent).toContain(
+        "30 cases · effective 8 parallel workers on proxima GPU",
+      );
+
+      // When the debounced /plan call rejects, the error is surfaced and stale plan stays cleared.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(mockPlanStudySweep).toHaveBeenCalledTimes(2);
+      expect(document.body.textContent).toContain("Stale scene revision");
+      expect(document.body.textContent).toContain(
+        "30 cases · effective 8 parallel workers on proxima GPU",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("calls onRetryPool when clicking Retry failed shards in MicroLabPoolMonitor for pools with failed_tasks > 0", async () => {

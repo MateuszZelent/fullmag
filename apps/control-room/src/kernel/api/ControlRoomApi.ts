@@ -2401,12 +2401,12 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       const result = await this.transport.POST(
         PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
         {
-          body: body as never,
+          body,
           params: { header: { "x-fullmag-microlab-session": handle } },
           cache: "no-store",
           redirect: "error",
           signal,
-        } as never,
+        },
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagPlanPreview>(result);
@@ -2428,12 +2428,12 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       const result = await this.transport.POST(
         PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
         {
-          body: body as never,
+          body,
           params: { header: { "x-fullmag-microlab-session": handle } },
           cache: "no-store",
           redirect: "error",
           signal,
-        } as never,
+        },
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);
@@ -2454,7 +2454,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           cache: "no-store",
           redirect: "error",
           signal,
-        } as never,
+        },
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);
@@ -2469,7 +2469,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       const result = await this.transport.POST(
         PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
         {
-          body: body as never,
+          body,
           params: {
             path: { pool_id: poolId },
             header: { "x-fullmag-microlab-session": handle },
@@ -2477,7 +2477,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           cache: "no-store",
           redirect: "error",
           signal,
-        } as never,
+        },
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<StudySweepDagRunResponse>(result);

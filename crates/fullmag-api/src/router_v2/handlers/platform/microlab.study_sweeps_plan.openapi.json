@@ -36,6 +36,10 @@
         "description": "Missing or rejected credentials",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
       },
+      "403": {
+        "description": "Local deployment required or MicroLab module disabled",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
       "409": {
         "description": "Stale scene revision or session mismatch",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }

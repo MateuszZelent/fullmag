@@ -1553,3 +1553,100 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
     assert!(eq_snap.branch_id.is_empty());
     assert!(eq_snap.field_retained_mask.is_empty());
 }
+
+#[test]
+fn python_fm_sweep_parametric_zarr_loads_cleanly_in_rust_snapshot() {
+    let dir = tempdir().expect("tempdir");
+    let zarr_root = dir.path().join("py_fm_sweep_parity.zarr");
+    let py_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/fullmag-py/src");
+    let py_code = r#"
+import sys
+from pathlib import Path
+from fullmag.live.sweep import SweepResult, _write_parametric_cube_zarr
+
+zarr_root = Path(sys.argv[1])
+points = [{"H": 0.30}, {"H": 0.20}, {"H": 0.10}]
+results = [
+    SweepResult(
+        index=0,
+        point={"H": 0.30},
+        group="http://127.0.0.1:8080",
+        value=0.60,
+        provenance={
+            "requested_execution": {"backend": "fdm", "device": "auto", "precision": "double"},
+            "resolved_execution": {"backend": "fdm", "device": "gpu", "precision": "double"},
+        },
+    ),
+    SweepResult(
+        index=1,
+        point={"H": 0.20},
+        group="http://127.0.0.1:8080",
+        value=None,
+        error=RuntimeError("coercive branch failure"),
+        provenance={
+            "requested_execution": {"backend": "fdm", "device": "auto", "precision": "double"},
+            "resolved_execution": None,
+        },
+    ),
+    SweepResult(
+        index=2,
+        point={"H": 0.10},
+        group="http://127.0.0.1:8080",
+        value={"m_avg": [0.0, 1.0, 0.0], "e_total_j": -2.5e-18},
+        provenance={
+            "requested_execution": {"backend": "fdm", "device": "gpu", "precision": "double"},
+            "resolved_execution": {"backend": "fdm", "device": "gpu", "precision": "double"},
+        },
+    ),
+]
+_write_parametric_cube_zarr(
+    zarr_root=zarr_root,
+    points=points,
+    results=results,
+    explicit_device=None,
+)
+"#;
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(py_code)
+        .arg(&zarr_root)
+        .env("PYTHONPATH", &py_src)
+        .output()
+        .expect("spawn python3 for fm.sweep parametric_zarr parity check");
+    assert!(
+        output.status.success(),
+        "python3 writer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let reopened =
+        ParametricCubeWriter::open_existing(&zarr_root).expect("open_existing on Python Zarr");
+    assert_eq!(reopened.manifest().status, CubeCompleteness::Partial);
+    assert_eq!(reopened.manifest().failed_case_indices, vec![1]);
+
+    let snap = ParametricCubeWriter::load_snapshot(&zarr_root)
+        .expect("ParametricCubeWriter::load_snapshot must succeed on fm.sweep() Zarr");
+    assert_eq!(snap.manifest.case_count, 3);
+    assert_eq!(snap.manifest.completed_cases, 2);
+    assert_eq!(snap.manifest.failed_cases, 1);
+    assert_eq!(snap.manifest.failed_case_indices, vec![1]);
+    assert_eq!(snap.axes[0].spec.name, "H");
+    assert_eq!(snap.axes[0].values_si, vec![0.30, 0.20, 0.10]);
+
+    // Case 0: completed with non-dict scalar return -> all 8 chunks materialized as NaN
+    assert!(snap.m_avg[0..3].iter().all(|v| v.is_nan()));
+    assert!(snap.e_total_j[0].is_nan());
+    assert!(snap.e_dmi_j[0].is_nan());
+    assert!(snap.max_torque_a_per_m[0].is_nan());
+
+    // Case 1: failed -> NaN fill
+    assert!(snap.m_avg[3..6].iter().all(|v| v.is_nan()));
+    assert!(snap.e_total_j[1].is_nan());
+
+    // Case 2: completed with finite m_avg & e_total_j, omitted scalars materialized as NaN
+    assert_eq!(&snap.m_avg[6..9], &[0.0, 1.0, 0.0]);
+    assert!((snap.e_total_j[2] - (-2.5e-18)).abs() < 1e-30);
+    assert!(snap.e_dmi_j[2].is_nan());
+}

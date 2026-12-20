@@ -728,3 +728,63 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   await act(async () => inspectRunB.click());
   expect(host.textContent).toContain("No PCSS log is available.");
 });
+
+it("explains that Retry failed shards requires a Study Sweep DAG pool when backend returns microlab_study_sweep_run_not_found", async () => {
+  await signIn();
+  const legacyFailedPool = {
+    pool_id: "pool-legacy-manual-1",
+    name: "Legacy Manual Template Pool",
+    status: "failed" as const,
+    project_id: 4,
+    partition: "proxima" as const,
+    requested_device: "gpu" as const,
+    failure_policy: "continue_independent" as const,
+    max_workers: 2,
+    num_cpus: 8,
+    memory_gb: 32,
+    time_limit: "02:00:00",
+    total_tasks: 3,
+    completed_tasks: 2,
+    running_tasks: 0,
+    failed_tasks: 1,
+    queued_tasks: 0,
+    output_directory: "/user-data/pools/pool-legacy-manual-1",
+    workers: [],
+    shards: [
+      {
+        shard_id: "shard_002",
+        label: "B_ext = 0.5000 T",
+        status: "failed" as const,
+        attempts: 1,
+        output_files: [],
+        error_summary: "SolverFailed",
+      },
+    ],
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_010_000,
+  };
+  api.listPools.mockResolvedValue({ pools: [legacyFailedPool] });
+  api.getPool.mockResolvedValue(legacyFailedPool);
+  api.retryStudySweepCases.mockRejectedValueOnce(
+    new ControlRoomApiError(
+      "Study sweep run not found",
+      404,
+      null,
+      "microlab_study_sweep_run_not_found",
+    ),
+  );
+
+  await show();
+  const historyTab = await tab("History");
+  const retryBtn = Array.from(historyTab.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent?.includes("Retry failed shards"),
+  )!;
+  expect(retryBtn).toBeDefined();
+  expect(retryBtn.disabled).toBe(false);
+
+  await act(async () => retryBtn.click());
+  expect(api.retryStudySweepCases).toHaveBeenCalledWith(handle, "pool-legacy-manual-1", {});
+  expect(host.textContent).toContain(
+    "Selective shard retry is available for pools launched from a Study Sweep DAG (Simulation → Compute Engine)",
+  );
+});
