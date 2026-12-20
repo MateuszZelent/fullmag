@@ -26,7 +26,7 @@ This specification defines the canonical v1 wire, storage, binary-codec, HTTP/Op
 
 ### 2.1 Top-Level Document Envelope
 
-`StudyPipelineDocument` upgrades from `study_pipeline.v2` to `study_pipeline.v3` while preserving lossless deserialization of `study_pipeline.v1` and `study_pipeline.v2` documents.
+`StudyPipelineDocument` upgrades from its current serialized default `"study_pipeline.v1"` (Rust alias `StudyDocumentV2`, distinct from `StudyPlan`'s `study_plan.v1`–`study_plan.v4`) and `"study_pipeline.v2"` to `"study_pipeline.v3"` while preserving lossless deserialization of `study_pipeline.v1` and `study_pipeline.v2` documents. The illustrative example below shows a 3-point excerpt (`10`, `155`, `300 mT` converted to SI $\mathrm{A\,m^{-1}}$):
 
 ```json
 {
@@ -98,7 +98,7 @@ This specification defines the canonical v1 wire, storage, binary-codec, HTTP/Op
           "enabled": true,
           "stage_kind": "set_field",
           "payload": {
-            "b_ext_expr": ["$sw.B_ext_x", 0.002, 0.0]
+            "h_ext_a_per_m_expr": ["$sw.B_ext_x", 1591.5494309189535, 0.0]
           }
         },
         {
@@ -146,7 +146,7 @@ This specification defines the canonical v1 wire, storage, binary-codec, HTTP/Op
 | `axes` | `Vec<SweepAxisSpec>` | Non-empty ordered list of symbolic sweep axes; unique `name` within nested scope |
 | `axes[].generator` | `linspace \| logspace \| explicit_list \| symmetric_loop` | Deterministic SI sample generator; `values_si` MUST contain finite `f64` values matching the generator |
 | `axes[].si_unit` | `String` | Canonical SI unit string (`"A/m"`, `"rad/m"`, `"Hz"`, `"rad"`, `"m"`, `"A/m^2"`, `"J/m^3"`, `"J/m^2"`, `"K"`, `"1"`) |
-| `axes[].display_unit` | `String` | UI/Python display unit (e.g., `"T"` or `"mT"` for `"A/m"` via $B = \mu_0 H$); never alters SI semantics |
+| `axes[].display_unit` | `String` | UI/Python display unit (e.g., `"T"` or `"mT"` for `"A/m"` via $B = \mu_0 H$); never alters SI semantics. Symbolic references `$sw.<axis>` in child payloads (such as `h_ext_a_per_m_expr`) ALWAYS substitute canonical SI `values_si`; Python helpers such as `study.b_ext(...)` convert literal Tesla arguments via $H = B / \mu_0$ at IR lowering time so no expression ever mixes `A/m` and `T` |
 | `combinator` | `"product" \| "zip"` | `product`: Cartesian product $\prod_d N_d$ in row-major axis order; `zip`: requires equal lengths $N_0 = \dots = N_{D-1}$ |
 | `state_policy` | `SweepStatePolicy` | Tagged enum: `independent`, `continuation`, or `pipelined_continuation` (see §2.3) |
 | `invalidation_scope` | `Option<SweepInvalidationScope>` | Planner-computed (`spectral_only`, `equilibrium_fixed_mesh`, `geometry_and_mesh`); authoring omits or treats as read-only diagnostic |
@@ -278,41 +278,57 @@ UTF-8 JSON object containing:
 |---|---|---|---|---|
 | `0..2` | 2 | `u16` | `semantic_id` | Canonical column ID from §4.4 |
 | `2..3` | 1 | `u8` | `dtype` | `1 = f64`, `2 = f32`, `3 = i32`, `4 = u32`, `5 = u8` |
-| `3..4` | 1 | `u8` | `rank_scope` | `0 = axis`, `1 = case`, `2 = case_k`, `3 = case_k_mode`, `4 = edge_axis0`, `5 = edge_k` |
+| `3..4` | 1 | `u8` | `rank_scope` | `0 = axis`, `1 = case`, `2 = case_k`, `3 = case_k_mode`, `4 = edge_axis0`, `5 = edge_k`, `6 = k_only` |
 | `4..8` | 4 | `u32` | `components_per_entry` | Scalar `1`, 3-vector `3`, etc. |
-| `8..16` | 8 | `u64` | `byte_offset` | Relative to `data_offset`; MUST be 8-byte aligned |
+| `8..16` | 8 | `u64` | `byte_offset` | Relative to `data_offset`; MUST be 8-byte aligned; any inter-column alignment padding bytes MUST be `0x00` |
 | `16..24` | 8 | `u64` | `byte_length` | Exact payload byte size `element_count * components_per_entry * sizeof(dtype)` |
-| `24..32` | 8 | `u64` | `element_count` | Logical entry count matching `rank_scope` |
+| `24..32` | 8 | `u64` | `element_count` | Logical entry count matching `rank_scope` per the normative table below |
+
+#### Normative `rank_scope` $\to$ `element_count` Table
+
+Let `axis0_len = axes[0].shape[0]` (the length of outer sweep axis `0`, which divides `case_count` under `product` and equals `case_count` under 1D sweeps or `zip`):
+
+| `rank_scope` | Name | Required `element_count` | Notes & Degenerate Bounds |
+|---|---|---|---|
+| `0` | `axis` | `case_count` | One column per parametric axis (`axis_count` columns total with `semantic_id = 1`); `components_per_entry = 1` (scalar) or `3` (vector) |
+| `1` | `case` | `case_count` | Per-case equilibrium scalars / vectors |
+| `2` | `case_k` | `case_count * k_count` | Case- and wavevector-indexed quantities |
+| `3` | `case_k_mode` | `case_count * k_count * mode_count` | Dense modal hypercube (`0` when `mode_count == 0`) |
+| `4` | `edge_axis0` | `0` if `axis0_len <= 1`, else `(case_count / axis0_len) * (axis0_len - 1) * k_count * mode_count` | Degenerates to `0` when `axis0_len <= 1` or `mode_count == 0` (equals `(case_count - 1) * k_count * mode_count` for 1D outer sweeps) |
+| `5` | `edge_k` | `0` if `k_count <= 1`, else `case_count * (k_count - 1) * mode_count` | Degenerates to `0` for $K_0$-only sweeps (`k_count == 1`) or `mode_count == 0` |
+| `6` | `k_only` | `k_count` | Shared reciprocal path arrays (`k_vec` with `components_per_entry = 3`, `k_path_s` with `components_per_entry = 1`) |
 
 ### 4.4 Canonical Column Registry
 
+Zarr datasets under `<stem>.zarr/parametric_cube` store scientific scalars and overlaps in full `f64` precision. In `FMPC01`, primary physical coordinates and spectral frequencies (`axis_values`, `k_vec`, `k_path_s`, `m_avg`, `e_total_j`, `max_torque_a_per_m`, `freq_hz`, `linewidth_hz`) remain `f64`, while UI/visualization observable encodings (`eta_fmr`, `bls_intensity`, `ipr`, `v_group_m_per_s`, `ellipticity`, `overlap_prev_axis0`, `overlap_prev_k`) are intentionally narrowed from Zarr `f64` to IEEE-754 `f32` to halve browser transfer size without affecting authoritative `f64` Zarr archives.
+
 | `semantic_id` | Name | `dtype` | `rank_scope` | Components | SI Unit | Notes |
 |---|---|---|---|---|---|---|
-| `1` | `axis_values` | `f64` | `0 (axis)` | `1` or `3` | per axis | Ordered by axis index in metadata |
-| `2` | `k_vec` | `f64` | `2 (case_k)` or `0` | `3` | $\mathrm{rad\,m^{-1}}$ | Wavevector sample coordinates |
-| `3` | `k_path_s` | `f64` | `0` | `1` | $\mathrm{rad\,m^{-1}}$ | Cumulative k-path coordinate |
+| `1` | `axis_values` | `f64` | `0 (axis)` | `1` or `3` | per axis | One column per axis (`axis_count` total), ordered by metadata index |
+| `2` | `k_vec` | `f64` | `6 (k_only)` | `3` | $\mathrm{rad\,m^{-1}}$ | Shared wavevector sample coordinates (`element_count = k_count`) |
+| `3` | `k_path_s` | `f64` | `6 (k_only)` | `1` | $\mathrm{rad\,m^{-1}}$ | Cumulative k-path coordinate (`element_count = k_count`) |
 | `10` | `m_avg` | `f64` | `1 (case)` | `3` | $1$ | Mean equilibrium magnetization |
 | `11` | `e_total_j` | `f64` | `1 (case)` | `1` | $\mathrm{J}$ | Total equilibrium energy |
 | `12` | `max_torque_a_per_m` | `f64` | `1 (case)` | `1` | $\mathrm{A\,m^{-1}}$ | Accepted relaxation torque residual |
 | `20` | `freq_hz` | `f64` | `3 (case_k_mode)` | `1` | $\mathrm{Hz}$ | Physical eigenfrequency |
 | `21` | `linewidth_hz` | `f64` | `3 (case_k_mode)` | `1` | $\mathrm{Hz}$ | Modal HWHM linewidth |
-| `22` | `eta_fmr` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Uniform RF FMR coupling weight |
-| `23` | `bls_intensity` | `f32` | `3 (case_k_mode)` | `1` | $1$ | BLS intensity proxy |
-| `24` | `ipr` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Spatial localization inverse participation ratio |
-| `25` | `v_group_m_per_s` | `f32` | `3 (case_k_mode)` | `1` | $\mathrm{m\,s^{-1}}$ | Group velocity $\partial\omega/\partial k$ |
-| `26` | `ellipticity` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Precession ellipticity |
+| `22` | `eta_fmr` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Uniform RF FMR coupling weight (narrowed from Zarr `f64`) |
+| `23` | `bls_intensity` | `f32` | `3 (case_k_mode)` | `1` | $1$ | BLS intensity proxy (narrowed from Zarr `f64`) |
+| `24` | `ipr` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Spatial localization inverse participation ratio (narrowed from Zarr `f64`) |
+| `25` | `v_group_m_per_s` | `f32` | `3 (case_k_mode)` | `1` | $\mathrm{m\,s^{-1}}$ | Group velocity $\partial\omega/\partial k$ (narrowed from Zarr `f64`) |
+| `26` | `ellipticity` | `f32` | `3 (case_k_mode)` | `1` | $1$ | Precession ellipticity (narrowed from Zarr `f64`) |
 | `30` | `branch_id` | `i32` | `3 (case_k_mode)` | `1` | $1$ | Tracked branch/sheet ID (`-1` = untracked) |
-| `31` | `overlap_prev_axis0` | `f32` | `4 (edge_axis0)` | `1` | $1$ | Parallel-transported overlap across outer axis |
-| `32` | `overlap_prev_k` | `f32` | `5 (edge_k)` | `1` | $1$ | Overlap across adjacent k-samples |
+| `31` | `overlap_prev_axis0` | `f32` | `4 (edge_axis0)` | `1` | $1$ | Parallel-transported squared overlap across outer axis (narrowed from Zarr `f64`) |
+| `32` | `overlap_prev_k` | `f32` | `5 (edge_k)` | `1` | $1$ | Squared overlap across adjacent k-samples (narrowed from Zarr `f64`) |
 | `33` | `field_retained_mask` | `u8` | `3 (case_k_mode)` | `1` | $1$ | `1` if 3D eigenvector exists in Zarr, `0` if omitted |
 
 ### 4.5 Fail-Closed Decoder Rules
 
 Both Rust and TypeScript (`apps/control-room`) decoders MUST reject buffers with:
-- wrong magic, unsupported version, unknown flag bits, or non-zero reserved/padding bytes;
+- wrong magic, unsupported version, unknown flag bits, or non-zero reserved/metadata-padding/inter-column-padding bytes;
 - `total_payload_bytes != buffer.len()` or misaligned offsets (`offset % 8 != 0`);
 - overlapping column byte ranges or out-of-bounds `[data_offset + byte_offset, +byte_length]`;
-- mismatch between `element_count` and declared `(case_count, k_count, mode_count)`.
+- unknown `rank_scope` (> `6`) or mismatch between `element_count` and the normative `rank_scope` $\to$ `element_count` table in §4.3 (including degenerate `0`-length edge arrays when `axis0_len <= 1` or `k_count <= 1`).
 
 ---
 
@@ -336,7 +352,7 @@ All routes live under `/v2/*`, project Rust `utoipa` schemas into `apps/control-
 |---|---|---|---|
 | `GET /v2/sessions/current/analysis/parametric-cubes/{dataset_id}` | Optional `If-None-Match` | `200 ParametricCubeManifest`; `304 Not Modified`; `404` unknown dataset | Thin JSON control-plane manifest (`ETag`, `revision`, axes, `topology_fingerprint`, `field_retention`, switching boundaries, plaquette holonomy warnings, per-case requested/resolved provenance, binary links). |
 | `GET /v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin` | Optional `If-None-Match` | `200 application/octet-stream` (`FMPC01`); `304`; `404` | Complete columnar hypercube binary tensor. |
-| `GET /v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field` | Query: `case_index: u32`, `k_index: u32`, `mode_index: u32`, `field_kind: "eigenmode_dm" \| "equilibrium_m"`, `view: "real" \| "imag" \| "abs" \| "phase"`, `phase_rad: f64` | `200 application/octet-stream` (`FMVP`); `404` out-of-range index; **`409 mode_field_omitted_by_retention`**; **`409 stale_eigen_mode_mesh`** | Streams a single on-demand 3D field slice in `FMVP` framing for the unified 3D WebGL viewport. |
+| `GET /v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field` | Query: `case_index: u32`, `field_kind: "eigenmode_dm" \| "equilibrium_m"` (default `"eigenmode_dm"`), optional `k_index: Option<u32>`, `mode_index: Option<u32>`, `view: Option<"real" \| "imag" \| "abs" \| "phase">` (default `"real"`), `phase_rad: Option<f64>` (default `0.0`); `k_index`, `mode_index`, `view`, and `phase_rad` are required/active for `"eigenmode_dm"` and optional/ignored when `field_kind == "equilibrium_m"` | `200 application/octet-stream` (`FMVP`); `400` missing `k_index`/`mode_index` for `eigenmode_dm`; `404` out-of-range index; **`409 mode_field_omitted_by_retention`**; **`409 stale_eigen_mode_mesh`** | Streams a single on-demand 3D field slice in `FMVP` framing for the unified 3D WebGL viewport. |
 
 ### 5.3 Mandatory `409 Conflict` Error Payloads
 
@@ -416,7 +432,7 @@ Selecting a `SweepLoopNode` renders inside the single binding `InspectorTemplate
 | `max_depth` | `u8` | `3` | $1$ | `[1, 8]` | Maximum recursive bisection depth per baseline interval |
 | `max_additional_cases` | `u32` | `16` | $1$ | `[1, 512]` | Hard global cap on dynamically inserted cases |
 | `min_step_si` | `f64` | required when `enabled=true` | axis SI | $> 0$, finite | Minimum allowed parameter interval width preventing infinite bisection at true discontinuities |
-| `overlap_trigger_threshold` | `f64` | `0.75` | $1$ | `(0, 1)` | Bisect interval $(i, i+1)$ when $\min_n O_{nn}(i \to i+1) < O_{\mathrm{refine}}$ |
+| `overlap_trigger_threshold` | `f64` | `0.75` | $1$ | `(0, 1)` | Bisect interval $(i, i+1)$ when the Hungarian-matched edge confidence $\min_{(m,n) \in \pi_{i \to i+1}^*} O_{mn}(i \to i+1) < O_{\mathrm{refine}}$ (matching $s(e)$ in Note `0835` Eq. `eq-2d-mcst-sheet-labeling`), or when any tracked mode at step $i$ is left unmatched in $\pi_{i \to i+1}^*$ |
 | `equilibrium_jump_trigger` | `f64` | `0.15` | $1$ | `(0, 2)` | Bisect interval $(i, i+1)$ when $\Delta m_{\max}(i \to i+1) > \Delta m_{\mathrm{refine}}$ |
 | `soft_mode_frequency_hz` | `Option<f64>` | `null` | $\mathrm{Hz}$ | `> 0` if present | Bisect interval bracketing a soft mode $\min_n f_n < f_{\mathrm{soft}}$ |
 | `holonomy_trigger` | `bool` | `true` | $1$ | `{true, false}` | Bisect 2D intervals bordering any elementary plaquette with $h(\square_{i,j}) = 1$ |

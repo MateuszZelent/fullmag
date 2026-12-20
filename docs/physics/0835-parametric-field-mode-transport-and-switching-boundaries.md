@@ -15,7 +15,7 @@ Tracking linearized spin-wave eigenmodes across an external bias-field sweep $\m
 2. Across a discontinuous magnetic switching event (coercive reversal, vortex-core polarity flip, or domain annihilation), $\mathbf{m}_0^{(i)}$ jumps abruptly and can become locally antiparallel ($\mathbf{m}_0^{(i)} \cdot \mathbf{m}_0^{(i+1)} \to -1$), where minimal-rotation parallel transport is singular and forcing branch continuation across incompatible magnetic textures is physically invalid.
 3. On a 2D parametric grid $(B_i, \mathbf{k}_j)$, independent 1D tracking along $B$ or $\mathbf{k}$ breaks down at spectral degeneracies (level crossings and narrow avoided crossings), whereas global graph tracking with elementary-plaquette holonomy checks preserves sheet identity and exposes topological degeneracies.
 
-**Evidence and qualification status:** This note establishes the canonical mathematical contract, SI unit normalization, Python DSL $\to$ `ProblemIR` / `study_pipeline.v3` mapping, and verification criteria for Milestone M0. All four solver/device lanes (**FDM CPU**, **FDM GPU**, **FEM CPU**, **FEM GPU**) are explicitly **`planned`** (`validation_state = unvalidated`, `validated_workloads = []`). Existing repository anchors cover only single-equilibrium $\mathbf{k}$-path overlap tracking (`crates/fullmag-runner/src/eigen/tracking.rs`, `tracking_mass.rs`), stage-internal $K_0$-only `BiasFieldSweep`, and `StudyPipelineDocument` v2; no production execution or GPU parity is claimed by this note. See [ADR 0093](../adr/0093-parametric-study-loops-and-pcss-dag-orchestration.md) and [Parametric Study Loops v1](../specs/parametric-study-loops-v1.md).
+**Evidence and qualification status:** This note establishes the canonical mathematical contract, SI unit normalization, Python DSL $\to$ `ProblemIR` / `study_pipeline.v3` mapping, and verification criteria for Milestone M0. All four solver/device lanes (**FDM CPU**, **FDM GPU**, **FEM CPU**, **FEM GPU**) are explicitly **`planned`** (`validation_state = unvalidated`, `validated_workloads = []`). Existing repository anchors cover only single-equilibrium $\mathbf{k}$-path unsquared overlap tracking (`crates/fullmag-runner/src/eigen/tracking.rs`, `tracking_mass.rs`), stage-internal $K_0$-only `BiasFieldSweep`, and `StudyPipelineDocument` (which currently defaults its serialized `version` to `"study_pipeline.v1"` under the Rust alias `StudyDocumentV2`, while `StudyPlan` uses `study_plan.v1`–`study_plan.v4`); no production execution or GPU parity is claimed by this note. See [ADR 0093](../adr/0093-parametric-study-loops-and-pcss-dag-orchestration.md) and [Parametric Study Loops v1](../specs/parametric-study-loops-v1.md).
 
 (planned-parametric-mode-transport)=
 (governing-equations)=
@@ -116,9 +116,11 @@ O_{mn}(i \to i+1)
 
 By Cauchy–Schwarz and orthogonality of $R_i(\mathbf{r}_q)$, $O_{mn}(i \to i+1) \in [0, 1]$ is strictly invariant under independent complex phase rotations $\delta\mathbf{m}_m^{(i)} \mapsto \mathrm{e}^{\mathrm{i}\varphi_m}\delta\mathbf{m}_m^{(i)}$ and $\delta\mathbf{m}_n^{(i+1)} \mapsto \mathrm{e}^{\mathrm{i}\varphi_n}\delta\mathbf{m}_n^{(i+1)}$ as well as positive scalar rescaling. On consistent P1 tetrahedral FEM meshes, the diagonal volume weight sum generalizes directly to the consistent P1 mass inner product $\tilde{\mathbf{u}}^\dagger \mathbf{M}_3 \mathbf{v}$ already owned by `ConsistentP1TrackingMetric`.
 
+**Squared vs unsquared convention:** `parametric_tracking.rs` evaluates the **squared** overlap $O_{mn} \in [0, 1]$ uniformly on both outer-axis ($B$) and inner-axis ($\mathbf{k}$) edges so 2D graph confidence scores $s(e)$ are directly comparable across axes. By contrast, legacy standalone $\mathbf{k}$-only `crates/fullmag-runner/src/eigen/tracking.rs::mass_weighted_overlap_outcome` evaluates the **unsquared** amplitude magnitude $|\langle \mathbf{u}, \mathbf{v} \rangle_w| / (\|\mathbf{u}\|_w \|\mathbf{v}\|_w) \in [0, 1]$ and retains its default `overlap_floor = 0.50` to guarantee zero regression on existing $\mathbf{k}$-path tests and historical artifacts. Parametric field-transport tracking uses default `overlap_floor = 0.55` on the squared metric (corresponding to unsquared amplitude overlap $\sqrt{0.55} \approx 0.742$).
+
 ### Hungarian assignment (`overlap_hungarian`) with floor and frequency window
 
-Given $O_{mn}(i \to i+1)$, the tracker constructs the rectangular assignment cost matrix $C_{mn}(i \to i+1)$ subject to the minimum overlap threshold $O_{\mathrm{floor}}$ (default $0.55$) and optional frequency window $\Delta f_{\mathrm{win}}$ (`frequency_window_hz`), and solves the minimum-cost bipartite matching $\pi^*$ via the Kuhn–Munkres (Hungarian) algorithm:
+Let $M_i$ and $M_{i+1}$ denote the numbers of raw eigenmodes at steps $i$ and $i+1$, and define the maximum-cardinality rectangular matching size $r = \min(M_i, M_{i+1})$. Given $O_{mn}(i \to i+1)$, the tracker builds the rectangular $M_i \times M_{i+1}$ cost matrix $C_{mn}(i \to i+1)$ using the overlap floor $O_{\mathrm{floor}}$ (default $0.55$ for parametric tracking), optional frequency window $\Delta f_{\mathrm{win}}$ (`frequency_window_hz`), and sentinel blocking cost $C_{\mathrm{block}} = r + 1 > r$. Solving standard rectangular Kuhn–Munkres (Hungarian) assignment over the set $\mathcal{M}_{i,i+1}$ of **maximum-cardinality** matchings of size $r$ guarantees that maximizing the count of allowed matched pairs strictly dominates any disallowed edge (even if every allowed pair had cost $1$), and among equal-cardinality matchings minimizes $\sum (1 - O_{mn})$ (equivalently maximizing $\sum O_{mn}$). Pruning matched pairs that still carry $C_{mn} = C_{\mathrm{block}}$ yields the final allowed assignment $\pi^*$:
 
 ```{math}
 :label: eq-hungarian-branch-assignment
@@ -128,25 +130,32 @@ C_{mn}(i \to i+1) =
 C_{\mathrm{block}}, & \text{otherwise},
 \end{cases}
 \qquad
-\pi^* = \arg\min_{\pi \in \mathcal{M}_{i,i+1}} \sum_{(m,n) \in \pi} C_{mn}(i \to i+1),
+r = \min(M_i, M_{i+1}),
+\qquad
+C_{\mathrm{block}} = r + 1,
+\\
+\pi_{\mathrm{full}}^* = \arg\min_{\pi \in \mathcal{M}_{i,i+1}} \sum_{(m,n) \in \pi} C_{mn}(i \to i+1),
+\qquad
+\pi^* = \left\{(m,n) \in \pi_{\mathrm{full}}^* : C_{mn}(i \to i+1) < C_{\mathrm{block}}\right\}.
 ```
 
-where blocked edges carry $C_{\mathrm{block}} > 1$ and are pruned after solving so no pair violating $O_{\mathrm{floor}}$ or $\Delta f_{\mathrm{win}}$ is ever linked.
+Because $\pi_{\mathrm{full}}^*$ is constrained to fixed maximum cardinality $r$, the trivial empty matching $\emptyset$ is never feasible when $r \ge 1$; after pruning blocked edges, any mode in step $i$ absent from $\pi^*$ terminates cleanly, and any mode in step $i+1$ absent from $\pi^*$ starts a fresh branch identifier.
 
 ### 2D $(B, \mathbf{k})$ sheet labeling via Maximum-Confidence Spanning Tree and plaquette holonomy
 
 For a 2D parametric grid $V = \{(i, j) : 0 \le i < N_B,\; 0 \le j < N_k\}$ spanning bias field $B_i$ and wavevector $\mathbf{k}_j$:
-- Adjacent grid edges $e = (u, v) \in E$ connect $(i, j) \leftrightarrow (i+1, j)$ (excluding edges severed by a `SwitchingBoundary`) and $(i, j) \leftrightarrow (i, j+1)$ (where $\mathbf{m}_0$ is invariant, so $R = \mathbf{I}$).
-- Each edge carries its optimal matching $\pi_e^*$ and minimum matched-pair confidence score $s(e)$; a Maximum-Confidence Spanning Forest $T^*$ propagates global 2D sheet labels $\nu$ along the highest-confidence paths, routing around isolated point degeneracies:
+- Adjacent grid edges $e = (u, v)$ connect $(i, j) \leftrightarrow (i+1, j)$ (excluding edges severed by a `SwitchingBoundary`) and $(i, j) \leftrightarrow (i, j+1)$ (where $\mathbf{m}_0$ is invariant, so $R = \mathbf{I}$, using the same squared overlap Eq. {eq}`eq-transported-modal-overlap`).
+- Any edge whose pruned Hungarian assignment is empty ($\pi_e^* = \emptyset$, e.g., when every candidate pair falls below $O_{\mathrm{floor}}$ or outside $\Delta f_{\mathrm{win}}$) is excluded from the active edge set $E$ (and therefore from $T^*$), ensuring that the minimum-overlap confidence score $s(e)$ is always evaluated over a non-empty matching.
+- A Maximum-Confidence Spanning Forest $T^*$ over connected components of $G = (V, E)$ propagates global 2D sheet labels $\nu$ along the highest-confidence paths, routing around isolated point degeneracies:
 
 ```{math}
 :label: eq-2d-mcst-sheet-labeling
-s(e) = \min_{(m,n) \in \pi_e^*} O_{mn}(e) \in [0, 1],
+s(e) = \min_{(m,n) \in \pi_e^*} O_{mn}(e) \in [0, 1] \quad (\pi_e^* \ne \emptyset),
 \qquad
 T^* = \arg\max_{T \in \mathcal{T}(G)} \sum_{e \in T} s(e).
 ```
 
-To detect spectral degeneracies (diabolical crossings or unresolved avoided crossings) inside any intact $2 \times 2$ elementary plaquette $\square_{i,j}$ formed by $(i,j) \to (i+1,j) \to (i+1,j+1) \to (i,j+1) \to (i,j)$, the tracker evaluates the closed-loop permutation holonomy $\Pi_{\square_{i,j}}$ and binary holonomy indicator $h(\square_{i,j})$:
+To detect spectral degeneracies (diabolical crossings or unresolved avoided crossings) inside any intact $2 \times 2$ elementary plaquette $\square_{i,j}$ formed by $(i,j) \to (i+1,j) \to (i+1,j+1) \to (i,j+1) \to (i,j)$, the tracker evaluates the closed-loop permutation holonomy $\Pi_{\square_{i,j}}$ on the subset of modes continuously matched across all four boundary edges of $\square_{i,j}$ and computes the binary holonomy indicator $h(\square_{i,j})$:
 
 ```{math}
 :label: eq-plaquette-holonomy-diagnostic
@@ -156,12 +165,12 @@ To detect spectral degeneracies (diabolical crossings or unresolved avoided cros
 h(\square_{i,j}) = \mathbf{1}\!\left[\Pi_{\square_{i,j}} \ne \mathrm{id}\right] \in \{0, 1\}.
 ```
 
-Whenever $h(\square_{i,j}) = 1$, sheet transport around the plaquette permutes at least two modes; the tracker emits a `PlaquetteHolonomyWarning` diagnostic and marks the bordering intervals for `AdaptiveBisectionPolicy` refinement rather than concealing the ambiguity.
+If any boundary edge of $\square_{i,j}$ is severed by a `SwitchingBoundary`, excluded by $\pi_e^* = \emptyset$, or drops a tracked mode partway around the loop, the tracker emits a typed `PlaquetteIncompleteWarning` diagnostic naming the broken edge(s) rather than fabricating a permutation, while evaluating $\Pi_{\square_{i,j}}$ only on the continuously matched surviving subset. Whenever $h(\square_{i,j}) = 1$, sheet transport around the plaquette permutes at least two modes; the tracker emits a `PlaquetteHolonomyWarning` diagnostic and marks the bordering intervals for `AdaptiveBisectionPolicy` refinement rather than concealing the ambiguity.
 
 (symbols-and-si-units)=
 ## Symbols and SI units
 
-Every token below matches the exact LaTeX notation used in Eqs. {eq}`eq-equilibrium-tangent-decomposition`–{eq}`eq-plaquette-holonomy-diagnostic`. Dimensionless quantities are denoted by `$1$`.
+Every token below matches the exact LaTeX notation used in Eqs. {eq}`eq-equilibrium-tangent-decomposition`–{eq}`eq-plaquette-holonomy-diagnostic`. Dimensionless quantities are denoted by $1$.
 
 | LaTeX Token | Scientific Meaning | SI Unit |
 |---|---|---|
@@ -198,12 +207,15 @@ Every token below matches the exact LaTeX notation used in Eqs. {eq}`eq-equilibr
 | $\Delta m_{\mathrm{switch}}$ | discontinuous switching-boundary threshold (default $0.35$) | $1$ |
 | $w_q$ | positive discrete magnetic volume or mass weight at site $q$ | $\mathrm{m^3}$ |
 | $O_{mn}(i \to i+1)$ | normalized mass-weighted phase-invariant parallel-transported overlap | $1$ |
-| $O_{\mathrm{floor}}$ | minimum acceptable modal overlap for branch linking (default $0.55$) | $1$ |
+| $O_{\mathrm{floor}}$ | minimum acceptable squared modal overlap for parametric branch linking (default $0.55$) | $1$ |
 | $\Delta f_{\mathrm{win}}$ | optional maximum eigenfrequency jump window (`frequency_window_hz`) | $\mathrm{Hz}$ |
+| $M_i, M_{i+1}$ | counts of raw eigenmodes at steps $i$ and $i+1$ | $1$ |
+| $r$ | maximum-cardinality rectangular matching size $\min(M_i, M_{i+1})$ | $1$ |
 | $C_{mn}(i \to i+1)$ | bipartite assignment cost entry for mode pair $(m, n)$ | $1$ |
-| $C_{\mathrm{block}}$ | sentinel rejection cost exceeding $1$ for disallowed mode pairs | $1$ |
-| $\mathcal{M}_{i,i+1}$ | set of valid one-to-one partial matchings between mode sets at $i$ and $i+1$ | $1$ |
-| $\pi^*$ | optimal Kuhn–Munkres bipartite mode assignment | $1$ |
+| $C_{\mathrm{block}}$ | sentinel rejection cost $r + 1 > r$ for disallowed mode pairs | $1$ |
+| $\mathcal{M}_{i,i+1}$ | set of maximum-cardinality one-to-one matchings of size $r = \min(M_i, M_{i+1})$ | $1$ |
+| $\pi_{\mathrm{full}}^*$ | optimal maximum-cardinality Kuhn–Munkres assignment prior to blocked-edge pruning | $1$ |
+| $\pi^*$ | pruned optimal bipartite mode assignment retaining only allowed pairs | $1$ |
 | $G$ | 2D parametric grid adjacency graph $(V, E)$ excluding switching cuts | $1$ |
 | $e$ | undirected adjacency edge $(u, v)$ in the 2D parametric graph $G$ | $1$ |
 | $s(e)$ | edge minimum-overlap confidence score for edge $e$ | $1$ |
@@ -225,65 +237,79 @@ Every token below matches the exact LaTeX notation used in Eqs. {eq}`eq-equilibr
 (python-api)=
 ## Python API and authoring scope
 
-The declarative study-loop DSL (`with study.sweep(...)`, `fm.SweepAxis`, `fm.FieldRetention`, and extended `fm.ModeTracking`) is the **planned v1 public contract** (Milestones M1–M3). It is **not yet executable** in the current M0 runtime snapshot; existing `fm.ModeTracking` currently supports `method`, `frequency_window_hz`, `overlap_floor`, and `max_branch_gap` on single-equilibrium $\mathbf{k}$-paths (`packages/fullmag-py/src/fullmag/model/eigen.py`).
+The declarative study-loop DSL (`with study.sweep(...)`, `fm.SweepAxis`, `fm.linspace`, `fm.FieldRetention`, `study.stages.add_eigenmodes(..., mode_tracking=...)`, and extended `fm.ModeTracking` fields) is the **planned v1 public contract** (Milestones M1–M3). It is **not yet executable** in the current M0 runtime snapshot; existing `StudyBuilder` methods (`study.engine`, `study.device`, `study.mode`, `study.geometry`, `study.exchange`, `study.demag`, `study.b_ext`, `study.stages.add_relax`, `fm.KPath`, `fm.KPoint`) are already present in `packages/fullmag-py/src/fullmag/world.py` and `model/eigen.py`, while existing standalone `fm.ModeTracking` currently supports `method`, `frequency_window_hz`, `overlap_floor = 0.50` (unsquared), and `max_branch_gap` on single-equilibrium $\mathbf{k}$-paths.
 
 ### Exhaustive public parameter contract (planned v1)
 
 | Python Qualified Name | Type | Default | SI Unit | Validation Domain & Errors | Physical Meaning | Backend Support | ProblemIR / `study_pipeline.v3` Destination |
 |---|---|---|---|---|---|---|---|
-| `study.sweep.name` | `str` | required | `$1$` | non-empty `[a-zA-Z0-9_-]+`, unique within document | stable identifier for loop node and provenance | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].id` |
-| `study.sweep.axes` | `Sequence[SweepAxis]` | required | `$1$` | non-empty sequence of `SweepAxis` with unique `name` | ordered symbolic parametric sweep axes | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[]` |
-| `study.sweep.combinator` | `str` | `"product"` | `$1$` | one of `"product"`, `"zip"`; `"zip"` requires equal axis lengths | multi-axis case combination rule | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].combinator` |
-| `study.sweep.state_policy` | `str` | `"independent"` | `$1$` | one of `"independent"`, `"continuation"`, `"pipelined_continuation"` | inter-case causal state policy and legal parallelism | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].state_policy.kind` |
-| `study.sweep.field_retention` | `FieldRetention` | `FieldRetention(policy="all")` | `$1$` | valid `FieldRetention` policy instance | 3D eigenmode and equilibrium chunk retention policy | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention` |
-| `fm.SweepAxis.name` | `str` | required | `$1$` | valid Python identifier unique in enclosing sweep scope | symbolic axis name exposed on context handle `sw.<name>` | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].name` |
-| `fm.SweepAxis.values` | `Sequence[float]` | required | `$\mathrm{A\,m^{-1}}$` | non-empty finite numeric sequence (converted to SI using `unit`) | parametric axis sample coordinates | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].values_si` |
-| `fm.SweepAxis.unit` | `str` | `"A/m"` | `$1$` | recognized SI or display unit (`"A/m"`, `"T"`, `"mT"`, `"rad/m"`, `"Hz"`, `"rad"`, `"deg"`, `"m"`, `"1"`) | authoring/display unit normalized to canonical SI | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].display_unit` |
-| `fm.FieldRetention.policy` | `str` | `"all"` | `$1$` | one of `"all"`, `"top_modes"`, `"stride"`, `"spectrum_only"` | selector for 3D modal eigenvector persistence | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.policy` |
-| `fm.FieldRetention.top_k` | `int \| None` | `None` | `$1$` | required integer `>= 1` iff `policy == "top_modes"`, else `None` | number of retained modes per `(case_idx, k_idx)` | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.top_k` |
-| `fm.FieldRetention.stride` | `int \| None` | `None` | `$1$` | required integer `>= 1` iff `policy == "stride"`, else `None` | outer-axis sampling stride (endpoints always kept) | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.stride` |
-| `fm.FieldRetention.store_equilibrium_m` | `bool` | `True` | `$1$` | boolean | whether per-case 3D equilibrium magnetization is persisted | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.store_equilibrium_m` |
-| `fm.ModeTracking.method` | `str` | `"overlap_hungarian"` | `$1$` | one of `"overlap_hungarian"`, `"overlap_greedy"` | bipartite branch assignment algorithm | FDM/FEM CPU/GPU (planned for field transport) | `study.stages[].mode_tracking.method` |
-| `fm.ModeTracking.track_axes` | `tuple[str, ...]` | `("k",)` | `$1$` | non-empty tuple of declared sweep axis names and/or `"k"` | axes included in 1D/2D branch and sheet tracking | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.track_axes` |
-| `fm.ModeTracking.overlap_floor` | `float` | `0.55` | `$1$` | finite float in `[0.0, 1.0]` | minimum transported overlap $O_{\mathrm{floor}}$ to continue a branch | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.overlap_floor` |
-| `fm.ModeTracking.switching_threshold` | `float` | `0.35` | `$1$` | finite float in `(0.0, 2.0]` | maximum pointwise jump $\Delta m_{\mathrm{switch}}$ before emitting `SwitchingBoundary` | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.switching_threshold` |
-| `fm.ModeTracking.antiparallel_eps` | `float` | `1e-6` | `$1$` | finite float in `(0.0, 1e-2]` | antiparallel cosine guard $\varepsilon_{\mathrm{rot}}$ preventing Rodrigues singularity | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.antiparallel_eps` |
-| `fm.ModeTracking.frequency_window_hz` | `float \| None` | `None` | `$\mathrm{Hz}$` | `None` or finite positive float `> 0` | optional hard frequency jump cap $\Delta f_{\mathrm{win}}$ | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.frequency_window_hz` |
-| `fm.ModeTracking.max_branch_gap` | `int` | `1` | `$1$` | integer `>= 0` | maximum skipped step gap along a continuous branch | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.max_branch_gap` |
-| `fm.ModeTracking.plaquette_holonomy_check` | `bool` | `True` | `$1$` | boolean | enable $2 \times 2$ plaquette holonomy diagnostics on 2D $(B, \mathbf{k})$ grids | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.plaquette_holonomy_check` |
+| `study.sweep.name` | `str` | required | $1$ | non-empty `[a-zA-Z0-9_-]+`, unique within document | stable identifier for loop node and provenance | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].id` |
+| `study.sweep.axes` | `Sequence[SweepAxis]` | required | $1$ | non-empty sequence of `SweepAxis` with unique `name` | ordered symbolic parametric sweep axes | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[]` |
+| `study.sweep.combinator` | `str` | `"product"` | $1$ | one of `"product"`, `"zip"`; `"zip"` requires equal axis lengths | multi-axis case combination rule | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].combinator` |
+| `study.sweep.state_policy` | `str` | `"independent"` | $1$ | one of `"independent"`, `"continuation"`, `"pipelined_continuation"` | inter-case causal state policy and legal parallelism | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].state_policy.kind` |
+| `study.sweep.field_retention` | `FieldRetention` | `FieldRetention(policy="all")` | $1$ | valid `FieldRetention` policy instance | 3D eigenmode and equilibrium chunk retention policy | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention` |
+| `fm.linspace` | `Callable[[float, float, int], tuple[float, ...]]` | required | $1$ | finite `start`, `stop` and integer `count >= 1` | evenly spaced axis sample generator (planned M1 helper lowered into `SweepAxis.generator`) | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].generator` |
+| `fm.SweepAxis.name` | `str` | required | $1$ | valid Python identifier unique in enclosing sweep scope | symbolic axis name exposed on context handle `sw.<name>` | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].name` |
+| `fm.SweepAxis.values` | `Sequence[float]` | required | $\mathrm{A\,m^{-1}}$ | non-empty finite numeric sequence converted to canonical SI using `unit` ($\mathrm{A\,m^{-1}}$ default for field axes; general axes follow their `unit` SI conversion) | parametric axis sample coordinates normalized to the canonical SI unit of `unit` | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].values_si` |
+| `fm.SweepAxis.unit` | `str` | `"A/m"` | $1$ | recognized SI or display unit (`"A/m"`, `"T"`, `"mT"`, `"rad/m"`, `"Hz"`, `"rad"`, `"deg"`, `"m"`, `"1"`) | authoring/display unit normalized to canonical SI | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].axes[].display_unit` |
+| `fm.FieldRetention.policy` | `str` | `"all"` | $1$ | one of `"all"`, `"top_modes"`, `"stride"`, `"spectrum_only"` | selector for 3D modal eigenvector persistence | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.policy` |
+| `fm.FieldRetention.top_k` | `int \| None` | `None` | $1$ | required integer `>= 1` iff `policy == "top_modes"`, else `None` | number of retained modes per `(case_idx, k_idx)` | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.top_k` |
+| `fm.FieldRetention.stride` | `int \| None` | `None` | $1$ | required integer `>= 1` iff `policy == "stride"`, else `None` | outer-axis sampling stride (endpoints always kept) | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.stride` |
+| `fm.FieldRetention.store_equilibrium_m` | `bool` | `True` | $1$ | boolean | whether per-case 3D equilibrium magnetization is persisted | FDM/FEM CPU/GPU (planned) | `study_pipeline.nodes[].field_retention.store_equilibrium_m` |
+| `fm.ModeTracking.method` | `str` | `"overlap_hungarian"` | $1$ | one of `"overlap_hungarian"`, `"overlap_greedy"` | bipartite branch assignment algorithm | FDM/FEM CPU/GPU (planned for field transport) | `study.stages[].mode_tracking.method` |
+| `fm.ModeTracking.track_axes` | `tuple[str, ...]` | `("k",)` | $1$ | non-empty tuple of declared sweep axis names and/or `"k"` | axes included in 1D/2D branch and sheet tracking | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.track_axes` |
+| `fm.ModeTracking.overlap_floor` | `float` | `0.55` (parametric) / `0.50` (legacy `k`-only) | $1$ | finite float in `[0.0, 1.0]` | minimum squared transported overlap $O_{\mathrm{floor}}$ for parametric tracking (legacy standalone `k`-only retains unsquared `0.50` default) | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.overlap_floor` |
+| `fm.ModeTracking.switching_threshold` | `float` | `0.35` | $1$ | finite float in `(0.0, 2.0]` | maximum pointwise jump $\Delta m_{\mathrm{switch}}$ before emitting `SwitchingBoundary` | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.switching_threshold` |
+| `fm.ModeTracking.antiparallel_eps` | `float` | `1e-6` | $1$ | finite float in `(0.0, 1e-2]` | antiparallel cosine guard $\varepsilon_{\mathrm{rot}}$ preventing Rodrigues singularity | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.antiparallel_eps` |
+| `fm.ModeTracking.frequency_window_hz` | `float \| None` | `None` | $\mathrm{Hz}$ | `None` or finite positive float `> 0` | optional hard frequency jump cap $\Delta f_{\mathrm{win}}$ | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.frequency_window_hz` |
+| `fm.ModeTracking.max_branch_gap` | `int` | `1` | $1$ | integer `>= 0` | maximum skipped step gap along a continuous branch | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.max_branch_gap` |
+| `fm.ModeTracking.plaquette_holonomy_check` | `bool` | `True` | $1$ | boolean | enable $2 \times 2$ plaquette holonomy diagnostics on 2D $(B, \mathbf{k})$ grids | FDM/FEM CPU/GPU (planned) | `study.stages[].mode_tracking.plaquette_holonomy_check` |
 
 ### Canonical planned stage-first Python DSL example (contract-only, not yet executable in M0)
 
+Existing `StudyBuilder` calls (`engine`, `device`, `mode`, `geometry`, `exchange`, `demag`, `b_ext`, `stages.add_relax`, `KPath`, `KPoint`) match `packages/fullmag-py/src/fullmag/world.py`; planned M1–M3 additions (`study.sweep`, `fm.SweepAxis`, `fm.linspace`, `fm.FieldRetention`, `add_eigenmodes(..., mode_tracking=...)`, and extended `fm.ModeTracking` fields) are explicitly noted inline:
+
 ```python
-# %% Study setup and explicit execution intent (planned v1 DSL contract)
+# %% Study setup and explicit execution intent (existing StudyBuilder API)
 import fullmag as fm
 
 study = fm.study("yig-waveguide-fmr-dispersion-sweep")
-study.engine("fem", device="gpu", precision="double", mode="strict")
+study.engine("fem")
+study.device("gpu", precision="double")
+study.mode("strict")
 
-wg = study.geometry(fm.Box(2000e-9, 300e-9, 50e-9), name="waveguide")
+wg = study.geometry(
+    fm.Box(size=(2000e-9, 300e-9, 50e-9), name="waveguide"),
+    name="waveguide",
+)
 wg.Ms = 140e3
 wg.Aex = 3.5e-12
 wg.alpha = 2e-4
-wg.m = fm.texture.uniform(1.0, 0.0, 0.0)
+wg.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
 
-study.interactions.add_exchange()
-study.interactions.add_demag()
+study.exchange(enabled=True)
+study.demag(realization="poisson_robin")
 
-# %% Parametric field sweep with pipelined continuation and 2D (B, k) tracking
-with study.sweep(
+# %% Parametric field sweep with pipelined continuation (planned M1-M3 DSL additions)
+with study.sweep(  # planned M1: declarative loop context manager
     "bias_field_scan",
-    axes=[fm.SweepAxis("B_ext_x", fm.linspace(10e-3, 300e-3, 30), unit="T")],
+    axes=[
+        fm.SweepAxis(  # planned M1: symbolic axis lowered to canonical SI A/m
+            "B_ext_x",
+            fm.linspace(10e-3, 300e-3, 30),  # planned M1: axis generator helper
+            unit="T",
+        )
+    ],
     combinator="product",
     state_policy="pipelined_continuation",
-    field_retention=fm.FieldRetention(
+    field_retention=fm.FieldRetention(  # planned M1/M2: 3D modal retention policy
         policy="top_modes",
         top_k=6,
         store_equilibrium_m=True,
     ),
 ) as sw:
     study.b_ext(sw.B_ext_x, 2e-3, 0.0)
-    study.stages.add_relax(stage_id="eq", torque_tolerance=1e-4)
+    study.stages.add_relax(stage_id="eq", tolA=1e-4)
     study.stages.add_eigenmodes(
         stage_id="eigen",
         count=12,
@@ -291,7 +317,7 @@ with study.sweep(
             points=[fm.KPoint("G", (0.0, 0.0, 0.0)), fm.KPoint("Z", (0.0, 0.0, 25e6))],
             samples_per_segment=[40],
         ),
-        mode_tracking=fm.ModeTracking(
+        mode_tracking=fm.ModeTracking(  # planned M3: parametric mode_tracking stage arg & fields
             method="overlap_hungarian",
             track_axes=("B_ext_x", "k"),
             overlap_floor=0.55,
@@ -305,7 +331,7 @@ with study.sweep(
 
 ### Independent pure-Python mathematical verification of Eqs. (3)–(7)
 
-The self-contained cell script below is executable with standard Python 3 (zero solver/runtime claim) and verifies Rodrigues orthogonality, exact $\mathbf{m}_0^{(i)} \mapsto \mathbf{m}_0^{(i+1)}$ mapping, tangency preservation, phase invariance of $O_{mn}$, and zero-`NaN` antiparallel switching detection:
+The self-contained cell script below is executable with standard Python 3 (zero solver/runtime claim) and verifies Rodrigues orthogonality ($R_i^\top R_i = \mathbf{I}$, $\det R_i = +1$), exact $\mathbf{m}_0^{(i)} \mapsto \mathbf{m}_0^{(i+1)}$ mapping, tangency preservation ($\mathbf{m}_0^{(i+1)} \cdot (R_i \delta\mathbf{m}_m^{(i)}) = 0$), squared-overlap phase invariance, and both `SwitchingBoundary` triggers ($\Delta m_{\max} > 0.35$ and antiparallel $c \le -1 + \varepsilon_{\mathrm{rot}}$) with zero `NaN`:
 
 ```python
 # %% Pure-Python verification of Rodrigues transport, overlap invariance, and switching guard
@@ -323,6 +349,12 @@ def cross(a, b):
 
 def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def check_switching_boundary(m_prev, m_next, delta_m_switch=0.35, eps_rot=1e-6):
+    delta_m = math.dist(m_prev, m_next)
+    c = dot(m_prev, m_next)
+    return (delta_m > delta_m_switch) or (c <= -1.0 + eps_rot), delta_m, c
 
 
 def rodrigues_transport(m_prev, m_next, eps_rot=1e-6):
@@ -348,20 +380,41 @@ def matvec_complex(mat, vec):
     return tuple(sum(mat[r_i][c_i] * vec[c_i] for c_i in range(3)) for r_i in range(3))
 
 
-# %% Check exact transport, orthogonality, phase invariance, and switching guard
-theta = 0.28  # rad (~16 deg, below switching threshold 0.35)
+# %% Check exact transport, orthogonality, det=+1, tangency, phase invariance, and switching triggers
+theta = 0.28  # rad (~16 deg): delta_m = 2*sin(0.14) ~= 0.279 < 0.35
 m0_prev = (1.0, 0.0, 0.0)
 m0_next = (math.cos(theta), math.sin(theta), 0.0)
+triggered_smooth, delta_smooth, _ = check_switching_boundary(m0_prev, m0_next)
+assert not triggered_smooth and delta_smooth < 0.35
+
 r_mat = rodrigues_transport(m0_prev, m0_next)
 assert r_mat is not None
 
+# Verify exact transport R m0_prev == m0_next
 mapped_m0 = tuple(sum(r_mat[r_i][c_i] * m0_prev[c_i] for c_i in range(3)) for r_i in range(3))
 assert math.dist(mapped_m0, m0_next) < 1e-15
 
+# Verify orthogonality R^T R == I and det(R) == +1
+for a_i in range(3):
+    for b_i in range(3):
+        entry = sum(r_mat[t][a_i] * r_mat[t][b_i] for t in range(3))
+        expected = 1.0 if a_i == b_i else 0.0
+        assert abs(entry - expected) < 1e-15
+det_r = (
+    r_mat[0][0] * (r_mat[1][1] * r_mat[2][2] - r_mat[1][2] * r_mat[2][1])
+    - r_mat[0][1] * (r_mat[1][0] * r_mat[2][2] - r_mat[1][2] * r_mat[2][0])
+    + r_mat[0][2] * (r_mat[1][0] * r_mat[2][1] - r_mat[1][1] * r_mat[2][0])
+)
+assert abs(det_r - 1.0) < 1e-15
+
+# Verify tangency preservation m0_next . (R dm_prev) == 0 and phase invariance of squared overlap
 dm_prev = (0.0 + 0.0j, 1.0 + 0.0j, 0.0 + 1.0j)
-dm_next = tuple(cmath.exp(1.23j) * x for x in matvec_complex(r_mat, dm_prev))
-weights = (2.5e-24,)
 r_dm_prev = matvec_complex(r_mat, dm_prev)
+tangency_residual = abs(sum(m0_next[c_i] * r_dm_prev[c_i] for c_i in range(3)))
+assert tangency_residual < 1e-15
+
+dm_next = tuple(cmath.exp(1.23j) * x for x in r_dm_prev)
+weights = (2.5e-24,)
 num = abs(weights[0] * sum(a.conjugate() * b for a, b in zip(r_dm_prev, dm_next))) ** 2
 den = (weights[0] * sum(abs(a) ** 2 for a in dm_prev)) * (
     weights[0] * sum(abs(b) ** 2 for b in dm_next)
@@ -369,15 +422,22 @@ den = (weights[0] * sum(abs(a) ** 2 for a in dm_prev)) * (
 overlap = num / den
 assert abs(overlap - 1.0) < 1e-14
 
-# Exact 180-degree reversal must trigger antiparallel guard cleanly with zero NaN
+# Verify delta_m_max > 0.35 switching trigger (theta = 0.40 rad -> delta_m ~= 0.3973 > 0.35)
+m0_jump = (math.cos(0.40), math.sin(0.40), 0.0)
+triggered_jump, delta_jump, _ = check_switching_boundary(m0_prev, m0_jump)
+assert triggered_jump and delta_jump > 0.35
+
+# Verify exact 180-degree reversal triggers antiparallel guard cleanly with zero NaN
+triggered_anti, _, c_anti = check_switching_boundary((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0))
+assert triggered_anti and c_anti <= -1.0 + 1e-6
 assert rodrigues_transport((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)) is None
-print("Rodrigues transport, phase invariance, and antiparallel guard verified.")
+print("Rodrigues orthogonality, tangency, phase invariance, and switching guards verified.")
 ```
 
 (problem-ir)=
 ## ProblemIR, `study_pipeline.v3`, and Provenance
 
-The planned canonical JSON fragment below shows how `with study.sweep(...)` lowers into `study_pipeline.v3` and `ProblemIR` with SI normalization ($10\;\mathrm{mT} \mapsto 7957.747154594767\;\mathrm{A\,m^{-1}}$) and separate `requested_execution` vs `resolved_execution` provenance (preserving `auto` verbatim whenever authored):
+The planned canonical JSON fragment below (a 3-point illustrative excerpt matching [Parametric Study Loops v1 §2.1](../specs/parametric-study-loops-v1.md#study-pipeline-v3-schema) for $10, 155, 300\;\mathrm{mT}$ and transverse bias $2\;\mathrm{mT} \mapsto 1591.5494309189535\;\mathrm{A\,m^{-1}}$) shows how `with study.sweep(...)` lowers into `study_pipeline.v3` and `ProblemIR` with pure SI field expressions (`h_ext_a_per_m_expr`) and separate `requested_execution` vs `resolved_execution` provenance (preserving `auto` verbatim whenever authored):
 
 ```json
 {
@@ -386,36 +446,66 @@ The planned canonical JSON fragment below shows how `with study.sweep(...)` lowe
     "nodes": [
       {
         "node_kind": "sweep",
-        "id": "bias_field_scan",
-        "label": "bias_field_scan",
+        "id": "sweep_bias_field_scan",
+        "label": "Bias Field B_x [10 -> 300 mT]",
         "enabled": true,
         "axes": [
           {
             "name": "B_ext_x",
             "target_path": "interactions.zeeman.field_a_per_m[0]",
+            "generator": {
+              "kind": "linspace",
+              "start_si": 7957.747154594767,
+              "stop_si": 238732.41463784303,
+              "count": 3
+            },
             "si_unit": "A/m",
             "display_unit": "T",
-            "values_si": [7957.747154594767, 15915.494309189535]
+            "values_si": [7957.747154594767, 123345.0808962189, 238732.41463784303]
           }
         ],
         "combinator": "product",
         "state_policy": {
           "kind": "pipelined_continuation",
+          "carry_ports": [
+            {
+              "from_stage_id": "eq",
+              "from_port": "final_state",
+              "to_stage_id": "eq",
+              "to_port": "initial_state"
+            }
+          ],
+          "rollback_supervisor": null,
           "sequential_prefix_until_stage_id": "eq"
         },
         "invalidation_scope": "equilibrium_fixed_mesh",
         "field_retention": {
           "policy": "top_modes",
           "top_k": 6,
+          "stride": null,
           "store_equilibrium_m": true
         },
         "children": [
-          { "node_kind": "primitive", "id": "eq", "stage_kind": "relax" },
+          {
+            "node_kind": "primitive",
+            "id": "set_field",
+            "stage_kind": "set_field",
+            "payload": {
+              "h_ext_a_per_m_expr": ["$sw.B_ext_x", 1591.5494309189535, 0.0]
+            }
+          },
+          {
+            "node_kind": "primitive",
+            "id": "eq",
+            "stage_kind": "relax",
+            "payload": { "torque_tolerance_a_per_m": 1e-4 }
+          },
           {
             "node_kind": "primitive",
             "id": "eigen",
             "stage_kind": "eigenmodes",
             "payload": {
+              "count": 12,
               "mode_tracking": {
                 "method": "overlap_hungarian",
                 "track_axes": ["B_ext_x", "k"],
@@ -484,10 +574,10 @@ All four solver/device lanes share the identical mathematical equations (Eqs. {e
 
 ### Existing repository anchor modules (M0 baseline)
 
-- `crates/fullmag-authoring/src/builder.rs` (`StudyPipelineNode`, `StudyPipelineDocument`): current `v2` pipeline document (`Primitive`, `Macro`, `Group`), to be extended to `v3` with `StudyPipelineNode::Sweep(SweepLoopNode)`.
-- `crates/fullmag-ir/src/eigen_contract.rs` (`ModeTrackingIR`): current $\mathbf{k}$-path tracking IR, to be extended alongside shared `SwitchingBoundaryIR` / `PlaquetteHolonomyWarningIR` types in `crates/fullmag-ir` so `fullmag-application` and `fullmag-runner` stay acyclic (ADR 0093).
+- `crates/fullmag-authoring/src/builder.rs` (`StudyPipelineNode`, `StudyPipelineDocument`): currently defaults its serialized `version` to `"study_pipeline.v1"` (`default_study_pipeline_version`, aliased as `StudyDocumentV2`, distinct from `StudyPlan`'s `study_plan.v1`–`study_plan.v4`) with `Primitive`, `Macro`, and `Group` nodes, to be extended to `"study_pipeline.v3"` with `StudyPipelineNode::Sweep(SweepLoopNode)`.
+- `crates/fullmag-ir/src/eigen_contract.rs` (`ModeTrackingIR`): current standalone $\mathbf{k}$-path tracking IR (`overlap_floor = 0.50` default for legacy unsquared overlap), to be extended alongside shared `SwitchingBoundaryIR` / `PlaquetteHolonomyWarningIR` types in `crates/fullmag-ir` so `fullmag-application` and `fullmag-runner` stay acyclic (ADR 0093).
 - `crates/fullmag-ir/src/study.rs` (`BiasFieldSweepIR`) and `crates/fullmag-runner/src/fem/eigen_sweep.rs` (`prepare_bias_field_sample_plan`): existing $K_0$-only physical bias-field sweep contract (retained for lossless backward compatibility).
-- `crates/fullmag-runner/src/eigen/tracking.rs` (`track_branches`, `mass_weighted_overlap_outcome`) and `crates/fullmag-runner/src/eigen/tracking_mass.rs` (`ConsistentP1TrackingMetric`): existing fixed-equilibrium $\mathbf{k}$-path overlap and consistent P1 mass metric.
+- `crates/fullmag-runner/src/eigen/tracking.rs` (`track_branches`, `mass_weighted_overlap_outcome`) and `crates/fullmag-runner/src/eigen/tracking_mass.rs` (`ConsistentP1TrackingMetric`): existing fixed-equilibrium $\mathbf{k}$-path unsquared overlap evaluator and consistent P1 mass metric (preserved for legacy compatibility alongside the planned squared parametric tracker).
 - `packages/fullmag-py/src/fullmag/model/eigen.py` (`class ModeTracking`, `class BiasFieldSweep`): existing Python dataclasses for tracking and $K_0$ bias-field sweeps.
 
 ### Planned target modules (Milestones M1–M3, not yet implemented in M0)
@@ -501,7 +591,7 @@ All four solver/device lanes share the identical mathematical equations (Eqs. {e
 
 ### Verified in M0 (documentation & mathematical self-check only)
 
-1. Pure-Python verification of Eqs. {eq}`eq-minimal-rotation-parallel-transport`–{eq}`eq-transported-modal-overlap` confirms $\|R_i \mathbf{m}_0^{(i)} - \mathbf{m}_0^{(i+1)}\|_2 < 10^{-15}$, orthogonality $R_i^\top R_i = \mathbf{I}$, exact phase invariance of $O_{mn}$, and clean `None` (`SwitchingBoundary`) return with zero `NaN` for exact $180^\circ$ antiparallel reversals.
+1. Pure-Python verification of Eqs. {eq}`eq-minimal-rotation-parallel-transport`–{eq}`eq-transported-modal-overlap` confirms $\|R_i \mathbf{m}_0^{(i)} - \mathbf{m}_0^{(i+1)}\|_2 < 10^{-15}$, orthogonality $R_i^\top R_i = \mathbf{I}$ and $\det R_i = +1$, tangency preservation $|\mathbf{m}_0^{(i+1)} \cdot (R_i \delta\mathbf{m}_m^{(i)})| < 10^{-15}$, exact phase invariance of squared $O_{mn}$, and clean `SwitchingBoundary` triggering for both $\Delta m_{\max} > 0.35$ and exact $180^\circ$ antiparallel reversals with zero `NaN`.
 2. Structural and contract validation via `.agents/skills/scientific-documentation-contract/scripts/validate_scientific_docs.py` on `0835-parametric-field-mode-transport-and-switching-boundaries.source-map.json`.
 
 ### Required before lane promotion (all currently `NOT VERIFIED`)
@@ -537,11 +627,11 @@ All four solver/device lanes share the identical mathematical equations (Eqs. {e
 | Minimal-rotation transport, switching boundaries, 2D MCST & holonomy (Eqs. 1–10) | `docs/physics/0835-parametric-field-mode-transport-and-switching-boundaries.md` | `DOC-ANCHOR:planned-parametric-mode-transport` | Planned contract for `crates/fullmag-runner/src/eigen/parametric_tracking.rs` (Rodrigues transport, switching guard, 2D sheet MCST & plaquette holonomy) | FDM/FEM CPU/GPU | `planned_contract` |
 | `study_pipeline.v3` `SweepLoopNode` & `FieldRetention` schema | `docs/specs/parametric-study-loops-v1.md` | `DOC-ANCHOR:study-pipeline-v3-schema` | Planned contract for `crates/fullmag-authoring/src/builder.rs` (`SweepLoopNode`) and `crates/fullmag-ir` shared sweep structs | FDM/FEM CPU/GPU | `planned_contract` |
 | 3-level `SweepInvalidationScope` & `SweepStatePolicy` rules | `docs/specs/parametric-study-loops-v1.md` | `DOC-ANCHOR:sweep-invalidation-and-state-policy` | Planned contract for `crates/fullmag-plan/src/sweep_invalidation.rs` (`spectral_only`, `equilibrium_fixed_mesh`, `geometry_and_mesh`, parallelism caps) | FDM/FEM CPU/GPU | `planned_contract` |
-| Existing `StudyPipelineNode` authoring container (v2 baseline) | `crates/fullmag-authoring/src/builder.rs` | `StudyPipelineNode` | Current v2 pipeline node enum (`Primitive`, `Macro`, `Group`); extension host for planned `Sweep(SweepLoopNode)` | shared | `source_visible` |
-| Existing `ModeTrackingIR` shared IR struct | `crates/fullmag-ir/src/eigen_contract.rs` | `ModeTrackingIR` | Current shared mode-tracking IR (`overlap_hungarian`, `overlap_floor`, `frequency_window_hz`, `max_branch_gap`) | shared | `source_visible` |
+| Existing `StudyPipelineNode` authoring container (`study_pipeline.v1` / `StudyDocumentV2` baseline) | `crates/fullmag-authoring/src/builder.rs` | `StudyPipelineNode` | Current pipeline node enum (`Primitive`, `Macro`, `Group`; serialized default `study_pipeline.v1`); extension host for planned `Sweep(SweepLoopNode)` in `study_pipeline.v3` | shared | `source_visible` |
+| Existing `ModeTrackingIR` shared IR struct | `crates/fullmag-ir/src/eigen_contract.rs` | `ModeTrackingIR` | Current shared mode-tracking IR (`overlap_hungarian`, legacy `k`-only `overlap_floor = 0.50`, `frequency_window_hz`, `max_branch_gap`) | shared | `source_visible` |
 | Existing $K_0$ `BiasFieldSweepIR` physical field sweep | `crates/fullmag-ir/src/study.rs` | `BiasFieldSweepIR` | Existing SI `samples_a_per_m` physical bias-field sweep IR (retained for lossless compatibility) | FEM | `source_visible` |
-| Existing fixed-equilibrium $\mathbf{k}$-path branch tracker | `crates/fullmag-runner/src/eigen/tracking.rs` | `track_branches` | Existing Kuhn–Munkres overlap branch tracker along $\mathbf{k}$ at fixed $\mathbf{m}_0$ | FEM/FDM | `source_visible` |
-| Existing mass-weighted overlap evaluator & length-mismatch guard | `crates/fullmag-runner/src/eigen/tracking.rs` | `mass_weighted_overlap_outcome` | Fail-closed active-node length check and normalized mass-weighted modal overlap | FEM/FDM | `source_visible` |
+| Existing fixed-equilibrium $\mathbf{k}$-path branch tracker | `crates/fullmag-runner/src/eigen/tracking.rs` | `track_branches` | Existing Kuhn–Munkres unsquared-overlap branch tracker along $\mathbf{k}$ at fixed $\mathbf{m}_0$ | FEM/FDM | `source_visible` |
+| Existing mass-weighted overlap evaluator & length-mismatch guard | `crates/fullmag-runner/src/eigen/tracking.rs` | `mass_weighted_overlap_outcome` | Fail-closed active-node length check and legacy unsquared mass-weighted modal overlap ($|\langle u, v \rangle|/(\|u\|\|v\|)$) | FEM/FDM | `source_visible` |
 | Existing consistent P1 tetrahedral mass metric | `crates/fullmag-runner/src/eigen/tracking_mass.rs` | `ConsistentP1TrackingMetric` | Exact consistent P1 tet4 mass inner product pinned to `source_mesh_topology_sha256` | FEM | `source_visible` |
 | Existing $K_0$ bias-field sample continuation handoff | `crates/fullmag-runner/src/fem/eigen_sweep.rs` | `prepare_bias_field_sample_plan` | Existing per-sample relaxation/continuation seed preparation for $K_0$ bias sweeps | FEM | `source_visible` |
 | Existing Python `ModeTracking` dataclass | `packages/fullmag-py/src/fullmag/model/eigen.py` | `class ModeTracking` | Existing public Python tracking configuration; extension point for `track_axes`, `switching_threshold`, `antiparallel_eps`, `plaquette_holonomy_check` | shared | `source_visible` |

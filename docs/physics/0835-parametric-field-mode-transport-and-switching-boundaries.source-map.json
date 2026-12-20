@@ -56,7 +56,7 @@
       "id": "authoring-study-pipeline-node",
       "path": "crates/fullmag-authoring/src/builder.rs",
       "symbol": "StudyPipelineNode",
-      "responsibility": "Existing StudyPipelineDocument v2 node enum to be extended with Sweep(SweepLoopNode) in v3.",
+      "responsibility": "Existing StudyPipelineDocument node enum (serialized default study_pipeline.v1 / StudyDocumentV2 alias) to be extended with Sweep(SweepLoopNode) in study_pipeline.v3.",
       "evidence_status": "source_visible"
     },
     {
@@ -84,7 +84,7 @@
       "id": "runner-mass-overlap",
       "path": "crates/fullmag-runner/src/eigen/tracking.rs",
       "symbol": "mass_weighted_overlap_outcome",
-      "responsibility": "Existing fail-closed length-checked mass-weighted modal overlap evaluator.",
+      "responsibility": "Existing fail-closed length-checked legacy unsquared mass-weighted modal overlap evaluator (distinct from squared parametric O_mn).",
       "evidence_status": "source_visible"
     },
     {
@@ -150,12 +150,15 @@
     {"id": "delta_m_switch", "latex": "$\\Delta m_{\\mathrm{switch}}$", "meaning": "discontinuous switching-boundary threshold (default $0.35$)", "si_unit": "$1$"},
     {"id": "weight_wq", "latex": "$w_q$", "meaning": "positive discrete magnetic volume or mass weight at site $q$", "si_unit": "$\\mathrm{m^3}$"},
     {"id": "overlap_Omn", "latex": "$O_{mn}(i \\to i+1)$", "meaning": "normalized mass-weighted phase-invariant parallel-transported overlap", "si_unit": "$1$"},
-    {"id": "overlap_floor", "latex": "$O_{\\mathrm{floor}}$", "meaning": "minimum acceptable modal overlap for branch linking (default $0.55$)", "si_unit": "$1$"},
+    {"id": "overlap_floor", "latex": "$O_{\\mathrm{floor}}$", "meaning": "minimum acceptable squared modal overlap for parametric branch linking (default $0.55$)", "si_unit": "$1$"},
     {"id": "freq_window", "latex": "$\\Delta f_{\\mathrm{win}}$", "meaning": "optional maximum eigenfrequency jump window (`frequency_window_hz`)", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "mode_counts", "latex": "$M_i, M_{i+1}$", "meaning": "counts of raw eigenmodes at steps $i$ and $i+1$", "si_unit": "$1$"},
+    {"id": "max_match_size", "latex": "$r$", "meaning": "maximum-cardinality rectangular matching size $\\min(M_i, M_{i+1})$", "si_unit": "$1$"},
     {"id": "cost_Cmn", "latex": "$C_{mn}(i \\to i+1)$", "meaning": "bipartite assignment cost entry for mode pair $(m, n)$", "si_unit": "$1$"},
-    {"id": "cost_block", "latex": "$C_{\\mathrm{block}}$", "meaning": "sentinel rejection cost exceeding $1$ for disallowed mode pairs", "si_unit": "$1$"},
-    {"id": "matchings_M", "latex": "$\\mathcal{M}_{i,i+1}$", "meaning": "set of valid one-to-one partial matchings between mode sets at $i$ and $i+1$", "si_unit": "$1$"},
-    {"id": "pi_star", "latex": "$\\pi^*$", "meaning": "optimal Kuhn–Munkres bipartite mode assignment", "si_unit": "$1$"},
+    {"id": "cost_block", "latex": "$C_{\\mathrm{block}}$", "meaning": "sentinel rejection cost $r + 1 > r$ for disallowed mode pairs", "si_unit": "$1$"},
+    {"id": "matchings_M", "latex": "$\\mathcal{M}_{i,i+1}$", "meaning": "set of maximum-cardinality one-to-one matchings of size $r = \\min(M_i, M_{i+1})$", "si_unit": "$1$"},
+    {"id": "pi_full_star", "latex": "$\\pi_{\\mathrm{full}}^*$", "meaning": "optimal maximum-cardinality Kuhn–Munkres assignment prior to blocked-edge pruning", "si_unit": "$1$"},
+    {"id": "pi_star", "latex": "$\\pi^*$", "meaning": "pruned optimal bipartite mode assignment retaining only allowed pairs", "si_unit": "$1$"},
     {"id": "graph_G", "latex": "$G$", "meaning": "2D parametric grid adjacency graph $(V, E)$ excluding switching cuts", "si_unit": "$1$"},
     {"id": "edge_e", "latex": "$e$", "meaning": "undirected adjacency edge $(u, v)$ in the 2D parametric graph $G$", "si_unit": "$1$"},
     {"id": "edge_score_s", "latex": "$s(e)$", "meaning": "edge minimum-overlap confidence score for edge $e$", "si_unit": "$1$"},
@@ -203,7 +206,7 @@
     },
     {
       "id": "eq-hungarian-branch-assignment",
-      "symbols": ["step_i", "mode_m", "mode_n", "overlap_Omn", "overlap_floor", "freq_window", "freq_m", "freq_n", "cost_Cmn", "cost_block", "matchings_M", "pi_star"],
+      "symbols": ["step_i", "mode_m", "mode_n", "overlap_Omn", "overlap_floor", "freq_window", "freq_m", "freq_n", "mode_counts", "max_match_size", "cost_Cmn", "cost_block", "matchings_M", "pi_full_star", "pi_star"],
       "sources": ["planned-parametric-tracking", "runner-track-branches", "ir-mode-tracking", "py-mode-tracking"]
     },
     {
@@ -270,6 +273,16 @@
         "problem_ir": "study_pipeline.nodes[].field_retention"
       },
       {
+        "python": "fm.linspace",
+        "type": "Callable[[float, float, int], tuple[float, ...]]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "finite `start`, `stop` and integer `count >= 1`",
+        "meaning": "evenly spaced axis sample generator (planned M1 helper lowered into `SweepAxis.generator`)",
+        "backend_support": "FDM/FEM CPU/GPU (planned)",
+        "problem_ir": "study_pipeline.nodes[].axes[].generator"
+      },
+      {
         "python": "fm.SweepAxis.name",
         "type": "str",
         "default": "required",
@@ -284,8 +297,8 @@
         "type": "Sequence[float]",
         "default": "required",
         "si_unit": "$\\mathrm{A\\,m^{-1}}$",
-        "validation": "non-empty finite numeric sequence (converted to SI using `unit`)",
-        "meaning": "parametric axis sample coordinates",
+        "validation": "non-empty finite numeric sequence converted to canonical SI using `unit` ($\\mathrm{A\\,m^{-1}}$ default for field axes; general axes follow their `unit` SI conversion)",
+        "meaning": "parametric axis sample coordinates normalized to the canonical SI unit of `unit`",
         "backend_support": "FDM/FEM CPU/GPU (planned)",
         "problem_ir": "study_pipeline.nodes[].axes[].values_si"
       },
@@ -362,10 +375,10 @@
       {
         "python": "fm.ModeTracking.overlap_floor",
         "type": "float",
-        "default": "0.55",
+        "default": "`0.55` (parametric) / `0.50` (legacy `k`-only)",
         "si_unit": "$1$",
         "validation": "finite float in `[0.0, 1.0]`",
-        "meaning": "minimum transported overlap $O_{\\mathrm{floor}}$ to continue a branch",
+        "meaning": "minimum squared transported overlap $O_{\\mathrm{floor}}$ for parametric tracking (legacy standalone `k`-only retains unsquared `0.50` default)",
         "backend_support": "FDM/FEM CPU/GPU (planned)",
         "problem_ir": "study.stages[].mode_tracking.overlap_floor"
       },
