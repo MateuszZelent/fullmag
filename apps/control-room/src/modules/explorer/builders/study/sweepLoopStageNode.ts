@@ -25,9 +25,9 @@ function enabledNestedSweeps(
 ): StudyPipelineSweepNodeSnapshot[] {
   const out: StudyPipelineSweepNodeSnapshot[] = [];
   for (const child of nodes) {
-    if (child.nodeKind === "sweep" && child.sweep.enabled) {
+    if (child.nodeKind === "sweep" && child.sweep.nodeEnabled !== false) {
       out.push(child.sweep);
-    } else if (child.nodeKind === "group" && child.enabled) {
+    } else if (child.nodeKind === "group" && child.nodeEnabled !== false) {
       out.push(...enabledNestedSweeps(child.children));
     }
   }

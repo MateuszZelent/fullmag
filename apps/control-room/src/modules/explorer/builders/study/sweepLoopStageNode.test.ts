@@ -2,11 +2,23 @@ import { describe, expect, it } from "vitest";
 
 import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
 import {
+  classifySweepTargetPath,
+  displayUnitToSiFactor,
+  expandSweepCases,
+  MU0_T_PER_APM,
+  validateSweepAxes,
+} from "@/shared/domain/study/sweepLoopModel";
+import {
   buildStudyPipelineStageMergePatch,
   buildStudyPipelineSweepMergePatch,
 } from "@/modules/inspector/panels/StudyStageAuthoringModel";
+import {
+  draftFromSweepSnapshot,
+  draftToSweepPatchInput,
+} from "@/modules/inspector/inspectors/study/stages/SweepLoopStageSpec";
 import { createPipelineStudyStageDrafts } from "@/modules/inspector/panels/studyPipelineStageDrafts";
 
+import { flattenVisibleExplorerRows } from "../../ExplorerTreeView";
 import { selectionRefFromNode } from "../../explorerSelection";
 import type { ExplorerNode } from "../../explorerTypes";
 import { modelTreeSnapshotFromScene } from "../sceneModelTreeAdapter";
@@ -543,5 +555,252 @@ describe("study_pipeline.v3 sweep loop Explorer tree and merge patches", () => {
     expect(
       (updatedPipeline.nodes[0] as { state_policy: { kind: string } }).state_policy.kind,
     ).toBe("continuation");
+  });
+
+  it("retains nested product case count when the outer sweep is disabled and aligns loopRailGuideIndices vertically", () => {
+    const thetaVals = makeLinspaceValues(0, Math.PI / 2, 5);
+    const fieldVals = makeLinspaceValues(apm(10), apm(300), 11);
+    const scene = {
+      study: {
+        study_pipeline: {
+          version: "study_pipeline.v3",
+          nodes: [
+            {
+              node_kind: "sweep",
+              id: "outer_disabled",
+              label: "Outer Disabled Loop",
+              enabled: false,
+              axes: [
+                {
+                  name: "theta",
+                  target_path: "interactions.zeeman.theta_rad",
+                  generator: { kind: "linspace", start_si: 0, stop_si: Math.PI / 2, count: 5 },
+                  si_unit: "rad",
+                  display_unit: "deg",
+                  values_si: thetaVals,
+                },
+              ],
+              combinator: "product",
+              state_policy: { kind: "independent", seed: { kind: "authored_initial_state" } },
+              field_retention: { policy: "all", store_equilibrium_m: true },
+              children: [
+                {
+                  node_kind: "sweep",
+                  id: "inner_enabled",
+                  label: "Inner Loop",
+                  enabled: true,
+                  axes: [
+                    {
+                      name: "B_x",
+                      target_path: "interactions.zeeman.field_a_per_m[0]",
+                      generator: { kind: "linspace", start_si: apm(10), stop_si: apm(300), count: 11 },
+                      si_unit: "A/m",
+                      display_unit: "mT",
+                      values_si: fieldVals,
+                    },
+                  ],
+                  combinator: "product",
+                  state_policy: { kind: "continuation", carry_ports: [] },
+                  field_retention: { policy: "all", store_equilibrium_m: true },
+                  children: [
+                    {
+                      node_kind: "primitive",
+                      id: "inner_relax",
+                      label: "Relax",
+                      enabled: true,
+                      stage_kind: "relax",
+                      payload: { max_steps: 100 },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    const snapshot = modelTreeSnapshotFromScene(scene);
+    const studyRoot = buildStudyNodes(snapshot.study);
+    const stagesNode = studyRoot.children!.find((c) => c.kind === "study.stages")!;
+    const outerLoop = stagesNode.children![0]!;
+    expect(outerLoop.sweepCaseCount).toBe(55);
+    expect(outerLoop.badge).toBe("Parallel · 55 · disabled");
+
+    const innerLoop = outerLoop.children![0]!;
+    const innerRelax = innerLoop.children![0]!;
+    const rows = flattenVisibleExplorerRows(
+      [stagesNode],
+      new Set([stagesNode.id, outerLoop.id, innerLoop.id]),
+    );
+    const rowById = new Map(rows.map((r) => [r.node.id, r]));
+    // Outer loop sits at depth 1 -> rail column stays at [1]
+    expect(rowById.get(outerLoop.id)?.loopRailGuideIndices).toEqual([1]);
+    // Inner loop sits at depth 2 -> rails stay fixed at [1, 2]
+    expect(rowById.get(innerLoop.id)?.loopRailGuideIndices).toEqual([1, 2]);
+    // Inner child sits at depth 3 -> inherits exact fixed columns [1, 2] without shifting right
+    expect(rowById.get(innerRelax.id)?.loopRailGuideIndices).toEqual([1, 2]);
+  });
+
+  it("matches Rust/Python parity for zip case_id, ASCII display units (Oe/kOe/uT/MA/m/um/rad/um), fail-closed target_path, and strict seed parsing", () => {
+    const zipRows = expandSweepCases(
+      [
+        {
+          name: "B_x",
+          target_path: "interactions.zeeman.field_a_per_m[0]",
+          generator: { kind: "linspace", start_si: 0, stop_si: 200, count: 3 },
+          si_unit: "A/m",
+          display_unit: "mT",
+          values_si: [0, 100, 200],
+        },
+        {
+          name: "B_y",
+          target_path: "interactions.zeeman.field_a_per_m[1]",
+          generator: { kind: "linspace", start_si: 10, stop_si: 30, count: 3 },
+          si_unit: "A/m",
+          display_unit: "mT",
+          values_si: [10, 20, 30],
+        },
+      ],
+      "zip",
+      { kind: "independent", seed: { kind: "authored_initial_state" } },
+      { policy: "all", store_equilibrium_m: true },
+    );
+    expect(zipRows.map((r) => [r.caseId, r.tupleIndices])).toEqual([
+      ["case_0000", [0]],
+      ["case_0001", [1]],
+      ["case_0002", [2]],
+    ]);
+
+    // Unit conversion parity with packages/fullmag-py/src/fullmag/model/sweep.py
+    expect(displayUnitToSiFactor("A/m", "Oe")).toBeCloseTo(1e3 / (4 * Math.PI), 10);
+    expect(displayUnitToSiFactor("A/m", "kOe")).toBeCloseTo(1e6 / (4 * Math.PI), 10);
+    expect(displayUnitToSiFactor("A/m", "uT")).toBeCloseTo(1e-6 / MU0_T_PER_APM, 10);
+    expect(displayUnitToSiFactor("A/m", "MA/m")).toBe(1e6);
+    expect(displayUnitToSiFactor("m", "um")).toBe(1e-6);
+    expect(displayUnitToSiFactor("rad/m", "rad/um")).toBe(1e6);
+
+    // Fail-closed unrecognized target_path
+    expect(classifySweepTargetPath("unrecognized.custom.field")).toBe("unknown");
+    const validation = validateSweepAxes(
+      [
+        {
+          name: "bad_axis",
+          target_path: "unrecognized.custom.field",
+          generator: { kind: "linspace", start_si: 0, stop_si: 1, count: 3 },
+          si_unit: "1",
+          values_si: [0, 0.5, 1],
+        },
+      ],
+      "product",
+    );
+    expect(validation.valid).toBe(false);
+    expect(validation.errors.some((e) => e.includes("unrecognized sweep target_path"))).toBe(true);
+
+    // Fail-closed malformed pinned_artifact seed in readStudyStageSource
+    const badSeed = readStudyStageSource({
+      study_pipeline: {
+        version: "study_pipeline.v3",
+        nodes: [
+          {
+            node_kind: "sweep",
+            id: "bad_seed_sweep",
+            label: "Bad Seed",
+            axes: [],
+            combinator: "product",
+            state_policy: {
+              kind: "independent",
+              seed: { kind: "pinned_artifact", artifact_id: "a1", content_sha256: "short" },
+            },
+            field_retention: { policy: "all", store_equilibrium_m: true },
+            children: [],
+          },
+        ],
+      },
+    });
+    expect(badSeed.kind).toBe("invalid");
+  });
+
+  it("clears stale invalidation_scope on axis edits and losslessly preserves stage_kind_routes, soft_mode_frequency_hz, and optional block absence", () => {
+    const origNode = {
+      node_kind: "sweep",
+      id: "sweep_preserve",
+      label: "Preserve Test",
+      enabled: true,
+      axes: [
+        {
+          name: "B_x",
+          target_path: "interactions.zeeman.field_a_per_m[0]",
+          generator: { kind: "linspace", start_si: 0, stop_si: 1000, count: 3 },
+          si_unit: "A/m",
+          display_unit: "mT",
+          values_si: [0, 500, 1000],
+        },
+      ],
+      combinator: "product" as const,
+      state_policy: { kind: "independent" as const, seed: { kind: "authored_initial_state" as const } },
+      invalidation_scope: "equilibrium_fixed_mesh" as const,
+      field_retention: { policy: "all" as const, store_equilibrium_m: true },
+      adaptive_bisection: {
+        enabled: true,
+        max_depth: 4,
+        max_additional_cases: 24,
+        min_step_si: 100,
+        overlap_trigger_threshold: 0.8,
+        equilibrium_jump_trigger: 0.2,
+        soft_mode_frequency_hz: 1.5e9,
+        holonomy_trigger: true,
+      },
+      compute_routing: {
+        default: "pcss_per_compute",
+        stage_kind_routes: { mesh: "local", eigenmodes: "pcss_gpu" },
+        max_workers: 16,
+      },
+      children: [],
+    };
+    const scene = {
+      study: { study_pipeline: { version: "study_pipeline.v3", nodes: [origNode] } },
+    };
+
+    const draft = draftFromSweepSnapshot(origNode);
+    const editedDraft = {
+      ...draft,
+      axes: [
+        {
+          ...draft.axes[0]!,
+          target_path: "geometry.box.size_x",
+        },
+      ],
+      invalidationScopeOverride: null,
+    };
+    const patchInput = draftToSweepPatchInput(editedDraft);
+    const tx = buildStudyPipelineSweepMergePatch(patchInput, 9, scene);
+    const patchedNode = (
+      tx.merge_patch as { study: { study_pipeline: { nodes: Array<Record<string, unknown>> } } }
+    ).study.study_pipeline.nodes[0]!;
+
+    expect("invalidation_scope" in patchedNode).toBe(false);
+    expect(patchedNode.compute_routing).toEqual({
+      default: "pcss_per_compute",
+      stage_kind_routes: { mesh: "local", eigenmodes: "pcss_gpu" },
+      max_workers: 16,
+    });
+    expect(
+      (patchedNode.adaptive_bisection as { soft_mode_frequency_hz?: number }).soft_mode_frequency_hz,
+    ).toBe(1.5e9);
+
+    // Optional blocks omitted in original snapshot stay omitted when untouched
+    const minimalDraft = draftFromSweepSnapshot({
+      id: "sweep_min",
+      label: "Minimal",
+      enabled: true,
+      axes: origNode.axes,
+      combinator: "product",
+      state_policy: origNode.state_policy,
+      field_retention: origNode.field_retention,
+    });
+    const minimalPatch = draftToSweepPatchInput(minimalDraft);
+    expect(minimalPatch.adaptive_bisection).toBeUndefined();
+    expect(minimalPatch.compute_routing).toBeUndefined();
   });
 });

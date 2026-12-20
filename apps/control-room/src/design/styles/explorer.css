@@ -245,10 +245,6 @@
   opacity: 0.92;
 }
 
-.fm-explorer-tree-row--sweep-loop .fm-explorer-tree-row__icon {
-  color: var(--fm-hue-study);
-}
-
 .fm-explorer-tree-row--sweep-loop .fm-explorer-tree-row__badge {
   border-color: color-mix(in srgb, var(--fm-hue-study) 48%, var(--fm-border-subtle));
   background: color-mix(in srgb, var(--fm-hue-study) 12%, transparent);
@@ -317,6 +313,11 @@
 
 .fm-explorer-tree-row__icon[data-icon="database"] {
   color: var(--fm-explorer-icon-data);
+}
+
+/* Override semantic layers icon color with Study domain hue on sweep loop rows. */
+.fm-explorer-tree-row--sweep-loop .fm-explorer-tree-row__icon[data-icon] {
+  color: var(--fm-hue-study);
 }
 
 /* Dim icons on muted/disabled rows, but keep color on selected */

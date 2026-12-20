@@ -407,21 +407,30 @@ button.fm-study-stage-card:focus-visible {
   grid-column: 1 / -1;
 }
 
-.fm-sweep-native-select {
-  min-height: var(--fm-control-height-compact);
-  padding: 0 var(--fm-space-2);
-  border: 1px solid var(--fm-border-control);
-  border-radius: var(--fm-radius-field);
-  background: var(--fm-field-bg);
-  color: var(--fm-text-primary);
-  font-family: var(--fm-font-ui);
+.fm-sweep-runtime-sizing {
+  display: grid;
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-md);
+  background: var(--fm-bg-panel-raised);
+}
+
+.fm-sweep-runtime-sizing__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  color: var(--fm-text-secondary);
   font-size: var(--fm-font-size-xs);
 }
 
-.fm-sweep-native-select:focus-visible {
-  border-color: var(--fm-accent);
-  box-shadow: var(--fm-focus-ring);
-  outline: none;
+.fm-sweep-runtime-sizing__hint {
+  margin: 0;
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-2xs);
+  line-height: 1.4;
 }
 
 .fm-sweep-table-shell {
@@ -470,13 +479,6 @@ button.fm-study-stage-card:focus-visible {
 }
 
 .fm-sweep-table {
-  --fm-col-label-2: "Axis 1";
-  --fm-col-label-3: "Axis 2";
-  --fm-col-label-4: "Axis 3";
-  --fm-col-label-5: "Axis 4";
-  --fm-col-label-6: "State";
-  --fm-col-label-7: "3D Field";
-  --fm-col-label-8: "Actions";
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -516,6 +518,13 @@ button.fm-study-stage-card:focus-visible {
   font-weight: var(--fm-font-weight-semibold);
 }
 
+.fm-sweep-table thead th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 2;
+  background: var(--fm-bg-panel-raised);
+}
+
 .fm-sweep-table tbody th {
   position: sticky;
   inset-inline-start: 0;
@@ -525,7 +534,11 @@ button.fm-study-stage-card:focus-visible {
   font-weight: var(--fm-font-weight-semibold);
 }
 
-.fm-sweep-table tbody tr {
+.fm-sweep-table tbody td {
+  --fm-cell-label: "";
+}
+
+.fm-sweep-table:not([data-large-sweep="true"]) tbody tr {
   view-transition-name: match-element;
 }
 
@@ -556,7 +569,7 @@ button.fm-study-stage-card:focus-visible {
     border: 1px solid var(--fm-border-subtle);
     border-radius: var(--fm-radius-md);
     background: var(--fm-bg-panel-raised);
-    overflow: hidden;
+    overflow: clip;
   }
 
   .fm-sweep-table tbody th {
@@ -576,37 +589,10 @@ button.fm-study-stage-card:focus-visible {
   }
 
   .fm-sweep-table tbody td::before {
+    content: var(--fm-cell-label) ": ";
     color: var(--fm-text-secondary);
     font-family: var(--fm-font-ui);
     font-weight: var(--fm-font-weight-medium);
-  }
-
-  .fm-sweep-table tbody td:nth-child(2)::before {
-    content: var(--fm-col-label-2) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(3)::before {
-    content: var(--fm-col-label-3) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(4)::before {
-    content: var(--fm-col-label-4) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(5)::before {
-    content: var(--fm-col-label-5) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(6)::before {
-    content: var(--fm-col-label-6) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(7)::before {
-    content: var(--fm-col-label-7) ": ";
-  }
-
-  .fm-sweep-table tbody td:nth-child(8)::before {
-    content: var(--fm-col-label-8) ": ";
   }
 }
 

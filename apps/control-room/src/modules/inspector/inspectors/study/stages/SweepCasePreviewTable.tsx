@@ -1,6 +1,6 @@
 "use client";
 
-import { Eye } from "lucide-react";
+import { ChevronLeft, ChevronRight, Eye } from "lucide-react";
 import { useId, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import type {
@@ -12,13 +12,15 @@ import type {
 } from "@/shared/domain/study/sweepLoopModel";
 import {
   expandSweepCases,
+  formatDisplayUnitUiLabel,
   formatSweepAxisDisplayValue,
+  normalizeWireDisplayUnit,
 } from "@/shared/domain/study/sweepLoopModel";
 import { Button } from "@/shared/ui/Button";
 import { runScopedViewTransition } from "@/shared/utils/scopedViewTransition";
 
-const LARGE_SWEEP_THRESHOLD = 64;
-const PREVIEW_WINDOW_SIZE = 50;
+export const LARGE_SWEEP_THRESHOLD = 64;
+export const SWEEP_TABLE_PAGE_SIZE = 50;
 
 export interface SweepCasePreviewTableProps {
   axes: readonly StudyPipelineSweepAxisSnapshot[];
@@ -33,6 +35,10 @@ function cssStringLiteral(label: string): string {
   return JSON.stringify(label);
 }
 
+function cellLabelStyle(label: string): CSSProperties {
+  return { "--fm-cell-label": cssStringLiteral(label) } as CSSProperties;
+}
+
 export function SweepCasePreviewTable({
   axes,
   combinator,
@@ -44,7 +50,7 @@ export function SweepCasePreviewTable({
   const captionId = useId();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [filterMode, setFilterMode] = useState<"all" | "retained_3d">("all");
-  const [showAll, setShowAll] = useState(false);
+  const [pageIndex, setPageIndex] = useState(0);
 
   const allRows = useMemo(
     () => expandSweepCases(axes, combinator, statePolicy, fieldRetention),
@@ -64,53 +70,55 @@ export function SweepCasePreviewTable({
     [allRows, filterMode],
   );
 
-  const isTruncated =
-    !showAll && filteredRows.length > LARGE_SWEEP_THRESHOLD;
-  const visibleRows = isTruncated
-    ? filteredRows.slice(0, PREVIEW_WINDOW_SIZE)
-    : filteredRows;
+  const pageCount = Math.max(
+    1,
+    Math.ceil(filteredRows.length / SWEEP_TABLE_PAGE_SIZE),
+  );
+  const safePageIndex = Math.min(pageIndex, pageCount - 1);
+  const pageStart = safePageIndex * SWEEP_TABLE_PAGE_SIZE;
+  const pageEnd = Math.min(filteredRows.length, pageStart + SWEEP_TABLE_PAGE_SIZE);
+  const visibleRows = filteredRows.slice(pageStart, pageEnd);
+  const isLargeSweep = allRows.length > LARGE_SWEEP_THRESHOLD;
 
-  const columnHeaders = useMemo(() => {
-    const axisHeaders = axes.map((axis) => {
-      const unitLabel = (axis.display_unit ?? axis.si_unit).trim() || axis.si_unit;
-      return {
-        key: axis.name,
-        label: `${axis.name} (${unitLabel})`,
-        siTooltip: `SI unit: ${axis.si_unit} · target: ${axis.target_path}`,
-      };
-    });
-    return {
-      axisHeaders,
-      trailingLabels: ["State", "3D Field", "Actions"] as const,
-    };
-  }, [axes]);
-
-  const tableLabelVars = useMemo(() => {
-    const vars: Record<string, string> = {};
-    let colIdx = 2;
-    for (const axisHeader of columnHeaders.axisHeaders) {
-      vars[`--fm-col-label-${colIdx}`] = cssStringLiteral(axisHeader.label);
-      colIdx += 1;
-    }
-    for (const label of columnHeaders.trailingLabels) {
-      vars[`--fm-col-label-${colIdx}`] = cssStringLiteral(label);
-      colIdx += 1;
-    }
-    return vars as CSSProperties;
-  }, [columnHeaders]);
+  const axisHeaders = useMemo(
+    () =>
+      axes.map((axis) => {
+        const wireUnit =
+          normalizeWireDisplayUnit(axis.display_unit ?? axis.si_unit) || axis.si_unit;
+        const unitLabel = formatDisplayUnitUiLabel(wireUnit);
+        return {
+          key: axis.name,
+          label: `${axis.name} (${unitLabel})`,
+          siTooltip: `SI unit: ${axis.si_unit} · target: ${axis.target_path}`,
+        };
+      }),
+    [axes],
+  );
 
   const handleFilterChange = (next: "all" | "retained_3d") => {
     if (next === filterMode) return;
-    runScopedViewTransition(wrapRef.current, () => {
+    const apply = () => {
       setFilterMode(next);
-      setShowAll(false);
-    });
+      setPageIndex(0);
+    };
+    if (isLargeSweep) {
+      apply();
+      return;
+    }
+    runScopedViewTransition(wrapRef.current, apply);
   };
 
-  const handleToggleShowAll = () => {
-    runScopedViewTransition(wrapRef.current, () => {
-      setShowAll((prev) => !prev);
-    });
+  const handlePageChange = (nextPage: number) => {
+    const clamped = Math.max(0, Math.min(pageCount - 1, nextPage));
+    if (clamped === safePageIndex) return;
+    const apply = () => {
+      setPageIndex(clamped);
+    };
+    if (isLargeSweep) {
+      apply();
+      return;
+    }
+    runScopedViewTransition(wrapRef.current, apply);
   };
 
   if (allRows.length === 0) {
@@ -162,7 +170,10 @@ export function SweepCasePreviewTable({
         role="region"
         tabIndex={0}
       >
-        <table className="fm-sweep-table" style={tableLabelVars}>
+        <table
+          className="fm-sweep-table"
+          data-large-sweep={isLargeSweep ? "true" : undefined}
+        >
           <caption className="fm-sweep-table__caption" id={captionId}>
             {sweepLabel || "Parametric sweep"} case schedule ({filteredRows.length}{" "}
             {filteredRows.length === 1 ? "case" : "cases"})
@@ -170,7 +181,7 @@ export function SweepCasePreviewTable({
           <thead>
             <tr>
               <th scope="col">Case</th>
-              {columnHeaders.axisHeaders.map((header) => (
+              {axisHeaders.map((header) => (
                 <th key={header.key} scope="col" title={header.siTooltip}>
                   {header.label}
                 </th>
@@ -186,33 +197,39 @@ export function SweepCasePreviewTable({
                 <th scope="row" title={row.caseId}>
                   #{row.caseIndex}
                 </th>
-                {axes.map((axis) => {
+                {axes.map((axis, axisIdx) => {
                   const valSi = row.axisValuesSi[axis.name] ?? 0;
                   const formatted = formatSweepAxisDisplayValue(
                     valSi,
                     axis.si_unit,
                     axis.display_unit,
                   );
+                  const headerLabel =
+                    axisHeaders[axisIdx]?.label ?? `${axis.name} (${formatted.unitLabel})`;
                   return (
                     <td
                       key={axis.name}
                       className="fm-sweep-table__num"
+                      style={cellLabelStyle(headerLabel)}
                       title={`SI: ${formatted.siText}`}
                     >
                       {formatted.displayText}
                     </td>
                   );
                 })}
-                <td>{row.stateLabel}</td>
-                <td>{row.retentionLabel}</td>
-                <td className="fm-sweep-table__actions">
+                <td style={cellLabelStyle("State")}>{row.stateLabel}</td>
+                <td style={cellLabelStyle("3D Field")}>{row.retentionLabel}</td>
+                <td
+                  className="fm-sweep-table__actions"
+                  style={cellLabelStyle("Actions")}
+                >
                   <Button
                     size="sm"
                     type="button"
                     variant="secondary"
                     onClick={() => onPreviewCaseIn3D?.(row)}
                   >
-                    <Eye data-icon="inline-start" size={12} />
+                    <Eye aria-hidden="true" data-icon="inline-start" size={12} />
                     Preview Case in 3D
                   </Button>
                 </td>
@@ -222,21 +239,34 @@ export function SweepCasePreviewTable({
         </table>
       </div>
 
-      {filteredRows.length > LARGE_SWEEP_THRESHOLD ? (
+      {filteredRows.length > SWEEP_TABLE_PAGE_SIZE ? (
         <div className="fm-sweep-table-footer">
           <span className="fm-sweep-table-footer__meta">
-            Showing {visibleRows.length} of {filteredRows.length} cases
+            Showing {pageStart + 1}–{pageEnd} of {filteredRows.length} cases (page{" "}
+            {safePageIndex + 1} / {pageCount})
           </span>
-          <Button
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleToggleShowAll}
-          >
-            {showAll
-              ? `Show first ${PREVIEW_WINDOW_SIZE}`
-              : `Show all ${filteredRows.length} cases`}
-          </Button>
+          <div className="fm-sweep-table-toolbar__filters">
+            <Button
+              disabled={safePageIndex <= 0}
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={() => handlePageChange(safePageIndex - 1)}
+            >
+              <ChevronLeft aria-hidden="true" data-icon="inline-start" size={12} />
+              Previous
+            </Button>
+            <Button
+              disabled={safePageIndex >= pageCount - 1}
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={() => handlePageChange(safePageIndex + 1)}
+            >
+              Next
+              <ChevronRight aria-hidden="true" data-icon="inline-end" size={12} />
+            </Button>
+          </div>
         </div>
       ) : null}
     </div>

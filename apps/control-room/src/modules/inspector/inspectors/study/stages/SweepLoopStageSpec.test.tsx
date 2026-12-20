@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,10 +7,68 @@ import type { Selection } from "@/kernel/selection/selectionTypes";
 import { runScopedViewTransition } from "@/shared/utils/scopedViewTransition";
 
 import {
+  buildSweepPythonSnippet,
+  draftFromSweepSnapshot,
   SweepLoopStageInspectorPanel,
   type SweepLoopStageTestSnapshot,
 } from "./SweepLoopStageSpec";
 import { SweepCasePreviewTable } from "./SweepCasePreviewTable";
+
+vi.mock("@/shared/ui/Select", async () => {
+  const React = await import("react");
+  const SelectContext = React.createContext<{
+    value?: string;
+    onValueChange?: (next: string) => void;
+  }>({});
+  return {
+    Select: ({
+      children,
+      value,
+      onValueChange,
+    }: {
+      children?: ReactNode;
+      value?: string;
+      onValueChange?: (next: string) => void;
+    }) => (
+      <SelectContext.Provider value={{ value, onValueChange }}>
+        <div>{children}</div>
+      </SelectContext.Provider>
+    ),
+    SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    SelectItem: ({
+      children,
+      value,
+      disabled,
+    }: {
+      children?: ReactNode;
+      value: string;
+      disabled?: boolean;
+    }) => {
+      const ctx = React.useContext(SelectContext);
+      return (
+        <button
+          aria-selected={ctx.value === value}
+          data-select-value={value}
+          disabled={disabled}
+          role="option"
+          type="button"
+          onClick={() => ctx.onValueChange?.(value)}
+        >
+          {children}
+        </button>
+      );
+    },
+    SelectTrigger: ({ children, ...props }: ComponentProps<"button">) => (
+      <button type="button" {...props}>
+        {children}
+      </button>
+    ),
+    SelectValue: () => {
+      const ctx = React.useContext(SelectContext);
+      return <span>{ctx.value ?? ""}</span>;
+    },
+  };
+});
 
 vi.mock("@radix-ui/react-tooltip", () => ({
   Provider: ({ children }: { children?: ReactNode }) => <>{children}</>,
@@ -199,10 +257,14 @@ function makeCoerciveSweepSnapshot(
       store_equilibrium_m: true,
     },
     compute_routing: {
-      default: "microlab_pool",
+      default: "pcss_per_compute",
       max_workers: 12,
     },
-    childStageIds: ["set_field_1", "relax_1", "eigen_1"],
+    childStages: [
+      { id: "set_field_1", kind: "set_field" },
+      { id: "relax_1", kind: "relax" },
+      { id: "eigen_1", kind: "eigenmodes" },
+    ],
     hasStatelessDownstreamStage: true,
     ...overrides,
   };
@@ -222,6 +284,14 @@ const SWEEP_SELECTION: Selection = {
     type: "study-stage",
   },
 };
+
+function setNativeInputValue(input: HTMLInputElement, value: string): void {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+    input,
+    value,
+  );
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
 
 describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () => {
   let host: HTMLDivElement;
@@ -281,11 +351,66 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     });
     expect(onRunPilot).toHaveBeenCalledTimes(1);
     expect(onRunPilot).toHaveBeenCalledWith(
-      expect.objectContaining({ sweepId: "sweep_coercive_bx", caseIndex: 0 }),
+      expect.objectContaining({
+        sweepId: "sweep_coercive_bx",
+        caseIndex: 0,
+        partition: "proxima",
+        pilotFirst: true,
+      }),
     );
   });
 
-  it("shows validation error notices for zip axis length mismatch and empty axes", () => {
+  it("blocks Apply and shows errors for invalid logspace, invalid pinned_artifact SHA-256, zip mismatch, and empty axes", () => {
+    // 1. Invalid logspace (start_si <= 0)
+    const onCommit = vi.fn(() => true);
+    act(() => {
+      root.render(
+        <SweepLoopStageInspectorPanel
+          selection={SWEEP_SELECTION}
+          testSnapshot={makeCoerciveSweepSnapshot({
+            axes: [
+              {
+                name: "B_x",
+                target_path: "interactions.zeeman.field_a_per_m[0]",
+                generator: { kind: "logspace", start_si: -10, stop_si: 1000, count: 5 },
+                si_unit: "A/m",
+                display_unit: "mT",
+                values_si: [1, 2, 3, 4, 5],
+              },
+            ],
+          })}
+          onCommitSweep={onCommit}
+        />,
+      );
+    });
+    expect(host.textContent ?? "").toContain("logspace start_si and stop_si must be strictly positive");
+    const applyBtnLog = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Apply"),
+    );
+    expect(applyBtnLog).toBeDefined();
+    expect(applyBtnLog!.disabled).toBe(true);
+
+    // 2. Invalid pinned_artifact (short SHA-256)
+    act(() => {
+      root.render(
+        <SweepLoopStageInspectorPanel
+          selection={SWEEP_SELECTION}
+          testSnapshot={makeCoerciveSweepSnapshot({
+            state_policy: {
+              kind: "independent",
+              seed: {
+                kind: "pinned_artifact",
+                artifact_id: "eq_snap_1",
+                content_sha256: "not-64-hex",
+              },
+            },
+          })}
+        />,
+      );
+    });
+    expect(host.textContent ?? "").toContain("64-character");
+
+    // 3. Zip length mismatch
     act(() => {
       root.render(
         <SweepLoopStageInspectorPanel
@@ -314,9 +439,9 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
         />,
       );
     });
-
     expect(host.textContent ?? "").toContain("Zip combinator requires equal axis lengths");
 
+    // 4. Empty axes
     act(() => {
       root.render(
         <SweepLoopStageInspectorPanel
@@ -328,46 +453,129 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     expect(host.textContent ?? "").toContain("At least one sweep axis must be declared");
   });
 
-  it("paginates large sweeps (> 64 rows) safely with a Show all toggle", () => {
-    const values = Array.from({ length: 80 }, (_, idx) => apm(10 + idx));
+  it("keeps session-local PCSS runtime options outside staged CommitBar dirty state", () => {
+    const onRunPilot = vi.fn();
     act(() => {
       root.render(
-        <SweepCasePreviewTable
-          axes={[
-            {
-              name: "B_x",
-              target_path: "interactions.zeeman.field_a_per_m[0]",
-              generator: {
-                kind: "linspace",
-                start_si: apm(10),
-                stop_si: apm(89),
-                count: 80,
-              },
-              si_unit: "A/m",
-              display_unit: "mT",
-              values_si: values,
-            },
-          ]}
-          combinator="product"
-          fieldRetention={{ policy: "all", store_equilibrium_m: true }}
-          statePolicy={{
-            kind: "independent",
-            seed: { kind: "authored_initial_state" },
-          }}
-          sweepLabel="Large Sweep"
+        <SweepLoopStageInspectorPanel
+          selection={SWEEP_SELECTION}
+          testSnapshot={makeCoerciveSweepSnapshot()}
+          onRunPilotCase={onRunPilot}
         />,
       );
     });
 
-    expect(host.querySelectorAll("tbody tr")).toHaveLength(50);
-    const showAllBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
-      b.textContent?.includes("Show all 80 cases"),
+    const pcssTab = host.querySelector<HTMLButtonElement>('[role="tab"][data-tab-value="pcss"]')!;
+    act(() => pcssTab.click());
+
+    const partitionInput = host.querySelector<HTMLInputElement>('input[aria-label="Slurm partition"]')!;
+    expect(partitionInput).not.toBeNull();
+    act(() => setNativeInputValue(partitionInput, "gpu-a100"));
+
+    // CommitBar must remain clean (staged actions hidden) after session-local partition edit
+    const stagedActions = host.querySelector('[data-slot="commit-bar-staged-actions"]');
+    expect(stagedActions?.getAttribute("data-visible")).toBe("false");
+
+    const pilotBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Run Pilot Case (#0)"),
+    )!;
+    act(() => pilotBtn.click());
+    expect(onRunPilot).toHaveBeenCalledWith(
+      expect.objectContaining({ partition: "gpu-a100" }),
     );
-    expect(showAllBtn).toBeDefined();
+  });
+
+  it("preserves intermediate negative typing '-' and generates unique axis names in SweepAxesEditor, and locks dirty Apply on unrecognized target_path", () => {
     act(() => {
-      showAllBtn!.click();
+      root.render(
+        <SweepLoopStageInspectorPanel
+          selection={SWEEP_SELECTION}
+          testSnapshot={makeCoerciveSweepSnapshot()}
+        />,
+      );
     });
-    expect(host.querySelectorAll("tbody tr")).toHaveLength(80);
+
+    const axesTab = host.querySelector<HTMLButtonElement>('[role="tab"][data-tab-value="axes"]')!;
+    act(() => axesTab.click());
+
+    const startInput = host.querySelector<HTMLInputElement>('input[aria-label="Axis 1 start"]')!;
+    expect(startInput).not.toBeNull();
+    act(() => setNativeInputValue(startInput, "-"));
+    expect(startInput.value).toBe("-");
+    act(() => setNativeInputValue(startInput, "-250"));
+    expect(startInput.value).toBe("-250");
+
+    // Add two axes and ensure no duplicate names
+    const addBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Add sweep axis"),
+    )!;
+    act(() => addBtn.click());
+    act(() => addBtn.click());
+
+    const idInputs = Array.from(
+      host.querySelectorAll<HTMLInputElement>('input[aria-label$=" ID"]'),
+    );
+    const names = idInputs.map((i) => i.value);
+    expect(names).toHaveLength(3);
+    expect(new Set(names).size).toBe(3);
+
+    // Entering an unrecognized target_path on a dirty draft MUST lock Apply via commitBar.lockReason
+    const targetPathInput = host.querySelector<HTMLInputElement>(
+      'input[aria-label="Axis 1 target path"]',
+    )!;
+    act(() => setNativeInputValue(targetPathInput, "unrecognized.custom.path"));
+    expect(host.textContent ?? "").toContain("unrecognized sweep target_path");
+    const stagedActions = host.querySelector('[data-slot="commit-bar-staged-actions"]');
+    expect(stagedActions?.getAttribute("data-visible")).toBe("true");
+    const applyBtn = Array.from(
+      stagedActions?.querySelectorAll<HTMLButtonElement>("button") ?? [],
+    ).find((b) => b.textContent?.includes("Apply"));
+    expect(applyBtn).toBeDefined();
+    expect(applyBtn!.disabled).toBe(true);
+  });
+
+  it("generates canonical Task 3 Python DSL snippets and skips set_field for default sequentialPrefixStageId", () => {
+    const draft = draftFromSweepSnapshot(
+      makeCoerciveSweepSnapshot({
+        state_policy: { kind: "independent", seed: { kind: "authored_initial_state" } },
+        childStages: [
+          { id: "set_field_1", kind: "set_field" },
+          { id: "relax_eq", kind: "relax" },
+          { id: "eigen_1", kind: "eigenmodes" },
+        ],
+      }),
+    );
+    expect(draft.sequentialPrefixStageId).toBe("relax_eq");
+
+    const pipedSnippet = buildSweepPythonSnippet(
+      draftFromSweepSnapshot(makeCoerciveSweepSnapshot()),
+    );
+    expect(pipedSnippet).toContain('fm.SweepAxis("B_x", fm.linspace(300.0, -300.0, 5), unit="mT"');
+    expect(pipedSnippet).not.toContain('fm.linspace(300.0, -300.0, 5, unit=');
+    expect(pipedSnippet).toContain('fm.SweepStatePolicy.pipelined_continuation(sequential_prefix_until_stage_id="relax_1")');
+    expect(pipedSnippet).toContain("fm.FieldRetention.top_modes(6, store_equilibrium_m=True)");
+    expect(pipedSnippet).toContain('fm.SweepComputeRouting(default="pcss_per_compute", max_workers=12)');
+    expect(pipedSnippet).toContain("study.b_ext(sw.B_x, 0.0, 0.0)");
+    expect(pipedSnippet).toContain("study.stages.add_relax(");
+
+    const explicitSnippet = buildSweepPythonSnippet(
+      draftFromSweepSnapshot(
+        makeCoerciveSweepSnapshot({
+          axes: [
+            {
+              name: "B_x",
+              target_path: "interactions.zeeman.field_a_per_m[0]",
+              generator: { kind: "explicit_list", values_si: [apm(100), apm(-100)] },
+              si_unit: "A/m",
+              display_unit: "mT",
+              values_si: [apm(100), apm(-100)],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(explicitSnippet).not.toContain("fm.explicit(");
+    expect(explicitSnippet).toContain('fm.SweepAxis("B_x", [100.0, -100.0], unit="mT"');
   });
 
   it("shows a physics warning when a coercive descending scan uses independent state policy", () => {
@@ -402,7 +610,7 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
               carry_ports: [],
             },
             compute_routing: {
-              default: "microlab_pool",
+              default: "pcss_per_compute",
               max_workers: 16,
             },
           })}
@@ -414,7 +622,7 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     expect(text).toContain("effective_max_workers = 1");
   });
 
-  it("renders SweepCasePreviewTable with responsive-table semantics, descending order preserved, and Preview Case in 3D callback", () => {
+  it("renders SweepCasePreviewTable with responsive-table semantics, descending order preserved, dynamic --fm-cell-label for 5+ axes, and Preview Case in 3D callback", () => {
     const onPreviewCase = vi.fn();
     const snapshot = makeCoerciveSweepSnapshot();
 
@@ -461,14 +669,17 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     expect(rowHeaders[4]?.textContent?.trim()).toBe("#4");
 
     // Descending scan order MUST be preserved (+300 mT first, -300 mT last)
-    const firstRowAxisCell = bodyRows[0]!.querySelectorAll("td")[0]?.textContent ?? "";
-    const lastRowAxisCell = bodyRows[4]!.querySelectorAll("td")[0]?.textContent ?? "";
-    expect(firstRowAxisCell).toContain("300");
-    expect(firstRowAxisCell).not.toContain("-300");
-    expect(lastRowAxisCell).toContain("-300");
+    const firstRowCells = Array.from(bodyRows[0]!.querySelectorAll<HTMLTableCellElement>("td"));
+    const lastRowCells = Array.from(bodyRows[4]!.querySelectorAll<HTMLTableCellElement>("td"));
+    expect(firstRowCells[0]?.textContent ?? "").toContain("300");
+    expect(firstRowCells[0]?.textContent ?? "").not.toContain("-300");
+    expect(lastRowCells[0]?.textContent ?? "").toContain("-300");
 
-    // CSS custom property labels injected on <table> for narrow @container stacked cards
-    expect(table!.style.getPropertyValue("--fm-col-label-2")).toContain("B_x");
+    // Dynamic per-cell --fm-cell-label injected directly on <td>
+    expect(firstRowCells[0]?.style.getPropertyValue("--fm-cell-label")).toContain("B_x");
+    expect(firstRowCells[1]?.style.getPropertyValue("--fm-cell-label")).toContain("State");
+    expect(firstRowCells[2]?.style.getPropertyValue("--fm-cell-label")).toContain("3D Field");
+    expect(firstRowCells[3]?.style.getPropertyValue("--fm-cell-label")).toContain("Actions");
 
     // Preview Case in 3D button triggers callback with the clicked row
     const previewBtn = Array.from(bodyRows[0]!.querySelectorAll("button")).find((b) =>
@@ -485,6 +696,85 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
         caseId: "case_0000",
       }),
     );
+
+    // 5+ axes all receive dynamic --fm-cell-label on every <td>
+    const fiveAxes = ["B_x", "B_y", "B_z", "theta", "phi"].map((name, idx) => ({
+      name,
+      target_path: `interactions.zeeman.field_a_per_m[${idx % 3}]`,
+      generator: { kind: "linspace" as const, start_si: 0, stop_si: 100, count: 2 },
+      si_unit: "A/m",
+      display_unit: "mT",
+      values_si: [0, 100],
+    }));
+    act(() => {
+      root.render(
+        <SweepCasePreviewTable
+          axes={fiveAxes}
+          combinator="zip"
+          fieldRetention={{ policy: "all", store_equilibrium_m: true }}
+          statePolicy={{ kind: "independent", seed: { kind: "authored_initial_state" } }}
+          sweepLabel="Five Axis Zip"
+        />,
+      );
+    });
+    const fiveAxisRowTds = Array.from(
+      host.querySelectorAll<HTMLTableCellElement>("tbody tr:first-child td"),
+    );
+    expect(fiveAxisRowTds).toHaveLength(8); // 5 axes + State + 3D Field + Actions
+    expect(fiveAxisRowTds[4]?.style.getPropertyValue("--fm-cell-label")).toContain("phi");
+    expect(fiveAxisRowTds[7]?.style.getPropertyValue("--fm-cell-label")).toContain("Actions");
+  });
+
+  it("paginates a 200-case sweep safely without unbounded DOM rows and disables match-element via data-large-sweep", () => {
+    const values = Array.from({ length: 200 }, (_, idx) => apm(10 + idx));
+    act(() => {
+      root.render(
+        <SweepCasePreviewTable
+          axes={[
+            {
+              name: "B_x",
+              target_path: "interactions.zeeman.field_a_per_m[0]",
+              generator: {
+                kind: "linspace",
+                start_si: apm(10),
+                stop_si: apm(209),
+                count: 200,
+              },
+              si_unit: "A/m",
+              display_unit: "mT",
+              values_si: values,
+            },
+          ]}
+          combinator="product"
+          fieldRetention={{ policy: "all", store_equilibrium_m: true }}
+          statePolicy={{
+            kind: "independent",
+            seed: { kind: "authored_initial_state" },
+          }}
+          sweepLabel="Large 200-Case Sweep"
+        />,
+      );
+    });
+
+    const table = host.querySelector("table")!;
+    expect(table.getAttribute("data-large-sweep")).toBe("true");
+    expect(host.querySelectorAll("tbody tr")).toHaveLength(50);
+    expect(host.textContent ?? "").toContain("Showing 1–50 of 200 cases");
+
+    const nextBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Next",
+    )!;
+    expect(nextBtn).toBeDefined();
+    act(() => nextBtn.click());
+    expect(host.querySelectorAll("tbody tr")).toHaveLength(50);
+    expect(host.textContent ?? "").toContain("Showing 51–100 of 200 cases");
+    expect(host.querySelector("tbody tr:first-child th")?.textContent?.trim()).toBe("#50");
+
+    const prevBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Previous",
+    )!;
+    act(() => prevBtn.click());
+    expect(host.textContent ?? "").toContain("Showing 1–50 of 200 cases");
   });
 
   it("uses element.startViewTransition (never document.startViewTransition), catches rejected ready, and honors reduced motion", async () => {
@@ -526,7 +816,7 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     });
     const update2 = vi.fn();
     runScopedViewTransition(scopeEl, update2);
-    expect(elStart).toHaveBeenCalledTimes(1); // NOT called again
+    expect(elStart).toHaveBeenCalledTimes(1);
     expect(update2).toHaveBeenCalledTimes(1);
 
     // 3. Unsupported Element.prototype falls back immediately without touching document.startViewTransition

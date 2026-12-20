@@ -1,15 +1,16 @@
-import type {
-  StudyPipelineAdaptiveBisectionPolicy,
-  StudyPipelineModalFieldRetentionKind,
-  StudyPipelineModalFieldRetentionPolicy,
-  StudyPipelineSweepAxisGenerator,
-  StudyPipelineSweepAxisSnapshot,
-  StudyPipelineSweepCarryPort,
-  StudyPipelineSweepCombinator,
-  StudyPipelineSweepComputeRouting,
-  StudyPipelineSweepInitialSeed,
-  StudyPipelineSweepInvalidationScope,
-  StudyPipelineSweepStatePolicy,
+import {
+  SWEEP_SHA256_HEX_RE,
+  type StudyPipelineAdaptiveBisectionPolicy,
+  type StudyPipelineModalFieldRetentionKind,
+  type StudyPipelineModalFieldRetentionPolicy,
+  type StudyPipelineSweepAxisGenerator,
+  type StudyPipelineSweepAxisSnapshot,
+  type StudyPipelineSweepCarryPort,
+  type StudyPipelineSweepCombinator,
+  type StudyPipelineSweepComputeRouting,
+  type StudyPipelineSweepInitialSeed,
+  type StudyPipelineSweepInvalidationScope,
+  type StudyPipelineSweepStatePolicy,
 } from "./sweepLoopModel";
 
 export type {
@@ -198,20 +199,33 @@ function parseSweepStatePolicy(
   const rec = record(value);
   if (!rec || typeof rec.kind !== "string") return null;
   if (rec.kind === "independent") {
+    if (rec.seed === undefined) {
+      return { kind: "independent", seed: { kind: "authored_initial_state" } };
+    }
     const seedRec = record(rec.seed);
-    let seed: StudyPipelineSweepInitialSeed = { kind: "authored_initial_state" };
-    if (
-      seedRec?.kind === "pinned_artifact" &&
-      typeof seedRec.artifact_id === "string" &&
-      typeof seedRec.content_sha256 === "string"
-    ) {
-      seed = {
-        kind: "pinned_artifact",
-        artifact_id: seedRec.artifact_id,
-        content_sha256: seedRec.content_sha256,
+    if (!seedRec || typeof seedRec.kind !== "string") return null;
+    if (seedRec.kind === "authored_initial_state") {
+      return { kind: "independent", seed: { kind: "authored_initial_state" } };
+    }
+    if (seedRec.kind === "pinned_artifact") {
+      if (
+        typeof seedRec.artifact_id !== "string" ||
+        !seedRec.artifact_id.trim() ||
+        typeof seedRec.content_sha256 !== "string" ||
+        !SWEEP_SHA256_HEX_RE.test(seedRec.content_sha256)
+      ) {
+        return null;
+      }
+      return {
+        kind: "independent",
+        seed: {
+          kind: "pinned_artifact",
+          artifact_id: seedRec.artifact_id,
+          content_sha256: seedRec.content_sha256,
+        },
       };
     }
-    return { kind: "independent", seed };
+    return null;
   }
   if (rec.kind === "continuation") {
     return {

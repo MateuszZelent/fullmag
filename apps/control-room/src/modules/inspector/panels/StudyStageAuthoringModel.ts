@@ -16,6 +16,9 @@ import {
 } from "@/kernel/authoring/object-edit/quantityInput";
 import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import {
+  normalizeWireDisplayUnit,
+} from "@/shared/domain/study/sweepLoopModel";
+import {
   readStudyStageSource,
   type StudyPipelineAdaptiveBisectionPolicy,
   type StudyPipelineModalFieldRetentionPolicy,
@@ -2797,7 +2800,9 @@ function serializeSweepAxisForPipeline(axis: StudyPipelineSweepAxisSnapshot): Js
     ...(axis.expression ? { expression: axis.expression } : {}),
     generator,
     si_unit: axis.si_unit,
-    ...(axis.display_unit ? { display_unit: axis.display_unit } : {}),
+    ...(axis.display_unit
+      ? { display_unit: normalizeWireDisplayUnit(axis.display_unit) }
+      : {}),
     values_si: [...axis.values_si],
   };
 }

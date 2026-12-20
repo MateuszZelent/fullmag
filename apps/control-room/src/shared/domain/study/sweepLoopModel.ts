@@ -4,6 +4,9 @@ export const MAX_SWEEP_AXIS_SAMPLES = 10_000;
 export const MAX_SWEEP_TOTAL_CASES = 10_000;
 export const MAX_SWEEP_WORKERS = 32;
 
+export const SWEEP_AXIS_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const SWEEP_SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
 export const CANONICAL_SWEEP_SI_UNITS = [
   "A/m",
   "rad/m",
@@ -90,6 +93,10 @@ export type StudyPipelineSweepInvalidationScope =
   | "spectral_only"
   | "equilibrium_fixed_mesh"
   | "geometry_and_mesh";
+
+export type ResolvedSweepInvalidationScope =
+  | StudyPipelineSweepInvalidationScope
+  | "unknown";
 
 export type StudyPipelineModalFieldRetentionKind =
   | "all"
@@ -314,11 +321,14 @@ export function computeSweepAxisCaseCount(
 
   const lengths: number[] = [];
   for (const axis of axes) {
-    const gen = expectedSweepAxisGeneratorLen(axis.generator);
-    if (gen.error) {
-      return { count: 0, error: `Axis '${axis.name || "unnamed"}': ${gen.error}` };
+    const expanded = expandSweepAxisGeneratorValuesSi(axis.generator);
+    if (expanded.error) {
+      return {
+        count: 0,
+        error: `Axis '${axis.name || "unnamed"}': ${expanded.error}`,
+      };
     }
-    lengths.push(gen.len);
+    lengths.push(expanded.values.length);
   }
 
   if (combinator === "zip") {
@@ -347,15 +357,108 @@ export function computeSweepAxisCaseCount(
   return { count: total, error: null };
 }
 
+export interface SweepAxesValidationResult {
+  valid: boolean;
+  totalCases: number;
+  errors: string[];
+}
+
+/**
+ * Full structural and physical-domain validation for `SweepLoopNode::axes`
+ * and `combinator`, matching `builder.rs` and `sweep_invalidation.rs`.
+ */
+export function validateSweepAxes(
+  axes: readonly StudyPipelineSweepAxisSnapshot[],
+  combinator: StudyPipelineSweepCombinator,
+): SweepAxesValidationResult {
+  const errors: string[] = [];
+  if (axes.length === 0) {
+    return {
+      valid: false,
+      totalCases: 0,
+      errors: ["At least one sweep axis must be declared."],
+    };
+  }
+
+  const seenNames = new Set<string>();
+  const lengths: number[] = [];
+
+  for (let i = 0; i < axes.length; i += 1) {
+    const axis = axes[i]!;
+    const label = axis.name.trim() || `#${i + 1}`;
+    if (!SWEEP_AXIS_NAME_RE.test(axis.name)) {
+      errors.push(
+        `Axis '${label}' name must be a valid ASCII identifier matching [A-Za-z_][A-Za-z0-9_]*.`,
+      );
+    } else if (seenNames.has(axis.name)) {
+      errors.push(`Duplicate sweep axis name '${axis.name}'.`);
+    } else {
+      seenNames.add(axis.name);
+    }
+
+    const pathResult = classifySweepTargetPathWithError(axis.target_path);
+    if (pathResult.error) {
+      errors.push(`Axis '${label}' target_path: ${pathResult.error}`);
+    }
+
+    const expanded = expandSweepAxisGeneratorValuesSi(axis.generator);
+    if (expanded.error) {
+      errors.push(`Axis '${label}': ${expanded.error}`);
+    } else {
+      lengths.push(expanded.values.length);
+    }
+  }
+
+  let totalCases = 0;
+  if (lengths.length === axes.length) {
+    const countRes = computeSweepAxisCaseCount(axes, combinator);
+    totalCases = countRes.count;
+    if (countRes.error) {
+      errors.push(countRes.error);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    totalCases,
+    errors,
+  };
+}
+
+/**
+ * Normalizes UI display unit strings to canonical ASCII wire strings accepted
+ * by Python `fullmag.model.sweep.resolve_sweep_unit`.
+ */
+export function normalizeWireDisplayUnit(unit: string | null | undefined): string {
+  const trimmed = (unit ?? "").trim();
+  if (trimmed === "µm") return "um";
+  if (trimmed === "rad/µm") return "rad/um";
+  if (trimmed === "µT") return "uT";
+  return trimmed;
+}
+
+/** Human-readable typography label for an ASCII wire display unit. */
+export function formatDisplayUnitUiLabel(unit: string): string {
+  const wire = normalizeWireDisplayUnit(unit);
+  if (wire === "um") return "µm";
+  if (wire === "rad/um") return "rad/µm";
+  if (wire === "uT") return "µT";
+  return wire;
+}
+
 export function displayUnitToSiFactor(
   siUnit: string,
   displayUnit?: string | null,
 ): number {
-  const display = (displayUnit ?? siUnit).trim();
+  const display = normalizeWireDisplayUnit(displayUnit ?? siUnit);
   if (siUnit === "A/m") {
     if (display === "mT") return 1e-3 / MU0_T_PER_APM;
     if (display === "T") return 1 / MU0_T_PER_APM;
+    if (display === "uT") return 1e-6 / MU0_T_PER_APM;
+    if (display === "Oe") return 1e3 / (4 * Math.PI);
+    if (display === "kOe") return 1e6 / (4 * Math.PI);
     if (display === "kA/m") return 1e3;
+    if (display === "MA/m") return 1e6;
     return 1;
   }
   if (siUnit === "rad") {
@@ -369,13 +472,23 @@ export function displayUnitToSiFactor(
     return 1;
   }
   if (siUnit === "rad/m") {
-    if (display === "rad/um" || display === "rad/µm") return 1e6;
+    if (display === "rad/um") return 1e6;
+    if (display === "rad/nm") return 1e9;
     return 1;
   }
   if (siUnit === "m") {
     if (display === "nm") return 1e-9;
-    if (display === "um" || display === "µm") return 1e-6;
+    if (display === "um") return 1e-6;
     if (display === "mm") return 1e-3;
+    return 1;
+  }
+  if (siUnit === "J/m^3") {
+    if (display === "kJ/m^3") return 1e3;
+    if (display === "MJ/m^3") return 1e6;
+    return 1;
+  }
+  if (siUnit === "J/m^2") {
+    if (display === "mJ/m^2") return 1e-3;
     return 1;
   }
   return 1;
@@ -398,18 +511,23 @@ export function displayToSiValue(
   return displayValue * displayUnitToSiFactor(siUnit, displayUnit);
 }
 
+/** Canonical ASCII wire `display_unit` choices compatible with `sweep.py`. */
 export function displayUnitsForSiUnit(siUnit: string): readonly string[] {
   switch (siUnit) {
     case "A/m":
-      return ["mT", "T", "kA/m", "A/m"];
+      return ["mT", "T", "uT", "Oe", "kOe", "kA/m", "MA/m", "A/m"];
     case "rad":
       return ["deg", "rad"];
     case "Hz":
       return ["GHz", "MHz", "kHz", "Hz"];
     case "rad/m":
-      return ["rad/µm", "rad/m"];
+      return ["rad/um", "rad/nm", "rad/m"];
     case "m":
-      return ["nm", "µm", "mm", "m"];
+      return ["nm", "um", "mm", "m"];
+    case "J/m^3":
+      return ["kJ/m^3", "MJ/m^3", "J/m^3"];
+    case "J/m^2":
+      return ["mJ/m^2", "J/m^2"];
     default:
       return [siUnit];
   }
@@ -428,28 +546,66 @@ export function formatSweepAxisDisplayValue(
   valueSi: number,
   siUnit: string,
   displayUnit?: string | null,
-): { displayText: string; siText: string; unitLabel: string } {
-  const unitLabel = (displayUnit ?? siUnit).trim() || siUnit;
-  const displayVal = siToDisplayValue(valueSi, siUnit, unitLabel);
+): { displayText: string; siText: string; unitLabel: string; wireUnit: string } {
+  const wireUnit = normalizeWireDisplayUnit(displayUnit ?? siUnit) || siUnit;
+  const unitLabel = formatDisplayUnitUiLabel(wireUnit);
+  const displayVal = siToDisplayValue(valueSi, siUnit, wireUnit);
   return {
     displayText: `${formatCompactNumber(displayVal)} ${unitLabel}`,
     siText: `${formatCompactNumber(valueSi)} ${siUnit}`,
     unitLabel,
+    wireUnit,
   };
 }
 
-function stripIndexSuffix(segment: string): string {
-  const idx = segment.indexOf("[");
-  return idx >= 0 ? segment.slice(0, idx) : segment;
+function stripIndexSuffixStrict(segment: string): { base: string | null; error: string | null } {
+  const bracketPos = segment.indexOf("[");
+  if (bracketPos >= 0) {
+    if (!segment.endsWith("]")) {
+      return { base: null, error: "unclosed bracket expression in target_path segment." };
+    }
+    const base = segment.slice(0, bracketPos);
+    const inner = segment.slice(bracketPos + 1, -1);
+    if (!base || !inner || inner.includes("[") || inner.includes("]")) {
+      return { base: null, error: "malformed bracket index in target_path segment." };
+    }
+    return { base, error: null };
+  }
+  if (segment.includes("]")) {
+    return { base: null, error: "unexpected ']' in target_path segment." };
+  }
+  return { base: segment, error: null };
 }
 
-function classifySingleTargetPath(
+/**
+ * Classifies a sweep axis `target_path` fail-closed identically to Rust
+ * `crates/fullmag-plan/src/sweep_invalidation.rs::classify_target_path`.
+ */
+export function classifySweepTargetPathWithError(
   targetPath: string,
-): StudyPipelineSweepInvalidationScope {
+): { scope: ResolvedSweepInvalidationScope; error: string | null } {
   const trimmed = targetPath.trim();
-  if (!trimmed) return "equilibrium_fixed_mesh";
-  const base = trimmed.split(".").map(stripIndexSuffix);
+  if (!trimmed) {
+    return { scope: "unknown", error: "target_path must not be empty." };
+  }
+  if (/\s/.test(trimmed)) {
+    return { scope: "unknown", error: "target_path must not contain whitespace." };
+  }
+  const rawSegments = trimmed.split(".");
+  if (rawSegments.some((seg) => seg.length === 0)) {
+    return { scope: "unknown", error: "target_path contains an empty path segment." };
+  }
 
+  const base: string[] = [];
+  for (const seg of rawSegments) {
+    const stripped = stripIndexSuffixStrict(seg);
+    if (stripped.error || !stripped.base) {
+      return { scope: "unknown", error: stripped.error ?? "malformed segment." };
+    }
+    base.push(stripped.base);
+  }
+
+  // 1. SpectralOnly
   const isSpectral =
     base[0] === "k_sampling" ||
     (base[0] === "eigen" &&
@@ -460,14 +616,16 @@ function classifySingleTargetPath(
     (base[0] === "frequency_hz" && base.length === 1) ||
     (base[0] === "drive" &&
       base.length >= 2 &&
-      (base[1]!.startsWith("frequency") || base[1]!.startsWith("rf_drive_amplitude"))) ||
+      (base[1]!.startsWith("frequency") ||
+        base[1]!.startsWith("rf_drive_amplitude"))) ||
     base[0] === "rf_drive_amplitude" ||
     base[0] === "small_signal_excitation" ||
     (base[0] === "frequency_response" &&
       base.length >= 2 &&
       (base[1]!.startsWith("frequency") || base[1] === "drive"));
-  if (isSpectral) return "spectral_only";
+  if (isSpectral) return { scope: "spectral_only", error: null };
 
+  // 2. GeometryAndMesh
   const isGeometryAndMesh =
     (base[0] === "geometry" && base.length >= 2) ||
     (base[0] === "mesh" && base.length >= 2) ||
@@ -478,9 +636,40 @@ function classifySingleTargetPath(
         base[2]!.startsWith("thickness") ||
         base[2]!.startsWith("transform"))) ||
     (base[0] === "regions" && base.length >= 3 && base[2]!.startsWith("bounds"));
-  if (isGeometryAndMesh) return "geometry_and_mesh";
+  if (isGeometryAndMesh) return { scope: "geometry_and_mesh", error: null };
 
-  return "equilibrium_fixed_mesh";
+  // 3. EquilibriumFixedMesh
+  const isEquilibriumFixedMesh =
+    (base[0] === "interactions" &&
+      base.length >= 3 &&
+      (base[1] === "zeeman" ||
+        base[1] === "dmi" ||
+        base[1] === "anisotropy" ||
+        base[1] === "exchange")) ||
+    (base[0] === "zeeman" && base.length >= 2) ||
+    ((base[0] === "material" || base[0] === "materials") && base.length >= 2) ||
+    (base[0] === "objects" && base.length >= 4 && base[2] === "material") ||
+    (base[0] === "dmi" && base.length >= 2) ||
+    (base[0] === "anisotropy" && base.length >= 2) ||
+    base[0]!.startsWith("current_density") ||
+    base[0]!.startsWith("temperature") ||
+    base[0]!.startsWith("b_ext") ||
+    base[0]!.startsWith("h_ext");
+  if (isEquilibriumFixedMesh) {
+    return { scope: "equilibrium_fixed_mesh", error: null };
+  }
+
+  // Fail closed for unrecognized target paths
+  return {
+    scope: "unknown",
+    error: `unrecognized sweep target_path '${targetPath}'; cannot determine invalidation scope safely.`,
+  };
+}
+
+export function classifySweepTargetPath(
+  targetPath: string,
+): ResolvedSweepInvalidationScope {
+  return classifySweepTargetPathWithError(targetPath).scope;
 }
 
 const SCOPE_SEVERITY: Record<StudyPipelineSweepInvalidationScope, number> = {
@@ -492,12 +681,13 @@ const SCOPE_SEVERITY: Record<StudyPipelineSweepInvalidationScope, number> = {
 export function inferSweepInvalidationScope(
   axes: readonly StudyPipelineSweepAxisSnapshot[],
   explicitScope?: StudyPipelineSweepInvalidationScope | null,
-): StudyPipelineSweepInvalidationScope {
+): ResolvedSweepInvalidationScope {
   if (explicitScope) return explicitScope;
-  if (axes.length === 0) return "equilibrium_fixed_mesh";
+  if (axes.length === 0) return "unknown";
   let worst: StudyPipelineSweepInvalidationScope = "spectral_only";
   for (const axis of axes) {
-    const scope = classifySingleTargetPath(axis.target_path);
+    const scope = classifySweepTargetPath(axis.target_path);
+    if (scope === "unknown") return "unknown";
     if (SCOPE_SEVERITY[scope] > SCOPE_SEVERITY[worst]) {
       worst = scope;
     }
@@ -506,7 +696,7 @@ export function inferSweepInvalidationScope(
 }
 
 export function formatInvalidationScopeLabel(
-  scope: StudyPipelineSweepInvalidationScope,
+  scope: ResolvedSweepInvalidationScope,
 ): string {
   switch (scope) {
     case "spectral_only":
@@ -515,6 +705,8 @@ export function formatInvalidationScopeLabel(
       return "Equilibrium (fixed mesh)";
     case "geometry_and_mesh":
       return "Geometry + Mesh";
+    case "unknown":
+      return "Unrecognized target";
   }
 }
 
@@ -674,7 +866,7 @@ export function computeEffectiveSweepParallelism(
       clampedReason: clampedRequested > 1 ? "pure_continuation_chain_serial" : null,
       summary:
         clampedRequested > 1
-          ? "1× serial (clamped from " + clampedRequested + " — pure continuation chain)"
+          ? `1× serial (clamped from ${clampedRequested} — pure continuation chain)`
           : "1× serial",
     };
   }
@@ -719,7 +911,7 @@ export function expandSweepCases(
   combinator: StudyPipelineSweepCombinator,
   statePolicy: StudyPipelineSweepStatePolicy,
   fieldRetention: StudyPipelineModalFieldRetentionPolicy,
-  maxCases = 10_000,
+  maxCases = MAX_SWEEP_TOTAL_CASES,
 ): SweepExpandedCaseRow[] {
   const countCheck = computeSweepAxisCaseCount(axes, combinator);
   if (countCheck.error || countCheck.count <= 0) return [];
@@ -728,16 +920,17 @@ export function expandSweepCases(
   const total = Math.min(countCheck.count, maxCases);
   const rows: SweepExpandedCaseRow[] = [];
 
-  const buildRow = (caseIndex: number, tupleIndices: number[]): SweepExpandedCaseRow => {
+  const buildRow = (
+    caseIndex: number,
+    tupleIndices: number[],
+    axisValueIndices: number[],
+  ): SweepExpandedCaseRow => {
     const axisValuesSi: Record<string, number> = {};
     for (let d = 0; d < axes.length; d += 1) {
       const axis = axes[d]!;
-      axisValuesSi[axis.name] = resolvedLists[d]?.[tupleIndices[d] ?? 0] ?? 0;
+      axisValuesSi[axis.name] = resolvedLists[d]?.[axisValueIndices[d] ?? 0] ?? 0;
     }
-    const caseId =
-      tupleIndices.length <= 1
-        ? `case_${pad4(caseIndex)}`
-        : `case_${tupleIndices.map(pad4).join("_")}`;
+    const caseId = `case_${tupleIndices.map(pad4).join("_")}`;
 
     let stateLabel = "Authored seed";
     if (statePolicy.kind === "independent") {
@@ -780,8 +973,15 @@ export function expandSweepCases(
   };
 
   if (combinator === "zip") {
+    // Parity with Rust `sweep_invalidation.rs:1017-1057`: zip emits 1-element tuple_indices [i] -> case_0000
     for (let i = 0; i < total; i += 1) {
-      rows.push(buildRow(i, axes.map(() => i)));
+      rows.push(
+        buildRow(
+          i,
+          [i],
+          axes.map(() => i),
+        ),
+      );
     }
     return rows;
   }
@@ -800,7 +1000,7 @@ export function expandSweepCases(
       rem %= stride;
       tupleIndices.push(idx);
     }
-    rows.push(buildRow(i, tupleIndices));
+    rows.push(buildRow(i, tupleIndices, tupleIndices));
   }
   return rows;
 }

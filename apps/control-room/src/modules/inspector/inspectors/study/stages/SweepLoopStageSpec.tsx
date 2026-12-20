@@ -13,7 +13,7 @@ import {
   Table2,
   Trash2,
 } from "lucide-react";
-import { useContext, useMemo, useRef } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -40,6 +40,7 @@ import {
   displayToSiValue,
   displayUnitsForSiUnit,
   expandSweepAxisGeneratorValuesSi,
+  formatDisplayUnitUiLabel,
   formatFieldRetentionLabel,
   formatInvalidationScopeLabel,
   formatStatePolicyLabel,
@@ -48,11 +49,22 @@ import {
   inferSweepInvalidationScope,
   MAX_SWEEP_WORKERS,
   MU0_T_PER_APM,
+  normalizeWireDisplayUnit,
   siToDisplayValue,
+  SWEEP_SHA256_HEX_RE,
+  validateSweepAxes,
   type SweepExpandedCaseRow,
 } from "@/shared/domain/study/sweepLoopModel";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/shared/ui/Select";
+import { Switch } from "@/shared/ui/Switch";
 import { runScopedViewTransition } from "@/shared/utils/scopedViewTransition";
 import { useEditableRowKeys } from "@/shared/utils/useEditableRowKeys";
 
@@ -68,6 +80,24 @@ import { StageSpecHost } from "../../../panels/stages/StageSharedControls";
 import { stageBreadcrumbs } from "./stageShared";
 import { SweepCasePreviewTable } from "./SweepCasePreviewTable";
 
+const NON_EXECUTABLE_CONFIG_STAGE_KINDS = new Set([
+  "set_field",
+  "set_current",
+  "set_transport_current",
+  "set_spin_torque_enabled",
+  "add_field_drive",
+  "add_mask_field_drive",
+  "update_mask_field_drive",
+  "remove_field_drive",
+  "table_autosave",
+  "autosave",
+]);
+
+export interface SweepChildStageDescriptor {
+  id: string;
+  kind: string;
+}
+
 export interface SweepLoopStageTestSnapshot {
   id: string;
   label: string;
@@ -80,6 +110,7 @@ export interface SweepLoopStageTestSnapshot {
   adaptive_bisection?: StudyPipelineAdaptiveBisectionPolicy | null;
   compute_routing?: StudyPipelineSweepComputeRouting | null;
   childStageIds?: readonly string[];
+  childStages?: readonly SweepChildStageDescriptor[];
   hasStatelessDownstreamStage?: boolean;
 }
 
@@ -87,9 +118,11 @@ export interface SweepPilotRunRequest {
   sweepId: string;
   caseIndex: 0;
   label: string;
+  partition: string;
+  pilotFirst: boolean;
 }
 
-interface SweepLoopStageDraft {
+export interface SweepLoopStageDraft {
   sweepId: string;
   label: string;
   enabled: boolean;
@@ -104,19 +137,23 @@ interface SweepLoopStageDraft {
   retentionTopK: number;
   retentionStride: number;
   storeEquilibriumM: boolean;
+  hasAdaptiveBisection: boolean;
   adaptiveEnabled: boolean;
   adaptiveMaxDepth: number;
   adaptiveMaxAdditionalCases: number;
   adaptiveMinStepSi: number;
   adaptiveOverlapTrigger: number;
   adaptiveEquilibriumJumpTrigger: number;
+  adaptiveSoftModeFrequencyHz: number | null;
   adaptiveHolonomyTrigger: boolean;
+  hasComputeRouting: boolean;
   routingTarget: "auto" | "local" | "microlab_pool";
+  routingDefaultRaw: string;
+  routingStageKindRoutes: Readonly<Record<string, string>>;
   maxWorkers: number;
-  partition: string;
-  pilotFirst: boolean;
   invalidationScopeOverride: StudyPipelineSweepInvalidationScope | null;
   childStageIds: readonly string[];
+  childStages: readonly SweepChildStageDescriptor[];
   hasStatelessDownstreamStage: boolean;
   carryPorts: readonly StudyPipelineSweepCarryPort[];
   rollbackSupervisor: Record<string, unknown> | null;
@@ -124,14 +161,22 @@ interface SweepLoopStageDraft {
 
 function collectSweepChildStageMetadata(
   children: readonly StudyPipelineTreeNode[],
-): { childStageIds: string[]; hasStatelessDownstreamStage: boolean } {
+): {
+  childStageIds: string[];
+  childStages: SweepChildStageDescriptor[];
+  hasStatelessDownstreamStage: boolean;
+} {
   const childStageIds: string[] = [];
+  const childStages: SweepChildStageDescriptor[] = [];
   let hasStatelessDownstreamStage = false;
   const visit = (nodes: readonly StudyPipelineTreeNode[]) => {
     for (const node of nodes) {
       if (node.nodeKind === "stage") {
-        if (node.entry.queueId) childStageIds.push(node.entry.queueId);
         const kind = (node.entry.stageKind ?? "").toLowerCase();
+        if (node.entry.queueId) {
+          childStageIds.push(node.entry.queueId);
+          childStages.push({ id: node.entry.queueId, kind });
+        }
         if (kind === "eigenmodes" || kind === "frequency_response") {
           hasStatelessDownstreamStage = true;
         }
@@ -141,7 +186,23 @@ function collectSweepChildStageMetadata(
     }
   };
   visit(children);
-  return { childStageIds, hasStatelessDownstreamStage };
+  return { childStageIds, childStages, hasStatelessDownstreamStage };
+}
+
+function pickDefaultSequentialPrefixStageId(
+  childStages: readonly SweepChildStageDescriptor[],
+  childStageIds: readonly string[],
+): string {
+  const relaxStage = childStages.find((s) => s.kind === "relax");
+  if (relaxStage) return relaxStage.id;
+  const firstExecutable = childStages.find(
+    (s) => !NON_EXECUTABLE_CONFIG_STAGE_KINDS.has(s.kind),
+  );
+  if (firstExecutable) return firstExecutable.id;
+  const idMatch = childStageIds.find(
+    (id) => !id.toLowerCase().includes("set_field"),
+  );
+  return idMatch ?? "eq";
 }
 
 function normalizeRoutingTarget(
@@ -155,12 +216,18 @@ function normalizeRoutingTarget(
   return "auto";
 }
 
-function draftFromSnapshot(
+function defaultWireRoutingForTarget(
+  target: "auto" | "local" | "microlab_pool",
+): string {
+  if (target === "microlab_pool") return "pcss_per_compute";
+  return target;
+}
+
+export function draftFromSweepSnapshot(
   snapshot: SweepLoopStageTestSnapshot,
 ): SweepLoopStageDraft {
   const policy = snapshot.state_policy;
-  const seed =
-    policy.kind === "independent" ? policy.seed : undefined;
+  const seed = policy.kind === "independent" ? policy.seed : undefined;
   const carryPorts =
     policy.kind === "continuation" || policy.kind === "pipelined_continuation"
       ? (policy.carry_ports ?? [])
@@ -169,12 +236,24 @@ function draftFromSnapshot(
     policy.kind === "continuation" || policy.kind === "pipelined_continuation"
       ? (policy.rollback_supervisor ?? null)
       : null;
+  const childStages =
+    snapshot.childStages ??
+    (snapshot.childStageIds ?? []).map((id) => ({
+      id,
+      kind: id.toLowerCase().includes("set_field")
+        ? "set_field"
+        : id.toLowerCase().includes("relax")
+          ? "relax"
+          : id.toLowerCase().includes("eigen")
+            ? "eigenmodes"
+            : "run",
+    }));
+  const childStageIds =
+    snapshot.childStageIds ?? childStages.map((s) => s.id);
   const sequentialPrefixStageId =
     policy.kind === "pipelined_continuation"
       ? policy.sequential_prefix_until_stage_id
-      : (snapshot.childStageIds?.find((id) => id.includes("relax")) ??
-          snapshot.childStageIds?.[0] ??
-          "eq");
+      : pickDefaultSequentialPrefixStageId(childStages, childStageIds);
   const bisection = snapshot.adaptive_bisection;
   const routing = snapshot.compute_routing;
 
@@ -184,6 +263,9 @@ function draftFromSnapshot(
     enabled: snapshot.enabled,
     axes: snapshot.axes.map((axis) => ({
       ...axis,
+      display_unit: axis.display_unit
+        ? normalizeWireDisplayUnit(axis.display_unit)
+        : null,
       values_si: [...axis.values_si],
       generator:
         axis.generator.kind === "explicit_list"
@@ -201,19 +283,25 @@ function draftFromSnapshot(
     retentionTopK: snapshot.field_retention.top_k ?? 6,
     retentionStride: snapshot.field_retention.stride ?? 2,
     storeEquilibriumM: snapshot.field_retention.store_equilibrium_m,
+    hasAdaptiveBisection: bisection != null,
     adaptiveEnabled: bisection?.enabled ?? false,
     adaptiveMaxDepth: bisection?.max_depth ?? 3,
     adaptiveMaxAdditionalCases: bisection?.max_additional_cases ?? 16,
     adaptiveMinStepSi: bisection?.min_step_si ?? 1e-3 / MU0_T_PER_APM,
     adaptiveOverlapTrigger: bisection?.overlap_trigger_threshold ?? 0.75,
     adaptiveEquilibriumJumpTrigger: bisection?.equilibrium_jump_trigger ?? 0.15,
+    adaptiveSoftModeFrequencyHz: bisection?.soft_mode_frequency_hz ?? null,
     adaptiveHolonomyTrigger: bisection?.holonomy_trigger ?? true,
+    hasComputeRouting: routing != null,
     routingTarget: normalizeRoutingTarget(routing?.default),
+    routingDefaultRaw: routing?.default ?? "local",
+    routingStageKindRoutes: routing?.stage_kind_routes
+      ? { ...routing.stage_kind_routes }
+      : {},
     maxWorkers: routing?.max_workers ?? 8,
-    partition: "proxima",
-    pilotFirst: true,
     invalidationScopeOverride: snapshot.invalidation_scope ?? null,
-    childStageIds: snapshot.childStageIds ?? [],
+    childStageIds,
+    childStages,
     hasStatelessDownstreamStage: snapshot.hasStatelessDownstreamStage ?? true,
     carryPorts,
     rollbackSupervisor,
@@ -224,7 +312,7 @@ function draftFromPipelineSweepNode(
   node: StudyPipelineSweepNodeSnapshot,
 ): SweepLoopStageDraft {
   const meta = collectSweepChildStageMetadata(node.children);
-  return draftFromSnapshot({
+  return draftFromSweepSnapshot({
     id: node.id,
     label: node.label,
     enabled: node.nodeEnabled,
@@ -236,6 +324,7 @@ function draftFromPipelineSweepNode(
     adaptive_bisection: node.adaptive_bisection,
     compute_routing: node.compute_routing,
     childStageIds: meta.childStageIds,
+    childStages: meta.childStages,
     hasStatelessDownstreamStage: meta.hasStatelessDownstreamStage,
   });
 }
@@ -250,7 +339,7 @@ function createFallbackSweepDraft(sweepId: string): SweepLoopStageDraft {
     count: 11,
   };
   const values = expandSweepAxisGeneratorValuesSi(generator).values;
-  return draftFromSnapshot({
+  return draftFromSweepSnapshot({
     id: sweepId,
     label: "Bias Field Sweep",
     enabled: true,
@@ -284,10 +373,14 @@ function createFallbackSweepDraft(sweepId: string): SweepLoopStageDraft {
       store_equilibrium_m: true,
     },
     compute_routing: {
-      default: "microlab_pool",
+      default: "pcss_per_compute",
       max_workers: 8,
     },
-    childStageIds: ["set_field_1", "relax_1", "eigen_1"],
+    childStages: [
+      { id: "set_field_1", kind: "set_field" },
+      { id: "relax_1", kind: "relax" },
+      { id: "eigen_1", kind: "eigenmodes" },
+    ],
     hasStatelessDownstreamStage: true,
   });
 }
@@ -302,8 +395,8 @@ function statePolicyFromDraft(
         draft.seedKind === "pinned_artifact"
           ? {
               kind: "pinned_artifact",
-              artifact_id: draft.seedArtifactId,
-              content_sha256: draft.seedContentSha256,
+              artifact_id: draft.seedArtifactId.trim(),
+              content_sha256: draft.seedContentSha256.trim(),
             }
           : { kind: "authored_initial_state" },
     };
@@ -319,7 +412,7 @@ function statePolicyFromDraft(
     kind: "pipelined_continuation",
     carry_ports: [...draft.carryPorts],
     rollback_supervisor: draft.rollbackSupervisor,
-    sequential_prefix_until_stage_id: draft.sequentialPrefixStageId,
+    sequential_prefix_until_stage_id: draft.sequentialPrefixStageId.trim(),
   };
 }
 
@@ -328,35 +421,101 @@ function fieldRetentionFromDraft(
 ): StudyPipelineModalFieldRetentionPolicy {
   return {
     policy: draft.retentionPolicy,
-    top_k: draft.retentionPolicy === "top_modes" ? Math.max(1, Math.round(draft.retentionTopK)) : null,
-    stride: draft.retentionPolicy === "stride" ? Math.max(1, Math.round(draft.retentionStride)) : null,
+    top_k:
+      draft.retentionPolicy === "top_modes"
+        ? Math.max(1, Math.round(draft.retentionTopK))
+        : null,
+    stride:
+      draft.retentionPolicy === "stride"
+        ? Math.max(1, Math.round(draft.retentionStride))
+        : null,
     store_equilibrium_m: draft.storeEquilibriumM,
   };
 }
 
-function draftToSweepPatchInput(
+export function collectSweepValidationErrors(
+  draft: SweepLoopStageDraft,
+): string[] {
+  const errors: string[] = [];
+
+  const axesCheck = validateSweepAxes(draft.axes, draft.combinator);
+  errors.push(...axesCheck.errors);
+
+  if (
+    draft.statePolicyKind === "pipelined_continuation" &&
+    !draft.sequentialPrefixStageId.trim()
+  ) {
+    errors.push(
+      "Pipelined continuation requires a non-empty sequential_prefix_until_stage_id.",
+    );
+  }
+
+  if (
+    draft.statePolicyKind === "independent" &&
+    draft.seedKind === "pinned_artifact"
+  ) {
+    if (!draft.seedArtifactId.trim()) {
+      errors.push("Pinned artifact seed requires a non-empty artifact_id.");
+    }
+    if (!SWEEP_SHA256_HEX_RE.test(draft.seedContentSha256.trim())) {
+      errors.push(
+        "Pinned artifact seed content_sha256 must be a 64-character hex SHA-256 digest.",
+      );
+    }
+  }
+
+  if (draft.retentionPolicy === "top_modes" && (!Number.isInteger(draft.retentionTopK) || draft.retentionTopK < 1)) {
+    errors.push("field_retention.top_k must be an integer >= 1.");
+  }
+
+  if (draft.retentionPolicy === "stride" && (!Number.isInteger(draft.retentionStride) || draft.retentionStride < 1)) {
+    errors.push("field_retention.stride must be an integer >= 1.");
+  }
+
+  if (
+    draft.adaptiveEnabled &&
+    (!Number.isFinite(draft.adaptiveMinStepSi) || draft.adaptiveMinStepSi <= 0)
+  ) {
+    errors.push(
+      "adaptive_bisection.min_step_si must be finite and strictly positive when enabled.",
+    );
+  }
+
+  return errors;
+}
+
+export function draftToSweepPatchInput(
   draft: SweepLoopStageDraft,
 ): StudyPipelineSweepPatchInput {
   const axes = draft.axes.map((axis) => {
     const expanded = expandSweepAxisGeneratorValuesSi(axis.generator);
     return {
       ...axis,
+      display_unit: axis.display_unit
+        ? normalizeWireDisplayUnit(axis.display_unit)
+        : null,
       values_si: expanded.error ? [...axis.values_si] : expanded.values,
     };
   });
-  const routingDefault =
-    draft.routingTarget === "microlab_pool"
-      ? "pcss_per_compute"
-      : draft.routingTarget;
-  return {
+
+  const patch: StudyPipelineSweepPatchInput = {
     id: draft.sweepId,
-    label: draft.label.trim() || formatSweepLoopDefaultLabel(axes, computeSweepAxisCaseCount(axes, draft.combinator).count),
+    label:
+      draft.label.trim() ||
+      formatSweepLoopDefaultLabel(
+        axes,
+        computeSweepAxisCaseCount(axes, draft.combinator).count,
+      ),
     enabled: draft.enabled,
     axes,
     combinator: draft.combinator,
     state_policy: statePolicyFromDraft(draft),
+    invalidation_scope: draft.invalidationScopeOverride,
     field_retention: fieldRetentionFromDraft(draft),
-    adaptive_bisection: {
+  };
+
+  if (draft.hasAdaptiveBisection) {
+    patch.adaptive_bisection = {
       enabled: draft.adaptiveEnabled,
       max_depth: Math.max(1, Math.min(8, Math.round(draft.adaptiveMaxDepth))),
       max_additional_cases: Math.max(
@@ -366,16 +525,28 @@ function draftToSweepPatchInput(
       min_step_si: draft.adaptiveEnabled ? draft.adaptiveMinStepSi : null,
       overlap_trigger_threshold: draft.adaptiveOverlapTrigger,
       equilibrium_jump_trigger: draft.adaptiveEquilibriumJumpTrigger,
+      soft_mode_frequency_hz: draft.adaptiveSoftModeFrequencyHz,
       holonomy_trigger: draft.adaptiveHolonomyTrigger,
-    },
-    compute_routing: {
-      default: routingDefault,
+    };
+  }
+
+  if (draft.hasComputeRouting) {
+    patch.compute_routing = {
+      default:
+        draft.routingDefaultRaw.trim() ||
+        defaultWireRoutingForTarget(draft.routingTarget),
+      stage_kind_routes:
+        Object.keys(draft.routingStageKindRoutes).length > 0
+          ? { ...draft.routingStageKindRoutes }
+          : undefined,
       max_workers: Math.max(
         1,
         Math.min(MAX_SWEEP_WORKERS, Math.round(draft.maxWorkers)),
       ),
-    },
-  };
+    };
+  }
+
+  return patch;
 }
 
 function estimate3DStorageLabel(
@@ -395,7 +566,6 @@ function estimate3DStorageLabel(
       : retention.policy === "spectrum_only"
         ? 0
         : totalCases;
-  // Nominal estimate: ~0.45 MB per complex 3D eigenmode slice + ~0.2 MB per equilibrium m slice
   const eqMb = retention.store_equilibrium_m ? totalCases * 0.2 : 0;
   const modalMb = retainedCaseCount * modesPerRetainedCase * 0.45;
   const totalMb = eqMb + modalMb;
@@ -403,53 +573,102 @@ function estimate3DStorageLabel(
   return `~${totalMb.toFixed(1)} MB`;
 }
 
-function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
+function formatPyFloat(val: number): string {
+  if (!Number.isFinite(val)) return "0.0";
+  const rounded = Number(val.toPrecision(6));
+  const text = String(rounded);
+  return text.includes(".") || text.includes("e") || text.includes("E")
+    ? text
+    : `${text}.0`;
+}
+
+/**
+ * Generates a canonical Task 3 Python DSL snippet compatible with
+ * `fullmag.model.sweep` (`fm.SweepAxis`, `fm.SweepStatePolicy`,
+ * `fm.FieldRetention`, `fm.SweepComputeRouting`) and `study.sweep(...)`.
+ */
+export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
   const axesLines = draft.axes.map((axis) => {
     const g = axis.generator;
-    const unit = axis.display_unit ?? axis.si_unit;
+    const wireUnit =
+      normalizeWireDisplayUnit(axis.display_unit ?? axis.si_unit) || axis.si_unit;
+    let valuesExpr: string;
     if (g.kind === "linspace") {
-      const s = siToDisplayValue(g.start_si, axis.si_unit, unit);
-      const e = siToDisplayValue(g.stop_si, axis.si_unit, unit);
-      return `        ${axis.name}=fm.linspace(${Number(s.toPrecision(6))}, ${Number(e.toPrecision(6))}, ${g.count}, unit="${unit}"),`;
+      const s = siToDisplayValue(g.start_si, axis.si_unit, wireUnit);
+      const e = siToDisplayValue(g.stop_si, axis.si_unit, wireUnit);
+      valuesExpr = `fm.linspace(${formatPyFloat(s)}, ${formatPyFloat(e)}, ${g.count})`;
+    } else if (g.kind === "logspace") {
+      const s = siToDisplayValue(g.start_si, axis.si_unit, wireUnit);
+      const e = siToDisplayValue(g.stop_si, axis.si_unit, wireUnit);
+      valuesExpr = `fm.logspace(${formatPyFloat(s)}, ${formatPyFloat(e)}, ${g.count})`;
+    } else if (g.kind === "symmetric_loop") {
+      const peak = siToDisplayValue(g.peak_si, axis.si_unit, wireUnit);
+      valuesExpr = `fm.symmetric_loop(${formatPyFloat(peak)}, points_per_branch=${g.points_per_branch})`;
+    } else {
+      const vals = g.values_si
+        .slice(0, 8)
+        .map((v) => formatPyFloat(siToDisplayValue(v, axis.si_unit, wireUnit)))
+        .join(", ");
+      valuesExpr = `[${vals}${g.values_si.length > 8 ? ", ..." : ""}]`;
     }
-    if (g.kind === "logspace") {
-      const s = siToDisplayValue(g.start_si, axis.si_unit, unit);
-      const e = siToDisplayValue(g.stop_si, axis.si_unit, unit);
-      return `        ${axis.name}=fm.logspace(${Number(s.toPrecision(6))}, ${Number(e.toPrecision(6))}, ${g.count}, unit="${unit}"),`;
-    }
-    if (g.kind === "symmetric_loop") {
-      const peak = siToDisplayValue(g.peak_si, axis.si_unit, unit);
-      return `        ${axis.name}=fm.symmetric_loop(${Number(peak.toPrecision(6))}, points_per_branch=${g.points_per_branch}, unit="${unit}"),`;
-    }
-    const vals = g.values_si
-      .slice(0, 8)
-      .map((v) => Number(siToDisplayValue(v, axis.si_unit, unit).toPrecision(6)))
-      .join(", ");
-    return `        ${axis.name}=fm.explicit([${vals}${g.values_si.length > 8 ? ", ..." : ""}], unit="${unit}"),`;
+    return `        fm.SweepAxis(${JSON.stringify(axis.name)}, ${valuesExpr}, unit=${JSON.stringify(wireUnit)}, target_path=${JSON.stringify(axis.target_path)}),`;
   });
 
-  const retentionArg =
-    draft.retentionPolicy === "top_modes"
-      ? `{"policy": "top_modes", "top_k": ${Math.max(1, Math.round(draft.retentionTopK))}, "store_equilibrium_m": ${draft.storeEquilibriumM ? "True" : "False"}}`
-      : draft.retentionPolicy === "stride"
-        ? `{"policy": "stride", "stride": ${Math.max(1, Math.round(draft.retentionStride))}, "store_equilibrium_m": ${draft.storeEquilibriumM ? "True" : "False"}}`
-        : `{"policy": "${draft.retentionPolicy}", "store_equilibrium_m": ${draft.storeEquilibriumM ? "True" : "False"}}`;
+  let statePolicyExpr: string;
+  if (draft.statePolicyKind === "independent") {
+    if (draft.seedKind === "pinned_artifact") {
+      statePolicyExpr = `fm.SweepStatePolicy.independent(seed=fm.SweepInitialStateSeed.pinned_artifact(artifact_id=${JSON.stringify(draft.seedArtifactId.trim())}, content_sha256=${JSON.stringify(draft.seedContentSha256.trim())}))`;
+    } else {
+      statePolicyExpr = "fm.SweepStatePolicy.independent()";
+    }
+  } else if (draft.statePolicyKind === "continuation") {
+    statePolicyExpr = "fm.SweepStatePolicy.continuation()";
+  } else {
+    statePolicyExpr = `fm.SweepStatePolicy.pipelined_continuation(sequential_prefix_until_stage_id=${JSON.stringify(draft.sequentialPrefixStageId.trim())})`;
+  }
 
-  return [
+  const eqFlag = draft.storeEquilibriumM ? "True" : "False";
+  let retentionExpr: string;
+  if (draft.retentionPolicy === "top_modes") {
+    retentionExpr = `fm.FieldRetention.top_modes(${Math.max(1, Math.round(draft.retentionTopK))}, store_equilibrium_m=${eqFlag})`;
+  } else if (draft.retentionPolicy === "stride") {
+    retentionExpr = `fm.FieldRetention.stride(${Math.max(1, Math.round(draft.retentionStride))}, store_equilibrium_m=${eqFlag})`;
+  } else if (draft.retentionPolicy === "spectrum_only") {
+    retentionExpr = `fm.FieldRetention.spectrum_only(store_equilibrium_m=${eqFlag})`;
+  } else {
+    retentionExpr = `fm.FieldRetention.all(store_equilibrium_m=${eqFlag})`;
+  }
+
+  const extraArgs: string[] = [];
+  if (draft.hasComputeRouting) {
+    const routesEntries = Object.entries(draft.routingStageKindRoutes);
+    const routesPart =
+      routesEntries.length > 0
+        ? `, stage_kind_routes=${JSON.stringify(draft.routingStageKindRoutes)}`
+        : "";
+    extraArgs.push(
+      `    compute_routing=fm.SweepComputeRouting(default=${JSON.stringify(draft.routingDefaultRaw.trim() || defaultWireRoutingForTarget(draft.routingTarget))}${routesPart}, max_workers=${Math.max(1, Math.min(MAX_SWEEP_WORKERS, Math.round(draft.maxWorkers)))}),`,
+    );
+  }
+
+  const primaryAxisName = draft.axes[0]?.name || "param_1";
+  const lines = [
     "with study.sweep(",
+    `    ${JSON.stringify(draft.sweepId)},`,
     `    label=${JSON.stringify(draft.label || draft.sweepId)},`,
-    `    axes=dict(`,
+    "    axes=[",
     ...axesLines,
-    "    ),",
+    "    ],",
     `    combinator=${JSON.stringify(draft.combinator)},`,
-    `    state_policy=${JSON.stringify(draft.statePolicyKind)},`,
-    `    field_retention=${retentionArg},`,
-    `    max_workers=${Math.max(1, Math.min(MAX_SWEEP_WORKERS, Math.round(draft.maxWorkers)))},`,
+    `    state_policy=${statePolicyExpr},`,
+    `    field_retention=${retentionExpr},`,
+    ...extraArgs,
     ") as sw:",
-    "    study.set_field(b_ext=(sw.axes[0], 0.0, 0.0))",
-    "    study.relax(torque_tolerance=1e-4)",
-    "    study.eigenmodes(count=12)",
-  ].join("\n");
+    `    study.b_ext(sw.${primaryAxisName}, 0.0, 0.0)`,
+    "    study.stages.add_relax(torque_tolerance=1e-4)",
+    "    study.stages.add_eigenmodes(count=12)",
+  ];
+  return lines.join("\n");
 }
 
 function buildSweepLoopNotices(
@@ -467,13 +686,13 @@ function buildSweepLoopNotices(
     });
   }
 
-  const countResult = computeSweepAxisCaseCount(draft.axes, draft.combinator);
-  if (countResult.error) {
+  const axesValidation = validateSweepAxes(draft.axes, draft.combinator);
+  for (let i = 0; i < axesValidation.errors.length; i += 1) {
     notices.push({
-      id: "axes-validation-error",
+      id: `axes-validation-error-${i}`,
       tone: "err",
       title: "Invalid sweep axis definition",
-      text: countResult.error,
+      text: axesValidation.errors[i]!,
     });
   }
 
@@ -488,6 +707,30 @@ function buildSweepLoopNotices(
       text: "Pipelined continuation must specify sequential_prefix_until_stage_id (e.g. the Relax equilibrium stage).",
       focusFieldKey: "sequentialPrefixStageId",
     });
+  }
+
+  if (
+    draft.statePolicyKind === "independent" &&
+    draft.seedKind === "pinned_artifact"
+  ) {
+    if (!draft.seedArtifactId.trim()) {
+      notices.push({
+        id: "seed-artifact-missing",
+        tone: "err",
+        title: "Pinned artifact ID required",
+        text: "Specify an artifact_id for pinned_artifact initial state seeding.",
+        focusFieldKey: "seedArtifactId",
+      });
+    }
+    if (!SWEEP_SHA256_HEX_RE.test(draft.seedContentSha256.trim())) {
+      notices.push({
+        id: "seed-sha256-invalid",
+        tone: "err",
+        title: "Valid SHA-256 digest required",
+        text: "Pinned artifact seed requires a 64-character hexadecimal content_sha256 digest.",
+        focusFieldKey: "seedContentSha256",
+      });
+    }
   }
 
   if (
@@ -526,10 +769,10 @@ function buildSweepLoopNotices(
             ...(recommended === "pipelined_continuation" &&
             !ctx.draft.sequentialPrefixStageId.trim()
               ? {
-                  sequentialPrefixStageId:
-                    ctx.draft.childStageIds.find((id) => id.includes("relax")) ??
-                    ctx.draft.childStageIds[0] ??
-                    "eq",
+                  sequentialPrefixStageId: pickDefaultSequentialPrefixStageId(
+                    ctx.draft.childStages,
+                    ctx.draft.childStageIds,
+                  ),
                 }
               : {}),
           });
@@ -555,10 +798,10 @@ function buildSweepLoopNotices(
                   statePolicyKind: "pipelined_continuation",
                   ...(!ctx.draft.sequentialPrefixStageId.trim()
                     ? {
-                        sequentialPrefixStageId:
-                          ctx.draft.childStageIds.find((id) => id.includes("relax")) ??
-                          ctx.draft.childStageIds[0] ??
-                          "eq",
+                        sequentialPrefixStageId: pickDefaultSequentialPrefixStageId(
+                          ctx.draft.childStages,
+                          ctx.draft.childStageIds,
+                        ),
                       }
                     : {}),
                 });
@@ -570,6 +813,159 @@ function buildSweepLoopNotices(
   }
 
   return notices;
+}
+
+function formatEditableNumber(value: number): string {
+  if (!Number.isFinite(value)) return "";
+  return String(Number(value.toPrecision(6)));
+}
+
+/**
+ * Controlled numeric text input that preserves intermediate editing states
+ * like `""`, `"-"`, or `"-300."` without clobbering them to `0`, while staying
+ * synchronized when the external value or display unit changes (e.g. Revert).
+ */
+function AxisNumericTextInput({
+  ariaLabel,
+  displayValue,
+  onCommitDisplayNumber,
+}: {
+  ariaLabel: string;
+  displayValue: number;
+  onCommitDisplayNumber: (nextDisplayValue: number) => void;
+}) {
+  const formattedProp = formatEditableNumber(displayValue);
+  const [editing, setEditing] = useState<{
+    source: string;
+    text: string;
+  } | null>(null);
+
+  const inputValue =
+    editing && editing.source === formattedProp ? editing.text : formattedProp;
+
+  return (
+    <Input
+      aria-label={ariaLabel}
+      inputMode="decimal"
+      type="text"
+      value={inputValue}
+      onBlur={() => {
+        setEditing(null);
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        const trimmed = raw.trim();
+        const isPartial =
+          trimmed === "" ||
+          trimmed === "-" ||
+          trimmed === "+" ||
+          trimmed === "." ||
+          trimmed === "-." ||
+          trimmed === "+." ||
+          /[eE][+-]?$/.test(trimmed);
+        if (isPartial) {
+          setEditing({ source: formattedProp, text: raw });
+          return;
+        }
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) {
+          const nextFormatted = formatEditableNumber(parsed);
+          setEditing({ source: nextFormatted, text: raw });
+          onCommitDisplayNumber(parsed);
+        } else {
+          setEditing({ source: formattedProp, text: raw });
+        }
+      }}
+    />
+  );
+}
+
+/**
+ * Controlled comma-separated list input for `explicit_list` axes that stays
+ * synchronized with `display_unit`, `si_unit`, and external `Revert`.
+ */
+function AxisExplicitListInput({
+  ariaLabel,
+  valuesSi,
+  siUnit,
+  wireDisplayUnit,
+  onCommitValuesSi,
+}: {
+  ariaLabel: string;
+  valuesSi: readonly number[];
+  siUnit: string;
+  wireDisplayUnit: string;
+  onCommitValuesSi: (nextValuesSi: number[]) => void;
+}) {
+  const formattedProp = useMemo(
+    () =>
+      valuesSi
+        .map((v) =>
+          formatEditableNumber(siToDisplayValue(v, siUnit, wireDisplayUnit)),
+        )
+        .join(", "),
+    [siUnit, valuesSi, wireDisplayUnit],
+  );
+  const [editing, setEditing] = useState<{
+    source: string;
+    text: string;
+  } | null>(null);
+
+  const inputValue =
+    editing && editing.source === formattedProp ? editing.text : formattedProp;
+
+  const commitRaw = (raw: string) => {
+    const tokens = raw
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (tokens.length === 0) return;
+    const parsed: number[] = [];
+    for (const token of tokens) {
+      const num = Number(token);
+      if (!Number.isFinite(num)) return;
+      parsed.push(displayToSiValue(num, siUnit, wireDisplayUnit));
+    }
+    onCommitValuesSi(parsed);
+  };
+
+  return (
+    <Input
+      aria-label={ariaLabel}
+      type="text"
+      value={inputValue}
+      onBlur={(e) => {
+        commitRaw(e.target.value);
+        setEditing(null);
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setEditing({ source: formattedProp, text: raw });
+      }}
+    />
+  );
+}
+
+function maxAbsMagnitude(values: readonly number[], floor = 1e-6): number {
+  let maxAbs = floor;
+  for (let i = 0; i < values.length; i += 1) {
+    const abs = Math.abs(values[i]!);
+    if (Number.isFinite(abs) && abs > maxAbs) {
+      maxAbs = abs;
+    }
+  }
+  return maxAbs;
+}
+
+function pickUniqueAxisName(
+  existingAxes: readonly StudyPipelineSweepAxisSnapshot[],
+): string {
+  const used = new Set(existingAxes.map((a) => a.name));
+  let suffix = existingAxes.length + 1;
+  while (used.has(`param_${suffix}`)) {
+    suffix += 1;
+  }
+  return `param_${suffix}`;
 }
 
 function SweepAxesEditor({
@@ -591,24 +987,20 @@ function SweepAxesEditor({
   };
 
   const handleAddAxis = () => {
-    const nextIndex = axes.length + 1;
+    const nextName = pickUniqueAxisName(axes);
+    const generator: StudyPipelineSweepAxisGenerator = {
+      kind: "linspace",
+      start_si: 0,
+      stop_si: 100e-3 / MU0_T_PER_APM,
+      count: 5,
+    };
     const newAxis: StudyPipelineSweepAxisSnapshot = {
-      name: `param_${nextIndex}`,
+      name: nextName,
       target_path: "interactions.zeeman.field_a_per_m[1]",
-      generator: {
-        kind: "linspace",
-        start_si: 0,
-        stop_si: 100e-3 / MU0_T_PER_APM,
-        count: 5,
-      },
+      generator,
       si_unit: "A/m",
       display_unit: "mT",
-      values_si: expandSweepAxisGeneratorValuesSi({
-        kind: "linspace",
-        start_si: 0,
-        stop_si: 100e-3 / MU0_T_PER_APM,
-        count: 5,
-      }).values,
+      values_si: expandSweepAxisGeneratorValuesSi(generator).values,
     };
     runScopedViewTransition(listRef.current, () => {
       axisRowKeys.append(newAxis.name);
@@ -626,8 +1018,11 @@ function SweepAxesEditor({
   return (
     <div ref={listRef} className="fm-sweep-axes-editor">
       {axes.map((axis, index) => {
-        const unitLabel = (axis.display_unit ?? axis.si_unit).trim() || axis.si_unit;
+        const wireUnit =
+          normalizeWireDisplayUnit(axis.display_unit ?? axis.si_unit) || axis.si_unit;
+        const unitUiLabel = formatDisplayUnitUiLabel(wireUnit);
         const unitChoices = displayUnitsForSiUnit(axis.si_unit);
+        const cannotRemove = axes.length <= 1;
 
         const updateGenerator = (nextGenerator: StudyPipelineSweepAxisGenerator) => {
           const expanded = expandSweepAxisGeneratorValuesSi(nextGenerator);
@@ -645,14 +1040,23 @@ function SweepAxesEditor({
                 Axis {index + 1}: {axis.name || "unnamed"}
               </strong>
               <Button
-                aria-label={`Remove axis ${axis.name || index + 1}`}
-                disabled={axes.length <= 1}
+                aria-label={
+                  cannotRemove
+                    ? "Cannot remove the only sweep axis"
+                    : `Remove axis ${axis.name || index + 1}`
+                }
+                disabled={cannotRemove}
                 size="sm"
+                title={
+                  cannotRemove
+                    ? "At least one sweep axis is required"
+                    : `Remove axis ${axis.name || index + 1}`
+                }
                 type="button"
                 variant="ghost"
                 onClick={() => handleRemoveAxis(index)}
               >
-                <Trash2 size={12} />
+                <Trash2 aria-hidden="true" size={12} />
               </Button>
             </div>
 
@@ -684,14 +1088,11 @@ function SweepAxesEditor({
                 />
               </label>
 
-              <label className="fm-sweep-axis-field">
+              <div className="fm-sweep-axis-field">
                 <span>SI unit</span>
-                <select
-                  aria-label={`Axis ${index + 1} SI unit`}
-                  className="fm-sweep-native-select"
+                <Select
                   value={axis.si_unit}
-                  onChange={(e) => {
-                    const nextSi = e.target.value;
+                  onValueChange={(nextSi) => {
                     const nextDisplay = displayUnitsForSiUnit(nextSi)[0] ?? nextSi;
                     updateAxis(index, (curr) => ({
                       ...curr,
@@ -700,43 +1101,49 @@ function SweepAxesEditor({
                     }));
                   }}
                 >
-                  {CANONICAL_SWEEP_SI_UNITS.map((unit) => (
-                    <option key={unit} value={unit}>
-                      {unit}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger aria-label={`Axis ${index + 1} SI unit`}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CANONICAL_SWEEP_SI_UNITS.map((unit) => (
+                      <SelectItem key={unit} value={unit}>
+                        {unit}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-              <label className="fm-sweep-axis-field">
+              <div className="fm-sweep-axis-field">
                 <span>Display unit</span>
-                <select
-                  aria-label={`Axis ${index + 1} display unit`}
-                  className="fm-sweep-native-select"
-                  value={unitLabel}
-                  onChange={(e) =>
+                <Select
+                  value={unitChoices.includes(wireUnit) ? wireUnit : unitChoices[0] ?? axis.si_unit}
+                  onValueChange={(nextWireUnit) =>
                     updateAxis(index, (curr) => ({
                       ...curr,
-                      display_unit: e.target.value,
+                      display_unit: normalizeWireDisplayUnit(nextWireUnit),
                     }))
                   }
                 >
-                  {unitChoices.map((u) => (
-                    <option key={u} value={u}>
-                      {u}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger aria-label={`Axis ${index + 1} display unit`}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {unitChoices.map((u) => (
+                      <SelectItem key={u} value={u}>
+                        {formatDisplayUnitUiLabel(u)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-              <label className="fm-sweep-axis-field">
+              <div className="fm-sweep-axis-field">
                 <span>Generator</span>
-                <select
-                  aria-label={`Axis ${index + 1} generator`}
-                  className="fm-sweep-native-select"
+                <Select
                   value={axis.generator.kind}
-                  onChange={(e) => {
-                    const nextKind = e.target.value as StudyPipelineSweepAxisGenerator["kind"];
+                  onValueChange={(value) => {
+                    const nextKind = value as StudyPipelineSweepAxisGenerator["kind"];
                     if (nextKind === "linspace") {
                       updateGenerator({
                         kind: "linspace",
@@ -755,10 +1162,7 @@ function SweepAxesEditor({
                         count: Math.max(2, axis.values_si.length || 5),
                       });
                     } else if (nextKind === "symmetric_loop") {
-                      const maxAbs = Math.max(
-                        1e-6,
-                        ...axis.values_si.map((v) => Math.abs(v)),
-                      );
+                      const maxAbs = maxAbsMagnitude(axis.values_si, 1e-6);
                       updateGenerator({
                         kind: "symmetric_loop",
                         peak_si: maxAbs,
@@ -773,30 +1177,31 @@ function SweepAxesEditor({
                     }
                   }}
                 >
-                  <option value="linspace">Linspace</option>
-                  <option value="logspace">Logspace</option>
-                  <option value="explicit_list">Explicit list</option>
-                  <option value="symmetric_loop">Symmetric loop</option>
-                </select>
-              </label>
+                  <SelectTrigger aria-label={`Axis ${index + 1} generator`}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="linspace">Linspace</SelectItem>
+                    <SelectItem value="logspace">Logspace</SelectItem>
+                    <SelectItem value="explicit_list">Explicit list</SelectItem>
+                    <SelectItem value="symmetric_loop">Symmetric loop</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
 
-              {axis.generator.kind === "linspace" || axis.generator.kind === "logspace" ? (
+              {axis.generator.kind === "linspace" ||
+              axis.generator.kind === "logspace" ? (
                 <>
                   <label className="fm-sweep-axis-field">
-                    <span>Start ({unitLabel})</span>
-                    <Input
-                      aria-label={`Axis ${index + 1} start`}
-                      type="number"
-                      value={Number(
-                        siToDisplayValue(
-                          axis.generator.start_si,
-                          axis.si_unit,
-                          unitLabel,
-                        ).toPrecision(6),
+                    <span>Start ({unitUiLabel})</span>
+                    <AxisNumericTextInput
+                      ariaLabel={`Axis ${index + 1} start`}
+                      displayValue={siToDisplayValue(
+                        axis.generator.start_si,
+                        axis.si_unit,
+                        wireUnit,
                       )}
-                      onChange={(e) => {
-                        const parsed = Number(e.target.value);
-                        if (!Number.isFinite(parsed)) return;
+                      onCommitDisplayNumber={(parsed) => {
                         if (
                           axis.generator.kind !== "linspace" &&
                           axis.generator.kind !== "logspace"
@@ -805,26 +1210,21 @@ function SweepAxesEditor({
                         }
                         updateGenerator({
                           ...axis.generator,
-                          start_si: displayToSiValue(parsed, axis.si_unit, unitLabel),
+                          start_si: displayToSiValue(parsed, axis.si_unit, wireUnit),
                         });
                       }}
                     />
                   </label>
                   <label className="fm-sweep-axis-field">
-                    <span>Stop ({unitLabel})</span>
-                    <Input
-                      aria-label={`Axis ${index + 1} stop`}
-                      type="number"
-                      value={Number(
-                        siToDisplayValue(
-                          axis.generator.stop_si,
-                          axis.si_unit,
-                          unitLabel,
-                        ).toPrecision(6),
+                    <span>Stop ({unitUiLabel})</span>
+                    <AxisNumericTextInput
+                      ariaLabel={`Axis ${index + 1} stop`}
+                      displayValue={siToDisplayValue(
+                        axis.generator.stop_si,
+                        axis.si_unit,
+                        wireUnit,
                       )}
-                      onChange={(e) => {
-                        const parsed = Number(e.target.value);
-                        if (!Number.isFinite(parsed)) return;
+                      onCommitDisplayNumber={(parsed) => {
                         if (
                           axis.generator.kind !== "linspace" &&
                           axis.generator.kind !== "logspace"
@@ -833,7 +1233,7 @@ function SweepAxesEditor({
                         }
                         updateGenerator({
                           ...axis.generator,
-                          stop_si: displayToSiValue(parsed, axis.si_unit, unitLabel),
+                          stop_si: displayToSiValue(parsed, axis.si_unit, wireUnit),
                         });
                       }}
                     />
@@ -867,24 +1267,19 @@ function SweepAxesEditor({
               {axis.generator.kind === "symmetric_loop" ? (
                 <>
                   <label className="fm-sweep-axis-field">
-                    <span>Peak ({unitLabel})</span>
-                    <Input
-                      aria-label={`Axis ${index + 1} peak`}
-                      type="number"
-                      value={Number(
-                        siToDisplayValue(
-                          axis.generator.peak_si,
-                          axis.si_unit,
-                          unitLabel,
-                        ).toPrecision(6),
+                    <span>Peak ({unitUiLabel})</span>
+                    <AxisNumericTextInput
+                      ariaLabel={`Axis ${index + 1} peak`}
+                      displayValue={siToDisplayValue(
+                        axis.generator.peak_si,
+                        axis.si_unit,
+                        wireUnit,
                       )}
-                      onChange={(e) => {
-                        const parsed = Number(e.target.value);
-                        if (!Number.isFinite(parsed)) return;
+                      onCommitDisplayNumber={(parsed) => {
                         if (axis.generator.kind !== "symmetric_loop") return;
                         updateGenerator({
                           ...axis.generator,
-                          peak_si: displayToSiValue(parsed, axis.si_unit, unitLabel),
+                          peak_si: displayToSiValue(parsed, axis.si_unit, wireUnit),
                         });
                       }}
                     />
@@ -912,26 +1307,17 @@ function SweepAxesEditor({
 
               {axis.generator.kind === "explicit_list" ? (
                 <label className="fm-sweep-axis-field fm-sweep-axis-field--full">
-                  <span>Values ({unitLabel}, comma-separated)</span>
-                  <Input
-                    aria-label={`Axis ${index + 1} explicit values`}
-                    defaultValue={axis.generator.values_si
-                      .map((v) =>
-                        Number(siToDisplayValue(v, axis.si_unit, unitLabel).toPrecision(6)),
-                      )
-                      .join(", ")}
-                    onBlur={(e) => {
-                      const parsed = e.target.value
-                        .split(",")
-                        .map((part) => Number(part.trim()))
-                        .filter((v) => Number.isFinite(v))
-                        .map((v) => displayToSiValue(v, axis.si_unit, unitLabel));
-                      if (parsed.length > 0) {
-                        updateGenerator({
-                          kind: "explicit_list",
-                          values_si: parsed,
-                        });
-                      }
+                  <span>Values ({unitUiLabel}, comma-separated)</span>
+                  <AxisExplicitListInput
+                    ariaLabel={`Axis ${index + 1} explicit values`}
+                    siUnit={axis.si_unit}
+                    valuesSi={axis.generator.values_si}
+                    wireDisplayUnit={wireUnit}
+                    onCommitValuesSi={(valuesSi) => {
+                      updateGenerator({
+                        kind: "explicit_list",
+                        values_si: valuesSi,
+                      });
                     }}
                   />
                 </label>
@@ -947,20 +1333,110 @@ function SweepAxesEditor({
         variant="secondary"
         onClick={handleAddAxis}
       >
-        <Plus data-icon="inline-start" size={12} />
+        <Plus aria-hidden="true" data-icon="inline-start" size={12} />
         Add sweep axis
       </Button>
     </div>
   );
 }
 
+/**
+ * Memoizes `statePolicy` and `fieldRetention` by primitive fields so editing
+ * unrelated loop fields (e.g. `label` or `maxWorkers`) does not force
+ * `SweepCasePreviewTable` to recompute `expandSweepCases`.
+ */
+function SweepCaseTableSectionHost({
+  axes,
+  combinator,
+  statePolicyKind,
+  seedKind,
+  seedArtifactId,
+  seedContentSha256,
+  sequentialPrefixStageId,
+  retentionPolicy,
+  retentionTopK,
+  retentionStride,
+  storeEquilibriumM,
+  sweepLabel,
+  onPreviewCaseIn3D,
+}: {
+  axes: readonly StudyPipelineSweepAxisSnapshot[];
+  combinator: StudyPipelineSweepCombinator;
+  statePolicyKind: SweepLoopStageDraft["statePolicyKind"];
+  seedKind: SweepLoopStageDraft["seedKind"];
+  seedArtifactId: string;
+  seedContentSha256: string;
+  sequentialPrefixStageId: string;
+  retentionPolicy: StudyPipelineModalFieldRetentionKind;
+  retentionTopK: number;
+  retentionStride: number;
+  storeEquilibriumM: boolean;
+  sweepLabel: string;
+  onPreviewCaseIn3D: (row: SweepExpandedCaseRow) => void;
+}) {
+  const statePolicy = useMemo<StudyPipelineSweepStatePolicy>(() => {
+    if (statePolicyKind === "independent") {
+      return {
+        kind: "independent",
+        seed:
+          seedKind === "pinned_artifact"
+            ? {
+                kind: "pinned_artifact",
+                artifact_id: seedArtifactId,
+                content_sha256: seedContentSha256,
+              }
+            : { kind: "authored_initial_state" },
+      };
+    }
+    if (statePolicyKind === "continuation") {
+      return { kind: "continuation", carry_ports: [] };
+    }
+    return {
+      kind: "pipelined_continuation",
+      carry_ports: [],
+      sequential_prefix_until_stage_id: sequentialPrefixStageId,
+    };
+  }, [
+    seedArtifactId,
+    seedContentSha256,
+    seedKind,
+    sequentialPrefixStageId,
+    statePolicyKind,
+  ]);
+
+  const fieldRetention = useMemo<StudyPipelineModalFieldRetentionPolicy>(
+    () => ({
+      policy: retentionPolicy,
+      top_k: retentionPolicy === "top_modes" ? retentionTopK : null,
+      stride: retentionPolicy === "stride" ? retentionStride : null,
+      store_equilibrium_m: storeEquilibriumM,
+    }),
+    [retentionPolicy, retentionStride, retentionTopK, storeEquilibriumM],
+  );
+
+  return (
+    <SweepCasePreviewTable
+      axes={axes}
+      combinator={combinator}
+      fieldRetention={fieldRetention}
+      statePolicy={statePolicy}
+      sweepLabel={sweepLabel}
+      onPreviewCaseIn3D={onPreviewCaseIn3D}
+    />
+  );
+}
+
 export function SweepLoopStageInspectorPanel({
   selection,
   testSnapshot,
+  onCommitSweep,
   onRunPilotCase,
   onPreviewCaseIn3D,
 }: InspectorPanelProps & {
   testSnapshot?: SweepLoopStageTestSnapshot;
+  onCommitSweep?: (
+    patch: StudyPipelineSweepPatchInput,
+  ) => Promise<boolean> | boolean;
   onRunPilotCase?: (req: SweepPilotRunRequest) => void | Promise<void>;
   onPreviewCaseIn3D?: (caseRow: SweepExpandedCaseRow) => void;
 }) {
@@ -978,6 +1454,7 @@ export function SweepLoopStageInspectorPanel({
     <SweepLoopStageInspectorPanelView
       selection={selection}
       testSnapshot={testSnapshot}
+      onCommitSweep={onCommitSweep}
       onPreviewCaseIn3D={onPreviewCaseIn3D}
       onRunPilotCase={onRunPilotCase}
     />
@@ -1012,7 +1489,7 @@ function ConnectedSweepLoopStageInspectorPanel({
       hydratedBaseline={hydratedBaseline}
       lastAuthoringError={lastAuthoringError}
       selection={selection}
-      onCommitSweep={(draft) => commitSweepLoopNode(draftToSweepPatchInput(draft))}
+      onCommitSweep={(patch) => commitSweepLoopNode(patch)}
       onPreviewCaseIn3D={onPreviewCaseIn3D}
       onRunPilotCase={onRunPilotCase}
     />
@@ -1030,11 +1507,18 @@ function SweepLoopStageInspectorPanelView({
 }: InspectorPanelProps & {
   hydratedBaseline?: SweepLoopStageDraft;
   lastAuthoringError?: string | null;
-  onCommitSweep?: (draft: SweepLoopStageDraft) => Promise<boolean>;
+  onCommitSweep?: (
+    patch: StudyPipelineSweepPatchInput,
+  ) => Promise<boolean> | boolean;
   onPreviewCaseIn3D?: (caseRow: SweepExpandedCaseRow) => void;
   onRunPilotCase?: (req: SweepPilotRunRequest) => void | Promise<void>;
   testSnapshot?: SweepLoopStageTestSnapshot;
 }) {
+  // Non-persisted runtime execution controls live outside the staged scene draft
+  // so editing them never dirties CommitBar or vanishes after Apply.
+  const [pilotPartition, setPilotPartition] = useState("proxima");
+  const [pilotFirst, setPilotFirst] = useState(true);
+
   const sweepId =
     testSnapshot?.id ??
     hydratedBaseline?.sweepId ??
@@ -1043,7 +1527,7 @@ function SweepLoopStageInspectorPanelView({
       : "sweep_1");
 
   const baseline = useMemo<SweepLoopStageDraft>(() => {
-    if (testSnapshot) return draftFromSnapshot(testSnapshot);
+    if (testSnapshot) return draftFromSweepSnapshot(testSnapshot);
     if (hydratedBaseline) return hydratedBaseline;
     return createFallbackSweepDraft(sweepId);
   }, [hydratedBaseline, sweepId, testSnapshot]);
@@ -1069,6 +1553,8 @@ function SweepLoopStageInspectorPanelView({
               sweepId: ctx.draft.sweepId,
               caseIndex: 0,
               label: ctx.draft.label || ctx.draft.sweepId,
+              partition: pilotPartition,
+              pilotFirst,
             };
             if (onRunPilotCase) {
               await onRunPilotCase(payload);
@@ -1087,11 +1573,15 @@ function SweepLoopStageInspectorPanelView({
             icon: Eye,
             onSelect: (ctx) => {
               const firstCase =
-                computeSweepAxisCaseCount(ctx.draft.axes, ctx.draft.combinator).count > 0
+                computeSweepAxisCaseCount(ctx.draft.axes, ctx.draft.combinator)
+                  .count > 0
                   ? {
                       caseIndex: 0,
                       caseId: "case_0000",
-                      tupleIndices: ctx.draft.axes.map(() => 0),
+                      tupleIndices:
+                        ctx.draft.combinator === "zip"
+                          ? [0]
+                          : ctx.draft.axes.map(() => 0),
                       axisValuesSi: Object.fromEntries(
                         ctx.draft.axes.map((a) => [a.name, a.values_si[0] ?? 0]),
                       ),
@@ -1141,10 +1631,11 @@ function SweepLoopStageInspectorPanelView({
         kindLabel: "Parametric sweep loop",
         entityId: sweepId,
         statePill: (d) => {
+          const errors = collectSweepValidationErrors(d);
           const countCheck = computeSweepAxisCaseCount(d.axes, d.combinator);
           const policy = statePolicyFromDraft(d);
-          if (countCheck.error) {
-            return { tone: "err", label: "Invalid axes" };
+          if (errors.length > 0 || countCheck.error) {
+            return { tone: "err", label: "Invalid sweep" };
           }
           const badge = formatSweepPolicyBadge(policy, countCheck.count, d.enabled);
           if (!d.enabled) {
@@ -1160,7 +1651,10 @@ function SweepLoopStageInspectorPanelView({
       facts: (d): readonly InspectorFact[] => {
         const count = computeSweepAxisCaseCount(d.axes, d.combinator).count;
         const policy = statePolicyFromDraft(d);
-        const scope = inferSweepInvalidationScope(d.axes, d.invalidationScopeOverride);
+        const scope = inferSweepInvalidationScope(
+          d.axes,
+          d.invalidationScopeOverride,
+        );
         const retention = fieldRetentionFromDraft(d);
         return [
           {
@@ -1177,7 +1671,12 @@ function SweepLoopStageInspectorPanelView({
             id: "invalidation",
             label: "Invalidation",
             value: formatInvalidationScopeLabel(scope),
-            tone: scope === "geometry_and_mesh" ? "warn" : undefined,
+            tone:
+              scope === "unknown"
+                ? "err"
+                : scope === "geometry_and_mesh"
+                  ? "warn"
+                  : undefined,
           },
           {
             id: "retention",
@@ -1274,6 +1773,7 @@ function SweepLoopStageInspectorPanelView({
               key: "seedKind",
               label: "Initial state seed",
               type: "select",
+              structural: true,
               showWhen: (d) => d.statePolicyKind === "independent",
               options: [
                 { value: "authored_initial_state", label: "Authored initial state" },
@@ -1288,6 +1788,28 @@ function SweepLoopStageInspectorPanelView({
               showWhen: (d) =>
                 d.statePolicyKind === "independent" &&
                 d.seedKind === "pinned_artifact",
+              validate: (val, d) =>
+                d.statePolicyKind === "independent" &&
+                d.seedKind === "pinned_artifact" &&
+                !val.trim()
+                  ? "Artifact ID is required for pinned_artifact seeding."
+                  : null,
+            },
+            {
+              key: "seedContentSha256",
+              label: "Pinned artifact SHA-256",
+              type: "text",
+              mono: true,
+              placeholder: "64-character hex SHA-256 digest",
+              showWhen: (d) =>
+                d.statePolicyKind === "independent" &&
+                d.seedKind === "pinned_artifact",
+              validate: (val, d) =>
+                d.statePolicyKind === "independent" &&
+                d.seedKind === "pinned_artifact" &&
+                !SWEEP_SHA256_HEX_RE.test(val.trim())
+                  ? "content_sha256 must be a 64-character hex SHA-256 digest."
+                  : null,
             },
             {
               key: "sequentialPrefixStageId",
@@ -1389,6 +1911,10 @@ function SweepLoopStageInspectorPanelView({
               type: "number",
               min: 0,
               showWhen: (d) => d.adaptiveEnabled,
+              validate: (val, d) =>
+                d.adaptiveEnabled && (!Number.isFinite(val) || val <= 0)
+                  ? "Minimum step width (SI) must be strictly positive."
+                  : null,
             },
             {
               key: "adaptiveOverlapTrigger",
@@ -1429,11 +1955,18 @@ function SweepLoopStageInspectorPanelView({
               type: "custom",
               wide: true,
               render: (ctx) => (
-                <SweepCasePreviewTable
+                <SweepCaseTableSectionHost
                   axes={ctx.draft.axes}
                   combinator={ctx.draft.combinator}
-                  fieldRetention={fieldRetentionFromDraft(ctx.draft)}
-                  statePolicy={statePolicyFromDraft(ctx.draft)}
+                  retentionPolicy={ctx.draft.retentionPolicy}
+                  retentionStride={ctx.draft.retentionStride}
+                  retentionTopK={ctx.draft.retentionTopK}
+                  seedArtifactId={ctx.draft.seedArtifactId}
+                  seedContentSha256={ctx.draft.seedContentSha256}
+                  seedKind={ctx.draft.seedKind}
+                  sequentialPrefixStageId={ctx.draft.sequentialPrefixStageId}
+                  statePolicyKind={ctx.draft.statePolicyKind}
+                  storeEquilibriumM={ctx.draft.storeEquilibriumM}
                   sweepLabel={ctx.draft.label || ctx.draft.sweepId}
                   onPreviewCaseIn3D={(row) => {
                     if (onPreviewCaseIn3D) {
@@ -1479,19 +2012,6 @@ function SweepLoopStageInspectorPanelView({
               max: MAX_SWEEP_WORKERS,
             },
             {
-              key: "partition",
-              label: "Slurm partition",
-              type: "text",
-              mono: true,
-              placeholder: "proxima",
-              showWhen: (d) => d.routingTarget !== "local",
-            },
-            {
-              key: "pilotFirst",
-              label: "Run Pilot Case (#0) for auto-sizing first",
-              type: "switch",
-            },
-            {
               type: "readonly",
               label: "Effective parallelism",
               format: (d) => {
@@ -1515,6 +2035,38 @@ function SweepLoopStageInspectorPanelView({
                   fieldRetentionFromDraft(d),
                 ),
             },
+            {
+              type: "custom",
+              label: "Pilot submission options (session-local)",
+              wide: true,
+              render: ({ draft }) => (
+                <div className="fm-sweep-runtime-sizing">
+                  {draft.routingTarget !== "local" ? (
+                    <label className="fm-sweep-axis-field">
+                      <span>Slurm partition</span>
+                      <Input
+                        aria-label="Slurm partition"
+                        placeholder="proxima"
+                        value={pilotPartition}
+                        onChange={(e) => setPilotPartition(e.target.value)}
+                      />
+                    </label>
+                  ) : null}
+                  <div className="fm-sweep-runtime-sizing__row">
+                    <span>Run Pilot Case (#0) for auto-sizing first</span>
+                    <Switch
+                      aria-label="Run Pilot Case (#0) for auto-sizing first"
+                      checked={pilotFirst}
+                      onCheckedChange={setPilotFirst}
+                    />
+                  </div>
+                  <p className="fm-sweep-runtime-sizing__hint">
+                    Session-local submission parameters used when launching Pilot Case (#0);
+                    not persisted in study_pipeline.v3.
+                  </p>
+                </div>
+              ),
+            },
           ],
           footer: (ctx) => (
             <Button
@@ -1526,6 +2078,8 @@ function SweepLoopStageInspectorPanelView({
                   sweepId: ctx.draft.sweepId,
                   caseIndex: 0,
                   label: ctx.draft.label || ctx.draft.sweepId,
+                  partition: pilotPartition,
+                  pilotFirst,
                 };
                 if (onRunPilotCase) {
                   void onRunPilotCase(payload);
@@ -1537,7 +2091,7 @@ function SweepLoopStageInspectorPanelView({
                 }
               }}
             >
-              <Play data-icon="inline-start" size={12} />
+              <Play aria-hidden="true" data-icon="inline-start" size={12} />
               Run Pilot Case (#0)
             </Button>
           ),
@@ -1545,7 +2099,10 @@ function SweepLoopStageInspectorPanelView({
       ],
       details: (d) => {
         const count = computeSweepAxisCaseCount(d.axes, d.combinator).count;
-        const scope = inferSweepInvalidationScope(d.axes, d.invalidationScopeOverride);
+        const scope = inferSweepInvalidationScope(
+          d.axes,
+          d.invalidationScopeOverride,
+        );
         const eff = computeEffectiveSweepParallelism(
           statePolicyFromDraft(d),
           count,
@@ -1557,7 +2114,8 @@ function SweepLoopStageInspectorPanelView({
           { label: "Invalidation scope", value: scope, mono: true },
           {
             label: "Child stages",
-            value: d.childStageIds.length > 0 ? d.childStageIds.join(", ") : "None",
+            value:
+              d.childStageIds.length > 0 ? d.childStageIds.join(", ") : "None",
             mono: true,
           },
           {
@@ -1570,6 +2128,7 @@ function SweepLoopStageInspectorPanelView({
       toPythonModuleSnippet: (d) => buildSweepPythonSnippet(d),
       commitBar: {
         mode: "staged",
+        lockReason: (draft) => collectSweepValidationErrors(draft)[0] ?? null,
         confirmApply: (draft, base) => {
           const prevScope = inferSweepInvalidationScope(
             base.axes,
@@ -1593,8 +2152,11 @@ function SweepLoopStageInspectorPanelView({
           return null;
         },
         onApply: async (draft) => {
+          if (collectSweepValidationErrors(draft).length > 0) {
+            return false;
+          }
           if (onCommitSweep) {
-            return onCommitSweep(draft);
+            return onCommitSweep(draftToSweepPatchInput(draft));
           }
           return true;
         },
@@ -1605,10 +2167,42 @@ function SweepLoopStageInspectorPanelView({
       onCommitSweep,
       onPreviewCaseIn3D,
       onRunPilotCase,
+      pilotFirst,
+      pilotPartition,
       sweepId,
       titleLabel,
     ],
   );
 
-  return <StageSpecHost baseline={baseline} selection={selection} spec={spec} />;
+  return (
+    <StageSpecHost
+      baseline={baseline}
+      deriveFieldPatch={(key, value) => {
+        if (
+          key === "adaptiveEnabled" ||
+          key === "adaptiveMaxDepth" ||
+          key === "adaptiveMaxAdditionalCases" ||
+          key === "adaptiveMinStepSi" ||
+          key === "adaptiveOverlapTrigger" ||
+          key === "adaptiveEquilibriumJumpTrigger" ||
+          key === "adaptiveHolonomyTrigger"
+        ) {
+          return { hasAdaptiveBisection: true };
+        }
+        if (key === "routingTarget") {
+          const nextTarget = value as SweepLoopStageDraft["routingTarget"];
+          return {
+            hasComputeRouting: true,
+            routingDefaultRaw: defaultWireRoutingForTarget(nextTarget),
+          };
+        }
+        if (key === "maxWorkers") {
+          return { hasComputeRouting: true };
+        }
+        return null;
+      }}
+      selection={selection}
+      spec={spec}
+    />
+  );
 }
