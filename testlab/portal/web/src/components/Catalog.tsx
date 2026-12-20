@@ -162,7 +162,7 @@ export function Catalog({
   provisionSlots = [],
   buildInventories = [],
   environments = [],
-  selectedEnvironmentId = "",
+  selectedEnvironmentId: _selectedEnvironmentId = "",
   batchQueueing = false,
   onRunBatch,
 }: CatalogProps) {
@@ -204,11 +204,8 @@ export function Catalog({
 
   const effectiveBatchEnvId = useMemo(() => {
     if (batchEnvId && modeEnvs.some((e) => e.environment_id === batchEnvId)) return batchEnvId;
-    if (selectedEnvironmentId && modeEnvs.some((e) => e.environment_id === selectedEnvironmentId)) {
-      return selectedEnvironmentId;
-    }
-    return modeEnvs[0]?.environment_id ?? "";
-  }, [batchEnvId, modeEnvs, selectedEnvironmentId]);
+    return "";
+  }, [batchEnvId, modeEnvs]);
 
   const targetOptions = useMemo(
     () =>
@@ -530,6 +527,7 @@ export function Catalog({
                     value={effectiveBatchEnvId}
                     onChange={(e) => setBatchEnvId(e.target.value)}
                   >
+                    <option value="">Automatyczne (wg scenariusza)</option>
                     {modeEnvs.map((env) => (
                       <option key={env.environment_id} value={env.environment_id}>
                         {env.name}

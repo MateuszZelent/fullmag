@@ -339,8 +339,8 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
       const query = prepare.mock.calls.map(call => call.arguments[0]).find(sql => /FROM lab_runs\b/i.test(sql));
       prepare.mock.restore();
       assert.ok(query);
-      const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(sha2, sha2);
-      assert.match(JSON.stringify(plan), /idx_lab_runs_diff_base/);
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all("master", "master");
+      assert.match(JSON.stringify(plan), /idx_lab_runs_scenario_(ref_)?diff_base/);
       assert.doesNotMatch(JSON.stringify(plan), /USE TEMP B-TREE FOR DISTINCT/);
 
       store.upsertCommitDiff({
@@ -369,6 +369,294 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
       assert.equal(rerunOut.enqueued.length, 1);
       assert.equal(rerunOut.enqueued[0]?.scenario_id, "unit-storage-guard");
       assert.equal(rerunOut.enqueued[0]?.requested_commit_sha, sha2);
+    });
+  });
+
+  it("bounds getMissingDiffPairs to latest verified scenario baselines, prunes obsolete commit_diffs, and reverts undelivered claims cleanly", () => {
+    withStore((store) => {
+      const db = store["db"];
+      const syncMode = db.prepare("PRAGMA synchronous;").get() as { synchronous?: number };
+      assert.equal(Number(syncMode.synchronous), 1, "WAL mode must use PRAGMA synchronous = NORMAL (1)");
+
+      const shaOld = "a".repeat(40);
+      const shaLatest = "b".repeat(40);
+      const shaMaster = "c".repeat(40);
+      const shaRetiredHead = "d".repeat(40);
+
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "unit-diff-bound",
+          title: "Diff bound check",
+          goal: "Ensure obsolete historical SHAs do not accumulate in commit_diffs",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          test_level: "unit",
+          purposes: ["pr_gate"],
+          product_area: "storage_build",
+          evidence_tier: "source_unit",
+          execution_adapter: "external_ci",
+          watch_paths: ["scripts/**"],
+          steps: [{ step_id: "s1", action: "Run unit check" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+      ]);
+
+      // Older run followed by newer run on the same scenario
+      store.ingestExternalReport({
+        scenario_id: "unit-diff-bound",
+        provider: "github_actions",
+        external_run_id: "2001",
+        ref_name: "master",
+        commit_sha: shaOld,
+        verdict: "passed",
+        finished_at: "2026-12-01T10:00:00.000Z",
+        cases: [{ name: "old", status: "passed" }],
+      });
+      store.ingestExternalReport({
+        scenario_id: "unit-diff-bound",
+        provider: "github_actions",
+        external_run_id: "2002",
+        ref_name: "master",
+        commit_sha: shaLatest,
+        verdict: "passed",
+        finished_at: "2026-12-02T10:00:00.000Z",
+        cases: [{ name: "latest", status: "passed" }],
+      });
+
+      store.upsertRemoteRef({
+        ref_name: "master",
+        ref_kind: "branch",
+        commit_sha: shaMaster,
+        source: "github_api",
+      });
+
+      // Only shaLatest (not superseded shaOld) is requested against shaMaster
+      assert.deepEqual(store.getMissingDiffPairs("master"), [
+        { base_sha: shaLatest, head_sha: shaMaster },
+      ]);
+
+      // Batch upsert + prune obsolete head_sha while retaining active remote_refs head
+      const upserted = store.upsertCommitDiffsBatch([
+        {
+          base_sha: shaLatest,
+          head_sha: shaMaster,
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
+          changed_files: ["scripts/a.py"],
+          source: "provisioner_git",
+        },
+        {
+          base_sha: shaOld,
+          head_sha: shaRetiredHead,
+          status: "ahead",
+          ahead_by: 2,
+          behind_by: 0,
+          changed_files: ["scripts/b.py"],
+          source: "provisioner_git",
+        },
+      ]);
+      assert.equal(upserted, 2);
+
+      // Backdate the retired diff by 48h and verify pruneObsoleteCommitDiffs deletes only it
+      db.prepare("UPDATE commit_diffs SET synced_at = ? WHERE head_sha = ?").run(
+        "2026-12-01T00:00:00.000Z",
+        shaRetiredHead,
+      );
+      const pruned = store.pruneObsoleteCommitDiffs({
+        force: true,
+        maxAgeHours: 24,
+        nowMs: Date.parse("2026-12-05T00:00:00.000Z"),
+      });
+      assert.equal(pruned, 1);
+      assert.equal(store.getCommitDiff(shaOld, shaRetiredHead), null);
+      assert.ok(store.getCommitDiff(shaLatest, shaMaster));
+
+      // Verify releaseUndeliveredClaim restores queued state, frees exclusive reservations, and keeps fencing
+      store.createScenarioDraft({
+        scenario_id: "ui-ghost-claim-check",
+        title: "UI Ghost Claim Guard",
+        goal: "Verify undelivered claim rollback",
+        author: "tester",
+        mode: "ui",
+        ui_scope: "interface_only",
+        target: "fullmag-control-room",
+        test_level: "ui_e2e",
+        product_area: "control_room",
+        purposes: ["regression"],
+        entrypoint_source: "export default async function() {}",
+        steps: [{ step_id: "open", action: "open" }],
+        assertions: [
+          {
+            assertion_id: "a_ui",
+            step_id: "open",
+            kind: "ui.visible",
+            locator: { test_id: "viewport-canvas" },
+            expected: true,
+          },
+        ],
+      });
+      store.registerWorker({
+        worker_id: "runner-ui-ghost",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      const { run } = store.enqueueRun({
+        scenario_id: "ui-ghost-claim-check",
+        environment_id: "env-fullmag-ui",
+        target_commit: shaMaster,
+        requested_target_kind: "commit_sha",
+        provision_mode: "none",
+      });
+      const claim1 = store.claimNextAttempt({
+        worker_id: "runner-ui-ghost",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      assert.ok(claim1);
+      assert.equal(claim1.lease_generation, 1);
+      assert.equal(store.getRun(run.lab_run_id)?.status, "running");
+
+      // Wrong generation is rejected
+      assert.equal(store.releaseUndeliveredClaim(claim1.attempt_id, "runner-ui-ghost", 99), false);
+      // Matching generation reverts cleanly to queued and frees browser_session reservation
+      assert.equal(store.releaseUndeliveredClaim(claim1.attempt_id, "runner-ui-ghost", 1), true);
+      const afterRelease = store.getRun(run.lab_run_id)!;
+      assert.equal(afterRelease.status, "queued");
+      assert.equal(afterRelease.attempts[0]?.status, "queued");
+      assert.equal(afterRelease.attempts[0]?.claimed_by_worker_id, null);
+
+      // Re-claim succeeds immediately with monotonic generation 2 (old gen 1 stays fenced)
+      const claim2 = store.claimNextAttempt({
+        worker_id: "runner-ui-ghost",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      assert.ok(claim2);
+      assert.equal(claim2.attempt_id, claim1.attempt_id);
+      assert.equal(claim2.lease_generation, 2);
+
+      // Once running (heartbeat received), releaseUndeliveredClaim refuses to revert
+      store.heartbeatAttempt(claim2.attempt_id, {
+        worker_id: "runner-ui-ghost",
+        lease_token: claim2.lease_token,
+        lease_generation: claim2.lease_generation,
+      });
+      assert.equal(store.releaseUndeliveredClaim(claim2.attempt_id, "runner-ui-ghost", 2), false);
+
+      // Verify per-attempt attempt_logs rolling cap (<= 2000 lines, preserving head + tail)
+      for (let batch = 0; batch < 5; batch += 1) {
+        const lines = Array.from({ length: 500 }, (_, idx) => ({
+          stage_key: "execution" as const,
+          stream: "stdout" as const,
+          line: `line-${batch * 500 + idx}`,
+        }));
+        store.appendAttemptLogs(claim2.attempt_id, {
+          worker_id: "runner-ui-ghost",
+          lease_token: claim2.lease_token,
+          lease_generation: claim2.lease_generation,
+          lines,
+        });
+      }
+      const logCountRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM attempt_logs WHERE attempt_id = ?")
+        .get(claim2.attempt_id) as { cnt?: number };
+      assert.equal(Number(logCountRow.cnt), 2000, "attempt_logs must cap at 2000 lines per attempt");
+      const headLogs = db
+        .prepare("SELECT line FROM attempt_logs WHERE attempt_id = ? ORDER BY log_id ASC LIMIT 10")
+        .all(claim2.attempt_id) as Array<{ line?: string }>;
+      const lastLog = db
+        .prepare("SELECT line FROM attempt_logs WHERE attempt_id = ? ORDER BY log_id DESC LIMIT 1")
+        .get(claim2.attempt_id) as { line?: string };
+      assert.ok(
+        headLogs.some((r) => r.line === "line-0"),
+        "earliest startup header lines must be preserved",
+      );
+      assert.equal(lastLog.line, "line-2499", "latest failure tail lines must be preserved");
+
+      // Verify pruneDatabaseBloat cleans old exploratory logs & passed CI cases while keeping recent/failed ones
+      const oldJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        payload: { test: true },
+      });
+      db.prepare(
+        "UPDATE provision_jobs SET status = 'completed', finished_at = ?, updated_at = ? WHERE job_id = ?",
+      ).run("2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z", oldJob.job_id);
+      const bloatReport = store.pruneDatabaseBloat({
+        nowMs: Date.parse("2026-12-10T00:00:00.000Z"),
+        keepRecentProvisionJobs: 0,
+        provisionJobMaxAgeDays: 7,
+      });
+      assert.equal(bloatReport.provision_jobs_deleted, 1);
+    });
+
+    // Verify cancel_requested_at on a claimed attempt causes releaseUndeliveredClaim to finalize as cancelled
+    withStore((store) => {
+      const shaMaster = "c".repeat(40);
+      store.createScenarioDraft({
+        scenario_id: "ui-cancel-undelivered",
+        title: "UI Cancel Undelivered",
+        goal: "Verify cancelled run is not re-queued on undelivered claim",
+        author: "tester",
+        mode: "ui",
+        ui_scope: "interface_only",
+        target: "fullmag-control-room",
+        test_level: "ui_e2e",
+        product_area: "control_room",
+        purposes: ["regression"],
+        entrypoint_source: "export default async function() {}",
+        steps: [{ step_id: "open", action: "open" }],
+        assertions: [
+          {
+            assertion_id: "a_ui",
+            step_id: "open",
+            kind: "ui.visible",
+            locator: { test_id: "viewport-canvas" },
+            expected: true,
+          },
+        ],
+      });
+      store.registerWorker({
+        worker_id: "runner-ui-cancel",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      const { run } = store.enqueueRun({
+        scenario_id: "ui-cancel-undelivered",
+        environment_id: "env-fullmag-ui",
+        target_commit: shaMaster,
+        requested_target_kind: "commit_sha",
+        provision_mode: "none",
+      });
+      const claim = store.claimNextAttempt({
+        worker_id: "runner-ui-cancel",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      assert.ok(claim);
+      store.cancelRun(run.lab_run_id, "operator");
+      assert.equal(store.releaseUndeliveredClaim(claim.attempt_id, "runner-ui-cancel", claim.lease_generation), true);
+      const after = store.getRun(run.lab_run_id)!;
+      assert.equal(after.status, "cancelled");
+      assert.equal(after.verdict, "cancelled");
+      assert.equal(after.attempts[0]?.status, "cancelled");
     });
   });
 });

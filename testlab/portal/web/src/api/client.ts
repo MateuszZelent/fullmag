@@ -1143,4 +1143,19 @@ export const testlabApi = {
       },
     );
   },
+
+  async resetExecutionHistory(): Promise<{
+    ok: boolean;
+    report: {
+      deleted_counts: Record<string, number>;
+      removed_artifact_entries: number;
+      db_size_before_bytes: number | null;
+      db_size_after_bytes: number | null;
+    };
+  }> {
+    return apiRequest("/api/admin/maintenance/reset-history", {
+      method: "POST",
+      body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+    });
+  },
 };
