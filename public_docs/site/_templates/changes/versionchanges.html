@@ -18,21 +18,30 @@
   <meta name="color-scheme" content="light dark">
   <script src="../_static/fullmag-theme-preference.js"></script>
   <script src="../_static/fullmag-docs-theme.js"></script>
+  <link rel="icon" href="../_static/fullmag-favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../_static/theme.css">
+  <link rel="stylesheet" href="../_static/product-chrome.css">
   <style>
-    :root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
-    body { max-width: 70ch; margin: 2rem auto; padding: 0 1.25rem 3rem; overflow-wrap: anywhere; }
+    @font-face { font-family: Inter; src: url("../_static/InterVariable-v4.1.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+    :root { color-scheme: light dark; font: 1rem/1.65 Inter, Arial, sans-serif; color: var(--ink); background: var(--surface); }
+    body { margin: 0; overflow-wrap: anywhere; }
+    .version-changes-main { max-width: 80ch; margin: 36px auto; padding: 0 var(--product-gutter) 3rem; }
+    .version-changes-main h1 { font-size: clamp(2rem,4vw,3rem); font-weight: 625; letter-spacing: -.05em; }
+    .version-changes-main h2 { font-size: 1.5rem; font-weight: 625; letter-spacing: -.035em; }
+    .version-changes-main p, .version-changes-main li { color: var(--text); }
     h1, h2 { line-height: 1.25; margin: 1.5em 0 .5em; }
     ul { padding-inline-start: 1.25rem; }
     li { margin-block: 1em; }
-    a { color: #044ee0; text-underline-offset: .15em; }
+    .version-changes-main a { color: var(--blue); text-underline-offset: .15em; }
     li a { font-size: .875em; }
-    html[data-theme="dark"] a { color: #89b4fa; }
-    @media (prefers-color-scheme: dark) { html:not([data-theme]) a { color: #89b4fa; } }
+
   </style>
 </head>
-<body>
-  <a href="../index.html">{{ docstitle|e }}</a>
-  <main>
+<body id="top">
+  {% set product_header %}{% include "header.html" %}{% endset %}
+  {{ product_header | replace("@@HOME@@", "https://fullmag.mzelent.pl/") | replace("@@BRAND_LOGO@@", "../_static/fullmag-favicon.svg") | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors") | replace("@@AUTHORS_CURRENT@@", "false") | replace("@@DOCS_LINK@@", "../index.html") | replace("@@DOCS_CURRENT@@", "location") | safe }}
+  <main id="main" class="version-changes-main">
+    <a href="../index.html">Documentation ↗</a>
     <h1>Changes in {{ version|e }}</h1>
     <p>Automatically generated list of changes by page.</p>
     {% for (page, title), items in otherchanges %}
@@ -48,5 +57,6 @@
     {{ entries(apichanges) }}
     {% endif %}
   </main>
+  <script src="../_static/product-navigation.js"></script>
 </body>
 </html>

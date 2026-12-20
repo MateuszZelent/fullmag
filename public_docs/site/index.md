@@ -8,66 +8,33 @@ source_of_truth: readme.md
 ---
 
 (public-docs-root)=
-# FullMag
+# FullMag documentation
 
-<div class="fm-home-masthead">
-  <div class="fm-home-masthead__brand">
-    <img src="https://raw.githubusercontent.com/MateuszZelent/fullmag/master/docs/fullmag-logo-traced-optimized.svg" alt="FullMag logo" loading="lazy" />
-    <p class="fm-home-eyebrow">Finite-difference and finite-element micromagnetics</p>
-  </div>
-  <div class="fm-home-masthead__authors">
-    <p class="fm-home-label">Authors</p>
-    <p><strong>Dr Mateusz Zelent</strong><br />RPTU Kaiserslautern-Landau</p>
-    <p><strong>Dr Mateusz Gołębiewski</strong><br />Adam Mickiewicz University, Poznań</p>
-    <p><strong>Uladzislau Makartsou</strong><br />Adam Mickiewicz University, Poznań</p>
-    <p><strong>Prof. Philipp Pirro</strong><br />RPTU Kaiserslautern-Landau</p>
-  </div>
-  <div class="fm-home-masthead__funding">
-    <svg viewBox="0 0 54 36" role="img" aria-label="European Union flag" xmlns="http://www.w3.org/2000/svg">
-      <rect width="54" height="36" rx="2" fill="#003399" />
-      <defs>
-        <polygon id="fm-masthead-eu-star" points="0,-1.65 0.37,-0.51 1.57,-0.51 0.60,0.20 0.97,1.33 0,0.63 -0.97,1.33 -0.60,0.20 -1.57,-0.51 -0.37,-0.51" fill="#FFCC00" />
-      </defs>
-      <use href="#fm-masthead-eu-star" transform="translate(27.00, 7.50)" />
-      <use href="#fm-masthead-eu-star" transform="translate(32.25, 8.91)" />
-      <use href="#fm-masthead-eu-star" transform="translate(36.09, 12.75)" />
-      <use href="#fm-masthead-eu-star" transform="translate(37.50, 18.00)" />
-      <use href="#fm-masthead-eu-star" transform="translate(36.09, 23.25)" />
-      <use href="#fm-masthead-eu-star" transform="translate(32.25, 27.09)" />
-      <use href="#fm-masthead-eu-star" transform="translate(27.00, 28.50)" />
-      <use href="#fm-masthead-eu-star" transform="translate(21.75, 27.09)" />
-      <use href="#fm-masthead-eu-star" transform="translate(17.91, 23.25)" />
-      <use href="#fm-masthead-eu-star" transform="translate(16.50, 18.00)" />
-      <use href="#fm-masthead-eu-star" transform="translate(17.91, 12.75)" />
-      <use href="#fm-masthead-eu-star" transform="translate(21.75, 8.91)" />
-    </svg>
-    <div>
-      <p class="fm-home-label">EU Horizon Europe · MSCA</p>
-      <p>Funded by the <strong>European Union</strong> under <strong>HORIZON-MSCA-2024-PF-01</strong>, Grant Agreement No. <strong>101208951 (CNMA)</strong>.</p>
-      <p><a href="acknowledgements/index.html">Acknowledgements &amp; citations →</a></p>
-    </div>
+<div class="fm-doc-home-intro">
+  <p class="fm-doc-lead">Build, run and analyze micromagnetic simulations.</p>
+  <p>Work in Python or Control Room with finite differences (FDM) or finite elements (FEM). Start with a film relaxation, then inspect the magnetization or calculate a spin-wave spectrum.</p>
+  <div class="fm-home-actions">
+    <a class="fm-home-action fm-home-action--primary" href="getting-started/index.html">Get started →</a>
+    <a class="fm-home-action" href="python-api/index.html">Python API ↗</a>
   </div>
 </div>
 
-<div class="fm-home-intro">
-  <h2>Simulate a magnetic film, follow its motion or find its resonances.</h2>
-  <p>Build a model in Python or Control Room. Choose a regular grid for finite differences (FDM) or a mesh that follows the sample boundary for finite elements (FEM). Start with a film relaxation, then inspect the magnetization or calculate a spin-wave spectrum.</p>
+## Explore the documentation
 
-  <div class="fm-home-actions">
-    <a class="fm-home-action fm-home-action--primary" href="getting-started/index.html">Getting started</a>
-    <a class="fm-home-action" href="tutorials/eigensolve.html">Eigenmodes and dispersion</a>
-    <a class="fm-home-action" href="tutorials/index.html">Tutorials</a>
-    <a class="fm-home-action" href="getting-started/interactive-python.html">Live Python (REPL)</a>
-    <a class="fm-home-action" href="frontend/index.html">Control Room</a>
-    <a class="fm-home-action" href="backend/index.html">Physics and solvers</a>
-    <a class="fm-home-action" href="python-api/index.html">Python API</a>
-    <a class="fm-home-action" href="examples/index.html">Examples</a>
-    <a class="fm-home-action" href="validation/index.html">Validation</a>
-    <a class="fm-home-action" href="acknowledgements/index.html">Acknowledgements &amp; EU Grant</a>
-    <a class="fm-home-action" href="changelog/index.html">Changelog</a>
-    <a class="fm-home-action" href="https://fullmag.mzelent.pl/">FullMag website</a>
-    <a class="fm-home-action" href="https://github.com/MateuszZelent/fullmag">GitHub</a>
-  </div>
+<div class="fm-doc-home-grid">
+  <a class="fm-doc-home-card" href="getting-started/index.html"><span class="fm-doc-home-card__title">Getting started<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Install FullMag, create a first study and choose a solver.</span></a>
+  <a class="fm-doc-home-card" href="tutorials/index.html"><span class="fm-doc-home-card__title">Tutorials<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Follow worked examples for relaxation, spin waves and resonances.</span></a>
+  <a class="fm-doc-home-card" href="frontend/index.html"><span class="fm-doc-home-card__title">Control Room<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Build a geometry, configure a study and inspect fields and spectra.</span></a>
+  <a class="fm-doc-home-card" href="python-api/index.html"><span class="fm-doc-home-card__title">Python API<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Script models, configure stages and inspect reproducible outputs.</span></a>
+  <a class="fm-doc-home-card" href="backend/index.html"><span class="fm-doc-home-card__title">Physics and solvers<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Explore interactions, discretizations and CPU/GPU solver choices.</span></a>
+  <a class="fm-doc-home-card" href="validation/index.html"><span class="fm-doc-home-card__title">Validation<span class="fm-doc-home-card__arrow" aria-hidden="true">↗</span></span><span class="fm-doc-home-card__summary">Compare results with standard problems and published benchmarks.</span></a>
+</div>
+
+<div class="fm-doc-home-related">
+  <a href="tutorials/eigensolve.html">Eigenmodes and dispersion ↗</a>
+  <a href="getting-started/interactive-python.html">Live Python (REPL) ↗</a>
+  <a href="examples/index.html">Examples ↗</a>
+  <a href="changelog/index.html">Changelog ↗</a>
 </div>
 
 ```{figure} /_static/images/ui/control-room-workspace-overview.png
@@ -108,6 +75,17 @@ The [Python package](https://pypi.org/project/fullmag/) lets you create a study
 locally. A running FullMag instance performs the calculation. Check the
 {doc}`run record <architecture/provenance>` for the mesh, solver and device
 used to produce a result.
+
+## Project and contributors
+
+<div class="fm-doc-home-credit">
+  <div><strong>Dr Mateusz Zelent</strong>RPTU Kaiserslautern-Landau</div>
+  <div><strong>Dr Mateusz Gołębiewski</strong>Adam Mickiewicz University, Poznań</div>
+  <div><strong>Uladzislau Makartsou</strong>Adam Mickiewicz University, Poznań</div>
+  <div><strong>Prof. Philipp Pirro</strong>RPTU Kaiserslautern-Landau</div>
+</div>
+
+See the [FullMag authors](https://fullmag.mzelent.pl/authors), {doc}`acknowledgements/index` and [GitHub repository](https://github.com/MateuszZelent/fullmag).
 
 ## Funding & European Union grant acknowledgement
 

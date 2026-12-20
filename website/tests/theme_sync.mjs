@@ -133,6 +133,24 @@ async function assertWebsite(page, expected, effective = expected) {
   );
 }
 
+async function productChrome(page) {
+  await page.evaluate(() => document.fonts.ready);
+  return page.locator(".fm-product-header").evaluate((header) => {
+    const row = header.querySelector(".header-inner");
+    const brand = header.querySelector(".brand");
+    return {
+      background: getComputedStyle(document.documentElement).backgroundColor,
+      font: getComputedStyle(header).fontFamily,
+      brandSize: getComputedStyle(brand).fontSize,
+      gutter: row.getBoundingClientRect().left,
+      height: header.getBoundingClientRect().height,
+      links: [...header.querySelectorAll("#navigation a")].map((link) =>
+        link.textContent.trim(),
+      ),
+    };
+  });
+}
+
 const browser = await chromium.launch({ headless: true });
 try {
   const context = await makeContext(browser);
@@ -152,6 +170,7 @@ try {
   await page.reload();
   await assertWebsite(page, "dark");
   await assertCookie(context, "dark");
+  const websiteChrome = await productChrome(page);
   await page
     .locator("nav")
     .getByRole("link", { name: "Documentation" })
@@ -161,10 +180,60 @@ try {
   await assertDocs(page, "dark");
 
   if (docsRoot) {
+    assert.deepEqual(await productChrome(page), websiteChrome);
+    assert.equal(
+      await page
+        .locator('#navigation a[aria-current="page"]')
+        .innerText()
+        .then((text) => text.trim()),
+      "Documentation",
+    );
+    assert.ok(await page.locator(".fm-doc-home-grid").isVisible());
+    assert.ok(await page.locator(".fm-doc-global").isVisible());
+    assert.ok(await page.locator(".fm-doc-local").isVisible());
+    for (const width of [320, 390, 768, 1024, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth + 1,
+        ),
+        `Docs fit at ${width}px`,
+      );
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.locator(".menu-toggle .menu-icon").isVisible());
+    await page.getByRole("button", { name: "Menu" }).click();
+    assert.ok(await page.locator("#navigation").isVisible());
+    await page.keyboard.press("Escape");
+    await page.locator("#navigation").waitFor({ state: "hidden" });
+    await page.locator('label[for="primary-drawer"]').first().click();
+    assert.ok(await page.locator("#primary-drawer").isChecked());
+    await page.waitForFunction(() => {
+      const menu = document.querySelector(".drawer-side .global-toc");
+      const bounds = menu?.getBoundingClientRect();
+      return bounds && bounds.right > 0 && bounds.left < innerWidth;
+    });
+    await page.setViewportSize({ width: 1440, height: 980 });
     await page.goto(docs + "/getting-started/index.html");
     await assertDocs(page, "dark");
+    assert.equal(
+      await page
+        .locator('#navigation a[aria-current="location"]')
+        .innerText()
+        .then((text) => text.trim()),
+      "Documentation",
+    );
+    await page.getByRole("button", { name: "Search documentation" }).click();
+    await page.waitForFunction(
+      () => document.getElementById("searchModal").open,
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(
+      () => !document.getElementById("searchModal").open,
+    );
     await page.goto(docs + "/version-changes/index.html");
     await assertDocs(page, "dark");
+    assert.ok(await page.locator(".fm-product-header").isVisible());
     await page.goto(docs);
     await assertDocs(page, "dark");
   }
@@ -242,6 +311,18 @@ try {
       );
   });
   await frame.locator('html[data-theme="dark"]').waitFor({ state: "attached" });
+  if (docsRoot) {
+    assert.ok(await frame.locator("#main-header").isHidden());
+    assert.ok(await frame.locator(".fm-doc-embedded-footer").isVisible());
+    assert.equal(
+      await frame
+        .locator("html")
+        .evaluate((root) =>
+          getComputedStyle(root).getPropertyValue("--fm-docs-bg-app").trim(),
+        ),
+      "#1e1e2e",
+    );
+  }
   await assertCookie(embedded, "dark");
   await embedded.close();
 

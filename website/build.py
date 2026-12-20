@@ -57,6 +57,8 @@ def build(output: Path, docs_base: str) -> None:
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
+        html = html.replace("@@AUTHORS_URL@@", "authors.html").replace("@@BRAND_LOGO@@", "assets/logo.svg")
+        html = html.replace("@@DOCS_LINK@@", docs_base + "/").replace("@@DOCS_CURRENT@@", "false")
         html = html.replace("@@DOCS_BASE@@", docs_base).replace("@@BIBTEX@@", escape(bibtex))
         page.write_text(html, encoding="utf-8")
     assets = output / "assets"

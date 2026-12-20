@@ -7,6 +7,10 @@
         <symbol id="icon-moon" viewBox="0 0 24 24">
           <path d="M21 13.4A9 9 0 0 1 10.6 3a9 9 0 1 0 10.4 10.4z"/>
         </symbol>
+        <symbol id="icon-search" viewBox="0 0 24 24">
+          <circle cx="10.8" cy="10.8" r="6.8" />
+          <path d="m16 16 4.5 4.5" />
+        </symbol>
         <symbol id="icon-menu" viewBox="0 0 24 24">
           <path d="M3 6h18M3 12h18M3 18h18" />
         </symbol>
@@ -64,11 +68,11 @@
         </symbol>
       </defs>
     </svg>
-    <a class="skip-link" href="#main">Skip to content</a>
-    <header class="header">
+    <a class="skip-link fm-product-skip" href="#main">Skip to content</a>
+    <header class="header fm-product-header">
       <div class="shell header-inner">
         <a class="brand" href="@@HOME@@#top" aria-label="FullMag home"
-          ><img src="assets/logo.svg" width="38" height="38" alt="" />FullMag</a
+          ><img src="@@BRAND_LOGO@@" width="38" height="38" alt="" />FullMag</a
         >
         <button
           class="menu-toggle"
@@ -77,9 +81,9 @@
           aria-expanded="false"
           aria-controls="navigation"
         >
-          <svg class="icon menu" aria-hidden="true">
+          <svg class="icon menu-icon" aria-hidden="true">
             <use href="#icon-menu"></use></svg
-          ><svg class="icon close" aria-hidden="true">
+          ><svg class="icon close-icon" aria-hidden="true">
             <use href="#icon-close"></use>
           </svg>
         </button>
@@ -88,8 +92,8 @@
           <a href="@@HOME@@#engines">Technology</a>
           <a href="@@HOME@@#workspace">Control Room</a>
           <a href="@@HOME@@#validation">Validation</a>
-          <a href="authors.html" aria-current="@@AUTHORS_CURRENT@@">Authors</a>
-          <a href="@@DOCS_BASE@@/"
+          <a href="@@AUTHORS_URL@@" aria-current="@@AUTHORS_CURRENT@@">Authors</a>
+          <a href="@@DOCS_LINK@@" aria-current="@@DOCS_CURRENT@@"
             >Documentation
             <svg class="icon up" aria-hidden="true">
               <use href="#icon-up"></use></svg
@@ -104,7 +108,7 @@
             <use href="#icon-source"></use></svg
           ><span>GitHub</span></a
         >
-        <button type="button" class="theme-toggle" hidden>
+        <button type="button" class="theme-toggle" data-fullmag-theme-toggle hidden>
           <svg class="icon" data-theme-icon="light" aria-hidden="true"><use href="#icon-sun"></use></svg>
           <svg class="icon" data-theme-icon="dark" aria-hidden="true"><use href="#icon-moon"></use></svg>
           <span class="sr-only"></span>
