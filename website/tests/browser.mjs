@@ -373,6 +373,7 @@ try {
       document.querySelector('meta[name="color-scheme"]').content === "dark",
   );
   await themed.locator("nav").getByRole("link", { name: "Authors" }).click();
+  await themed.waitForLoadState("load");
   assert.equal(await background(themed), "rgb(13, 21, 35)");
   await themed.reload();
   assert.equal(await renderedScheme(themed), "dark");
