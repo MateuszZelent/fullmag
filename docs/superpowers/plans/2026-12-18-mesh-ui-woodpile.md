@@ -166,6 +166,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `b9ff67a60a30dd6677cc73180f2cfbbf4708ebd0` — zwarty JSON dla dużych tablic po aktualizacji diagnostyki, bez zmiany limitów. Na dwóch zachowanych punktach odtworzono przekroczenie limitu i potwierdzono poprawność danych w rozmiarze poniżej limitu. Sprawdzono YAML i 60 testów kontrolera. Dodano regresję Rust z pozytywną i negatywną kontrolą rozmiaru oraz sprawdzeniem indeksu v3.
 - `9f2ef7a815919390a1bd592a97af92ccb8ee3a4c` — w próbach R3 ograniczenie rozmiaru bazy do 128, sprawdzenie styczności i zgodności rejestrów zbieżności, jawny brak potwierdzenia fizyki. Dwa testy R3 i kontroler wykazały brakujące zabezpieczenia. Po zmianie 30 testów pomiarowych i 60 kontrolera przeszło. Odczyt obu rzeczywistych punktów odrzucił pierwszy numerycznie, a drugi poprawnie pozostawił bez kwalifikacji fizycznej. Walidacja noty naukowej przeszła.
 
+- `1ca721984c1223a5438b49beb4bd68d5dd0cd3ea` — raport porównania tekstury 3D i dwóch prób dynamiki, instrukcja użycia w Control Room i Pythonie, rzeczywisty zrzut Edge, wizualizacja wektorów z potwierdzonego stanu. Walidacja map źródeł, odsyłaczy i przykładów oraz kontrola granic dokumentacji publicznej przeszły. Przegląd niezależny potwierdził zgodność obu pól z raportem i brak koniecznych korekt w zapisie metadanych i odczycie rejestru.
+- `8edc01a2e6ad3a1126d8e1c0dc11e101a6e72350` — [test przeglądarkowy](https://github.com/MateuszZelent/fullmag/actions/runs/50672895207/job/156361296337) doliczył odczyt statusu konta MicroLab do 14 wywołań edycji tekstury. Odtworzono błąd z zarejestrowanej sekwencji. Osobno rozliczono jeden odczyt w tle, zachowując ślad, limit całego dokumentu i liczenie każdego zapisu oraz ponownego odczytu. Przeszło pięć testów Node, odtworzenie żądań z CI i kontrola składni.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
