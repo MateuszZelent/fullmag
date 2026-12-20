@@ -6,7 +6,7 @@ The product tour uses three Control Room captures from [one periodic film study]
 
 The homepage and Authors page share `header.html`, `footer.html` and `site/navigation.js`. The author order and affiliations follow [the Zenodo record](../.zenodo.json), and roles follow the [acknowledgements](../public_docs/site/acknowledgements/index.md). The citation and download both use [CITATION.bib](../CITATION.bib). Keep the project DOI for all versions separate from the DOI of a specific release.
 
-The website uses a shared light and dark palette in `site/theme.css`. The first visit follows the system setting. The header toggle switches to the opposite scheme and stores an override in local storage when it differs from the system. The canvas redraws its layer labels and shadows when the theme changes.
+The website uses a light and dark palette in `site/theme.css`. Both public domains use the same [theme preference script](../public_docs/site/_static/fullmag-theme-preference.js). On HTTPS at `fullmag.mzelent.pl` and `docs.fullmag.mzelent.pl`, an explicit light/dark choice or a return to the system preference is shared via a first-party Secure, SameSite=Lax cookie scoped to `fullmag.mzelent.pl`. Existing local choices migrate on the first visit if there is no shared preference yet. Previews and offline documentation continue to use local storage. Embedded documentation follows Control Room. The canvas redraws its layer labels and shadows when the theme changes.
 
 ## Preview and verification
 
@@ -28,8 +28,10 @@ node --test website/tests/*.test.mjs
 # With the preview server running, use the browser smoke checks.
 npm ci --prefix website
 npm exec --prefix website -- playwright install chromium --only-shell
-npm run --prefix website test:browser
+FULLMAG_WEBSITE_PREVIEW_DIR=/tmp/fullmag-website-preview npm run --prefix website test:browser
 ```
+
+The cross-origin smoke check serves the packaged site and exercises the documentation theme adapter in an offline browser fixture. Set `FULLMAG_DOCS_PREVIEW_DIR` to a rendered Sphinx HTML directory to exercise the actual documentation pages as well.
 
 ## Production deployment and documentation cutover
 

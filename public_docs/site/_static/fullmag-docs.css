@@ -972,3 +972,9 @@ main article figure.fm-physics-figure figcaption .caption-number {
     width: 3.75rem;
   }
 }
+
+/* Native hidden state for the dynamically labelled mode button. */
+[data-fullmag-theme-toggle][hidden],
+[data-fullmag-theme-toggle] [hidden] {
+  display: none !important;
+}

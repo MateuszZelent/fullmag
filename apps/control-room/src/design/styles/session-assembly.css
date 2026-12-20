@@ -56,6 +56,9 @@ dialog.fm-assembly::backdrop {
   border-radius: 6px;
   background: url("/brand/fullmag-logo-vector.svg") center / contain no-repeat;
 }
+[data-theme="light"] .fm-assembly__brand span {
+  background-image: url("/brand/fullmag-logo-mark-light.svg");
+}
 .fm-assembly__hud [data-assembly-phase]:empty::before {
   content: attr(data-assembly-phase);
 }
