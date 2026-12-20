@@ -431,6 +431,36 @@ neighbour angle is a heuristic that depends on the edge length. Suggestions
 are applied to a new static build. They do not transfer a time-dependent
 solution between meshes.
 
+### Check the cost of a frequency sweep
+
+After each mesh change, establish equilibrium on that mesh and check
+the maximum torque against the requested threshold. A field array with
+the correct length can still refer to a different ordering of nodes.
+Verify the coordinates, magnetic volume elements and material assignments
+before using a saved state with `equilibrium_source="provided"`.
+
+For the production FEM CPU frequency response, budget for the Krylov
+basis as well as the mesh. With $N$ magnetic nodes and GMRES restart
+length $r$, one double-precision basis uses $32N(r+1)$ bytes. At 70,633
+magnetic nodes this is about 17.25 GiB for $r=8192$ or 0.272 GiB for
+$r=128$. A right preconditioner can require a second basis. The
+magnetostatic solver and other arrays need additional memory.
+
+On `study.stages.add_frequency_response`, set
+`solver_restart_iterations` separately from `solver_max_iterations`.
+A shorter cycle reduces storage and can slow convergence. Confirm the
+final relative residual and the number of completed frequency points
+before comparing end-cap and whole-volume integrals. A missing point
+has no measured amplitude.
+
+**The frequency response is diagnostic for this example.** In two
+production FEM CPU runs on the 28-rod Ni shell at 0.794 T and 45°,
+tightening the GMRES tolerance reduced the reported relative residual
+from 0.000473 to 0.00000629. Substituting each field into the full
+linearized Gilbert equation gave a relative residual of 1.82 in both
+cases. Do not use these runs to infer resonance amplitudes or validate
+a spectrum.
+
 (python-api-local-rules-scientific-bibliography)=
 ## References
 

@@ -659,6 +659,219 @@ Zarejestrowano szczyty RSS procesu 1,995 GiB dla PG-BB i 2,037 GiB
 dla NCG. Odczyty dotyczą obliczeń CPU. Pamięć GPU oraz cała grupa
 Docker Compose mają osobne budżety.
 
+### Potwierdzenie stanu statycznego po korekcie wektorów
+
+Na rewizji `6353198bc603c2895f8bfaf8b87b42f7a6925842` powtórzono
+Build (`fm-f99c97d3-6bac-4808-8edf-c6b776f6c048`, 548,18 s).
+Siatka B była identyczna bajt w bajt. Pierwsze uruchomienie zatrzymała
+blokada zapisu magazynu sesji przed startem procesu solvera. Po zwolnieniu
+zasobów nowe polecenie trafiło do próby
+`run-live-95a60866a5c5a373c16ff20660a2562efa75eb4bb574ad2f80b6e0b3623028bb`.
+Użyto tego samego pola 0,794 T pod kątem 45°, tego samego progu 0,003 A/m,
+PG-BB, FEM CPU, double i strict. Zmieniono tylko stan początkowy względem
+wcześniejszej próby PG-BB oraz ustawienia zapisu i nazwę wyjścia.
+
+Przed startem obliczono poza solverem jedną poprawkę w lokalnych
+płaszczyznach stycznych do wektorów z kroku 22. W liniowej pochodnej
+uwzględniono wymianę i zmianę rzutnika przy ustalonym polu odmagnesowania.
+Dla bazy stycznej T rozwiązano
+`Tᵀ[2K_A/(μ₀Mₛ) + diag(Vᵢ mᵢ·Hᵢ)]Tu = Tᵀ diag(Vᵢ)H`,
+gdzie K_A jest macierzą sztywności P1 ze stałą wymiany, Vᵢ to skupione
+objętości węzłowe w Ni, a H to efektywne pole w A/m. Znormalizowano
+`m + Tu` w Ni. Maksymalna zmiana wektora wyniosła 2,0563 × 10⁻⁸.
+Poprawka jest eksperymentem dla tego modelu. Nie zmieniono reguły Armijo.
+
+Natywny solver ponownie obliczył pełne pole z domknięciem Robina.
+Zachował bez zmiany wszystkie 87 978 wektorów i zgłosił
+`converged=true`, `reason=torque`, zero nowych iteracji. Maksimum
+‖m × H_eff‖ wynosiło 0,00051096735 A/m przy zakończeniu i 0,00051097342 A/m
+po ponownym obliczeniu. Obie liczby sprawdzono niezależnie z wektorów
+na 70 633 aktywnych węzłach. Certyfikat pól ma status `matched`, a jego
+identyfikator to
+`sha256:9c27262086e07b00c7ff405b3434bae66fb027617bc5c3cde2c457612d2a3d6c`.
+Stosunek do wartości z kroku 22 to około 1/54,2. Spełnienie kryterium
+stacjonarności nie dowodzi osiągnięcia minimum globalnego.
+API w badanej rewizji odrzuciło zwykły wynik bez wyjścia modalnego
+z powodu `invalid native clock`. Sesja ma status niepowodzenia.
+
+Do porównania z [rys. 2d](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0002)
+użyto kierunku i pionu kamery ortograficznej `view37` z archiwum MPH.
+Dopasowano przesunięcie i powiększenie do pięciu końcówek. Odchylenie RMS
+ich położeń wyniosło 1,77 piksela na kadrze o szerokości 128 pikseli.
+Odwzorowano m_z w zakresie od −0,7 do +0,7. Rzut magnetyzacji na kierunek
+pola ma średnią objętościową 0,97679. W węzłach m_z jest pomiędzy −0,2202
+a +0,2277. Podobieństwo ułożenia przy końcach pozostaje jakościowe.
+Rysunek dotyczy 0,8 T. Bez zapisanych wektorów autorów i przy różnym polu
+nie da się wyznaczyć bezpośredniego błędu rozwiązania.
+
+Osobno przecięto każdy z 56 końców płaszczyzną poziomą przechodzącą
+przez oś danego pręta. Dla każdej połówki obliczono średnią objętościową
+m_z z liniowego pola w czworościanach Ni. Najpierw przycięto elementy
+do obszaru końców, a następnie do jednej strony osi. Odwrócenie
+kolejności obu cięć zmieniło znormalizowane wagi funkcji kształtu
+o mniej niż 2 × 10⁻¹². Suma objętości wyniosła 0,687071 µm³.
+
+Na każdym końcu skierowanym w stronę +x lub +y średnia górnej połowy
+była ujemna, a dolnej dodatnia. Na przeciwległych końcach znaki się
+odwracały. Dla najwyższego końca +x w porównywanym narożniku średnie
+wyniosły −0,02064 i +0,04687. To wartości Fullmaga po korekcie.
+Z kolorów na rysunku autorów nie wyznaczano średnich objętościowych.
+
+### Przerwanie odpowiedzi przy 14,26 GHz
+
+Dla pola 0,794 T pod kątem 45° użyto skorygowanego stanu z potwierdzeniem
+natywnym. Do niezależnej sesji wprowadzono magnetyzację wprost. Nie użyto
+nieudanej publikacji kroku 0 jako automatycznego wejścia modalnego.
+Budowa `fm-0ce3e1f8-06a4-40df-8d3f-c946984e20de` powtórzyła całą
+siatkę B w 467,021 s. Włączono wymianę, odmagnesowanie i tłumienie
+α = 0,008. Zadano jednorodne pole RF 1 mT wzdłuż z.
+
+Próba FEM CPU
+`run-live-51fa27aa437b066c294535b97024ff49c66b381cd8598572af3797021123a15c`
+rozpoczęła pierwszy punkt. Rejestr postępu potwierdza częstotliwość
+14,26 GHz, pole odmagnesowania, początkowe względne residuum 1 i zero
+ukończonych częstotliwości. System zatrzymał proces sygnałem SIGKILL.
+Dziennik jądra WSL potwierdził wyczerpanie limitu pamięci grupy procesów
+20 grudnia 2026 o 18.36.55 CET. Anonimowy RSS zabitego procesu wynosił
+9 845 460 KiB (9,39 GiB). Limit całego kontenera backendu wynosił 11 GiB.
+Nie zapisano wektora odpowiedzi. Brak wyniku nie jest zerową amplitudą.
+
+Przyczynę zapotrzebowania na pamięć można oszacować z rozmiaru bazy
+GMRES. W [solverze wymuszonym](../../backends/fem/src/frequency_domain/driven_response_solver.cpp)
+bez jawnego restartu domyślna długość cyklu jest równa limitowi iteracji,
+tutaj 8192. [Implementacja CPU](../../backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp)
+po publikacji pierwszego residuum przydziela bazę o `(r + 1) × 4N` liczbach
+double dla N węzłów magnetycznych i długości restartu r. Przy N = 70 633
+sama ta tablica wymagałaby 17,25 GiB dla r = 8192 i 0,272 GiB dla r = 128.
+Druga baza przy prawym prekondycjonowaniu, macierz Hessenberga i pola FEM
+zużywają pamięć osobno. Są to obliczenia rozmiaru, a nie odczyt zużycia
+procesu ani dowód miejsca konkretnej nieudanej alokacji.
+
+### Powtórzenie z krótszym cyklem GMRES
+
+W odrębnej sesji powtórzono punkt przy 14,26 GHz z ustawieniami
+`solver_restart_iterations=128` oraz `solver_max_iterations=512`.
+Pozostawiono to samo pole, tłumienie, wzbudzenie i wejściowy stan
+statyczny. Budowa `fm-477f8be2-db15-4316-b920-43ee4accb7bc`
+trwała 470,972 s. Skrót SHA-256 siatki B pozostał zgodny, a raport
+potwierdził cztery wybrane łuki. W przebiegu
+`run-live-eb86a2a6c6e5cc51414b4ab5a5fcda6680b9fc651daabd1d3339fd149c95f392`
+potwierdzono to samo początkowe residuum bezwzględne co poprzednio
+(5,1265627033 × 10¹⁰ w normie układu liniowego) i względne 1.
+
+GMRES zakończył 20 iteracji z residuum względnym 0,000473313749.
+Żądany próg wynosił 0,001, próg do porównania w R3 wynosi 0,0001.
+Szczyt RSS procesu wyniósł 2,023 GiB w 1599 próbkach. Zachowany
+manifest obejmuje jeden ukończony punkt w trybie `production_cpu`,
+bez przejścia na inny solver. Sesja ma status niepowodzenia.
+Podczas publikacji API odrzuciło metadane jednego punktu o rozmiarze
+17 339 828 B. Granica wynosiła 204 × 70 633 + 16 384 = 14 425 516 B.
+Usunięcie tylko białych znaków poza literałami tekstowymi sprowadziło
+plik do 12 536 231 B bez zmiany zapisu żadnej liczby. Żaden wynik
+odzyskany z katalogu roboczego nie jest zatwierdzonym wynikiem sesji.
+
+Wartości w zachowanych danych XYZ i w Zarr były identyczne bajtowo.
+Odtworzenie pola z obu składowych stycznych dało maksymalną różnicę
+poniżej 10⁻¹⁸. Sprawdzono zgodność 87 978 współrzędnych, wszystkich
+220 916 Tet4 w Ni i początkowej magnetyzacji z osobnym wynikiem relaksacji.
+Skrót SHA-256 pola zespolonego w kolejności XYZ (część rzeczywista,
+urojona, double little endian) wyniósł
+`90d93232894f72b096fd72d3bedf637e02cd4ce8d0f0538a44261b5bd4c6e9b6`.
+
+### Niezależna kontrola dynamiki na siatce B
+
+Dla zależności czasowej exp(+iωt) przyjmijmy Jv = m₀ × v, u = δm,
+b = −γ₀ J h_RF. Podstawiono zapisane u do
+[równania Gilberta](../physics/0700-frequency-domain-linearized-llg.md).
+Wyznaczono normę euklidesową różnicy względem b podzieloną przez normę b,
+bez ważenia węzłów objętością. Lewa strona jest równa
+`iω(u − αJu) + γ₀J[δH_d(u) + δH_ex(u) − u(m₀·H_eff)]`.
+Wszystkie pola H wyrażone są w A/m.
+
+Niezależnie złożono wymianę P1 z objętościami węzłowymi Ni oraz problem
+potencjału P2 na całym obszarze z warunkiem Robina β = 4/L_max.
+Układ ma 703 661 stopni swobody. Użyto skalowania diagonalnego i CG
+z tolerancją względną 10⁻⁸. Wektor statyczny i obie części odpowiedzi
+wymagały odpowiednio 451, 432 i 447 iteracji. Sprawdzono bilans energii
+problemu Poissona. Dla statyki względne różnice względem certyfikatu
+wyniosły 1,29 × 10⁻⁸ dla odmagnesowania i 1,64 × 10⁻¹⁴ dla wymiany.
+
+| Zastosowane równanie dla tego samego pola u | Residuum względne |
+| --- | ---: |
+| Pełne LLG, dodatnie wymuszenie wzdłuż z | 1,823090070 |
+| Po odwróceniu znaku wymuszenia | 0,221536018 |
+| Dodatkowo bez statycznej części odmagnesowania | 0,010997936 |
+| Dodatkowo bez obu członów wymiany | 0,000473313683 |
+| Wartość raportowana przez GMRES | 0,000473313749 |
+
+Przegląd kodu odtworzył trzy przyczyny w badanej ścieżce FEM CPU.
+
+1. [Runner](../../crates/fullmag-runner/src/frequency_response.rs)
+   buduje b ze znakiem minus.
+   [Adapter operatora](../../backends/fem/src/frequency_domain/driven_response_solver.cpp)
+   neguje obie części operatora przy tej samej prawej stronie.
+   Samo odwrócenie znaku zmienia fazę o π, zachowując kwadrat modułu.
+2. [Część statyczna](../../backends/fem/src/frequency_domain/zeeman_operator.cpp)
+   uwzględnia tylko pole zewnętrzne. Projekcja dynamicznego pola
+   odmagnesowania nie zastępuje części −u(m₀·H_d[m₀]).
+3. [Wymiana](../../backends/fem/src/frequency_domain/operator_terms.cpp)
+   otrzymuje stałą A w J/m jako wagę na krawędź. Nie odtwarza projekcji
+   −2(K_A u)ᵢ/(μ₀ Mₛ Vᵢ) w A/m ani odpowiedniego członu statycznego.
+   Porównano z [realizacją statyczną](../../backends/fem/cpu/mfem/interactions/exchange_mass_projection.cpp).
+
+**Kontrola pełnego równania nie przeszła.** Do ponownej kwalifikacji
+potrzeba analitycznego testu makrospinu przez produkcyjny GMRES i eksport
+XYZ, testu pochodnej pełnego pola na niejednorodnej siatce oraz kontroli
+residuum na Ni. Zmiana formatu metadanych nie naprawia dynamiki.
+
+### Porównanie diagnostyczne z rysunkiem 4e
+
+Do renderowania użyto kamery ortograficznej z `view36`, korygując
+kierunek o 2,05°. Błąd RMS dopasowania 23 końców wyniósł 2,58 piksela.
+Porównano Re(δm_z) przy fazie 0° w zakresie ±0,05 z
+[rysunkiem 4e](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0004).
+Fazy wyświetlenia autorów nie ustalono. Największy moduł δm_z
+w pierwszym odzyskanym polu wyniósł 0,001786.
+
+Poniższe wartości oznaczają kwadrat modułu całki z zespolonego δm_z,
+w jednostkach 10⁻⁴² m⁶, przed normalizacją widma. Użyto dokładnych
+wag P1 w elementach przeciętych płaszczyznami x lub y = ±1,9 µm.
+
+| Obszar | Fullmag, 0,794 T | [Zenodo](https://zenodo.org/records/18552513), 0,79388046 T | Iloraz |
+| --- | ---: | ---: | ---: |
+| Cała powłoka | 52,630 | 136,683 | 38,50% |
+| Końce prętów | 1,121 | 14,334 | 7,82% |
+
+Wartości dokumentują rozbieżność. Nie można jej przypisać samej siatce.
+Nie wykazano odtworzenia modów, położeń szczytów ani amplitud z publikacji.
+
+### Czy dokładniejsze rozwiązanie usuwa rozbieżność?
+
+Powtórzenie przy 14,26 GHz, 0,794 T i 45° zmieniło tolerancję względną
+GMRES z 10⁻³ na 10⁻⁵. Użyto tej samej siatki B, magnetyzacji, wymuszenia,
+restartu 128 i limitu 512. Budowa `fm-6a9e6b73-4d40-4089-88b4-6c33f988222f`
+trwała 455,543 s. Próba
+`run-live-82b9895c8153d29e3d1ee58fc4d96d4459ce869080e6f730738fd9b3f01519ac`
+zakończyła się po 34 iteracjach przy szczycie 2,015 GiB RSS procesu
+w 2389 próbkach. API odrzuciło plik metadanych 17 340 259 B przy
+niezmienionym limicie 14 425 516 B. Bez odstępów zajmuje 12 536 662 B.
+Zachowane pole ma SHA-256
+`11977ae3558945137742448d18cbc8b06d7374f4483b479583ae9c828e4d8904`.
+
+Residuum GMRES spadło do 0,00000629410521, poniżej progu technicznego
+R3. Po odwróceniu znaku i pominięciu tych samych pól niezależny rachunek
+dał 0,00000629417393. Pełne LLG nadal daje 1,82308310. Względem próby
+dokładniejszej norma różnicy wektorów wyniosła 0,0639%. Różnica sygnału
+całej powłoki wyniosła 0,00184%, na końcach 0,0293%. Iloraz sygnału
+końców do najbliższego punktu Zenodo wyniósł 7,817%. Zbyt luźna
+tolerancja GMRES nie wyjaśnia obserwowanej rozbieżności.
+
+W [zapisie wyników](../../crates/fullmag-runner/src/frequency_response.rs)
+ograniczono formatowanie gęstych tablic i usunięto powtórny zapis
+niezmienionego punktu przy uzupełnianiu zestawień. Rozmiary dopuszczalne
+pozostały bez zmian. Obie próby poprzedzały tę zmianę. Publikacja
+pełnego wyniku Ni w sesji po poprawce wymaga powtórzenia.
+
 ### Oddzielny błąd przed uruchomieniem obliczeń
 
 Przy próbie GPU polecenie Build `fm-a224790e-418a-472f-90d9-06710967c6c7`
@@ -676,8 +889,21 @@ W teście z dwoma uchwytami do jednego magazynu sam współbieżny odczyt
 wystarczył do odtworzenia odmowy. Nie ustalono tożsamości każdego
 posiadacza blokady w sesji. Pierwsze wydanie zgody nadal wymaga wyłączności.
 Powtórne sprawdzenie wykorzystanego uprawnienia współdzieli blokadę
-z odczytami sesji, przy zachowaniu wyłącznej blokady rejestru hosta.
+z odczytami sesji i rejestru hosta, zawsze w kolejności host → sesja.
 Błędny token, zmiana epoki i równoczesny zapis muszą zatrzymać start.
+
+W kolejnej próbie na tej samej karcie i siatce
+(`fm-73b0da0f-cd4b-48de-8632-dcb9d601353c`, 502,646 s)
+polecenie `fm-3b10ad42-b1e2-4251-adee-528cfce77f3f` utworzyło przebieg
+`run-live-9b571014afe90801aba91dbfcebb0cd2fbc63999aa4cdadbf5105089d88f9a43`.
+Wykonano 865 obserwacji konfliktu, tym razem ostatnia dotyczyła deskryptora
+rejestru zasobów hosta. Wpis poprzedniego właściciela wskazywał zwolnienie.
+Nie jest to identyfikacja procesu, który w tej chwili zajmował deskryptor.
+Licznik przestarzałych próbek i licznik tymczasowych odmów inwentaryzacji
+GPU pozostały zerowe. Obie rezerwacje zwolniono. Nie powstał katalog
+obliczeń ani wynik Zarr. Z 412 pomiarów całej karty uzyskano 1348 MiB
+na początku i maksymalnie 1563 MiB. Żadna z dwóch prób nie rozstrzyga
+o czasie, zbieżności ani zużyciu VRAM przez relaksację 28 prętów na GPU.
 
 ### Chwilowa pochodna z pola początkowego
 

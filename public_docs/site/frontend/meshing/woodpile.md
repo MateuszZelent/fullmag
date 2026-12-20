@@ -222,6 +222,16 @@ through the junction to check the cavity and the tetrahedra in nickel.
    and 300 nm in air, the growth limit extended the transition to 136 nm
    in nickel and 576 nm in air. Apply and rebuild.
 
+```{image} /_static/images/ui/woodpile-ni-edges.jpg
+:alt: Control Room with Mesh Edge active. The Inspector shows four selected CAD curves out of 1368, a 20 nm zone and refinement on both sides.
+:align: center
+:width: 100%
+```
+
+The preview highlights the selected arcs in green. The count includes
+the four quarters of the outer loop. The other curves stay available
+for selection. Build the mesh to check the actual segment lengths.
+
 In the reference run the median segment length on this loop fell from
 75.11 to 12.00 nm. It stayed at 75.11 nm on the other eight outer loops
 of this layer pair. The report measures the longest edge per nearby
@@ -233,6 +243,43 @@ In the last 255 nm of each rod the median longest tetrahedron edge was
 and compare the observable across successive meshes. The example requests
 one relaxation step for testing. A spectrum needs a converged equilibrium
 and a separate excitation study.
+
+### Compare the magnetic texture in 3D
+
+Use an oblique view so that both families of rods are visible. For a
+comparison with [Figure 2d by Guo and colleagues](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0002),
+locate the same end caps first. Match the camera direction, up vector
+and crop. Keep the colour scale for the reduced out-of-plane component
+$m_z$ fixed at −0.7 to +0.7. Show the magnetization directions on the
+surface. Projecting the top and bottom layers onto a single plane can
+hide individual rods and mix different end caps.
+
+```{image} /_static/images/validation/woodpile-ni-texture.jpg
+:alt: Nickel shell with a white frame marking the enlarged group of curved caps. Colour shows the out-of-plane component and cones show the magnetization direction.
+:align: center
+:width: 100%
+```
+
+Both views show a separate FEM CPU calculation on the same refined
+mesh at 0.794 T and 45°. After 22 accepted steps, a correction to the
+initial state of a second run reduced the maximum torque from 0.02771
+to 0.000511 A/m, below the requested 0.003 A/m. The solver recomputed
+the full field at step zero. The image uses the resulting certified
+vectors. The one-step example alone does not produce this state.
+
+Check the field magnitude and angle, the stopping reason and the maximum
+torque before comparing textures. At 45° the paper shows a static state
+at 0.8 T and a dynamic response at 0.794 T. A similar static texture
+alone cannot establish a resonance. In particular, a mesh refined at a
+crossing can leave the end caps too coarse to resolve a mode there.
+
+**The frequency response is diagnostic for this example.** In two
+production FEM CPU runs on the 28-rod Ni shell at 0.794 T and 45°,
+tightening the GMRES tolerance reduced the reported relative residual
+from 0.000473 to 0.00000629. Substituting each field into the full
+linearized Gilbert equation gave a relative residual of 1.82 in both
+cases. Do not use these runs to infer resonance amplitudes or validate
+a spectrum.
 
 ## Source-code index
 
