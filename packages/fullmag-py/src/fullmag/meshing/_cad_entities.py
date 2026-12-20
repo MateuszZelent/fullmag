@@ -205,12 +205,60 @@ def _operands(body):
         yield from _operands(part)
 
 
+def _straight_layer_crossings(operands, rows, scale):
+    """Prove transverse intersections on rigid, solid, single-layer operands.
+
+    Test the actual sampled OCC curves in each operand frame. If even one
+    edge cannot be certified, defer the whole assembly to OCC projection.
+    """
+    from ._local_rules import _frame
+    from ._woodpile import WoodpileSpec
+
+    layers = []
+    for part in operands:
+        try:
+            base, rotation, origin = _frame(part)
+        except ValueError:
+            return False
+        spec = getattr(base, "spec", None)
+        if not isinstance(spec, WoodpileSpec) or spec.layers != 1 or spec.shell_thickness:
+            return False
+        layers.append((spec, rotation, origin))
+
+    for row in rows:
+        normals = []
+        for spec, rotation, origin in layers:
+            local = (row["_points"] - origin) @ rotation
+            middle = (spec.rods_per_layer - 1) / 2
+            rod = round(local[len(local) // 2, 1] / spec.pitch + middle)
+            if not 0 <= rod < spec.rods_per_layer or np.max(np.abs(local[:, 0])) > spec.straight_half_length:
+                continue
+            u = local[:, 1] - (rod - middle) * spec.pitch
+            v = local[:, 2]
+            residual = np.abs(np.hypot(u / spec.radius, v / spec.half_height) - 1.)
+            # Radial projection gives an upper bound on the distance to the skin.
+            if not residual.max() * max(spec.radius, spec.half_height) * scale <= 1.e-6:
+                continue
+            n = np.column_stack((np.zeros_like(u), u / spec.radius**2, v / spec.half_height**2))
+            n = (n / np.linalg.norm(n, axis=1)[:, None]) @ rotation.T
+            if any(np.linalg.norm(np.cross(n, other), axis=1).min() > 1.e-5 for other in normals):
+                break
+            normals.append(n)
+        else:
+            return False
+    return True
+
+
 def _mark_boolean_edges(gmsh, body, rows, scale):
     """Witness each intersection on independent operand skins in an isolated OCC model."""
     from ._gmsh_generators import _add_geometry_to_occ
 
     operands = list(_operands(body))
     if len(operands) < 2:
+        return
+    if _straight_layer_crossings(operands, rows, scale):
+        for row in rows:
+            row["intersection"] = True
         return
     model = gmsh.model
     original = model.getCurrent()

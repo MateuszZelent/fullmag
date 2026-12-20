@@ -37,6 +37,36 @@ def woodpile(spacing=15e-9):
 
 
 class CadSelections(unittest.TestCase):
+    def test_boolean_single_layer_witness_requires_transverse_skins_on_the_whole_occ_edge(self):
+        from fullmag.meshing._cad_entities import _mark_boolean_edges, _straight_layer_crossings
+
+        def layer(name):
+            return fm.Woodpile(name=name, layers=1, rods_per_layer=1, length=160e-9,
+                               radius=25e-9, half_height=10e-9, pitch=70e-9)
+
+        a = layer("a").translate((0., 0., -7.5e-9))
+        b = layer("b").transform(translation=(0., 0., 7.5e-9),
+                                 rotation_quat=(0., 0., .5**.5, .5**.5))
+        z = np.linspace(-2.5, 2.5, 33)
+        x = 25 * np.sqrt(1 - ((z - 7.5) / 10)**2)
+        y = 25 * np.sqrt(1 - ((z + 7.5) / 10)**2)
+        arc = np.column_stack((x, y, z)) * 1e-9
+        row = dict(_points=arc, intersection=False)
+        # A proven curve needs no second copy of the OCC assembly.
+        _mark_boolean_edges(None, a.union(b), [row], 1e6)
+        self.assertTrue(row["intersection"])
+        bad = arc.copy()
+        bad[4, 0] += .2e-9
+        for parts, points in (
+            ([a, b], bad),
+            ([a, b], arc * [1, 1, 0]),
+            ([a, a], arc),
+            ([a, b], arc + [90e-9, 0., 0.]),
+            ([a, woodpile()], arc),
+            ([a, b.transform(scale=(1., 1., 2.))], arc),
+        ):
+            self.assertFalse(_straight_layer_crossings(parts, [dict(_points=points)], 1e6))
+
     def test_crossing_recognizes_profiles_on_a_cap_and_outside_the_two_axis_planes(self):
         from fullmag.meshing._cad_entities import _woodpile_crossing
 
@@ -411,7 +441,10 @@ class CadOcc(unittest.TestCase):
         from fullmag.meshing._cad_entities import build_cad_catalog
 
         pile = fm.Woodpile(name="pile", length=270e-9)
-        curves = [r for r in build_cad_catalog(payload(pile))["entities"]
+        source = payload(pile)
+        # Both sets of 270 nm rods must fit inside the manual universe.
+        source["declared_universe"]["size"] = [320e-9, 320e-9, 240e-9]
+        curves = [r for r in build_cad_catalog(source)["entities"]
                   if r["level"] == "edge" and r["intersection"]]
         centers = np.array([hit.center[:2] for hit in pile.spec.crossings()])
         covered = set()
