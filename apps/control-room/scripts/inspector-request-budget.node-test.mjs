@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  countInspectorActionRequests,
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
   recordInspectorRequestBudget,
@@ -83,6 +84,48 @@ test("keeps mutation budgets scenario-scoped across document boundaries", () => 
   assert.equal(second.exceeded, true);
 });
 
+
+test("keeps independent MicroLab refreshes outside the Inspector action budget", () => {
+  const actionRequests = [
+    "POST /v2/sessions/current/model/transactions",
+    "GET /v2/sessions/current/status",
+    "GET /v2/sessions/current/simulation/preparation",
+    "GET /v2/sessions/current/model/geometry/validation",
+    "GET /v2/sessions/current/model/readiness",
+    "GET /v2/sessions/current/meshing/meshes/shared-domain/manifest",
+    "GET /v2/sessions/current/simulation/solver/status",
+    "GET /v2/sessions/current/simulation/stages/execution",
+    "GET /v2/sessions/current/model/regions",
+    "GET /v2/sessions/current/data/fields",
+    "GET /v2/sessions/current/simulation/runs/current",
+    "POST /v2/sessions/current/model/script/patch",
+    "POST /v2/sessions/current/model/syncs",
+    "POST /v2/sessions/current/model/script/analyze",
+  ];
+  const profileRead = "GET /v2/platform/microlab/device";
+  const observed = [actionRequests[0], profileRead, ...actionRequests.slice(1)];
+
+  assert.equal(observed.length, 15);
+  assert.equal(countInspectorActionRequests(observed), 14);
+  assert.equal(countInspectorActionRequests(actionRequests), 14);
+  assert.equal(countInspectorActionRequests([...observed, actionRequests[1]]), 15);
+  assert.equal(countInspectorActionRequests([
+    ...observed, "PUT /v2/platform/microlab/device",
+  ]), 15);
+  assert.equal(countInspectorActionRequests([
+    ...observed, "GET /v2/platform/microlab/device?unexpected=true",
+  ]), 15);
+
+  const budget = createInspectorRequestBudgetState();
+  resetInspectorDocumentBudget(budget, "magnetic-texture");
+  for (let count = 1; count <= 9; count += 1) {
+    const result = recordInspectorRequestBudget(budget, {
+      method: "GET", requestKey: profileRead, requestLimit: 8,
+    });
+    assert.equal(result.exceeded, count > 8);
+  }
+  assert.equal(budget.cumulativeCounts.get(profileRead), 9);
+});
 
 test("attributes each Inspector action using its payload even with a camera write in the same window", () => {
   const colorChanges = ["orientation", "component_x", "solid", "orientation"].map(

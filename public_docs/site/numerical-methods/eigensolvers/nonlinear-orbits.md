@@ -16,7 +16,7 @@ source_of_truth: docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.m
 
 The linear eigensolver in {doc}`linearized-llg` describes small oscillations around an equilibrium. At larger amplitudes, the orbit and its frequency can both change. Fullmag's conservative nonlinear study solves for a periodic orbit of the full Landau–Lifshitz–Gilbert (LLG) equation.
 
-This study is called `nonlinear_dispersion` in the Python API and `StudyIR`. In a finite 3D sample it uses harmonic balance on the unit sphere (`hbm_s2`). A waveguide can instead use the travelling-wave method (`tw_bloch_s2`) at a specified wave vector. The orbit's action sets its amplitude. A separate {doc}`floquet-stability` stage can test whether that orbit is stable.
+This study is called `nonlinear_dispersion` in the Python API and `StudyIR`. In a finite 3D sample it uses harmonic balance on the unit sphere (`hbm_s2`). A waveguide can instead use the travelling-wave method (`tw_bloch_s2`) at a specified wave vector. The action constraint selects the orbit amplitude. A separate {doc}`floquet-stability` stage can test whether that orbit is stable.
 
 (nonlinear-orbits-governing-equations)=
 ## Governing equations and model
@@ -30,6 +30,8 @@ For the conservative case, the magnetization follows the undamped LLG equation a
 \qquad |\mathbf m|=1,
 \qquad \mathbf m(\tau+2\pi)=\mathbf m(\tau).
 ```
+
+The phase is $\tau=\omega t$ for a constant orbit frequency, so the time derivative becomes $\omega\partial_\tau$. The unit-length constraint keeps the magnetization on the sphere and the last condition closes the orbit after one cycle.
 
 The solver represents the periodic orbit with a finite Fourier series and reconstructs unit-length magnetization before evaluating the full effective field. It checks the LLG residual on a separate, denser phase grid. A small projected Fourier residual alone does not establish an accurate orbit.
 

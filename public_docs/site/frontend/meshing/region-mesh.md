@@ -15,7 +15,8 @@ and minimum element size, transition distance and element order.
 Choose **Apply** to save or **Revert** to discard the draft.
 
 Build the mesh and check which elements belong to the region. The
-transition to a coarser mesh can also refine neighbouring elements.
+transition to a coarser mesh can also refine neighbouring elements,
+so inspect the surrounding mesh as well.
 Check the {doc}`quality report <quality-and-reports>` to see how far the
 refinement extends.
 

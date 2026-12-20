@@ -69,8 +69,9 @@ The stage inspector lets you check the starting state before running again.
 ```
 
 Use **Jobs** to follow a calculation and **Live charts** to watch the
-averages. If a stage stops unexpectedly, check **Errors** and **Diagnostics**.
-The status bar shows the active device and mesh status.
+averages. A completed job can still have stopped at its step limit. Check
+the stage's stopping reason and the status bar's device and mesh status.
+If it stopped unexpectedly, check **Errors** and **Diagnostics**.
 
 ## Inspect the results
 

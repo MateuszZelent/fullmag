@@ -10,8 +10,9 @@ owner: fullmag-public-docs
 # CPU/GPU parity
 
 A parity test runs the same problem on two implementations and compares
-the specified observables within a tolerance. Check that the GPU actually
-performed the work and that both runs used the same mesh and precision.
+specified observables, such as energy or mean magnetization, within a
+tolerance. Check that the GPU performed the work and that both runs used the
+same mesh and precision.
 
 These measurements cover individual cases from November and December 2026.
 They use double precision unless marked `FP32`. For the separate relaxation
@@ -19,8 +20,9 @@ study (`FM-RELAX-017`), see {doc}`qualification-status`.
 
 ## Check which work ran on the GPU
 
-A strict GPU claim requires the device to remain the source of truth throughout the solver hot loop
-with zero full-vector host compute transfers and zero silent fallback:
+A strict GPU result requires the solver's repeated compute steps to stay
+on the device, with no full-vector transfers for host computation and no
+silent fallback. Check the recorded counters.
 
 - **FEM strict GPU residency counters**:
   `hot_loop_compute_h2d_bytes = 0`, `hot_loop_compute_d2h_bytes = 0`, and

@@ -32,10 +32,14 @@ w_{\mathrm i}=D\left[m_n\nabla\cdot\mathbf m-\mathbf m\cdot\nabla m_n\right],
 m_n=\mathbf m\cdot\hat{\mathbf n}.
 ```
 
+For the fixed interface normal, $m_n$ is the magnetization component along that normal. The density changes sign when the chirality or $D$ is reversed.
+
 ```{math}
 :label: eq-dmi-validation-bulk-energy
 w_{\mathrm b}=D\,\mathbf m\cdot(\nabla\times\mathbf m).
 ```
+
+The bulk density measures the component of the magnetization along its curl. Tests must use the same sign convention as the bulk DMI model.
 
 ```{figure} /_static/diagrams/dmi-three-variants-chirality.svg
 :alt: Three-panel DMI comparison across interfacial DMI, isotropic bulk DMI, and rotated interfacial DMI, summarizing the chiral textures, signs, and planner gates validated across Fullmag lanes.
@@ -72,11 +76,7 @@ without executed-device identity remain capability evidence, not GPU qualificati
 (dmi-validation-python-api)=
 ## Python API test request
 
-The following complete stage-first scenario is the executable authoring fixture for the
-interfacial-DMI zero-field test. A uniform state makes every spatial derivative vanish; the saved
-`H_dmi` field and `e_dmi` scalar must therefore be zero to the tolerance declared by the validation
-artifact. This Python example defines the request but does not itself promote a backend lane to
-qualified status.
+This stage-first example requests an interfacial-DMI calculation from a uniform state. The continuum volume derivatives vanish in the interior. The FDM implementation also applies a chiral correction at open faces, so the example does not establish a zero field there. To test a zero field throughout the grid, use a periodic configuration and check the recorded boundary policy. The Python example alone does not qualify a solver lane.
 
 ```python
 # %% Imports and units

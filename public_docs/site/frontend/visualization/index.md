@@ -17,7 +17,8 @@ Choose a view according to the question you want to answer.
 - **Field Map** shows a section through the sample. Use it to compare
   layers, read the field at a point or measure a line profile.
 - **Charts** track energy and magnetization as the calculation runs.
-  **Analyze Studio** opens saved tables, spectra and trajectories.
+  **Analyze Studio** opens saved tables, spectra and trajectories. The available
+  views depend on which data the study saved.
 
 ```{image} /_static/images/ui/viewport-3d-interactive.png
 :alt: Control Room 3D WebGL Viewport showing geometry, vector glyphs, dimension frame, and colorbars

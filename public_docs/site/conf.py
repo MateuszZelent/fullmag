@@ -27,7 +27,7 @@ extensions = [
     "documentation_changelog",
     "themed_diagrams",
 ]
-templates_path = ["_templates"]
+templates_path = ["_templates", "../../website"]
 
 # Site-global publication time shown as "Zbudowano w" under the doc header.
 # GitHub Actions sets FULLMAG_DOCS_BUILD_TIME; fall back to the current UTC
@@ -49,6 +49,17 @@ myst_enable_extensions = [
 ]
 myst_fence_as_directive = ["math"]
 myst_heading_anchors = 3
+
+# MathJax 3 does not ship the stmaryrd jump delimiters. Preserve the TeX
+# notation used in the elasticity equations and render the Unicode symbols.
+mathjax3_config = {
+    "tex": {
+        "macros": {
+            "llbracket": r"\mathopen{\unicode{x27E6}}",
+            "rrbracket": r"\mathclose{\unicode{x27E7}}",
+        },
+    },
+}
 
 numfig = True
 numfig_format = {
@@ -83,18 +94,34 @@ html_theme_options = {
         {"content": "Changelog", "url": "changelog/index"},
     ],
 }
-html_static_path = ["_static"]
+# Public documentation uses the same assets as the product website. Pass only
+# the individual files so Sphinx never copies website markup or private assets.
+html_static_path = [
+    "_static",
+    "../../website/site/theme.css",
+    "../../website/site/product-chrome.css",
+    "../../website/site/product-navigation.js",
+    "../../apps/control-room/public/fonts/InterVariable-v4.1.woff2",
+    "../../apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
+]
+html_favicon = "../../apps/control-room/public/brand/fullmag-favicon.svg"
 html_extra_path = ["CNAME"]
 html_css_files = [
+    "theme.css",
+    "product-chrome.css",
     "fullmag-docs.css",
     "page-last-modified.css",
     "documentation-changelog.css",
     "fullmag-embed.css",
     "interactive-dispersion-figures.css",
+    "fullmag-public.css",
 ]
 html_js_files = [
+    "product-navigation.js",
     "status-navigation.js",
     "fullmag-embed.js",
+    "fullmag-scientific-content.js",
+    "fullmag-figure-theme.js",
     "interactive-dispersion-figures.js",
     "interactive-mc-fmr-figures.js",
 ]

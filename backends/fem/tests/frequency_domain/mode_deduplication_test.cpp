@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -184,19 +186,20 @@ fd::ModalCandidate candidate(
 
 void mode_filter_keeps_boundary_modes_inclusive()
 {
+    const double eps = std::numeric_limits<double>::epsilon();
     const std::vector<fd::ModalCandidate> candidates{
         candidate(99.0, 1.0e-12, {1.0, 0.0}, {0.0, 0.0}),
-        candidate(100.0, 1.0e-12, {1.0, 0.0}, {0.0, 0.0}),
-        candidate(200.0, 1.0e-12, {0.0, 0.0}, {1.0, 0.0}),
+        candidate(100.0 * (1.0 - 8.0 * eps), 1.0e-12, {1.0, 0.0}, {0.0, 0.0}),
+        candidate(200.0 * (1.0 + 8.0 * eps), 1.0e-12, {0.0, 0.0}, {1.0, 0.0}),
         candidate(201.0, 1.0e-12, {0.0, 0.0}, {1.0, 0.0}),
     };
 
     const std::vector<fd::ModalCandidate> filtered =
         fd::filter_modes_for_window(candidates, 100.0, 200.0, 1.0e-8);
 
-    check(filtered.size() == 2, "window filter must keep both inclusive boundaries");
-    check(filtered[0].frequency_hz == 100.0, "lower boundary mode is retained");
-    check(filtered[1].frequency_hz == 200.0, "upper boundary mode is retained");
+    check(filtered.size() == 2, "window filter must keep both inclusive boundaries within ULP roundoff");
+    check(std::abs(filtered[0].frequency_hz - 100.0) <= 1.0e-12, "lower boundary mode is retained");
+    check(std::abs(filtered[1].frequency_hz - 200.0) <= 1.0e-12, "upper boundary mode is retained");
 }
 
 void mode_deduplication_keeps_lower_residual_duplicate()

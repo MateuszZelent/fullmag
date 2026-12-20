@@ -9,7 +9,7 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-fem-relaxation)=
 # First FEM Relaxation in Control Room
 
-Create a 200 nm diameter sphere, give it permalloy parameters, and relax its magnetization
+Create a 200 nm diameter sphere, assign Permalloy parameters, and relax its magnetization
 on the CPU using a tetrahedral mesh. You need a running Control Room. See
 {doc}`/getting-started/installation` if you still need to start it.
 
@@ -74,6 +74,9 @@ to **(0, 1, 0)**, and select **Apply Texture**. This points the initial magnetiz
 
 The initial magnetization is uniform along +Y.
 ```
+
+A uniform magnetization has no exchange torque on its own. Check the
+other enabled interactions to understand any change during relaxation.
 
 ## 5. Add relaxation and enable exchange
 

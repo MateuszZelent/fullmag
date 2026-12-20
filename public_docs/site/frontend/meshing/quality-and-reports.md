@@ -29,8 +29,9 @@ still show the last successful mesh.
 ```
 
 A successful build tells you that the mesher completed. To check whether
-the mesh resolves the physics, refine it and compare the quantity you
-care about, such as a resonance frequency.
+the mesh resolves the physics, refine it and compare a quantity such as
+the resonance frequency. Repeat until the change is small enough for your
+study.
 
 ## Source-code index
 

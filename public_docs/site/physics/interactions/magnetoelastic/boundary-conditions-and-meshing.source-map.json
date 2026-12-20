@@ -113,6 +113,11 @@
     }
   ],
   "symbols": [
+    {"id": "sigma_total", "latex": "$\\boldsymbol{\\sigma}^{\\mathrm{tot}}$", "meaning": "total mechanical stress", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "Gamma_bcs", "latex": "$\\Gamma_u, \\Gamma_t, \\Gamma_{\\mathrm{roll}}, \\Gamma_{\\mathrm{per}}, \\Gamma_{\\mathrm{imp}}, \\Gamma_{\\mathrm{abs}}, \\Gamma_{\\mathrm{FM/NM}}$", "meaning": "mechanical boundary regions and internal magnetic–substrate interface", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "P_imp", "latex": "$P_{\\mathrm{imp}}$", "meaning": "outgoing mechanical power at an impedance boundary", "si_unit": "$\\mathrm{W}$"},
+    {"id": "b_imp", "latex": "$b_{\\mathrm{imp}}$", "meaning": "impedance boundary bilinear form for velocity fields", "si_unit": "$\\mathrm{W}$"},
+    {"id": "Z_imp", "latex": "$\\mathbf{Z}$", "meaning": "mechanical impedance tensor", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
     { "id": "n_hat", "latex": "$\\hat{\\mathbf{n}}$", "meaning": "unit outward boundary or interface normal vector", "si_unit": "$1$" },
     { "id": "u_bar", "latex": "$\\bar{\\mathbf{u}}$", "meaning": "prescribed Dirichlet boundary displacement", "si_unit": "$\\mathrm{m}$" },
     { "id": "t_bar", "latex": "$\\bar{\\mathbf{t}}$", "meaning": "prescribed Neumann boundary traction vector", "si_unit": "$\\mathrm{Pa}$" },
@@ -132,6 +137,9 @@
     { "id": "lambda_min", "latex": "$\\lambda_{\\min}$", "meaning": "shortest resolved acoustic wavelength", "si_unit": "$\\mathrm{m}$" }
   ],
   "equations": [
+    {"id": "eq-mel-bc-total-stress", "symbols": ["sigma_total", "Gamma_bcs"], "sources": ["py-mech-bc", "ir-mech-bc", "fdm-bc-closure"]},
+    {"id": "eq-mel-bc-domain-parts", "symbols": ["Gamma_bcs", "n_hat"], "sources": ["py-mech-bc", "ir-mech-bc"]},
+    {"id": "eq-mel-bc-impedance-power", "symbols": ["P_imp", "b_imp", "Z_imp", "Z_a"], "sources": ["fdm-bc-closure", "fdm-absorbers"]},
     { "id": "eq-mel-bc-traction-free-mag", "symbols": ["n_hat"], "sources": ["ir-mech-bc", "fdm-bc-closure"] },
     { "id": "eq-mel-bc-floquet-bloch", "symbols": ["k_bloch", "n_hat"], "sources": ["ir-mech-bc", "plan-fdm-mech"] },
     { "id": "eq-mel-bc-abl-ramp", "symbols": ["L_abs", "R0"], "sources": ["fdm-absorbers", "plan-fdm-mech"] },

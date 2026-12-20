@@ -81,7 +81,8 @@ The participating research groups are based at the following institutions.
 ## Scientific heritage & related micromagnetic software
 
 These projects influenced FullMag's numerical conventions, scripting tools
-and benchmark choices. The table links each project to its original references.
+and benchmark choices. The table identifies the contribution and cites the
+relevant work.
 
 | Software package | Key contribution to computational micromagnetics | Influence on FullMag | Reference |
 |---|---|---|---|

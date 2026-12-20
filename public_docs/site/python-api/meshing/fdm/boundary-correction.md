@@ -17,9 +17,7 @@ owner: fullmag-public-docs
 | `boundary_phi_floor` | $1$ | value in `(0, 1)` |
 | `boundary_delta_min` | $\mathrm{m}$ | nonnegative |
 
-These values request a policy. The result provenance must state the resolved interaction/device
-coverage. Do not infer that every CUDA or DMI kernel applied the correction from successful Python
-construction alone.
+These values request a correction policy. Check the result provenance for the interactions and devices that actually used it. Successful Python construction does not establish kernel support.
 
 (python-api-meshing-fdm-boundary-correction-symbols-and-si-units)=
 ## Symbols and SI units
@@ -42,9 +40,7 @@ demagnetization correction when the selected lane advertises it.
 (python-api-meshing-fdm-boundary-correction-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-This is a numerical correction policy, not a new physical interaction. It
-changes how partially occupied boundary cells contribute to the discrete
-operator while leaving authored geometry and cell size unchanged.
+The policy changes how partially occupied cells contribute to a discrete operator. The authored geometry and Cartesian cell size remain unchanged.
 
 ## 3. Python example
 

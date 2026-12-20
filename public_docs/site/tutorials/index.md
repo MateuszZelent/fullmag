@@ -9,7 +9,8 @@ owner: fullmag-public-docs
 (public-docs-tutorials-root)=
 # Tutorials
 
-Start with a small film or go straight to a particular measurement.
+Start with a small film or choose a tutorial for the quantity you want to
+measure.
 
 ## First simulations
 

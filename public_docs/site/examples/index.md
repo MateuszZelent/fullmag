@@ -9,6 +9,9 @@ owner: fullmag-public-docs
 (public-docs-examples-root)=
 # Examples
 
+Choose an example by the quantity you want to calculate. The links include
+worked guides and scripts from the repository.
+
 ## Magnetic films and spin waves
 
 | Calculation | Example |

@@ -13,7 +13,7 @@ reviewed_revision: 71f759b0598294c768caa9a013f05b6120bf22ba
 (oersted-api-problem-statement)=
 ## Problem statement
 
-Fullmag exposes two Oersted field interaction contracts registered on a study via `study.oersted(term)` (or flat `fm.oersted(term)`):
+An electric current generates an Oersted magnetic field. Use `fm.OerstedField` to calculate it from a named `CurrentTransport` solution, or `fm.OerstedCylinder` for the analytic field of an infinite cylindrical conductor. Register either term with `study.oersted(term)`. The cylinder can use a time-dependent current envelope.
 
 1. `fm.OerstedField(source, model="from_current_solution", id=None, realization=None)` — couples an upstream `CurrentTransport` solution by name (`source`) to Biot–Savart (`"direct_tetra_quadrature"`, `OE-F1`) or vector-potential (`"fem_vector_potential"`, `OE-F2`) Oersted field evaluation; unlinked Oersted fields are rejected.
 2. `fm.OerstedCylinder(current, radius, center=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0), time_dependence=None, id="oersted:cylinder")` — analytic Ampère-law Oersted field for an infinite cylindrical conductor (such as an STNO or MTJ pillar) modulated by a typed `TimeDependence` (`Constant`, `Sinusoidal`, `Pulse`, `PiecewiseLinear`, or `SincPulse`).
@@ -21,7 +21,7 @@ Fullmag exposes two Oersted field interaction contracts registered on a study vi
 (python-api-interactions-oersted-field-governing-equations)=
 ## Governing equations
 
-Solved-current Oersted magnetostatics (`fm.OerstedField`) reconstructs $\mathbf{H}_{\mathrm{oe}}(\mathbf{x})$ solving $\nabla\times\mathbf{H}_{\mathrm{oe}} = \mathbf{J}_c$ ($\nabla\cdot\mathbf{H}_{\mathrm{oe}} = 0$) via direct tetrahedral Biot–Savart quadrature (`OE-F1`) or magnetic vector potential $\mathbf{B}_{\mathrm{oe}} = \nabla\times\mathbf{A}$ (`OE-F2`) driven by a divergence-free current-transport solution `source`. Analytic cylindrical Oersted fields (`fm.OerstedCylinder`) evaluate Ampère's law for an infinite wire of radius $R$ carrying current $I(t) = I_{\mathrm{dc}}\,w(t)$ along unit axis $\hat{\mathbf{a}}$ centered at $\mathbf{x}_0$, scaling radially as $r/(2\pi R^2)$ inside ($r \le R$) and $1/(2\pi r)$ outside ($r > R$). Continuum equations and circuit-closure requirements are documented in {doc}`../../physics/interactions/oersted-field/index`.
+For a solved current, magnetostatics gives $\nabla\times\mathbf{H}_{\mathrm{oe}}=\mathbf{J}_c$ and $\nabla\cdot\mathbf{H}_{\mathrm{oe}}=0$. The current density $\mathbf{J}_c$ supplies the circulation of the magnetic field. Direct tetrahedral Biot–Savart quadrature (`OE-F1`) or a vector-potential solve with $\mathbf{B}_{\mathrm{oe}}=\nabla\times\mathbf{A}$ (`OE-F2`) reconstructs the field. For a cylinder of radius $R$ carrying $I(t)=I_{\mathrm{dc}}w(t)$ uniformly, the azimuthal field is $I(t)r/(2\pi R^2)$ inside and $I(t)/(2\pi r)$ outside. Here $r$ is distance from the axis. The right-hand rule sets the direction. See {doc}`../../physics/interactions/oersted-field/index`.
 
 (python-api-interactions-oersted-field-symbols-and-si-units)=
 ## Symbols and SI units
@@ -131,7 +131,7 @@ solved_ir = oersted_solved.to_ir()
 (python-api-interactions-oersted-field-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves `source`, `model`, optional `realization`, geometric cylinder parameters, `time_dependence`, and `id` in `ProblemIR` independently of `resolved execution`. `Validation errors` reject empty `source`/`id`, unsupported `realization` tokens, non-positive `radius`, invalid `TimeDependence` bounds, or unsupported `model` values in Python, while non-finite or zero `OerstedCylinder.axis` vectors fail closed at planner validation. `Unsupported combinations` (such as solved-current Oersted evaluation on backends lacking conservative RT0 / $H(\mathrm{curl})$ transport coupling) fail closed at planning.
+ProblemIR records the requested intent, including `source`, `model`, optional `realization`, geometric cylinder parameters, `time_dependence`, and `id` in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify empty `source`/`id`, unsupported `realization` tokens, non-positive `radius`, invalid `TimeDependence` bounds, or unsupported `model` values in Python, while non-finite or zero `OerstedCylinder.axis` vectors fail closed at planner validation. `Unsupported combinations` (such as solved-current Oersted evaluation on backends lacking conservative RT0 / $H(\mathrm{curl})$ transport coupling) fail closed at planning.
 
 (python-api-interactions-oersted-field-discrete-realization)=
 ## Discrete realization

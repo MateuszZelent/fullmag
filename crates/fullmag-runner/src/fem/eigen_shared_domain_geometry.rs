@@ -214,8 +214,11 @@ fn robin_reference_extent_m(
     }
 }
 
-fn periodic_translation_axes(mesh: &fullmag_ir::MeshIR) -> [bool; 3] {
+fn periodic_translation_axes_and_periods_m(
+    mesh: &fullmag_ir::MeshIR,
+) -> ([bool; 3], [Option<f64>; 3]) {
     let mut periodic_axis = [false; 3];
+    let mut periods_m: [Option<f64>; 3] = [None; 3];
     for pair in &mesh.periodic_boundary_pairs {
         let translation = pair.translation.or_else(|| {
             let np = mesh
@@ -227,13 +230,51 @@ fn periodic_translation_axes(mesh: &fullmag_ir::MeshIR) -> [bool; 3] {
             Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
         });
         if let Some(translation) = translation {
+            let norm = (translation[0] * translation[0]
+                + translation[1] * translation[1]
+                + translation[2] * translation[2])
+                .sqrt();
+            let active_count = translation
+                .iter()
+                .filter(|v| v.is_finite() && v.abs() > 1.0e-9 * norm.max(1.0e-15))
+                .count();
             for axis in 0..3 {
-                periodic_axis[axis] |=
-                    translation[axis].is_finite() && translation[axis].abs() > 1.0e-15;
+                let comp = translation[axis];
+                if comp.is_finite() && comp.abs() > 1.0e-15 {
+                    periodic_axis[axis] = true;
+                    // Record Cartesian period L_axis when translation is axis-aligned.
+                    if active_count == 1 {
+                        let span = comp.abs();
+                        periods_m[axis] = Some(match periods_m[axis] {
+                            Some(existing) => existing.min(span),
+                            None => span,
+                        });
+                    }
+                }
             }
         }
     }
-    periodic_axis
+    (periodic_axis, periods_m)
+}
+
+fn periodic_translation_axes(mesh: &fullmag_ir::MeshIR) -> [bool; 3] {
+    periodic_translation_axes_and_periods_m(mesh).0
+}
+
+fn fold_wavevector_component_to_first_bz(k_rad_per_m: f64, period_m: Option<f64>) -> f64 {
+    if !k_rad_per_m.is_finite() {
+        return k_rad_per_m;
+    }
+    let Some(period) = period_m.filter(|p| p.is_finite() && *p > 1.0e-15) else {
+        return k_rad_per_m;
+    };
+    let reduced_cycles = k_rad_per_m * period / std::f64::consts::TAU;
+    let nearest_zone = reduced_cycles.round();
+    if (reduced_cycles - nearest_zone).abs() <= 64.0 * f64::EPSILON * nearest_zone.abs().max(1.0) {
+        0.0
+    } else {
+        (reduced_cycles - nearest_zone) * (std::f64::consts::TAU / period)
+    }
 }
 
 pub(super) fn shared_domain_outer_boundary_kind_label(boundary_kind: &str) -> &'static str {
@@ -293,20 +334,26 @@ pub(super) fn shared_domain_modal_outer_boundary_for_k(
     if matches!(planned, "dirichlet" | "pure_neumann") {
         return Ok((planned, 0.0));
     }
-    let periodic_axis = periodic_translation_axes(&plan.mesh);
+    let (periodic_axis, periodic_periods_m) = periodic_translation_axes_and_periods_m(&plan.mesh);
     let periodic_axis_count = periodic_axis.iter().filter(|periodic| **periodic).count();
+    let active_k = k_vector.unwrap_or_else(|| match plan.k_sampling.as_ref() {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => *k_vector,
+        _ => [0.0, 0.0, 0.0],
+    });
+    // Fold in-plane wavevector components into the first Brillouin zone so the
+    // exterior airbox decay rate matches the fundamental Bloch harmonic enforced
+    // by the periodic seam constraint C(k) = C(q_1BZ).
+    let q_parallel_sq = (0..3)
+        .filter(|axis| periodic_axis[*axis])
+        .map(|axis| {
+            let q = fold_wavevector_component_to_first_bz(active_k[axis], periodic_periods_m[axis]);
+            q * q
+        })
+        .sum::<f64>();
+    let q_parallel = q_parallel_sq.sqrt();
     if periodic_axis_count == 2 && planned == "robin" {
-        let active_k = k_vector.unwrap_or_else(|| match plan.k_sampling.as_ref() {
-            Some(fullmag_ir::KSamplingIR::Single { k_vector }) => *k_vector,
-            _ => [0.0, 0.0, 0.0],
-        });
-        let k_parallel_sq = (0..3)
-            .filter(|axis| periodic_axis[*axis])
-            .map(|axis| active_k[axis] * active_k[axis])
-            .sum::<f64>();
-        let k_parallel = k_parallel_sq.sqrt();
-        if k_parallel.is_finite() && k_parallel > 1.0e-12 {
-            return Ok(("dtn_robin", k_parallel));
+        if q_parallel.is_finite() && q_parallel > 1.0e-12 {
+            return Ok(("dtn_robin", q_parallel));
         }
         return Ok(("pure_neumann", 0.0));
     }
@@ -320,10 +367,17 @@ pub(super) fn shared_domain_modal_outer_boundary_for_k(
         }
         return Ok(("robin_local", factor));
     }
-    let beta = shared_domain_robin_beta_m(plan)?.ok_or_else(|| RunError {
+    let beta0 = shared_domain_robin_beta_m(plan)?.ok_or_else(|| RunError {
         message: "shared-domain modal Robin beta is unavailable".to_string(),
     })?;
-    Ok(("robin", beta))
+    if periodic_axis_count == 1 && planned == "robin" && q_parallel.is_finite() && q_parallel > 1.0e-12 {
+        // 1-axis periodic waveguide exterior potential satisfies modified Helmholtz
+        // (nabla_perp^2 - q_parallel^2) phi = 0, decaying as K_m(|q_parallel| r_perp).
+        // Combine static geometric decay beta0 with |q_parallel| in quadrature so
+        // beta -> beta0 at q_parallel -> 0 and beta -> |q_parallel| at high |q_parallel|.
+        return Ok(("robin", q_parallel.hypot(beta0)));
+    }
+    Ok(("robin", beta0))
 }
 
 pub(super) fn shared_domain_modal_outer_boundary(
@@ -639,6 +693,62 @@ mod tests {
         let extent =
             robin_reference_extent_m([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0], [true, true, true]);
         assert!((extent - 6.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn two_axis_periodic_dtn_robin_folds_wavevector_into_first_brillouin_zone() {
+        let period = 100.0e-9;
+        let g = std::f64::consts::TAU / period;
+        // At exact reciprocal lattice vector k = (G, 0, 0), seam phase exp(-i G L) = 1
+        // matches Gamma, so exterior BC must fold to pure_neumann instead of beta = G.
+        let reciprocal_gamma = make_plan_with_periodic_axes(
+            2,
+            Some("robin"),
+            Some("dipole"),
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [g, 0.0, 0.0],
+        );
+        assert_eq!(
+            shared_domain_modal_outer_boundary(&reciprocal_gamma).unwrap(),
+            ("pure_neumann", 0.0)
+        );
+
+        // Beyond first BZ at k_x = 1.25 * G -> reduced |q_x| = 0.25 * G.
+        let folded_plan = make_plan_with_periodic_axes(
+            2,
+            Some("robin"),
+            Some("dipole"),
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [1.25 * g, 0.0, 0.0],
+        );
+        let (kind, beta) = shared_domain_modal_outer_boundary(&folded_plan).unwrap();
+        assert_eq!(kind, "dtn_robin");
+        assert!(
+            (beta - 0.25 * g).abs() <= 1.0e-6 * g,
+            "expected folded |q_parallel| = {}, got {beta}",
+            0.25 * g
+        );
+    }
+
+    #[test]
+    fn one_axis_periodic_waveguide_robin_scales_with_modified_helmholtz_axial_decay() {
+        let k0_plan = make_plan_with_periodic_axes(
+            1,
+            Some("robin"),
+            Some("dipole"),
+            fullmag_ir::ResolvedFemDemagIR::PoissonRobin,
+            [0.0, 0.0, 0.0],
+        );
+        let (_, beta0) = shared_domain_modal_outer_boundary(&k0_plan).unwrap();
+        let kx = 25.0e6; // within 1st BZ (pi / 100 nm = 31.42e6 rad/m)
+        let (kind, beta_k) =
+            shared_domain_modal_outer_boundary_for_k(&k0_plan, Some([kx, 0.0, 0.0])).unwrap();
+        assert_eq!(kind, "robin");
+        let expected = kx.hypot(beta0);
+        assert!(
+            (beta_k - expected).abs() <= 1.0e-9 * expected,
+            "expected modified-Helmholtz Robin beta {expected}, got {beta_k}"
+        );
     }
 }
 

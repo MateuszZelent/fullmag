@@ -32,9 +32,7 @@ inspect the realized mesh and perform an observable-based convergence study.
 
 ### Scientific invariants
 
-A finite-element mesh is not only a visualization asset. It defines the trial/test spaces used by
-exchange, anisotropy, DMI, magnetostatic and dynamic operators. The following conditions are therefore
-part of the numerical contract:
+A finite-element mesh defines the trial and test spaces used by exchange, anisotropy, DMI, magnetostatic and dynamic operators. Check the following properties before solving:
 
 1. Every magnetic volume has an unambiguous region marker and every exterior-air volume has the
    canonical air role.
@@ -55,9 +53,7 @@ For exchange-dominated variation, a useful *starting* scale is the magnetostatic
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0M_s^2}}.
 ```
 
-Using an element size below roughly one half of the smallest relevant magnetic length scale is a
-common initial choice, not a proof of convergence. Curved boundaries, surface charges, DMI, defects,
-interfaces and through-thickness modes can demand a smaller local size.
+The exchange length compares exchange stiffness $A$ with the magnetostatic scale set by $M_s$ and $\mu_0$. An element size below roughly half the smallest relevant magnetic length is a starting point. Check convergence, especially near curved boundaries, surface charges, defects and interfaces, or when modes vary through the thickness.
 
 For first-order nodal FEM, the magnetization approximation on cell $K$ is
 
@@ -66,9 +62,7 @@ For first-order nodal FEM, the magnetization approximation on cell $K$ is
 \mathbf m_h|_K(\mathbf r)=\sum_{a\in K}N_a(\mathbf r)\,\mathbf m_a.
 ```
 
-Exchange accuracy depends on gradients of these shape functions and therefore on cell size,
-aspect ratio, orientation and polynomial order. Magnetostatic accuracy additionally depends on
-the representation of magnetic boundaries and the shared exterior domain.
+Here $\mathbf m_a$ is the vector at node $a$ and $N_a$ is its shape function on cell $K$. Exchange depends on the gradients of these functions, so cell size, aspect ratio, orientation and order affect accuracy. Magnetostatic accuracy also depends on the magnetic boundary and exterior mesh.
 
 ## Selection guide
 
@@ -224,7 +218,7 @@ sampling fixed. Let $Q_h$ denote the observable for characteristic size $h$. Rep
 \qquad \rho>1,
 ```
 
-with a documented scale for observables that can cross zero. For dynamics, compare resonance
+Here $\rho$ is the refinement ratio. Choose a positive scale $Q_{\mathrm{scale}}$ for observables that can cross zero. For dynamics, compare resonance
 frequency, linewidth and mode profile; for relaxation, compare total energy and texture; for demag,
 compare field/energy and verify that moving the outer boundary does not change the result beyond the
 chosen tolerance.

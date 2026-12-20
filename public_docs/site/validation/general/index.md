@@ -9,8 +9,8 @@ owner: fullmag-public-docs
 (public-docs-validation-general-root)=
 # General
 
-To investigate a discrepancy, choose a comparison that changes one thing
-at a time.
+To investigate a discrepancy, change one setting at a time. This helps
+separate a physical-model difference from a numerical one.
 
 1. Check the signs and units with an {doc}`analytical solution <../analytical-cases>`.
 2. Keep the discretization fixed for {doc}`../cpu-gpu-parity`.

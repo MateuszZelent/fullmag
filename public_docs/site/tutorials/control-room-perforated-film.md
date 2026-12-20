@@ -37,7 +37,8 @@ Choose **Geometry → Cylinder** once for each row. Give each cylinder **Radius*
 | `Hole 2` | `Hole 2 region` | 0 nm |
 | `Hole 3` | `Hole 3 region` | 120 nm |
 
-Each cylinder is longer than the film is thick. It reaches both faces of the centered film.
+Each cylinder is longer than the film is thick. It reaches both faces of
+the centered film, so subtracting it creates a through-hole.
 
 ```{figure} /_static/images/tutorials/control-room-perforated-film/02-cutter.png
 :alt: Placement Inspector setting the last cylinder center to 120 nm along X

@@ -11,10 +11,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (public-docs-physics-interactions-drift-diffusion-stt)=
 # Spin Hall drift-diffusion transport
 
-Fullmag treats the spin Hall effect (SHE) as a solved charge-and-spin transport problem, not an
-algebraic torque coefficient. A charge solution drives vector spin accumulation, a rank-two
-spin-current tensor transports angular momentum, and a named torque consumer transfers absorbed
-transverse spin to magnetization.
+The spin Hall effect (SHE) converts charge flow into transverse spin flow. Fullmag can solve for charge and spin accumulation, then use the absorbed transverse spin current to calculate torque on the ferromagnet. The spin-current tensor records both the flow direction and the spin component.
 
 This terminal page collects the physical model, public Python API, capability envelope, and source index in one reference. Jump to [equations](#physics-drift-diffusion-spin-torque-governing-equations), [interfaces](#boundaries-and-interfaces), [Python](#physics-drift-diffusion-spin-torque-python-api), [numerics](#physics-drift-diffusion-spin-torque-discrete-realization), or [validation](#physics-drift-diffusion-spin-torque-validation).
 
@@ -55,6 +52,8 @@ G_{ia}=-\frac12\partial_i\mu_{s,a},\qquad
 \mathcal J^s_{ia}=\frac{\hbar}{2e}Q_{ia}.
 ```
 
+The electric field is the negative gradient of voltage. The spin-potential gradient uses half the full spin-channel voltage splitting. Multiplication by $\hbar/(2e)$ converts the charge-equivalent spin current to angular-momentum current.
+
 ### M1 one-way FDM face flux
 
 ```{math}
@@ -64,6 +63,8 @@ G_{ia}=-\frac12\partial_i\mu_{s,a},\qquad
 -\frac{\boldsymbol\mu_{s,R}-\boldsymbol\mu_{s,L}}
 {h_L/(2\sigma_{s,L})+h_R/(2\sigma_{s,R})}.
 ```
+
+The face flux combines spin-polarized charge flow, direct spin Hall injection and diffusion between the two cells. The denominator accounts for the spin conductivity and distance on each side of the face.
 
 Here $\sigma_f$ is accepted face charge conductivity and $\sigma_{s,L/R}$ are spin
 conductivities.
@@ -83,6 +84,8 @@ the central reference operator averages neighbors. The steady balance is
 \mathbf m\times(\boldsymbol\mu_s\times\mathbf m).
 ```
 
+The divergence of spin current balances spin-flip relaxation, exchange rotation and transverse dephasing. The three reaction terms have different effects on spin accumulation.
+
 Only exchange rotation and dephasing torque the FM:
 
 ```{math}
@@ -90,6 +93,8 @@ Only exchange rotation and dephasing torque the FM:
 \mathbf T_{\mathrm{tr},G}=
 -\frac{\gamma_e}{M_s}\frac{\hbar}{2e}(\mathbf R_J+\mathbf R_\phi).
 ```
+
+Exchange rotation and dephasing transfer angular momentum to the magnetization. The prefactor converts the reaction terms to the Gilbert-form torque rate.
 
 Absorbed transverse interface flux uses the same negative convention after area-to-volume
 conversion. Backends convert the Gilbert-form source $\mathbf T_{\mathrm{tr},G}$ to the explicit
@@ -107,11 +112,15 @@ J_{c,i}=\sigma_\perp E_i+(\sigma_\parallel-\sigma_\perp)
 +P\sigma_s m_aG_{ia}+\theta_{\mathrm{SH}}\sigma_s\epsilon_{ija}G_{ja}.
 ```
 
+The charge current includes isotropic and anisotropic conduction, the anomalous Hall term, and reciprocal contributions from the spin-potential gradient.
+
 ```{math}
 :label: eq-dd-m2-spin
 Q_{ia}=\sigma_sG_{ia}+P\sigma_sE_im_a
 +\theta_{\mathrm{SH}}\sigma_s\epsilon_{ika}E_k.
 ```
+
+The spin-current tensor combines diffusion, polarized conduction and the direct spin Hall term. In $Q_{ia}$, $i$ denotes flow direction and $a$ denotes spin component.
 
 M2 solves $(V,\mu_{s,x},\mu_{s,y},\mu_{s,z})$ per cell. The last charge term is inverse SHE; the
 symmetric anisotropic term contains AMR/PHE and the cross product contains AHE.
@@ -152,6 +161,8 @@ j_{c,n}^{\mathrm{M1}}=(G_\uparrow+G_\downarrow)\Delta V,
 \frac12(G_\uparrow+G_\downarrow)\mathbf m\cdot\Delta\boldsymbol\mu_s\right]\mathbf m.
 ```
 
+The conductances $G_\uparrow$ and $G_\downarrow$ determine charge flow and longitudinal spin flow across the interface. The voltage and spin-potential differences use the stated normal convention.
+
 The $G_r,G_i$ transverse absorption law is
 
 ```{math}
@@ -160,6 +171,8 @@ The $G_r,G_i$ transverse absorption law is
 (\Delta\boldsymbol\mu_s\times\mathbf m)+G_i(\Delta\boldsymbol\mu_s\times\mathbf m).
 ```
 
+The first term absorbs spin transverse to $\mathbf m$. The second rotates the transverse component. The coefficients $G_r$ and $G_i$ specify the two parts of the mixing conductance.
+
 For magnetic cell $K$ adjacent to face $f$, the interface torque contribution is
 
 ```{math}
@@ -167,6 +180,8 @@ For magnetic cell $K$ adjacent to face $f$, the interface torque contribution is
 \mathbf T_{f,K}=-\frac{\gamma_e}{M_s}\frac{\hbar}{2e}
 \frac{A_f}{V_K}\mathbf q_{\mathrm{abs},\perp}.
 ```
+
+The ratio $A_f/V_K$ converts the absorbed flux on a face to a source per magnetic-cell volume. The sign follows the torque convention above.
 
 Optional spin-memory-loss reservoir data exists in authoring/reference FDM but is not generally
 executable. The spin domain must be a subset of the conducting charge domain; material coverage

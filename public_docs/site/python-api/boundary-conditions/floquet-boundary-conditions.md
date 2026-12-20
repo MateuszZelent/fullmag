@@ -26,7 +26,7 @@ stability of a periodic orbit in **time**, see
 (python-api-boundary-conditions-floquet-boundary-conditions-governing-equations)=
 ## 2. Governing equations
 
-Across any master/slave boundary pair $(\partial\Omega_-, \partial\Omega_+)$ separated by lattice translation vector $\Delta\mathbf{r} = \mathbf{r}_+ - \mathbf{r}_-$, the Bloch-periodic boundary condition under the canonical `exp_minus_i_k_dot_delta_r` convention enforces:
+For paired faces $(\partial\Omega_-,\partial\Omega_+)$, the lattice translation is $\Delta\mathbf r=\mathbf r_+-\mathbf r_-$. With the `exp_minus_i_k_dot_delta_r` convention, the perturbation at the second face acquires a phase:
 
 ```{math}
 :label: eq-floquet-bloch
@@ -34,7 +34,7 @@ Across any master/slave boundary pair $(\partial\Omega_-, \partial\Omega_+)$ sep
 \delta\mathbf{m}(\mathbf{r}_- + \Delta\mathbf{r}) = \mathrm{e}^{-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r}}\,\delta\mathbf{m}(\mathbf{r}_-), \qquad \delta\phi(\mathbf{r}_- + \Delta\mathbf{r}) = \mathrm{e}^{-\mathrm{i}\,\mathbf{k}\cdot\Delta\mathbf{r}}\,\delta\phi(\mathbf{r}_-)
 ```
 
-In the real-split two-component tangent-plane and Poisson-airbox representation $(\Re,\Im)$, the complex phase factor $\mathrm{e}^{-\mathrm{i}\theta}$ with $\theta = \mathbf{k}\cdot\Delta\mathbf{r}$ acts as an orthogonal $2\times 2$ rotation matrix mixing the real and imaginary sub-blocks (`real_imag_mixing = true`):
+The same phase multiplies the magnetic perturbation $\delta\mathbf m$ and the dynamic scalar potential $\delta\phi$. In the real-valued representation, the complex factor $\mathrm e^{-\mathrm i\theta}$, with $\theta=\mathbf k\cdot\Delta\mathbf r$, rotates the real and imaginary components:
 
 ```{math}
 :label: eq-floquet-real-split
@@ -42,7 +42,7 @@ In the real-split two-component tangent-plane and Poisson-airbox representation 
 \begin{bmatrix} \Re\,\delta u(\mathbf{r}_+) \\ \Im\,\delta u(\mathbf{r}_+) \end{bmatrix} = \begin{bmatrix} \cos(\mathbf{k}\cdot\Delta\mathbf{r}) & \sin(\mathbf{k}\cdot\Delta\mathbf{r}) \\ -\sin(\mathbf{k}\cdot\Delta\mathbf{r}) & \cos(\mathbf{k}\cdot\Delta\mathbf{r}) \end{bmatrix} \begin{bmatrix} \Re\,\delta u(\mathbf{r}_-) \\ \Im\,\delta u(\mathbf{r}_-) \end{bmatrix}
 ```
 
-When the wave-vector norm satisfies the planner $\Gamma$-point threshold $\|\mathbf{k}\|_2 \le \varepsilon_\Gamma = 10^{-12}\,\mathrm{rad\,m^{-1}}$, the off-diagonal $\sin(\mathbf{k}\cdot\Delta\mathbf{r})$ terms vanish and the constraint reduces to zero-phase periodicity.
+At the planner's $\Gamma$-point threshold $\|\mathbf k\|_2\le\varepsilon_\Gamma=10^{-12}\,\mathrm{rad\,m^{-1}}$, the planner treats the phase as zero. The rotation then becomes the identity, and corresponding face values agree.
 
 (python-api-boundary-conditions-floquet-boundary-conditions-symbols-and-si-units)=
 ## 3. Symbols and SI units

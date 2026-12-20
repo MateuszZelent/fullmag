@@ -22,16 +22,12 @@ Control Room disables this option. Use {doc}`swept-prism` for a supported layere
 (python-api-meshing-fem-ferromagnet-swept-hex-problem-statement)=
 ## 1. When to use it
 
-Use `mesh_strategy="swept_hex"` only to inspect a stored recipe.
-Python accepts the settings, but the shared-domain mesher cannot build
-the requested hexahedra.
+Use `mesh_strategy="swept_hex"` to inspect a stored recipe. Python accepts the settings, but the shared-domain mesher cannot currently generate the requested hexahedra.
 
 (python-api-meshing-fem-ferromagnet-swept-hex-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-A hexahedral sweep starts from quadrilateral faces. The available prism
-transitions expect triangular faces, so they cannot connect this mesh
-to the surrounding air.
+A hexahedral sweep starts from quadrilateral faces. The available prism transitions use triangular faces and cannot connect the swept hexahedra to the surrounding air mesh.
 
 ## 3. Python example
 

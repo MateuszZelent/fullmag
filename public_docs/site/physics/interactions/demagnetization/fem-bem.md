@@ -38,10 +38,7 @@ $\Gamma_m = \partial\Omega_m$. The exterior is magnetostatic free space. The mag
 volume magnetization $\mathbf M=M_s\mathbf m$; the exterior contribution is represented through the
 trace of the potential on $\Gamma_m$.
 
-The body-only requirement is strict. A mesh with an airbox is a different FEM realization and must
-use {doc}`fem-poisson-airbox`. A non-closed or non-manifold surface cannot define the exterior
-boundary integral and fails closed during workspace construction rather than being silently filled
-with air.
+This method requires a closed, consistently oriented surface. A mesh containing an airbox uses {doc}`fem-poisson-airbox` instead. Workspace construction rejects an open or non-manifold surface.
 
 (demag-bem-governing-equations)=
 ## 2. Governing equations
@@ -55,6 +52,8 @@ The scalar potential satisfies
 \Delta u=\nabla\cdot\mathbf M\quad\text{in }\Omega_m.
 ```
 
+Inside the magnetic body, the divergence of $\mathbf M$ drives the potential. Its negative gradient gives the demagnetizing field.
+
 The implementation decomposes the total potential into an interior Poisson part and a harmonic
 boundary correction:
 
@@ -66,6 +65,8 @@ u=u_1+u_2,
 =\int_{\Omega_m}\mathbf M\cdot\nabla v\,\mathrm dV.
 ```
 
+The first solve obtains an interior potential $u_1$ from the magnetic source. A harmonic correction $u_2$ supplies the boundary data needed for the exterior solution.
+
 The first solve is a Neumann problem whose nullspace dimension equals the number of connected
 components of $\Omega_m$. For each connected component, the workspace deterministically pins the
 minimum global node via symmetric `EliminateRowCol` (`DIAG_ONE`) and zeroes its RHS entry:
@@ -76,6 +77,8 @@ b_{1,0}=0,
 \qquad
 u_1\leftarrow u_1+C\ \text{is fixed by the gauge choice }C=0.
 ```
+
+A Neumann solve determines the potential only up to a constant on each connected component. Pinning one node per component fixes that freedom.
 
 Let $\gamma u_1$ be the FEM trace on $\Gamma_m$. The boundary-integral operator maps this trace to
 the Dirichlet data for the harmonic correction:
@@ -89,6 +92,8 @@ g_2=\mathcal B\,\gamma u_1,
 \gamma u_2=g_2\ \text{on }\Gamma_m.
 ```
 
+The operator $\mathcal B$ maps the boundary trace of $u_1$ to the values prescribed for $u_2$. The correction is harmonic inside the body.
+
 The diagonal contains the solid-angle contribution. For a boundary node $x_i$ and adjacent
 surface triangles $T$, the diagonal contribution has the implemented form
 
@@ -96,6 +101,8 @@ surface triangles $T$, the diagonal contribution has the implemented form
 :label: eq-fem-bem-solid-angle
 \mathcal B_{ii}=\frac{\sum_{T\ni x_i}\omega_T(x_i)}{4\pi}-1.
 ```
+
+The diagonal uses the solid angles of the triangles meeting at node $x_i$. This accounts for the boundary limit of the integral operator.
 
 Off-diagonal near-field entries use the exact Lindholm linear-triangle boundary weights (triangle
 area, oriented unit normal, edge logarithms, and solid angle), while admissible far-field blocks
@@ -115,6 +122,8 @@ atomic GPU admission checks the combined sequential VRAM peak before either fact
 \le B.
 ```
 
+The GPU checks the larger of the first factorization peak and the second peak plus the memory retained by the first. Both must fit within the available budget $B$.
+
 The final field and energy use the combined potential:
 
 ```{math}
@@ -124,6 +133,8 @@ The final field and energy use the combined potential:
 E_{\mathrm d}=-\frac{\mu_0}{2}
 \int_{\Omega_m}\mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
+
+The field comes from the sum of the two potentials. The energy uses that recovered field over the magnetic body.
 
 No separate airbox Robin surface energy is added because this realization has no Robin airbox
 operator.

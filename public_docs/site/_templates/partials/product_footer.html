@@ -1,0 +1,23 @@
+<footer class="fm-doc-footer">
+  <div class="fm-product-shell fm-doc-footer__inner">
+    <div>
+      <a class="fm-doc-footer__brand" href="https://fullmag.mzelent.pl/">
+        <img src="{{ pathto('_static/fullmag-favicon.svg', 1) }}" width="36" height="36" alt="" />FullMag
+      </a>
+      <p>Open-source computational micromagnetics.</p>
+    </div>
+    <div class="fm-doc-footer__links">
+      <a href="{{ pathto('index') }}">Documentation</a>
+      <a href="{{ pathto('getting-started/index') }}">Getting started</a>
+      <a href="https://fullmag.mzelent.pl/authors">Authors</a>
+      <a href="https://github.com/MateuszZelent/fullmag">GitHub</a>
+      <a href="https://zenodo.org/doi/10.5281/zenodo.24697660">Zenodo</a>
+      <a href="{{ pathto('acknowledgements/index') }}">Acknowledgements</a>
+    </div>
+  </div>
+  <div class="fm-product-shell fm-doc-footer__meta">
+    {% if show_copyright and copyright %}<span>Copyright &copy; {{ copyright }}</span>{% endif %}
+    <span>Documentation generated with <a href="https://www.sphinx-doc.org">Sphinx</a> and <a href="{{ theme_url }}">{{ theme_human_name }}</a>.</span>
+  </div>
+</footer>
+<div class="fm-doc-embedded-footer">{% include "partials/footer.html" %}</div>

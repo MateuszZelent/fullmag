@@ -14,9 +14,7 @@ source_of_truth: MeshSizeControls, SharedMeshAssemblyPolicy, stage-first mesh fa
 :::{admonition} Three states must never be confused
 :class: important
 
-Fullmag distinguishes **authored policy**, **backend-effective policy**, and **realized mesh**.
-Applying a policy does not rebuild the mesh. A geometry or policy change makes the current FEM mesh
-stale. Only a successful mesh-build command publishes a new mesh asset and realization report.
+The authored policy, the policy effective in the backend and the realized mesh are separate records. Applying a policy marks the current FEM mesh stale. A successful build publishes the new mesh and its realization report.
 :::
 
 (python-api-discretization-mesh-controls-problem-statement)=
@@ -33,13 +31,12 @@ FEM meshing is controlled at several nested scopes:
 | shared assembly compatibility record | `SharedMeshAssemblyPolicy` | not exposed as an effective UI policy | preserved API data; the current shared-domain builder does not consume its fields |
 | realized asset | `study.build_domain_mesh()` result | Mesh Build monitor/report/quality | exact nodes, elements, markers, quality, fallbacks, digest |
 
-A lower scope overrides only the keys it owns. Empty/`None` values inherit; they do not write zero.
-The final shared-domain builder must satisfy all active scopes simultaneously.
+A more specific policy overrides only the keys it owns. Empty and `None` values inherit the enclosing policy. The shared-domain builder combines the active policies and checks conformity.
 
 (python-api-discretization-mesh-controls-governing-equations)=
 ## Numerical interpretation
 
-A size field defines a requested metric-like target, schematically
+Each size field supplies a target element size. Where several fields apply, the smallest target is
 
 ```{math}
 :label: eq-python-api-mesh-controls-min-field
@@ -47,7 +44,9 @@ h_{\mathrm{target}}(\mathbf x)
 =\min_{s\in\mathcal S(\mathbf x)}h_s(\mathbf x),
 ```
 
-followed by growth, conformity, geometry, and mesher constraints. Therefore:
+Here $\mathcal S(\mathbf x)$ is the set of fields active at $\mathbf x$. The minimum gives the local target before the mesher applies conformity and geometry constraints.
+
+Growth and geometry constraints also influence the elements Gmsh generates. Consequently:
 
 - the smallest overlapping field wins locally;
 - requested `hmax` is not a guaranteed measured maximum;

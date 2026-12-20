@@ -257,7 +257,13 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         />
       )}
 
-      {nativeBlochDispersion && <BlochDispersionBandCard payload={nativeBlochDispersion} />}
+      {nativeBlochDispersion && (
+        <BlochDispersionBandCard
+          payload={nativeBlochDispersion}
+          material={material}
+          physicsRegime={bundle.physicsRegime}
+        />
+      )}
 
       {resolvedParametricCubeId && (
         <ParametricModeWorkbench

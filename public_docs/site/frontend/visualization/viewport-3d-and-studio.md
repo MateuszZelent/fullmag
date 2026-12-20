@@ -38,8 +38,8 @@ element quality and topology.
 
 ## Choose a quantity
 
-- Use **HSL orientation** for the direction of a vector. Choose **X**,
-  **Y**, **Z** or magnitude to read a value against the colour scale.
+- Use **HSL orientation** to encode vector direction by colour. Choose
+  **X**, **Y**, **Z** or magnitude to read a scalar value against the colour scale.
 - Select an available magnetic, magnetoelastic or mechanical field for the
   object. Use the same colour limits when comparing two results.
 - Change the arrow density to reveal a texture. Clip along **XY**, **XZ**

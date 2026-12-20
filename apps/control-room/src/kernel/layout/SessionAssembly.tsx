@@ -1,12 +1,41 @@
 "use client";
 
 import { Check, House, Layers3, Pause, Play, RotateCcw, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { Button } from "@/shared/ui/Button";
-import { useHomeAppearance } from "./homeAppearance";
+import { homeAppearance, useHomeAppearance, type MotionPreference } from "./homeAppearance";
 import { homeView } from "./homeView";
 import { assemblyPlayer, presentAssembly } from "./sessionAssembly";
+
+const AssemblyHud = memo(function AssemblyHud() {
+  return (
+    <div className="fm-assembly__hud" aria-hidden="true">
+      <span>
+        <Layers3 size={15} />
+        Sample model · 03 layers
+      </span>
+      <span data-assembly-phase="" suppressHydrationWarning />
+    </div>
+  );
+});
+
+const StartupProgressMeter = memo(function StartupProgressMeter({
+  hidden,
+}: {
+  readonly hidden: boolean;
+}) {
+  return (
+    <div className="fm-assembly__meter" data-percent="0" suppressHydrationWarning hidden={hidden}>
+      <progress
+        max={100}
+        value={0}
+        aria-label="Startup progress"
+        suppressHydrationWarning
+      />
+    </div>
+  );
+});
 
 export function AssemblyModel({
   failed,
@@ -16,17 +45,27 @@ export function AssemblyModel({
   readonly onAssemblyChange?: (assembled: boolean) => void;
 }) {
   const startup = !!onAssemblyChange;
-  const { motion } = useHomeAppearance();
+  const { motion, motionMode } = useHomeAppearance();
   const canvas = useRef<HTMLCanvasElement>(null);
+  const handleMotionOverride = useCallback((mode: MotionPreference) => {
+    homeAppearance.update({ motionMode: mode });
+  }, []);
+
   useEffect(() => {
-    const player = canvas.current && assemblyPlayer(canvas.current, motion);
+    const player = canvas.current && assemblyPlayer(canvas.current, motion, motionMode);
     if (!player) {
       // Missing canvas support must never trap the user behind the overlay.
       onAssemblyChange?.(true);
       return;
     }
-    return player.connect({ motion, failed, onAssemblyChange });
-  }, [failed, motion, onAssemblyChange]);
+    return player.connect({
+      motion,
+      motionMode,
+      failed,
+      onAssemblyChange,
+      onMotionOverride: handleMotionOverride,
+    });
+  }, [failed, handleMotionOverride, motion, motionMode, onAssemblyChange]);
 
   return (
     <div className="fm-assembly__stage">
@@ -62,13 +101,7 @@ export function AssemblyModel({
         </g>
         <path d="M311 180h18M320 171v18M90 173v14m460-14v14M313 83h14m-14 194h14" strokeWidth="1.5" />
       </svg>
-      <div className="fm-assembly__hud" aria-hidden="true">
-        <span>
-          <Layers3 size={15} />
-          Sample model · 03 layers
-        </span>
-        <span data-assembly-phase="" suppressHydrationWarning />
-      </div>
+      <AssemblyHud />
       <div className="fm-assembly__controls" role="group" aria-label="Sample model">
         <Button
           variant="ghost"
@@ -99,6 +132,17 @@ export function AssemblyModel({
         >
           <RotateCw size={15} />
         </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          type="button"
+          className="fm-assembly__play-anyway"
+          data-assembly-action="play-anyway"
+          aria-label="Play startup animation despite reduced motion setting"
+        >
+          <Play size={13} aria-hidden="true" />
+          Play anyway
+        </Button>
       </div>
     </div>
   );
@@ -113,6 +157,8 @@ interface Props {
   readonly onPresented: () => void;
 }
 
+const subscribeNever = () => () => undefined;
+
 export function SessionAssembly({
   target,
   checking,
@@ -121,26 +167,37 @@ export function SessionAssembly({
   onRetry,
   onPresented,
 }: Props) {
-  const { motion } = useHomeAppearance();
+  const { motion, motionMode } = useHomeAppearance();
   const cover = useRef<HTMLDialogElement>(null);
   const [assembled, setAssembled] = useState(false);
+  const hydrated = useSyncExternalStore(
+    subscribeNever,
+    () => true,
+    () => false,
+  );
   const connecting = target === "session";
   const waiting = checking || connecting;
   const failed = !!error;
 
+  // Avoid calling dialog.showModal() after hydration: promoting <dialog> to
+  // the browser Top Layer reparents an already-transferred OffscreenCanvas.
+  // The overlay stays fixed at the top of the viewport with the app beneath
+  // marked `inert`, and handles Escape directly while connecting.
   useEffect(() => {
-    const dialog = cover.current;
-    if (!dialog?.showModal) return;
-    if (!dialog.open) dialog.showModal();
-    return () => {
-      if (dialog.open) dialog.close();
+    if (!connecting) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      homeView.open("home");
     };
-  }, []);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [connecting]);
 
   useEffect(() => {
     if (waiting || !assembled) return;
-    return presentAssembly(cover.current, motion, onPresented);
-  }, [assembled, motion, onPresented, target, waiting]);
+    return presentAssembly(cover.current, motion, onPresented, motionMode);
+  }, [assembled, motion, motionMode, onPresented, target, waiting]);
 
   const detail =
     error === "status-inconsistent"
@@ -161,6 +218,8 @@ export function SessionAssembly({
     <dialog
       ref={cover}
       className="fm-assembly"
+      aria-modal="true"
+      data-hydrated={hydrated ? "" : undefined}
       data-state={connecting ? "session-reconnecting" : "application-loading"}
       aria-labelledby="fm-assembly-title"
       onCancel={(event) => {
@@ -186,14 +245,7 @@ export function SessionAssembly({
         <p>{detail}</p>
       </div>
       <div className="fm-assembly__milestones">
-        <div className="fm-assembly__meter" data-percent="0" suppressHydrationWarning hidden={failed}>
-          <progress
-            max={100}
-            value={0}
-            aria-label="Startup progress"
-            suppressHydrationWarning
-          />
-        </div>
+        <StartupProgressMeter hidden={failed} />
         <ol className="fm-assembly__steps" aria-label="Startup sequence">
           {["Server", "Session", "Interface"].map((label, index) => (
             <li

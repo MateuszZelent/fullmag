@@ -50,6 +50,20 @@ FrequencyWindowPartition partition_frequency_window(
             request.max_subwindow_width_ratio :
             0.35;
     int subwindow_count = static_cast<int>(std::ceil(relative_width / max_width_ratio));
+    if (request.requested_mode_count > 12) {
+        subwindow_count = std::max(
+            subwindow_count,
+            ceil_div_count(request.requested_mode_count, 12));
+    }
+    if (request.expected_mode_density > 0.0) {
+        const double estimated = std::ceil(request.expected_mode_density * window_width);
+        if (std::isfinite(estimated) && estimated > 12.0) {
+            const int density_subwindows = ceil_div_count(
+                static_cast<int>(std::min(estimated, 1.0e6)),
+                12);
+            subwindow_count = std::max(subwindow_count, density_subwindows);
+        }
+    }
     subwindow_count = std::max(1, subwindow_count);
     subwindow_count = clamp_int(
         subwindow_count,

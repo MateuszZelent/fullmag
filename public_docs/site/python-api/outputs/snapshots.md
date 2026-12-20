@@ -12,8 +12,7 @@ owner: fullmag-public-docs
 (python-api-outputs-snapshots-problem-statement)=
 ## Contract
 
-Use `study.snapshot(...)` to save a field component at regular times.
-Use `fm.PlanarMonitor` to define a slice or projection through the sample.
+Use `study.snapshot(...)` to save a field component at regular times. Define a slice or projection through the sample with `fm.PlanarMonitor`.
 
 (python-api-outputs-snapshots-governing-equations)=
 ## Governing equations

@@ -9,11 +9,7 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-inter-region-couplings)=
 # Inter-region couplings
 
-Inter-region couplings connect named regions or opposing surfaces beyond ordinary homogeneous
-exchange. Fullmag's public `CouplingRegistry` and `CouplingKindIR` contract exposes exactly three
-coupling families—region `exchange`, `rkky`, and bilinear/biquadratic `interlayer_exchange`—and
-their executable support is deliberately narrower than their IR vocabulary. Interlayer DMI and
-general interfacial coupling families are not part of the current public Python/IR contract.
+Inter-region couplings describe exchange between neighbouring regions or opposing surfaces. Fullmag can represent region `exchange`, `rkky` and bilinear/biquadratic `interlayer_exchange` in `ProblemIR`. The available runtime support is narrower than this list.
 
 (physics-inter-region-couplings-problem-statement)=
 ## Physical problem
@@ -37,6 +33,8 @@ For opposing surfaces,
 E_{\mathrm{surf}}=\int_{\Gamma_{ab}}\sigma_{\mathrm{surf}}\,\mathrm dS .
 ```
 
+The dot product measures alignment across the interface. The bilinear term favours parallel alignment for positive $J_1$, while the squared term changes the energy of intermediate angles. Integrating over the interface gives the surface energy.
+
 With this sign convention, positive $J_1$ favors parallel alignment. The sign and magnitude of
 $J_2$ control whether collinear or canted configurations are favored and must be interpreted
 from the full polynomial.
@@ -52,6 +50,8 @@ A_{ab}^{\mathrm{harm}}
 A_{ab}=sA_{ab}^{\mathrm{harm}},
 \quad s\ge0.
 ```
+
+The harmonic mean combines the positive stiffnesses on either side of an adjacent-cell link. The factor $s$ scales that link. This coefficient has units of exchange stiffness, while $J_1$ and $J_2$ describe energy per area.
 
 An explicit mode uses authored $A_{ab}$; a disabled mode sets the link to zero. This cell-link
 operator is not the same as a surface energy.

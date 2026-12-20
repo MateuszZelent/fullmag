@@ -22,7 +22,7 @@ or a periodic operator changes the discrete boundary-value problem and must be r
 
 ## Magnetostatic problem
 
-In the absence of free currents, the demagnetizing field satisfies
+With no free current, the demagnetizing field $\mathbf H_{\mathrm d}$ is curl-free. The sum $\mathbf H_{\mathrm d}+\mathbf M$ is divergence-free, and the isolated-body field decays at infinity:
 
 ```{math}
 :label: eq-demag-root-maxwell
@@ -35,15 +35,14 @@ In the absence of free currents, the demagnetizing field satisfies
 \quad\text{as }|\mathbf x|\to\infty.
 ```
 
-Writing $\mathbf H_{\mathrm d}=-\nabla u$ gives
+A curl-free field can be written as $\mathbf H_{\mathrm d}=-\nabla u$, where $u$ is the scalar magnetic potential. Substitution gives
 
 ```{math}
 :label: eq-demag-root-potential
 \nabla^2u=\nabla\cdot\mathbf M
 ```
 
-in the distributional sense, including the magnetization jump at the magnetic boundary. The
-magnetostatic energy is
+This equation also accounts for the jump in magnetization at the material surface. The energy integrates the dot product of magnetization and demagnetizing field over the magnetic volume $\Omega_m$. The factor $1/2$ avoids counting the self-interaction twice:
 
 ```{math}
 :label: eq-demag-root-energy
@@ -74,7 +73,7 @@ realization rather than replace it silently.
 
 ### Discrete field
 
-For destination cell $p$, source cell $q$, and Cartesian components $i,j$,
+For destination cell $p$, sum the contributions from source cells $q$ and their Cartesian components $j$ to obtain field component $i$:
 
 ```{math}
 :label: eq-demag-root-fdm-field
@@ -88,7 +87,7 @@ rectangular cells. Fullmag constructs it with the Newell formulas in
 reduces storage and enables convolution, but the self term, cell dimensions, padding, and ordering
 remain part of the implementation contract.
 
-The corresponding energy reduction is
+The energy sum weights each cell’s magnetization–field dot product by its volume $V_p$:
 
 ```{math}
 :label: eq-demag-root-fdm-energy
@@ -99,7 +98,7 @@ E_{\mathrm d,h}
 
 ### FFT acceleration
 
-For a translationally invariant embedding,
+On a translationally invariant grid, the tensor depends on the displacement between cells. A Fourier transform turns the spatial convolution into a tensor–vector product:
 
 ```{math}
 :label: eq-demag-root-fdm-fft
@@ -132,8 +131,7 @@ for the same unit-cell magnetization and must never share an unlabeled cache key
 
 ## FEM Poisson airbox
 
-Let $\Omega_a=\Omega_m\cup\Omega_{\mathrm{air}}$ be a conforming magnetic-plus-air domain and
-$\Gamma_a$ its selected outer boundary. The strong equations are
+Let $\Omega_a=\Omega_m\cup\Omega_{\mathrm{air}}$ be the conforming magnetic and air domain, with outer boundary $\Gamma_a$. The potential satisfies a Poisson equation in the magnet and Laplace’s equation in air:
 
 ```{math}
 :label: eq-demag-root-airbox-strong
@@ -144,7 +142,7 @@ $\Gamma_a$ its selected outer boundary. The strong equations are
 \quad\text{in }\Omega_a\setminus\Omega_m.
 ```
 
-For Robin closure, Fullmag documents the weak problem
+For a Robin boundary condition, multiply the equation by a test function $v$ and integrate by parts. The outer boundary contributes the term containing $\beta$:
 
 ```{math}
 :label: eq-demag-root-airbox-weak
@@ -154,7 +152,7 @@ For Robin closure, Fullmag documents the weak problem
 \int_{\Omega_m}\mathbf M\cdot\nabla v\,\mathrm dV,
 ```
 
-with
+Here $\partial_n$ is the outward normal derivative. The coefficient $\beta$ is set by the dimensionless constant $c$ and reference radius $R_\star$:
 
 ```{math}
 :label: eq-demag-root-airbox-robin
@@ -197,7 +195,7 @@ recovery, and energy reduction (with fixed-mesh sparse transfer caching):
 
 ## FEM/BEM Fredkin--Koehler realization
 
-The hybrid method avoids volumetric air by decomposing
+The hybrid method represents the exterior using a boundary integral. It splits the interior potential into a source solution $u_1$ and a harmonic correction $u_2$:
 
 ```{math}
 :label: eq-demag-root-bem-decomposition
@@ -241,8 +239,7 @@ single-layer mixed-boundary periodic films use [`compute_single_layer_mixed_newe
 
 ### FEM periodic reduction
 
-Let $P$ prolong reduced representative degrees of freedom to the full mesh. The periodic scalar
-potential system is
+Let $P$ copy each representative periodic degree of freedom to its equivalent nodes. The reduced system is
 
 ```{math}
 :label: eq-demag-root-periodic-fem

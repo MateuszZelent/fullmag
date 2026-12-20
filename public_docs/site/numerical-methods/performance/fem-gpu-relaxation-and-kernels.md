@@ -51,6 +51,8 @@ units, FullMag computes the preconditioned search direction $\mathbf z^{(k)}$ by
 \mathbf d^{(k)} = \Pi_{T_{\mathbf m^{(k)}}}\!\bigl(\mathbf z^{(k)}\bigr),
 ```
 
+The mass term and exchange stiffness form the preconditioning system. The solution $ \mathbf z^{(k)} $ is projected back to the local tangent planes to obtain $\mathbf d^{(k)}$.
+
 where $\lambda_k$ is the sanitized Barzilai--Borwein step parameter, $\Pi_{T_{\mathbf m}}$ projects
 onto the nodal tangent space orthogonal to $\mathbf m^{(k)}$, and the operator is solved on GPU by
 a single persistent cooperative CUDA PCG launch (`gpu_bb_pcg_launch`, inner relative residual
@@ -83,6 +85,8 @@ E_{\mathrm{DMI}}
 = -\frac{\mu_0}{2} \sum_{i \in \Omega_m} V_i M_{s,i}\,\mathbf m_i \cdot \mathbf H_{\mathrm{DMI},i}.
 ```
 
+The edge vectors encode the discrete DMI coupling. The field is assembled from neighboring magnetization values, and the factor of one half in the energy avoids counting each pair twice.
+
 For CSR exchange (`fullmag_cuda_legacy_sparse_exchange_xyz`), explicit Runge--Kutta substeps use
 hardware FP64 FMA (`Compensated=false`) because global time-integration accuracy is governed by
 truncation error, whereas `PG-BB`/`NCG` energy-difference evaluations retain software double-double
@@ -107,6 +111,8 @@ and IEEE rounding (`__dmul_rn` / `__dadd_rn`):
 + \mathbf H_{\mathrm{mel},i}
 + \mathbf H_{\mathrm{th},i}.
 ```
+
+The effective field is the sum of the active exchange, anisotropy, DMI, demagnetizing, applied, Oersted, magnetoelastic and thermal contributions. Inactive terms contribute zero.
 
 To eliminate strided PCIe transactions (`cudaMemcpy2D`) during state/field I/O, GPU device kernels
 (`fullmag_cuda_pack_soa_to_aos`, `fullmag_cuda_unpack_aos_to_soa`) transpose between internal

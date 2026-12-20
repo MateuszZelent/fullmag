@@ -1,3 +1,5 @@
+import { isMicroLabDeviceRead } from "./microlab-device-fixture.mjs";
+
 // Idempotent reads repeat after each document reload; mutation caps remain
 // scenario-scoped so a reload cannot hide duplicate authoring writes.
 const DOCUMENT_SCOPED_METHODS = new Set(["GET"]);
@@ -35,6 +37,15 @@ export function recordInspectorRequestBudget(
     exceeded: scopedCount > requestLimit,
     scope: documentScoped ? "document" : "scenario",
   };
+}
+
+// The workspace refreshes its MicroLab profile independently of model edits.
+// That read remains covered by the per-document request budget and raw log.
+export function countInspectorActionRequests(requests) {
+  return requests.filter((request) => {
+    const [method, path] = request.split(" ", 2);
+    return !isMicroLabDeviceRead(path, method);
+  }).length;
 }
 
 function incrementCount(counts, key) {

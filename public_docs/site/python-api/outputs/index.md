@@ -9,9 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-outputs-root)=
 # Outputs
 
-Decide what you will need after the run. A scalar trace is enough to
-plot energy against time. To inspect a vortex core or a mode profile,
-save the spatial field as well.
+Choose outputs for the questions you want to answer. A scalar trace is enough to plot energy against time. To inspect a vortex core or mode profile, save the spatial field as well.
 
 | Goal | Request |
 |---|---|

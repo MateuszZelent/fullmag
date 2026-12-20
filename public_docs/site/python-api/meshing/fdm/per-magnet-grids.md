@@ -21,9 +21,7 @@ fm.FDM(
 )
 ```
 
-Keys are nonempty object names. Values must be `FDMGrid` instances with positive SI cell triples.
-Local interactions remain native-grid owned. Any nonlocal communication grid and transfer is
-configured separately by `FDMDemag`.
+The keys are nonempty object names. Each value is an `FDMGrid` with three positive cell spacings in metres. Local interactions use the object's grid. Configure the nonlocal demagnetization grid and transfer with `FDMDemag`.
 
 (python-api-meshing-fdm-per-magnet-grids-symbols-and-si-units)=
 ## Symbols and SI units

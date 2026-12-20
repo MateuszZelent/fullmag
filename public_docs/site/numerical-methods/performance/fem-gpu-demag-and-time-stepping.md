@@ -57,6 +57,8 @@ K \phi = \mathbf b(\mathbf m),
 \mathbf H_{\mathrm{d}} = -\nabla \phi.
 ```
 
+$P$ permutes the stiffness matrix to reduce fill-in, and $L$ is its Cholesky factor. The factor is reused as the magnetization changes the right-hand side. The potential gradient gives the demagnetizing field.
+
 Before allocating numerical factors, FullMag queries `CUDSS_DATA_MEMORY_ESTIMATES[1]`
 ($\widehat M_{\mathrm{peak}}$) and live `cudaMemGetInfo` free memory $M_{\mathrm{free}}$ on a
 total device capacity $M_{\mathrm{total}}$, admitting direct factorization only when
@@ -71,6 +73,8 @@ B = \min\!\left(
 \widehat M_{\mathrm{peak}} \le B.
 ```
 
+The budget leaves the larger of 512 MiB and five percent of device capacity free, subject to the configured cap. The estimated peak factor memory must fit within that budget.
+
 For hybrid Fredkin--Koehler `FEM/BEM` ($u = u_1 + u_2$), both SPD factors $(K_1, K_2)$ are
 admitted atomically under the joint peak envelope
 
@@ -81,6 +85,8 @@ admitted atomically under the joint peak envelope
   \widehat M_{\mathrm{stable},1} + \widehat M_{\mathrm{peak},2}
 \right) \le B,
 ```
+
+The first factor reaches its own peak during setup. The second may reach its peak while the first remains resident. The larger estimate sets the joint admission test.
 
 preventing half-initialized solver pairs. Under `gpu_strategy="auto"` (default), an over-budget
 estimate cleanly falls back before factorization to `hypre_krylov` with an explicit provenance
@@ -118,6 +124,8 @@ initial guess $\phi^{(0)}$ from the last two accepted potentials:
 \qquad
 r_{\max} = 2.0,
 ```
+
+The ratio extrapolates from the last two accepted potentials to the evaluation time. The upper bound limits extrapolation when the new evaluation is far from the last accepted time.
 
 guarded by strict time progression ($t_{\mathrm{eval}} > t_{\mathrm{last}}$) so equal-stage-time
 evaluations never over-extrapolate. Under `cuDSS`, the predictor is an exact zero-byte no-op.

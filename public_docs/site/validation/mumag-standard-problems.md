@@ -229,9 +229,11 @@ Using the explicit MuMax3 `DemagAccuracy = 24` full-field reference (`converged_
 
   At $h_{\max} = 4\;\mathrm{nm} < \ell_{\mathrm{ex}}$, the FEM result approaches the FDM result: exchange
   energy agrees to `+0.024%`, total energy to `-1.18%`, and `(-mx, -my, mz)` matches FDM to
-  **`0.0035` L2**, showing an opposite in-plane `(mx, my)` sign convention between canonical
-  `zhang_li.fullmag.v1` (`zl_central_reference_v1`) and MuMax3 `zhang_li.mumax3.v1`
-  (`zl_mumax3_central_v1`). On the same PR,
+  **`0.0035` L2** after reversing the two in-plane components. The raw
+  in-plane components have opposite signs in the two runs. The comparison
+  uses `zhang_li.fullmag.v1` (`zl_central_reference_v1`) and MuMax3
+  `zhang_li.mumax3.v1` (`zl_mumax3_central_v1`). Their sign conventions
+  still need alignment for a direct component-by-component comparison. On the same PR,
   [`examples/fem_zhang_li_skew_tetra_runtime.py`](https://github.com/MateuszZelent/fullmag/blob/71f759b0598294c768caa9a013f05b6120bf22ba/examples/fem_zhang_li_skew_tetra_runtime.py)
   was migrated to canonical `fm.study(...)` and passed its full 10-run CPU+GPU skew-tetra matrix
   (`cpu_gpu_max_abs_diff = 1.5543e-15`, `reversal_dot_product = -1.5862e-8 < 0`,

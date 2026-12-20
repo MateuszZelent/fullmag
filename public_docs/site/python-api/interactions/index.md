@@ -11,9 +11,7 @@ reviewed_revision: dcf914c366f231750616d9140c1118d06aec3545
 (public-docs-python-api-interactions-root)=
 # Interactions
 
-Choose the terms in the effective field and the torques that act on
-the magnetization. For a film in a bias field, start with {doc}`exchange`,
-{doc}`demagnetization` and {doc}`zeeman`.
+Select the field terms and torques that act on the magnetization. For a film in a bias field, start with {doc}`exchange`, {doc}`demagnetization` and {doc}`zeeman`.
 
 For coupled layers, see {doc}`inter-region-couplings`. For a tunnel
 junction with a circuit, see {doc}`mtj-interfaces`. The

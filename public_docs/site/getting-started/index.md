@@ -9,8 +9,9 @@ owner: fullmag-public-docs
 (public-docs-getting-started-root)=
 # Getting started
 
-Start by relaxing a small magnetic film. You can run the same problem on a
-regular grid or on a mesh that follows the film boundary.
+Start by relaxing a small magnetic film towards a static state. You can
+run the same problem on a regular grid or on a mesh that follows the film
+boundary.
 
 1. {doc}`Install FullMag <installation>`. You can write models locally with
    Python. To run them you also need a FullMag instance.

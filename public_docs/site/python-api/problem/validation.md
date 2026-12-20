@@ -12,10 +12,7 @@ owner: fullmag-public-docs
 (python-api-problem-validation-problem-statement)=
 ## Contract
 
-Check the exception at the point where it occurs. `TypedValidationError`
-is a `ValueError` with a machine-readable `code`, a `pointer` to the input
-and the offending `value`. An incomplete model can also raise a more
-specific exception such as `IncompletePhysicsError`.
+Check the exception where it occurs. `TypedValidationError` is a `ValueError` with a machine-readable `code`, a `pointer` to the input and the offending `value`. An incomplete model can raise a more specific error such as `IncompletePhysicsError`.
 
 (python-api-problem-validation-governing-equations)=
 ## Governing equations

@@ -1415,38 +1415,50 @@ fn execute_fdm_coupled_eigen(
                 }
             }
 
-            let ku1 = if is_fm {
-                plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let ku2 = if is_fm {
-                plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let anis_u = plan
+            let mut ku1 = 0.0;
+            let mut ku2 = 0.0;
+            let mut kc1 = 0.0;
+            let mut kc2 = 0.0;
+            let mut kc3 = 0.0;
+            let mut anis_u = plan
                 .fdm_base
                 .material
                 .anisotropy_axis
                 .unwrap_or([0.0, 0.0, 1.0]);
-            /* Note: planner (fdm.rs:5966) already added delta_kc1_ms into cubic_anisotropy_kc1
-             * for stress_free ferromagnets; pass delta_kc1_ms_j_m3 = 0.0 to avoid double-counting! */
-            let kc1 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let kc2 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let kc3 = if is_fm {
-                plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            if is_fm {
+                let iz_f = iz - oz;
+                let c_mag = ((iz_f * ny_f) * nx_f) as usize;
+                ku1 = plan
+                    .fdm_base
+                    .material
+                    .ku1_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                    .or(plan.fdm_base.material.uniaxial_anisotropy_ku1)
+                    .unwrap_or(0.0);
+                ku2 = plan
+                    .fdm_base
+                    .material
+                    .ku2_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                    .or(plan.fdm_base.material.uniaxial_anisotropy_ku2)
+                    .unwrap_or(0.0);
+                if let Some(axis_cell) = plan
+                    .fdm_base
+                    .material
+                    .anisotropy_axis_field
+                    .as_ref()
+                    .and_then(|f| f.get(c_mag).copied())
+                {
+                    anis_u = axis_cell;
+                }
+                /* Note: planner (fdm.rs:5966) already added delta_kc1_ms into cubic_anisotropy_kc1
+                 * for stress_free ferromagnets; pass delta_kc1_ms_j_m3 = 0.0 to avoid double-counting! */
+                kc1 = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
+                kc2 = plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0);
+                kc3 = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
+            }
 
             layers.push(ffi::fullmag_fdm_floquet_1d_layer_v1 {
                 m0,

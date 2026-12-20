@@ -12,14 +12,14 @@ owner: fullmag-public-docs
 (python-api-dynamics-llg-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.LLG` is the public Python DSL contract that parameterizes the Landau–Lifshitz–Gilbert (LLG) equation of motion for time-domain evolution and overdamped LLG relaxation (`algorithm="llg_overdamped"`). It binds the H-field gyromagnetic ratio $\gamma_0$, the requested time-integration scheme (`integrator`), the mutually exclusive fixed (`fixed_timestep`) or adaptive (`adaptive_timestep`) step-size controller, and the optional demagnetization refresh cadence (`field_refresh`).
+`fm.LLG` configures the Landau–Lifshitz–Gilbert (LLG) equation for time evolution and overdamped relaxation. Set the gyromagnetic ratio, integrator and either a fixed or an adaptive time step. An optional field-refresh policy controls demagnetizing-field updates.
 
 In stage-first scripts, the same dynamics settings are configured on the active study through `study.solver(integrator=..., gamma=..., fix_dt=..., adaptive_timestep=..., demag_interval_s=...)`.
 
 (python-api-dynamics-llg-governing-equations)=
 ## 2. Governing equations
 
-On active magnetic degrees of freedom $i \in \mathcal{A}$ ($M_{s,i} > 0$), `fm.LLG` specifies the explicit normalized Landau–Lifshitz–Gilbert right-hand side:
+For each active magnetic cell or node $i\in\mathcal A$ with $M_{s,i}>0$, the normalized LLG equation is
 
 ```{math}
 :label: eq-python-llg-rhs
@@ -36,6 +36,8 @@ s_{\mathrm{prec}}\,\mathbf{m}_i \times \mathbf{H}_{\mathrm{eff},i}(\mathbf{m}, t
 \qquad
 \|\mathbf{m}_i\|_2 = 1.
 ```
+
+The first cross product describes precession about the effective field. The double cross product gives Gilbert damping, which turns the magnetization toward the field. The switch $s_{\mathrm{prec}}$ removes precession during pure-damping relaxation. The direct torque rate adds current-driven contributions. Each magnetization vector has unit length.
 
 (python-api-dynamics-llg-symbols-and-si-units)=
 ## 3. Symbols and SI units

@@ -10,10 +10,7 @@ source_of_truth: docs/physics/0402-uniaxial-anisotropy.md
 (public-docs-physics-interactions-anisotropy-uniaxial)=
 # Uniaxial magnetocrystalline anisotropy
 
-Uniaxial anisotropy assigns an energetically preferred direction to the reduced magnetization.
-FullMag implements first- and second-order constants, `Ku1` and `Ku2`, and an easy-axis vector.
-The canonical physical model is shared by FDM and FEM; the storage, interpolation, masking,
-precision, and reduction paths are documented separately below.
+Uniaxial anisotropy makes the energy depend on the angle between magnetization and a material axis. Fullmag uses two energy-density coefficients, `Ku1` and `Ku2`. Their signs and relative values determine whether the preferred directions lie on an axis, in a plane or on a cone.
 
 The public compatibility object `fullmag.UniaxialAnisotropy` is not a second native interaction
 owner. Before canonical lowering, it is migrated to the target material's `Ku1`, `Ku2`, and
@@ -59,6 +56,8 @@ $\mathbf u$ the normalized easy-axis direction, and
 q(\mathbf x)=\mathbf m(\mathbf x)\cdot\mathbf u(\mathbf x).
 ```
 
+The projection $q$ is the cosine of the angle between the magnetization and the easy axis. It ranges from $-1$ to $1$ for unit vectors.
+
 The signs and ratio of $K_{u1}$ and $K_{u2}$ partition equilibrium anisotropy landscapes into
 three regimes:
 
@@ -76,6 +75,8 @@ three regimes:
 \qquad
 K_{u2} < 0 \;\land\; 0 < K_{u1} < -2K_{u2}.
 ```
+
+In this parameter range the energy is lowest at an angle between the axis and the perpendicular plane. The two signs of $q$ give equivalent cones.
 
 `Ku2` is never silently absorbed into `Ku1`.
 
@@ -96,6 +97,8 @@ E_{\mathrm u}[\mathbf m]
 \int_{\Omega_m}w_{\mathrm u}(\mathbf x)\,\mathrm dV.
 ```
 
+The quadratic and quartic terms describe how energy changes with orientation. Their coefficients may vary with position. Integrating the density over the magnetic region gives the total anisotropy energy.
+
 With positive $M_s$, the effective field obtained from the FullMag convention is
 
 ```{math}
@@ -106,6 +109,8 @@ With positive $M_s$, the effective field obtained from the FullMag convention is
 =
 \frac{2K_{u1}q+4K_{u2}q^3}{\mu_0M_s}\,\mathbf u.
 ```
+
+The field points along the easy axis, with a sign and magnitude set by $q$ and the two coefficients. The torque also depends on the angle between this field and $\mathbf m$.
 
 For an admissible variation $\boldsymbol\eta$, the directional derivative is
 
@@ -119,6 +124,8 @@ For an admissible variation $\boldsymbol\eta$, the directional derivative is
 =
 -\mu_0\int_{\Omega_m}M_s\mathbf H_{\mathrm u}\cdot\boldsymbol\eta\,\mathrm dV.
 ```
+
+A small change $\boldsymbol\eta$ changes the projection by $\boldsymbol\eta\cdot\mathbf u$. The equation shows that differentiating the energy gives the same field used in the LLG equation.
 
 The field is parallel to the local easy axis. It is not a demagnetizing field, does not require a
 Poisson solve, and has no boundary condition of its own. The LLG torque and magnetization
@@ -278,6 +285,8 @@ E_{\mathrm u}^{\mathrm{FDM}}
 \sum_i\left(-K_{u1,i}q_i^2-K_{u2,i}q_i^4\right)V_i.
 ```
 
+The FDM field uses the local axis and coefficients in each active cell. Multiplying each energy density by its cell volume $V_i$ gives the cell contribution to the total energy.
+
 Inactive cells produce zero field and zero energy. The field is added componentwise to `H_eff`.
 
 ### FDM GPU
@@ -298,6 +307,8 @@ E_{\mathrm u}^{\mathrm{FEM,lump}}
 =
 \sum_i\left(-K_{u1,i}q_i^2-K_{u2,i}q_i^4\right)w_i^{\mathrm{lump}}.
 ```
+
+Each nodal energy density is weighted by its lumped volume. The sum approximates the energy integral over the magnetic material.
 
 For spatial element material fields, the element-quadrature material path evaluates the same
 polynomial under the element mass integration. Non-magnetic nodes are excluded.

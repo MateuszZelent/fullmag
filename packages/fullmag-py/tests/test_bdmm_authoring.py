@@ -183,6 +183,31 @@ def test_zero_frequency_is_an_explicit_bdmm_target():
     assert stage.to_ir()["target"] == {"kind": "nearest", "frequency_hz": 0.0}
 
 
+def test_full_basis_fem_bdmm_accepts_mode_tracking_while_truncated_fdm_basis_rejects_it():
+    tracked = fm.Eigenmodes(
+        outputs=[fm.SaveSpectrum()],
+        operator="full_2x2",
+        method="bdmm",
+        spin_wave_bc={"kind": "floquet", "pair_ids": ["x_faces"]},
+        magnetostatic_bc="floquet_airbox",
+        target="frequency_window",
+        frequency_min=1e9,
+        frequency_max=10e9,
+        k_sampling=fm.KPath([fm.KPoint("A", (-1e6, 0, 0)), fm.KPoint("B", (1e6, 0, 0))], [2]),
+        mode_tracking=fm.ModeTracking(),
+    )
+    assert "mode_tracking" in tracked.to_ir()
+    with pytest.raises(ValueError, match="BDMM"):
+        fm.Eigenmodes(
+            outputs=[fm.SaveSpectrum()],
+            operator="full_2x2",
+            method="bdmm",
+            basis=fm.BlochBasis(harmonics=1),
+            spin_wave_bc="floquet",
+            mode_tracking=fm.ModeTracking(),
+        )
+
+
 @pytest.mark.parametrize("extra", [
     {"method": "typo"}, {"method": None, "basis": "invalid"},
     {"basis": {"harmonics": 5}}, {"damping_policy": "include"},

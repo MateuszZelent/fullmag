@@ -14,7 +14,8 @@ solid. With no magnetic objects, FullMag uses `elastic_only`. You can then
 check the mechanical model before adding a magnetic layer.
 
 Start with bulk longitudinal and transverse waves to check the sound speeds.
-A free plate gives Lamb waves. A free surface gives Rayleigh waves.
+A free plate gives Lamb waves. A free surface gives Rayleigh surface
+acoustic waves (SAWs).
 The last two examples use the same silica film on silicon to separate
 shear-horizontal Love waves from sagittal Sezawa waves.
 
@@ -63,9 +64,16 @@ When a study defines zero magnetic objects and at least one `NonMagneticSolid` c
 
 ## 2. Bulk LA / TA waves across all four lanes
 
-In an unbounded isotropic elastic solid, plane waves $\mathbf{u}(\mathbf{r}, t) = \mathbf{U}\exp[i(\omega t - \mathbf{k}\cdot\mathbf{r})]$
-split into one longitudinal acoustic (LA) singlet with $\omega_L = c_L k$ and a doubly degenerate
-transverse acoustic (TA) doublet with $\omega_T = c_T k$.
+In an unbounded isotropic elastic solid, a plane wave has displacement
+
+$$
+\mathbf{u}(\mathbf{r},t)=\mathbf{U}\exp[i(\omega t-\mathbf{k}\cdot\mathbf{r})].
+$$
+
+Here $\mathbf{U}$ is the displacement amplitude, $\mathbf{k}$ is the wavevector
+and $\omega$ is angular frequency. One longitudinal acoustic (LA) polarization
+has $\omega_L=c_L k$. Two independent transverse acoustic (TA) polarizations
+share $\omega_T=c_T k$, where $k=|\mathbf{k}|$.
 
 ### Python example (Bulk LA / TA eigenmodes, quasistatics & time-domain)
 
@@ -149,10 +157,19 @@ at the top cell center of a 10-cell FDM stack):
 
 ### 2.4 Time-domain elastodynamics across all 4 integrators
 
-Applying a step axial traction $T_z(t) = 5\,\mathrm{MPa}\,H(t)$ at $z = L$ launches a 1D
-longitudinal wavefront traveling downward at $c_L = 5972.061\,\mathrm{m\,s^{-1}}$. Before the
-wave reflects off the clamped bottom ($t = 14\,\mathrm{ps} < L/c_L = 16.74\,\mathrm{ps}$), the
-exact free-end displacement is $u_z(L, t) = \frac{T_0}{\lambda + 2\mu}\,c_L t = 5.327839361\times 10^{-12}\,\mathrm{m}$:
+A step axial traction $T_z(t)=T_0H(t)$ at $z=L$ launches a 1D longitudinal
+wavefront downward at $c_L=5972.061\,\mathrm{m\,s^{-1}}$. Here
+$T_0=5\,\mathrm{MPa}$ and $H(t)$ is the unit step. At $t=14\,\mathrm{ps}$ the wave
+has not yet reached the clamped bottom, since $L/c_L=16.74\,\mathrm{ps}$.
+The free-end displacement is
+
+$$
+u_z(L,t)=\frac{T_0}{\lambda+2\mu}\,c_Lt.
+$$
+
+The Lamé constants $\lambda$ and $\mu$ give the longitudinal stiffness
+$\lambda+2\mu$. The displacement at the stated time is
+$5.327839361\times10^{-12}\,\mathrm{m}$.
 
 ```python
 import fullmag as fm
@@ -208,7 +225,12 @@ obey the exact **Rayleigh–Lamb secular equations**:
 \end{aligned}
 ```
 
-where $p = \sqrt{\omega^2/c_L^2 - k^2}$ and $q = \sqrt{\omega^2/c_T^2 - k^2}$. As $kd \to \infty$,
+Here $k$ is the in-plane wavenumber, $\omega$ is angular frequency, and $c_L$ and
+$c_T$ are the bulk longitudinal and transverse sound speeds. The quantities $p$ and $q$
+are the corresponding through-thickness wavenumbers and may be imaginary. The
+symmetric and antisymmetric equations select modes by their displacement symmetry
+about the plate midplane. Solving either equation gives the allowed frequencies at
+a chosen $k$. As $kd \to \infty$,
 both fundamental branches $S_0$ and $A_0$ approach the Rayleigh surface wave velocity
 $v_R = 3410.840\,\mathrm{m\,s^{-1}}$ from opposite sides.
 
@@ -301,11 +323,23 @@ is the unique root in $(0, 1)$ of Rayleigh's cubic polynomial:
 \xi^3 - 8\xi^2 + 8\!\left(3 - 2\frac{c_T^2}{c_L^2}\right)\xi - 16\!\left(1 - \frac{c_T^2}{c_L^2}\right) = 0.
 ```
 
-For anisotropic crystals such as trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$ (surface normal along
-crystal $+Y$, propagation along crystal $+Z$), FullMag rotates the stiffness tensor via the exact
-$6\times 6$ Bond matrix $\mathbf{C}_V^{\mathrm{lab}} = \mathbf{M}_\sigma \mathbf{C}_V^{\mathrm{cryst}} \mathbf{M}_\sigma^\top$
-specified by `CrystalOrientation.miller(x=(0, 0, 1), z=(0, 1, 0))`, and the analytical reference
-is obtained from the exact $6\times 6$ Stroh surface-impedance determinant $\det\mathbf{B}(v_R) = 0$.
+The root $\xi$ determines the Rayleigh-wave speed $v_R=c_T\sqrt{\xi}$. The wave
+travels along the free surface and decays into the half-space.
+
+
+For anisotropic crystals such as trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$,
+the surface normal is along crystal $+Y$ and propagation is along crystal $+Z$.
+FullMag rotates the stiffness tensor using the $6\times6$ Bond matrix
+
+$$
+\mathbf{C}_V^{\mathrm{lab}} =
+\mathbf{M}_\sigma\mathbf{C}_V^{\mathrm{cryst}}\mathbf{M}_\sigma^\top.
+$$
+
+The matrix $\mathbf{M}_\sigma$ maps the crystal stiffness into the laboratory
+frame defined by `CrystalOrientation.miller(x=(0, 0, 1), z=(0, 1, 0))`.
+The analytical reference finds $v_R$ from the Stroh surface-impedance
+condition $\det\mathbf{B}(v_R)=0$.
 
 ### Python example (anisotropic trigonal $3m$ $\mathrm{YZ\text{-}LiNbO}_3$ Rayleigh SAW)
 
@@ -389,6 +423,11 @@ the exact closed-form Love secular equation:
 \frac{\mu_2}{\mu_1}\,\frac{\sqrt{1 - c^2/c_{T,2}^2}}{\sqrt{c^2/c_{T,1}^2 - 1}},
 \qquad c_{T,1} < c < c_{T,2}.
 ```
+
+Here $c=\omega/k$ is the phase speed. The indices 1 and 2 refer to the film and
+substrate, respectively, and $\mu_1,\mu_2$ are their shear moduli. For the isotropic,
+lossless bonded model, the equation gives the allowed guided speeds at each $k$.
+
 
 :::{important}
 **Why fast-on-slow heterostructures (such as $\mathrm{YIG}/\mathrm{GGG}$) do NOT support Love modes.**
@@ -479,7 +518,9 @@ as $kd \to \infty$) together with higher-order **Sezawa guided modes** ($M_{21},
 below the substrate shear cutoff $c_{T,2}(\mathrm{Si}) = 5403.432\,\mathrm{m\,s^{-1}}$. Enforcing
 zero traction ($\sigma_{zz} = \sigma_{xz} = 0$) at the free top surface $z = +d$ and continuity
 of $(u_x, u_z, \sigma_{zz}, \sigma_{xz})$ across the bonded interface $z = 0$ yields the exact
-$6\times 6$ **Farnell–Adler secular determinant** $\det\mathbf{M}_{\mathrm{FA}}(kd, c) = 0$.
+$6\times 6$ **Farnell–Adler secular determinant** $\det\mathbf{M}_{\mathrm{FA}}(kd, c) = 0$. The matrix collects the free-surface and interface conditions for the
+longitudinal and vertically polarized shear components. Its determinant vanishes
+when those conditions admit a nonzero guided displacement.
 
 ```{figure} figures/love_sezawa_sio2_on_si.png
 :alt: Two-panel dispersion plot for slow-on-fast SiO2/Si showing SH-polarized Love modes L0 and L1 on the left and sagittal P-SV Sezawa modes M11 and M21 on the right compared with FullMag FDM eigenvalues.

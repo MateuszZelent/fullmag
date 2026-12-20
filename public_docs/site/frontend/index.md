@@ -9,9 +9,10 @@ owner: fullmag-public-docs
 (public-docs-frontend-root)=
 # Frontend
 
-The **Control Room** is FullMag's browser workspace for building FDM and FEM studies, running them,
-and exploring their results. It and the Python API work with the same study resources, although some
-advanced options are available only in Python. Use mesh reports to check mesh quality and readiness.
+**Control Room** is the browser workspace for building, running and exploring
+FullMag studies. It shares the study model with Python. Some advanced settings
+need a Python script. Use mesh reports to check what the mesher produced before
+running a study.
 
 ```{image} /_static/images/ui/control-room-workspace-overview.png
 :alt: FullMag Control Room v2 workspace overview showing Start/Session tabs, Contextual Ribbon, Explorer, 3D Viewport, Semantic Inspector, and Footer Dock

@@ -36,12 +36,11 @@ mechanical damping, finite-strain settings, and piezoelectric modules. The Mater
 built-in materials and piezoelectric presets. Editors validate material role and parameter
 compatibility before applying changes.
 
-For a cubic magnetostrictive material, choose the energy coefficients or
-the saturation strains in ppm. The conversion uses the current elastic
-constants. Check the crystal axes before comparing signs with measured
-values. Hexagonal coupling has four independent coefficients with different
-roles. A nonmagnetic elastic substrate needs density and stiffness and can
-carry a wave without a magnetostriction law.
+For a cubic magnetostrictive material, enter the energy coefficients or the
+saturation strains in parts per million (ppm). The conversion uses the current
+elastic constants. Check the crystal axes before comparing signs with measured
+values. Hexagonal coupling uses four independent coefficients. A nonmagnetic
+elastic substrate needs density and stiffness to carry a wave.
 
 For FEM with active magnetostriction use small strain. Finite-strain FEM
 can describe a purely elastic body. In an absorbing layer, width and ramp

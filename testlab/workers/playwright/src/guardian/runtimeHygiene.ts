@@ -83,7 +83,7 @@ function matchesCustomHttpRule(
  * - `GET /v2/sessions/current/simulation/preparation` `404`: allowed up to `2` times
  * - `GET /v2/sessions/current/simulation/runs/current` `404`: allowed up to `1` time
  * - `GET /v2/sessions/current` (and `/v2/sessions/current/status`) `404`: allowed when `seedKind === "empty_workspace"`
- * - `GET /v2/platform/microlab/device` `503` (`microlab_profile_unavailable` when launcher socket is absent): allowed up to `12` times
+ * - `GET /v2/platform/microlab/device` `503` (`microlab_profile_unavailable` when launcher socket is absent): allowed up to `48` times
  */
 export function filterUnexpectedHttpErrors(
   events: readonly ObservedHttpErrorEvent[],
@@ -104,10 +104,10 @@ export function filterUnexpectedHttpErrors(
 
     if (method === "GET" && raw.status === 503 && path === "/v2/platform/microlab/device") {
       // Optional MicroLab profile probe returns 503 (`microlab_profile_unavailable`) when the
-      // host launcher Unix socket is absent in Docker DEV / headless runners. Cap at 12 per run
-      // so an unbounded polling retry storm still fails.
+      // host launcher Unix socket is absent in Docker DEV / headless runners. Cap at 48 per run
+      // (~4 minutes of 5s polling across 13-cell full_matrix while still failing tight-loop storms).
       microlab503Count += 1;
-      if (microlab503Count <= 12) {
+      if (microlab503Count <= 48) {
         continue;
       }
     }

@@ -17,7 +17,7 @@ owner: fullmag-public-docs
 (python-api-meshing-fem-airbox-geometry-assumptions-and-validity)=
 ## Assumptions and validity
 
-The airbox must enclose all magnets, including displaced objects.
+The airbox must enclose every magnet in its transformed position.
 
 (python-api-meshing-fem-airbox-geometry-problem-statement)=
 ## 1. When to use it
@@ -25,14 +25,12 @@ The airbox must enclose all magnets, including displaced objects.
 `study.universe(mode="manual", size=(Lx, Ly, Lz))` defines the exterior universe
 (airbox) geometry: a box enclosing all magnetic objects.
 
-A nearby outer boundary can distort the stray field. Moving it
-farther away increases the number of air elements.
+A nearby outer boundary can distort the stray field inside the magnets. Moving the boundary farther away generally increases the number of air elements.
 
 (python-api-meshing-fem-airbox-geometry-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-The scalar potential is solved across the {doc}`airbox <index>`.
-The magnetic field follows from its gradient.
+The solver finds the scalar potential in the {doc}`airbox <index>`. The negative gradient gives the magnetic field strength:
 
 $$
 \mathbf{H} = -\nabla \phi,

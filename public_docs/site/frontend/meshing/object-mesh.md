@@ -11,7 +11,8 @@ owner: fullmag-public-docs
 
 Select an object's **Mesh** panel to override the study defaults.
 For example, reduce the maximum element size in a thin magnetic layer
-without changing the target size for other objects.
+without changing the target size for other objects. Check the built mesh
+to see how the mesher resolved the layer.
 
 ## Mesh settings
 
