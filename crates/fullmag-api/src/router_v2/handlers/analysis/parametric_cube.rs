@@ -1549,10 +1549,9 @@ pub fn router_for_cube_store(store: Arc<ParametricCubeStore>) -> Router {
 
 fn canonicalize_topology_fingerprint(fp: &str) -> String {
     let trimmed = fp.trim();
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
-        &trimmed[7..]
-    } else {
-        trimmed
+    let stripped = match trimmed.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("sha256:") => &trimmed[7..],
+        _ => trimmed,
     };
     stripped.trim().to_ascii_lowercase()
 }

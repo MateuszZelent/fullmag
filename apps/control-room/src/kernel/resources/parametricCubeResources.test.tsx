@@ -571,4 +571,93 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
     expect(store.size).toBe(0);
     expect(cache.size).toBe(0);
   });
+
+  it("does not abort a shared in-flight request while another subscriber remains mounted, and aborts when the last subscriber unmounts", async () => {
+    const cache = new ParametricModeFieldLruCache(4);
+    const scope = "session=s1&epoch=1&request_scope_epoch=1";
+
+    // 1. Two subscribers share the same in-flight key; unmounting the first keeps fetch alive for the second.
+    let resolveShared!: (
+      value: BinaryResourceResult<DecodedFieldVector, ParametricCubeModeFieldMetadata>,
+    ) => void;
+    let sharedSignal: AbortSignal | null = null;
+    const sharedLoad = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      sharedSignal = signal;
+      return new Promise<
+        BinaryResourceResult<DecodedFieldVector, ParametricCubeModeFieldMetadata>
+      >((resolve) => {
+        resolveShared = resolve;
+      });
+    });
+
+    const key = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 0 },
+      load: sharedLoad,
+    });
+    const unsub1 = cache.subscribe(key, vi.fn());
+    const listener2 = vi.fn();
+    const unsub2 = cache.subscribe(key, listener2);
+
+    // Second subscriber triggers deduplicated ensureLoaded (no extra network call)
+    cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 0 },
+      load: sharedLoad,
+    });
+    expect(sharedLoad).toHaveBeenCalledTimes(1);
+
+    // First subscriber unmounts -> cancelInflight MUST NOT abort while subscriber 2 is listening
+    unsub1();
+    cache.cancelInflight(key);
+    expect(sharedSignal?.aborted).toBe(false);
+    expect(cache.hasKey(key)).toBe(true);
+
+    // Shared request resolves -> subscriber 2 transitions to ready
+    resolveShared({
+      status: "ready",
+      data: makeSyntheticDecodedField(7),
+      etag: '"shared-0"',
+      byteLength: 60,
+      contentRange: null,
+      responseMetadata: { topologyHash: "sha256:abc" },
+    });
+    await vi.waitFor(() => {
+      expect(cache.getSnapshot(key).status).toBe("ready");
+    });
+    expect(listener2).toHaveBeenCalled();
+    unsub2();
+
+    // 2. Sole/last subscriber unmounts while in-flight -> cancelInflight aborts and removes loading entry
+    let soleSignal: AbortSignal | null = null;
+    const soleKey = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 1 },
+      load: ({ signal }) => {
+        soleSignal = signal;
+        return new Promise(() => {
+          // Pending until aborted
+        });
+      },
+    });
+    const unsubSole = cache.subscribe(soleKey, vi.fn());
+    // Still mounted -> no abort
+    cache.cancelInflight(soleKey);
+    expect(soleSignal?.aborted).toBe(false);
+
+    // Unmount sole subscriber -> aborts cleanly
+    unsubSole();
+    cache.cancelInflight(soleKey);
+    expect(soleSignal?.aborted).toBe(true);
+    expect(cache.hasKey(soleKey)).toBe(false);
+  });
 });

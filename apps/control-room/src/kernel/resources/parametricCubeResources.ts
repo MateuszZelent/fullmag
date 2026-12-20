@@ -596,6 +596,10 @@ export class ParametricModeFieldLruCache {
    * later mount starts cleanly.
    */
   cancelInflight(key: string): void {
+    const activeListeners = this.listeners.get(key);
+    if (activeListeners && activeListeners.size > 0) {
+      return;
+    }
     const entry = this.entries.get(key);
     if (!entry || entry.controller === null) {
       return;

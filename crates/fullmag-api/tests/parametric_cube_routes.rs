@@ -1310,5 +1310,23 @@ async fn mode_field_supports_3d_fdm_grid_bare_hex_parity_negative_zero_and_early
     )
     .unwrap();
     assert_eq!(stale_fem.error_code, "stale_eigen_mode_mesh");
+
+    // Multi-byte UTF-8 expected_topology_fingerprint ("éééé") must return clean 409 (never panic on byte slicing)
+    let resp_utf8_fp = app_fdm
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fdm_3d/mode-field?case_index=0&k_index=0&mode_index=0&expected_topology_fingerprint=%C3%A9%C3%A9%C3%A9%C3%A9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_utf8_fp.status(), StatusCode::CONFLICT);
+    let stale_utf8: StaleEigenModeMeshError = serde_json::from_slice(
+        &to_bytes(resp_utf8_fp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_utf8.error_code, "stale_eigen_mode_mesh");
+    assert_eq!(stale_utf8.active_viewport_topology_fingerprint, "éééé");
 }
 
