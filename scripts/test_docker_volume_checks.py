@@ -767,7 +767,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertIn("bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint", api)
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
-                              ("fullmag-session", "consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers"),
+                              ("fullmag-session", "consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers"),
                               ("fullmag-session", "terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history"),
                               ("fullmag-api-accepted-fem-preparer", "preparation_launch_"),
                               ("fullmag-runtime-control", "preparation_prelaunch"),

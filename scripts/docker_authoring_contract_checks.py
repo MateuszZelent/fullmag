@@ -207,7 +207,7 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
              'expired_compute_sample_refusal', 'previous_owner_sample_remains_typed_pending',
              'cancelled_preparation', 'cancellation_intent_fences_preparation',
-             'consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers',
+             'consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers',
              'terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer', '--',

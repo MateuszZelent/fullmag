@@ -1572,10 +1572,10 @@ impl HostResourceLedger {
         lease: &FmsResourceLease,
         token: &str,
     ) -> Result<HostResourceReservation> {
-        let _host_writer = self.writer.acquire()?;
-        // Start already consumed the permit under exclusive host -> store locks.
-        // Revalidation only reads the session. Share its fence with UI projections
-        // while excluding mutations and retaining the host generation lock.
+        // Start consumed the permit under exclusive host -> store locks.
+        // Rechecking it only observes the two stores. Pin the generation and
+        // lease in the same order without competing with other readers.
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
         let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.worker_launch_index(&document, store, lease)?;
@@ -12817,7 +12817,7 @@ mod tests {
     }
 
     #[test]
-    fn consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers() {
+    fn consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers() {
         let fixture = v4_worker_launch_fixture("worker-launch-projection");
         let store = &fixture.store;
         let ledger = &fixture.ledger;
@@ -12838,9 +12838,12 @@ mod tests {
         refresh_inventory();
         let token = ledger.authorize_worker_launch(store, lease).unwrap();
         refresh_inventory();
+        let host_reader = crate::writer::ReadTransaction::acquire(&ledger.root).unwrap();
         let projection = observer.read_transaction().unwrap();
-        let owner_record = store.root().join("WRITER.owner.json");
-        let before = std::fs::read(&owner_record).unwrap();
+        let owners = || [ledger.root.as_path(), store.root()].map(|root| {
+            std::fs::read(root.join("WRITER.owner.json")).unwrap()
+        });
+        let before = owners();
 
         let reservation = ledger.validate_worker_launch(store, lease, &token).unwrap();
         assert_eq!(reservation.identity, fixture.request.identity);
@@ -12848,9 +12851,16 @@ mod tests {
         let mut stale = lease.clone();
         stale.ownership_epoch += 1;
         assert!(ledger.validate_worker_launch(store, &stale, &token).is_err());
-        assert_eq!(std::fs::read(owner_record).unwrap(), before);
+        assert_eq!(owners(), before);
         assert!(store.write_transaction().is_err());
+        assert!(ledger.writer.acquire().is_err());
         drop(projection);
+        drop(host_reader);
+
+        let host_writer = ledger.writer.acquire().unwrap();
+        let error = ledger.validate_worker_launch(store, lease, &token).unwrap_err();
+        assert!(error.is::<crate::writer::StoreWriterBusy>(), "{error:#}");
+        drop(host_writer);
 
         let writer = observer.write_transaction().unwrap();
         let error = ledger.validate_worker_launch(store, lease, &token).unwrap_err();
