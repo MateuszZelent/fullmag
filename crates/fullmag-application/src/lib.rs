@@ -35,6 +35,7 @@ mod study_frequency_response_artifact;
 pub mod fem_equilibrium_handoff;
 mod modal_eigen_bundle;
 mod modal_eigen_manifest;
+pub mod parametric_cube_writer;
 
 pub use study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
@@ -57,6 +58,14 @@ pub use modal_eigen_manifest::{
     ModalEigenManifestRecovery, ModalEigenManifestV2, MODAL_EIGEN_MANIFEST_CODEC_ID,
     MODAL_EIGEN_MANIFEST_CODEC_VERSION, MODAL_EIGEN_MANIFEST_MAX_MEMBERS,
     MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES, MODAL_EIGEN_MANIFEST_SCHEMA_V2,
+};
+pub use parametric_cube_writer::{
+    should_retain_mode_field, CaseFailureRecord, CaseSlotStatus, CommittedCubeRevision,
+    CompletedCasePayload, CubeCompleteness, CubeWriteError, EquilibriumScalarsPayload,
+    ModalPointScalarsPayload, ModeField3DPayload, NominalMeshIdentity, ParametricAxisData,
+    ParametricAxisInitSpec, ParametricAxisManifestEntry, ParametricCaseSlotManifest,
+    ParametricCubeInitSpec, ParametricCubeManifest, ParametricCubeSnapshot, ParametricCubeWriter,
+    FULLMAG_STUDY_MANIFEST_SCHEMA_V1, PARAMETRIC_CUBE_SCHEMA_V1,
 };
 
 mod study_execution_materialization;
