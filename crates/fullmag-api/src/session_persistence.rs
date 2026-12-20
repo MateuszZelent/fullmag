@@ -1516,6 +1516,25 @@ pub(crate) fn open_store(state: &AppState) -> Result<SessionStore, ApiError> {
     SessionStore::open(session_store_root(state)).map_err(|e| ApiError::internal(e.to_string()))
 }
 
+fn open_existing_store_for_read(state: &AppState) -> Result<Option<SessionStore>, ApiError> {
+    let root = session_store_root(state);
+    match std::fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ApiError::internal(error.to_string())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Preserve SessionStore::open_existing's reject_link security check on symlinks.
+        }
+        Ok(_) => match std::fs::symlink_metadata(root.join("objects").join("sha256")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ApiError::internal(error.to_string())),
+            Ok(_) => {}
+        },
+    }
+    SessionStore::open_existing(root)
+        .map(Some)
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AcceptedExportIdentity {
     session_id: String,
@@ -4712,11 +4731,13 @@ pub(crate) async fn list_checkpoints_with_context(
             checkpoint_context_from_snapshot(snapshot, 0),
         )
     };
-    let store = open_store(&state)?;
-
-    let checkpoints = store
-        .list_checkpoints(&run_id)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Inspect committed checkpoints without acquiring a recovery writer lease.
+    let checkpoints = match open_existing_store_for_read(&state)? {
+        Some(store) => store
+            .list_checkpoints(&run_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => Vec::new(),
+    };
 
     if let Some(context) = context {
         let _transition = state.current_live_session_transition.lock().await;
@@ -4762,15 +4783,9 @@ pub(crate) async fn get_checkpoint_with_context(
         )
     };
     // Inspect committed checkpoint bytes without acquiring a recovery writer lease.
-    let root = session_store_root(&state);
-    if !root
-        .try_exists()
-        .map_err(|error| ApiError::internal(error.to_string()))?
-    {
+    let Some(store) = open_existing_store_for_read(&state)? else {
         return Err(ApiError::not_found("checkpoint not found"));
-    }
-    let store = SessionStore::open_existing(root)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    };
 
     let checkpoint = read_checkpoint_for_run(&store, &run_id, &checkpoint_id)?;
     if let Some(context) = context {
@@ -5664,16 +5679,18 @@ pub(crate) async fn list_recovery_with_context(
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
-    let store = open_store(&state)?;
-
-    let manifests = match request_context {
-        Some(context) => store
-            .read_session_recovery(&context.session_id)
-            .map(|snapshot| snapshot.into_iter().collect()),
-        None => store.list_recovery(),
+    // Inspect committed recovery snapshots without acquiring a recovery writer lease.
+    let manifests = match open_existing_store_for_read(&state)? {
+        Some(store) => match request_context {
+            Some(context) => store
+                .read_session_recovery(&context.session_id)
+                .map(|snapshot| snapshot.into_iter().collect()),
+            None => store.list_recovery(),
+        }
+        .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => Vec::new(),
     };
     let snapshots = manifests
-        .map_err(|e| ApiError::internal(e.to_string()))?
         .into_iter()
         .map(|m| RecoveryEntry {
             session_id: m.session_id.clone(),

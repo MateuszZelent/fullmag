@@ -31,13 +31,13 @@ waveguide.Ms = 800000.0
 waveguide.Aex = 1.3e-11
 waveguide.alpha = 1.0
 waveguide.m = fm.texture.uniform(1.0, 0.15, 0.0)
-waveguide.mesh(minimum_element_size=1.0e-8, maximum_element_size=1.5e-8)
+waveguide.mesh(minimum_element_size=5.0e-9, maximum_element_size=8.0e-9)
 
 study.exchange()
 study.disable_demag()
 study.solver(integrator="rk4", fix_dt=2.0e-14)
 study.tableautosave(
-    every_steps=1,
+    every_steps=10,
     quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ex"],
 )
 study.stages.add_relax(
