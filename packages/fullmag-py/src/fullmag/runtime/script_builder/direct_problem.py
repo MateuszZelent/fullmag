@@ -113,7 +113,25 @@ def _scene_pipeline_contains_macro(pipeline: object) -> bool:
             continue
         if node.get("node_kind") == "macro":
             return True
-        if node.get("node_kind") == "group" and _scene_pipeline_contains_macro(
+        if node.get("node_kind") in {"group", "sweep"} and _scene_pipeline_contains_macro(
+            {"nodes": node.get("children")}
+        ):
+            return True
+    return False
+
+
+def _scene_pipeline_contains_sweep(pipeline: object) -> bool:
+    if not isinstance(pipeline, Mapping):
+        return False
+    nodes = pipeline.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        if node.get("node_kind") == "sweep":
+            return True
+        if node.get("node_kind") == "group" and _scene_pipeline_contains_sweep(
             {"nodes": node.get("children")}
         ):
             return True
@@ -3858,7 +3876,7 @@ def _apply_stage(
                 "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
                 "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
                 "eigen_magnetostatic_bc", "eigen_bias_field_sweep",
-                "eigen_calculation_mode",
+                "eigen_calculation_mode", "mode_tracking",
                 "eigen_include_mechanics", "eigen_equilibrium_mechanics",
                 "eigen_mechanical_damping_policy",
             },
@@ -3928,6 +3946,27 @@ def _apply_stage(
             raise ValueError(
                 "SceneDocument eigenmodes bias_field_sweep requires the typed canonical renderer"
             )
+        raw_tracking = stage.get("mode_tracking")
+        if raw_tracking is not None:
+            if not isinstance(raw_tracking, Mapping):
+                raise ValueError(
+                    f"SceneDocument eigenmodes stage {index} has invalid mode_tracking."
+                )
+            from fullmag.model.eigen import ModeTracking
+            from fullmag.model.sweep import (
+                ParametricModeTracking,
+                is_parametric_mode_tracking_ir,
+            )
+
+            if is_parametric_mode_tracking_ir(raw_tracking):
+                e_kw["mode_tracking"] = ParametricModeTracking.from_ir(raw_tracking)
+            else:
+                e_kw["mode_tracking"] = ModeTracking(
+                    method=str(raw_tracking.get("method", "overlap_hungarian")),
+                    frequency_window_hz=raw_tracking.get("frequency_window_hz"),  # type: ignore[arg-type]
+                    overlap_floor=float(raw_tracking.get("overlap_floor", 0.50)),
+                    max_branch_gap=int(raw_tracking.get("max_branch_gap", 1)),
+                )
         raw_kpath = stage.get("eigen_k_path")
         if raw_kpath not in (None, "") and k_vec is not None:
             raise ValueError(
@@ -5271,7 +5310,195 @@ def materialize_loaded_problem(
                 study.field_drives.add(_build_mask_antenna(m_drv, source_root=resolved_root))
 
         active_intent = dict(initial_intent)
-        if include_authored_stages:
+        raw_pipeline = builder.get("study_pipeline")
+        has_sweep_pipeline = include_authored_stages and _scene_pipeline_contains_sweep(raw_pipeline)
+        if has_sweep_pipeline and isinstance(raw_pipeline, Mapping):
+            from fullmag.model.sweep import (
+                AdaptiveBisectionPolicy,
+                FieldRetention,
+                SweepAxis,
+                SweepComputeRouting,
+                SweepStatePolicy,
+            )
+            from fullmag.runtime.static_field_probe import MU_0 as _SWEEP_MU_0
+
+            def _resolve_sweep_expr_value(
+                val: object, scopes_by_axis: Mapping[str, Any]
+            ) -> object:
+                if isinstance(val, str) and val.startswith("$sw."):
+                    axis_name = val[4:]
+                    if axis_name not in scopes_by_axis:
+                        raise ValueError(
+                            f"sweep set_field references unknown axis {val!r}"
+                        )
+                    return scopes_by_axis[axis_name]
+                return float(val)  # type: ignore[arg-type]
+
+            def _materialize_sweep_nodes(
+                nodes: Sequence[object],
+                scopes_by_axis: dict[str, Any],
+                *,
+                inside_sweep: bool,
+                stage_counter: list[int],
+            ) -> None:
+                for node in nodes:
+                    if not isinstance(node, Mapping):
+                        raise ValueError("study_pipeline nodes must be objects")
+                    node_kind = node.get("node_kind")
+                    if node_kind == "sweep":
+                        axes = [
+                            SweepAxis.from_ir(ax)
+                            for ax in (node.get("axes") or [])
+                            if isinstance(ax, Mapping)
+                        ]
+                        state_policy = SweepStatePolicy.from_ir(node["state_policy"])  # type: ignore[arg-type]
+                        field_retention = (
+                            FieldRetention.from_ir(node["field_retention"])  # type: ignore[arg-type]
+                            if node.get("field_retention") is not None
+                            else FieldRetention.all()
+                        )
+                        bisection = (
+                            AdaptiveBisectionPolicy.from_ir(node["adaptive_bisection"])  # type: ignore[arg-type]
+                            if node.get("adaptive_bisection") is not None
+                            else None
+                        )
+                        routing = (
+                            SweepComputeRouting.from_ir(node["compute_routing"])  # type: ignore[arg-type]
+                            if node.get("compute_routing") is not None
+                            else None
+                        )
+                        with study.sweep(
+                            str(node["id"]),
+                            axes=axes,
+                            combinator=str(node.get("combinator", "product")),
+                            state_policy=state_policy,
+                            field_retention=field_retention,
+                            adaptive_bisection=bisection,
+                            compute_routing=routing,
+                            label=str(node.get("label") or node["id"]),
+                            enabled=bool(node.get("enabled", True)),
+                            notes=node.get("notes"),  # type: ignore[arg-type]
+                            source=node.get("source"),  # type: ignore[arg-type]
+                            invalidation_scope=node.get("invalidation_scope"),  # type: ignore[arg-type]
+                        ) as sw:
+                            child_scopes = dict(scopes_by_axis)
+                            for ax in axes:
+                                child_scopes[ax.name] = getattr(sw, ax.name)
+                            _materialize_sweep_nodes(
+                                node.get("children") or [],  # type: ignore[arg-type]
+                                child_scopes,
+                                inside_sweep=True,
+                                stage_counter=stage_counter,
+                            )
+                    elif node_kind == "group":
+                        if node.get("enabled", True) is not False:
+                            _materialize_sweep_nodes(
+                                node.get("children") or [],  # type: ignore[arg-type]
+                                scopes_by_axis,
+                                inside_sweep=inside_sweep,
+                                stage_counter=stage_counter,
+                            )
+                    elif node_kind == "primitive":
+                        if node.get("enabled", True) is False:
+                            continue
+                        stage_kind = str(node.get("stage_kind") or "")
+                        payload = dict(node.get("payload") or {})  # type: ignore[arg-type]
+                        node_id = str(node.get("id") or "")
+                        if stage_kind == "set_field":
+                            if "h_ext_spherical_si_expr" in payload:
+                                sph = payload["h_ext_spherical_si_expr"]
+                                if not isinstance(sph, Mapping):
+                                    raise ValueError("set_field.h_ext_spherical_si_expr must be an object")
+                                raw_mag = sph["magnitude_a_per_m"]
+                                raw_theta = sph["theta_rad"]
+                                raw_phi = sph["phi_rad"]
+                                mag_arg = (
+                                    _resolve_sweep_expr_value(raw_mag, scopes_by_axis)
+                                    if isinstance(raw_mag, str)
+                                    else float(raw_mag) * _SWEEP_MU_0
+                                )
+                                theta_arg = (
+                                    _resolve_sweep_expr_value(raw_theta, scopes_by_axis)
+                                    if isinstance(raw_theta, str)
+                                    else math.degrees(float(raw_theta))
+                                )
+                                phi_arg = (
+                                    _resolve_sweep_expr_value(raw_phi, scopes_by_axis)
+                                    if isinstance(raw_phi, str)
+                                    else math.degrees(float(raw_phi))
+                                )
+                                study.b_ext(
+                                    mag_arg,  # type: ignore[arg-type]
+                                    theta=theta_arg,  # type: ignore[arg-type]
+                                    phi=phi_arg,  # type: ignore[arg-type]
+                                    stage_id=node_id or None,
+                                )
+                            elif "h_ext_a_per_m_expr" in payload:
+                                expr = payload["h_ext_a_per_m_expr"]
+                                if not isinstance(expr, Sequence) or isinstance(expr, (str, bytes)) or len(expr) != 3:
+                                    raise ValueError("set_field.h_ext_a_per_m_expr must be a 3-element list")
+                                resolved = [
+                                    _resolve_sweep_expr_value(item, scopes_by_axis)
+                                    for item in expr
+                                ]
+                                study.h_ext(
+                                    resolved[0],  # type: ignore[arg-type]
+                                    resolved[1],  # type: ignore[arg-type]
+                                    resolved[2],  # type: ignore[arg-type]
+                                    stage_id=node_id or None,
+                                )
+                            else:
+                                raise ValueError(
+                                    "set_field stage requires h_ext_a_per_m_expr or h_ext_spherical_si_expr"
+                                )
+                            continue
+                        payload["kind"] = stage_kind
+                        if node_id:
+                            payload.setdefault("stage_id", node_id)
+                        idx = stage_counter[0]
+                        stage_counter[0] += 1
+                        cur_state = world._state.current()
+                        saved_solver_attrs = (
+                            cur_state._integrator,
+                            cur_state._fixed_timestep,
+                            cur_state._adaptive_timestep_policy,
+                            cur_state._gamma,
+                            cur_state._demag_interval_s,
+                        )
+                        try:
+                            _apply_stage(
+                                study,
+                                payload,
+                                index=idx,
+                                solver=solver,
+                                handles_by_name=handles_by_name,
+                                handles_by_id=handles_by_id,
+                                source_root=resolved_root,
+                                source_preparation_assets=source_preparation_assets,
+                                stage_constraints=[],
+                            )
+                        finally:
+                            (
+                                cur_state._integrator,
+                                cur_state._fixed_timestep,
+                                cur_state._adaptive_timestep_policy,
+                                cur_state._gamma,
+                                cur_state._demag_interval_s,
+                            ) = saved_solver_attrs
+                    elif node_kind == "macro":
+                        if node.get("enabled", True) is not False:
+                            raise ValueError(
+                                "scene_document_macro_requires_shared_study_pipeline_materializer: "
+                                "render the SceneDocument through the shared execution pipeline"
+                            )
+
+            _materialize_sweep_nodes(
+                raw_pipeline.get("nodes") or [],  # type: ignore[arg-type]
+                {},
+                inside_sweep=False,
+                stage_counter=[0],
+            )
+        elif include_authored_stages:
             for index, stage in enumerate(enabled_stages):
                 active_intent.update(
                     validate_execution_intent_fields(stage, context="SceneDocument stage")
@@ -5496,7 +5723,7 @@ def materialize_loaded_problem(
 
         # 10. Restore study-level execution intent & runtime metadata trailers
         _apply_execution_intent(study, initial_intent)
-        if builder.get("study_pipeline") is not None:
+        if builder.get("study_pipeline") is not None and not has_sweep_pipeline:
             world.runtime_metadata("study_pipeline", copy.deepcopy(builder["study_pipeline"]))
         if builder.get("material_assets") is not None:
             from fullmag.runtime.material_assets import canonical_material_assets
@@ -5533,6 +5760,7 @@ def materialize_loaded_problem(
         if workspace_problem is not None:
             workspace_problem = antenna_inventory.merge_into(workspace_problem)
         declared_stages = world.capture_declared_stages()
+        authored_study_pipeline = world.capture_study_pipeline_document(workspace_problem)
 
         source_path = (resolved_root / "scene_document.py").resolve()
         if workspace_problem is None:
@@ -5575,6 +5803,7 @@ def materialize_loaded_problem(
             workspace_problem=workspace_problem,
             auto_execute_stages=False,
             antenna_inventory=antenna_inventory,
+            study_pipeline=authored_study_pipeline,
         )
 
         # Preserve antenna round-trip verification contract

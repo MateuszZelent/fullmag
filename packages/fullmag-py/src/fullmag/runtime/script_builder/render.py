@@ -28,6 +28,7 @@ from .statement_ir import (
     StyleHints,
     SurfaceKind,
     UNSET,
+    WithStmt,
     format_literal,
     format_string,
     resolve_symbol_prefix,
@@ -504,6 +505,35 @@ def render_statement(
             lines.append(f"{body_prefix}pass")
         return lines
 
+    if isinstance(node, WithStmt):
+        ctx_lines = render_expression(
+            node.context_expr,
+            style=style,
+            indent_level=indent_level,
+        )
+        as_suffix = f" as {node.as_name}:" if node.as_name is not None else ":"
+        if len(ctx_lines) == 1:
+            header = [f"{prefix}with {ctx_lines[0]}{as_suffix}"]
+        else:
+            header = [
+                f"{prefix}with {ctx_lines[0]}",
+                *ctx_lines[1:-1],
+                f"{ctx_lines[-1]}{as_suffix}",
+            ]
+        header = _append_comment(header, node.comment)
+        lines = list(header)
+        body_level = indent_level + 1
+        body_prefix = style.indent * body_level
+        emitted_body = False
+        for stmt in node.body:
+            if emitted_body and isinstance(stmt, CommentBanner) and stmt.blank_before:
+                lines.append("")
+            lines.extend(render_statement(stmt, style=style, indent_level=body_level))
+            emitted_body = True
+        if not emitted_body:
+            lines.append(f"{body_prefix}pass")
+        return lines
+
     if isinstance(node, MetadataTrailer):
         key_src = format_string(node.key, style=style)
         val_src = format_literal(node.value, style=style)
@@ -768,7 +798,9 @@ def build_script_plan(
 
     trailers: list[MetadataTrailer] = []
     meta_map = doc.metadata if isinstance(doc.metadata, Mapping) else {}
-    if meta_map.get("study_pipeline") is not None:
+    if meta_map.get("study_pipeline") is not None and not domains.stages._study_pipeline_contains_sweep(
+        meta_map["study_pipeline"]
+    ):
         trailers.append(
             MetadataTrailer(
                 key="study_pipeline",
@@ -983,6 +1015,15 @@ def render_loaded_problem_as_script(
         isinstance(st, Mapping) and st.get("enabled") is not False
         for st in raw_override_stages[len(stages):]
     ):
+        surface = "study"
+    active_sweep_pipeline = overrides.get(
+        "study_pipeline",
+        base_problem.runtime_metadata.get("study_pipeline")
+        if base_problem.runtime_metadata.get("study_pipeline") is not None
+        else loaded.study_pipeline,
+    )
+    has_sweep_pipeline = stages_domain._study_pipeline_contains_sweep(active_sweep_pipeline)
+    if has_sweep_pipeline:
         surface = "study"
     magnet_vars = geometry_materials._magnet_variable_names(base_problem, overrides=overrides)
     lines: list[str] = []
@@ -1321,27 +1362,54 @@ def render_loaded_problem_as_script(
             and obj.get("name")
             and (obj.get("role") or "magnet") == "magnet"
         }
-    stage_lines = stages_domain._render_stages(
-        stages,
-        overrides=overrides,
-        surface=surface,
-        magnet_vars=magnet_vars,
-        initial_outputs=_study_outputs(base_problem.study),
-        initial_table=_study_table_autosave(base_problem.study),
-        base_damping=_object_damping(base_problem),
-        stage_fields=stage_fields,
-        base_field=rendered_field,
-        initial_field=initial_field,
-        magnet_names=magnet_names,
-        region_vars=region_vars,
-        source_root=source_root,
-        mask_renderer=mask_renderer,
-        source_preparation_assets=source_preparation_assets,
-        stage_level_constraints=stage_level_constraints,
-        selections_by_id=selections_by_id,
-        base_dynamics=base_dynamics,
-        base_global_solver_call=base_global_solver_call,
-    )
+    if has_sweep_pipeline and isinstance(active_sweep_pipeline, Mapping):
+        base_solver_dict: dict[str, object] = {}
+        if base_dynamics is not None:
+            base_solver_dict["integrator"] = base_dynamics.integrator
+            if base_dynamics.fixed_timestep is not None:
+                base_solver_dict["fixed_timestep"] = base_dynamics.fixed_timestep
+        magnet_vars_by_id = {
+            object_id: magnet_vars[name]
+            for object_id, name in magnet_names.items()
+            if name in magnet_vars
+        }
+        pipeline_stmts = stages_domain._emit_study_pipeline_tree(
+            active_sweep_pipeline,
+            surface="study",
+            base_solver=base_solver_dict,
+            base_field=rendered_field,
+            magnet_vars=magnet_vars,
+            magnet_vars_by_id=magnet_vars_by_id,
+            region_vars=region_vars,
+            base_alpha_by_id=_object_damping(base_problem),
+            source_root=source_root,
+            source_preparation_assets=source_preparation_assets,
+        )
+        stage_lines = []
+        for stmt in pipeline_stmts:
+            stage_lines.extend(render_statement(stmt, style=DEFAULT_STYLE, indent_level=0))
+    else:
+        stage_lines = stages_domain._render_stages(
+            stages,
+            overrides=overrides,
+            surface=surface,
+            magnet_vars=magnet_vars,
+            initial_outputs=_study_outputs(base_problem.study),
+            initial_table=_study_table_autosave(base_problem.study),
+            base_damping=_object_damping(base_problem),
+            stage_fields=stage_fields,
+            base_field=rendered_field,
+            initial_field=initial_field,
+            magnet_names=magnet_names,
+            region_vars=region_vars,
+            source_root=source_root,
+            mask_renderer=mask_renderer,
+            source_preparation_assets=source_preparation_assets,
+            stage_level_constraints=stage_level_constraints,
+            selections_by_id=selections_by_id,
+            base_dynamics=base_dynamics,
+            base_global_solver_call=base_global_solver_call,
+        )
     if stage_lines:
         lines.append("")
         lines.extend(stage_lines)
@@ -1368,7 +1436,7 @@ def render_loaded_problem_as_script(
     authored_pipeline = overrides.get(
         "study_pipeline", base_problem.runtime_metadata.get("study_pipeline")
     )
-    if authored_pipeline is not None:
+    if authored_pipeline is not None and not has_sweep_pipeline:
         lines.append(f"fm.runtime_metadata('study_pipeline', {_py_literal(authored_pipeline)})")
 
     lines.extend(
