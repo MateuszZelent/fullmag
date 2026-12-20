@@ -878,6 +878,18 @@ export type HysteresisReversalFieldsResource =
   components["schemas"]["HysteresisReversalFieldsResource"];
 export type HysteresisSettleTraceResource =
   components["schemas"]["HysteresisSettleTraceResource"];
+export type HysteresisSupervisorEventMetricsSchema =
+  components["schemas"]["HysteresisSupervisorEventMetricsSchema"];
+export type HysteresisSupervisorEventSchema =
+  components["schemas"]["HysteresisSupervisorEventSchema"];
+export type HysteresisSupervisorSummarySchema =
+  components["schemas"]["HysteresisSupervisorSummarySchema"];
+export type HysteresisSupervisorLogResource =
+  components["schemas"]["HysteresisSupervisorLogResource"];
+export type HysteresisSupervisorComparisonVariantRequest =
+  components["schemas"]["HysteresisSupervisorComparisonVariantRequest"];
+export type HysteresisSupervisorComparisonVariantResponse =
+  components["schemas"]["HysteresisSupervisorComparisonVariantResponse"];
 export type HysteresisProgressSchema =
   components["schemas"]["HysteresisProgressSchema"];
 export type StudyRuntimePatchRequest =

@@ -56,21 +56,35 @@ jobs:
         with:
           node-version: 24.22.3
           package-manager-cache: false
-      - name: Build the same app-next tree as an already installed updater
+      - name: Build the same app-next tree as an already installed updater (via external deps cache junctions)
         shell: powershell
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "app-next"
+          $depsRoot = Join-Path $env:RUNNER_TEMP "hub-deps-cache"
           Copy-Item -Recurse -LiteralPath .\testlab -Destination $stage
-          Set-Location $stage
-          npm.cmd ci --no-audit --no-fund
+          $depsHelper = Join-Path $stage "deploy\windows\hub-deps-cache.mjs"
+          $lockHash = (node $depsHelper hash $stage | ConvertFrom-Json).lock_hash
+          if ($LASTEXITCODE -or -not $lockHash) { exit 1 }
+          $tmpDeps = Join-Path $depsRoot "$lockHash.tmp"
+          node $depsHelper stage-manifests $stage $tmpDeps | Out-Null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location $tmpDeps
+          npm.cmd ci --no-audit --no-fund
+          $ciExit = $LASTEXITCODE
+          Pop-Location
+          if ($ciExit) { exit $ciExit }
+          $cacheDir = (node $depsHelper finalize $tmpDeps $depsRoot $lockHash | ConvertFrom-Json).cacheDir
+          if ($LASTEXITCODE -or -not $cacheDir) { exit 1 }
+          node $depsHelper link $stage $cacheDir $lockHash | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location $stage
           npm.cmd run build
-      - name: Exercise NTFS junctions, the real API and rollback under PowerShell 5.1
+      - name: Exercise NTFS junctions, deps cache, the real API and rollback under PowerShell 5.1
         shell: powershell
         run: |
-          node --test testlab/deploy/windows/prepare-hub.test.mjs
+          node --test testlab/deploy/windows/prepare-hub.test.mjs testlab/deploy/windows/hub-deps-cache.test.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\testlab\deploy\windows\test-update.ps1 -PreparedBuild (Join-Path $env:RUNNER_TEMP "app-next")
 

@@ -1,0 +1,157 @@
+.authors-intro {
+  padding-block: clamp(42px, 5vw, 86px);
+  background:
+    url("waves.svg") right center / 49% auto no-repeat,
+    linear-gradient(110deg, var(--author-start), var(--author-end));
+  border-bottom: 1px solid var(--line);
+}
+.authors-intro h1 {
+  margin-top: 16px;
+  font-size: clamp(2.6rem, 5vw, 5rem);
+}
+.authors-intro p {
+  margin: 20px 0;
+  max-width: min(52%, 54ch);
+  font-size: clamp(1rem, 1.35vw, 1.32rem);
+  letter-spacing: -0.02em;
+}
+.authors-list {
+  margin-block: 0;
+  padding: clamp(10px, 2vw, 30px) 0 0;
+  list-style: none;
+}
+.authors-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 0.94fr) 1fr auto;
+  align-items: center;
+  gap: 5%;
+  padding: clamp(25px, 2.4vw, 40px) 0;
+  border-bottom: 1px solid var(--line);
+}
+.authors-list h2,
+.support h2 {
+  font-size: clamp(1.48rem, 2.1vw, 2.15rem);
+  letter-spacing: -0.04em;
+}
+.authors-list .role {
+  margin-top: 8px;
+  color: var(--blue);
+  font-weight: 525;
+  font-size: 0.95rem;
+  letter-spacing: -0.015em;
+}
+.authors-list .affiliation {
+  max-width: 53ch;
+}
+.authors-list .text-link,
+.support .text-link {
+  width: fit-content;
+}
+.citation {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+  gap: 8%;
+  padding-block: clamp(42px, 6vw, 90px);
+}
+.citation h2 + p {
+  margin: 20px 0 26px;
+  line-height: 1.65;
+}
+.reference {
+  padding: clamp(22px, 3vw, 48px);
+  background: var(--mist);
+  border-radius: 16px;
+}
+.reference p {
+  color: var(--ink);
+  line-height: 1.65;
+  font-size: clamp(1rem, 1.3vw, 1.2rem);
+  letter-spacing: -0.02em;
+  margin-bottom: 14px;
+}
+.reference cite {
+  font-weight: 600;
+  font-style: normal;
+}
+.reference a {
+  overflow-wrap: anywhere;
+}
+.reference details {
+  margin-top: 16px;
+}
+.reference summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-weight: 525;
+}
+.reference pre {
+  color: var(--text);
+  padding: 16px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 0.8rem/1.6 var(--mono);
+  margin-top: 12px;
+}
+.citation-actions {
+  display: flex;
+  gap: 12px 24px;
+  flex-wrap: wrap;
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+  font-size: 0.9rem;
+  font-weight: 580;
+}
+.citation-actions :is(a, button):hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.support {
+  border-top: 1px solid var(--line);
+  padding-block: clamp(36px, 4vw, 64px);
+}
+.support p {
+  max-width: 86ch;
+  margin: 16px 0;
+}
+@media (max-width: 800px) {
+  .authors-intro {
+    background-size:
+      41% auto,
+      cover;
+  }
+  .authors-intro p {
+    max-width: 65%;
+  }
+  .authors-list li {
+    grid-template-columns: 1fr auto;
+    gap: 14px 12px;
+  }
+  .authors-list .affiliation {
+    grid-column: 1/-1;
+    grid-row: 2;
+    font-size: 0.94rem;
+  }
+  .citation {
+    grid-template-columns: 1fr;
+    gap: 30px;
+  }
+}
+@media (max-width: 560px) {
+  .authors-intro {
+    background: linear-gradient(110deg, var(--author-start), var(--author-end));
+  }
+  .authors-intro p {
+    max-width: none;
+  }
+  .authors-list li {
+    grid-template-columns: 1fr;
+  }
+  .authors-list .role {
+    margin-top: 5px;
+  }
+  .reference .text-link {
+    font-size: 0.87rem;
+  }
+}

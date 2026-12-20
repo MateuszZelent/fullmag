@@ -397,6 +397,14 @@ export const ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/hysteresis/{stage_id}/steps/{point_id}/settle-trace",
 );
 
+export const ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-log",
+);
+
+export const ANALYSIS_HYSTERESIS_SUPERVISOR_COMPARISON_VARIANT_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/hysteresis/{stage_id}/supervisor-comparison-variant",
+);
+
 export const ANALYSIS_EIGEN_BRANCHES_V2_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/eigen/branches.v2",
 );
@@ -1425,6 +1433,9 @@ export const ANALYSIS_FEM_TRAJECTORY_MODE_PATH = openApiV2Path(
 export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
 export const ANALYSIS_RUN_RECOVER_MODAL_PUBLICATION_PATH = openApiV2Path(
   "/v2/analysis/runs/{run_id}/recover-modal-publication",
+);
+export const ANALYSIS_RUN_HYSTERESIS_SUPERVISOR_LOG_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log",
 );
 export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
 

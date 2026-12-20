@@ -180,6 +180,7 @@ export interface KernelEventMap {
   };
   "resource:load-failed": {
     cause: string;
+    errorCode?: string;
     errorName: string;
     resourceKey: string;
     revision: string | number | null;

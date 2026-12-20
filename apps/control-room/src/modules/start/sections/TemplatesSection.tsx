@@ -1,282 +1,196 @@
 "use client";
 
-import { Search, X } from "lucide-react";
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type KeyboardEvent,
-} from "react";
+import { Search, SearchX, Star, Timer, X } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupInput,
-} from "@/shared/ui/InputGroup";
+import { Button } from "@/shared/ui/Button";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/shared/ui/InputGroup";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/shared/ui/Tooltip";
-import { cn } from "@/shared/utils/className";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui/Tooltip";
 
+import { buildTemplateProjectSource } from "../model/scriptProject";
 import { startScreenStore } from "../model/startScreenState";
-import { STUDY_TEMPLATES, estimateFor, type StudyTemplate } from "../model/templates";
-import type { ComputeProbeState } from "../model/types";
-import { SolverBadge } from "../ui/SolverBadge";
-import { TemplateArtwork } from "./TemplateArtwork";
+import { STUDY_TEMPLATES, estimateFor } from "../model/templates";
+import { CreateProjectAction } from "../ui/CreateProjectAction";
+import { useLibraryPreferences } from "./libraryPreferences";
+import { LibraryHeader, StudyModel, studyById } from "./LibraryStudy";
+import { EstimateHelp, FavoriteStudy, StudyDetails, type TemplatesSectionProps } from "./TemplatesSection.details";
+import { matchStudy, orderStudies, studyCaption } from "./TemplatesSection.model";
 
-type TemplateSolverFilter = "all" | "FDM" | "FEM";
+const methods = [
+  { label: "All", value: "all" }, { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
+] as const;
 
-const SOLVER_FILTER_OPTIONS = [
-  { label: "All", value: "all" },
-  { label: "FDM", value: "FDM" },
-  { label: "FEM", value: "FEM" },
-] as const satisfies readonly { label: string; value: TemplateSolverFilter }[];
-
-const COMPACT_INSPECTOR_QUERY = "(max-width: 1180px)";
-
-function isCompactInspectorViewport(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia(COMPACT_INSPECTOR_QUERY).matches
-  );
-}
-
-function openCompactDetailsDrawerIfPresent(): void {
-  if (!isCompactInspectorViewport() || typeof document === "undefined") return;
-  document.querySelector<HTMLElement>("[data-start-details-trigger]")?.click();
-}
-
-export function TemplatesSection({ compute }: { readonly compute: ComputeProbeState }) {
+export function TemplatesSection(props: TemplatesSectionProps) {
   const { selectedTemplateId } = useSyncExternalStore(
-    startScreenStore.subscribe,
-    startScreenStore.getSnapshot,
-    startScreenStore.getServerSnapshot,
+    startScreenStore.subscribe, startScreenStore.getSnapshot, startScreenStore.getServerSnapshot,
   );
-  const [solverFilter, setSolverFilter] = useState<TemplateSolverFilter>("all");
+  const { favorites } = useLibraryPreferences();
+  const [method, setMethod] = useState<(typeof methods)[number]["value"]>("all");
   const [query, setQuery] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [onlySaved, setOnlySaved] = useState(false);
+  const [sort, setSort] = useState("featured");
+  const search = useRef<HTMLInputElement>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef<string | null>(null);
+  const selected = selectedTemplateId ? studyById(selectedTemplateId) : undefined;
+  const studies = STUDY_TEMPLATES.filter((study) =>
+    (method === "all" || study.solver === method) &&
+    (!onlySaved || favorites.includes(study.id)) && matchStudy(study, query),
+  ).sort((a, b) => orderStudies(a, b, sort));
 
-  const filteredTemplates = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-    return STUDY_TEMPLATES.filter((template) => {
-      if (solverFilter !== "all" && template.solver !== solverFilter) {
-        return false;
-      }
-      if (!normalized) return true;
-      const haystack = [
-        template.name,
-        template.description,
-        template.reference,
-        template.solver,
-        ...template.model.map((row) => `${row.label} ${row.value}`),
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(normalized);
-    });
-  }, [query, solverFilter]);
-
-  // Populate the desktop right inspector immediately with the first visible study
-  // rather than showing an empty "Pick a template" placeholder.
   useEffect(() => {
-    if (filteredTemplates.length === 0 || isCompactInspectorViewport()) return;
-    const stillVisible =
-      selectedTemplateId !== null &&
-      filteredTemplates.some((template) => template.id === selectedTemplateId);
-    if (!stillVisible) {
-      startScreenStore.setSelectedTemplate(filteredTemplates[0]!.id);
+    if (selected) {
+      container.current?.focus();
+      container.current?.scrollIntoView?.({ block: "start" });
+    } else if (restoreFocus.current) {
+      const card = document.getElementById(`fm-start-template-${restoreFocus.current}`);
+      (card ?? search.current)?.focus();
+      restoreFocus.current = null;
     }
-  }, [filteredTemplates, selectedTemplateId]);
+  }, [selected]);
 
-  const activateTemplate = (template: StudyTemplate) => {
-    startScreenStore.setSelectedTemplate(template.id);
-    openCompactDetailsDrawerIfPresent();
-  };
-
-  const handleTemplateKeyDown = (event: KeyboardEvent<HTMLDivElement>, index: number) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      const chosen = filteredTemplates[index];
-      if (chosen) activateTemplate(chosen);
-      return;
-    }
-    const parent = event.currentTarget.parentElement;
-    const columns = parent
-      ? Math.max(
-          1,
-          getComputedStyle(parent)
-            .gridTemplateColumns.split(" ")
-            .filter(Boolean).length,
-        )
-      : 1;
-    const next =
-      event.key === "ArrowRight"
-        ? index + 1
-        : event.key === "ArrowLeft"
-          ? index - 1
-          : event.key === "ArrowDown"
-            ? index + columns
-            : event.key === "ArrowUp"
-              ? index - columns
-              : event.key === "Home"
-                ? 0
-                : event.key === "End"
-                  ? filteredTemplates.length - 1
-                  : null;
-    if (next === null) return;
-    const target = filteredTemplates[next];
-    if (!target) return;
+  function moveFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    const grid = event.currentTarget.closest(".fm-library-cards");
+    const columns = grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 1;
+    const next = {
+      ArrowRight: index + 1, ArrowLeft: index - 1, ArrowUp: index - columns, ArrowDown: index + columns,
+      Home: 0, End: studies.length - 1,
+    }[event.key];
+    if (next === undefined) return;
     event.preventDefault();
-    startScreenStore.setSelectedTemplate(target.id);
-    document.getElementById(`fm-start-template-${target.id}`)?.focus();
-  };
-
-  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Escape" && query) {
-      event.preventDefault();
-      setQuery("");
-    }
-  };
-
-  const hasFilters = solverFilter !== "all" || query.trim() !== "";
+    const study = studies[next];
+    if (study) document.getElementById(`fm-start-template-${study.id}`)?.focus();
+  }
 
   return (
     <TooltipProvider delayDuration={250}>
-      <header className="fm-start-page-head">
-        <div className="fm-start-page-head__copy">
-          <span className="fm-start-page-head__eyebrow">Canonical Python Studies</span>
-          <h1>Templates</h1>
-          <p>
-            Ready-made studies, each a canonical Fullmag Python script in SI units with geometry,
-            materials, and a configured solver. Inspect the reference benchmark and create an
-            editable <code>.py</code> study or project.
-          </p>
-        </div>
-      </header>
-
-      <search aria-label="Filter study templates" className="fm-template-toolbar">
-        <InputGroup className="fm-start-search-group">
-          <InputGroupAddon align="inline-start">
-            <Search aria-hidden="true" size={14} />
-          </InputGroupAddon>
-          <InputGroupInput
-            aria-label="Search study templates"
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={onSearchKeyDown}
-            placeholder="Filter by study, material, physics or benchmark…"
-            ref={searchInputRef}
-            type="search"
-            value={query}
+      <div className="fm-library" ref={container} tabIndex={-1}>
+        {selected ? (
+          <StudyDetails
+            {...props}
+            key={selected.id}
+            onBack={() => {
+              restoreFocus.current = selected.id;
+              startScreenStore.setSelectedTemplate(null);
+            }}
+            saved={favorites.includes(selected.id)}
+            study={selected}
           />
-          {query.length > 0 ? (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                aria-label="Clear filter"
-                className="fm-start-search-clear"
-                onClick={() => {
-                  setQuery("");
-                  searchInputRef.current?.focus();
-                }}
-              >
-                <X aria-hidden="true" size={13} />
-              </InputGroupButton>
-            </InputGroupAddon>
-          ) : null}
-        </InputGroup>
-        <SegmentedControl
-          aria-label="Filter templates by solver"
-          onValueChange={setSolverFilter}
-          options={SOLVER_FILTER_OPTIONS}
-          value={solverFilter}
-        />
-        <span aria-live="polite" className="fm-template-toolbar__count" role="status">
-          {filteredTemplates.length === STUDY_TEMPLATES.length
-            ? `${STUDY_TEMPLATES.length} studies`
-            : `${filteredTemplates.length} of ${STUDY_TEMPLATES.length} studies`}
-        </span>
-      </search>
-
-      {filteredTemplates.length === 0 ? (
-        <p className="fm-start-list-empty">
-          No study templates match the current filter.{" "}
-          <button
-            className="fm-start-link"
-            onClick={() => {
-              setSolverFilter("all");
-              setQuery("");
-              searchInputRef.current?.focus();
-            }}
-            type="button"
-          >
-            Clear filters
-          </button>
-        </p>
-      ) : (
-        <div aria-label="Study templates" className="fm-start-templates" role="listbox">
-          {filteredTemplates.map((template, index) => {
-            const estimate = estimateFor(template, compute);
-            const selected = template.id === selectedTemplateId;
-            const anySelectedInView = filteredTemplates.some((t) => t.id === selectedTemplateId);
-            return (
-              <div
-                aria-selected={selected}
-                className={cn(
-                  "fm-start-card",
-                  "fm-template-card",
-                  selected && "fm-start-card--selected",
+        ) : (
+          <>
+            <LibraryHeader title="Templates" description="Start from a reference study or inspect its Python script.">
+              <EstimateHelp />
+            </LibraryHeader>
+            <search aria-label="Filter study templates" className="fm-library-tools">
+              <SegmentedControl
+                aria-label="Filter templates by solver"
+                onValueChange={setMethod}
+                options={methods}
+                value={method}
+              />
+              <Button aria-pressed={onlySaved} onClick={() => setOnlySaved(!onlySaved)} type="button">
+                <Star aria-hidden="true" data-icon="inline-start" size={16} />Favorites
+              </Button>
+              <InputGroup className="fm-library-search">
+                <InputGroupAddon><Search aria-hidden="true" size={15} /></InputGroupAddon>
+                <InputGroupInput
+                  aria-label="Search study templates"
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && query && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                      event.preventDefault();
+                      setQuery("");
+                    }
+                  }}
+                  placeholder="Search studies or materials"
+                  ref={search}
+                  type="search"
+                  value={query}
+                />
+                {query && (
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton aria-label="Clear filter" title="Clear filter" onClick={() => {
+                      setQuery("");
+                      search.current?.focus();
+                    }}>
+                      <X aria-hidden="true" data-icon="inline-start" size={14} />
+                    </InputGroupButton>
+                  </InputGroupAddon>
                 )}
-                id={`fm-start-template-${template.id}`}
-                key={template.id}
-                onClick={() => activateTemplate(template)}
-                onKeyDown={(event) => handleTemplateKeyDown(event, index)}
-                role="option"
-                tabIndex={selected || (!anySelectedInView && index === 0) ? 0 : -1}
-              >
-                <span className="fm-start-card__media">
-                  <TemplateArtwork solver={template.solver} templateId={template.id} />
-                </span>
-                <span className="fm-start-card__name">
-                  <span className="fm-start-card__name-text">{template.name}</span>
-                </span>
-                <span className="fm-start-template__desc">{template.description}</span>
-                <span className="fm-start-card__foot">
-                  <SolverBadge solver={template.solver} />
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="fm-template-card__estimate">{estimate.text}</span>
-                    </TooltipTrigger>
-                    <TooltipContent>{estimate.note}</TooltipContent>
-                  </Tooltip>
-                </span>
+              </InputGroup>
+              <Select value={sort} onValueChange={setSort}>
+                <SelectTrigger aria-label="Sort templates"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="featured">Featured</SelectItem>
+                  <SelectItem value="time">Shortest first</SelectItem>
+                  <SelectItem value="name">Name A–Z</SelectItem>
+                </SelectContent>
+              </Select>
+            </search>
+            <div className="fm-library-between fm-library-caption">
+              <span role="status">{studies.length} of {STUDY_TEMPLATES.length} studies</span>
+              <span>{props.compute ? "Host estimates where available · RTX 4090 reference" : "Time and VRAM estimated on RTX 4090"}</span>
+            </div>
+            {studies.length === 0 ? (
+              <div className="fm-library-panel fm-library-empty">
+                {onlySaved ? <Star aria-hidden="true" size={26} /> : <SearchX aria-hidden="true" size={26} />}
+                <h2>{onlySaved ? "No matching favorites" : "No matching studies"}</h2>
+                <p>{onlySaved ? "Use the star to save a template here." : "Try a material, solver type or shorter search term."}</p>
+                <Button onClick={() => {
+                  setMethod("all");
+                  setOnlySaved(false);
+                  setSort("featured");
+                  setQuery("");
+                  search.current?.focus();
+                }} type="button">Show all templates</Button>
               </div>
-            );
-          })}
-        </div>
-      )}
-      {hasFilters && filteredTemplates.length > 0 ? (
-        <p className="fm-start-inspector__note mt-3">
-          Showing filtered templates.{" "}
-          <button
-            className="fm-start-link"
-            onClick={() => {
-              setSolverFilter("all");
-              setQuery("");
-            }}
-            type="button"
-          >
-            Reset filter
-          </button>
-        </p>
-      ) : null}
+            ) : (
+              <div className="fm-library-cards">
+                {studies.map((study, index) => {
+                  const estimate = estimateFor(study, props.compute);
+                  return (
+                    <article className="fm-library-panel fm-library-card" key={study.id}>
+                      <StudyModel showSolver study={study} />
+                      <h2>
+                        <button
+                          className="fm-library-target"
+                          id={`fm-start-template-${study.id}`}
+                          onClick={() => startScreenStore.setSelectedTemplate(study.id)}
+                          onKeyDown={(event) => moveFocus(event, index)}
+                          type="button"
+                        >{study.name}</button>
+                      </h2>
+                      <p>{studyCaption(study)}</p>
+                      <FavoriteStudy saved={favorites.includes(study.id)} study={study} />
+                      <footer className="fm-library-between">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="fm-library-estimate">
+                              <Timer aria-hidden="true" size={15} />{estimate.text}
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{estimate.note}</TooltipContent>
+                        </Tooltip>
+                        <CreateProjectAction
+                          className="fm-library-use"
+                          creator={props.projectCreator ?? null}
+                          label="Use template"
+                          size="sm"
+                          source={buildTemplateProjectSource(study)}
+                          variant="secondary"
+                        />
+                      </footer>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </TooltipProvider>
   );
 }

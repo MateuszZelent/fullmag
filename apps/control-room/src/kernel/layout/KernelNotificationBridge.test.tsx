@@ -4,8 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DATA_FIELD_META_PATH } from "@/kernel/api/apiPaths";
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { emitResourceLoadFailed } from "@/kernel/resources/resourceLoadFailure";
 import { ToastHost } from "@/shared/ui/Toast";
 import { createToastStore, type ToastStore } from "@/shared/ui/toastStore";
 
@@ -24,26 +26,37 @@ interface MountedHarness {
   readonly container: HTMLDivElement;
   readonly root: Root;
   readonly store: ToastStore;
+  showRuntimeBanner(): void;
   unmount(): void;
 }
 
-function mountNotificationHarness(): MountedHarness {
+function mountNotificationHarness(
+  connectionStatusVisible = false,
+  runtimeStatusVisible = false,
+): MountedHarness {
   const bus = new EventBus<KernelEventMap>();
   const store = createToastStore();
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
 
-  act(() => {
+  const render = (showRuntime: boolean) => act(() => {
     root.render(
       <>
-        <KernelNotificationBridge bus={bus} store={store} />
+        <KernelNotificationBridge
+          bus={bus}
+          store={store}
+          connectionStatusVisible={connectionStatusVisible}
+          runtimeStatusVisible={showRuntime}
+        />
         <ToastHost store={store} />
       </>,
     );
   });
 
+  render(runtimeStatusVisible);
   return {
+    showRuntimeBanner: () => render(true),
     bus,
     container,
     root,
@@ -70,6 +83,69 @@ describe("KernelNotificationBridge", () => {
     harness = null;
     document.body.innerHTML = "";
     vi.useRealTimers();
+  });
+
+  it("uses the connection banner for API outages while retaining all unrelated resource errors", () => {
+    harness = mountNotificationHarness(true);
+    const failure: KernelEventMap["resource:load-failed"] = {
+      cause: "Fullmag API unavailable",
+      errorName: "ControlRoomApiError",
+      resourceKey: "workspace:items",
+      revision: null,
+      situation: "Reading the index",
+      source: "resource-hook",
+      status: 502,
+    };
+    act(() => {
+      for (let i = 0; i < 10; i++) harness?.bus.emit("resource:load-failed", failure);
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.querySelector(".fm-toast")).toBeNull();
+    act(() => {
+      harness?.bus.emit("resource:load-failed", { ...failure, cause: "Access denied", status: 403 });
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.textContent).toContain("Access denied");
+  });
+
+  it("lets the Home runtime banner explain only the matching failure", () => {
+    const mounted = mountNotificationHarness();
+    harness = mounted;
+    const publish = (code: string, message: string) => {
+      act(() => {
+        emitResourceLoadFailed({
+          bus: mounted.bus,
+          error: new ControlRoomApiError(message, 503, null, code),
+          resourceKey: "workspace:items",
+          revision: null,
+        });
+        vi.advanceTimersByTime(50);
+      });
+    };
+    publish("runtime_unavailable", "Runtime unavailable");
+    expect(mounted.store.getSnapshot().items).toHaveLength(1);
+    mounted.showRuntimeBanner();
+    publish("runtime_unavailable", "Runtime unavailable");
+    expect(mounted.store.getSnapshot().items).toHaveLength(0);
+    publish("storage_busy", "Storage is read-only");
+    expect(document.body.textContent).toContain("Storage is read-only");
+  });
+
+  it("still reports API outages when the connection banner is absent", () => {
+    harness = mountNotificationHarness();
+    act(() => {
+      harness?.bus.emit("resource:load-failed", {
+        cause: "Fullmag API unavailable",
+        errorName: "ControlRoomApiError",
+        resourceKey: "workspace:items",
+        revision: null,
+        situation: "Reading the index",
+        source: "resource-hook",
+        status: 502,
+      });
+      vi.advanceTimersByTime(50);
+    });
+    expect(document.body.textContent).toContain("Fullmag API unavailable");
   });
 
   it("maps and renders mesh:topology-rendered as a polite success toast", () => {

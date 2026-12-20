@@ -2639,6 +2639,7 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
   fixture.geometryMutationBodies.length = 0;
   fixture.requestCounts.clear();
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
+  await waitForPresentedWorkspace(page);
   await inspector.waitFor({ state: "visible", timeout: 30_000 });
   return proof;
 }
@@ -4855,17 +4856,27 @@ function inspectorRequestBudgetDiagnostics(fixture) {
   };
 }
 
+// The scene and its tree can mount underneath the startup dialog. Until it
+// leaves the top layer the browser keeps that tree inert, including for focus().
+async function waitForPresentedWorkspace(page) {
+  await page.locator("dialog.fm-assembly").waitFor({ state: "detached", timeout: 60_000 });
+}
+
 // Only explicit page.goto/page.reload calls reset the document GET budget.
 // Same-document history/hash navigation cannot mask request growth. The
 // cumulative counters and mutation caps remain scenario-scoped.
 async function gotoInspectorDocument(page, fixture, url, options, label) {
   resetInspectorDocumentBudget(fixture.requestBudget, label);
-  return page.goto(url, options);
+  const response = await page.goto(url, options);
+  await waitForPresentedWorkspace(page);
+  return response;
 }
 
 async function reloadInspectorDocument(page, fixture, options, label) {
   resetInspectorDocumentBudget(fixture.requestBudget, label);
-  return page.reload(options);
+  const response = await page.reload(options);
+  await waitForPresentedWorkspace(page);
+  return response;
 }
 
 async function assertHealthyViewportCanvas(page, label) {

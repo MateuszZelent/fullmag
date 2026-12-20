@@ -241,6 +241,8 @@ pub enum StudyIRV04 {
         bias_field_mT: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dynamics: Option<DynamicsIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor: Option<crate::HysteresisSupervisorIR>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
@@ -545,6 +547,7 @@ impl StudyIRV04 {
                 circuit_id,
                 bias_field_mT,
                 dynamics,
+                supervisor,
                 sampling,
                 ..
             } => crate::StudyIR::Hysteresis {
@@ -574,6 +577,7 @@ impl StudyIRV04 {
                 circuit_id: circuit_id.clone(),
                 bias_field_mT: *bias_field_mT,
                 dynamics: dynamics.clone(),
+                supervisor: supervisor.clone(),
                 sampling: sampling.clone(),
             },
             Self::IvSweep {
@@ -837,6 +841,7 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "circuit_id",
             "bias_field_mT",
             "dynamics",
+            "supervisor",
             "sampling",
             "spatial_representation",
         ],

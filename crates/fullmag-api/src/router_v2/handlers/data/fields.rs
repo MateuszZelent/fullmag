@@ -998,6 +998,89 @@ fn canonical_quantity_id(requested: &str) -> Cow<'_, str> {
         .unwrap_or_else(|_| Cow::Borrowed(requested))
 }
 
+fn hysteresis_snapshot_search_dirs(
+    artifact_dir: &std::path::Path,
+    stage_id: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![artifact_dir.to_path_buf()];
+    if artifact_dir.file_name().and_then(|name| name.to_str()) == Some("artifacts") {
+        if let Some(parent) = artifact_dir.parent() {
+            if parent != artifact_dir {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: std::path::PathBuf| {
+        if !dirs.iter().any(|existing| existing == &path) {
+            dirs.push(path);
+        }
+    };
+
+    push_unique(artifact_dir.to_path_buf());
+
+    let preferred_stage = stage_id
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && *id != "."
+                && *id != ".."
+                && !id.contains('/')
+                && !id.contains('\\')
+        });
+
+    if let Some(stage_id) = preferred_stage {
+        let suffix_under = format!("_{stage_id}");
+        let suffix_dash = format!("-{stage_id}");
+        for root in &roots {
+            for container in ["stages", "hysteresis"] {
+                let direct = root.join(container).join(stage_id);
+                if direct.is_dir() {
+                    push_unique(direct);
+                }
+                if let Ok(entries) = std::fs::read_dir(root.join(container)) {
+                    let mut matched: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| {
+                            path.is_dir()
+                                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                                    name == stage_id
+                                        || name.ends_with(&suffix_under)
+                                        || name.ends_with(&suffix_dash)
+                                })
+                        })
+                        .collect();
+                    matched.sort();
+                    for path in matched {
+                        push_unique(path);
+                    }
+                }
+            }
+        }
+    }
+
+    for root in &roots {
+        for container in ["stages", "hysteresis"] {
+            if let Ok(entries) = std::fs::read_dir(root.join(container)) {
+                let mut child_dirs: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect();
+                child_dirs.sort();
+                for path in child_dirs {
+                    push_unique(path);
+                }
+            }
+        }
+        push_unique(root.clone());
+    }
+
+    dirs
+}
+
 pub(crate) fn persisted_hysteresis_magnetization_values(
     snapshot: &SessionStateResponse,
     snapshot_id: &str,
@@ -1017,37 +1100,40 @@ pub(crate) fn persisted_hysteresis_magnetization_values(
     }
     let artifact_dir = current_artifact_dir(snapshot)
         .ok_or_else(|| ApiError::not_found("no artifact directory for persisted field snapshot"))?;
-    if let Some((values, grid)) =
-        persisted_hysteresis_zarr_magnetization_values(&artifact_dir, snapshot_id)?
-    {
-        validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
-        return Ok((values, grid));
-    }
-    let path = artifact_dir
-        .join("hysteresis_snapshots")
-        .join(snapshot_id)
-        .join("m.json");
-    let content = std::fs::read_to_string(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            ApiError::not_found(format!("hysteresis snapshot '{snapshot_id}' was not found"))
-        } else {
-            ApiError::internal(format!(
-                "failed to read hysteresis snapshot '{}': {}",
-                snapshot_id, error
-            ))
+    for search_dir in hysteresis_snapshot_search_dirs(&artifact_dir, None) {
+        if let Some((values, grid)) =
+            persisted_hysteresis_zarr_magnetization_values(&search_dir, snapshot_id)?
+        {
+            validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
+            return Ok((values, grid));
         }
-    })?;
-    let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-        ApiError::internal(format!(
-            "failed to parse hysteresis snapshot '{}': {}",
-            snapshot_id, error
-        ))
-    })?;
-    let values = flatten_json_field_values(&raw);
-    let element_count = values.len() / 3;
-    let grid = json_field_grid(&raw).unwrap_or([element_count as u32, 1, 1]);
-    validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
-    Ok((values, grid))
+        let path = search_dir
+            .join("hysteresis_snapshots")
+            .join(snapshot_id)
+            .join("m.json");
+        if path.is_file() {
+            let content = std::fs::read_to_string(&path).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to read hysteresis snapshot '{}': {}",
+                    snapshot_id, error
+                ))
+            })?;
+            let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to parse hysteresis snapshot '{}': {}",
+                    snapshot_id, error
+                ))
+            })?;
+            let values = flatten_json_field_values(&raw);
+            let element_count = values.len() / 3;
+            let grid = json_field_grid(&raw).unwrap_or([element_count as u32, 1, 1]);
+            validate_persisted_hysteresis_snapshot_domain(snapshot, snapshot_id, &values, grid)?;
+            return Ok((values, grid));
+        }
+    }
+    Err(ApiError::not_found(format!(
+        "hysteresis snapshot '{snapshot_id}' was not found"
+    )))
 }
 
 pub(crate) async fn validate_hysteresis_snapshot_stage_scope(
@@ -7863,6 +7949,7 @@ fn load_run_scoped_plain_field_values(
     artifact_dir: &std::path::Path,
     quantity_id: &str,
     snapshot_id: Option<&str>,
+    stage_id: Option<&str>,
 ) -> Result<(Vec<f64>, [u32; 3]), ApiError> {
     if let Some(snapshot_id) = snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
         if snapshot_id.contains('/')
@@ -7874,35 +7961,36 @@ fn load_run_scoped_plain_field_values(
                 "snapshot_id must be a single path segment",
             ));
         }
-        if let Some((values, grid)) =
-            persisted_hysteresis_zarr_magnetization_values(artifact_dir, snapshot_id)?
-        {
-            return Ok((values, grid));
-        }
-        let snap_path = artifact_dir
-            .join("hysteresis_snapshots")
-            .join(snapshot_id)
-            .join("m.json");
-        let content = std::fs::read_to_string(&snap_path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ApiError::not_found(format!(
-                    "hysteresis snapshot '{snapshot_id}' was not found in run directory"
-                ))
-            } else {
-                ApiError::internal(format!(
-                    "failed to read hysteresis snapshot '{snapshot_id}': {error}"
-                ))
+        for search_dir in hysteresis_snapshot_search_dirs(artifact_dir, stage_id) {
+            if let Some((values, grid)) =
+                persisted_hysteresis_zarr_magnetization_values(&search_dir, snapshot_id)?
+            {
+                return Ok((values, grid));
             }
-        })?;
-        let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-            ApiError::unprocessable(format!(
-                "failed to parse hysteresis snapshot '{snapshot_id}': {error}"
-            ))
-        })?;
-        let values = flatten_json_field_values(&raw);
-        let point_count = values.len() / 3;
-        let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
-        return Ok((values, grid));
+            let snap_path = search_dir
+                .join("hysteresis_snapshots")
+                .join(snapshot_id)
+                .join("m.json");
+            if snap_path.is_file() {
+                let content = std::fs::read_to_string(&snap_path).map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to read hysteresis snapshot '{snapshot_id}': {error}"
+                    ))
+                })?;
+                let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                    ApiError::unprocessable(format!(
+                        "failed to parse hysteresis snapshot '{snapshot_id}': {error}"
+                    ))
+                })?;
+                let values = flatten_json_field_values(&raw);
+                let point_count = values.len() / 3;
+                let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
+                return Ok((values, grid));
+            }
+        }
+        return Err(ApiError::not_found(format!(
+            "hysteresis snapshot '{snapshot_id}' was not found in run directory"
+        )));
     }
 
     let canonical = canonical_quantity_id(quantity_id);
@@ -8301,6 +8389,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         artifact_dir,
         field_id,
         query.snapshot_id.as_deref(),
+        query.stage_id.as_deref(),
     )?;
     let component = parse_field_component(field_id, query.component.as_deref(), 3)?;
     let (out_n_comp, projected) = project_values(&raw_values, 3, &component)?;
@@ -13498,6 +13587,36 @@ mod tests {
             "unexpected error message: {}",
             err_500.message
         );
+    }
+
+    #[test]
+    fn run_scoped_plain_field_values_finds_snapshot_in_sibling_stage_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let artifacts_dir = dir.path().join("artifacts");
+        let snap_dir = dir
+            .path()
+            .join("stages/stage_01_flat_hysteresis/hysteresis_snapshots/pt_0005");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(
+            snap_dir.join("m.json"),
+            serde_json::json!({
+                "grid": [2, 1, 1],
+                "values": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (values, grid) = super::load_run_scoped_plain_field_values(
+            &artifacts_dir,
+            "m",
+            Some("pt_0005"),
+            Some("stage_01_flat_hysteresis"),
+        )
+        .expect("load hysteresis snapshot from sibling stage dir");
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }
 }
 fn is_airbox_selection_id(id: &str) -> bool {

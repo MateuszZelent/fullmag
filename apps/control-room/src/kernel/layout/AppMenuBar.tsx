@@ -223,6 +223,7 @@ function HeaderDropdown({
           ref={triggerRef}
           className="fm-header__nav-item"
           disabled={disabled}
+          role="menuitem"
           size="sm"
           tabIndex={tabIndex}
           type="button"
@@ -428,10 +429,10 @@ function HeaderRunControls({
   );
 }
 
-function HeaderBrand() {
+function HeaderBrand({ home }: { readonly home: boolean }) {
   return (
     <div className="fm-header__brand">
-      <FullmagMark size={20} className="fm-header__logo" />
+      <FullmagMark size={home ? 34 : 24} className="fm-header__logo" />
       <span className="fm-header__title">Fullmag</span>
     </div>
   );
@@ -692,7 +693,7 @@ function NoSessionAppMenuBar({
 
   return (
     <header className="fm-header">
-      <HeaderBrand />
+      <HeaderBrand home={homeVisible} />
       <HeaderNavigation
         homeActive={homeVisible}
         returnLabel={
@@ -720,6 +721,8 @@ function NoSessionAppMenuBar({
         <RemoteConnectionControl connection={activeRemoteConnection} variant="header" />
       ) : null}
       <button
+        aria-label="Command search"
+        aria-keyshortcuts="Control+Shift+P"
         className="fm-header__search"
         disabled={isCommandDisabled("workspace.command-palette")}
         title="Command search (Ctrl+Shift+P)"
@@ -863,7 +866,7 @@ function SessionAppMenuBar({
 
   return (
     <header className="fm-header">
-      <HeaderBrand />
+      <HeaderBrand home={homeOpen} />
 
       <HeaderNavigation
         homeActive={homeOpen}
@@ -894,6 +897,8 @@ function SessionAppMenuBar({
       )}
 
       <button
+        aria-label="Command search"
+        aria-keyshortcuts="Control+Shift+P"
         className="fm-header__search"
         title="Command search (Ctrl+Shift+P)"
         type="button"

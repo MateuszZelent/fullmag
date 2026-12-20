@@ -105,7 +105,23 @@ function focusAdjacentTabAfterClose(element: HTMLElement): void {
     element
       .closest(".fm-instance-tabs")
       ?.querySelector<HTMLButtonElement>('[data-tab-kind="home"]');
-  requestAnimationFrame(() => next?.focus());
+  const frame = element.closest(".fm-workspace-frame");
+  requestAnimationFrame(() => {
+    if (next?.getClientRects().length) {
+      next.focus();
+      return;
+    }
+    // Closing the last peer folds the single Home tab into the header.
+    const controls = frame?.querySelectorAll<HTMLButtonElement>(
+      '.fm-header-shell[data-home-header] :is([data-start-nav], .fm-header__compact-menu > button)',
+    );
+    for (const control of controls ?? []) {
+      if (!control.disabled && control.getClientRects().length) {
+        control.focus();
+        return;
+      }
+    }
+  });
 }
 
 function closeInstanceTab(port: number, element: HTMLElement): void {

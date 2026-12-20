@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 mod accepted_retained_current_worker;
 #[path = "accepted_retained_preparation_worker.rs"]
 mod accepted_retained_preparation_worker;
+#[path = "accepted_hysteresis_worker.rs"]
+mod accepted_hysteresis_worker;
 
 #[path = "accepted_solver_profile.rs"]
 pub(crate) mod accepted_solver_profile;
@@ -125,10 +127,29 @@ pub(crate) struct AcceptedLiveObservationHeader {
     /// Bounded scalar runner statistics of the latest accepted step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stats: Option<fullmag_runner::StepStats>,
+    /// Latest hysteresis sweep/settle progress reported by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hysteresis_progress: Option<AcceptedLiveHysteresisProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation_progress: Option<fullmag_runner::AntennaOperationProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) magnetization: Option<AcceptedLiveMagnetizationRef>,
+}
+
+/// Latest hysteresis field/settle progress reported by `fullmag_runner::StepUpdate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AcceptedLiveHysteresisProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) field_m_t: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) point_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) settle_step_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) settle_step_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) settle_step_method: Option<String>,
 }
 
 /// Reference to the latest bounded live magnetization payload.
@@ -276,6 +297,8 @@ pub(crate) struct AcceptedLiveObservationWriter {
     live_demand: crate::accepted_live_demand::AcceptedLiveDemandReader,
     /// Last physical step stats, kept for the final scalar header.
     last_stats: Option<fullmag_runner::StepStats>,
+    /// Last hysteresis sweep/settle progress reported on `StepUpdate`.
+    last_hysteresis_progress: Option<AcceptedLiveHysteresisProgress>,
 }
 
 impl AcceptedLiveObservationWriter {
@@ -331,6 +354,7 @@ impl AcceptedLiveObservationWriter {
                 accepted_step.claim.run_id.as_str(),
             ),
             last_stats: None,
+            last_hysteresis_progress: None,
         }
     }
 
@@ -377,6 +401,20 @@ impl AcceptedLiveObservationWriter {
         let stats = &update.stats;
         if stats.is_physical_observation() {
             self.last_stats = Some(stats.clone());
+        }
+        if update.hysteresis_field_m_t.is_some()
+            || update.hysteresis_point_index.is_some()
+            || update.hysteresis_settle_step_index.is_some()
+            || update.hysteresis_settle_step_kind.is_some()
+            || update.hysteresis_settle_step_method.is_some()
+        {
+            self.last_hysteresis_progress = Some(AcceptedLiveHysteresisProgress {
+                field_m_t: update.hysteresis_field_m_t,
+                point_index: update.hysteresis_point_index,
+                settle_step_index: update.hysteresis_settle_step_index,
+                settle_step_kind: update.hysteresis_settle_step_kind.clone(),
+                settle_step_method: update.hysteresis_settle_step_method.clone(),
+            });
         }
         self.recent_clock.push_back((stats.step, stats.time, stats.dt));
         while self.recent_clock.len() > ACCEPTED_LIVE_RECENT_CLOCK_SAMPLES {
@@ -659,6 +697,7 @@ impl AcceptedLiveObservationWriter {
                 .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0),
             stats: Some(stats.clone()),
+            hysteresis_progress: self.last_hysteresis_progress.clone(),
             operation_progress: None,
             magnetization,
         };
@@ -3304,6 +3343,11 @@ pub(crate) fn accepted_runner_horizon(accepted_step: &AcceptedWorkerStep) -> Res
             accepted_step.until_seconds,
         )?;
     if until_seconds == 0.0
+        && matches!(&accepted_step.problem.study, fullmag_ir::StudyIR::Hysteresis { .. })
+    {
+        return Ok(0.0);
+    }
+    if until_seconds == 0.0
         && accepted_step.until_seconds.is_none()
         && accepted_step.problem.static_field_probe().map_err(anyhow::Error::msg)?.is_some()
     {
@@ -3604,6 +3648,17 @@ fn execute_accepted_worker_start_with_snapshot(
         validate_accepted_worker_parameters(&specification.parameters, &accepted_step.step_id, false, false)?;
         return modal_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
+    }
+    if matches!(&accepted_step.problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
+        return accepted_hysteresis_worker::execute(
+            store,
+            accepted,
+            start,
+            accepted_step,
+            study_step,
+            case_id,
+            interrupt_requested,
+        );
     }
     let is_fem_relax = matches!(
         &accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem)

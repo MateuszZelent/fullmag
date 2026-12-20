@@ -33,7 +33,10 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
   const root = createRoot(host);
   try {
     await act(async () => root.render(<MicroLabRunnerPanel accountId={21} catalog={catalog} runners={runners} />));
-    const form = host.querySelector("form")!;
+    expect(host.querySelector("form")).toBeNull();
+    const open = host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!;
+    await act(async () => open.click());
+    const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
     const check = form.querySelector<HTMLButtonElement>(".fm-runner-form__actions button[type=button]")!;
     const reserve = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -75,6 +78,14 @@ it("requires an explicit zero to keep an idle runner until the end of its alloca
     expect(reserve.disabled).toBe(false);
     await act(async () => reserve.click());
     expect(runners.reserve).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ idle_seconds: 0 }));
+    const close = document.querySelector<HTMLButtonElement>('[role="dialog"] [aria-label="Close reservation"]')!;
+    await act(async () => close.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => open.click());
+    const secondForm = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
+    expect(secondForm.querySelector<HTMLInputElement>('[name="idle-seconds"]')?.value).toBe("0");
+    expect(secondForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(runners.reserve).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
     host.remove();

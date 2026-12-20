@@ -3814,6 +3814,925 @@ class AutoFieldSchedule:
         return payload
 
 
+SUPPORTED_HYSTERESIS_SUPERVISOR_MODES = (
+    "off",
+    "conservative",
+    "auto",
+    "pbc_realistic",
+    "custom",
+)
+SUPPORTED_SUPERVISOR_TOOL_POLICIES = ("off", "advise", "auto")
+SUPPORTED_SUPERVISOR_REALISM_POLICIES = (
+    "off",
+    "advise",
+    "preflight_auto",
+    "restart_auto",
+)
+SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS = (
+    "cone",
+    "cone_around_axis",
+    "uniform_3d",
+    "in_plane",
+    "uniform_in_plane",
+)
+SUPPORTED_NUCLEATION_SPOT_PARAMETERS = ("auto", "ku1", "ms")
+
+
+def _require_supervisor_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be bool, got {type(value).__name__}")
+    return value
+
+
+def _require_supervisor_int(
+    value: object,
+    name: str,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < min_value or (max_value is not None and value > max_value):
+        if max_value is not None:
+            raise ValueError(f"{name} must be in [{min_value}, {max_value}], got {value!r}")
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    return int(value)
+
+
+def _require_supervisor_u64(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a non-negative 64-bit int, got {type(value).__name__}")
+    if value < 0 or value >= (1 << 64):
+        raise ValueError(f"{name} must satisfy 0 <= {name} < 2**64, got {value!r}")
+    return int(value)
+
+
+def _require_supervisor_float(
+    value: object,
+    name: str,
+    *,
+    min_value: float | None = None,
+    exclusive_min: bool = False,
+    max_value: float | None = None,
+    exclusive_max: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite float, got bool")
+    numeric = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_value is not None:
+        if exclusive_min and numeric <= min_value:
+            raise ValueError(f"{name} must be > {min_value}, got {numeric!r}")
+        if not exclusive_min and numeric < min_value:
+            raise ValueError(f"{name} must be >= {min_value}, got {numeric!r}")
+    if max_value is not None:
+        if exclusive_max and numeric >= max_value:
+            raise ValueError(f"{name} must be < {max_value}, got {numeric!r}")
+        if not exclusive_max and numeric > max_value:
+            raise ValueError(f"{name} must be <= {max_value}, got {numeric!r}")
+    return numeric
+
+
+def _require_supervisor_choice(
+    value: object,
+    allowed: tuple[str, ...],
+    name: str,
+) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, got {type(value).__name__}")
+    normalized = require_non_empty(value, name).strip().lower()
+    if normalized not in allowed:
+        raise ValueError(f"{name} must be one of {allowed!r}, got {value!r}")
+    return normalized
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveFieldStep:
+    """Online adaptive field-step and ring-buffer rollback controls for hysteresis sweeps."""
+
+    enable_shrink: bool = True
+    enable_grow: bool = True
+    min_step_mT: float | None = None
+    max_step_mT: float | None = None
+    max_dm: float = 0.06
+    max_angle_deg: float = 15.0
+    max_structural_energy_jump_rel: float = 0.10
+    flat_dm: float = 0.004
+    flat_chi_per_mT: float = 0.001
+    flat_streak: int = 3
+    grow_factor: float = 1.6
+    shrink_factor: float = 0.5
+    rollback_depth: int = 2
+    preserve_exact_fields_mT: Sequence[float] = (0.0,)
+
+    def __post_init__(self) -> None:
+        _require_supervisor_bool(self.enable_shrink, "AdaptiveFieldStep.enable_shrink")
+        _require_supervisor_bool(self.enable_grow, "AdaptiveFieldStep.enable_grow")
+        min_step = (
+            _require_supervisor_float(
+                self.min_step_mT, "AdaptiveFieldStep.min_step_mT", min_value=0.0, exclusive_min=True
+            )
+            if self.min_step_mT is not None
+            else None
+        )
+        max_step = (
+            _require_supervisor_float(
+                self.max_step_mT, "AdaptiveFieldStep.max_step_mT", min_value=0.0, exclusive_min=True
+            )
+            if self.max_step_mT is not None
+            else None
+        )
+        if min_step is not None and max_step is not None and min_step > max_step:
+            raise ValueError(
+                f"AdaptiveFieldStep.min_step_mT ({min_step}) must be <= max_step_mT ({max_step})"
+            )
+        object.__setattr__(self, "min_step_mT", min_step)
+        object.__setattr__(self, "max_step_mT", max_step)
+        object.__setattr__(
+            self,
+            "max_dm",
+            _require_supervisor_float(
+                self.max_dm, "AdaptiveFieldStep.max_dm", min_value=0.0, exclusive_min=True, max_value=2.0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_angle_deg",
+            _require_supervisor_float(
+                self.max_angle_deg,
+                "AdaptiveFieldStep.max_angle_deg",
+                min_value=0.0,
+                exclusive_min=True,
+                max_value=180.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_structural_energy_jump_rel",
+            _require_supervisor_float(
+                self.max_structural_energy_jump_rel,
+                "AdaptiveFieldStep.max_structural_energy_jump_rel",
+                min_value=0.0,
+                exclusive_min=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "flat_dm",
+            _require_supervisor_float(
+                self.flat_dm, "AdaptiveFieldStep.flat_dm", min_value=0.0, exclusive_min=True, max_value=2.0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "flat_chi_per_mT",
+            _require_supervisor_float(
+                self.flat_chi_per_mT,
+                "AdaptiveFieldStep.flat_chi_per_mT",
+                min_value=0.0,
+                exclusive_min=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "flat_streak",
+            _require_supervisor_int(self.flat_streak, "AdaptiveFieldStep.flat_streak", min_value=1),
+        )
+        object.__setattr__(
+            self,
+            "grow_factor",
+            _require_supervisor_float(
+                self.grow_factor, "AdaptiveFieldStep.grow_factor", min_value=1.0, exclusive_min=True
+            ),
+        )
+        object.__setattr__(
+            self,
+            "shrink_factor",
+            _require_supervisor_float(
+                self.shrink_factor,
+                "AdaptiveFieldStep.shrink_factor",
+                min_value=0.0,
+                exclusive_min=True,
+                max_value=1.0,
+                exclusive_max=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "rollback_depth",
+            _require_supervisor_int(
+                self.rollback_depth, "AdaptiveFieldStep.rollback_depth", min_value=1, max_value=4
+            ),
+        )
+        if isinstance(self.preserve_exact_fields_mT, (str, bytes)) or not isinstance(
+            self.preserve_exact_fields_mT, Sequence
+        ):
+            raise TypeError("AdaptiveFieldStep.preserve_exact_fields_mT must be a sequence of floats")
+        preserved = tuple(
+            _require_supervisor_float(v, "AdaptiveFieldStep.preserve_exact_fields_mT")
+            for v in self.preserve_exact_fields_mT
+        )
+        object.__setattr__(self, "preserve_exact_fields_mT", preserved)
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "enable_shrink": bool(self.enable_shrink),
+            "enable_grow": bool(self.enable_grow),
+            "max_dm": float(self.max_dm),
+            "max_angle_deg": float(self.max_angle_deg),
+            "max_structural_energy_jump_rel": float(self.max_structural_energy_jump_rel),
+            "flat_dm": float(self.flat_dm),
+            "flat_chi_per_mT": float(self.flat_chi_per_mT),
+            "flat_streak": int(self.flat_streak),
+            "grow_factor": float(self.grow_factor),
+            "shrink_factor": float(self.shrink_factor),
+            "rollback_depth": int(self.rollback_depth),
+            "preserve_exact_fields_mT": list(self.preserve_exact_fields_mT),
+        }
+        if self.min_step_mT is not None:
+            payload["min_step_mT"] = float(self.min_step_mT)
+        if self.max_step_mT is not None:
+            payload["max_step_mT"] = float(self.max_step_mT)
+        return payload
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> AdaptiveFieldStep:
+        if not isinstance(payload, Mapping):
+            raise TypeError("AdaptiveFieldStep.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in (
+            "enable_shrink",
+            "enable_grow",
+            "min_step_mT",
+            "max_step_mT",
+            "max_dm",
+            "max_angle_deg",
+            "max_structural_energy_jump_rel",
+            "flat_dm",
+            "flat_chi_per_mT",
+            "flat_streak",
+            "grow_factor",
+            "shrink_factor",
+            "rollback_depth",
+            "preserve_exact_fields_mT",
+        ):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class SaddleProbe:
+    """Deterministic variational T=0 saddle-point perturbation probe policy."""
+
+    policy: str = "auto"
+    angle_rad: float = 0.02
+    include_low_k_modes: bool = True
+    min_energy_drop_rel: float = 1e-6
+    min_energy_drop_abs_j: float = 1e-22
+    probe_every_n_locked: int = 2
+    seed: int = 1337
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "policy",
+            _require_supervisor_choice(
+                self.policy, SUPPORTED_SUPERVISOR_TOOL_POLICIES, "SaddleProbe.policy"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "angle_rad",
+            _require_supervisor_float(
+                self.angle_rad,
+                "SaddleProbe.angle_rad",
+                min_value=0.0,
+                exclusive_min=True,
+                max_value=math.pi,
+            ),
+        )
+        _require_supervisor_bool(self.include_low_k_modes, "SaddleProbe.include_low_k_modes")
+        object.__setattr__(
+            self,
+            "min_energy_drop_rel",
+            _require_supervisor_float(
+                self.min_energy_drop_rel, "SaddleProbe.min_energy_drop_rel", min_value=0.0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "min_energy_drop_abs_j",
+            _require_supervisor_float(
+                self.min_energy_drop_abs_j, "SaddleProbe.min_energy_drop_abs_j", min_value=0.0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "probe_every_n_locked",
+            _require_supervisor_int(
+                self.probe_every_n_locked, "SaddleProbe.probe_every_n_locked", min_value=1
+            ),
+        )
+        object.__setattr__(self, "seed", _require_supervisor_u64(self.seed, "SaddleProbe.seed"))
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "policy": self.policy,
+            "angle_rad": float(self.angle_rad),
+            "include_low_k_modes": bool(self.include_low_k_modes),
+            "min_energy_drop_rel": float(self.min_energy_drop_rel),
+            "min_energy_drop_abs_j": float(self.min_energy_drop_abs_j),
+            "probe_every_n_locked": int(self.probe_every_n_locked),
+            "seed": int(self.seed),
+        }
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> SaddleProbe:
+        if not isinstance(payload, Mapping):
+            raise TypeError("SaddleProbe.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in (
+            "policy",
+            "angle_rad",
+            "include_low_k_modes",
+            "min_energy_drop_rel",
+            "min_energy_drop_abs_j",
+            "probe_every_n_locked",
+            "seed",
+        ):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class ThermalKickPolicy:
+    """In-loop finite-temperature kick + T=0 variational quench escape policy."""
+
+    policy: str = "auto"
+    temperature_K: float = 150.0
+    duration_s: float = 50e-12
+    timestep_s: float = 1e-13
+    quench_to_zero_K: bool = True
+    seed: int = 271828
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "policy",
+            _require_supervisor_choice(
+                self.policy, SUPPORTED_SUPERVISOR_TOOL_POLICIES, "ThermalKickPolicy.policy"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "temperature_K",
+            _require_supervisor_float(
+                self.temperature_K,
+                "ThermalKickPolicy.temperature_K",
+                min_value=0.0,
+                exclusive_min=True,
+            ),
+        )
+        duration = _require_supervisor_float(
+            self.duration_s, "ThermalKickPolicy.duration_s", min_value=0.0, exclusive_min=True
+        )
+        dt = _require_supervisor_float(
+            self.timestep_s, "ThermalKickPolicy.timestep_s", min_value=0.0, exclusive_min=True
+        )
+        if dt > duration:
+            raise ValueError(
+                f"ThermalKickPolicy.timestep_s ({dt}) must be <= duration_s ({duration})"
+            )
+        object.__setattr__(self, "duration_s", duration)
+        object.__setattr__(self, "timestep_s", dt)
+        _require_supervisor_bool(self.quench_to_zero_K, "ThermalKickPolicy.quench_to_zero_K")
+        object.__setattr__(
+            self, "seed", _require_supervisor_u64(self.seed, "ThermalKickPolicy.seed")
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "policy": self.policy,
+            "temperature_K": float(self.temperature_K),
+            "duration_s": float(self.duration_s),
+            "timestep_s": float(self.timestep_s),
+            "quench_to_zero_K": bool(self.quench_to_zero_K),
+            "seed": int(self.seed),
+        }
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> ThermalKickPolicy:
+        if not isinstance(payload, Mapping):
+            raise TypeError("ThermalKickPolicy.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in (
+            "policy",
+            "temperature_K",
+            "duration_s",
+            "timestep_s",
+            "quench_to_zero_K",
+            "seed",
+        ):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class IsothermalPolicy:
+    """Explicit finite-temperature isothermal hysteresis dwell-and-average policy."""
+
+    temperature_K: float
+    dwell_time_s: float = 500e-12
+    average_window_s: float = 100e-12
+    timestep_s: float = 1e-13
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "temperature_K",
+            _require_supervisor_float(
+                self.temperature_K,
+                "IsothermalPolicy.temperature_K",
+                min_value=0.0,
+                exclusive_min=True,
+            ),
+        )
+        dwell = _require_supervisor_float(
+            self.dwell_time_s, "IsothermalPolicy.dwell_time_s", min_value=0.0, exclusive_min=True
+        )
+        avg = _require_supervisor_float(
+            self.average_window_s,
+            "IsothermalPolicy.average_window_s",
+            min_value=0.0,
+            exclusive_min=True,
+        )
+        dt = _require_supervisor_float(
+            self.timestep_s, "IsothermalPolicy.timestep_s", min_value=0.0, exclusive_min=True
+        )
+        if avg > dwell:
+            raise ValueError(
+                f"IsothermalPolicy.average_window_s ({avg}) must be <= dwell_time_s ({dwell})"
+            )
+        if dt > avg:
+            raise ValueError(
+                f"IsothermalPolicy.timestep_s ({dt}) must be <= average_window_s ({avg})"
+            )
+        object.__setattr__(self, "dwell_time_s", dwell)
+        object.__setattr__(self, "average_window_s", avg)
+        object.__setattr__(self, "timestep_s", dt)
+        object.__setattr__(
+            self, "seed", _require_supervisor_u64(self.seed, "IsothermalPolicy.seed")
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "temperature_K": float(self.temperature_K),
+            "dwell_time_s": float(self.dwell_time_s),
+            "average_window_s": float(self.average_window_s),
+            "timestep_s": float(self.timestep_s),
+            "seed": int(self.seed),
+        }
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> IsothermalPolicy:
+        if not isinstance(payload, Mapping):
+            raise TypeError("IsothermalPolicy.from_ir expects a mapping")
+        if "temperature_K" not in payload or payload["temperature_K"] is None:
+            raise ValueError("IsothermalPolicy.from_ir requires 'temperature_K'")
+        kwargs: dict[str, object] = {"temperature_K": payload["temperature_K"]}
+        for key in ("dwell_time_s", "average_window_s", "timestep_s", "seed"):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class GrainsPreset:
+    """Model-level polycrystalline Voronoi grain disorder preset."""
+
+    grain_size_m: float = 25e-9
+    seed: int = 1337
+    ms_std_rel: float = 0.03
+    ku1_std_rel: float = 0.05
+    axis_distribution: str = "cone"
+    cone_angle_rad: float = 0.05
+    gb_exchange_scale: float = 1.0
+    object_ids: Sequence[str] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "grain_size_m",
+            _require_supervisor_float(
+                self.grain_size_m, "GrainsPreset.grain_size_m", min_value=0.0, exclusive_min=True
+            ),
+        )
+        object.__setattr__(self, "seed", _require_supervisor_u64(self.seed, "GrainsPreset.seed"))
+        object.__setattr__(
+            self,
+            "ms_std_rel",
+            _require_supervisor_float(
+                self.ms_std_rel, "GrainsPreset.ms_std_rel", min_value=0.0, max_value=0.5
+            ),
+        )
+        object.__setattr__(
+            self,
+            "ku1_std_rel",
+            _require_supervisor_float(
+                self.ku1_std_rel, "GrainsPreset.ku1_std_rel", min_value=0.0, max_value=0.5
+            ),
+        )
+        object.__setattr__(
+            self,
+            "axis_distribution",
+            _require_supervisor_choice(
+                self.axis_distribution,
+                SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS,
+                "GrainsPreset.axis_distribution",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "cone_angle_rad",
+            _require_supervisor_float(
+                self.cone_angle_rad,
+                "GrainsPreset.cone_angle_rad",
+                min_value=0.0,
+                max_value=math.pi / 2.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "gb_exchange_scale",
+            _require_supervisor_float(
+                self.gb_exchange_scale,
+                "GrainsPreset.gb_exchange_scale",
+                min_value=0.0,
+                max_value=1.0,
+            ),
+        )
+        if self.object_ids is not None:
+            if isinstance(self.object_ids, (str, bytes)) or not isinstance(
+                self.object_ids, Sequence
+            ):
+                raise TypeError("GrainsPreset.object_ids must be a sequence of non-empty strings or None")
+            ids = tuple(require_non_empty(str(oid), "GrainsPreset.object_ids[]") for oid in self.object_ids)
+            if not ids:
+                raise ValueError("GrainsPreset.object_ids must not be empty when provided")
+            object.__setattr__(self, "object_ids", ids)
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "grain_size_m": float(self.grain_size_m),
+            "seed": int(self.seed),
+            "ms_std_rel": float(self.ms_std_rel),
+            "ku1_std_rel": float(self.ku1_std_rel),
+            "axis_distribution": self.axis_distribution,
+            "cone_angle_rad": float(self.cone_angle_rad),
+            "gb_exchange_scale": float(self.gb_exchange_scale),
+        }
+        if self.object_ids is not None:
+            payload["object_ids"] = list(self.object_ids)
+        return payload
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> GrainsPreset:
+        if not isinstance(payload, Mapping):
+            raise TypeError("GrainsPreset.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in (
+            "grain_size_m",
+            "seed",
+            "ms_std_rel",
+            "ku1_std_rel",
+            "axis_distribution",
+            "cone_angle_rad",
+            "gb_exchange_scale",
+            "object_ids",
+        ):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class NucleationSpot:
+    """Model-level radial nucleation defect preset for hysteresis realism."""
+
+    position_frac: tuple[float, float, float] = (0.25, 0.25, 0.5)
+    radius_m: float = 20e-9
+    parameter: str = "auto"
+    scale: float = 0.85
+    object_id: str | None = None
+
+    def __post_init__(self) -> None:
+        vec = _normalize_finite_vec3(self.position_frac, "NucleationSpot.position_frac")
+        if any(c < 0.0 or c > 1.0 for c in vec):
+            raise ValueError(
+                f"NucleationSpot.position_frac components must be in [0.0, 1.0], got {vec!r}"
+            )
+        object.__setattr__(self, "position_frac", vec)
+        object.__setattr__(
+            self,
+            "radius_m",
+            _require_supervisor_float(
+                self.radius_m, "NucleationSpot.radius_m", min_value=0.0, exclusive_min=True
+            ),
+        )
+        object.__setattr__(
+            self,
+            "parameter",
+            _require_supervisor_choice(
+                self.parameter, SUPPORTED_NUCLEATION_SPOT_PARAMETERS, "NucleationSpot.parameter"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "scale",
+            _require_supervisor_float(
+                self.scale, "NucleationSpot.scale", min_value=0.0, exclusive_min=True, max_value=1.0
+            ),
+        )
+        if self.object_id is not None:
+            object.__setattr__(
+                self, "object_id", require_non_empty(str(self.object_id), "NucleationSpot.object_id")
+            )
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "position_frac": list(self.position_frac),
+            "radius_m": float(self.radius_m),
+            "parameter": self.parameter,
+            "scale": float(self.scale),
+        }
+        if self.object_id is not None:
+            payload["object_id"] = self.object_id
+        return payload
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> NucleationSpot:
+        if not isinstance(payload, Mapping):
+            raise TypeError("NucleationSpot.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in ("position_frac", "radius_m", "parameter", "scale", "object_id"):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorBudget:
+    """Hard per-branch intervention budgets guaranteeing deterministic supervisor termination."""
+
+    max_rollbacks_per_branch: int = 40
+    max_probes_per_branch: int = 16
+    max_points_per_branch: int = 500
+    max_restarts: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "max_rollbacks_per_branch",
+            _require_supervisor_int(
+                self.max_rollbacks_per_branch,
+                "SupervisorBudget.max_rollbacks_per_branch",
+                min_value=0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_probes_per_branch",
+            _require_supervisor_int(
+                self.max_probes_per_branch, "SupervisorBudget.max_probes_per_branch", min_value=0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_points_per_branch",
+            _require_supervisor_int(
+                self.max_points_per_branch, "SupervisorBudget.max_points_per_branch", min_value=1
+            ),
+        )
+        object.__setattr__(
+            self,
+            "max_restarts",
+            _require_supervisor_int(self.max_restarts, "SupervisorBudget.max_restarts", min_value=0),
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "max_rollbacks_per_branch": int(self.max_rollbacks_per_branch),
+            "max_probes_per_branch": int(self.max_probes_per_branch),
+            "max_points_per_branch": int(self.max_points_per_branch),
+            "max_restarts": int(self.max_restarts),
+        }
+
+    @classmethod
+    def from_ir(cls, payload: Mapping[str, object]) -> SupervisorBudget:
+        if not isinstance(payload, Mapping):
+            raise TypeError("SupervisorBudget.from_ir expects a mapping")
+        kwargs: dict[str, object] = {}
+        for key in (
+            "max_rollbacks_per_branch",
+            "max_probes_per_branch",
+            "max_points_per_branch",
+            "max_restarts",
+        ):
+            if key in payload and payload[key] is not None:
+                kwargs[key] = payload[key]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class HysteresisSupervisor:
+    """Online verification, rollback, adaptive stepping, and saddle-escape supervisor for hysteresis sweeps."""
+
+    mode: str = "auto"
+    adaptive_step: AdaptiveFieldStep | None = None
+    solver_escalation: str | None = None
+    perturbation_probe: SaddleProbe | None = None
+    thermal_kick: ThermalKickPolicy | None = None
+    isothermal: IsothermalPolicy | None = None
+    grains_policy: str | None = None
+    grains_preset: GrainsPreset | None = None
+    nucleation_spot_policy: str | None = None
+    nucleation_spot: NucleationSpot | None = None
+    budget: SupervisorBudget | None = None
+
+    @classmethod
+    def off(cls) -> HysteresisSupervisor:
+        """Disable the hysteresis supervisor completely (zero overhead)."""
+        return cls(mode="off")
+
+    @classmethod
+    def conservative(cls) -> HysteresisSupervisor:
+        """Shrink step and escalate solver automatically; advise on saddle probes and realism."""
+        return cls(mode="conservative")
+
+    @classmethod
+    def auto(cls) -> HysteresisSupervisor:
+        """Full online adaptive step (shrink+grow), solver escalation, and variational saddle escape."""
+        return cls(mode="auto")
+
+    @classmethod
+    def pbc_realistic(
+        cls,
+        *,
+        grains_preset: GrainsPreset | None = None,
+    ) -> HysteresisSupervisor:
+        """Auto supervisor plus preflight polycrystalline Voronoi grains under ideal PBC."""
+        return cls(mode="pbc_realistic", grains_preset=grains_preset)
+
+    def __post_init__(self) -> None:
+        mode = _require_supervisor_choice(
+            self.mode, SUPPORTED_HYSTERESIS_SUPERVISOR_MODES, "HysteresisSupervisor.mode"
+        )
+        object.__setattr__(self, "mode", mode)
+
+        if self.adaptive_step is not None and not isinstance(self.adaptive_step, AdaptiveFieldStep):
+            raise TypeError("HysteresisSupervisor.adaptive_step must be AdaptiveFieldStep or None")
+        if self.perturbation_probe is not None and not isinstance(
+            self.perturbation_probe, SaddleProbe
+        ):
+            raise TypeError("HysteresisSupervisor.perturbation_probe must be SaddleProbe or None")
+        if self.thermal_kick is not None and not isinstance(self.thermal_kick, ThermalKickPolicy):
+            raise TypeError("HysteresisSupervisor.thermal_kick must be ThermalKickPolicy or None")
+        if self.isothermal is not None and not isinstance(self.isothermal, IsothermalPolicy):
+            raise TypeError("HysteresisSupervisor.isothermal must be IsothermalPolicy or None")
+        if self.grains_preset is not None and not isinstance(self.grains_preset, GrainsPreset):
+            raise TypeError("HysteresisSupervisor.grains_preset must be GrainsPreset or None")
+        if self.nucleation_spot is not None and not isinstance(
+            self.nucleation_spot, NucleationSpot
+        ):
+            raise TypeError("HysteresisSupervisor.nucleation_spot must be NucleationSpot or None")
+        if self.budget is not None and not isinstance(self.budget, SupervisorBudget):
+            raise TypeError("HysteresisSupervisor.budget must be SupervisorBudget or None")
+
+        if self.solver_escalation is not None:
+            object.__setattr__(
+                self,
+                "solver_escalation",
+                _require_supervisor_choice(
+                    self.solver_escalation,
+                    SUPPORTED_SUPERVISOR_TOOL_POLICIES,
+                    "HysteresisSupervisor.solver_escalation",
+                ),
+            )
+        if self.grains_policy is not None:
+            object.__setattr__(
+                self,
+                "grains_policy",
+                _require_supervisor_choice(
+                    self.grains_policy,
+                    SUPPORTED_SUPERVISOR_REALISM_POLICIES,
+                    "HysteresisSupervisor.grains_policy",
+                ),
+            )
+        if self.nucleation_spot_policy is not None:
+            object.__setattr__(
+                self,
+                "nucleation_spot_policy",
+                _require_supervisor_choice(
+                    self.nucleation_spot_policy,
+                    SUPPORTED_SUPERVISOR_REALISM_POLICIES,
+                    "HysteresisSupervisor.nucleation_spot_policy",
+                ),
+            )
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "mode": self.mode,
+        }
+        if self.adaptive_step is not None:
+            payload["adaptive_step"] = self.adaptive_step.to_ir()
+        if self.solver_escalation is not None:
+            payload["solver_escalation"] = self.solver_escalation
+        if self.perturbation_probe is not None:
+            payload["perturbation_probe"] = self.perturbation_probe.to_ir()
+        if self.thermal_kick is not None:
+            payload["thermal_kick"] = self.thermal_kick.to_ir()
+        if self.isothermal is not None:
+            payload["isothermal"] = self.isothermal.to_ir()
+        if self.grains_policy is not None:
+            payload["grains_policy"] = self.grains_policy
+        if self.grains_preset is not None:
+            payload["grains_preset"] = self.grains_preset.to_ir()
+        if self.nucleation_spot_policy is not None:
+            payload["nucleation_spot_policy"] = self.nucleation_spot_policy
+        if self.nucleation_spot is not None:
+            payload["nucleation_spot"] = self.nucleation_spot.to_ir()
+        if self.budget is not None:
+            payload["budget"] = self.budget.to_ir()
+        return payload
+
+    @classmethod
+    def from_ir(cls, payload: str | Mapping[str, object]) -> HysteresisSupervisor:
+        if isinstance(payload, str):
+            return coerce_hysteresis_supervisor(payload)  # type: ignore[return-value]
+        if not isinstance(payload, Mapping):
+            raise TypeError("HysteresisSupervisor.from_ir expects a string preset or mapping")
+        mode = str(payload.get("mode", "auto"))
+        kwargs: dict[str, object] = {"mode": mode}
+        if isinstance(payload.get("adaptive_step"), Mapping):
+            kwargs["adaptive_step"] = AdaptiveFieldStep.from_ir(payload["adaptive_step"])  # type: ignore[arg-type]
+        if payload.get("solver_escalation") is not None:
+            kwargs["solver_escalation"] = str(payload["solver_escalation"])
+        if isinstance(payload.get("perturbation_probe"), Mapping):
+            kwargs["perturbation_probe"] = SaddleProbe.from_ir(payload["perturbation_probe"])  # type: ignore[arg-type]
+        if isinstance(payload.get("thermal_kick"), Mapping):
+            kwargs["thermal_kick"] = ThermalKickPolicy.from_ir(payload["thermal_kick"])  # type: ignore[arg-type]
+        if isinstance(payload.get("isothermal"), Mapping):
+            kwargs["isothermal"] = IsothermalPolicy.from_ir(payload["isothermal"])  # type: ignore[arg-type]
+        if payload.get("grains_policy") is not None:
+            kwargs["grains_policy"] = str(payload["grains_policy"])
+        if isinstance(payload.get("grains_preset"), Mapping):
+            kwargs["grains_preset"] = GrainsPreset.from_ir(payload["grains_preset"])  # type: ignore[arg-type]
+        if payload.get("nucleation_spot_policy") is not None:
+            kwargs["nucleation_spot_policy"] = str(payload["nucleation_spot_policy"])
+        if isinstance(payload.get("nucleation_spot"), Mapping):
+            kwargs["nucleation_spot"] = NucleationSpot.from_ir(payload["nucleation_spot"])  # type: ignore[arg-type]
+        if isinstance(payload.get("budget"), Mapping):
+            kwargs["budget"] = SupervisorBudget.from_ir(payload["budget"])  # type: ignore[arg-type]
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+
+def coerce_hysteresis_supervisor(
+    value: str | HysteresisSupervisor | None,
+) -> HysteresisSupervisor | None:
+    """Coerce a preset name or HysteresisSupervisor instance into a canonical instance."""
+    if value is None:
+        return None
+    if isinstance(value, HysteresisSupervisor):
+        return value
+    if isinstance(value, str):
+        normalized = require_non_empty(value, "supervisor").strip().lower()
+        if normalized == "off":
+            return HysteresisSupervisor.off()
+        if normalized == "conservative":
+            return HysteresisSupervisor.conservative()
+        if normalized == "auto":
+            return HysteresisSupervisor.auto()
+        if normalized == "pbc_realistic":
+            return HysteresisSupervisor.pbc_realistic()
+        if normalized == "custom":
+            raise ValueError(
+                "supervisor='custom' requires an explicit fm.HysteresisSupervisor(mode='custom', ...) instance"
+            )
+        raise ValueError(
+            "supervisor must be 'off', 'conservative', 'auto', 'pbc_realistic', "
+            f"a HysteresisSupervisor instance, or None; got {value!r}"
+        )
+    raise TypeError(
+        f"supervisor must be a preset str, HysteresisSupervisor, or None; got {type(value).__name__}"
+    )
+
+
 def _normalize_dense_windows(windows: Sequence[FieldWindow]) -> tuple[FieldWindow, ...]:
     normalized = tuple(windows)
     by_start = sorted(
@@ -4227,6 +5146,7 @@ class Hysteresis:
     circuit_id: str | None = None
     # Constant mu0*H_bias in mT added to every point: H_i = H_bias + h_i u_H.
     bias_field_mT: tuple[float, float, float] | None = None
+    supervisor: str | HysteresisSupervisor | None = None
     dynamics: MagneticDynamics | None = None
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
 
@@ -4395,6 +5315,7 @@ class Hysteresis:
                 "bias_field_mT",
                 _normalize_finite_vec3(self.bias_field_mT, "bias_field_mT"),
             )
+        object.__setattr__(self, "supervisor", coerce_hysteresis_supervisor(self.supervisor))
         if self.dynamics is not None:
             if isinstance(self.dynamics, LLBDynamics):
                 raise ValueError("Hysteresis does not support LLB dynamics; use LLG dynamics")
@@ -4456,6 +5377,8 @@ class Hysteresis:
             payload["circuit_id"] = self.circuit_id
         if self.bias_field_mT is not None:
             payload["bias_field_mT"] = list(self.bias_field_mT)
+        if self.supervisor is not None:
+            payload["supervisor"] = self.supervisor.to_ir()
         if self.dynamics is not None:
             payload["dynamics"] = self.dynamics.to_ir()
         if self._table_autosave is not None:

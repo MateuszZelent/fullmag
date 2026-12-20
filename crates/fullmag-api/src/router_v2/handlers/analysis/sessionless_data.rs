@@ -23,7 +23,7 @@ use crate::router_v2::handlers::fs::active_session_dir_for_state;
 use crate::router_v2::handlers::analysis::hysteresis::{
     read_hysteresis_branches_in_dir, read_hysteresis_metrics_in_dir,
     read_hysteresis_minor_loops_in_dir, read_hysteresis_point_by_id_in_dir,
-    read_hysteresis_points_in_dir, stage_index_from_id,
+    read_hysteresis_points_in_dir, read_hysteresis_supervisor_log_in_dir, stage_index_from_id,
 };
 use crate::router_v2::handlers::analysis::results::{
     get_analysis_result_dataset_catalog, get_analysis_result_dataset_manifest_with_scope,
@@ -38,7 +38,7 @@ use crate::schemas::analysis_sessionless::{
 };
 use crate::schemas::hysteresis::{
     HysteresisBranchesResource, HysteresisMetricsResource, HysteresisMinorLoopsResource,
-    HysteresisPointSchema, HysteresisPointsResource,
+    HysteresisPointSchema, HysteresisPointsResource, HysteresisSupervisorLogResource,
 };
 use crate::schemas::tables::{
     TableColumnMeta, TableDecimationMeta, TableListResource, TableResource, TableRowsResource,
@@ -317,6 +317,16 @@ async fn find_live_session_by_run_id<T, F>(
 where
     F: Fn(&crate::types::SessionStateResponse) -> Option<T>,
 {
+    if let Some((_, ctx)) = state.current_live_session_entry() {
+        let guard = ctx.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            if live_snapshot_matches_run_id(snapshot, run_id, true) {
+                if let Some(value) = extractor(snapshot) {
+                    return Some(value);
+                }
+            }
+        }
+    }
     {
         let guard = state.current_live_state.read().await;
         if let Some(snapshot) = guard.as_ref() {
@@ -341,6 +351,27 @@ where
         }
     }
     None
+}
+
+async fn active_live_snapshot_run_and_artifact_dir(
+    state: &Arc<AppState>,
+) -> Option<(String, PathBuf)> {
+    if let Some((_, ctx)) = state.current_live_session_entry() {
+        let guard = ctx.current_live_state.read().await;
+        if let Some(found) = guard.as_ref().and_then(|snapshot| {
+            let active_id = live_snapshot_run_id(snapshot).to_string();
+            let dir = crate::session::current_artifact_dir(snapshot)?;
+            Some((active_id, dir))
+        }) {
+            return Some(found);
+        }
+    }
+    let guard = state.current_live_state.read().await;
+    guard.as_ref().and_then(|snapshot| {
+        let active_id = live_snapshot_run_id(snapshot).to_string();
+        let dir = crate::session::current_artifact_dir(snapshot)?;
+        Some((active_id, dir))
+    })
 }
 
 pub(crate) async fn find_live_session_artifact_dir(
@@ -376,14 +407,7 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
         return Ok(canonical);
     }
 
-    let active_snapshot = {
-        let guard = state.current_live_state.read().await;
-        guard.as_ref().and_then(|snapshot| {
-            let active_id = live_snapshot_run_id(snapshot).to_string();
-            let dir = crate::session::current_artifact_dir(snapshot)?;
-            Some((active_id, dir))
-        })
-    };
+    let active_snapshot = active_live_snapshot_run_and_artifact_dir(state).await;
 
     if let Some(project) = project_id.map(str::trim).filter(|id| !id.is_empty()) {
         let requested = if matches!(run_id, "run:current" | "current") {
@@ -635,6 +659,29 @@ pub async fn get_sessionless_run_field_mesh(
 // Sessionless Run-Scoped Hysteresis Endpoints
 // ============================================================================
 
+async fn resolve_sessionless_hysteresis_scope(
+    state: &Arc<AppState>,
+    run_id: &str,
+    stage_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(PathBuf, String), ApiError> {
+    let has_explicit_scope = folder_path.map(str::trim).is_some_and(|p| !p.is_empty())
+        || project_id.map(str::trim).is_some_and(|id| !id.is_empty());
+
+    if !has_explicit_scope {
+        if let Some((dir, resolved_stage_id)) =
+            super::hysteresis::resolve_live_hysteresis_scope_for_run(state, run_id, stage_id).await
+        {
+            return Ok((dir, resolved_stage_id));
+        }
+    }
+
+    let artifact_dir =
+        resolve_run_or_folder_artifact_dir(state, run_id, folder_path, project_id).await?;
+    Ok((artifact_dir, stage_id.to_owned()))
+}
+
 #[utoipa::path(
     get,
     path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/points",
@@ -647,15 +694,16 @@ pub async fn get_sessionless_hysteresis_points(
     AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
     Query(query): Query<RunScopedFolderQuery>,
 ) -> Result<Json<HysteresisPointsResource>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
         &state,
         &run_id,
+        &stage_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
     .await?;
     let folder_for_links = query.folder_path.clone();
-    let stage_id_clone = stage_id.clone();
+    let stage_id_clone = resolved_stage_id.clone();
     let points = tokio::task::spawn_blocking(move || {
         read_hysteresis_points_in_dir(
             &artifact_dir,
@@ -668,8 +716,8 @@ pub async fn get_sessionless_hysteresis_points(
     .map_err(|error| ApiError::internal(format!("hysteresis points task failed: {error}")))??;
     Ok(Json(HysteresisPointsResource {
         revision: 1,
-        stage_index: stage_index_from_id(&stage_id),
-        stage_id,
+        stage_index: stage_index_from_id(&resolved_stage_id),
+        stage_id: resolved_stage_id,
         points,
     }))
 }
@@ -686,15 +734,16 @@ pub async fn get_sessionless_hysteresis_metrics(
     AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
     Query(query): Query<RunScopedFolderQuery>,
 ) -> Result<Json<HysteresisMetricsResource>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
         &state,
         &run_id,
+        &stage_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
     .await?;
     let folder_for_links = query.folder_path.clone();
-    let stage_id_clone = stage_id.clone();
+    let stage_id_clone = resolved_stage_id.clone();
     let metrics = tokio::task::spawn_blocking(move || {
         read_hysteresis_metrics_in_dir(
             &artifact_dir,
@@ -707,8 +756,8 @@ pub async fn get_sessionless_hysteresis_metrics(
     .map_err(|error| ApiError::internal(format!("hysteresis metrics task failed: {error}")))??;
     Ok(Json(HysteresisMetricsResource {
         revision: 1,
-        stage_index: stage_index_from_id(&stage_id),
-        stage_id,
+        stage_index: stage_index_from_id(&resolved_stage_id),
+        stage_id: resolved_stage_id,
         metrics,
     }))
 }
@@ -725,15 +774,16 @@ pub async fn get_sessionless_hysteresis_branches(
     AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
     Query(query): Query<RunScopedFolderQuery>,
 ) -> Result<Json<HysteresisBranchesResource>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
         &state,
         &run_id,
+        &stage_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
     .await?;
     let folder_for_links = query.folder_path.clone();
-    let stage_id_clone = stage_id.clone();
+    let stage_id_clone = resolved_stage_id.clone();
     let branches = tokio::task::spawn_blocking(move || {
         read_hysteresis_branches_in_dir(
             &artifact_dir,
@@ -746,8 +796,8 @@ pub async fn get_sessionless_hysteresis_branches(
     .map_err(|error| ApiError::internal(format!("hysteresis branches task failed: {error}")))??;
     Ok(Json(HysteresisBranchesResource {
         revision: 1,
-        stage_index: stage_index_from_id(&stage_id),
-        stage_id,
+        stage_index: stage_index_from_id(&resolved_stage_id),
+        stage_id: resolved_stage_id,
         branches,
     }))
 }
@@ -764,15 +814,16 @@ pub async fn get_sessionless_hysteresis_minor_loops(
     AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
     Query(query): Query<RunScopedFolderQuery>,
 ) -> Result<Json<HysteresisMinorLoopsResource>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
         &state,
         &run_id,
+        &stage_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
     .await?;
     let folder_for_links = query.folder_path.clone();
-    let stage_id_clone = stage_id.clone();
+    let stage_id_clone = resolved_stage_id.clone();
     let minor_loops = tokio::task::spawn_blocking(move || {
         read_hysteresis_minor_loops_in_dir(
             &artifact_dir,
@@ -785,9 +836,52 @@ pub async fn get_sessionless_hysteresis_minor_loops(
     .map_err(|error| ApiError::internal(format!("hysteresis minor-loops task failed: {error}")))??;
     Ok(Json(HysteresisMinorLoopsResource {
         revision: 1,
-        stage_index: stage_index_from_id(&stage_id),
-        stage_id,
+        stage_index: stage_index_from_id(&resolved_stage_id),
+        stage_id: resolved_stage_id,
         minor_loops,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log",
+    params(("run_id" = String, Path), ("stage_id" = String, Path), RunScopedFolderQuery),
+    responses((status = 200, description = "Sessionless hysteresis supervisor decision log and summary", body = HysteresisSupervisorLogResource)),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_hysteresis_supervisor_log(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, stage_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<HysteresisSupervisorLogResource>, ApiError> {
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
+        &state,
+        &run_id,
+        &stage_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let stage_id_clone = resolved_stage_id.clone();
+    let (summary, events, live) = tokio::task::spawn_blocking(move || {
+        read_hysteresis_supervisor_log_in_dir(&artifact_dir, &stage_id_clone)
+    })
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!("hysteresis supervisor-log task failed: {error}"))
+    })??;
+    let revision = events
+        .last()
+        .map(|ev| ev.seq.saturating_add(1))
+        .unwrap_or(1);
+    Ok(Json(HysteresisSupervisorLogResource {
+        schema_version: "fullmag.hysteresis_supervisor_log.v1".to_owned(),
+        revision,
+        stage_index: stage_index_from_id(&resolved_stage_id),
+        stage_id: resolved_stage_id,
+        live,
+        summary,
+        events,
     }))
 }
 
@@ -808,9 +902,10 @@ pub async fn get_sessionless_hysteresis_point_by_id(
     AxumPath((run_id, stage_id, point_id)): AxumPath<(String, String, usize)>,
     Query(query): Query<RunScopedFolderQuery>,
 ) -> Result<Json<HysteresisPointSchema>, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let (artifact_dir, resolved_stage_id) = resolve_sessionless_hysteresis_scope(
         &state,
         &run_id,
+        &stage_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
@@ -820,7 +915,7 @@ pub async fn get_sessionless_hysteresis_point_by_id(
         read_hysteresis_point_by_id_in_dir(
             &artifact_dir,
             &run_id,
-            &stage_id,
+            &resolved_stage_id,
             point_id,
             folder_for_links.as_deref(),
         )

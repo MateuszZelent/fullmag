@@ -40,3 +40,22 @@ function resolveRepositoryPath(repositoryRoot, candidate) {
 function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
 }
+
+// Camera persistence and Inspector edits use the same endpoint.
+export function isTargetVisualizationPatch(patch) {
+  return Array.isArray(patch?.overrides);
+}
+
+export function takeTargetVisualizationAck(fixture, patch) {
+  if (!isTargetVisualizationPatch(patch)) return null;
+  const ack = fixture.nextVisualizationAck;
+  fixture.nextVisualizationAck = null;
+  return ack;
+}
+
+export function isTargetVisualizationResponse(response) {
+  const request = response.request();
+  return request.method() === "PATCH" &&
+    response.url().endsWith("/visualization/state") &&
+    isTargetVisualizationPatch(request.postDataJSON());
+}

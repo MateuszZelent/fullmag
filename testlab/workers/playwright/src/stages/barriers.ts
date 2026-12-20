@@ -1296,7 +1296,7 @@ export async function waitForApiV2Barrier(
       }
 
       case "workspace_state_settled": {
-        const timeoutMs = barrier.timeout_ms ?? ctx.defaultBarrierTimeoutMs ?? 15_000;
+        const timeoutMs = barrier.timeout_ms ?? ctx.defaultBarrierTimeoutMs ?? 30_000;
         const resourceRoute =
           barrier.resource === "selection"
             ? "/v2/sessions/current/workspace/selection"

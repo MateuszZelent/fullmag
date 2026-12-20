@@ -399,6 +399,73 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       const expired = store.expireStaleProvisionLeases(new Date(Date.now() + 60_000).toISOString());
       assert.equal(expired.expired_jobs.length, 2);
       assert.equal(expired.spawned_reconcile_jobs.length, 0);
+
+      // Admin-only reset-history requires explicit confirmation and preserves users & scenarios
+      const badConfirm = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
+        body: JSON.stringify({ confirm: "NOPE" }),
+      });
+      assert.equal(badConfirm.status, 400);
+
+      const nonAdminReset = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+      });
+      assert.equal(nonAdminReset.status, 401);
+
+      const memberReset = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${memberCookie}` },
+        body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+      });
+      assert.equal(memberReset.status, 403);
+
+      const apiTokReset = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiTok}` },
+        body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+      });
+      assert.equal(apiTokReset.status, 403);
+
+      // Leased slot blocks reset-history with 409 Conflict
+      const busyReset = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
+        body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+      });
+      assert.equal(busyReset.status, 409);
+
+      // Release slot-2 back to warm_idle; reset-history now succeeds cleanly
+      store.upsertProvisionSlot({
+        node_id: "eos",
+        slot_id: "valid-slot-2",
+        compose_project: "fullmag-worktree-valid-slot-2-0123456789abcdef",
+        state: "warm_idle",
+        current_commit_sha: "b".repeat(40),
+        frontend_ready: false,
+        leased_attempt_id: null,
+        leased_recorder_session_id: null,
+        free_disk_bytes: 800 * 1024 ** 3,
+        block_reason: null,
+        updated_at: now,
+      });
+
+      const okReset = await fetch(`${base}/api/admin/maintenance/reset-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `fmv_session=${adminCookie}` },
+        body: JSON.stringify({ confirm: "RESET_EXECUTION_HISTORY" }),
+      });
+      assert.equal(okReset.status, 200);
+      const resetBody = (await okReset.json()) as { ok: boolean; report: { deleted_counts: Record<string, number> } };
+      assert.equal(resetBody.ok, true);
+      assert.ok((resetBody.report.deleted_counts.provision_jobs ?? 0) >= 2);
+      assert.ok(store.listUsers().length >= 1, "users must be preserved by resetExecutionHistory");
+      assert.ok(
+        store.listSecurityAuditLog({ limit: 20 }).some((r) => r.action === "admin.maintenance.reset_history"),
+        "reset-history must record an audit entry",
+      );
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -410,7 +477,18 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
   it("enqueues batch runs pinned to one resolved commit SHA and forces reuse_or_build after run #1", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-batch-runs-"));
     const store = new TestLabStore({ dbPath: ":memory:", artifactsDir: dir });
-    const server = createPortalServer({ store, provisionerToken: "prov-secret" });
+    const server = createPortalServer({
+      store,
+      provisionerToken: "prov-secret",
+      workerCredentials: [
+        {
+          token: "ui-worker-tok",
+          worker_id: "runner-ui-http-claim",
+          worker_type: "runner-ui",
+          allowed_environment_ids: ["env-fullmag-ui", "env-app-ui"],
+        },
+      ],
+    });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
@@ -536,6 +614,69 @@ describe("Built versions inventory, admin cleanup/evict, and batch runs API", ()
       });
       assert.equal(badEnvRes.status, 400);
       assert.equal(store.listRuns().length, runsBeforeFail);
+
+      // Provisioner remote-snapshot batches multiple commit diffs atomically
+      const snapRes = await fetch(`${base}/api/provisioner/remote-snapshot`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer prov-secret",
+        },
+        body: JSON.stringify({
+          diffs: [
+            {
+              base_sha: "1".repeat(40),
+              head_sha: nextMasterSha,
+              status: "ahead",
+              ahead_by: 1,
+              behind_by: 0,
+              changed_files: ["testlab/a.ts"],
+            },
+            {
+              base_sha: "2".repeat(40),
+              head_sha: nextMasterSha,
+              status: "ahead",
+              ahead_by: 2,
+              behind_by: 0,
+              changed_files: ["testlab/b.ts"],
+            },
+          ],
+        }),
+      });
+      assert.equal(snapRes.status, 200);
+      const snapBody = (await snapRes.json()) as { diffs_upserted: number };
+      assert.equal(snapBody.diffs_upserted, 2);
+      assert.deepEqual(store.getCommitDiff("1".repeat(40), nextMasterSha)?.changed_files, ["testlab/a.ts"]);
+      assert.deepEqual(store.getCommitDiff("2".repeat(40), nextMasterSha)?.changed_files, ["testlab/b.ts"]);
+
+      // Regression guard for isClientDisconnected(): normal HTTP POST /api/workers/claim MUST succeed (200)
+      const uiCaps = ["chromium", "playwright", "trace-zip", "solver-evidence-read", "fullmag-checkout-provision"];
+      store.registerWorker({
+        worker_id: "runner-ui-http-claim",
+        worker_type: "runner-ui",
+        node_id: "eos",
+        supported_modes: ["ui"],
+        capabilities: uiCaps,
+        environment_ids: ["env-fullmag-ui", "env-app-ui"],
+      });
+      const claimHttpRes = await fetch(`${base}/api/workers/claim`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ui-worker-tok",
+        },
+        body: JSON.stringify({
+          worker_id: "runner-ui-http-claim",
+          worker_type: "runner-ui",
+          node_id: "eos",
+          supported_modes: ["ui"],
+          capabilities: uiCaps,
+          environment_ids: ["env-fullmag-ui", "env-app-ui"],
+        }),
+      });
+      assert.equal(claimHttpRes.status, 200);
+      const claimHttpBody = (await claimHttpRes.json()) as { assignment: { attempt_id: string } };
+      assert.ok(claimHttpBody.assignment?.attempt_id);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

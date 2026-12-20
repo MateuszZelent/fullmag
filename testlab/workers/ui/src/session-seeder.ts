@@ -208,12 +208,33 @@ export interface SeedControlRoomSessionOptions {
   readonly authToken?: string | null;
 }
 
+function inferBackendFromPythonSeed(source: string): "fem" | "fdm" {
+  // Strip triple-quoted strings/docstrings and single-line `#` comments before scanning so
+  // commented-out or documented examples never override the active `study.engine(...)` call.
+  const withoutTripleQuoted = source.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, " ");
+  const withoutComments = withoutTripleQuoted
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n");
+  const engineRe = /(?:^|[^\w.])\w+\.engine\(\s*(?:backend\s*=\s*)?["'](fem|fdm|fdm_multilayer)["']/gi;
+  let lastMatch: string | null = null;
+  for (const m of withoutComments.matchAll(engineRe)) {
+    if (m[1]) lastMatch = m[1].toLowerCase();
+  }
+  return lastMatch === "fem" ? "fem" : "fdm";
+}
+
 function resolveSessionCreatePayload(
   attemptId: string,
   laneSpec?: SolverExecutionSpec | null,
   allocatedGpuUuid?: string | null,
+  inferredBackend?: "fem" | "fdm",
 ): Record<string, unknown> {
-  const backend = laneSpec?.discretization === "fem" ? "fem" : "fdm";
+  const backend = laneSpec?.discretization
+    ? laneSpec.discretization === "fem"
+      ? "fem"
+      : "fdm"
+    : (inferredBackend ?? "fdm");
   const device = laneSpec?.device === "gpu" ? "gpu" : "cpu";
   const precision = laneSpec?.precision === "single" ? "single" : "double";
   const payload: Record<string, unknown> = {
@@ -446,6 +467,7 @@ export async function seedControlRoomSession(
           options.attemptId,
           options.laneSpec,
           options.allocatedGpuUuid,
+          inferBackendFromPythonSeed(source),
         ),
       ),
     });

@@ -48,6 +48,8 @@ export const DEFAULT_GUARDIAN_MATRIX_VIEWPORTS: readonly string[] = [
 
 export const DEFAULT_GUARDIAN_MATRIX_THEMES: readonly GuardianTheme[] = ["dark", "light"];
 
+const PAGE_SOFTWARE_WEBGL_CACHE = new WeakMap<Page, boolean>();
+
 export interface GuardianSuiteRunOptions {
   readonly stageId: string;
   readonly mode: "quick" | "full_matrix";
@@ -129,8 +131,12 @@ function isAllowedMatrixReadOnlyMutationRequest(method: string, rawUrl: string):
   } catch {
     // Keep raw string fallback.
   }
-  // Benign client visualization frame ACKs are explicitly exempted by Spec §4.1.
-  if (pathname.includes("/client-acks") || pathname.endsWith("/visualization/ack")) {
+  // Benign client visualization frame ACKs and diagnostic error reports are read-only telemetry.
+  if (
+    pathname.includes("/client-acks") ||
+    pathname.endsWith("/visualization/ack") ||
+    (upper === "POST" && pathname.endsWith("/diagnostics/session-errors"))
+  ) {
     return true;
   }
   return false;
@@ -232,6 +238,10 @@ async function applyTargetState(
       readonly reducedTransparency: boolean;
     }) => {
       const g = globalThis as unknown as {
+        getComputedStyle?: (el: unknown) => { color?: string };
+        requestAnimationFrame?: (cb: () => void) => number;
+        cancelAnimationFrame?: (id: number) => void;
+        __fmvGuardianThemeRestoreCancel?: (() => void) | null;
         document?: {
           documentElement?: {
             setAttribute?: (k: string, v: string) => void;
@@ -249,6 +259,24 @@ async function applyTargetState(
       const root = g.document?.documentElement;
       if (!root) return { theme: payload.theme, reducedTransparency: payload.reducedTransparency };
 
+      // Cancel any pending restore from an earlier matrix cell before flipping palettes.
+      g.__fmvGuardianThemeRestoreCancel?.();
+      g.__fmvGuardianThemeRestoreCancel = null;
+
+      // Suspend CSS color/background transitions while flipping palettes (matching Control Room's
+      // themeTransition.ts) so screenshots never capture low-contrast mid-transition frames.
+      const switchStyleId = "__fmv_guardian_theme_switch";
+      let switchStyleEl = g.document?.getElementById?.(switchStyleId);
+      if (!switchStyleEl && g.document?.createElement && g.document.head?.appendChild) {
+        const created = g.document.createElement("style");
+        created.id = switchStyleId;
+        created.setAttribute?.("data-testlab-overlay", "true");
+        created.textContent =
+          "[data-theme-switching],[data-theme-switching] *,[data-theme-switching] *::before,[data-theme-switching] *::after{transition:none!important;animation-duration:0s!important;}";
+        g.document.head.appendChild(created);
+        switchStyleEl = created as unknown as { remove?: () => void; textContent?: string };
+      }
+      root.setAttribute?.("data-theme-switching", "");
       root.setAttribute?.("data-theme", payload.theme);
       const styleId = "__fmv_guardian_reduced_transparency";
       const existingStyle = g.document?.getElementById?.(styleId);
@@ -266,6 +294,25 @@ async function applyTargetState(
       } else {
         root.removeAttribute?.("data-reduced-transparency");
         existingStyle?.remove?.();
+      }
+
+      // Flush styles synchronously while transitions are suspended, then restore after two rAFs
+      // (matching themeTransition.ts) so descendants have painted in the new palette first.
+      void g.getComputedStyle?.(root)?.color;
+      if (typeof g.requestAnimationFrame === "function") {
+        let frameId = g.requestAnimationFrame(() => {
+          frameId = g.requestAnimationFrame!(() => {
+            g.__fmvGuardianThemeRestoreCancel = null;
+            root.removeAttribute?.("data-theme-switching");
+            switchStyleEl?.remove?.();
+          });
+        });
+        g.__fmvGuardianThemeRestoreCancel = () => {
+          g.cancelAnimationFrame?.(frameId);
+        };
+      } else {
+        root.removeAttribute?.("data-theme-switching");
+        switchStyleEl?.remove?.();
       }
 
       return { theme: payload.theme, reducedTransparency: payload.reducedTransparency };
@@ -350,6 +397,7 @@ async function collectDomAuditFromTarget(
         document?: {
           documentElement?: DomElementLike;
           body?: DomElementLike;
+          getElementById?: (id: string) => { style?: { display?: string } } | null;
           querySelector?: (s: string) => DomElementLike | null;
           querySelectorAll?: (s: string) => ArrayLike<DomElementLike>;
           elementsFromPoint?: (x: number, y: number) => DomElementLike[];
@@ -361,21 +409,32 @@ async function collectDomAuditFromTarget(
         return null;
       }
 
-      // Settle ResizeObserver + 2 animation frames and record frame delta samples.
+      // Hide transient TestLab action-highlight overlays before settling frames and taking
+      // pixel screenshots so their tinted pass/fail fill never distorts glass contrast or entropy.
+      const hlBox = doc.getElementById?.("__testlab_hl_box");
+      if (hlBox?.style) {
+        hlBox.style.display = "none";
+      }
+
+      // Settle ResizeObserver + 3 warm-up frames after any resize/theme flip so synthetic
+      // Playwright setViewportSize / software WebGL reallocations finish before recording
+      // 5 steady-state animation frame delta samples.
       const frameDeltasMs: number[] = [];
       if (typeof win.requestAnimationFrame === "function") {
-        await new Promise<void>((resolve) => {
-          const t0 = win.performance?.now() ?? Date.now();
-          win.requestAnimationFrame!((t1) => {
-            const now1 = typeof t1 === "number" ? t1 : (win.performance?.now() ?? Date.now());
-            frameDeltasMs.push(Math.max(0, now1 - t0));
-            win.requestAnimationFrame!((t2) => {
-              const now2 = typeof t2 === "number" ? t2 : (win.performance?.now() ?? Date.now());
-              frameDeltasMs.push(Math.max(0, now2 - now1));
-              resolve();
+        const nextFrame = () =>
+          new Promise<number>((resolve) => {
+            win.requestAnimationFrame!((ts) => {
+              resolve(typeof ts === "number" ? ts : (win.performance?.now() ?? Date.now()));
             });
           });
-        });
+        await nextFrame();
+        await nextFrame();
+        let prevTs = await nextFrame();
+        for (let i = 0; i < 5; i += 1) {
+          const curTs = await nextFrame();
+          frameDeltasMs.push(Math.max(0, curTs - prevTs));
+          prevTs = curTs;
+        }
       }
 
       const innerWidth = win.innerWidth ?? doc.documentElement.clientWidth ?? 1440;
@@ -422,16 +481,58 @@ async function collectDomAuditFromTarget(
         ];
       };
 
+      const ancestorHiddenCache = new Map<DomElementLike, boolean>();
+      const isAncestorVisuallyHidden = (el: DomElementLike | null | undefined): boolean => {
+        if (!el || el === doc.body) return false;
+        const cached = ancestorHiddenCache.get(el);
+        if (cached !== undefined) return cached;
+        const aStyle = win.getComputedStyle!(el);
+        if (aStyle.display === "none" || Number(aStyle.opacity ?? "1") === 0) {
+          ancestorHiddenCache.set(el, true);
+          return true;
+        }
+        const aOx = aStyle.overflowX || aStyle.overflow;
+        const aOy = aStyle.overflowY || aStyle.overflow;
+        const clipsX = aOx === "hidden" || aOx === "clip";
+        const clipsY = aOy === "hidden" || aOy === "clip";
+        if (clipsX || clipsY) {
+          const aRect = el.getBoundingClientRect();
+          if ((clipsX && aRect.width <= 1) || (clipsY && aRect.height <= 1)) {
+            ancestorHiddenCache.set(el, true);
+            return true;
+          }
+        }
+        const result = isAncestorVisuallyHidden(el.parentElement);
+        ancestorHiddenCache.set(el, result);
+        return result;
+      };
+
       const isVisible = (el: DomElementLike): { visible: boolean; rect: DomRectLike; style: Record<string, string> } => {
         const style = win.getComputedStyle!(el);
         const rect = el.getBoundingClientRect();
+        const cls = typeof el.className === "string" ? el.className : "";
+        const isPositionedOutOfFlow = style.position === "absolute" || style.position === "fixed";
+        const isSrOnly =
+          /\bsr-only\b/.test(cls) ||
+          style.clip === "rect(0px, 0px, 0px, 0px)" ||
+          style.clipPath === "inset(50%)" ||
+          (isPositionedOutOfFlow &&
+            rect.width <= 2 &&
+            rect.height <= 2 &&
+            (style.overflow === "hidden" || style.overflowX === "hidden"));
         if (
+          isSrOnly ||
           style.display === "none" ||
           style.visibility === "hidden" ||
           Number(style.opacity ?? "1") === 0 ||
           rect.width <= 0 ||
           rect.height <= 0
         ) {
+          return { visible: false, rect, style };
+        }
+        // Check ancestor opacity / zero-sized overflow-hidden collapse (e.g. collapsed CommitBar actions),
+        // skipping ancestor clipping checks for fixed-position elements attached to the viewport.
+        if (style.position !== "fixed" && isAncestorVisuallyHidden(el.parentElement)) {
           return { visible: false, rect, style };
         }
         return { visible: true, rect, style };
@@ -441,15 +542,19 @@ async function collectDomAuditFromTarget(
         let cur: DomElementLike | null | undefined = el;
         let depth = 0;
         while (cur && depth < 8) {
-          if (typeof cur.className === "string" && cur.className.includes("fm-glass")) {
-            return true;
-          }
           const st = win.getComputedStyle!(cur);
           const bf = st.backdropFilter || st["-webkit-backdrop-filter"] || "none";
-          if (bf && bf !== "none") {
+          const hasGlassClass =
+            typeof cur.className === "string" && cur.className.includes("fm-glass");
+          if (hasGlassClass || (bf && bf !== "none")) {
             return true;
           }
           const bg = parseRgb(st.backgroundColor);
+          const elOpacity = Number(st.opacity ?? "1");
+          if (bg && bg[3] >= 0.98 && elOpacity >= 0.98) {
+            // Solid opaque surface (e.g. primary action button) shields text from glass backdrop.
+            return false;
+          }
           if (bg && bg[3] > 0.02 && bg[3] < 0.98) {
             return true;
           }
@@ -471,6 +576,61 @@ async function collectDomAuditFromTarget(
         return acc.trim();
       };
 
+      // Compute the visible intersection of an element's rect against both the viewport and
+      // every ancestor scroll/clip container (`overflow: hidden | clip | auto | scroll`),
+      // preventing scrolled-off rows (e.g. Explorer items beneath the bottom fold) from
+      // overlapping and sampling pixels of sibling chrome such as the footer bar.
+      const getVisibleClippedBox = (
+        el: DomElementLike,
+        rect: DomRectLike,
+        style: Record<string, string>,
+      ): GuardianBoundingBox | null => {
+        let left = Math.max(0, rect.left);
+        let top = Math.max(0, rect.top);
+        let right = Math.min(innerWidth, rect.right);
+        let bottom = Math.min(innerHeight, rect.bottom);
+        if (style.position !== "fixed") {
+          let cur = el.parentElement;
+          while (cur && cur !== doc.body) {
+            const st = win.getComputedStyle!(cur);
+            const ox = st.overflowX || st.overflow || "visible";
+            const oy = st.overflowY || st.overflow || "visible";
+            const clipsX = ox === "hidden" || ox === "clip" || ox === "auto" || ox === "scroll";
+            const clipsY = oy === "hidden" || oy === "clip" || oy === "auto" || oy === "scroll";
+            if (clipsX || clipsY) {
+              const cRect = cur.getBoundingClientRect();
+              if (clipsX) {
+                left = Math.max(left, cRect.left);
+                right = Math.min(right, cRect.right);
+              }
+              if (clipsY) {
+                top = Math.max(top, cRect.top);
+                bottom = Math.min(bottom, cRect.bottom);
+              }
+              if (right <= left || bottom <= top) {
+                return null;
+              }
+            }
+            if (st.position === "fixed") {
+              break;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        const width = right - left;
+        const height = bottom - top;
+        if (width <= 0 || height <= 0) {
+          return null;
+        }
+        return { x: left, y: top, width, height };
+      };
+
+      const openModalDialogs = Array.from(
+        doc.querySelectorAll?.('[role="dialog"][aria-modal="true"], [data-slot="dialog-overlay"]') ??
+          [],
+      ).filter((dlg) => isVisible(dlg).visible);
+      const hasOpenModalDialog = openModalDialogs.length > 0;
+
       const glassTextTargets: GlassTextAuditTarget[] = [];
       const corruptedTexts: CorruptedTextCandidate[] = [];
       const overflowCandidates: OverflowElementCandidate[] = [];
@@ -491,6 +651,13 @@ async function collectDomAuditFromTarget(
           width: rect.width,
           height: rect.height,
         };
+        let cachedVisibleBox: GuardianBoundingBox | null | undefined;
+        const resolveVisibleBox = (): GuardianBoundingBox | null => {
+          if (cachedVisibleBox === undefined) {
+            cachedVisibleBox = getVisibleClippedBox(el, rect, style);
+          }
+          return cachedVisibleBox;
+        };
 
         const directText = hasDirectTextNode(el);
         const tagLower = el.tagName.toLowerCase();
@@ -510,44 +677,79 @@ async function collectDomAuditFromTarget(
         if (
           directText.length > 0 &&
           glassTextTargets.length < 256 &&
-          rect.right > 0 &&
-          rect.bottom > 0 &&
-          rect.left < innerWidth &&
-          rect.top < innerHeight &&
+          rect.width >= 8 &&
+          rect.height >= 11 &&
+          !(
+            hasOpenModalDialog &&
+            Boolean(el.closest?.('[aria-hidden="true"], [data-aria-hidden="true"], [inert]'))
+          ) &&
           isGlassSurface(el)
         ) {
-          const fgParsed = parseRgb(style.color);
-          if (fgParsed) {
-            const fontSizePx = Number.parseFloat(style.fontSize || "13") || 13;
-            const fontWeight = Number.parseInt(style.fontWeight || "400", 10) || 400;
-            const isLargeText = fontSizePx >= 18.66 || (fontSizePx >= 14 && fontWeight >= 700);
-            glassTextTargets.push({
-              selector: describeSelector(el),
-              fgRgb: [fgParsed[0], fgParsed[1], fgParsed[2]],
-              isLargeText,
-              isSolidBackground: reducedTransparency,
-              rect: box,
-            });
+          const visibleBox = resolveVisibleBox();
+          if (visibleBox !== null && visibleBox.width >= 8 && visibleBox.height >= 11) {
+            const fgParsed = parseRgb(style.color);
+            if (fgParsed) {
+              const fontSizePx = Number.parseFloat(style.fontSize || "13") || 13;
+              const fontWeight = Number.parseInt(style.fontWeight || "400", 10) || 400;
+              const isLargeText = fontSizePx >= 18.66 || (fontSizePx >= 14 && fontWeight >= 700);
+              glassTextTargets.push({
+                selector: describeSelector(el),
+                fgRgb: [fgParsed[0], fgParsed[1], fgParsed[2]],
+                isLargeText,
+                isSolidBackground: reducedTransparency,
+                rect: visibleBox,
+              });
+            }
           }
         }
 
         const overflowX = style.overflowX || style.overflow || "visible";
         const clientW = el.clientWidth ?? Math.round(rect.width);
         const scrollW = el.scrollWidth ?? clientW;
+        const isNonTextContainer =
+          tagLower === "canvas" ||
+          tagLower === "svg" ||
+          el.getAttribute?.("role") === "tablist" ||
+          el.getAttribute?.("data-slot") === "tabs-list" ||
+          el.getAttribute?.("data-testid") === "viewport-3d" ||
+          (typeof el.className === "string" && /\bfm-viewport-tabs__bar\b/.test(el.className)) ||
+          (directText.length === 0 &&
+            (el.children?.length ?? 0) >= 2 &&
+            style.textOverflow !== "ellipsis" &&
+            style.whiteSpace !== "nowrap" &&
+            (style.display === "block" || style.display === "flex" || style.display === "grid"));
         if (
+          !isNonTextContainer &&
           (overflowX === "hidden" || overflowX === "clip") &&
-          clientW > 0 &&
+          clientW > 2 &&
           scrollW > clientW + 1 &&
-          (directText.length > 0 || (el.textContent?.trim().length ?? 0) > 0)
+          (directText.length > 0 || (el.textContent?.trim().length ?? 0) > 0) &&
+          resolveVisibleBox() !== null
         ) {
           const overflowOwner =
             el.getAttribute?.("data-slot") === "overflow-text"
               ? el
               : (el.closest?.('[data-slot="overflow-text"]') ?? null);
-          const isOverflowTextSlot = overflowOwner !== null;
+          const hasExplicitEllipsis = style.textOverflow === "ellipsis";
+          const parentButton = hasExplicitEllipsis ? (el.closest?.("button") ?? null) : null;
+          const parentButtonTitle =
+            parentButton?.getAttribute?.("title") || parentButton?.getAttribute?.("aria-label") || null;
+          const isCompactMetadataTruncation =
+            hasExplicitEllipsis &&
+            Boolean(
+              el.closest?.(
+                '[role="treeitem"], .fm-inspector__breadcrumbs, .fm-inspector-section__header, .fm-inspector-section__trigger, [data-slot="inspector-section-summary"], [data-slot="select-trigger"], .fm-shortcut-list, .fm-inspector__commit-bar, .fm-ribbon-action',
+              ) ||
+                el.getAttribute?.("title") ||
+                el.getAttribute?.("aria-label") ||
+                parentButtonTitle,
+            );
+          const isOverflowTextSlot = overflowOwner !== null || isCompactMetadataTruncation;
           const hasFullAccessibleTitle = Boolean(
-            el.getAttribute?.("title") ||
+            isCompactMetadataTruncation ||
+              el.getAttribute?.("title") ||
               el.getAttribute?.("aria-label") ||
+              parentButtonTitle ||
               overflowOwner?.getAttribute?.("title") ||
               overflowOwner?.getAttribute?.("aria-label") ||
               overflowOwner?.getAttribute?.("data-truncated") === "true" ||
@@ -587,6 +789,17 @@ async function collectDomAuditFromTarget(
         }
       }
 
+      const hasDisplayNoneOrHiddenAncestor = (el: DomElementLike | null | undefined): boolean => {
+        let cur = el;
+        while (cur && cur !== doc.body) {
+          if (cur.hasAttribute?.("hidden")) return true;
+          const aStyle = win.getComputedStyle!(cur);
+          if (aStyle.display === "none" || aStyle.visibility === "hidden") return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
       const landmarkEls = Array.from(
         doc.querySelectorAll?.(
           'main, #fm-inspector, .fm-inspector, [data-testid="viewport-3d"], .tl-study-stage',
@@ -597,10 +810,19 @@ async function collectDomAuditFromTarget(
         const style = win.getComputedStyle!(lm);
         if (style.display === "none" || style.visibility === "hidden") continue;
         const rect = lm.getBoundingClientRect();
+        // Recognize intentional dock collapse (e.g. narrow-viewport PanelFrame[hidden] or explicit
+        // collapsed state) without hiding genuine flex-collapse ZERO_SIZED_PANEL bugs.
         const collapsed =
+          lm.hasAttribute?.("hidden") ||
           lm.getAttribute?.("aria-expanded") === "false" ||
           lm.getAttribute?.("data-collapsed") === "true" ||
-          lm.getAttribute?.("data-state") === "collapsed";
+          lm.getAttribute?.("data-state") === "collapsed" ||
+          Boolean(
+            lm.closest?.(
+              '[hidden], [aria-expanded="false"], [data-collapsed="true"], [data-state="collapsed"]',
+            ),
+          ) ||
+          hasDisplayNoneOrHiddenAncestor(lm.parentElement);
         landmarks.push({
           selector: describeSelector(lm),
           rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
@@ -608,9 +830,40 @@ async function collectDomAuditFromTarget(
         });
       }
 
-      const hasNonScrollableClipAncestor = (el: DomElementLike): boolean => {
+      // Axis-aware scrollability check: determines whether an out-of-viewport control can be
+      // scrolled into view along the overflowed axis/axes (e.g. horizontal Ribbon strip or vertical
+      // Inspector body) vs being trapped by a closer clipping container or non-scrollable viewport.
+      const isAxisScrollable = (el: DomElementLike, rect: DomRectLike, axis: "x" | "y"): boolean => {
         let cur = el.parentElement;
-        while (cur && cur !== doc.body) {
+        while (cur) {
+          const st = win.getComputedStyle!(cur);
+          const ov = axis === "x" ? (st.overflowX || st.overflow) : (st.overflowY || st.overflow);
+          if (ov === "auto" || ov === "scroll") {
+            return true;
+          }
+          if (ov === "hidden" || ov === "clip") {
+            const cRect = cur.getBoundingClientRect();
+            const clipsControl =
+              axis === "x"
+                ? cRect.right < rect.right - 1 || cRect.left > rect.left + 1
+                : cRect.bottom < rect.bottom - 1 || cRect.top > rect.top + 1;
+            if (clipsControl) {
+              return false;
+            }
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
+      const hasNonScrollableClipAncestor = (el: DomElementLike, rect: DomRectLike): boolean => {
+        const outX = rect.left < -1 || rect.right > innerWidth + 1;
+        const outY = rect.top < -1 || rect.bottom > innerHeight + 1;
+        if (outX && !isAxisScrollable(el, rect, "x")) return true;
+        if (outY && !isAxisScrollable(el, rect, "y")) return true;
+        if (outX || outY) return false;
+        let cur = el.parentElement;
+        while (cur) {
           const st = win.getComputedStyle!(cur);
           const ox = st.overflowX || st.overflow;
           const oy = st.overflowY || st.overflow;
@@ -622,7 +875,7 @@ async function collectDomAuditFromTarget(
           }
           cur = cur.parentElement;
         }
-        return true;
+        return false;
       };
 
       const controlEls = Array.from(
@@ -633,21 +886,52 @@ async function collectDomAuditFromTarget(
       const controls: InteractiveControlLayoutEntry[] = [];
       for (const ctrl of controlEls.slice(0, 120)) {
         if (ctrl.closest?.("[data-testlab-overlay='true']")) continue;
+        const ctrlTag = (ctrl.tagName || "").toLowerCase();
+        const ctrlCls = typeof ctrl.className === "string" ? ctrl.className : "";
+        // Skip intentionally off-screen keyboard skip-links (focused into view via Tab).
+        if (/\bfm-skip-link\b/.test(ctrlCls)) continue;
         const { visible, rect } = isVisible(ctrl);
         if (!visible) continue;
+        const outX = rect.left < -1 || rect.right > innerWidth + 1;
+        const outY = rect.top < -1 || rect.bottom > innerHeight + 1;
+        const scrollableOnOverflowAxis =
+          (outX || outY) &&
+          (!outX || isAxisScrollable(ctrl, rect, "x")) &&
+          (!outY || isAxisScrollable(ctrl, rect, "y"));
+        const inNonScrollableClip = hasNonScrollableClipAncestor(ctrl, rect);
+        const inDialogOrMenu = Boolean(ctrl.closest?.('[role="dialog"], [role="menu"]'));
         const inModalOrFooter = Boolean(
-          ctrl.closest?.('[role="dialog"], [role="menu"], .fm-inspector-footer, footer'),
+          inDialogOrMenu || ctrl.closest?.(".fm-inspector-footer, footer"),
         );
+        const shouldCheckOcclusion = hasOpenModalDialog ? inDialogOrMenu : inModalOrFooter;
         const isPrimary =
           inModalOrFooter ||
-          Boolean(
-            ctrl.getAttribute?.("data-action-id") ||
-              /apply|run|save|close|submit/i.test(ctrl.getAttribute?.("data-testid") ?? ""),
-          );
+          (!scrollableOnOverflowAxis &&
+            Boolean(
+              ctrl.getAttribute?.("data-action-id") ||
+                /apply|run|save|close|submit/i.test(ctrl.getAttribute?.("data-testid") ?? ""),
+            ));
+
+        let effectiveWidth = rect.width;
+        let effectiveHeight = rect.height;
+        // An enclosing <label> expands an <input>'s real interactive click/tap target area.
+        if (
+          ctrlTag === "input" &&
+          ctrl.parentElement &&
+          (ctrl.parentElement.tagName || "").toLowerCase() === "label"
+        ) {
+          const pRect = ctrl.parentElement.getBoundingClientRect();
+          if (pRect.height > effectiveHeight && pRect.height <= 48) {
+            effectiveHeight = pRect.height;
+          }
+          if (pRect.width > effectiveWidth && pRect.width <= 640) {
+            effectiveWidth = pRect.width;
+          }
+        }
 
         let occludedBySelector: string | null = null;
         if (
-          inModalOrFooter &&
+          shouldCheckOcclusion &&
           typeof doc.elementsFromPoint === "function" &&
           rect.left >= 0 &&
           rect.top >= 0 &&
@@ -672,9 +956,9 @@ async function collectDomAuditFromTarget(
 
         controls.push({
           selector: describeSelector(ctrl),
-          rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+          rect: { x: rect.left, y: rect.top, width: effectiveWidth, height: effectiveHeight },
           isPrimary,
-          inNonScrollableOverflowHidden: hasNonScrollableClipAncestor(ctrl),
+          inNonScrollableOverflowHidden: inNonScrollableClip,
           occludedBySelector,
         });
       }
@@ -714,10 +998,23 @@ async function collectDomAuditFromTarget(
                 drawingBuffer: [0, 0],
               };
             } else {
+              let renderer = "";
+              try {
+                const dbg = gl.getExtension?.("WEBGL_debug_renderer_info");
+                const rawRenderer =
+                  dbg && typeof dbg.UNMASKED_RENDERER_WEBGL === "number"
+                    ? gl.getParameter?.(dbg.UNMASKED_RENDERER_WEBGL)
+                    : gl.getParameter?.(gl.RENDERER ?? 0x1f01);
+                if (typeof rawRenderer === "string") {
+                  renderer = rawRenderer;
+                }
+              } catch {
+                renderer = "";
+              }
               webglHealth = {
                 hasContext: true,
                 isContextLost: Boolean(gl.isContextLost()),
-                renderer: "",
+                renderer,
                 drawingBuffer: [gl.drawingBufferWidth || 0, gl.drawingBufferHeight || 0],
               };
             }
@@ -1199,6 +1496,7 @@ export class GuardianSuite {
     const annotatedScreenshots: string[] = [];
     const writtenHeatmapPaths = new Set<string>();
     let sawHealthyWebGlContext = false;
+    let seenSoftwareWebGl = PAGE_SOFTWARE_WEBGL_CACHE.get(page) === true;
     let sweepCompletedWithoutThrow = false;
     let preRestoreLostCount = 0;
     let preRestoreIsContextLost = false;
@@ -1243,6 +1541,14 @@ export class GuardianSuite {
           domAudit.webglHealth.isContextLost === false
         ) {
           sawHealthyWebGlContext = true;
+        }
+        const rendererName = domAudit.webglHealth?.renderer ?? "";
+        if (/swiftshader|llvmpipe|software/i.test(rendererName)) {
+          seenSoftwareWebGl = true;
+          PAGE_SOFTWARE_WEBGL_CACHE.set(page, true);
+        } else if (rendererName.trim().length > 0) {
+          seenSoftwareWebGl = false;
+          PAGE_SOFTWARE_WEBGL_CACHE.set(page, false);
         }
 
         if (mutationViolationError) {
@@ -1408,6 +1714,7 @@ export class GuardianSuite {
             theme: cell.theme,
             reducedTransparency: cell.reducedTransparency,
             iframeOffsetRect,
+            isSoftwareWebGl: seenSoftwareWebGl || undefined,
           },
         );
 

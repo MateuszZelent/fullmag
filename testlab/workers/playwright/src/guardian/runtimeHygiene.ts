@@ -78,11 +78,12 @@ function matchesCustomHttpRule(
 }
 
 /**
- * Filters HTTP `>= 400` responses against Fullmag Control Room's exact idle `404` allowlist (`RF-4`)
- * and optional scenario-level `expectedHttpErrors`:
+ * Filters HTTP `>= 400` responses against Fullmag Control Room's exact idle `404` / optional probe
+ * `503` allowlist (`RF-4`) and optional scenario-level `expectedHttpErrors`:
  * - `GET /v2/sessions/current/simulation/preparation` `404`: allowed up to `2` times
  * - `GET /v2/sessions/current/simulation/runs/current` `404`: allowed up to `1` time
  * - `GET /v2/sessions/current` (and `/v2/sessions/current/status`) `404`: allowed when `seedKind === "empty_workspace"`
+ * - `GET /v2/platform/microlab/device` `503` (`microlab_profile_unavailable` when launcher socket is absent): allowed up to `48` times
  */
 export function filterUnexpectedHttpErrors(
   events: readonly ObservedHttpErrorEvent[],
@@ -90,6 +91,7 @@ export function filterUnexpectedHttpErrors(
 ): ObservedHttpErrorEvent[] {
   let prep404Count = 0;
   let currentRun404Count = 0;
+  let microlab503Count = 0;
   const customRules = options.expectedHttpErrors ?? [];
   const customCounts = new Array<number>(customRules.length).fill(0);
 
@@ -99,6 +101,16 @@ export function filterUnexpectedHttpErrors(
     if (raw.status < 400) continue;
     const method = raw.method.toUpperCase();
     const path = normalizeHttpPath(raw.path);
+
+    if (method === "GET" && raw.status === 503 && path === "/v2/platform/microlab/device") {
+      // Optional MicroLab profile probe returns 503 (`microlab_profile_unavailable`) when the
+      // host launcher Unix socket is absent in Docker DEV / headless runners. Cap at 48 per run
+      // (~4 minutes of 5s polling across 13-cell full_matrix while still failing tight-loop storms).
+      microlab503Count += 1;
+      if (microlab503Count <= 48) {
+        continue;
+      }
+    }
 
     if (method === "GET" && raw.status === 404) {
       if (path === "/v2/sessions/current/simulation/preparation") {
@@ -155,6 +167,13 @@ function isGenericBrowser404ResourceConsoleNoise(message: string): boolean {
   return (
     message.includes("Failed to load resource") &&
     /\b404\b/.test(message)
+  );
+}
+
+function isGenericBrowser503ResourceConsoleNoise(message: string): boolean {
+  return (
+    message.includes("Failed to load resource") &&
+    /\b503\b/.test(message)
   );
 }
 
@@ -270,6 +289,9 @@ export class RuntimeHygieneCollector {
       expectedHttpErrors: allowHttp,
     });
     const hasUnexpected404 = allUnexpectedHttp.some((ev) => ev.status === 404);
+    const hasUnexpected503 = allUnexpectedHttp.some((ev) => ev.status === 503);
+    const hasAllowed503 =
+      !hasUnexpected503 && this.httpErrors.some((ev) => ev.status === 503);
 
     while (this.emittedUnexpectedHttpCount < allUnexpectedHttp.length) {
       const ev = allUnexpectedHttp[this.emittedUnexpectedHttpCount]!;
@@ -320,6 +342,7 @@ export class RuntimeHygieneCollector {
       this.emittedConsoleCursor += 1;
       if (isExpectedErrorMessage(msg, allowConsole)) continue;
       if (!hasUnexpected404 && isGenericBrowser404ResourceConsoleNoise(msg)) continue;
+      if (hasAllowed503 && !hasUnexpected503 && isGenericBrowser503ResourceConsoleNoise(msg)) continue;
       findings.push({
         engine: "runtime_hygiene",
         code: "RUNTIME_JS_ERROR",

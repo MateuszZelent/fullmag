@@ -57,6 +57,12 @@ pub(crate) async fn active_session_dir_for_state(
             }
         }
     }
+    if let Some((_, ctx)) = state.current_live_session_entry() {
+        let guard = ctx.current_live_state.read().await;
+        if let Some(dir) = guard.as_ref().and_then(snapshot_session_dir) {
+            return Some(dir);
+        }
+    }
     let guard = state.current_live_state.read().await;
     guard.as_ref().and_then(snapshot_session_dir)
 }

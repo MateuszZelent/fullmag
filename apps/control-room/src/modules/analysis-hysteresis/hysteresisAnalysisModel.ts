@@ -20,6 +20,7 @@ import type {
   HysteresisMinorLoopsResource,
   HysteresisPointSchema,
   HysteresisPointsResource,
+  HysteresisSupervisorLogResource,
 } from "@/kernel/api/apiTypes";
 import {
   minMaxFinite,
@@ -64,6 +65,7 @@ export interface HysteresisMarkerVisibility {
   readonly switching: boolean;
   readonly reversals: boolean;
   readonly adaptive: boolean;
+  readonly supervisor: boolean;
 }
 
 export interface HysteresisStageTarget {
@@ -90,6 +92,7 @@ export interface HysteresisStageData {
   readonly branches: readonly HysteresisBranchSchema[];
   readonly minorLoops: readonly HysteresisMinorLoopSchema[];
   readonly metrics: HysteresisMetricsSchema | null;
+  readonly supervisorLog?: HysteresisSupervisorLogResource | null;
   readonly warnings: readonly string[];
 }
 
@@ -181,6 +184,7 @@ export const DEFAULT_HYSTERESIS_MARKER_VISIBILITY: HysteresisMarkerVisibility = 
   switching: true,
   reversals: true,
   adaptive: true,
+  supervisor: true,
 };
 
 export const DEFAULT_HYSTERESIS_VIEW_SETTINGS: HysteresisViewSettings = {
@@ -425,11 +429,22 @@ export function resolveHysteresisTargetFromSource(
 ): HysteresisStageTarget | null {
   if (!source || source.kind === "standalone-file") return null;
 
+  const sourceStageId =
+    source.kind === "active-study" ? source.stageId?.trim() || undefined : undefined;
+  const focusStageId = focus?.stageId?.trim() || undefined;
+  const preferred = preferredStageId?.trim() || undefined;
+  const effectiveFocusStage =
+    focusStageId &&
+    !(
+      (focusStageId === "hysteresis" || focusStageId === "default") &&
+      sourceStageId &&
+      sourceStageId !== "hysteresis" &&
+      sourceStageId !== "default"
+    )
+      ? focusStageId
+      : undefined;
   const explicitStage =
-    preferredStageId?.trim() ||
-    focus?.stageId?.trim() ||
-    (source.kind === "active-study" ? source.stageId?.trim() : undefined) ||
-    "hysteresis";
+    preferred || effectiveFocusStage || sourceStageId || "hysteresis";
 
   if (source.kind === "active-study") {
     return {
@@ -520,18 +535,29 @@ export async function loadSessionlessHysteresisStage(
 
   const warnings: string[] = [];
 
-  const [pointsResult, metricsResult, branchesResult, minorLoopsResult] =
-    await Promise.allSettled([
-      fetcher<HysteresisPointsResource>({ ...baseReq, endpoint: "points" }, signal),
-      fetcher<HysteresisMetricsResource>({ ...baseReq, endpoint: "metrics" }, signal),
-      fetcher<HysteresisBranchesResource>({ ...baseReq, endpoint: "branches" }, signal),
-      fetcher<HysteresisMinorLoopsResource>({ ...baseReq, endpoint: "minor-loops" }, signal),
-    ]);
+  const [
+    pointsResult,
+    metricsResult,
+    branchesResult,
+    minorLoopsResult,
+    supervisorLogResult,
+  ] = await Promise.allSettled([
+    fetcher<HysteresisPointsResource>({ ...baseReq, endpoint: "points" }, signal),
+    fetcher<HysteresisMetricsResource>({ ...baseReq, endpoint: "metrics" }, signal),
+    fetcher<HysteresisBranchesResource>({ ...baseReq, endpoint: "branches" }, signal),
+    fetcher<HysteresisMinorLoopsResource>({ ...baseReq, endpoint: "minor-loops" }, signal),
+    fetcher<HysteresisSupervisorLogResource>(
+      { ...baseReq, endpoint: "supervisor-log" },
+      signal,
+    ),
+  ]);
 
   const pointsRes = pointsResult.status === "fulfilled" ? pointsResult.value : null;
   const metricsRes = metricsResult.status === "fulfilled" ? metricsResult.value : null;
   const branchesRes = branchesResult.status === "fulfilled" ? branchesResult.value : null;
   const minorLoopsRes = minorLoopsResult.status === "fulfilled" ? minorLoopsResult.value : null;
+  const supervisorLogRes =
+    supervisorLogResult.status === "fulfilled" ? supervisorLogResult.value : null;
 
   if (!pointsRes && !branchesRes) {
     const firstError =
@@ -606,6 +632,7 @@ export async function loadSessionlessHysteresisStage(
     branches,
     minorLoops,
     metrics: coherentMetricsRes?.metrics ?? null,
+    supervisorLog: supervisorLogRes,
     warnings,
   };
 }
@@ -872,6 +899,64 @@ export function buildHysteresisLoopChartOption({
       ]),
     });
   });
+
+  if (
+    settings.markerVisibility.supervisor &&
+    stageData.supervisorLog?.events?.length &&
+    stageData.points.length > 0
+  ) {
+    const markerEvents = stageData.supervisorLog.events.filter(
+      (ev) =>
+        ev.action === "rollback_and_shrink" ||
+        ev.action === "escalate_solver" ||
+        ev.outcome === "saddle_escaped" ||
+        ev.outcome === "minimum_certified",
+    );
+    if (markerEvents.length > 0) {
+      const markerData = markerEvents.map((ev) => {
+        let nearest = stageData.points[0]!;
+        let bestDist = Math.abs(nearest.field_value_mT - ev.field_mT);
+        for (const pt of stageData.points) {
+          const dist = Math.abs(pt.field_value_mT - ev.field_mT);
+          if (dist < bestDist) {
+            bestDist = dist;
+            nearest = pt;
+          }
+        }
+        const isEscape = ev.outcome === "saddle_escaped";
+        const isRollback = ev.action === "rollback_and_shrink";
+        const markerColor = isEscape
+          ? palette.danger
+          : isRollback
+            ? palette.accent
+            : ev.outcome === "minimum_certified"
+              ? palette.success
+              : palette.warning;
+        return {
+          name: `${ev.action.replace(/_/g, " ")} (${ev.outcome.replace(/_/g, " ")}) · ${ev.message}`,
+          value: [
+            formatXValue(ev.field_mT),
+            getHysteresisPointYValue(nearest, settings.yAxisKey),
+            nearest.point_id,
+          ],
+          symbol: isEscape ? "diamond" : isRollback ? "triangle" : "circle",
+          symbolSize: isEscape ? 11 : 9,
+          itemStyle: {
+            color: markerColor,
+            borderColor: palette.panelBackground,
+            borderWidth: 1.5,
+          },
+        };
+      });
+      baseSeries.push({
+        id: "supervisor:events",
+        name: "Supervisor events",
+        type: "scatter",
+        z: 12,
+        data: markerData,
+      });
+    }
+  }
 
   // Note: `overlayBundle` contains frequency-domain spectra (frequenciesHz vs psd) and must
   // NEVER be plotted onto the M(H) applied-field axis. Keep parameter for API compatibility.

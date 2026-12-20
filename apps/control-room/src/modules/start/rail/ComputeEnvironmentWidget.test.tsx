@@ -149,7 +149,8 @@ describe("ComputeEnvironmentWidget solver routes", () => {
     expect(html).toContain('data-collapsed="true"');
     expect(html).toContain("RTX 4080 SUPER");
     expect(html).toContain("16T CPU");
-    expect(html).toContain("Details");
+    expect(html).toContain('aria-label="Details for this compute environment"');
+    expect(html).toContain('aria-label="Configure compute environment"');
     expect(html).not.toContain("fm-start-env__body");
   });
 });

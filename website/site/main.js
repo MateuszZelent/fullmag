@@ -1,5 +1,6 @@
 const canvas = document.querySelector("#field");
-const ctx = canvas.getContext("2d");
+const ctx = FullMagDevice.available && canvas.getContext("2d");
+const tour = document.querySelector("#tour");
 const motionButton = document.querySelector("#motion");
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const textureLabels = {
@@ -9,7 +10,7 @@ const textureLabels = {
 };
 const initialView = { rotation: -0.65, tilt: 0.62 };
 let { rotation, tilt } = initialView;
-let texture = "skyrmion";
+let texture = "vortex";
 let moving = !reducedMotion.matches;
 // Wait for the first intersection observation before starting playback.
 let visible = false;
@@ -20,213 +21,27 @@ let phase = 0;
 let width = 0;
 let height = 0;
 
-const colorStops = [
-  [0, [190, 76, 74]],
-  [0.35, [231, 175, 156]],
-  [0.5, [227, 231, 237]],
-  [0.72, [142, 173, 216]],
-  [1, [77, 125, 196]],
-];
-
-function fieldColor(value, opacity = 1) {
-  const normalized = (Math.max(-1, Math.min(1, value)) + 1) / 2;
-  const rightIndex = colorStops.findIndex(([stop]) => stop >= normalized);
-  const left = colorStops[Math.max(0, rightIndex - 1)];
-  const right = colorStops[rightIndex];
-  const fraction =
-    left === right ? 0 : (normalized - left[0]) / (right[0] - left[0]);
-  const rgb = left[1].map((component, index) =>
-    Math.round(component + (right[1][index] - component) * fraction),
-  );
-  return `rgba(${rgb.join(",")},${opacity})`;
-}
-
 function render() {
   if (!ctx || !width || !height) return;
-  ctx.clearRect(0, 0, width, height);
-  const scale = Math.min(width * 0.43, height * 0.43);
-  const centerX = width * 0.51;
-  const centerY = height * 0.55;
-  const cosine = Math.cos(rotation);
-  const sine = Math.sin(rotation);
-  const tiltCosine = Math.cos(tilt);
-  const tiltSine = Math.sin(tilt);
+  FullMagDevice.draw(
+    ctx,
+    width,
+    height,
+    texture,
+    rotation,
+    tilt,
+    phase,
+    currentColorScheme,
+  );
+}
 
-  function project(x, y, z = 0) {
-    const u = x * cosine - y * sine;
-    const v = x * sine + y * cosine;
-    return {
-      x: centerX + u * scale,
-      y: centerY + (v * tiltSine - z * tiltCosine) * scale,
-      depth: v * tiltCosine + z * tiltSine,
-    };
-  }
-  function path(points) {
-    ctx.beginPath();
-    points.forEach((point, index) =>
-      index ? ctx.lineTo(point.x, point.y) : ctx.moveTo(point.x, point.y),
-    );
-  }
-  function ring(radius, elevation) {
-    return Array.from({ length: 97 }, (_, i) => {
-      const angle = (i * Math.PI * 2) / 96;
-      return project(
-        radius * Math.cos(angle),
-        radius * Math.sin(angle),
-        elevation,
-      );
-    });
-  }
-  // Coordinate plane and shallow film, with a perspective lattice below it.
-  ctx.lineWidth = 0.55;
-  for (let i = -10; i <= 10; i++) {
-    const coordinate = i * 0.122;
-    ctx.strokeStyle = i === 0 ? "#75869d73" : "#8090a32a";
-    path([project(-1.22, coordinate, -0.16), project(1.22, coordinate, -0.16)]);
-    ctx.stroke();
-    path([project(coordinate, -1.22, -0.16), project(coordinate, 1.22, -0.16)]);
-    ctx.stroke();
-  }
-  const top = ring(FullMagFieldModel.diskRadius, -0.02);
-  const bottom = ring(FullMagFieldModel.diskRadius, -0.11);
-  path([...top.slice(0, 96), ...bottom.slice(0, 96).reverse()]);
-  ctx.closePath();
-  const edge = ctx.createLinearGradient(
-    0,
-    centerY - scale * 0.3,
-    0,
-    centerY + scale * 0.5,
-  );
-  edge.addColorStop(0, "#8e9ba9");
-  edge.addColorStop(1, "#3d4b5e");
-  ctx.fillStyle = edge;
-  ctx.fill();
-  const plane = ctx.createRadialGradient(
-    centerX,
-    centerY,
-    8,
-    centerX,
-    centerY,
-    scale * 1.2,
-  );
-  plane.addColorStop(0, "#3c4d64");
-  plane.addColorStop(0.55, "#2c3b50");
-  plane.addColorStop(1, "#1d2737");
-  path(top);
-  ctx.closePath();
-  ctx.fillStyle = plane;
-  ctx.fill();
-  ctx.strokeStyle = "#6f829bb0";
-  ctx.lineWidth = 0.95;
-  ctx.stroke();
-  for (const radius of [0.28, 0.55, 0.8]) {
-    path(ring(radius, -0.011));
-    ctx.strokeStyle = "#d4ddea36";
-    ctx.lineWidth = 0.6;
-    ctx.stroke();
-  }
-  if (texture !== "wave") {
-    // Guide lies on the stationary sample, at the core's analytic orbit radius.
-    ctx.save();
-    path(ring(FullMagFieldModel.orbitRadius, 0.015));
-    ctx.strokeStyle = "#e4edf1b0";
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([4, 4]);
-    ctx.stroke();
-    ctx.restore();
-  }
-  // Draw arrows in projected depth order so nearer spins occlude distant ones.
-  const spins = [];
-  for (let row = -11; row <= 11; row++) {
-    for (let column = -11; column <= 11; column++) {
-      const x = column * 0.09;
-      const y = row * 0.09;
-      if (Math.hypot(x, y) > 1.025) continue;
-      const [mx, my, mz] = FullMagFieldModel.magnetization(
-        texture,
-        x,
-        y,
-        phase,
-      );
-      // Center the glyph on its lattice point; length and color show the vector.
-      const start = project(x - mx * 0.045, y - my * 0.045, 0.12 - mz * 0.045);
-      const end = project(x + mx * 0.085, y + my * 0.085, 0.12 + mz * 0.085);
-      spins.push({ start, end, mz, base: project(x, y, -0.006) });
-    }
-  }
-  spins.sort((a, b) => a.base.depth - b.base.depth);
-  for (const { start, end, mz, base } of spins) {
-    const vectorX = end.x - start.x,
-      vectorY = end.y - start.y;
-    const length = Math.hypot(vectorX, vectorY);
-    const ux = length > 0.05 ? vectorX / length : 0;
-    const uy = length > 0.05 ? vectorY / length : 0;
-    const headLength = Math.max(2.5, Math.min(scale * 0.039, length * 0.5));
-    const headWidth = headLength * 0.44;
-    const shaftWidth = Math.max(1.1, scale * 0.0115);
-    ctx.beginPath();
-    ctx.arc(base.x, base.y, Math.max(1, shaftWidth * 0.63), 0, Math.PI * 2);
-    ctx.fillStyle = fieldColor(mz, 0.26);
-    ctx.fill();
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(start.x, start.y);
-    ctx.lineTo(end.x, end.y);
-    ctx.strokeStyle = "#121923a8";
-    ctx.lineWidth = shaftWidth + 1.35;
-    ctx.stroke();
-    const gradient = ctx.createLinearGradient(start.x, start.y, end.x, end.y);
-    gradient.addColorStop(0, fieldColor(mz, 0.53));
-    gradient.addColorStop(0.58, fieldColor(mz));
-    gradient.addColorStop(1, "#f0f3f8");
-    ctx.strokeStyle = gradient;
-    ctx.lineWidth = shaftWidth;
-    ctx.stroke();
-    if (length > 2.5) {
-      ctx.beginPath();
-      ctx.moveTo(end.x, end.y);
-      ctx.lineTo(
-        end.x - ux * headLength + uy * headWidth,
-        end.y - uy * headLength - ux * headWidth,
-      );
-      ctx.lineTo(
-        end.x - ux * headLength - uy * headWidth,
-        end.y - uy * headLength + ux * headWidth,
-      );
-      ctx.closePath();
-      ctx.fillStyle = fieldColor(mz);
-      ctx.fill();
-      ctx.strokeStyle = "#eef2f8a0";
-      ctx.lineWidth = 0.32;
-      ctx.stroke();
-    }
-  }
-  // Orientation indicator, projected with the same camera as the field.
-  const origin = { x: width * 0.55, y: height - 52 };
-  const projectedOrigin = project(0, 0, 0);
-  for (const [label, dx, dy, dz, color] of [
-    ["x", 0.23, 0, 0, "#a43d3c"],
-    ["y", 0, 0.23, 0, "#3b7657"],
-    ["z", 0, 0, 0.25, "#315c9e"],
-  ]) {
-    const projectedEnd = project(dx, dy, dz);
-    const end = {
-      x: origin.x + (projectedEnd.x - projectedOrigin.x) * 0.65,
-      y: origin.y + (projectedEnd.y - projectedOrigin.y) * 0.65,
-    };
-    path([origin, end]);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.15;
-    ctx.stroke();
-    ctx.fillStyle = color;
-    ctx.font = "10px Inter, sans-serif";
-    ctx.fillText(label, end.x + 5, end.y - 3);
-  }
+function canAnimate() {
+  return moving && visible && !document.hidden && !tour.open && ctx;
 }
 
 function tick(time) {
   frame = 0;
-  if (!moving || !visible || document.hidden) {
+  if (!canAnimate()) {
     previousTime = null;
     return;
   }
@@ -237,10 +52,10 @@ function tick(time) {
   frame = requestAnimationFrame(tick);
 }
 function updateMotion() {
-  motionButton.textContent = moving ? "Pause motion" : "Play motion";
-  if (moving && visible && !document.hidden && !frame && ctx)
-    frame = requestAnimationFrame(tick);
-  if ((!moving || !visible || document.hidden) && frame) {
+  motionButton.title = moving ? "Pause motion" : "Play motion";
+  motionButton.setAttribute("aria-label", motionButton.title);
+  if (canAnimate() && !frame) frame = requestAnimationFrame(tick);
+  if (!canAnimate() && frame) {
     cancelAnimationFrame(frame);
     frame = 0;
     previousTime = null;
@@ -258,14 +73,24 @@ function resize() {
   render();
 }
 
+function changeView(turn, pitch) {
+  rotation += turn;
+  tilt = Math.max(0.25, Math.min(1.12, tilt + pitch));
+  render();
+}
+
 if (ctx) {
   canvas.tabIndex = 0;
   canvas.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      event.preventDefault();
-      rotation += event.key === "ArrowLeft" ? -0.12 : 0.12;
-      render();
-    }
+    const changes = {
+      ArrowLeft: [-0.12, 0],
+      ArrowRight: [0.12, 0],
+      ArrowUp: [0, -0.08],
+      ArrowDown: [0, 0.08],
+    };
+    if (!Object.hasOwn(changes, event.key)) return;
+    event.preventDefault();
+    changeView(...changes[event.key]);
   });
   canvas.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
@@ -274,14 +99,12 @@ if (ctx) {
   });
   canvas.addEventListener("pointermove", (event) => {
     if (!dragging || dragging.id !== event.pointerId) return;
-    rotation += (event.clientX - dragging.x) * 0.007;
-    tilt = Math.max(
-      0.25,
-      Math.min(1.12, tilt + (event.clientY - dragging.y) * 0.004),
+    changeView(
+      (event.clientX - dragging.x) * 0.007,
+      (event.clientY - dragging.y) * 0.004,
     );
     dragging.x = event.clientX;
     dragging.y = event.clientY;
-    render();
   });
   function releasePointer(event) {
     if (dragging?.id === event.pointerId) dragging = null;
@@ -290,6 +113,8 @@ if (ctx) {
   canvas.addEventListener("pointercancel", releasePointer);
   canvas.addEventListener("lostpointercapture", releasePointer);
   new ResizeObserver(resize).observe(canvas);
+  document.fonts.ready.then(render);
+  document.addEventListener("fullmag-themechange", render);
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
     updateMotion();
@@ -314,6 +139,14 @@ if (ctx) {
         textureLabels[texture];
       document.querySelector("#field-mode").textContent =
         texture === "wave" ? "Traveling wave" : "Gyrotropic mode";
+      document.querySelector("#sample").hidden = texture !== "vortex";
+      canvas.setAttribute(
+        "aria-label",
+        (texture === "vortex"
+          ? "Vortex in a magnetic tunnel junction"
+          : textureLabels[texture] + " in a disk") +
+          ". Drag or use left and right arrows to rotate, up and down to tilt.",
+      );
       render();
     });
   });
@@ -331,54 +164,69 @@ if (ctx) {
   document.querySelectorAll(".field-controls button").forEach((button) => {
     button.disabled = true;
   });
-  document.querySelector("#field-title").textContent =
-    "Visualization unavailable";
+  canvas.replaceWith("Visualization unavailable");
 }
 
-const menu = document.querySelector(".menu-toggle");
-const navigation = document.querySelector("#navigation");
-function closeMenu() {
-  navigation.removeAttribute("data-open");
-  menu.setAttribute("aria-expanded", "false");
-}
-menu.addEventListener("click", () => {
-  if (navigation.hasAttribute("data-open")) closeMenu();
-  else {
-    navigation.setAttribute("data-open", "");
-    menu.setAttribute("aria-expanded", "true");
-  }
-});
-navigation
-  .querySelectorAll("a")
-  .forEach((link) => link.addEventListener("click", closeMenu));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && navigation.hasAttribute("data-open")) {
-    closeMenu();
-    menu.focus();
-  }
-});
+const steps = [...document.querySelectorAll("[data-step]")];
+const views = steps.map((step) =>
+  document.getElementById(step.getAttribute("aria-controls")),
+);
+const tourShot = document.querySelector("#tour-shot");
+const previous = document.querySelector("#prev");
+const next = document.querySelector("#next");
+let current = 0;
 
-for (const button of document.querySelectorAll("[data-copy]")) {
-  const original = button.textContent;
-  let reset;
-  button.addEventListener("click", async () => {
-    const source = document.getElementById(button.dataset.copy);
-    clearTimeout(reset);
-    try {
-      await navigator.clipboard.writeText(source.textContent);
-      button.textContent = "Copied!";
-    } catch {
-      const selection = window.getSelection();
-      if (selection) {
-        const range = document.createRange();
-        range.selectNodeContents(source);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      button.textContent = "Text selected";
-    }
-    reset = setTimeout(() => {
-      button.textContent = original;
-    }, 1800);
+function showStep(index) {
+  current = index;
+  steps.forEach((step, n) => {
+    step.setAttribute("aria-pressed", String(n === index));
+    views[n].hidden = n !== index;
   });
+  const image = views[index].querySelector("img");
+  tourShot.src = image.src;
+  document.querySelector("#open-shot").href = image.src;
+  tourShot.alt = image.alt;
+  document.querySelector("#tour-title").textContent =
+    steps[index].textContent.trim();
+  document.querySelector("#tour-text").textContent =
+    views[index].querySelector("figcaption").textContent;
+  document.querySelector("#tour-index").textContent =
+    `${index + 1} / ${steps.length}`;
+  previous.disabled = index === 0;
+  next.firstChild.textContent =
+    index === steps.length - 1 ? "Finish " : "Next ";
 }
+function openTour(index) {
+  showStep(index);
+  tour.showModal();
+  updateMotion();
+}
+
+steps.forEach((step, index) => {
+  step.addEventListener("click", () => showStep(index));
+  const enlarge = views[index].querySelector(".enlarge-view");
+  enlarge.disabled = false;
+  enlarge.addEventListener("click", () => openTour(index));
+});
+document.querySelector("#tour-launch").addEventListener("click", (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  openTour(0);
+});
+tour
+  .querySelector(".tour-head button")
+  .addEventListener("click", () => tour.close());
+previous.addEventListener("click", () => showStep(current - 1));
+next.addEventListener("click", () => {
+  if (current === steps.length - 1) tour.close();
+  else showStep(current + 1);
+});
+tour.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowRight" && current < steps.length - 1)
+    showStep(current + 1);
+  if (event.key === "ArrowLeft" && current > 0) showStep(current - 1);
+});
+tour.addEventListener("click", (event) => {
+  if (event.target === tour) tour.close();
+});
+tour.addEventListener("close", updateMotion);

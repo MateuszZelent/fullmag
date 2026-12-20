@@ -43,7 +43,24 @@ COPY deploy/backup-restore.mjs ./deploy/backup-restore.mjs
 COPY deploy/windows/install-hub.ps1 ./deploy/windows/install-hub.ps1
 COPY deploy/windows/update-hub.ps1 ./deploy/windows/update-hub.ps1
 COPY deploy/windows/prepare-hub.test.mjs ./deploy/windows/prepare-hub.test.mjs
-RUN node --test deploy/windows/prepare-hub.test.mjs
+COPY deploy/windows/hub-deps-cache.mjs ./deploy/windows/hub-deps-cache.mjs
+COPY deploy/windows/hub-deps-cache.test.mjs ./deploy/windows/hub-deps-cache.test.mjs
+RUN node --test deploy/windows/prepare-hub.test.mjs deploy/windows/hub-deps-cache.test.mjs
+# Verify full real workspace tsc (declaration: true) + vite build + prepare-hub on an external symlinked deps cache.
+RUN set -eu \
+    && EXT_DEPS=/tmp/ext-deps-smoke \
+    && STAGE=/tmp/stage-smoke/app-next \
+    && rm -rf "$EXT_DEPS" /tmp/stage-smoke \
+    && mkdir -p "$EXT_DEPS" "$STAGE" \
+    && LOCK_HASH="$(node deploy/windows/hub-deps-cache.mjs hash /app | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).lock_hash)")" \
+    && TMP_CACHE="$EXT_DEPS/$LOCK_HASH.tmp" \
+    && node deploy/windows/hub-deps-cache.mjs stage-manifests /app "$TMP_CACHE" >/dev/null \
+    && cp -a /app/node_modules "$TMP_CACHE/node_modules" \
+    && node deploy/windows/hub-deps-cache.mjs finalize "$TMP_CACHE" "$EXT_DEPS" "$LOCK_HASH" >/dev/null \
+    && tar -C /app --exclude=node_modules --exclude='*/dist' -cf - . | tar -C "$STAGE" -xf - \
+    && node deploy/windows/hub-deps-cache.mjs link "$STAGE" "$EXT_DEPS/$LOCK_HASH" "$LOCK_HASH" >/dev/null \
+    && (cd "$STAGE" && npm run build) \
+    && rm -rf "$EXT_DEPS" /tmp/stage-smoke
 RUN npm run typecheck && npm test
 
 # Keep the real API and dependencies cached across web-only iterations.

@@ -38,6 +38,7 @@ export interface ViewportHealthEngineContext {
   readonly theme: GuardianTheme;
   readonly reducedTransparency?: boolean;
   readonly iframeOffsetRect?: GuardianBoundingBox | null;
+  readonly isSoftwareWebGl?: boolean;
 }
 
 export interface FrameTimeBudgetEvaluation {
@@ -109,6 +110,7 @@ export function computeCanvasLuminanceEntropyBits(pngBuffer: Uint8Array | Buffer
  */
 export function evaluateFrameTimeBudget(
   frameDeltasMs: readonly number[],
+  options?: { readonly failP95Ms?: number; readonly failMaxBlockMs?: number },
 ): FrameTimeBudgetEvaluation {
   const finite = frameDeltasMs.filter((d) => Number.isFinite(d) && d >= 0);
   if (finite.length === 0) {
@@ -118,11 +120,13 @@ export function evaluateFrameTimeBudget(
   const maxDeltaMs = sorted[sorted.length - 1]!;
   const p95Index = Math.min(sorted.length - 1, Math.floor(0.95 * sorted.length));
   const p95Ms = sorted[p95Index]!;
+  const failP95Ms = options?.failP95Ms ?? 120;
+  const failMaxBlockMs = options?.failMaxBlockMs ?? 500;
 
-  if (maxDeltaMs > 500) {
+  if (maxDeltaMs > failMaxBlockMs) {
     return { status: "failed", p95Ms, maxDeltaMs, code: "UI_MAIN_THREAD_FREEZE" };
   }
-  if (p95Ms > 120) {
+  if (p95Ms > failP95Ms) {
     return { status: "failed", p95Ms, maxDeltaMs, code: "FRAME_TIME_P95_EXCEEDED" };
   }
   if (p95Ms > 50) {
@@ -257,11 +261,17 @@ export function evaluateViewportHealthSnapshot(
     }
   }
 
-  const frameEval = evaluateFrameTimeBudget(snapshot.frameDeltasMs);
+  const isSoftwareRenderer =
+    ctx.isSoftwareWebGl === true ||
+    /swiftshader|llvmpipe|software/i.test(snapshot.webglHealth?.renderer ?? "");
+  const failP95BudgetMs = isSoftwareRenderer ? 300 : 120;
+  const frameEval = evaluateFrameTimeBudget(snapshot.frameDeltasMs, {
+    failP95Ms: failP95BudgetMs,
+  });
   if ((frameEval.status === "failed" || frameEval.status === "warning") && frameEval.code) {
     const isFreeze = frameEval.code === "UI_MAIN_THREAD_FREEZE";
     const measured = Number((isFreeze ? frameEval.maxDeltaMs : frameEval.p95Ms).toFixed(1));
-    const threshold = isFreeze ? 500 : frameEval.status === "failed" ? 120 : 50;
+    const threshold = isFreeze ? 500 : frameEval.status === "failed" ? failP95BudgetMs : 50;
     findings.push({
       engine: "viewport_health",
       code: frameEval.code,
@@ -277,7 +287,7 @@ export function evaluateViewportHealthSnapshot(
       measured_value: measured,
       threshold_value: threshold,
       message: isFreeze
-        ? `Main thread froze for ${measured} ms (> 500 ms budget)`
+        ? `Main thread froze for ${measured} ms (> ${threshold} ms budget)`
         : `Frame-time p95 is ${measured} ms (> ${threshold} ms budget)`,
     });
   }

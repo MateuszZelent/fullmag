@@ -24,6 +24,7 @@ import {
   ANALYSIS_HYSTERESIS_SATURATION_PATH,
   ANALYSIS_HYSTERESIS_STAGE_SETTLE_TRACE_PATH,
   ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
+  ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
   DATA_DOMAIN_META_PATH,
   DATA_DOMAIN_TOPOLOGY_PATH,
   DATA_ANTENNA_FIELD_SOLUTION_PATH,
@@ -1237,6 +1238,10 @@ export class RealtimeInvalidationBridge {
           matchesStageScopedResource(
             resourceKey,
             ANALYSIS_HYSTERESIS_REVERSAL_FIELDS_PATH,
+          ) ||
+          matchesStageScopedResource(
+            resourceKey,
+            ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
           ),
         dependentRevision,
       );
@@ -1324,6 +1329,11 @@ export class RealtimeInvalidationBridge {
         matchesConcreteStageScopedResource(
           resourceKey,
           ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH,
+          stageId,
+        ) ||
+        matchesConcreteStageScopedResource(
+          resourceKey,
+          ANALYSIS_HYSTERESIS_SUPERVISOR_LOG_PATH,
           stageId,
         ),
       dependentRevision,

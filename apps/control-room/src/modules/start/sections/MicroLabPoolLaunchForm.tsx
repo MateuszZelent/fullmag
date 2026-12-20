@@ -131,10 +131,10 @@ export function MicroLabPoolLaunchForm({
   const [sharedFiles, setSharedFiles] = useState<MicroLabPoolInputFile[]>([]);
   const [attempted, setAttempted] = useState(false);
 
-  const isDirty =
-    name.trim() !== "B_ext Eigenmode Pool" ||
-    sharedFiles.length > 0 ||
-    scriptTemplate !== DEFAULT_POOL_SCRIPT_TEMPLATE;
+  const settings = { name, projectId, requestedDevice, partition, maxWorkers, numCpus, memoryGb, timeLimit, failurePolicy, bStart, bEnd, points };
+  const [initialSettings] = useState(settings);
+  const isDirty = sharedFiles.length > 0 || scriptTemplate !== DEFAULT_POOL_SCRIPT_TEMPLATE ||
+    (Object.keys(settings) as (keyof typeof settings)[]).some((key) => settings[key] !== initialSettings[key]);
 
   useEffect(() => {
     onDirtyChange?.(isDirty);

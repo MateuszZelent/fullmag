@@ -13,6 +13,7 @@ import {
   Play,
   Radar,
   RotateCcw,
+  ShieldCheck,
   Sigma,
   Sparkles,
   Table2,
@@ -42,6 +43,8 @@ import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveL
 import type { StageInitialStateChoice } from "@/kernel/runtime/studyStageInitialState";
 import type { KernelApi } from "@/kernel/types";
 import { buildHysteresisLoadPointIn3DInput } from "@/shared/domain/study/HysteresisChart";
+import { HysteresisSupervisorInspector } from "@/shared/domain/study/HysteresisSupervisorInspector";
+import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { Input } from "@/shared/ui/Input";
@@ -53,6 +56,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/shared/ui/Select";
+import { Switch } from "@/shared/ui/Switch";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import {
@@ -72,6 +76,7 @@ import {
   createDefaultStudyStageDraft,
   hysteresisFieldUnitScaleToTesla,
   readStageTextureAssignments,
+  seedCustomSupervisorDraftFromPriorMode,
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
   type StudyStageDraft,
@@ -377,10 +382,14 @@ function HysteresisStageInspectorPanelView({
     () => kernelFromCtx ?? createFallbackKernel(selection),
     [kernelFromCtx, selection],
   );
+  const rawSelectedStageId =
+    selection.ref?.type === "study-stage" ? selection.ref.stageId?.trim() : "";
   const stageId =
-    selection.ref?.type === "study-stage"
-      ? selection.ref.stageId
-      : hydratedDraft?.stageId || initialDraft?.stageId || "hyst_1";
+    (rawSelectedStageId && rawSelectedStageId !== "hysteresis"
+      ? rawSelectedStageId
+      : hydratedDraft?.stageId?.trim() ||
+        initialDraft?.stageId?.trim() ||
+        rawSelectedStageId) || "hyst_1";
 
   const [localBaseline, setLocalBaseline] = useState<StudyStageDraft>(() => {
     const base =
@@ -543,6 +552,11 @@ function HysteresisStageInspectorPanelView({
         {
           id: "live",
           label: "Live & Results",
+          commitModeOverride: "readOnly",
+        },
+        {
+          id: "supervisor",
+          label: "Supervisor",
           commitModeOverride: "readOnly",
         },
       ],
@@ -761,6 +775,13 @@ function HysteresisStageInspectorPanelView({
               mono: true,
               placeholder: "0, 0, 1",
               showWhen: (d) => d.orientationMode === "global",
+            },
+            {
+              type: "text",
+              key: "biasFieldMt",
+              label: "Constant bias field (mT)",
+              mono: true,
+              placeholder: "0, 0, 0 (optional)",
             },
             {
               type: "select",
@@ -1208,6 +1229,397 @@ function HysteresisStageInspectorPanelView({
           ],
         },
         {
+          id: "supervisor-control",
+          title: "Supervisor & Nucleation Control",
+          icon: ShieldCheck,
+          modeTabId: "authoring",
+          defaultOpen: false,
+          summary: (d) => {
+            const mode = d.supervisorMode ?? "off";
+            const labels: Record<string, string> = {
+              off: "Off",
+              conservative: "Conservative",
+              auto: "Auto",
+              pbc_realistic: "PBC Realistic",
+              custom: "Custom",
+            };
+            return labels[mode] ?? mode;
+          },
+          rows: [
+            {
+              type: "custom",
+              label: "Supervisor mode",
+              wide: true,
+              render: ({ draft, patchDraft }) => {
+                const mode = draft.supervisorMode ?? "off";
+                const isCustom = mode === "custom";
+                const presetSummary =
+                  mode === "conservative"
+                    ? [
+                        { label: "Adaptive shrink & rollback (depth 2)", state: "Auto" },
+                        { label: "Plateau accelerate", state: "Off" },
+                        { label: "Solver escalation (PG-BB → LLG)", state: "Auto" },
+                        { label: "Saddle perturbation probe", state: "Advise" },
+                        { label: "Thermal kick + quench (T=0)", state: "Off" },
+                        { label: "Voronoi grains / nucleation spot", state: "Advise" },
+                      ]
+                    : mode === "auto"
+                      ? [
+                          { label: "Adaptive step & rollback (depth 2)", state: "Auto" },
+                          { label: "Solver escalation (PG-BB → LLG)", state: "Auto" },
+                          { label: "Saddle perturbation probe", state: "Auto" },
+                          { label: "Thermal kick + quench (T=0)", state: "Auto (lane-gated)" },
+                          { label: "Voronoi grains / nucleation spot", state: "Advise" },
+                        ]
+                      : mode === "pbc_realistic"
+                        ? [
+                            { label: "Adaptive step & rollback (depth 2)", state: "Auto" },
+                            { label: "Solver escalation (PG-BB → LLG)", state: "Auto" },
+                            { label: "Saddle perturbation probe", state: "Auto" },
+                            { label: "Thermal kick + quench (T=0)", state: "Auto (lane-gated)" },
+                            { label: "Consider Voronoi grains", state: "Preflight Auto (PBC)" },
+                            { label: "Consider nucleation spot", state: "Advise" },
+                          ]
+                        : [];
+
+                return (
+                  <div
+                    className="grid gap-2.5 text-xs"
+                    data-testid="hysteresis-supervisor-authoring"
+                  >
+                    <div className="fm-inspector-row" data-layout="inline">
+                      <span className="fm-inspector-row__label">Control mode</span>
+                      <div className="fm-inspector-row__control">
+                        <Select
+                          value={mode}
+                          onValueChange={(nextMode) => {
+                            const typedNext = nextMode as NonNullable<
+                              StudyStageDraft["supervisorMode"]
+                            >;
+                            if (typedNext === "custom" && mode !== "custom") {
+                              patchDraft(
+                                seedCustomSupervisorDraftFromPriorMode(draft, mode),
+                              );
+                              return;
+                            }
+                            patchDraft({ supervisorMode: typedNext });
+                          }}
+                        >
+                          <SelectTrigger
+                            aria-label="Hysteresis supervisor mode"
+                            density="compact"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="off">Off</SelectItem>
+                            <SelectItem value="conservative">Conservative</SelectItem>
+                            <SelectItem value="auto">Auto</SelectItem>
+                            <SelectItem value="pbc_realistic">PBC Realistic</SelectItem>
+                            <SelectItem value="custom">Custom</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+
+                    {mode === "off" ? (
+                      <p className="m-0 text-xs text-[var(--fm-text-muted)]">
+                        Zero-overhead baseline sweep. Enable Auto or PBC Realistic for online rollback, plateau acceleration, and variational T = 0 saddle escape.
+                      </p>
+                    ) : null}
+
+                    {!isCustom && presetSummary.length > 0 ? (
+                      <div className="grid gap-1.5 rounded-[var(--fm-radius-field,10px)] border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2">
+                        {presetSummary.map((item) => (
+                          <div
+                            key={item.label}
+                            className="flex items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="text-[var(--fm-text-secondary)]">
+                              {item.label}
+                            </span>
+                            <Badge variant="secondary">{item.state}</Badge>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {isCustom ? (
+                      <div className="grid gap-2 rounded-[var(--fm-radius-field,10px)] border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[var(--fm-text-primary)]">
+                            Adaptive step &amp; rollback
+                          </span>
+                          <Switch
+                            aria-label="Adaptive step shrink and rollback"
+                            checked={draft.supervisorAdaptiveShrink ?? false}
+                            onCheckedChange={(checked) =>
+                              patchDraft({ supervisorAdaptiveShrink: checked })
+                            }
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[var(--fm-text-secondary)]">
+                            Accelerate flat plateaus
+                          </span>
+                          <Switch
+                            aria-label="Accelerate flat plateaus"
+                            checked={draft.supervisorAdaptiveGrow ?? false}
+                            onCheckedChange={(checked) =>
+                              patchDraft({ supervisorAdaptiveGrow: checked })
+                            }
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="grid gap-1">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
+                              ΔH min (mT)
+                            </span>
+                            <Input
+                              aria-label="Supervisor delta H min (mT)"
+                              className="h-fm-control-sm font-mono"
+                              placeholder="auto"
+                              value={draft.supervisorMinStepMt ?? ""}
+                              onChange={(e) =>
+                                patchDraft({ supervisorMinStepMt: e.target.value })
+                              }
+                            />
+                          </label>
+                          <label className="grid gap-1">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
+                              ΔH max (mT)
+                            </span>
+                            <Input
+                              aria-label="Supervisor delta H max (mT)"
+                              className="h-fm-control-sm font-mono"
+                              placeholder="auto"
+                              value={draft.supervisorMaxStepMt ?? ""}
+                              onChange={(e) =>
+                                patchDraft({ supervisorMaxStepMt: e.target.value })
+                              }
+                            />
+                          </label>
+                          <label className="grid gap-1">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
+                              max |Δm|
+                            </span>
+                            <Input
+                              aria-label="Supervisor max delta m"
+                              className="h-fm-control-sm font-mono"
+                              value={draft.supervisorMaxDm ?? "0.06"}
+                              onChange={(e) =>
+                                patchDraft({ supervisorMaxDm: e.target.value })
+                              }
+                            />
+                          </label>
+                          <label className="grid gap-1">
+                            <span className="text-xs text-[var(--fm-text-muted)]">
+                              Rollback depth (1–2)
+                            </span>
+                            <Select
+                              value={draft.supervisorRollbackDepth ?? "2"}
+                              onValueChange={(val) =>
+                                patchDraft({ supervisorRollbackDepth: val })
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label="Supervisor rollback depth"
+                                density="compact"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="1">1 point</SelectItem>
+                                <SelectItem value="2">2 points</SelectItem>
+                                <SelectItem value="3">3 points</SelectItem>
+                                <SelectItem value="4">4 points</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </label>
+                        </div>
+
+                        <div className="fm-inspector-row" data-layout="inline">
+                          <span className="fm-inspector-row__label">
+                            Solver escalation (PG-BB → LLG)
+                          </span>
+                          <div className="fm-inspector-row__control">
+                            <SegmentedControl
+                              aria-label="Solver escalation policy"
+                              options={[
+                                { value: "off", label: "Off" },
+                                { value: "advise", label: "Advise" },
+                                { value: "auto", label: "Auto" },
+                              ]}
+                              value={draft.supervisorSolverEscalation ?? "off"}
+                              onValueChange={(next: string) =>
+                                patchDraft({
+                                  supervisorSolverEscalation: next as NonNullable<
+                                    StudyStageDraft["supervisorSolverEscalation"]
+                                  >,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="fm-inspector-row" data-layout="inline">
+                          <span className="fm-inspector-row__label">
+                            Saddle perturbation probe
+                          </span>
+                          <div className="fm-inspector-row__control">
+                            <SegmentedControl
+                              aria-label="Saddle perturbation probe policy"
+                              options={[
+                                { value: "off", label: "Off" },
+                                { value: "advise", label: "Advise" },
+                                { value: "auto", label: "Auto" },
+                              ]}
+                              value={draft.supervisorPerturbationPolicy ?? "off"}
+                              onValueChange={(next: string) =>
+                                patchDraft({
+                                  supervisorPerturbationPolicy: next as NonNullable<
+                                    StudyStageDraft["supervisorPerturbationPolicy"]
+                                  >,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="fm-inspector-row" data-layout="inline">
+                          <span className="fm-inspector-row__label">
+                            Thermal kick + quench (T=0)
+                          </span>
+                          <div className="fm-inspector-row__control">
+                            <SegmentedControl
+                              aria-label="Thermal kick plus quench policy"
+                              options={[
+                                { value: "off", label: "Off" },
+                                { value: "advise", label: "Advise" },
+                                { value: "auto", label: "Auto" },
+                              ]}
+                              value={draft.supervisorThermalKickPolicy ?? "off"}
+                              onValueChange={(next: string) =>
+                                patchDraft({
+                                  supervisorThermalKickPolicy: next as NonNullable<
+                                    StudyStageDraft["supervisorThermalKickPolicy"]
+                                  >,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        {(draft.supervisorThermalKickPolicy ?? "off") !== "off" ? (
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="grid gap-1">
+                              <span className="text-xs text-[var(--fm-text-muted)]">
+                                T_kick (K)
+                              </span>
+                              <Input
+                                aria-label="Thermal kick temperature (K)"
+                                className="h-fm-control-sm font-mono"
+                                value={draft.supervisorThermalKickTempK ?? "150"}
+                                onChange={(e) =>
+                                  patchDraft({
+                                    supervisorThermalKickTempK: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label className="grid gap-1">
+                              <span className="text-xs text-[var(--fm-text-muted)]">
+                                Duration (ps)
+                              </span>
+                              <Input
+                                aria-label="Thermal kick duration (ps)"
+                                className="h-fm-control-sm font-mono"
+                                value={draft.supervisorThermalKickDurationPs ?? "50"}
+                                onChange={(e) =>
+                                  patchDraft({
+                                    supervisorThermalKickDurationPs: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+                        ) : null}
+
+                        <div className="fm-inspector-row" data-layout="inline">
+                          <span className="fm-inspector-row__label">
+                            Consider Voronoi grains
+                          </span>
+                          <div className="fm-inspector-row__control">
+                            <Select
+                              value={draft.supervisorGrainsPolicy ?? "off"}
+                              onValueChange={(next) =>
+                                patchDraft({
+                                  supervisorGrainsPolicy: next as NonNullable<
+                                    StudyStageDraft["supervisorGrainsPolicy"]
+                                  >,
+                                })
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label="Consider Voronoi grains policy"
+                                density="compact"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="off">Off</SelectItem>
+                                <SelectItem value="advise">Advise</SelectItem>
+                                <SelectItem value="preflight_auto">
+                                  Preflight Auto
+                                </SelectItem>
+                                <SelectItem value="restart_auto">
+                                  Restart Auto
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+
+                        <div className="fm-inspector-row" data-layout="inline">
+                          <span className="fm-inspector-row__label">
+                            Consider nucleation spot
+                          </span>
+                          <div className="fm-inspector-row__control">
+                            <Select
+                              value={draft.supervisorNucleationSpotPolicy ?? "off"}
+                              onValueChange={(next) =>
+                                patchDraft({
+                                  supervisorNucleationSpotPolicy: next as NonNullable<
+                                    StudyStageDraft["supervisorNucleationSpotPolicy"]
+                                  >,
+                                })
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label="Consider nucleation spot policy"
+                                density="compact"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="off">Off</SelectItem>
+                                <SelectItem value="advise">Advise</SelectItem>
+                                <SelectItem value="preflight_auto">
+                                  Preflight Auto
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              },
+            },
+          ],
+        },
+        {
           id: "storage-policy",
           title: "Snapshot Storage Policy",
           icon: Database,
@@ -1347,12 +1759,32 @@ function HysteresisStageInspectorPanelView({
               render: () => (
                 <HysteresisLiveProgressSummary
                   kernel={kernel}
-                  stageId={stageId}
+                  stageId={baseline.stageId || stageId}
                   onExecuteCommand={runCommand}
                   onOpenSheet={(pts) => {
                     setLiveSheetPoints(pts);
                     setSheetOpen(true);
                   }}
+                />
+              ),
+            },
+          ],
+        },
+        {
+          id: "supervisor-live",
+          title: "Supervisor Decision Log",
+          icon: ShieldCheck,
+          modeTabId: "supervisor",
+          defaultOpen: true,
+          rows: [
+            {
+              type: "custom",
+              label: "Decision timeline",
+              wide: true,
+              render: () => (
+                <HysteresisSupervisorInspector
+                  kernel={kernel}
+                  stageId={stageId}
                 />
               ),
             },
@@ -1380,6 +1812,7 @@ function HysteresisStageInspectorPanelView({
     algorithmsAvailable,
     autoFieldEstimate,
     autoFieldEstimateLoading,
+    baseline.stageId,
     fieldUnit,
     handleOpenDiagnosticSheetFromHeader,
     kernel,

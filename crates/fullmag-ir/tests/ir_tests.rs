@@ -2589,6 +2589,7 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2642,6 +2643,7 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2713,6 +2715,7 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2778,6 +2781,7 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2833,6 +2837,7 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Field {
                 name: "m".to_string(),
@@ -2894,6 +2899,7 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2944,6 +2950,7 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2994,6 +3001,7 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3050,6 +3058,7 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3118,6 +3127,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3184,6 +3194,7 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3252,6 +3263,7 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3320,6 +3332,7 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3388,6 +3401,7 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3507,6 +3521,7 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3591,6 +3606,7 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3667,6 +3683,7 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3710,6 +3727,7 @@ fn hysteresis_bias_field_is_optional_finite_and_round_trips() {
         circuit_id: None,
         bias_field_mT,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3811,6 +3829,7 @@ fn hysteresis_dynamics_round_trips_validates_and_rejects_llb() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: Some(custom_llg.clone()),
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3893,6 +3912,7 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3940,6 +3960,7 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3991,6 +4012,7 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -4036,6 +4058,7 @@ fn hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts() {
         circuit_id: None,
         bias_field_mT: None,
         dynamics: None,
+        supervisor: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -4104,6 +4127,139 @@ fn hysteresis_auto_field_schedule_validates_defaults_mixed_and_conflicts() {
     assert!(bad_errs.iter().any(|e| e.contains("adaptive_min_step_ratio")));
     assert!(bad_errs.iter().any(|e| e.contains("max_probe_field_mT")));
     assert!(bad_errs.iter().any(|e| e.contains("angular_policy")));
+}
+
+#[test]
+fn hysteresis_supervisor_ir_omits_none_roundtrips_custom_and_validates_contracts() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.study = StudyIR::Hysteresis {
+        field_min_mT: Some(-100.0),
+        field_max_mT: Some(100.0),
+        field_step_mT: Some(10.0),
+        field_values_mT: None,
+        field_unit_provenance: None,
+        direction: Some([1.0, 0.0, 0.0]),
+        orientation: None,
+        measurement_axis: MeasurementAxisIR::field_axis(),
+        angular_family: None,
+        initial_protocol: "positive_saturation".to_string(),
+        initial_state_ref: None,
+        saturation: None,
+        branch_mode: "major_loop".to_string(),
+        settle_pipeline: None,
+        storage: None,
+        field_schedule: None,
+        schedule_refinements: None,
+        adaptive_refinement: None,
+        auto_field_schedule: None,
+        minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
+        bias_field_mT: None,
+        dynamics: None,
+        supervisor: None,
+        sampling: SamplingIR {
+            outputs: vec![],
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    let baseline_json = serde_json::to_value(&ir.study).expect("serialize hysteresis without supervisor");
+    assert!(
+        baseline_json.get("supervisor").is_none(),
+        "supervisor: None must be omitted from JSON"
+    );
+    ir.validate().expect("hysteresis with supervisor=None must validate");
+
+    // Full custom supervisor payload round-trips and validates cleanly.
+    let custom = HysteresisSupervisorIR {
+        mode: HysteresisSupervisorModeIR::Custom,
+        adaptive_step: Some(AdaptiveFieldStepIR {
+            enable_shrink: true,
+            enable_grow: true,
+            min_step_mT: Some(0.25),
+            max_step_mT: Some(25.0),
+            rollback_depth: 3,
+            preserve_exact_fields_mT: vec![0.0, 10.0],
+            ..Default::default()
+        }),
+        solver_escalation: Some(ToolPolicyIR::Auto),
+        perturbation_probe: Some(SaddleProbeIR::default()),
+        thermal_kick: Some(ThermalKickPolicyIR::default()),
+        isothermal: None,
+        grains_policy: Some(ModelRealismPolicyIR::PreflightAuto),
+        grains_preset: Some(GrainsPresetIR {
+            axis_distribution: "in_plane".to_string(),
+            ..Default::default()
+        }),
+        nucleation_spot_policy: Some(ModelRealismPolicyIR::Advise),
+        nucleation_spot: Some(NucleationSpotIR::default()),
+        budget: Some(SupervisorBudgetIR::default()),
+    };
+    if let StudyIR::Hysteresis { supervisor, .. } = &mut ir.study {
+        *supervisor = Some(custom.clone());
+    }
+    ir.validate().expect("valid custom supervisor must validate");
+    let encoded = serde_json::to_string(&ir).expect("serialize ProblemIR with supervisor");
+    let decoded: ProblemIR = serde_json::from_str(&encoded).expect("deserialize ProblemIR with supervisor");
+    assert_eq!(decoded.study, ir.study);
+
+    // Invalid supervisor parameters fail closed through ProblemIR::validate().
+    if let StudyIR::Hysteresis { supervisor, .. } = &mut ir.study {
+        *supervisor = Some(HysteresisSupervisorIR {
+            mode: HysteresisSupervisorModeIR::Custom,
+            adaptive_step: Some(AdaptiveFieldStepIR {
+                rollback_depth: 0,
+                ..Default::default()
+            }),
+            perturbation_probe: Some(SaddleProbeIR {
+                angle_rad: 2.0,
+                min_energy_drop_rel: 0.0,
+                ..Default::default()
+            }),
+            thermal_kick: Some(ThermalKickPolicyIR {
+                quench_to_zero_K: false,
+                ..Default::default()
+            }),
+            nucleation_spot: Some(NucleationSpotIR {
+                scale: 1.5,
+                position_frac: [-0.1, 0.5, 0.5],
+                ..Default::default()
+            }),
+            budget: Some(SupervisorBudgetIR {
+                max_points_per_branch: 1,
+                max_restarts: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let errs = ir.validate().expect_err("invalid supervisor must fail validation");
+    assert!(errs.iter().any(|e| e.contains("rollback_depth")));
+    assert!(errs.iter().any(|e| e.contains("angle_rad")));
+    assert!(errs.iter().any(|e| e.contains("min_energy_drop_rel")));
+    assert!(errs.iter().any(|e| e.contains("quench_to_zero_K")));
+    assert!(errs.iter().any(|e| e.contains("scale")));
+    assert!(errs.iter().any(|e| e.contains("position_frac")));
+    assert!(errs.iter().any(|e| e.contains("max_points_per_branch")));
+    assert!(errs.iter().any(|e| e.contains("max_restarts")));
+
+    // StudyIRV04::Hysteresis accepts and validates supervisor wire payloads.
+    let v04_study: StudyIRV04 = serde_json::from_value(serde_json::json!({
+        "kind": "hysteresis",
+        "field_min_mT": -100.0,
+        "field_max_mT": 100.0,
+        "field_step_mT": 10.0,
+        "supervisor": { "mode": "pbc_realistic" },
+        "sampling": { "outputs": [] },
+        "spatial_representation": { "kind": "full_3d" }
+    }))
+    .expect("StudyIRV04::Hysteresis with supervisor must deserialize");
+    v04_study
+        .validate()
+        .expect("StudyIRV04::Hysteresis with supervisor must validate");
 }
 
 #[test]

@@ -118,6 +118,7 @@ export function MicroLabPoolMonitor({
                       <strong>{summary.completed_tasks}</strong> / {summary.total_tasks} shards completed
                     </span>
                     <span>· {summary.max_workers} parallel workers</span>
+                    {summary.queued_tasks > 0 && <span>· {summary.queued_tasks} queued</span>}
                     {summary.running_tasks > 0 && <span>· {summary.running_tasks} running</span>}
                     {summary.failed_tasks > 0 && (
                       <span className="fm-ml-pool-card__failed-count">
@@ -165,6 +166,13 @@ export function MicroLabPoolMonitor({
               </div>
 
               <div className="fm-ml-pool-card__progress-row">
+                {detail && detail.shards.length === summary.total_tasks && summary.total_tasks > 0 && summary.total_tasks <= 64 && (
+                  <div aria-hidden="true" className="fm-ml-shard-track">
+                    {detail.shards.map((shard) => (
+                      <span key={shard.shard_id} data-status={shard.status} title={`${shard.label} · ${shard.status}`} />
+                    ))}
+                  </div>
+                )}
                 <progress
                   aria-label={`${summary.name} shard completion`}
                   max={Math.max(1, summary.total_tasks)}
@@ -193,7 +201,7 @@ export function MicroLabPoolMonitor({
               {detail && detail.shards.length > 0 && (
                 <details className="fm-ml-log-details" open={summary.failed_tasks > 0}>
                   <summary>
-                    Shards ({detail.shards.length})
+                    Inspect shards ({detail.shards.length})
                     {summary.failed_tasks > 0
                       ? ` · ${summary.failed_tasks} with exceptions (click to inspect)`
                       : ""}

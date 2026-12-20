@@ -315,6 +315,7 @@ export interface StudyStageDraft {
   thetaDeg: string;
   phiDeg: string;
   customDirection: string;
+  biasFieldMt?: string;
   measurementAxis: string;
   measurementAxisCustomVector: string;
   fieldScheduleMode: string;
@@ -336,6 +337,21 @@ export interface StudyStageDraft {
   minorLoops: string;
   storagePolicy: string;
   storageEstimateAcknowledged: boolean;
+  supervisorMode?: "off" | "conservative" | "auto" | "pbc_realistic" | "custom";
+  supervisorAdaptiveShrink?: boolean;
+  supervisorAdaptiveGrow?: boolean;
+  supervisorMinStepMt?: string;
+  supervisorMaxStepMt?: string;
+  supervisorMaxDm?: string;
+  supervisorRollbackDepth?: string;
+  supervisorSolverEscalation?: "off" | "advise" | "auto";
+  supervisorPerturbationPolicy?: "off" | "advise" | "auto";
+  supervisorThermalKickPolicy?: "off" | "advise" | "auto";
+  supervisorThermalKickTempK?: string;
+  supervisorThermalKickDurationPs?: string;
+  supervisorGrainsPolicy?: "off" | "advise" | "preflight_auto" | "restart_auto";
+  supervisorNucleationSpotPolicy?: "off" | "advise" | "preflight_auto" | "restart_auto";
+  supervisorPreservedRaw?: JsonObject;
 }
 
 export interface StudyStageDraftValidation {
@@ -703,6 +719,7 @@ const DEFAULT_HYSTERESIS_STAGE_DRAFT: StudyStageDraft = {
   thetaDeg: "0",
   phiDeg: "0",
   customDirection: DEFAULT_HYSTERESIS_ORIENTATION_PRESET,
+  biasFieldMt: "",
   measurementAxis: DEFAULT_HYSTERESIS_MEASUREMENT_AXIS,
   measurementAxisCustomVector: "",
   fieldScheduleMode: "simple",
@@ -724,6 +741,20 @@ const DEFAULT_HYSTERESIS_STAGE_DRAFT: StudyStageDraft = {
   minorLoops: "[]",
   storagePolicy: JSON.stringify(DEFAULT_HYSTERESIS_STORAGE),
   storageEstimateAcknowledged: false,
+  supervisorMode: "off",
+  supervisorAdaptiveShrink: true,
+  supervisorAdaptiveGrow: true,
+  supervisorMinStepMt: "",
+  supervisorMaxStepMt: "",
+  supervisorMaxDm: "0.06",
+  supervisorRollbackDepth: "2",
+  supervisorSolverEscalation: "auto",
+  supervisorPerturbationPolicy: "auto",
+  supervisorThermalKickPolicy: "auto",
+  supervisorThermalKickTempK: "150",
+  supervisorThermalKickDurationPs: "50",
+  supervisorGrainsPolicy: "advise",
+  supervisorNucleationSpotPolicy: "advise",
 };
 
 function normalizeStudyStageItems(stages: unknown): readonly unknown[] {
@@ -1214,6 +1245,9 @@ export function createStudyStageDraft(
       thetaDeg,
       phiDeg,
       customDirection,
+      biasFieldMt: Array.isArray(record?.bias_field_mT)
+        ? record.bias_field_mT.join(", ")
+        : "",
       ...measurementAxisDraft,
       fieldScheduleMode,
       fieldSegments,
@@ -1259,7 +1293,10 @@ export function createStudyStageDraft(
         ? JSON.stringify(record.storage)
         : DEFAULT_HYSTERESIS_STAGE_DRAFT.storagePolicy,
       storageEstimateAcknowledged:
-        DEFAULT_HYSTERESIS_STAGE_DRAFT.storageEstimateAcknowledged,
+        asRecord(record?.storage)?.magnetization === "every_step"
+          ? true
+          : DEFAULT_HYSTERESIS_STAGE_DRAFT.storageEstimateAcknowledged,
+      ...hydrateHysteresisSupervisorDraft(record?.supervisor),
       ...physicalMetadata,
     };
   }
@@ -1828,6 +1865,9 @@ export function studyStageDraftToSceneStage(
     if (draft.initialStateRef.trim()) {
       result.initial_state_ref = draft.initialStateRef.trim();
     }
+    if (draft.biasFieldMt?.trim()) {
+      result.bias_field_mT = requiredVector3(draft.biasFieldMt, "bias_field_mT");
+    }
     if (orientation) result.orientation = orientation;
     if (saturation) result.saturation = saturation;
     if (settle_pipeline) result.settle_pipeline = settle_pipeline;
@@ -1835,6 +1875,8 @@ export function studyStageDraftToSceneStage(
     if (schedule_refinements) result.schedule_refinements = schedule_refinements;
     if (minor_loops) result.minor_loops = minor_loops;
     if (storage) result.storage = storage;
+    const supervisor = buildHysteresisSupervisorScenePayload(draft);
+    if (supervisor) result.supervisor = supervisor;
 
     result.hysteresis_torque_tolerance = torqueTolerance;
     result.torque_tolerance = torqueTolerance;
@@ -2243,6 +2285,9 @@ export function validateStudyStageDraft(
     }
     validateHysteresisInitialState(issues, draft);
     validateHysteresisOrientation(issues, draft);
+    if (draft.biasFieldMt?.trim()) {
+      validateOptionalVector3(issues, draft.biasFieldMt, "Constant bias field (mT)");
+    }
     validateHysteresisMeasurementAxis(issues, draft);
     if (draft.saturationMode && draft.saturationMode !== "none") {
       validatePositiveNumber(issues, draft.maxProbeField, "Max probe field", true);
@@ -2278,6 +2323,7 @@ export function validateStudyStageDraft(
       validateHysteresisStoragePolicy(issues, draft.storagePolicy);
       validateHysteresisStorageAcknowledgement(issues, draft);
     }
+    validateHysteresisSupervisorDraft(issues, draft);
 
     return issues;
   }
@@ -5020,6 +5066,449 @@ function asRecord(value: unknown): JsonRecord | null {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
     ? (value as JsonRecord)
     : null;
+}
+
+type SupervisorModeValue = NonNullable<StudyStageDraft["supervisorMode"]>;
+type SupervisorToolPolicyValue = NonNullable<StudyStageDraft["supervisorSolverEscalation"]>;
+type SupervisorRealismPolicyValue = NonNullable<StudyStageDraft["supervisorGrainsPolicy"]>;
+
+const SUPERVISOR_MODES: readonly SupervisorModeValue[] = [
+  "off",
+  "conservative",
+  "auto",
+  "pbc_realistic",
+  "custom",
+];
+const SUPERVISOR_TOOL_POLICIES: readonly SupervisorToolPolicyValue[] = [
+  "off",
+  "advise",
+  "auto",
+];
+const SUPERVISOR_REALISM_POLICIES: readonly SupervisorRealismPolicyValue[] = [
+  "off",
+  "advise",
+  "preflight_auto",
+  "restart_auto",
+];
+
+function parseSupervisorMode(value: unknown): SupervisorModeValue {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase() as SupervisorModeValue;
+    if (SUPERVISOR_MODES.includes(normalized)) return normalized;
+  }
+  return "off";
+}
+
+function parseSupervisorToolPolicy(
+  value: unknown,
+  fallback: SupervisorToolPolicyValue,
+): SupervisorToolPolicyValue {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase() as SupervisorToolPolicyValue;
+    if (SUPERVISOR_TOOL_POLICIES.includes(normalized)) return normalized;
+  }
+  return fallback;
+}
+
+function parseSupervisorRealismPolicy(
+  value: unknown,
+  fallback: SupervisorRealismPolicyValue,
+): SupervisorRealismPolicyValue {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase() as SupervisorRealismPolicyValue;
+    if (SUPERVISOR_REALISM_POLICIES.includes(normalized)) return normalized;
+  }
+  return fallback;
+}
+
+export interface HysteresisSupervisorEffectiveDefaults {
+  readonly supervisorAdaptiveShrink: boolean;
+  readonly supervisorAdaptiveGrow: boolean;
+  readonly supervisorSolverEscalation: SupervisorToolPolicyValue;
+  readonly supervisorPerturbationPolicy: SupervisorToolPolicyValue;
+  readonly supervisorThermalKickPolicy: SupervisorToolPolicyValue;
+  readonly supervisorGrainsPolicy: SupervisorRealismPolicyValue;
+  readonly supervisorNucleationSpotPolicy: SupervisorRealismPolicyValue;
+}
+
+/**
+ * Effective tool defaults for each Hysteresis Supervisor mode, matching
+ * `crates/fullmag-plan/src/hysteresis_supervisor.rs` 1:1.
+ *
+ * In particular, `custom` defaults every omitted tool to `Off` / `false`
+ * so sparse authored custom scripts are never inflated into active tools.
+ */
+export function supervisorPresetEffectiveDefaults(
+  mode: NonNullable<StudyStageDraft["supervisorMode"]>,
+): HysteresisSupervisorEffectiveDefaults {
+  switch (mode) {
+    case "conservative":
+      return {
+        supervisorAdaptiveShrink: true,
+        supervisorAdaptiveGrow: false,
+        supervisorSolverEscalation: "auto",
+        supervisorPerturbationPolicy: "advise",
+        supervisorThermalKickPolicy: "off",
+        supervisorGrainsPolicy: "advise",
+        supervisorNucleationSpotPolicy: "advise",
+      };
+    case "auto":
+      return {
+        supervisorAdaptiveShrink: true,
+        supervisorAdaptiveGrow: true,
+        supervisorSolverEscalation: "auto",
+        supervisorPerturbationPolicy: "auto",
+        supervisorThermalKickPolicy: "auto",
+        supervisorGrainsPolicy: "advise",
+        supervisorNucleationSpotPolicy: "advise",
+      };
+    case "pbc_realistic":
+      return {
+        supervisorAdaptiveShrink: true,
+        supervisorAdaptiveGrow: true,
+        supervisorSolverEscalation: "auto",
+        supervisorPerturbationPolicy: "auto",
+        supervisorThermalKickPolicy: "auto",
+        supervisorGrainsPolicy: "preflight_auto",
+        supervisorNucleationSpotPolicy: "advise",
+      };
+    case "off":
+    case "custom":
+    default:
+      return {
+        supervisorAdaptiveShrink: false,
+        supervisorAdaptiveGrow: false,
+        supervisorSolverEscalation: "off",
+        supervisorPerturbationPolicy: "off",
+        supervisorThermalKickPolicy: "off",
+        supervisorGrainsPolicy: "off",
+        supervisorNucleationSpotPolicy: "off",
+      };
+  }
+}
+
+/**
+ * Builds the draft patch when the user interactively transitions from a preset
+ * mode (`off` / `conservative` / `auto` / `pbc_realistic`) to `custom` in the
+ * Inspector UI, seeding controls from the prior preset's effective defaults
+ * (plus any preserved preset overrides already attached to the draft).
+ */
+export function seedCustomSupervisorDraftFromPriorMode(
+  draft: StudyStageDraft,
+  priorMode: NonNullable<StudyStageDraft["supervisorMode"]>,
+): Partial<StudyStageDraft> {
+  const preserved = asRecord(draft.supervisorPreservedRaw);
+  const seeded = hydrateHysteresisSupervisorDraft({
+    ...(preserved && preserved.mode === priorMode ? preserved : {}),
+    mode: priorMode,
+  });
+  return {
+    ...seeded,
+    supervisorMode: "custom",
+    supervisorPreservedRaw: draft.supervisorPreservedRaw,
+  };
+}
+
+function hydrateHysteresisSupervisorDraft(raw: unknown): Partial<StudyStageDraft> {
+  if (typeof raw === "string") {
+    const mode = parseSupervisorMode(raw);
+    return {
+      supervisorMode: mode,
+      ...supervisorPresetEffectiveDefaults(mode),
+      supervisorMinStepMt: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMinStepMt,
+      supervisorMaxStepMt: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMaxStepMt,
+      supervisorMaxDm: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMaxDm,
+      supervisorRollbackDepth: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorRollbackDepth,
+      supervisorThermalKickTempK: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickTempK,
+      supervisorThermalKickDurationPs: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickDurationPs,
+      supervisorPreservedRaw: { mode },
+    };
+  }
+  const sup = asRecord(raw);
+  if (!sup) {
+    return {
+      supervisorMode: "off",
+      supervisorAdaptiveShrink: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorAdaptiveShrink,
+      supervisorAdaptiveGrow: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorAdaptiveGrow,
+      supervisorMinStepMt: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMinStepMt,
+      supervisorMaxStepMt: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMaxStepMt,
+      supervisorMaxDm: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMaxDm,
+      supervisorRollbackDepth: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorRollbackDepth,
+      supervisorSolverEscalation: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorSolverEscalation,
+      supervisorPerturbationPolicy: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorPerturbationPolicy,
+      supervisorThermalKickPolicy: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickPolicy,
+      supervisorThermalKickTempK: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickTempK,
+      supervisorThermalKickDurationPs: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickDurationPs,
+      supervisorGrainsPolicy: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorGrainsPolicy,
+      supervisorNucleationSpotPolicy: DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorNucleationSpotPolicy,
+      supervisorPreservedRaw: undefined,
+    };
+  }
+  const mode = parseSupervisorMode(sup.mode);
+  const defaults = supervisorPresetEffectiveDefaults(mode);
+  const adaptive = asRecord(sup.adaptive_step);
+  const probe = asRecord(sup.perturbation_probe);
+  const thermal = asRecord(sup.thermal_kick);
+  const durationSeconds =
+    typeof thermal?.duration_s === "number" && Number.isFinite(thermal.duration_s)
+      ? thermal.duration_s
+      : null;
+  const durationPs =
+    durationSeconds !== null
+      ? Number((durationSeconds * 1e12).toPrecision(6)).toString()
+      : (DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickDurationPs ?? "50");
+
+  return {
+    supervisorMode: mode,
+    supervisorAdaptiveShrink:
+      typeof adaptive?.enable_shrink === "boolean"
+        ? adaptive.enable_shrink
+        : defaults.supervisorAdaptiveShrink,
+    supervisorAdaptiveGrow:
+      typeof adaptive?.enable_grow === "boolean"
+        ? adaptive.enable_grow
+        : defaults.supervisorAdaptiveGrow,
+    supervisorMinStepMt: scalarText(adaptive?.min_step_mT, ""),
+    supervisorMaxStepMt: scalarText(adaptive?.max_step_mT, ""),
+    supervisorMaxDm: scalarText(
+      adaptive?.max_dm,
+      DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorMaxDm ?? "0.06",
+    ),
+    supervisorRollbackDepth: scalarText(
+      adaptive?.rollback_depth,
+      DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorRollbackDepth ?? "2",
+    ),
+    supervisorSolverEscalation: parseSupervisorToolPolicy(
+      sup.solver_escalation,
+      defaults.supervisorSolverEscalation,
+    ),
+    supervisorPerturbationPolicy: parseSupervisorToolPolicy(
+      probe?.policy,
+      defaults.supervisorPerturbationPolicy,
+    ),
+    supervisorThermalKickPolicy: parseSupervisorToolPolicy(
+      thermal?.policy,
+      defaults.supervisorThermalKickPolicy,
+    ),
+    supervisorThermalKickTempK: scalarText(
+      thermal?.temperature_K,
+      DEFAULT_HYSTERESIS_STAGE_DRAFT.supervisorThermalKickTempK ?? "150",
+    ),
+    supervisorThermalKickDurationPs: durationPs,
+    supervisorGrainsPolicy: parseSupervisorRealismPolicy(
+      sup.grains_policy,
+      defaults.supervisorGrainsPolicy,
+    ),
+    supervisorNucleationSpotPolicy: parseSupervisorRealismPolicy(
+      sup.nucleation_spot_policy,
+      defaults.supervisorNucleationSpotPolicy,
+    ),
+    supervisorPreservedRaw: sup as JsonObject,
+  };
+}
+
+function isNonEmptySupervisorOverrideValue(value: unknown): value is JsonValue {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") {
+    return Object.keys(value as Record<string, unknown>).length > 0;
+  }
+  return true;
+}
+
+const SUPERVISOR_SHARED_PRESERVED_KEYS = [
+  "isothermal",
+  "grains_preset",
+  "nucleation_spot",
+  "budget",
+] as const;
+
+const SUPERVISOR_PRESET_OVERRIDE_KEYS = [
+  "adaptive_step",
+  "solver_escalation",
+  "perturbation_probe",
+  "thermal_kick",
+  "isothermal",
+  "grains_policy",
+  "grains_preset",
+  "nucleation_spot_policy",
+  "nucleation_spot",
+  "budget",
+] as const;
+
+function buildHysteresisSupervisorScenePayload(
+  draft: StudyStageDraft,
+): JsonObject | null {
+  const mode = draft.supervisorMode ?? "off";
+  const preserved = asRecord(draft.supervisorPreservedRaw);
+  if (mode === "off") {
+    return preserved && preserved.mode === "off" ? { mode: "off" } : null;
+  }
+  if (mode !== "custom") {
+    const payload: JsonObject = { mode };
+    if (preserved) {
+      // Preserve ALL non-empty user-authored preset overrides (`adaptive_step`,
+      // `solver_escalation`, `perturbation_probe`, `thermal_kick`, `isothermal`,
+      // `grains_policy`, `grains_preset`, `nucleation_spot_policy`,
+      // `nucleation_spot`, `budget`) unless the user explicitly switched AWAY
+      // from a serialized `custom` payload into a preset (where carrying over
+      // `custom`'s explicit tool policies would suppress the chosen preset).
+      const keysToPreserve =
+        preserved.mode === "custom"
+          ? SUPERVISOR_SHARED_PRESERVED_KEYS
+          : SUPERVISOR_PRESET_OVERRIDE_KEYS;
+      for (const key of keysToPreserve) {
+        const value = preserved[key];
+        if (isNonEmptySupervisorOverrideValue(value)) {
+          payload[key] = value;
+        }
+      }
+    }
+    return payload;
+  }
+
+  const prevAdaptive = asRecord(preserved?.adaptive_step);
+  const prevProbe = asRecord(preserved?.perturbation_probe);
+  const prevThermal = asRecord(preserved?.thermal_kick);
+
+  const maxDm = Number((draft.supervisorMaxDm ?? "0.06").trim());
+  const rollbackDepth = Number((draft.supervisorRollbackDepth ?? "2").trim());
+  const minStepRaw = (draft.supervisorMinStepMt ?? "").trim();
+  const maxStepRaw = (draft.supervisorMaxStepMt ?? "").trim();
+  const minStep = minStepRaw ? Number(minStepRaw) : null;
+  const maxStep = maxStepRaw ? Number(maxStepRaw) : null;
+
+  const adaptiveStep: JsonObject = {
+    ...(prevAdaptive ? (prevAdaptive as JsonObject) : {}),
+    enable_shrink: draft.supervisorAdaptiveShrink ?? false,
+    enable_grow: draft.supervisorAdaptiveGrow ?? false,
+    max_dm: Number.isFinite(maxDm) && maxDm > 0 ? maxDm : 0.06,
+    rollback_depth:
+      Number.isInteger(rollbackDepth) && rollbackDepth >= 1 && rollbackDepth <= 4
+        ? rollbackDepth
+        : 2,
+  };
+  if (minStep !== null && Number.isFinite(minStep) && minStep > 0) {
+    adaptiveStep.min_step_mT = minStep;
+  } else {
+    delete adaptiveStep.min_step_mT;
+  }
+  if (maxStep !== null && Number.isFinite(maxStep) && maxStep > 0) {
+    adaptiveStep.max_step_mT = maxStep;
+  } else {
+    delete adaptiveStep.max_step_mT;
+  }
+
+  const perturbationProbe: JsonObject = {
+    ...(prevProbe ? (prevProbe as JsonObject) : {}),
+    policy: draft.supervisorPerturbationPolicy ?? "off",
+  };
+
+  const tempK = Number((draft.supervisorThermalKickTempK ?? "150").trim());
+  const durationPs = Number((draft.supervisorThermalKickDurationPs ?? "50").trim());
+  const thermalKick: JsonObject = {
+    ...(prevThermal ? (prevThermal as JsonObject) : {}),
+    policy: draft.supervisorThermalKickPolicy ?? "off",
+    temperature_K: Number.isFinite(tempK) && tempK > 0 ? tempK : 150.0,
+    duration_s:
+      Number.isFinite(durationPs) && durationPs > 0
+        ? durationPs * 1e-12
+        : 50e-12,
+    quench_to_zero_K:
+      typeof prevThermal?.quench_to_zero_K === "boolean"
+        ? prevThermal.quench_to_zero_K
+        : true,
+  };
+
+  const payload: JsonObject = {
+    mode: "custom",
+    adaptive_step: adaptiveStep,
+    solver_escalation: draft.supervisorSolverEscalation ?? "off",
+    perturbation_probe: perturbationProbe,
+    thermal_kick: thermalKick,
+    grains_policy: draft.supervisorGrainsPolicy ?? "off",
+    nucleation_spot_policy: draft.supervisorNucleationSpotPolicy ?? "off",
+  };
+  if (preserved?.grains_preset) {
+    payload.grains_preset = preserved.grains_preset as JsonValue;
+  }
+  if (preserved?.nucleation_spot) {
+    payload.nucleation_spot = preserved.nucleation_spot as JsonValue;
+  }
+  if (preserved?.isothermal) {
+    payload.isothermal = preserved.isothermal as JsonValue;
+  }
+  if (preserved?.budget) {
+    payload.budget = preserved.budget as JsonValue;
+  }
+  return payload;
+}
+
+function validateHysteresisSupervisorDraft(
+  issues: StudyStageDraftValidation[],
+  draft: StudyStageDraft,
+): void {
+  if (draft.supervisorMode !== "custom") return;
+
+  const maxDm = Number((draft.supervisorMaxDm ?? "").trim());
+  if (!Number.isFinite(maxDm) || maxDm <= 0 || maxDm > 2) {
+    issues.push({
+      message: "Supervisor max |Δm| must be finite and in (0, 2].",
+      severity: "error",
+    });
+  }
+  const depth = Number((draft.supervisorRollbackDepth ?? "").trim());
+  if (!Number.isInteger(depth) || depth < 1 || depth > 4) {
+    issues.push({
+      message: "Supervisor rollback depth must be an integer from 1 to 4.",
+      severity: "error",
+    });
+  }
+  const minRaw = (draft.supervisorMinStepMt ?? "").trim();
+  const maxRaw = (draft.supervisorMaxStepMt ?? "").trim();
+  const minVal = minRaw ? Number(minRaw) : null;
+  const maxVal = maxRaw ? Number(maxRaw) : null;
+  if (minRaw && (minVal === null || !Number.isFinite(minVal) || minVal <= 0)) {
+    issues.push({
+      message: "Supervisor ΔH min (mT) must be a positive finite number.",
+      severity: "error",
+    });
+  }
+  if (maxRaw && (maxVal === null || !Number.isFinite(maxVal) || maxVal <= 0)) {
+    issues.push({
+      message: "Supervisor ΔH max (mT) must be a positive finite number.",
+      severity: "error",
+    });
+  }
+  if (
+    minVal !== null &&
+    maxVal !== null &&
+    Number.isFinite(minVal) &&
+    Number.isFinite(maxVal) &&
+    minVal > maxVal
+  ) {
+    issues.push({
+      message: "Supervisor ΔH min (mT) must not exceed ΔH max (mT).",
+      severity: "error",
+    });
+  }
+  if (draft.supervisorThermalKickPolicy === "auto") {
+    const tempK = Number((draft.supervisorThermalKickTempK ?? "").trim());
+    if (!Number.isFinite(tempK) || tempK <= 0) {
+      issues.push({
+        message: "Thermal kick T_kick (K) must be a positive finite number.",
+        severity: "error",
+      });
+    }
+    const durPs = Number((draft.supervisorThermalKickDurationPs ?? "").trim());
+    if (!Number.isFinite(durPs) || durPs <= 0) {
+      issues.push({
+        message: "Thermal kick duration (ps) must be a positive finite number.",
+        severity: "error",
+      });
+    }
+  }
 }
 
 export type FrequencyDomainAuthoringView =

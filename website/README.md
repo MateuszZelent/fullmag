@@ -1,6 +1,12 @@
 # FullMag public website
 
-The public site is a small standalone static website. It uses the project’s existing brand, screenshots, documentation links and licensed Inter font. The magnetic field in the hero is an analytic unit-vector illustration rendered in the browser. The gallery links to the sources of the documented examples.
+The public site is a small standalone static website. It uses the project’s existing brand, screenshots, documentation links and licensed Inter font. The hero illustrates the VPW34-TJ8562 magnetic tunnel junction from [the vortex tutorial](../public_docs/site/tutorials/vortex-mtj-inl-vpw34.md). The layer spacing and playback time are schematic. The analytic magnetization field in `field-model.js` drives the arrows and colours in `device.js`. The top surface changes while the device and camera stay fixed during playback. A user can still drag to inspect the field, select another texture or pause the animation.
+
+The product tour uses three Control Room captures from [one periodic film study](../public_docs/site/tutorials/control-room-magnonic-crystal-fmr.md). The mesh and pulse response belong to the FEM GPU calculation. The bulk mode is from the FEM CPU eigensolve. The two boundary diagrams are schematic sections. Check the [published switching times](../public_docs/site/validation/mumag-sp4-fem-fdm-study.md) before editing the comparison with OOMMF.
+
+The homepage and Authors page share `header.html`, `footer.html` and `site/navigation.js`. Public Sphinx pages render the same `header.html` and use `site/theme.css`, `site/product-chrome.css`, `site/product-navigation.js`, and the same Inter font and project icon. Documentation-specific layouts and styles live in `public_docs/site/_templates` and `public_docs/site/_static/fullmag-public.css`; the Control Room iframe retains its application palette. The adapted Clarity templates use the [MIT community license](../public_docs/site/_static/LICENSE-Clarity-MIT.txt) and retain the theme attribution. The author order and affiliations follow [the Zenodo record](../.zenodo.json), and roles follow the [acknowledgements](../public_docs/site/acknowledgements/index.md). The citation and download both use [CITATION.bib](../CITATION.bib). Keep the project DOI for all versions separate from the DOI of a specific release.
+
+The website uses a light and dark palette in `site/theme.css`. Both public domains use the same [theme preference script](../public_docs/site/_static/fullmag-theme-preference.js). On HTTPS at `fullmag.mzelent.pl` and `docs.fullmag.mzelent.pl`, an explicit light/dark choice or a return to the system preference is shared via a first-party Secure, SameSite=Lax cookie scoped to `fullmag.mzelent.pl`. Existing local choices migrate on the first visit if there is no shared preference yet. Previews and offline documentation continue to use local storage. Embedded documentation follows Control Room. The canvas redraws its layer labels and shadows when the theme changes.
 
 ## Preview and verification
 
@@ -16,12 +22,16 @@ Open `http://127.0.0.1:4180`. Choose an empty output directory for each packagin
 ```sh
 python -B -m unittest discover -s website/tests -p 'test_*.py' -v
 node --check website/site/main.js
-node website/tests/redirects.test.mjs
+node --check website/site/navigation.js
+node --check website/site/device.js
+node --test website/tests/*.test.mjs
 # With the preview server running, use the browser smoke checks.
 npm ci --prefix website
 npm exec --prefix website -- playwright install chromium --only-shell
-npm run --prefix website test:browser
+FULLMAG_WEBSITE_PREVIEW_DIR=/tmp/fullmag-website-preview npm run --prefix website test:browser
 ```
+
+The cross-origin smoke check serves the packaged site and exercises the documentation theme adapter in an offline browser fixture. Set `FULLMAG_DOCS_PREVIEW_DIR` to a rendered Sphinx HTML directory to exercise the actual documentation pages as well, including the shared header, responsive sidebars, search, and active navigation.
 
 ## Production deployment and documentation cutover
 

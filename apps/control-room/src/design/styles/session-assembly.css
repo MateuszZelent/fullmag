@@ -1,0 +1,333 @@
+/* Independent two-stage startup host layout. No stacking context is created here
+   so dialog.fm-assembly stays above every shell layer without showModal(). */
+.fm-startup-root,
+.fm-startup-app {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+/* Keep standalone inline SessionAssembly (e.g. session reconnect / tests) above tab strips. */
+.fm-instance-stage:has(dialog.fm-assembly) {
+  z-index: 3;
+}
+dialog.fm-assembly {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--fm-z-toast) + 20);
+  box-sizing: border-box;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: none;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-rows: minmax(10rem, min(52dvh, 36rem)) auto auto auto;
+  align-content: safe center;
+  justify-items: center;
+  padding: clamp(12px, 2.6vh, 32px) 16px;
+  gap: clamp(12px, 2.5vh, 28px);
+  color: var(--fm-text-primary);
+  background: radial-gradient(
+      ellipse at 50% 35%,
+      color-mix(in srgb, var(--fm-accent) 11%, transparent),
+      transparent 58%
+    )
+    var(--fm-bg-app);
+}
+dialog.fm-assembly::backdrop {
+  background: transparent;
+}
+.fm-assembly__brand {
+  position: absolute;
+  inset: 20px auto auto 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 650;
+}
+.fm-assembly__brand span {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: url("/brand/fullmag-logo-vector.svg") center / contain no-repeat;
+}
+[data-theme="light"] .fm-assembly__brand span {
+  background-image: url("/brand/fullmag-logo-mark-light.svg");
+}
+.fm-assembly__hud [data-assembly-phase]:empty::before {
+  content: attr(data-assembly-phase);
+}
+.fm-assembly__stage {
+  width: min(100%, 62rem);
+  min-height: 0;
+  position: relative;
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--fm-accent) 13%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+}
+.fm-assembly__stage::before,
+.fm-assembly__stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid color-mix(in srgb, var(--fm-accent) 40%, transparent);
+  border-radius: 6px;
+  pointer-events: none;
+  clip-path: polygon(
+    0 0,
+    22px 0,
+    22px 100%,
+    0 100%,
+    0 calc(100% - 22px),
+    100% calc(100% - 22px),
+    100% 100%,
+    calc(100% - 22px) 100%,
+    calc(100% - 22px) 0,
+    100% 0,
+    100% 22px,
+    0 22px
+  );
+}
+.fm-assembly__stage::after {
+  transform: scaleX(-1);
+}
+.fm-assembly__stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+.fm-assembly__guide {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--fm-accent);
+  pointer-events: none;
+}
+.fm-assembly__stage canvas[data-drawn] + .fm-assembly__guide {
+  opacity: 0;
+}
+.fm-assembly__stage canvas:not([data-interactive]) ~ .fm-assembly__controls,
+.fm-assembly:not([data-hydrated]) .fm-assembly__actions {
+  visibility: hidden;
+}
+@keyframes fm-assembly-trace {
+  to {
+    stroke-dashoffset: -347.67;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fm-assembly__stage canvas:not([data-drawn], [data-paused]) + .fm-assembly__guide .fm-assembly__trace {
+    animation: fm-assembly-trace 1.8s linear infinite;
+  }
+  .fm-assembly__guide {
+    transition: opacity 240ms ease-out;
+  }
+}
+.fm-assembly__stage canvas[data-animated] + .fm-assembly__guide {
+  transition: opacity 240ms ease-out;
+}
+.fm-assembly__stage canvas:active {
+  cursor: grabbing;
+}
+.fm-assembly__hud {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px;
+  pointer-events: none;
+  font: 11px/1.5 var(--fm-font-mono);
+  color: var(--fm-text-secondary);
+}
+.fm-assembly__hud span {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+.fm-assembly__controls {
+  position: absolute;
+  inset: auto auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fm-assembly__controls button {
+  min-width: 34px;
+  min-height: 34px;
+}
+.fm-assembly__controls .fm-assembly__play-anyway {
+  padding-inline: 10px;
+  gap: 6px;
+  margin-left: 4px;
+  font-size: 12px;
+}
+.fm-assembly__stage canvas:not([data-reduced-motion]) ~ .fm-assembly__controls [data-assembly-action="play-anyway"],
+.fm-assembly__stage canvas:not([data-animated]) ~ .fm-assembly__controls [data-assembly-action="pause"],
+.fm-assembly__stage canvas:not([data-paused]) ~ .fm-assembly__controls [data-assembly-action="pause"] .lucide-play,
+.fm-assembly__stage canvas[data-paused] ~ .fm-assembly__controls [data-assembly-action="pause"] .lucide-pause {
+  display: none;
+}
+.fm-assembly__copy {
+  display: grid;
+  gap: 8px;
+  text-align: center;
+}
+.fm-assembly__copy h1 {
+  margin: 0;
+  font-size: clamp(23px, 3vw, 38px);
+  line-height: 1.16;
+  font-weight: 650;
+  letter-spacing: -0.043em;
+  text-wrap: balance;
+}
+.fm-assembly__copy p {
+  margin: 0;
+  color: var(--fm-text-secondary);
+  font-size: 14px;
+  text-wrap: balance;
+}
+.fm-assembly__milestones {
+  width: min(100%, 28rem);
+  display: grid;
+  gap: 12px;
+}
+.fm-assembly__meter:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4ch;
+  align-items: center;
+  gap: 1rem;
+  color: var(--fm-text-primary);
+  font: 600 13px/1.2 var(--fm-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.fm-assembly__meter::after {
+  content: attr(data-percent) "%";
+  justify-self: end;
+}
+.fm-assembly__meter progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  color: var(--fm-accent);
+  background: color-mix(in srgb, var(--fm-border-control) 35%, transparent);
+  accent-color: var(--fm-accent);
+}
+.fm-assembly__meter progress::-webkit-progress-bar {
+  background: transparent;
+}
+.fm-assembly__meter progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--fm-accent-strong), var(--fm-accent));
+  border-radius: inherit;
+}
+.fm-assembly__meter progress::-moz-progress-bar {
+  background: linear-gradient(90deg, var(--fm-accent-strong), var(--fm-accent));
+  border-radius: inherit;
+}
+.fm-assembly__steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+}
+.fm-assembly__steps li {
+  padding: 0 4px;
+  justify-content: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fm-text-secondary);
+  font-size: 13px;
+}
+.fm-assembly__steps li span {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font: 11px var(--fm-font-mono);
+}
+.fm-assembly__steps li[aria-current] {
+  font-weight: 600;
+  color: var(--fm-text-primary);
+}
+.fm-assembly__steps li[aria-current] span {
+  background: var(--fm-accent);
+  color: var(--fm-bg-app);
+  border: none;
+}
+.fm-assembly__steps li[data-step="done"] span,
+.fm-assembly[data-complete] .fm-assembly__steps li[aria-current] span {
+  color: var(--fm-success);
+  background: transparent;
+  border: 1px solid currentColor;
+}
+.fm-assembly__steps li[data-step="error"] span {
+  background: var(--fm-danger);
+  color: var(--fm-bg-app);
+}
+.fm-assembly__actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+@media (max-width: 580px) {
+  dialog.fm-assembly {
+    grid-template-rows: minmax(14rem, min(43dvh, 25rem)) auto auto auto;
+  }
+  .fm-assembly__steps {
+    gap: 6px;
+  }
+  .fm-assembly__steps li {
+    flex-direction: column;
+    font-size: 12px;
+    padding: 0;
+  }
+  .fm-assembly__hud span + span {
+    display: none;
+  }
+  .fm-assembly__hud {
+    padding: 8px;
+  }
+}
+@media (max-height: 760px) {
+  .fm-assembly__brand {
+    display: none;
+  }
+}
+@media (max-height: 520px) {
+  .fm-assembly__hud {
+    visibility: hidden;
+  }
+}
+@media (forced-colors: active) {
+  .fm-assembly__stage {
+    display: none;
+  }
+  dialog.fm-assembly {
+    grid-template-rows: auto;
+  }
+  .fm-assembly__meter progress {
+    appearance: auto;
+  }
+}

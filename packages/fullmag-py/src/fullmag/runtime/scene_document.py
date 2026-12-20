@@ -2558,6 +2558,16 @@ def builder_overrides_from_scene_document(
                         "eigen_equilibrium_mechanics", "eigen_mechanical_damping_policy",
                         "frequency_include_mechanics", "frequency_equilibrium_mechanics",
                         "frequency_mechanical_damping_policy", "frequency_damping_policy",
+                        "stage_id", "enabled",
+                        "field_min_mT", "field_max_mT", "field_step_mT", "field_values_mT",
+                        "field_unit_provenance", "direction", "orientation",
+                        "measurement_axis", "angular_family", "initial_protocol",
+                        "initial_state_ref", "saturation", "branch_mode",
+                        "settle_pipeline", "storage", "field_schedule",
+                        "schedule_refinements", "adaptive_refinement",
+                        "auto_field_schedule", "minor_loops", "record_electrical",
+                        "per_layer_magnetization", "dc_bias_current", "circuit_id",
+                        "bias_field_mT", "supervisor", "hysteresis_torque_tolerance",
                     )
                     if key in stage
                 },

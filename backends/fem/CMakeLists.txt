@@ -206,6 +206,7 @@ set(FEM_SOURCES
     cpu/mfem/runtime/hypre_host_policy.cpp
     cpu/mfem/runtime/eigen_dense.cpp
     cpu/mfem/runtime/field_refresh.cpp
+    cpu/mfem/runtime/hysteresis_supervisor.cpp
     gpu/cuda/runtime/gpu_state_runtime.cpp
     gpu/cuda/runtime/execution_receipt.cpp
     gpu/cuda/runtime/performance_counters.cpp
@@ -427,6 +428,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/interactions/thermal/thermal_kernels.cu
             gpu/cuda/interactions/zeeman/zeeman_kernels.cu
             gpu/cuda/interactions/zeeman/regional_field_kernels.cu
+            gpu/cuda/kernels/supervisor_perturb.cu
             gpu/cuda/demag_poisson/demag_kernels.cu
             gpu/cuda/demag_poisson/demag_predictor.cu
             gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cu
@@ -3029,6 +3031,30 @@ target_include_directories(fem_eigen_mtj_analytical_test PRIVATE
 )
 add_test(NAME fem_eigen_mtj_analytical_test COMMAND fem_eigen_mtj_analytical_test)
 set_tests_properties(fem_eigen_mtj_analytical_test PROPERTIES TIMEOUT 180)
+
+add_executable(fem_supervisor_runtime_contract tests/supervisor_runtime_contract.cpp)
+target_link_libraries(fem_supervisor_runtime_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_supervisor_runtime_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_supervisor_runtime_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        target_link_libraries(fem_supervisor_runtime_contract PRIVATE CUDA::cudart)
+    endif()
+endif()
+target_include_directories(fem_supervisor_runtime_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(fem_supervisor_runtime_contract PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+add_test(NAME fem_supervisor_runtime_contract COMMAND fem_supervisor_runtime_contract)
 
 # S14: PA vs Assembled benchmark (opt-in)
 if(FULLMAG_USE_MFEM_STACK)

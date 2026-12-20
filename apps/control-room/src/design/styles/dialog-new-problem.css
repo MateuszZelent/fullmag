@@ -345,3 +345,66 @@
   .fm-new-problem__footer-note { display: none; }
   .fm-new-problem__footer > button:first-of-type { margin-left: auto; }
 }
+
+.fm-new-problem {
+  border-radius: 20px;
+  max-width: 100%;
+}
+.fm-new-problem__header .fm-dialog__title {
+  font-size: 21px;
+  letter-spacing: -.032em;
+}
+.fm-new-problem__field .fm-inspector-input { min-height: 38px; }
+.fm-new-problem__methods[data-slot] {
+  border-color: transparent;
+  background: none;
+  gap: var(--fm-space-3);
+}
+.fm-new-problem__methods [data-value] {
+  --fm-method-color: var(--fm-solver-fdm);
+  position: relative;
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: var(--fm-space-3);
+  min-height: 68px;
+  border: 1px solid var(--fm-border-default);
+  border-radius: 13px;
+  padding-inline: var(--fm-space-3);
+  font-size: 14px;
+}
+.fm-new-problem__methods [data-value="fem"] { --fm-method-color: var(--fm-solver-fem); }
+.fm-new-problem__methods [data-value] svg { color: var(--fm-method-color); }
+.fm-new-problem__methods [data-value]::after {
+  content: "";
+  margin-left: auto;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 1px solid var(--fm-border-control);
+  border-radius: 50%;
+  background: var(--fm-bg-panel);
+}
+.fm-new-problem__methods [aria-checked="true"] {
+  border-color: var(--fm-method-color);
+  background: color-mix(in srgb,var(--fm-method-color) 13%,var(--fm-bg-surface));
+}
+.fm-new-problem__methods [aria-checked="true"]::after {
+  background: var(--fm-method-color);
+  box-shadow: inset 0 0 0 3px var(--fm-bg-panel);
+}
+.fm-new-problem__storage { min-width: 0; border-top: 1px solid var(--fm-border-default); }
+.fm-new-problem__storage > summary {
+  padding-block: var(--fm-space-4);
+  color: var(--fm-accent-text);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 550;
+}
+.fm-new-problem__storage .fm-new-problem__section + .fm-new-problem__section { margin-top: var(--fm-space-5); }
+@media (max-width: 480px) {
+  .fm-new-problem__methods [data-value] { gap: var(--fm-space-1-5); min-height: 52px; padding-inline: var(--fm-space-2); }
+  .fm-new-problem__methods [data-value] svg { width: 28px; height: 28px; }
+  .fm-new-problem__header .fm-new-problem__heading-icon { display: none; }
+  .fm-new-problem__footer { flex-wrap: wrap; }
+}
