@@ -978,6 +978,12 @@ def render_loaded_problem_as_script(
     staged_mask_payloads = _staged_mask_payloads([stage.action for stage in stages])
     if mask_payloads or staged_mask_payloads:
         surface = "study"
+    raw_override_stages = overrides.get("stages")
+    if isinstance(raw_override_stages, list) and any(
+        isinstance(st, Mapping) and st.get("enabled") is not False
+        for st in raw_override_stages[len(stages):]
+    ):
+        surface = "study"
     magnet_vars = geometry_materials._magnet_variable_names(base_problem, overrides=overrides)
     lines: list[str] = []
     source_root = loaded.source_path.parent
