@@ -32,6 +32,44 @@ oraz dziewięć zastosowań. Każdy punkt aktywny miał pomiar. W D8 najsłabszy
 element magnesu miał znacznie niższy wskaźnik jakości niż w D9. Trafność
 wyboru i jakość elementów trzeba oceniać osobno.
 
+## Jak działa Edge na dwóch bryłach i na krzywej po Union?
+
+Kontrola Gmsh `8f65532e1476419a97f8f674d84418d0` objęła 240 testów.
+Poniższe dwa pomiary wykonał [test CAD](../../packages/fullmag-py/tests/test_cad_measurements.py).
+Dla dwóch sześcianów o boku 60 nm, oddzielonych o 15 nm, mierzono
+odstępy między kolejnymi węzłami Tet4 na środkowej połowie krawędzi.
+W kolumnach podano mediany w nm i liczby odcinków w nawiasach.
+Kolumna „Cel” śledzi tę samą krawędź pierwszej bryły, również przy wykluczeniu.
+
+| Wybór | Trafienia | Cel | Pierwsza bryła | Druga bryła | Węzły / Tet4 | Budowa [s] |
+|---|---:|---:|---:|---:|---:|---:|
+| Tło | 0 | 12,00 (3) | 12,00 (36) | 12,00 (36) | 1 608 / 7 647 | 4,86 |
+| Jedna | 1 | 1,50 (20) | 10,49 (57) | 12,00 (36) | 3 451 / 19 087 | 11,46 |
+| Wszystkie | 24 | 1,50 (20) | 1,50 (240) | 1,50 (240) | 35 262 / 217 332 | 125,63 |
+| Bez celu | 23 | 7,31 (5) | 1,50 (225) | 1,50 (240) | 34 005 / 209 407 | 125,88 |
+
+Spadek na celu wyniósł 87,5%. Druga bryła zachowała tło przy wyborze
+pojedynczym. Wykluczenie dało odcinki 4,87 razy dłuższe niż przy
+zaznaczeniu wszystkich. Sąsiednie krawędzie nadal wpływają na rozmiar.
+Seria trwała 279,62 s przy szczycie RSS 410,17 MiB.
+
+Na dwóch prostopadłych prętach mierzono najdłuższe krawędzie różnych
+magnetycznych Tet4 o centroidach najbliższych próbkom krzywej. Na końcach
+pierwszego pręta użyto sześciu oddalonych sond. Obie pary kolumn zawierają
+mediany przed i po zastosowaniu reguły. Rozpiętość pionowa łuków jest
+równa wciśnięciu. Maksymalna bezwymiarowa reszta kwadratowych równań obu
+elips nie przekroczyła 2,47 × 10⁻⁷. Po zmianie rozstawu zachowano ręczne
+powiązanie łuku i cztery trafienia filtra przecięć.
+
+| Wciśnięcie [nm] | Blisko [nm] | Liczba Tet4 w sondzie | Daleko [nm] | Węzły | Wszystkie Tet4 | Budowa [s] |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 | 18,39 → 2,30 | 31 → 122 | 22,01 → 21,52 | 1 503 → 5 181 | 7 149 → 29 994 | 7,93 → 18,19 |
+| 3 | 17,04 → 2,29 | 23 → 113 | 21,89 → 19,05 | 1 525 → 4 535 | 7 248 → 26 022 | 5,28 → 16,57 |
+
+Seria trwała 49,23 s. Wspólny proces zgłosił ten sam szczyt RSS
+410,17 MiB. Obie serie zmieściły się w limitach 600 s i 4096 MiB.
+Weryfikacja przebiegała bez zastępczego generatora.
+
 ## Rozdzielczość i koszt
 
 Wiersze obejmują wyłącznie zakończone pomiary siatki. N oznacza wszystkie
