@@ -35724,6 +35724,17 @@
           "discretization": {
             "type": "string"
           },
+          "grid_shape": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "node_count": {
             "minimum": 0,
             "type": "integer"
@@ -82266,7 +82277,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous parametric cube manifest response",
+            "description": "Strong or weak ETag from a previous parametric cube manifest response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -82340,7 +82351,17 @@
                 }
               }
             },
-            "description": "Parametric cube dataset not found"
+            "description": "Active session or parametric cube dataset not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale x-fullmag-session-scope or replaced live session"
           }
         },
         "tags": [
@@ -82451,7 +82472,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous FMVP mode-field response",
+            "description": "Strong or weak ETag from a previous FMVP mode-field response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -82527,7 +82548,7 @@
                 }
               }
             },
-            "description": "Dataset or requested (case, k, mode) index not found"
+            "description": "Active session, dataset, or requested (case, k, mode) index not found"
           },
           "409": {
             "content": {
@@ -82537,7 +82558,7 @@
                 }
               }
             },
-            "description": "Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3)"
+            "description": "Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope"
           }
         },
         "tags": [
@@ -82559,7 +82580,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous FMPC01 tensor response",
+            "description": "Strong or weak ETag from a previous FMPC01 tensor response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -82629,7 +82650,17 @@
                 }
               }
             },
-            "description": "Parametric cube dataset not found"
+            "description": "Active session or parametric cube dataset not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale x-fullmag-session-scope or replaced live session"
           }
         },
         "tags": [
@@ -114458,7 +114489,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous parametric cube manifest response",
+            "description": "Strong or weak ETag from a previous parametric cube manifest response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -114532,7 +114563,17 @@
                 }
               }
             },
-            "description": "Parametric cube dataset not found"
+            "description": "Active session or parametric cube dataset not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale x-fullmag-session-scope or replaced live session"
           }
         },
         "tags": [
@@ -114652,7 +114693,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous FMVP mode-field response",
+            "description": "Strong or weak ETag from a previous FMVP mode-field response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -114728,7 +114769,7 @@
                 }
               }
             },
-            "description": "Dataset or requested (case, k, mode) index not found"
+            "description": "Active session, dataset, or requested (case, k, mode) index not found"
           },
           "409": {
             "content": {
@@ -114738,7 +114779,7 @@
                 }
               }
             },
-            "description": "Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3)"
+            "description": "Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope"
           }
         },
         "tags": [
@@ -114769,7 +114810,7 @@
             }
           },
           {
-            "description": "Strong ETag from a previous FMPC01 tensor response",
+            "description": "Strong or weak ETag from a previous FMPC01 tensor response",
             "in": "header",
             "name": "If-None-Match",
             "required": false,
@@ -114839,7 +114880,17 @@
                 }
               }
             },
-            "description": "Parametric cube dataset not found"
+            "description": "Active session or parametric cube dataset not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Stale x-fullmag-session-scope or replaced live session"
           }
         },
         "tags": [

@@ -407,7 +407,9 @@ function validateCanonicalSemanticColumn(
       }
       return;
     default:
-      return;
+      throw new Error(
+        `FMPC01 unknown column semantic_id=${semanticId} (not in canonical v1 registry §4.4)`,
+      );
   }
 }
 
@@ -825,6 +827,7 @@ export function decodeParametricCubeFmpc01(
 
   const descriptors: DecodedFmpc01ColumnDescriptor[] = [];
   const ranges: Array<{ index: number; start: number; end: number }> = [];
+  const seenNonAxisSemantics = new Set<number>();
 
   for (let i = 0; i < columnCount; i += 1) {
     const descOff = columnTableOffset + i * FMPC01_COLUMN_DESCRIPTOR_BYTES;
@@ -868,6 +871,14 @@ export function decodeParametricCubeFmpc01(
       rankScope,
       componentsPerEntry,
     );
+    if (semanticId !== FMPC01_SEMANTIC_ID.AXIS_VALUES) {
+      if (seenNonAxisSemantics.has(semanticId)) {
+        throw new Error(
+          `FMPC01 duplicate non-axis column semantic_id=${semanticId} at column[${i}]`,
+        );
+      }
+      seenNonAxisSemantics.add(semanticId);
+    }
 
     const expectedElements = expectedElementCountForRankScope(
       rankScope,
@@ -1112,7 +1123,14 @@ export function flatModalIndex(
   caseIndex: number,
   kIndex: number,
   modeIndex: number,
-): number | null {
+): number {
+  if (
+    !Number.isInteger(caseIndex) ||
+    !Number.isInteger(kIndex) ||
+    !Number.isInteger(modeIndex)
+  ) {
+    return -1;
+  }
   const { caseCount, kCount, modeCount } = cube.header;
   if (
     caseIndex < 0 ||
@@ -1122,7 +1140,7 @@ export function flatModalIndex(
     modeIndex < 0 ||
     modeIndex >= modeCount
   ) {
-    return null;
+    return -1;
   }
   return (caseIndex * kCount + kIndex) * modeCount + modeIndex;
 }
@@ -1133,10 +1151,18 @@ export function flatEdgeAxis0Index(
   innerIndex: number,
   kIndex: number,
   modeIndex: number,
-): number | null {
+): number {
+  if (
+    !Number.isInteger(outerEdge) ||
+    !Number.isInteger(innerIndex) ||
+    !Number.isInteger(kIndex) ||
+    !Number.isInteger(modeIndex)
+  ) {
+    return -1;
+  }
   const { axis0Len, caseCount, kCount, modeCount } = cube.header;
   if (axis0Len <= 1 || modeCount === 0 || caseCount % axis0Len !== 0) {
-    return null;
+    return -1;
   }
   const innerLen = caseCount / axis0Len;
   if (
@@ -1149,7 +1175,7 @@ export function flatEdgeAxis0Index(
     modeIndex < 0 ||
     modeIndex >= modeCount
   ) {
-    return null;
+    return -1;
   }
   const stepIdx = outerEdge * innerLen + innerIndex;
   return (stepIdx * kCount + kIndex) * modeCount + modeIndex;
@@ -1160,10 +1186,17 @@ export function flatEdgeKIndex(
   caseIndex: number,
   kEdge: number,
   modeIndex: number,
-): number | null {
+): number {
+  if (
+    !Number.isInteger(caseIndex) ||
+    !Number.isInteger(kEdge) ||
+    !Number.isInteger(modeIndex)
+  ) {
+    return -1;
+  }
   const { caseCount, kCount, modeCount } = cube.header;
   if (kCount <= 1 || modeCount === 0) {
-    return null;
+    return -1;
   }
   const kEdges = kCount - 1;
   if (
@@ -1174,7 +1207,7 @@ export function flatEdgeKIndex(
     modeIndex < 0 ||
     modeIndex >= modeCount
   ) {
-    return null;
+    return -1;
   }
   return (caseIndex * kEdges + kEdge) * modeCount + modeIndex;
 }
@@ -1186,7 +1219,7 @@ export function getModeFrequencyHz(
   modeIndex: number,
 ): number {
   const idx = flatModalIndex(cube, caseIndex, kIndex, modeIndex);
-  if (idx === null || cube.freqHz === null || idx >= cube.freqHz.length) {
+  if (idx < 0 || cube.freqHz === null || idx >= cube.freqHz.length) {
     return Number.NaN;
   }
   return cube.freqHz[idx]!;
@@ -1199,7 +1232,7 @@ export function getModeLinewidthHz(
   modeIndex: number,
 ): number {
   const idx = flatModalIndex(cube, caseIndex, kIndex, modeIndex);
-  if (idx === null || cube.linewidthHz === null || idx >= cube.linewidthHz.length) {
+  if (idx < 0 || cube.linewidthHz === null || idx >= cube.linewidthHz.length) {
     return Number.NaN;
   }
   return cube.linewidthHz[idx]!;
@@ -1212,7 +1245,7 @@ export function getBranchId(
   modeIndex: number,
 ): number {
   const idx = flatModalIndex(cube, caseIndex, kIndex, modeIndex);
-  if (idx === null || cube.branchId === null || idx >= cube.branchId.length) {
+  if (idx < 0 || cube.branchId === null || idx >= cube.branchId.length) {
     return -1;
   }
   return cube.branchId[idx]!;
@@ -1226,7 +1259,7 @@ export function isModeFieldRetained(
 ): boolean {
   const idx = flatModalIndex(cube, caseIndex, kIndex, modeIndex);
   if (
-    idx === null ||
+    idx < 0 ||
     cube.fieldRetainedMask === null ||
     idx >= cube.fieldRetainedMask.length
   ) {
@@ -1244,7 +1277,7 @@ export function getEdgeOverlapAxis0(
 ): number {
   const idx = flatEdgeAxis0Index(cube, outerEdge, innerIndex, kIndex, modeIndex);
   if (
-    idx === null ||
+    idx < 0 ||
     cube.overlapPrevAxis0 === null ||
     idx >= cube.overlapPrevAxis0.length
   ) {
@@ -1260,7 +1293,7 @@ export function getEdgeOverlapK(
   modeIndex: number,
 ): number {
   const idx = flatEdgeKIndex(cube, caseIndex, kEdge, modeIndex);
-  if (idx === null || cube.overlapPrevK === null || idx >= cube.overlapPrevK.length) {
+  if (idx < 0 || cube.overlapPrevK === null || idx >= cube.overlapPrevK.length) {
     return Number.NaN;
   }
   return cube.overlapPrevK[idx]!;

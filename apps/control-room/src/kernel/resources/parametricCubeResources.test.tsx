@@ -385,4 +385,190 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
     expect(cache.hasKey(kRev2)).toBe(false);
     expect(cache.hasKey(kSession2)).toBe(true);
   });
+
+  it("does NOT permanently cache transient 409 stale_eigen_mode_mesh and recovers on revalidation while caching permanent retention omission", async () => {
+    const cache = new ParametricModeFieldLruCache(4);
+    const scope = "session=s1&epoch=1&request_scope_epoch=1";
+
+    // 1. Transient 409 stale_eigen_mode_mesh -> subsequent ensureLoaded MUST re-fetch and recover to ready!
+    let staleAttempts = 0;
+    const staleLoader = vi.fn(
+      async (): Promise<
+        BinaryResourceResult<DecodedFieldVector, ParametricCubeModeFieldMetadata>
+      > => {
+        staleAttempts += 1;
+        if (staleAttempts === 1) {
+          throw new ControlRoomApiError(
+            "stale mesh",
+            409,
+            "req-stale-1",
+            "stale_eigen_mode_mesh",
+            {
+              error_code: "stale_eigen_mode_mesh",
+              dataset_id: "ds1",
+              expected_topology_fingerprint: "sha256:expected",
+              active_viewport_topology_fingerprint: "sha256:old",
+              message: "stale_eigen_mode_mesh: mesh mismatch",
+            },
+          );
+        }
+        return {
+          status: "ready",
+          data: makeSyntheticDecodedField(42),
+          etag: '"recovered-slice"',
+          byteLength: 60,
+          contentRange: null,
+          responseMetadata: { topologyHash: "sha256:expected" },
+        };
+      },
+    );
+
+    const kStale = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 0 },
+      load: staleLoader,
+    });
+    await vi.waitFor(() => {
+      expect(cache.getSnapshot(kStale).status).toBe("conflict");
+    });
+    expect(cache.getSnapshot(kStale).conflict?.kind).toBe("stale_eigen_mode_mesh");
+    expect(staleLoader).toHaveBeenCalledTimes(1);
+
+    // Calling ensureLoaded again (force=false) MUST re-fetch and transition cleanly to ready!
+    cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 0 },
+      load: staleLoader,
+    });
+    await vi.waitFor(() => {
+      expect(cache.getSnapshot(kStale).status).toBe("ready");
+    });
+    expect(staleLoader).toHaveBeenCalledTimes(2);
+    expect(cache.getSnapshot(kStale).slice?.etag).toBe('"recovered-slice"');
+
+    // 2. Permanent 409 mode_field_omitted_by_retention IS cached on subsequent ensureLoaded (force=false)
+    const retentionLoader = vi.fn(async () => {
+      throw new ControlRoomApiError(
+        "omitted",
+        409,
+        "req-ret-1",
+        "mode_field_omitted_by_retention",
+        {
+          error_code: "mode_field_omitted_by_retention",
+          dataset_id: "ds1",
+          case_index: 0,
+          k_index: 0,
+          mode_index: 9,
+          retention_policy: { policy: "top_modes", top_k: 1, store_equilibrium_m: true },
+          message: "omitted by retention",
+        },
+      );
+    });
+    const kOmitted = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 9 },
+      load: retentionLoader,
+    });
+    await vi.waitFor(() => {
+      expect(cache.getSnapshot(kOmitted).status).toBe("conflict");
+    });
+    cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 1,
+      query: { case_index: 0, k_index: 0, mode_index: 9 },
+      load: retentionLoader,
+    });
+    expect(retentionLoader).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces monotonic revision eviction, aborts superseded in-flight requests without evicting ready slices, and clears on session close", async () => {
+    const store = new ParametricCubeTensorStore(4);
+    const cache = new ParametricModeFieldLruCache(4);
+    const decoded = decodeParametricCubeFmpc01(rustFmpc01ArrayBuffer());
+    const scope = "session=s1&epoch=1&request_scope_epoch=1";
+
+    // Load revision 3 into tensor store
+    const keyR3 = store.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 3,
+      load: async () => ({
+        status: "ready",
+        data: decoded,
+        etag: '"r3"',
+        byteLength: 2832,
+        contentRange: null,
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(store.getSnapshot(keyR3).status).toBe("ready");
+    });
+
+    // Stale render requesting older revision 1 must NOT evict newer revision 3!
+    store.syncScopeAndRevision("c1", scope, "ds1", 1);
+    expect(store.hasKey(keyR3)).toBe(true);
+    expect(store.getSnapshot(keyR3).status).toBe("ready");
+
+    // In-flight mode-field request aborted via cancelInflight, while already-ready slice stays warm in LRU
+    const kReady = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 3,
+      query: { case_index: 0, k_index: 0, mode_index: 0 },
+      load: async () => ({
+        status: "ready",
+        data: makeSyntheticDecodedField(1),
+        etag: '"ready-0"',
+        byteLength: 60,
+        contentRange: null,
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(cache.getSnapshot(kReady).status).toBe("ready");
+    });
+
+    let capturedSignal: AbortSignal | null = null;
+    const kInflight = cache.ensureLoaded({
+      clientScope: "c1",
+      sessionScopeKey: scope,
+      datasetId: "ds1",
+      revision: 3,
+      query: { case_index: 0, k_index: 0, mode_index: 1 },
+      load: ({ signal }) => {
+        capturedSignal = signal;
+        return new Promise(() => {
+          // Intentionally pending until aborted
+        });
+      },
+    });
+    expect(cache.hasKey(kInflight)).toBe(true);
+
+    cache.cancelInflight(kInflight);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(cache.hasKey(kInflight)).toBe(false);
+
+    // Calling cancelInflight on already-ready slice keeps it intact in LRU
+    cache.cancelInflight(kReady);
+    expect(cache.hasKey(kReady)).toBe(true);
+    expect(cache.getSnapshot(kReady).status).toBe("ready");
+
+    // Session close (invalidateClientSession with no staleSessionScopeKey) clears both stores
+    store.invalidateClientSession("c1");
+    cache.invalidateClientSession("c1");
+    expect(store.size).toBe(0);
+    expect(cache.size).toBe(0);
+  });
 });

@@ -145,6 +145,10 @@ pub struct NominalMeshIdentity {
     pub node_count: usize,
     pub cell_count: usize,
     pub discretization: String,
+    /// Optional structured 3D FDM grid dimensions `[nx, ny, nz]`.
+    /// Defaults to `None` for FEM meshes and backwards-compatible legacy manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_shape: Option<[u32; 3]>,
 }
 
 /// Initialization specification for creating a new `<stem>.zarr` parametric cube.
@@ -2142,6 +2146,33 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
                 "nominal_mesh.discretization must be 'fem' or 'fdm', got '{}'",
                 mesh.discretization
             )));
+        }
+        if let Some([nx, ny, nz]) = mesh.grid_shape {
+            if mesh.discretization != "fdm" {
+                return Err(CubeWriteError::InvalidSpecification(format!(
+                    "nominal_mesh.grid_shape is only valid for discretization 'fdm', got '{}'",
+                    mesh.discretization
+                )));
+            }
+            if nx == 0 || ny == 0 || nz == 0 {
+                return Err(CubeWriteError::InvalidSpecification(format!(
+                    "nominal_mesh.grid_shape dimensions must all be >= 1, got [{nx}, {ny}, {nz}]"
+                )));
+            }
+            let grid_cells = u64::from(nx)
+                .checked_mul(u64::from(ny))
+                .and_then(|v| v.checked_mul(u64::from(nz)))
+                .ok_or_else(|| {
+                    CubeWriteError::InvalidSpecification(
+                        "nominal_mesh.grid_shape product overflow".to_string(),
+                    )
+                })?;
+            if grid_cells != mesh.node_count as u64 {
+                return Err(CubeWriteError::InvalidSpecification(format!(
+                    "nominal_mesh.grid_shape [{nx}, {ny}, {nz}] product ({grid_cells}) != nominal_mesh.node_count ({})",
+                    mesh.node_count
+                )));
+            }
         }
     }
 

@@ -3087,10 +3087,18 @@ mod tests {
         );
         assert!(manifest_op["responses"]["304"].is_object());
         assert!(manifest_op["responses"]["200"]["headers"]["ETag"].is_object());
+        assert_eq!(
+            manifest_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
 
         let tensor_op = &doc["paths"][tensor_path]["get"];
         assert!(tensor_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
         assert!(tensor_op["responses"]["304"].is_object());
+        assert_eq!(
+            tensor_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
 
         let field_op = &doc["paths"][field_path]["get"];
         assert!(field_op["responses"]["200"]["content"]["application/octet-stream"].is_object());

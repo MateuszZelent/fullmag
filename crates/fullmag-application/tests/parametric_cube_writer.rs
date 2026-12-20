@@ -23,6 +23,7 @@ fn make_nominal_mesh(node_count: usize) -> NominalMeshIdentity {
         node_count,
         cell_count: node_count * 4,
         discretization: "fem".to_string(),
+        grid_shape: None,
     }
 }
 
@@ -1649,4 +1650,62 @@ _write_parametric_cube_zarr(
     assert_eq!(&snap.m_avg[6..9], &[0.0, 1.0, 0.0]);
     assert!((snap.e_total_j[2] - (-2.5e-18)).abs() < 1e-30);
     assert!(snap.e_dmi_j[2].is_nan());
+}
+
+#[test]
+fn nominal_mesh_identity_grid_shape_is_backwards_compatible_and_validated() {
+    // 1. Legacy JSON without `grid_shape` must deserialize cleanly to `grid_shape: None`.
+    let legacy_json = json!({
+        "topology_fingerprint": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "node_count": 24,
+        "cell_count": 24,
+        "discretization": "fdm"
+    });
+    let decoded: NominalMeshIdentity =
+        serde_json::from_value(legacy_json).expect("legacy NominalMeshIdentity must deserialize");
+    assert_eq!(decoded.grid_shape, None);
+    let reserialized = serde_json::to_value(&decoded).expect("serialize legacy NominalMeshIdentity");
+    assert!(reserialized.get("grid_shape").is_none());
+
+    // 2. Valid 3D FDM grid_shape persists across manifest round-trip.
+    let dir = tempdir().expect("tempdir");
+    let valid_root = dir.path().join("fdm_grid_ok.zarr");
+    let mut valid_spec = make_init_spec(
+        vec![1000.0],
+        vec![[0.0, 0.0, 0.0]],
+        vec![0.0],
+        1,
+        ModalFieldRetentionPolicy::default(),
+        24,
+    );
+    valid_spec.nominal_mesh = Some(NominalMeshIdentity {
+        topology_fingerprint:
+            "sha256:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        node_count: 24,
+        cell_count: 24,
+        discretization: "fdm".to_string(),
+        grid_shape: Some([4, 3, 2]),
+    });
+    ParametricCubeWriter::initialize_study_zarr(&valid_root, &valid_spec)
+        .expect("valid FDM grid_shape must initialize");
+    let loaded = ParametricCubeWriter::load_manifest(&valid_root).expect("load FDM manifest");
+    assert_eq!(
+        loaded.nominal_mesh.as_ref().and_then(|m| m.grid_shape),
+        Some([4, 3, 2])
+    );
+
+    // 3. Mismatched grid_shape product or grid_shape on FEM fails closed.
+    let mut bad_product = valid_spec.clone();
+    bad_product.nominal_mesh.as_mut().unwrap().grid_shape = Some([4, 3, 3]);
+    assert!(matches!(
+        ParametricCubeWriter::initialize_study_zarr(&dir.path().join("bad_prod.zarr"), &bad_product),
+        Err(CubeWriteError::InvalidSpecification(_))
+    ));
+
+    let mut bad_fem = valid_spec.clone();
+    bad_fem.nominal_mesh.as_mut().unwrap().discretization = "fem".to_string();
+    assert!(matches!(
+        ParametricCubeWriter::initialize_study_zarr(&dir.path().join("bad_fem.zarr"), &bad_fem),
+        Err(CubeWriteError::InvalidSpecification(_))
+    ));
 }

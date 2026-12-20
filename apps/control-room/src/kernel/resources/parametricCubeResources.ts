@@ -218,10 +218,12 @@ export class ParametricCubeTensorStore {
 
     const datasetKey = tensorDatasetPrefix(clientScope, sessionScopeKey, datasetId);
     const previousRevision = this.activeRevisionByDataset.get(datasetKey);
-    if (previousRevision !== undefined && previousRevision !== revision) {
+    if (previousRevision === undefined) {
+      this.activeRevisionByDataset.set(datasetKey, revision);
+    } else if (revision > previousRevision) {
       this.invalidateDatasetOtherRevisions(clientScope, sessionScopeKey, datasetId, revision);
+      this.activeRevisionByDataset.set(datasetKey, revision);
     }
-    this.activeRevisionByDataset.set(datasetKey, revision);
   }
 
   invalidateClientSession(clientScope: string, staleSessionScopeKey?: string): void {
@@ -248,6 +250,12 @@ export class ParametricCubeTensorStore {
         continue;
       }
       this.activeRevisionByDataset.delete(key);
+    }
+    if (
+      staleSessionScopeKey === undefined ||
+      this.activeSessionByClient.get(clientScope) === staleSessionScopeKey
+    ) {
+      this.activeSessionByClient.delete(clientScope);
     }
     for (const key of removedKeys) {
       this.notify(key);
@@ -533,15 +541,17 @@ export class ParametricModeFieldLruCache {
 
     const datasetKey = tensorDatasetPrefix(clientScope, sessionScopeKey, datasetId);
     const previousRevision = this.activeRevisionByDataset.get(datasetKey);
-    if (previousRevision !== undefined && previousRevision !== revision) {
+    if (previousRevision === undefined) {
+      this.activeRevisionByDataset.set(datasetKey, revision);
+    } else if (revision > previousRevision) {
       this.invalidateDatasetOtherRevisions(
         clientScope,
         sessionScopeKey,
         datasetId,
         revision,
       );
+      this.activeRevisionByDataset.set(datasetKey, revision);
     }
-    this.activeRevisionByDataset.set(datasetKey, revision);
   }
 
   invalidateClientSession(clientScope: string, staleSessionScopeKey?: string): void {
@@ -569,7 +579,32 @@ export class ParametricModeFieldLruCache {
       }
       this.activeRevisionByDataset.delete(key);
     }
+    if (
+      staleSessionScopeKey === undefined ||
+      this.activeSessionByClient.get(clientScope) === staleSessionScopeKey
+    ) {
+      this.activeSessionByClient.delete(clientScope);
+    }
     for (const key of removedKeys) {
+      this.notify(key);
+    }
+  }
+
+  /**
+   * Abort an in-flight mode-field request without evicting an already-completed
+   * slice from the LRU cache. Incomplete loading placeholders are removed so a
+   * later mount starts cleanly.
+   */
+  cancelInflight(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry || entry.controller === null) {
+      return;
+    }
+    entry.controller.abort();
+    entry.controller = null;
+    entry.inflight = null;
+    if (entry.snapshot.status === "loading" && entry.snapshot.slice === null) {
+      this.entries.delete(key);
       this.notify(key);
     }
   }
@@ -631,10 +666,13 @@ export class ParametricModeFieldLruCache {
       // LRU hit -> promote to MRU
       this.entries.delete(key);
       this.entries.set(key, entry);
+      const isPermanentRetentionConflict =
+        entry.snapshot.status === "conflict" &&
+        entry.snapshot.conflict?.kind === "mode_field_omitted_by_retention";
       if (
         !force &&
         (entry.snapshot.status === "ready" ||
-          entry.snapshot.status === "conflict" ||
+          isPermanentRetentionConflict ||
           entry.inflight !== null)
       ) {
         return key;
@@ -905,6 +943,12 @@ export function useParametricCubeTensorResource(
   );
 
   useEffect(() => {
+    if (sessionScopeKey === null) {
+      store.invalidateClientSession(api.resourceCacheScope);
+    }
+  }, [api.resourceCacheScope, sessionScopeKey, store]);
+
+  useEffect(() => {
     if (
       !enabled ||
       normalizedId === null ||
@@ -1049,6 +1093,12 @@ export function useParametricCubeModeFieldResource(
   );
 
   useEffect(() => {
+    if (sessionScopeKey === null) {
+      cache.invalidateClientSession(api.resourceCacheScope);
+    }
+  }, [api.resourceCacheScope, cache, sessionScopeKey]);
+
+  useEffect(() => {
     if (
       !enabled ||
       normalizedId === null ||
@@ -1058,7 +1108,7 @@ export function useParametricCubeModeFieldResource(
     ) {
       return;
     }
-    cache.ensureLoaded({
+    const key = cache.ensureLoaded({
       clientScope: api.resourceCacheScope,
       sessionScopeKey,
       datasetId: normalizedId,
@@ -1071,6 +1121,9 @@ export function useParametricCubeModeFieldResource(
           signal,
         }),
     });
+    return () => {
+      cache.cancelInflight(key);
+    };
   }, [api, cache, enabled, normalizedId, sessionScopeKey, stableQuery, validRevision]);
 
   const refetch = useCallback(() => {

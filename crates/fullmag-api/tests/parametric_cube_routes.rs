@@ -2,14 +2,17 @@ use std::f64::consts::FRAC_PI_3;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::sync::Arc;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use fullmag_api::parametric_cube::{
     decode_parametric_cube_fmpc01, encode_parametric_cube_fmpc01, router_for_cube_root,
-    Fmpc01ColumnData, Fmpc01Dtype, Fmpc01RankScope, ModeFieldOmittedByRetentionError,
-    ParametricCubeManifestResponse, StaleEigenModeMeshError, FMPC01_FLAG_HAS_K_AXIS,
-    FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY, FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES,
-    FMPC01_FLAG_HAS_TRACKING, FMPC01_FLAG_IS_PARTIAL, FMPC01_HEADER_BYTES,
+    router_for_cube_store, Fmpc01ColumnData, Fmpc01Dtype, Fmpc01RankScope,
+    ModeFieldOmittedByRetentionError, ParametricCubeManifestResponse, ParametricCubeStore,
+    StaleEigenModeMeshError, FMPC01_FLAG_HAS_K_AXIS, FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY,
+    FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES, FMPC01_FLAG_HAS_TRACKING, FMPC01_FLAG_IS_PARTIAL,
+    FMPC01_HEADER_BYTES,
 };
 use fullmag_application::{
     CaseFailureRecord, CompletedCasePayload, EquilibriumScalarsPayload, ModalPointScalarsPayload,
@@ -181,6 +184,7 @@ fn create_fixture_cube(
             node_count,
             cell_count: 12,
             discretization: "fem".to_string(),
+            grid_shape: None,
         }),
         study_pipeline_snapshot: None,
     };
@@ -306,6 +310,7 @@ async fn manifest_route_returns_thin_json_etag_304_and_preserves_provenance() {
     let manifest: ParametricCubeManifestResponse = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(manifest.dataset_id, "ds_yig_fmr_01");
     assert_eq!(manifest.revision, rev);
+    assert_eq!(manifest.etag, etag);
     assert_eq!(manifest.status, "partial");
     assert_eq!(manifest.case_count, 4);
     assert_eq!(manifest.k_count, 3);
@@ -344,24 +349,27 @@ async fn manifest_route_returns_thin_json_etag_304_and_preserves_provenance() {
     );
     assert_eq!(manifest.cases[3].failure_code.as_deref(), Some("TIMEOUT"));
 
-    // Conditional If-None-Match -> 304 Not Modified
-    let resp_304 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_yig_fmr_01")
-                .header(header::IF_NONE_MATCH, etag.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(
-        resp_304.headers().get(header::ETAG).unwrap().to_str().unwrap(),
-        etag
-    );
-    assert!(to_bytes(resp_304.into_body(), usize::MAX).await.unwrap().is_empty());
+    // Conditional If-None-Match (strong and weak W/"...") -> 304 Not Modified
+    let weak_etag = format!("W/{etag}");
+    for candidate in [etag.as_str(), weak_etag.as_str()] {
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/current/analysis/parametric-cubes/ds_yig_fmr_01")
+                    .header(header::IF_NONE_MATCH, candidate)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED, "candidate={candidate}");
+        assert_eq!(
+            resp_304.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+            etag
+        );
+        assert!(to_bytes(resp_304.into_body(), usize::MAX).await.unwrap().is_empty());
+    }
 
     // Unknown dataset -> 404
     let resp_404 = app
@@ -515,18 +523,22 @@ async fn tensor_bin_route_streams_exact_fmpc01_with_rank_scope_6_narrowing_and_3
     assert_eq!(mask_vals[snapshot.flat_modal_index(0, 0, 2).unwrap()], 0);
     assert_eq!(mask_vals[snapshot.flat_modal_index(0, 0, 3).unwrap()], 0);
 
-    // Conditional 304 Not Modified on tensor.bin
-    let resp_304 = app
-        .oneshot(
-            Request::builder()
-                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_tensor_01/tensor.bin")
-                .header(header::IF_NONE_MATCH, etag.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+    // Conditional 304 Not Modified on tensor.bin (strong and weak W/"...")
+    let weak_etag = format!("W/{etag}");
+    for candidate in [etag.as_str(), weak_etag.as_str()] {
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/current/analysis/parametric-cubes/ds_tensor_01/tensor.bin")
+                    .header(header::IF_NONE_MATCH, candidate)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED, "candidate={candidate}");
+    }
 }
 
 #[test]
@@ -969,6 +981,7 @@ fn cross_language_rust_fmpc01_vector_round_trips_deterministically() {
             node_count: 2,
             cell_count: 4,
             discretization: "fem".to_string(),
+            grid_shape: None,
         }),
         study_pipeline_snapshot: None,
     };
@@ -1010,5 +1023,292 @@ fn cross_language_rust_fmpc01_vector_round_trips_deterministically() {
     if let Ok(out_path) = std::env::var("FULLMAG_WRITE_FMPC01_FIXTURE_PATH") {
         std::fs::write(&out_path, &bytes).expect("write cross-language FMPC01 fixture");
     }
+}
+
+#[test]
+fn fmpc01_decoder_rejects_duplicate_non_axis_and_unknown_semantic_ids() {
+    let tmp = TempDirGuard::new("pcube-fmpc-semantics");
+    let fp = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let (zarr_root, _) = create_fixture_cube(
+        tmp.path(),
+        "ds_sem_01",
+        ModalFieldRetentionPolicy {
+            policy: ModalFieldRetentionKind::All,
+            top_k: None,
+            stride: None,
+            store_equilibrium_m: true,
+        },
+        fp,
+        false,
+    );
+    let snapshot = ParametricCubeWriter::load_snapshot(&zarr_root).unwrap();
+    let valid = encode_parametric_cube_fmpc01(&snapshot).unwrap();
+
+    // Helper to rebuild metadata JSON + update a column's semantic_id in BOTH metadata and descriptor table
+    let patch_column_semantic_id = |base: &[u8], col_idx: usize, new_semantic_id: u16| -> Vec<u8> {
+        let meta_len = u32::from_le_bytes(base[28..32].try_into().unwrap()) as usize;
+        let col_table_off = u32::from_le_bytes(base[36..40].try_into().unwrap()) as usize;
+        let data_off = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+        let mut meta: Value =
+            serde_json::from_slice(&base[FMPC01_HEADER_BYTES..FMPC01_HEADER_BYTES + meta_len])
+                .unwrap();
+        meta["columns"][col_idx]["semantic_id"] = json!(new_semantic_id);
+        let new_meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let new_meta_padded = new_meta_bytes.len().next_multiple_of(8);
+        let new_col_table_off = FMPC01_HEADER_BYTES + new_meta_padded;
+        let col_table_len = data_off - col_table_off;
+        let new_data_off = new_col_table_off + col_table_len;
+        let payload_tail = &base[data_off..];
+        let new_total = new_data_off + payload_tail.len();
+
+        let mut out = Vec::with_capacity(new_total);
+        out.extend_from_slice(&base[..FMPC01_HEADER_BYTES]);
+        out[28..32].copy_from_slice(&(new_meta_bytes.len() as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&(new_meta_padded as u32).to_le_bytes());
+        out[36..40].copy_from_slice(&(new_col_table_off as u32).to_le_bytes());
+        out[40..48].copy_from_slice(&(new_data_off as u64).to_le_bytes());
+        out[48..56].copy_from_slice(&(new_total as u64).to_le_bytes());
+        out.extend_from_slice(&new_meta_bytes);
+        out.resize(new_col_table_off, 0u8);
+
+        let mut col_table = base[col_table_off..data_off].to_vec();
+        let desc_off = col_idx * 32;
+        col_table[desc_off..desc_off + 2].copy_from_slice(&new_semantic_id.to_le_bytes());
+        out.extend_from_slice(&col_table);
+        out.extend_from_slice(payload_tail);
+        out
+    };
+
+    let decoded = decode_parametric_cube_fmpc01(&valid).unwrap();
+    // 1. Duplicate non-axis semantic_id: overwrite linewidth_hz (id=21, f64 case_k_mode) with freq_hz (id=20, f64 case_k_mode)
+    let lw_idx = decoded
+        .columns
+        .iter()
+        .position(|c| c.descriptor.semantic_id == 21)
+        .expect("linewidth_hz column");
+    let dup_payload = patch_column_semantic_id(&valid, lw_idx, 20);
+    let dup_err = decode_parametric_cube_fmpc01(&dup_payload)
+        .expect_err("duplicate non-axis semantic_id must fail closed");
+    assert!(
+        dup_err.to_ascii_lowercase().contains("duplicate"),
+        "expected duplicate error, got: {dup_err}"
+    );
+
+    // 2. Unknown semantic_id (e.g. 999) not in canonical §4.4 registry must fail closed
+    let unknown_payload = patch_column_semantic_id(&valid, lw_idx, 999);
+    let unknown_err = decode_parametric_cube_fmpc01(&unknown_payload)
+        .expect_err("unknown semantic_id must fail closed");
+    assert!(
+        unknown_err.to_ascii_lowercase().contains("unknown"),
+        "expected unknown semantic_id error, got: {unknown_err}"
+    );
+}
+
+#[tokio::test]
+async fn mode_field_supports_3d_fdm_grid_bare_hex_parity_negative_zero_and_early_304() {
+    let tmp = TempDirGuard::new("pcube-fdm-3d");
+    let fp_hex = "4444444444444444444444444444444444444444444444444444444444444444";
+    let fp_prefixed = format!("sha256:{fp_hex}");
+
+    // 1. Create a 3D FDM cube (4 x 3 x 2 = 24 cells) with explicit `grid_shape: Some([4, 3, 2])`
+    let zarr_fdm = tmp.path().join("ds_fdm_3d.zarr");
+    let spec_fdm = ParametricCubeInitSpec {
+        dataset_id: "ds_fdm_3d".to_string(),
+        sweep_node_id: "sweep_fdm".to_string(),
+        axes: vec![ParametricAxisInitSpec {
+            name: "B_ext_x".to_string(),
+            si_unit: "A/m".to_string(),
+            display_unit: "T".to_string(),
+            components_per_entry: 1,
+            values_si: vec![1000.0],
+            shape: vec![1],
+        }],
+        case_count: 1,
+        k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+        k_path_s_rad_per_m: vec![0.0],
+        mode_count: 1,
+        field_retention: ModalFieldRetentionPolicy {
+            policy: ModalFieldRetentionKind::All,
+            top_k: None,
+            stride: None,
+            store_equilibrium_m: true,
+        },
+        invalidation_scope: "equilibrium_fixed_mesh".to_string(),
+        state_policy: "independent".to_string(),
+        nominal_mesh: Some(NominalMeshIdentity {
+            topology_fingerprint: fp_prefixed.clone(),
+            node_count: 24,
+            cell_count: 24,
+            discretization: "fdm".to_string(),
+            grid_shape: Some([4, 3, 2]),
+        }),
+        study_pipeline_snapshot: None,
+    };
+    let mut writer = ParametricCubeWriter::initialize_study_zarr(&zarr_fdm, &spec_fdm).unwrap();
+    writer
+        .commit_case_result(0, sample_completed_case(0, 1, 1, 24))
+        .unwrap();
+
+    // Also create a legacy FDM cube with `grid_shape: None`
+    let zarr_fdm_legacy = tmp.path().join("ds_fdm_legacy.zarr");
+    let mut spec_legacy = spec_fdm.clone();
+    spec_legacy.dataset_id = "ds_fdm_legacy".to_string();
+    spec_legacy.nominal_mesh.as_mut().unwrap().grid_shape = None;
+    let mut legacy_writer =
+        ParametricCubeWriter::initialize_study_zarr(&zarr_fdm_legacy, &spec_legacy).unwrap();
+    legacy_writer
+        .commit_case_result(0, sample_completed_case(0, 1, 1, 24))
+        .unwrap();
+
+    let app_fdm = router_for_cube_store(Arc::new(
+        ParametricCubeStore::for_root(tmp.path().to_path_buf(), Some(fp_hex.to_string()))
+            .with_active_fdm_grid_shape(Some([4, 3, 2])),
+    ));
+
+    // Bare hex (no "sha256:") in BOTH store active_fp and query expected_topology_fingerprint matches "sha256:<hex>"!
+    let resp_plus_zero = app_fdm
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v2/sessions/current/analysis/parametric-cubes/ds_fdm_3d/mode-field?case_index=0&k_index=0&mode_index=0&phase_rad=0.0&expected_topology_fingerprint={}",
+                    fp_hex.to_ascii_uppercase()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_plus_zero.status(), StatusCode::OK);
+    let etag_plus_zero = resp_plus_zero
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body_plus_zero = to_bytes(resp_plus_zero.into_body(), usize::MAX).await.unwrap();
+    let (qid, n_comp, grid, values) = decode_fmvp_v2_f32(&body_plus_zero);
+    assert_eq!(qid, "eigenmode_dm");
+    assert_eq!(n_comp, 3);
+    assert_eq!(grid, [4, 3, 2], "FDM FMVP v2 header must preserve 3D [nx, ny, nz]");
+    assert_eq!(values.len(), 24 * 3);
+
+    // EquilibriumM on FDM also emits [4, 3, 2]!
+    let resp_eq = app_fdm
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fdm_legacy/mode-field?case_index=0&field_kind=equilibrium_m")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_eq.status(), StatusCode::OK);
+    let (_, _, eq_grid, eq_vals) =
+        decode_fmvp_v2_f32(&to_bytes(resp_eq.into_body(), usize::MAX).await.unwrap());
+    assert_eq!(eq_grid, [4, 3, 2]);
+    assert_eq!(eq_vals.len(), 24 * 3);
+
+    // `-0.0` normalizes to `+0.0` in ETag AND weak ETag W/"..." triggers early 304 BEFORE reading chunk bytes!
+    let chunk_path = ParametricCubeWriter::mode_field_chunk_path(&zarr_fdm, 0, 0, 0);
+    std::fs::write(&chunk_path, b"corrupt-truncated-bytes").unwrap();
+    let weak_etag = format!("W/{etag_plus_zero}");
+    let resp_neg_zero_304 = app_fdm
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fdm_3d/mode-field?case_index=0&k_index=0&mode_index=0&phase_rad=-0.0")
+                .header(header::IF_NONE_MATCH, weak_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_neg_zero_304.status(),
+        StatusCode::NOT_MODIFIED,
+        "-0.0 must match +0.0 ETag (even with W/ prefix) and short-circuit 304 BEFORE reading chunk bytes"
+    );
+    assert_eq!(
+        resp_neg_zero_304
+            .headers()
+            .get("x-fullmag-mesh-topology-hash")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        fp_prefixed
+    );
+
+    // Mismatched active FDM grid shape [6, 2, 2] vs manifest [4, 3, 2] -> 409 stale_eigen_mode_mesh!
+    let app_wrong_fdm_grid = router_for_cube_store(Arc::new(
+        ParametricCubeStore::for_root(tmp.path().to_path_buf(), Some(fp_prefixed.clone()))
+            .with_active_fdm_grid_shape(Some([6, 2, 2])),
+    ));
+    let resp_grid_conflict = app_wrong_fdm_grid
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fdm_3d/mode-field?case_index=0&field_kind=equilibrium_m")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_grid_conflict.status(), StatusCode::CONFLICT);
+    let stale_fdm: StaleEigenModeMeshError = serde_json::from_slice(
+        &to_bytes(resp_grid_conflict.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_fdm.error_code, "stale_eigen_mode_mesh");
+
+    // Legacy FDM cube without manifest grid_shape AND without active FDM grid shape -> fail-closed 422!
+    let app_no_grid = router_for_cube_store(Arc::new(ParametricCubeStore::for_root(
+        tmp.path().to_path_buf(),
+        Some(fp_prefixed.clone()),
+    )));
+    let resp_missing_grid = app_no_grid
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fdm_legacy/mode-field?case_index=0&field_kind=equilibrium_m")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_missing_grid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // FEM cube with mismatched active FEM node_count -> fail-closed 409 stale_eigen_mode_mesh!
+    create_fixture_cube(
+        tmp.path(),
+        "ds_fem_5nodes",
+        ModalFieldRetentionPolicy {
+            policy: ModalFieldRetentionKind::All,
+            top_k: None,
+            stride: None,
+            store_equilibrium_m: true,
+        },
+        &fp_prefixed,
+        false,
+    );
+    let app_wrong_fem_nodes = router_for_cube_store(Arc::new(
+        ParametricCubeStore::for_root(tmp.path().to_path_buf(), Some(fp_prefixed.clone()))
+            .with_active_fem_node_count(Some(9)),
+    ));
+    let resp_fem_conflict = app_wrong_fem_nodes
+        .oneshot(
+            Request::builder()
+                .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fem_5nodes/mode-field?case_index=0&k_index=0&mode_index=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_fem_conflict.status(), StatusCode::CONFLICT);
+    let stale_fem: StaleEigenModeMeshError = serde_json::from_slice(
+        &to_bytes(resp_fem_conflict.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_fem.error_code, "stale_eigen_mode_mesh");
 }
 

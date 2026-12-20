@@ -2,11 +2,13 @@
 //! on-demand `FMVP` 3D mode-field streaming (`docs/specs/parametric-study-loops-v1.md`
 //! §4 and §5.2–§5.3).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, ETAG};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -25,12 +27,15 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::error::ApiError;
 use crate::field_store::serialize_field_vector_binary_v2_f32;
-use crate::router_v2::handlers::fs::active_session_dir_for_state;
+use crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot;
+use crate::router_v2::handlers::fs::snapshot_session_dir;
+use crate::router_v2::handlers::sessions::status::{fdm_grid_fingerprint, fdm_grid_shape};
 use crate::router_v2::handlers::shared::{
-    conditional_binary_response, conditional_json_response, insert_mesh_topology_hash_header,
-    stable_strong_etag,
+    conditional_binary_response, conditional_json_response, if_none_match_matches,
+    insert_mesh_topology_hash_header, stable_strong_etag,
 };
-use crate::types::AppState;
+use crate::session::current_artifact_dir;
+use crate::types::{AppState, CurrentLiveRequestContext};
 
 // ============================================================================
 // FMPC01 binary protocol constants & types (spec §4.1–§4.5)
@@ -370,7 +375,11 @@ fn validate_canonical_semantic_column(
                 && rank_scope == Fmpc01RankScope::CaseKMode
                 && components_per_entry == 1
         }
-        _ => true,
+        other => {
+            return Err(format!(
+                "FMPC01 unknown column semantic_id={other} (not in canonical v1 registry §4.4)"
+            ));
+        }
     };
     if !ok {
         return Err(format!(
@@ -1042,6 +1051,7 @@ pub fn decode_parametric_cube_fmpc01(bytes: &[u8]) -> Result<DecodedFmpc01Cube, 
     let mut descriptors = Vec::with_capacity(column_count as usize);
     let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(column_count as usize);
     let mut axis_col_count = 0usize;
+    let mut seen_non_axis_semantics = HashSet::<u16>::new();
 
     for col_idx in 0..(column_count as usize) {
         let off = col_table_start + col_idx * FMPC01_COLUMN_DESCRIPTOR_BYTES;
@@ -1067,6 +1077,10 @@ pub fn decode_parametric_cube_fmpc01(bytes: &[u8]) -> Result<DecodedFmpc01Cube, 
         validate_canonical_semantic_column(semantic_id, dtype, rank_scope, components_per_entry)?;
         if semantic_id == FMPC01_SEMANTIC_AXIS_VALUES {
             axis_col_count += 1;
+        } else if !seen_non_axis_semantics.insert(semantic_id) {
+            return Err(format!(
+                "FMPC01 duplicate non-axis column semantic_id={semantic_id} at column[{col_idx}]"
+            ));
         }
 
         let expected_elements = expected_element_count_for_rank_scope(
@@ -1236,6 +1250,8 @@ pub struct ParametricCubeNominalMeshSummary {
     pub node_count: usize,
     pub cell_count: usize,
     pub discretization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_shape: Option<[u32; 3]>,
 }
 
 impl From<&NominalMeshIdentity> for ParametricCubeNominalMeshSummary {
@@ -1245,6 +1261,7 @@ impl From<&NominalMeshIdentity> for ParametricCubeNominalMeshSummary {
             node_count: mesh.node_count,
             cell_count: mesh.cell_count,
             discretization: mesh.discretization.clone(),
+            grid_shape: mesh.grid_shape,
         }
     }
 }
@@ -1414,11 +1431,14 @@ pub fn validate_parametric_dataset_id(dataset_id: &str) -> Result<(), ApiError> 
 }
 
 /// Self-contained lookup root + optional active viewport topology fingerprint
-/// for serving `ParametricCube` routes in both production and isolated tests.
+/// and active FDM/FEM mesh dimensions for serving `ParametricCube` routes in
+/// both production and isolated tests.
 #[derive(Debug, Clone)]
 pub struct ParametricCubeStore {
     search_roots: Vec<PathBuf>,
     active_topology_fingerprint: Option<String>,
+    active_fdm_grid_shape: Option<[u32; 3]>,
+    active_fem_node_count: Option<usize>,
 }
 
 impl ParametricCubeStore {
@@ -1426,6 +1446,8 @@ impl ParametricCubeStore {
         Self {
             search_roots,
             active_topology_fingerprint,
+            active_fdm_grid_shape: None,
+            active_fem_node_count: None,
         }
     }
 
@@ -1433,8 +1455,27 @@ impl ParametricCubeStore {
         Self::new(vec![root], active_topology_fingerprint)
     }
 
+    pub fn with_active_fdm_grid_shape(mut self, grid_shape: Option<[u32; 3]>) -> Self {
+        self.active_fdm_grid_shape =
+            grid_shape.filter(|shape| shape.iter().all(|&dim| dim > 0));
+        self
+    }
+
+    pub fn with_active_fem_node_count(mut self, node_count: Option<usize>) -> Self {
+        self.active_fem_node_count = node_count.filter(|&count| count > 0);
+        self
+    }
+
     pub fn active_topology_fingerprint(&self) -> Option<&str> {
         self.active_topology_fingerprint.as_deref()
+    }
+
+    pub fn active_fdm_grid_shape(&self) -> Option<[u32; 3]> {
+        self.active_fdm_grid_shape
+    }
+
+    pub fn active_fem_node_count(&self) -> Option<usize> {
+        self.active_fem_node_count
     }
 
     pub fn resolve_dataset_zarr_dir(&self, dataset_id: &str) -> Result<PathBuf, ApiError> {
@@ -1506,28 +1547,70 @@ pub fn router_for_cube_store(store: Arc<ParametricCubeStore>) -> Router {
         .with_state(store)
 }
 
-async fn store_from_app_state(state: &Arc<AppState>) -> ParametricCubeStore {
+fn canonicalize_topology_fingerprint(fp: &str) -> String {
+    let trimmed = fp.trim();
+    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    stripped.trim().to_ascii_lowercase()
+}
+
+fn topology_fingerprints_match(lhs: &str, rhs: &str) -> bool {
+    let left = canonicalize_topology_fingerprint(lhs);
+    let right = canonicalize_topology_fingerprint(rhs);
+    !left.is_empty() && left == right
+}
+
+async fn store_from_app_state(
+    state: &Arc<AppState>,
+    request_context: &CurrentLiveRequestContext,
+) -> Result<ParametricCubeStore, ApiError> {
+    let guard = state.current_live_state.read().await;
+    let snapshot = guard
+        .as_ref()
+        .ok_or_else(crate::missing_current_live_workspace_error)?;
+    crate::ensure_current_live_request_context(
+        snapshot,
+        request_context,
+        state.current_live_session_epoch.load(Ordering::Acquire),
+    )?;
+
     let mut roots = Vec::new();
-    if let Some(session_dir) = active_session_dir_for_state(state, None).await {
+    if let Some(session_dir) = snapshot_session_dir(snapshot) {
         roots.push(session_dir);
     }
-    roots.push(state.data_root_policy.primary_data_root().to_path_buf());
-    if !state.data_root_policy.is_locked() {
-        roots.push(state.current_workspace_root.clone());
-    }
-    if let Some(submit_root) = state.submit_store_root.as_ref() {
-        roots.push(submit_root.clone());
+    if let Some(artifact_dir) = current_artifact_dir(snapshot) {
+        if !roots.contains(&artifact_dir) {
+            roots.push(artifact_dir);
+        }
     }
 
-    let active_fp = {
-        let guard = state.current_live_state.read().await;
-        guard
+    let (active_fp, active_fdm_grid_shape, active_fem_node_count) = if is_fdm_snapshot(snapshot) {
+        let active_fp = fdm_grid_fingerprint(snapshot)
+            .map(canonicalize_topology_fingerprint)
+            .filter(|hex| !hex.is_empty())
+            .map(|hex| format!("sha256:{hex}"));
+        let latest_grid = snapshot
+            .live_state
             .as_ref()
-            .and_then(|snapshot| snapshot.fem_mesh.as_ref())
-            .map(|mesh| mesh.topology_fingerprint().to_owned())
+            .map(|live| live.latest_step.grid);
+        let grid = fdm_grid_shape(snapshot, latest_grid);
+        let active_grid = grid.iter().all(|&dim| dim > 0).then_some(grid);
+        (active_fp, active_grid, None)
+    } else {
+        let active_fp = snapshot
+            .fem_mesh
+            .as_ref()
+            .map(|mesh| mesh.topology_fingerprint().to_owned());
+        let fem_nodes = snapshot.fem_mesh.as_ref().map(|mesh| mesh.nodes.len());
+        (active_fp, None, fem_nodes)
     };
 
-    ParametricCubeStore::new(roots, active_fp)
+    Ok(ParametricCubeStore::new(roots, active_fp)
+        .with_active_fdm_grid_shape(active_fdm_grid_shape)
+        .with_active_fem_node_count(active_fem_node_count))
 }
 
 // ============================================================================
@@ -1558,31 +1641,35 @@ fn tensor_etag_token(dataset_id: &str, revision: u64) -> String {
     format!("parametric-cube:{dataset_id}:r{revision}:fmpc01")
 }
 
-fn header_if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == "*" || candidate == etag)
-        })
-        .unwrap_or(false)
+fn not_modified_binary_response(etag: &str, cube_fp: Option<&str>) -> Response {
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    if let Ok(etag_val) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(ETAG, etag_val);
+    }
+    resp.headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Some(fp) = cube_fp {
+        insert_mesh_topology_hash_header(&mut resp, fp);
+    }
+    resp
 }
 
 fn build_manifest_response(
     dataset_id: &str,
+    etag: &str,
     manifest: &ParametricCubeManifest,
     switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
     plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR>,
 ) -> ParametricCubeManifestResponse {
-    let etag_token = manifest_etag_token(dataset_id, manifest.revision);
     ParametricCubeManifestResponse {
         schema: PARAMETRIC_CUBE_MANIFEST_SCHEMA_V1.to_string(),
         dataset_id: manifest.dataset_id.clone(),
         sweep_node_id: manifest.sweep_node_id.clone(),
         revision: manifest.revision,
-        etag: etag_token,
+        etag: etag.to_string(),
         status: cube_completeness_str(manifest.status).to_string(),
         case_count: manifest.case_count as u32,
         k_count: manifest.k_count as u32,
@@ -1706,6 +1793,121 @@ fn conflict_stale_mesh_response(
     (StatusCode::CONFLICT, Json(payload)).into_response()
 }
 
+fn checked_fdm_grid_cell_count(grid: [u32; 3]) -> Result<usize, ApiError> {
+    let [nx, ny, nz] = grid;
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Err(ApiError::unprocessable(format!(
+            "corrupt FDM parametric cube: invalid grid_shape [{nx}, {ny}, {nz}]"
+        )));
+    }
+    let product_u64 = u64::from(nx)
+        .checked_mul(u64::from(ny))
+        .and_then(|v| v.checked_mul(u64::from(nz)))
+        .ok_or_else(|| ApiError::unprocessable("corrupt FDM parametric cube: grid_shape overflow"))?;
+    usize::try_from(product_u64)
+        .map_err(|_| ApiError::unprocessable("corrupt FDM parametric cube: grid_shape exceeds usize"))
+}
+
+enum ResolvedFmvpGrid {
+    Grid([u32; 3]),
+    StaleMesh(Response),
+}
+
+fn resolve_and_validate_fmvp_grid(
+    dataset_id: &str,
+    manifest: &ParametricCubeManifest,
+    store: &ParametricCubeStore,
+    observed_node_count: Option<usize>,
+) -> Result<ResolvedFmvpGrid, ApiError> {
+    let nominal_mesh = manifest.nominal_mesh.as_ref();
+    let expected_fp_label = nominal_mesh
+        .map(|mesh| mesh.topology_fingerprint.as_str())
+        .unwrap_or("none");
+    let active_fp_label = store.active_topology_fingerprint().unwrap_or("unknown");
+
+    let is_fdm = match nominal_mesh.map(|mesh| mesh.discretization.as_str()) {
+        Some("fdm") => true,
+        Some("fem") => false,
+        _ => store.active_fdm_grid_shape().is_some(),
+    };
+
+    if is_fdm {
+        let manifest_grid = nominal_mesh.and_then(|mesh| mesh.grid_shape);
+        let active_grid = store.active_fdm_grid_shape();
+        if let (Some(mg), Some(ag)) = (manifest_grid, active_grid) {
+            if mg != ag {
+                return Ok(ResolvedFmvpGrid::StaleMesh(conflict_stale_mesh_response(
+                    dataset_id,
+                    expected_fp_label,
+                    active_fp_label,
+                )));
+            }
+        }
+        let chosen_grid = manifest_grid.or(active_grid).ok_or_else(|| {
+            ApiError::unprocessable(
+                "corrupt FDM parametric cube: missing valid 3D grid_shape [nx, ny, nz]",
+            )
+        })?;
+        let grid_cells = checked_fdm_grid_cell_count(chosen_grid)?;
+        if let Some(manifest_nodes) = nominal_mesh.map(|mesh| mesh.node_count) {
+            if grid_cells != manifest_nodes {
+                if manifest_grid.is_none() && active_grid.is_some() {
+                    return Ok(ResolvedFmvpGrid::StaleMesh(conflict_stale_mesh_response(
+                        dataset_id,
+                        expected_fp_label,
+                        active_fp_label,
+                    )));
+                }
+                return Err(ApiError::unprocessable(format!(
+                    "corrupt FDM parametric cube: grid_shape {chosen_grid:?} ({grid_cells} cells) != nominal_mesh.node_count ({manifest_nodes})"
+                )));
+            }
+        }
+        if let Some(actual_nodes) = observed_node_count {
+            if grid_cells != actual_nodes {
+                if manifest_grid.is_none() && active_grid.is_some() {
+                    return Ok(ResolvedFmvpGrid::StaleMesh(conflict_stale_mesh_response(
+                        dataset_id,
+                        expected_fp_label,
+                        active_fp_label,
+                    )));
+                }
+                return Err(ApiError::unprocessable(format!(
+                    "corrupt FDM parametric cube: grid_shape {chosen_grid:?} ({grid_cells} cells) != field node_count ({actual_nodes})"
+                )));
+            }
+        }
+        Ok(ResolvedFmvpGrid::Grid(chosen_grid))
+    } else {
+        if let Some(active_fem_nodes) = store.active_fem_node_count() {
+            if let Some(manifest_nodes) = nominal_mesh.map(|mesh| mesh.node_count) {
+                if manifest_nodes != active_fem_nodes {
+                    return Ok(ResolvedFmvpGrid::StaleMesh(conflict_stale_mesh_response(
+                        dataset_id,
+                        expected_fp_label,
+                        active_fp_label,
+                    )));
+                }
+            }
+            if let Some(actual_nodes) = observed_node_count {
+                if actual_nodes != active_fem_nodes {
+                    return Ok(ResolvedFmvpGrid::StaleMesh(conflict_stale_mesh_response(
+                        dataset_id,
+                        expected_fp_label,
+                        active_fp_label,
+                    )));
+                }
+            }
+        }
+        let n = match observed_node_count {
+            Some(actual_nodes) => u32::try_from(actual_nodes)
+                .map_err(|_| ApiError::internal("field node count exceeds u32 capacity"))?,
+            None => 0,
+        };
+        Ok(ResolvedFmvpGrid::Grid([n, 1, 1]))
+    }
+}
+
 fn project_complex_mode_field(
     dm_re_im: &[f32],
     view: ModeFieldView,
@@ -1765,8 +1967,13 @@ fn serve_manifest_blocking(
     let (manifest, switching_boundaries, plaquette_holonomy) =
         ParametricCubeWriter::load_manifest_and_markers(&zarr_root).map_err(map_cube_error)?;
     let etag = stable_strong_etag(&manifest_etag_token(dataset_id, manifest.revision));
-    let response_body =
-        build_manifest_response(dataset_id, &manifest, switching_boundaries, plaquette_holonomy);
+    let response_body = build_manifest_response(
+        dataset_id,
+        &etag,
+        &manifest,
+        switching_boundaries,
+        plaquette_holonomy,
+    );
     Ok(conditional_json_response(headers, &etag, &response_body))
 }
 
@@ -1778,15 +1985,8 @@ fn serve_tensor_blocking(
     let zarr_root = store.resolve_dataset_zarr_dir(dataset_id)?;
     let manifest = ParametricCubeWriter::load_manifest(&zarr_root).map_err(map_cube_error)?;
     let etag = stable_strong_etag(&tensor_etag_token(dataset_id, manifest.revision));
-    if header_if_none_match_matches(headers, &etag) {
-        let mut resp = Response::new(axum::body::Body::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        if let Ok(etag_val) = HeaderValue::from_str(&etag) {
-            resp.headers_mut().insert(ETAG, etag_val);
-        }
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        return Ok(resp);
+    if if_none_match_matches(headers, &etag) {
+        return Ok(not_modified_binary_response(&etag, None));
     }
     let snapshot = ParametricCubeWriter::load_snapshot(&zarr_root).map_err(map_cube_error)?;
     let bytes = encode_parametric_cube_fmpc01(&snapshot).map_err(ApiError::internal)?;
@@ -1801,10 +2001,15 @@ fn serve_mode_field_blocking(
 ) -> Result<Response, ApiError> {
     let field_kind = query.field_kind.unwrap_or_default();
     let view = query.view.unwrap_or_default();
-    let phase_rad = query.phase_rad.unwrap_or(0.0);
-    if !phase_rad.is_finite() {
+    let raw_phase_rad = query.phase_rad.unwrap_or(0.0);
+    if !raw_phase_rad.is_finite() {
         return Err(ApiError::bad_request("phase_rad must be finite"));
     }
+    let phase_rad = if raw_phase_rad == 0.0 {
+        0.0_f64
+    } else {
+        raw_phase_rad
+    };
 
     let (k_index, mode_index) = match field_kind {
         ParametricModeFieldKind::EigenmodeDm => {
@@ -1855,7 +2060,7 @@ fn serve_mode_field_blocking(
         .map(|mesh| mesh.topology_fingerprint.as_str());
     if let Some(expected_fp) = cube_fp {
         if let Some(active_fp) = store.active_topology_fingerprint() {
-            if active_fp != expected_fp {
+            if !topology_fingerprints_match(active_fp, expected_fp) {
                 return Ok(conflict_stale_mesh_response(
                     dataset_id,
                     expected_fp,
@@ -1869,7 +2074,7 @@ fn serve_mode_field_blocking(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if client_fp != expected_fp {
+            if !topology_fingerprints_match(client_fp, expected_fp) {
                 return Ok(conflict_stale_mesh_response(
                     dataset_id,
                     expected_fp,
@@ -1921,6 +2126,52 @@ fn serve_mode_field_blocking(
         }
     }
 
+    // 3. Case completion + O(1) chunk presence check BEFORE early 304 short-circuit!
+    let slot = &manifest.cases[case_idx];
+    if slot.status != CaseSlotStatus::Completed {
+        return Err(ApiError::not_found(format!(
+            "parametric cube case {case_idx} is not completed"
+        )));
+    }
+    let chunk_exists = match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => {
+            let k = k_index.unwrap();
+            let m = mode_index.unwrap();
+            slot.retained_mode_chunks > 0
+                && ParametricCubeWriter::mode_field_chunk_path(
+                    &zarr_root,
+                    case_idx,
+                    k as usize,
+                    m as usize,
+                )
+                .is_file()
+        }
+        ParametricModeFieldKind::EquilibriumM => {
+            slot.equilibrium_m_retained
+                && ParametricCubeWriter::equilibrium_m_chunk_path(&zarr_root, case_idx).is_file()
+        }
+    };
+    if !chunk_exists {
+        return Ok(conflict_omitted_response(
+            dataset_id,
+            query.case_index,
+            k_index,
+            mode_index,
+            &manifest.field_retention,
+        ));
+    }
+
+    // 4. Pre-read mesh dimension / FDM 3D grid-shape check BEFORE early 304 short-circuit!
+    let slot_node_count = match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => slot.mode_field_node_count,
+        ParametricModeFieldKind::EquilibriumM => slot.equilibrium_m_node_count,
+    };
+    if let ResolvedFmvpGrid::StaleMesh(resp) =
+        resolve_and_validate_fmvp_grid(dataset_id, &manifest, store, slot_node_count)?
+    {
+        return Ok(resp);
+    }
+
     let etag_token = match field_kind {
         ParametricModeFieldKind::EigenmodeDm => format!(
             "parametric-cube-field:{dataset_id}:r{}:{}:c{}:k{}:m{}:{}:p{:016x}",
@@ -1941,6 +2192,11 @@ fn serve_mode_field_blocking(
     };
     let etag = stable_strong_etag(&etag_token);
 
+    // 5. Early 304 Not Modified short-circuit BEFORE reading the 3D field chunk from disk!
+    if if_none_match_matches(headers, &etag) {
+        return Ok(not_modified_binary_response(&etag, cube_fp));
+    }
+
     let fmvp_bytes = match field_kind {
         ParametricModeFieldKind::EigenmodeDm => {
             let k = k_index.unwrap();
@@ -1953,11 +2209,6 @@ fn serve_mode_field_blocking(
             )
             .map_err(map_cube_error)?;
             let Some(dm_re_im) = chunk else {
-                if manifest.cases[case_idx].status != CaseSlotStatus::Completed {
-                    return Err(ApiError::not_found(format!(
-                        "parametric cube case {case_idx} is not completed"
-                    )));
-                }
                 return Ok(conflict_omitted_response(
                     dataset_id,
                     query.case_index,
@@ -1967,25 +2218,23 @@ fn serve_mode_field_blocking(
                 ));
             };
             let values_f32 = project_complex_mode_field(&dm_re_im, view, phase_rad)?;
-            let node_count = u32::try_from(values_f32.len() / 3)
-                .map_err(|_| ApiError::internal("mode field node count exceeds u32 capacity"))?;
-            serialize_field_vector_binary_v2_f32(
-                field_kind.as_str(),
-                3,
-                [node_count, 1, 1],
-                &values_f32,
-            )
-            .map_err(ApiError::internal)?
+            let actual_node_count = values_f32.len() / 3;
+            let grid = match resolve_and_validate_fmvp_grid(
+                dataset_id,
+                &manifest,
+                store,
+                Some(actual_node_count),
+            )? {
+                ResolvedFmvpGrid::Grid(grid) => grid,
+                ResolvedFmvpGrid::StaleMesh(resp) => return Ok(resp),
+            };
+            serialize_field_vector_binary_v2_f32(field_kind.as_str(), 3, grid, &values_f32)
+                .map_err(ApiError::internal)?
         }
         ParametricModeFieldKind::EquilibriumM => {
             let chunk = ParametricCubeWriter::read_equilibrium_m_chunk(&zarr_root, case_idx)
                 .map_err(map_cube_error)?;
             let Some(eq_nodes) = chunk else {
-                if manifest.cases[case_idx].status != CaseSlotStatus::Completed {
-                    return Err(ApiError::not_found(format!(
-                        "parametric cube case {case_idx} is not completed"
-                    )));
-                }
                 return Ok(conflict_omitted_response(
                     dataset_id,
                     query.case_index,
@@ -1994,9 +2243,17 @@ fn serve_mode_field_blocking(
                     &manifest.field_retention,
                 ));
             };
-            let node_count = u32::try_from(eq_nodes.len())
-                .map_err(|_| ApiError::internal("equilibrium_m node count exceeds u32 capacity"))?;
-            let mut values_f32 = Vec::with_capacity(eq_nodes.len() * 3);
+            let actual_node_count = eq_nodes.len();
+            let grid = match resolve_and_validate_fmvp_grid(
+                dataset_id,
+                &manifest,
+                store,
+                Some(actual_node_count),
+            )? {
+                ResolvedFmvpGrid::Grid(grid) => grid,
+                ResolvedFmvpGrid::StaleMesh(resp) => return Ok(resp),
+            };
+            let mut values_f32 = Vec::with_capacity(actual_node_count * 3);
             for node in &eq_nodes {
                 for &component in node {
                     let narrowed = component as f32;
@@ -2008,13 +2265,8 @@ fn serve_mode_field_blocking(
                     values_f32.push(narrowed);
                 }
             }
-            serialize_field_vector_binary_v2_f32(
-                field_kind.as_str(),
-                3,
-                [node_count, 1, 1],
-                &values_f32,
-            )
-            .map_err(ApiError::internal)?
+            serialize_field_vector_binary_v2_f32(field_kind.as_str(), 3, grid, &values_f32)
+                .map_err(ApiError::internal)?
         }
     };
 
@@ -2067,7 +2319,7 @@ async fn get_parametric_cube_mode_field_from_store(
     path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}",
     params(
         ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
-        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous parametric cube manifest response"),
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous parametric cube manifest response"),
     ),
     responses(
         (
@@ -2080,7 +2332,8 @@ async fn get_parametric_cube_mode_field_from_store(
         ),
         (status = 304, description = "Not Modified — manifest matches If-None-Match ETag"),
         (status = 400, description = "Invalid dataset_id", body = crate::schemas::common::ApiErrorResponse),
-        (status = 404, description = "Parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Active session or parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+        (status = 409, description = "Stale x-fullmag-session-scope or replaced live session", body = crate::schemas::common::ApiErrorResponse),
     ),
     tag = "analysis"
 )]
@@ -2089,10 +2342,16 @@ pub(crate) async fn get_parametric_cube_manifest(
     AxumPath(dataset_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let store = store_from_app_state(&state).await;
-    tokio::task::spawn_blocking(move || serve_manifest_blocking(&store, &headers, &dataset_id))
-        .await
-        .map_err(|err| ApiError::internal(format!("parametric cube manifest task failed: {err}")))?
+    let request_context = crate::capture_current_live_read_context(&state).await?;
+    let store = store_from_app_state(&state, &request_context).await?;
+    let response =
+        tokio::task::spawn_blocking(move || serve_manifest_blocking(&store, &headers, &dataset_id))
+            .await
+            .map_err(|err| {
+                ApiError::internal(format!("parametric cube manifest task failed: {err}"))
+            })??;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    Ok(response)
 }
 
 #[utoipa::path(
@@ -2100,7 +2359,7 @@ pub(crate) async fn get_parametric_cube_manifest(
     path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin",
     params(
         ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
-        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous FMPC01 tensor response"),
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous FMPC01 tensor response"),
     ),
     responses(
         (
@@ -2113,7 +2372,8 @@ pub(crate) async fn get_parametric_cube_manifest(
         ),
         (status = 304, description = "Not Modified — tensor matches If-None-Match ETag"),
         (status = 400, description = "Invalid dataset_id", body = crate::schemas::common::ApiErrorResponse),
-        (status = 404, description = "Parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Active session or parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+        (status = 409, description = "Stale x-fullmag-session-scope or replaced live session", body = crate::schemas::common::ApiErrorResponse),
     ),
     tag = "analysis"
 )]
@@ -2122,10 +2382,16 @@ pub(crate) async fn get_parametric_cube_tensor(
     AxumPath(dataset_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let store = store_from_app_state(&state).await;
-    tokio::task::spawn_blocking(move || serve_tensor_blocking(&store, &headers, &dataset_id))
-        .await
-        .map_err(|err| ApiError::internal(format!("parametric cube tensor task failed: {err}")))?
+    let request_context = crate::capture_current_live_read_context(&state).await?;
+    let store = store_from_app_state(&state, &request_context).await?;
+    let response =
+        tokio::task::spawn_blocking(move || serve_tensor_blocking(&store, &headers, &dataset_id))
+            .await
+            .map_err(|err| {
+                ApiError::internal(format!("parametric cube tensor task failed: {err}"))
+            })??;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    Ok(response)
 }
 
 #[utoipa::path(
@@ -2134,7 +2400,7 @@ pub(crate) async fn get_parametric_cube_tensor(
     params(
         ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
         ParametricModeFieldQuery,
-        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous FMVP mode-field response"),
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous FMVP mode-field response"),
     ),
     responses(
         (
@@ -2148,10 +2414,10 @@ pub(crate) async fn get_parametric_cube_tensor(
         ),
         (status = 304, description = "Not Modified — field slice matches If-None-Match ETag"),
         (status = 400, description = "Missing required eigenmode_dm indices or invalid query parameter", body = crate::schemas::common::ApiErrorResponse),
-        (status = 404, description = "Dataset or requested (case, k, mode) index not found", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Active session, dataset, or requested (case, k, mode) index not found", body = crate::schemas::common::ApiErrorResponse),
         (
             status = 409,
-            description = "Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3)",
+            description = "Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope",
             body = ParametricCubeModeFieldConflictError
         ),
     ),
@@ -2163,12 +2429,519 @@ pub(crate) async fn get_parametric_cube_mode_field(
     Query(query): Query<ParametricModeFieldQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let store = store_from_app_state(&state).await;
-    tokio::task::spawn_blocking(move || {
+    let request_context = crate::capture_current_live_read_context(&state).await?;
+    let store = store_from_app_state(&state, &request_context).await?;
+    let response = tokio::task::spawn_blocking(move || {
         serve_mode_field_blocking(&store, &headers, &dataset_id, &query)
     })
     .await
-    .map_err(|err| ApiError::internal(format!("parametric cube mode-field task failed: {err}")))?
+    .map_err(|err| {
+        ApiError::internal(format!("parametric cube mode-field task failed: {err}"))
+    })??;
+    crate::validate_current_live_request_context(&state, &request_context).await?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod app_state_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use fullmag_application::{
+        CompletedCasePayload, EquilibriumScalarsPayload, ModalPointScalarsPayload,
+        ModeField3DPayload, ParametricAxisInitSpec, ParametricCubeInitSpec,
+    };
+    use fullmag_runner::{FemMeshObjectSegment, FemMeshPayload};
+    use serde_json::json;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+    use tower::ServiceExt;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "fullmag-{prefix}-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_minimal_cube(
+        root: &Path,
+        dataset_id: &str,
+        nominal_mesh: NominalMeshIdentity,
+    ) -> PathBuf {
+        let node_count = nominal_mesh.node_count;
+        let zarr_root = root.join(format!("{dataset_id}.zarr"));
+        let spec = ParametricCubeInitSpec {
+            dataset_id: dataset_id.to_string(),
+            sweep_node_id: "sweep_app_state".to_string(),
+            axes: vec![ParametricAxisInitSpec {
+                name: "B_ext_x".to_string(),
+                si_unit: "A/m".to_string(),
+                display_unit: "T".to_string(),
+                components_per_entry: 1,
+                values_si: vec![1000.0],
+                shape: vec![1],
+            }],
+            case_count: 1,
+            k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+            k_path_s_rad_per_m: vec![0.0],
+            mode_count: 1,
+            field_retention: ModalFieldRetentionPolicy {
+                policy: ModalFieldRetentionKind::All,
+                top_k: None,
+                stride: None,
+                store_equilibrium_m: true,
+            },
+            invalidation_scope: "equilibrium_fixed_mesh".to_string(),
+            state_policy: "independent".to_string(),
+            nominal_mesh: Some(nominal_mesh),
+            study_pipeline_snapshot: None,
+        };
+        let mut writer =
+            ParametricCubeWriter::initialize_study_zarr(&zarr_root, &spec).expect("init cube");
+        let dm = vec![1.0_f32; node_count * 6];
+        let eq = vec![[1.0_f64, 0.0, 0.0]; node_count];
+        writer
+            .commit_case_result(
+                0,
+                CompletedCasePayload {
+                    case_id: "case_0000".to_string(),
+                    requested_execution: json!({"backend": "auto", "device": "cpu"}),
+                    resolved_execution: json!({"backend": "fdm_cpu", "device": "cpu", "fallback_used": false}),
+                    equilibrium_scalars: EquilibriumScalarsPayload {
+                        m_avg: [1.0, 0.0, 0.0],
+                        e_total_j: -1.0e-16,
+                        e_zeeman_j: -1.0e-16,
+                        e_demag_j: 0.0,
+                        e_exchange_j: 0.0,
+                        e_anisotropy_j: 0.0,
+                        e_dmi_j: 0.0,
+                        max_torque_a_per_m: 1.0e-6,
+                    },
+                    equilibrium_m_nodes: Some(eq),
+                    modal_scalars: vec![vec![ModalPointScalarsPayload {
+                        freq_hz: 5.0e9,
+                        linewidth_hz: 1.0e7,
+                        eta_fmr: 0.8,
+                        bls_intensity: 0.5,
+                        ipr: 0.2,
+                        v_group_m_per_s: 0.0,
+                        ellipticity: 0.3,
+                    }]],
+                    mode_fields_3d: vec![ModeField3DPayload {
+                        k_index: 0,
+                        mode_index: 0,
+                        dm_re_im_interleaved_f32: dm,
+                    }],
+                    shard_receipt_sha256: None,
+                },
+            )
+            .expect("commit case");
+        zarr_root
+    }
+
+    fn fdm_metadata(grid: [u32; 3], fingerprint: &str) -> Value {
+        json!({
+            "execution_plan": {
+                "backend_plan": {
+                    "kind": "fdm",
+                    "grid": { "cells": [grid[0], grid[1], grid[2]] },
+                    "grid_certificate": {
+                        "grid_fingerprint": fingerprint
+                    }
+                }
+            }
+        })
+    }
+
+    fn fem_mesh_with_nodes(node_count: usize) -> FemMeshPayload {
+        assert!(node_count >= 4);
+        let mut nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        for idx in 4..node_count {
+            nodes.push([idx as f64, 0.0, 0.0]);
+        }
+        FemMeshPayload {
+            mesh_name: "fem-test".to_string(),
+            mesh_id: format!("fem-test:{node_count}"),
+            nodes,
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: vec![FemMeshObjectSegment {
+                object_id: "body".to_string(),
+                geometry_id: Some("body".to_string()),
+                node_start: 0,
+                node_count: node_count as u32,
+                element_start: 0,
+                element_count: 1,
+                boundary_face_start: 0,
+                boundary_face_count: 1,
+            }],
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: Some("shared_domain".to_string()),
+            domain_frame: None,
+            generation_id: Some("1".to_string()),
+            per_domain_quality: Default::default(),
+            build_report: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn app_state_returns_404_without_active_session_and_never_scans_global_dirs() {
+        let tmp = TempDirGuard::new("pcube-no-session");
+        let state_base = crate::router_v2::tests::test_app_state();
+        let mut state_clone = (*state_base).clone();
+        state_clone.current_workspace_root = tmp.path().to_path_buf();
+        state_clone.data_root_policy =
+            Arc::new(crate::data_root::DataRootPolicy::local_for_workspace(tmp.path()));
+        let state = Arc::new(state_clone);
+
+        // Place a valid cube in the global workspace root; with NO active session it MUST NOT be served!
+        write_minimal_cube(
+            tmp.path(),
+            "ds_global_leak",
+            NominalMeshIdentity {
+                topology_fingerprint:
+                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                        .to_string(),
+                node_count: 4,
+                cell_count: 1,
+                discretization: "fem".to_string(),
+                grid_shape: None,
+            },
+        );
+
+        let app = crate::router_v2::build_v2_app(state);
+        for uri in [
+            "/v2/sessions/current/analysis/parametric-cubes/ds_global_leak",
+            "/v2/sessions/current/analysis/parametric-cubes/ds_global_leak/tensor.bin",
+            "/v2/sessions/current/analysis/parametric-cubes/ds_global_leak/mode-field?case_index=0&k_index=0&mode_index=0",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "route {uri} must return 404 without an active live session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn app_state_enforces_x_fullmag_session_scope_across_all_three_routes() {
+        let tmp = TempDirGuard::new("pcube-scope");
+        let fp_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.session.session_dir = tmp.path().to_string_lossy().to_string();
+            snap.session.artifact_dir = tmp.path().to_string_lossy().to_string();
+            snap.metadata = Some(fdm_metadata([2, 2, 1], fp_hex).into());
+        }
+
+        write_minimal_cube(
+            tmp.path(),
+            "ds_scoped",
+            NominalMeshIdentity {
+                topology_fingerprint: format!("sha256:{fp_hex}"),
+                node_count: 4,
+                cell_count: 4,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([2, 2, 1]),
+            },
+        );
+
+        let valid_scope = {
+            let guard = state.current_live_state.read().await;
+            let snap = guard.as_ref().unwrap();
+            crate::router_v2::session_scope_for_live_snapshot(
+                &state.request_scope_instance_id,
+                state.current_live_session_epoch.load(Ordering::Acquire),
+                snap,
+            )
+        };
+        let stale_scope =
+            "session=old-session&epoch=old-session%401700000000000&request_scope_epoch=test-api-instance%3A0";
+
+        let app = crate::router_v2::build_v2_app(state);
+        for uri in [
+            "/v2/sessions/current/analysis/parametric-cubes/ds_scoped",
+            "/v2/sessions/current/analysis/parametric-cubes/ds_scoped/tensor.bin",
+            "/v2/sessions/current/analysis/parametric-cubes/ds_scoped/mode-field?case_index=0&k_index=0&mode_index=0",
+        ] {
+            let ok_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-fullmag-session-scope", valid_scope.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), StatusCode::OK, "valid scope on {uri}");
+
+            let stale_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-fullmag-session-scope", stale_scope)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stale_resp.status(),
+                StatusCode::CONFLICT,
+                "stale x-fullmag-session-scope must return 409 on {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn app_state_explicit_session_id_isolates_cubes_and_fdm_topology_per_session() {
+        let dir_a = TempDirGuard::new("pcube-sess-a");
+        let dir_b = TempDirGuard::new("pcube-sess-b");
+        let fp_a_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let fp_b_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        let fp_stale_hex = "9999999999999999999999999999999999999999999999999999999999999999";
+
+        // Session A (current default): 2x2x1 FDM grid with fp_a_hex, owns `ds_shared` (fp_a) and `ds_only_a`.
+        // Session B (explicit non-current): 4x3x2 FDM grid with fp_b_hex, owns `ds_shared` (fp_b) and `ds_stale_fdm` (fp_stale).
+        write_minimal_cube(
+            dir_a.path(),
+            "ds_shared",
+            NominalMeshIdentity {
+                topology_fingerprint: format!("sha256:{fp_a_hex}"),
+                node_count: 4,
+                cell_count: 4,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([2, 2, 1]),
+            },
+        );
+        write_minimal_cube(
+            dir_a.path(),
+            "ds_only_a",
+            NominalMeshIdentity {
+                topology_fingerprint: format!("sha256:{fp_a_hex}"),
+                node_count: 4,
+                cell_count: 4,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([2, 2, 1]),
+            },
+        );
+        write_minimal_cube(
+            dir_b.path(),
+            "ds_shared",
+            NominalMeshIdentity {
+                topology_fingerprint: format!("sha256:{fp_b_hex}"),
+                node_count: 24,
+                cell_count: 24,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([4, 3, 2]),
+            },
+        );
+        write_minimal_cube(
+            dir_b.path(),
+            "ds_stale_fdm",
+            NominalMeshIdentity {
+                topology_fingerprint: format!("sha256:{fp_stale_hex}"),
+                node_count: 24,
+                cell_count: 24,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([4, 3, 2]),
+            },
+        );
+
+        let template = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let base_snapshot = template.current_live_state.read().await.clone().unwrap();
+        let state = crate::router_v2::tests::test_app_state();
+
+        let mut snap_a = base_snapshot.clone();
+        snap_a.session.session_id = "sess-a".to_string();
+        snap_a.session.session_dir = dir_a.path().to_string_lossy().to_string();
+        snap_a.session.artifact_dir = dir_a.path().to_string_lossy().to_string();
+        snap_a.metadata = Some(fdm_metadata([2, 2, 1], fp_a_hex).into());
+        let ctx_a = state.new_live_session_context(16, 1_700_000_000_000);
+        *ctx_a.current_live_state.write().await = Some(snap_a);
+        state.register_or_rekey_live_session(None, "sess-a".to_string(), ctx_a, true);
+
+        let mut snap_b = base_snapshot;
+        snap_b.session.session_id = "sess-b".to_string();
+        snap_b.session.session_dir = dir_b.path().to_string_lossy().to_string();
+        snap_b.session.artifact_dir = dir_b.path().to_string_lossy().to_string();
+        snap_b.metadata = Some(fdm_metadata([4, 3, 2], fp_b_hex).into());
+        let ctx_b = state.new_live_session_context(16, 1_700_000_000_000);
+        *ctx_b.current_live_state.write().await = Some(snap_b);
+        state.register_or_rekey_live_session(None, "sess-b".to_string(), ctx_b, false);
+
+        let app = crate::router_v2::build_v2_app(state);
+
+        // 1. Explicit /v2/sessions/sess-b/... resolves sess-b's cube (4x3x2, fp_b) — NOT current sess-a!
+        let resp_b_manifest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/sess-b/analysis/parametric-cubes/ds_shared")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b_manifest.status(), StatusCode::OK);
+        let manifest_b: ParametricCubeManifestResponse = serde_json::from_slice(
+            &to_bytes(resp_b_manifest.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_b.topology_fingerprint.as_deref(),
+            Some(format!("sha256:{fp_b_hex}").as_str())
+        );
+        assert_eq!(
+            manifest_b.nominal_mesh.as_ref().and_then(|m| m.grid_shape),
+            Some([4, 3, 2])
+        );
+
+        // 2. Explicit /v2/sessions/sess-b/... CANNOT read sess-a's cube `ds_only_a` (strict session isolation).
+        let resp_cross = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/sess-b/analysis/parametric-cubes/ds_only_a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cross.status(), StatusCode::NOT_FOUND);
+
+        // 3. Explicit /v2/sessions/sess-b/... mode-field emits exact 3D FDM grid [4, 3, 2] in FMVP v2 header.
+        let resp_b_field = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/sess-b/analysis/parametric-cubes/ds_shared/mode-field?case_index=0&k_index=0&mode_index=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b_field.status(), StatusCode::OK);
+        let fmvp = to_bytes(resp_b_field.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&fmvp[0..4], b"FMVP");
+        let gx = u32::from_le_bytes(fmvp[16..20].try_into().unwrap());
+        let gy = u32::from_le_bytes(fmvp[20..24].try_into().unwrap());
+        let gz = u32::from_le_bytes(fmvp[24..28].try_into().unwrap());
+        assert_eq!([gx, gy, gz], [4, 3, 2]);
+
+        // 4. FDM AppState active topology fingerprint mismatch -> 409 stale_eigen_mode_mesh!
+        let resp_b_stale = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/sess-b/analysis/parametric-cubes/ds_stale_fdm/mode-field?case_index=0&k_index=0&mode_index=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b_stale.status(), StatusCode::CONFLICT);
+        let stale: StaleEigenModeMeshError = serde_json::from_slice(
+            &to_bytes(resp_b_stale.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale.error_code, "stale_eigen_mode_mesh");
+        assert_eq!(stale.expected_topology_fingerprint, format!("sha256:{fp_stale_hex}"));
+        assert_eq!(
+            stale.active_viewport_topology_fingerprint,
+            format!("sha256:{fp_b_hex}")
+        );
+    }
+
+    #[tokio::test]
+    async fn app_state_fem_active_node_count_mismatch_returns_409_stale_mesh() {
+        let tmp = TempDirGuard::new("pcube-fem-nodes");
+        let fem_mesh: crate::shared_mesh::SharedFemMesh = fem_mesh_with_nodes(6).into();
+        let mesh_fp = fem_mesh.topology_fingerprint().to_owned();
+
+        // Cube has matching fingerprint but 4 nodes while active FEM mesh has 6 nodes -> 409 stale_eigen_mode_mesh!
+        write_minimal_cube(
+            tmp.path(),
+            "ds_fem_mismatch",
+            NominalMeshIdentity {
+                topology_fingerprint: mesh_fp.clone(),
+                node_count: 4,
+                cell_count: 1,
+                discretization: "fem".to_string(),
+                grid_shape: None,
+            },
+        );
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snap = guard.as_mut().unwrap();
+            snap.session.session_dir = tmp.path().to_string_lossy().to_string();
+            snap.session.artifact_dir = tmp.path().to_string_lossy().to_string();
+            snap.session.resolved_backend = Some("cpu-fem".to_string());
+            snap.metadata = None;
+            snap.fem_mesh = Some(fem_mesh);
+        }
+
+        let app = crate::router_v2::build_v2_app(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/sessions/current/analysis/parametric-cubes/ds_fem_mismatch/mode-field?case_index=0&k_index=0&mode_index=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let stale: StaleEigenModeMeshError =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(stale.error_code, "stale_eigen_mode_mesh");
+        assert_eq!(stale.expected_topology_fingerprint, mesh_fp);
+    }
 }
 
 

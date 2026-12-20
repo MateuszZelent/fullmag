@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   computeFiniteMinMax,
   decodeParametricCubeFmpc01,
+  flatEdgeAxis0Index,
+  flatEdgeKIndex,
+  flatModalIndex,
   FMPC01_DTYPE,
   FMPC01_FLAG_HAS_K_AXIS,
   FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY,
@@ -16,6 +19,7 @@ import {
   getEdgeOverlapAxis0,
   getEdgeOverlapK,
   getModeFrequencyHz,
+  getModeLinewidthHz,
   isModeFieldRetained,
 } from "./parametricCubeCodec";
 
@@ -598,5 +602,115 @@ describe("parametricCubeCodec (FMPC01)", () => {
     expect(getEdgeOverlapK(cube, 1, 0, 1)).toBeCloseTo(0.88, 5);
     expect(cube.switchingBoundaries).toHaveLength(1);
     expect(cube.plaquetteHolonomy).toHaveLength(1);
+  });
+
+  it("fails closed on duplicate non-axis semantic_id and unknown semantic_id", () => {
+    const valid = buildSyntheticFmpc01({
+      caseCount: 2,
+      kCount: 2,
+      modeCount: 2,
+      axis0Len: 2,
+    });
+
+    function patchColumnSemanticId(
+      base: ArrayBuffer,
+      colIndex: number,
+      newSemanticId: number,
+    ): ArrayBuffer {
+      const baseBytes = new Uint8Array(base);
+      const baseView = new DataView(base);
+      const metaLen = baseView.getUint32(28, true);
+      const colTableOff = baseView.getUint32(36, true);
+      const dataOff = Number(baseView.getBigUint64(40, true));
+
+      const metaObj = JSON.parse(
+        new TextDecoder("utf-8").decode(
+          baseBytes.subarray(FMPC01_HEADER_BYTES, FMPC01_HEADER_BYTES + metaLen),
+        ),
+      ) as { columns: Array<{ semantic_id: number }> };
+      metaObj.columns[colIndex]!.semantic_id = newSemanticId;
+
+      const newMetaBytes = new TextEncoder().encode(JSON.stringify(metaObj));
+      const newMetaPadded = Math.ceil(newMetaBytes.length / 8) * 8;
+      const newColTableOff = FMPC01_HEADER_BYTES + newMetaPadded;
+      const colTableLen = dataOff - colTableOff;
+      const newDataOff = newColTableOff + colTableLen;
+      const payloadTail = baseBytes.subarray(dataOff);
+      const newTotal = newDataOff + payloadTail.length;
+
+      const out = new ArrayBuffer(newTotal);
+      const outBytes = new Uint8Array(out);
+      const outView = new DataView(out);
+      outBytes.set(baseBytes.subarray(0, FMPC01_HEADER_BYTES), 0);
+      outView.setUint32(28, newMetaBytes.length, true);
+      outView.setUint32(32, newMetaPadded, true);
+      outView.setUint32(36, newColTableOff, true);
+      outView.setBigUint64(40, BigInt(newDataOff), true);
+      outView.setBigUint64(48, BigInt(newTotal), true);
+      outBytes.set(newMetaBytes, FMPC01_HEADER_BYTES);
+      outBytes.set(baseBytes.subarray(colTableOff, dataOff), newColTableOff);
+      outView.setUint16(newColTableOff + colIndex * 32, newSemanticId, true);
+      outBytes.set(payloadTail, newDataOff);
+      return out;
+    }
+
+    const decoded = decodeParametricCubeFmpc01(valid);
+    const lwColIndex = decoded.columns.findIndex(
+      (col) => col.descriptor.semanticId === FMPC01_SEMANTIC_ID.LINEWIDTH_HZ,
+    );
+    expect(lwColIndex).toBeGreaterThan(-1);
+
+    // Duplicate non-axis semantic_id: turn linewidth_hz (21) into a second freq_hz (20)
+    const duplicateBuf = patchColumnSemanticId(
+      valid,
+      lwColIndex,
+      FMPC01_SEMANTIC_ID.FREQ_HZ,
+    );
+    expect(() => decodeParametricCubeFmpc01(duplicateBuf)).toThrow(/duplicate/i);
+
+    // Unknown semantic_id (999) not in canonical §4.4 registry
+    const unknownBuf = patchColumnSemanticId(valid, lwColIndex, 999);
+    expect(() => decodeParametricCubeFmpc01(unknownBuf)).toThrow(/unknown/i);
+  });
+
+  it("guards NaN, Infinity, -Infinity, and fractional indices in flat index and accessor helpers", () => {
+    const cube = decodeParametricCubeFmpc01(
+      buildSyntheticFmpc01({
+        caseCount: 4,
+        kCount: 3,
+        modeCount: 2,
+        axis0Len: 2,
+      }),
+    );
+
+    const invalidNumbers = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0.5,
+      -0.5,
+    ];
+
+    for (const bad of invalidNumbers) {
+      expect(flatModalIndex(cube, bad, 0, 0)).toBe(-1);
+      expect(flatModalIndex(cube, 0, bad, 0)).toBe(-1);
+      expect(flatModalIndex(cube, 0, 0, bad)).toBe(-1);
+
+      expect(flatEdgeAxis0Index(cube, bad, 0, 0, 0)).toBe(-1);
+      expect(flatEdgeAxis0Index(cube, 0, bad, 0, 0)).toBe(-1);
+      expect(flatEdgeAxis0Index(cube, 0, 0, bad, 0)).toBe(-1);
+      expect(flatEdgeAxis0Index(cube, 0, 0, 0, bad)).toBe(-1);
+
+      expect(flatEdgeKIndex(cube, bad, 0, 0)).toBe(-1);
+      expect(flatEdgeKIndex(cube, 0, bad, 0)).toBe(-1);
+      expect(flatEdgeKIndex(cube, 0, 0, bad)).toBe(-1);
+
+      expect(Number.isNaN(getModeFrequencyHz(cube, bad, 0, 0))).toBe(true);
+      expect(Number.isNaN(getModeLinewidthHz(cube, 0, bad, 0))).toBe(true);
+      expect(getBranchId(cube, 0, 0, bad)).toBe(-1);
+      expect(isModeFieldRetained(cube, bad, 0, 0)).toBe(false);
+      expect(Number.isNaN(getEdgeOverlapAxis0(cube, bad, 0, 0, 0))).toBe(true);
+      expect(Number.isNaN(getEdgeOverlapK(cube, 0, bad, 0))).toBe(true);
+    }
   });
 });

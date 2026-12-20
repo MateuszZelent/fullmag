@@ -21275,6 +21275,7 @@ export interface components {
         ParametricCubeNominalMeshSummary: {
             cell_count: number;
             discretization: string;
+            grid_shape?: number[] | null;
             node_count: number;
             topology_fingerprint: string;
         };
@@ -39096,7 +39097,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Strong ETag from a previous parametric cube manifest response */
+                /** @description Strong or weak ETag from a previous parametric cube manifest response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -39147,8 +39148,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Parametric cube dataset not found */
+            /** @description Active session or parametric cube dataset not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -39170,7 +39180,7 @@ export interface operations {
                 expected_topology_fingerprint?: string | null;
             };
             header?: {
-                /** @description Strong ETag from a previous FMVP mode-field response */
+                /** @description Strong or weak ETag from a previous FMVP mode-field response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -39223,7 +39233,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Dataset or requested (case, k, mode) index not found */
+            /** @description Active session, dataset, or requested (case, k, mode) index not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -39232,7 +39242,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3) */
+            /** @description Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -39247,7 +39257,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Strong ETag from a previous FMPC01 tensor response */
+                /** @description Strong or weak ETag from a previous FMPC01 tensor response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -39298,8 +39308,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Parametric cube dataset not found */
+            /** @description Active session or parametric cube dataset not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -60389,7 +60408,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Strong ETag from a previous parametric cube manifest response */
+                /** @description Strong or weak ETag from a previous parametric cube manifest response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -60442,8 +60461,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Parametric cube dataset not found */
+            /** @description Active session or parametric cube dataset not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -60465,7 +60493,7 @@ export interface operations {
                 expected_topology_fingerprint?: string | null;
             };
             header?: {
-                /** @description Strong ETag from a previous FMVP mode-field response */
+                /** @description Strong or weak ETag from a previous FMVP mode-field response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -60520,7 +60548,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Dataset or requested (case, k, mode) index not found */
+            /** @description Active session, dataset, or requested (case, k, mode) index not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -60529,7 +60557,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3) */
+            /** @description Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -60544,7 +60572,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Strong ETag from a previous FMPC01 tensor response */
+                /** @description Strong or weak ETag from a previous FMPC01 tensor response */
                 "If-None-Match"?: string | null;
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -60597,8 +60625,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Parametric cube dataset not found */
+            /** @description Active session or parametric cube dataset not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
