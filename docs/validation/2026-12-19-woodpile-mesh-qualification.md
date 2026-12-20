@@ -903,6 +903,38 @@ LLG na tej odpowiedzi i porównanie z widmem z publikacji. Wymagają ponownego
 uruchomienia z poprawionym pakietem i kontroli pola XYZ oraz obu całek.
 Zmiana nie kwalifikuje solvera modalnego, GPU ani warunków okresowych.
 
+### Sprawdzenie objętości i bilansu mocy
+
+Powtórzono niezależną rekonstrukcję na obu **wcześniejszych** wektorach
+z pakietu `6353198bc603c2895f8bfaf8b87b42f7a6925842`. Przyjęto
+γ₀ = μ₀ × (193,6 × 10⁹ rad/(T·s)) z μ₀ = 4π × 10⁻⁷ H/m,
+a dla pomocniczych rozwiązań Poissona P2 tolerancję względną 10⁻¹¹.
+Względna różnica statycznego pola odmagnesowania względem zapisu
+backendu spadła do 1,17 × 10⁻¹¹. Największa objętość węzłowa była
+650,72 razy większa od najmniejszej.
+
+| Tolerancja GMRES | Norma węzłowa | Norma z masą skupioną | Całka P1 | Maksimum | Moc RF [nW] | Straty Gilberta [nW] |
+|---|---:|---:|---:|---:|---:|---:|
+| 10⁻³ | 1,823090 | 1,822094 | 1,821910 | 2,030381 | −0,892287 | +0,892315 |
+| 10⁻⁵ | 1,823083 | 1,822087 | 1,821904 | 2,033640 | −0,892344 | +0,892344 |
+
+Każdy błąd to norma residuum podzielona przez tę samą normę wymuszenia.
+Całka P1 używa na każdym tetraedrze macierzy masy z wyrazami
+Vₜ(1 + δᵢⱼ)/20. Maksimum jest ilorazem maksimów długości wektorów.
+Dla konwencji exp(+iωt) moc RF wynosi
+−ωμ₀Mₛ Im Σᵢ Vᵢ hᵢ*·uᵢ / 2, a moc tłumienia
+αω²μ₀Mₛ Σᵢ Vᵢ |uᵢ|² / (2γ₀). Ujemna moc RF przy dodatnim
+tłumieniu i pasywnym stanie równowagi jest sprzeczna z bilansem.
+Ważenie objętością nie usuwa błędu równania.
+Zmiana znaku całego pola pozostawia błąd objętościowy około 0,22.
+
+[W CI](https://github.com/MateuszZelent/fullmag/actions/runs/50684216714/job/156396982509)
+przeszły testy ABI, fazy makrospinu, pochodnej momentu i składania wierszy
+P1 z wyłączeniem powietrza. Dotyczą konkretnych części operatora.
+Wariant z Ku1 wymaga dodatkowo wspólnego Mₛ węzłów magnetycznych.
+Przy Ku1 = 25 kJ/m³ podwojenie Mₛ z 400 do 800 kA/m zmniejsza Hk
+z 99,47 do 49,74 kA/m. W pomiarach Ni nie było tego członu.
+
 ### Oddzielny błąd przed uruchomieniem obliczeń
 
 Przy próbie GPU polecenie Build `fm-a224790e-418a-472f-90d9-06710967c6c7`

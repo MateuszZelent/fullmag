@@ -178,6 +178,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `e51a40a028e113b057c0cf956853ce33b0f25eab` — raport z pierwszego wykonania testu fazy i konfiguracji katalogu CTest. Sprawdzono 91/91 wcześniejszych commitów.
 - `6d5b14097288fb3d50cd8e67beaecd161b1c9bbb` — po zmianie katalogu [test CI](https://github.com/MateuszZelent/fullmag/actions/runs/50682124333/job/156390487971) odnalazł źródła i doszedł do porównania z PETSc. W tym profilu kompilacji biblioteka jest wyłączona. Dwa testy wymagają teraz jawnego odrzucenia próby z PETSc w takiej konfiguracji. Niezależne porównanie modalne z gęstą macierzą pozostaje wykonywane. Sprawdzono zachowanie trzech zestawów wejść, warunków porównania dla pełnego stosu i 22 asercji źródłowych. Wykonanie wymaga kolejnego przebiegu CI.
 
+- `a8d48f9d6a376449ab8d7f6048efc7e33e9d60dc` — [w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50684216714/job/156396982509) przeszły kontrakty C++ fazy i pochodnej oraz test Rust składania P1. Raport poprzedniego etapu obejmował 93/93 commitów.
+- `72bb3647717963085aefaa955d13ddcabb6e90bd` — usunięcie rozbieżności pola jednoosiowego przy nadpisanym Mₛ oraz jawna odmowa przy niejednorodnym magnetycznym Mₛ z Ku1 lub utracie DG0 przy przejściu od planu modalnego do magnetycznego RF. Przed zmianą test źródłowy wykrywał użycie domyślnego Mₛ. Po zmianie sprawdzono 4 selektory CI, mapy źródeł, dokumentację publiczną i kontroler. Nowe testy wykonawcze podłączono do CI.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
