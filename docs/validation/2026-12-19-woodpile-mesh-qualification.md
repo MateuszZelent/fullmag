@@ -872,6 +872,37 @@ niezmienionego punktu przy uzupełnianiu zestawień. Rozmiary dopuszczalne
 pozostały bez zmian. Obie próby poprzedzały tę zmianę. Publikacja
 pełnego wyniku Ni w sesji po poprawce wymaga powtórzenia.
 
+### Korekta operatora wymuszonego FEM CPU
+
+W obydwu opisanych przebiegach działał pakiet
+`6353198bc603c2895f8bfaf8b87b42f7a6925842`. W jego adapterze CPU
+negacja obu macierzy przy zachowanym prawym członie odwracała zespoloną
+odpowiedź. Sama zmiana fazy o π zachowuje intensywność. Współczynnik
+wymiany w J/m trafiał do operatora bez całkowania po elementach i podziału
+przez masę magnetyczną węzła. Człon przywracający uwzględniał pole zewnętrzne
+bez rzutu statycznego pola wymiany i odmagnesowania.
+
+Poprawka dla swobodnych, nieperiodycznych Tet4 P1 bez DMI zachowuje znaki
+macierzy, integruje wymianę i odejmuje raz podłużną część pola wewnętrznego.
+Szczegóły zawiera [nota o linearyzacji](../physics/0700-frequency-domain-linearized-llg.md).
+Błąd montażu zatrzymuje żądany przebieg produkcyjny. Test pojedynczego momentu
+porównuje zespolone XYZ poniżej rezonansu i w rezonansie, dla obu konwencji
+czasu, także z podłużnym polem wewnętrznym. Test dwóch różnych orientacji
+porównuje pochodną momentu z różnicą centralną.
+
+Sprawdzono niezależnie sam wzór na siatce B. Spośród 361 795 par węzłów
+118 554 współczynniki pozadiagonalne były dodatnie, a 243 241 ujemne.
+Zachowanie znaku jest istotne. Względna różnica rzutu statycznego pola
+wymiany względem zapisanego pola wyniosła 7,11 × 10⁻¹⁴. Dla zespolonych
+zaburzeń z poprzednich prób porównanie wymiany w lokalnych bazach
+z pełną macierzą kartezjańską dało 1,32 × 10⁻¹⁴ i 1,28 × 10⁻¹⁴.
+Ten rachunek odtwarza działanie operatora na zapisanych wektorach.
+
+**NOT VERIFIED** pozostają nowa odpowiedź Ni, niezależne residuum pełnej
+LLG na tej odpowiedzi i porównanie z widmem z publikacji. Wymagają ponownego
+uruchomienia z poprawionym pakietem i kontroli pola XYZ oraz obu całek.
+Zmiana nie kwalifikuje solvera modalnego, GPU ani warunków okresowych.
+
 ### Oddzielny błąd przed uruchomieniem obliczeń
 
 Przy próbie GPU polecenie Build `fm-a224790e-418a-472f-90d9-06710967c6c7`

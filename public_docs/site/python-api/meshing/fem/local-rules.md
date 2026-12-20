@@ -459,7 +459,11 @@ tightening the GMRES tolerance reduced the reported relative residual
 from 0.000473 to 0.00000629. Substituting each field into the full
 linearized Gilbert equation gave a relative residual of 1.82 in both
 cases. Do not use these runs to infer resonance amplitudes or validate
-a spectrum.
+a spectrum. Both runs predate the CPU corrections to drive phase,
+P1 exchange and the static internal field. The revised open-boundary
+operator still needs a new Ni run and an independent physical residual
+check. Compare the complex response before taking the squared magnitude,
+which hides a reversal of phase.
 
 (python-api-local-rules-scientific-bibliography)=
 ## References
