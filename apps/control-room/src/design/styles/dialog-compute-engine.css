@@ -353,7 +353,7 @@
 .fm-ce__sweep-preview {
   display: grid;
   gap: var(--fm-space-1-5);
-  padding: var(--fm-space-2-5, var(--fm-space-2)) var(--fm-space-3);
+  padding: var(--fm-space-2) var(--fm-space-3);
   border-radius: var(--fm-radius-field);
   border: 1px solid var(--fm-border-subtle);
   background: var(--fm-field-bg);

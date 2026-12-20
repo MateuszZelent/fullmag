@@ -103,6 +103,8 @@ export function compatibleModulesForDatasetKind(
       ];
     case "eigen_spectrum":
       return ["analysis.eigensolve", "analysis.dispersion", "analysis.resonance", "analysis.runs"];
+    case "parametric_cube":
+      return ["analysis.eigensolve", "analysis.dispersion", "analysis.runs"];
     case "hysteresis_loop":
     case "saved_scalar_trace":
       return ["analysis.hysteresis", "analysis.time-tables", "analysis.runs"];

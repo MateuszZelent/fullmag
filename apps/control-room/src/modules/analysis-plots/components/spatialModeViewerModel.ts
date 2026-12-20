@@ -1365,6 +1365,21 @@ function isDecodedComplexFieldVector(value: unknown): value is DecodedComplexFie
   );
 }
 
+function isDecodedRealFieldVector(value: unknown): value is DecodedFieldVector {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  const validDtype = candidate.dtype === "float32" || candidate.dtype === "float64";
+  const validValues =
+    candidate.values instanceof Float32Array || candidate.values instanceof Float64Array;
+  return (
+    validDtype &&
+    validValues &&
+    typeof candidate.pointCount === "number" &&
+    typeof candidate.nComp === "number" &&
+    Array.isArray(candidate.grid)
+  );
+}
+
 /**
  * Resolves heterogeneous cached payloads (from `DerivedPayloadCache`, plugin props,
  * or inline `ActiveResultFieldRef.modeSlice2D`) into `SpatialModeFieldData`.
@@ -1440,6 +1455,12 @@ export function resolveSpatialFieldDataFromPayload(
         frequencyHz: ref?.frequencyHz,
       });
     }
+    if (isDecodedRealFieldVector(obj)) {
+      return spatialFieldFromDecodedRealVector(obj, null, {
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      });
+    }
     const nestedField = obj.field ?? obj.decodedField;
     const nestedMesh = (obj.mesh ?? obj.topology ?? obj.decodedTopology) as
       | DecodedTopology
@@ -1447,6 +1468,12 @@ export function resolveSpatialFieldDataFromPayload(
       | undefined;
     if (isDecodedComplexFieldVector(nestedField)) {
       return spatialFieldFromDecodedComplex(nestedField, nestedMesh ?? null, {
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      });
+    }
+    if (isDecodedRealFieldVector(nestedField)) {
+      return spatialFieldFromDecodedRealVector(nestedField, nestedMesh ?? null, {
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
       });

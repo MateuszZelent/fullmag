@@ -115,7 +115,8 @@ export type AnalysisDatasetKind =
   | "stft_spectrogram"
   | "core_trajectory"
   | "folder_sweep_map"
-  | "folder_overlay_bundle";
+  | "folder_overlay_bundle"
+  | "parametric_cube";
 
 export interface AnalysisSourceCapabilities {
   readonly discretization: "fdm" | "fem" | "mixed" | "trajectory";
@@ -212,6 +213,7 @@ export interface AnalysisFocus {
   readonly stageId?: string;
   readonly datasetId?: string;
   readonly datasetRevision?: string;
+  readonly parametricCubeDatasetId?: string | null;
   readonly branchId?: string;
   readonly modeId?: string;
   readonly sampleIndex?: number;
@@ -309,6 +311,7 @@ export interface AnalysisContextState {
   readonly viewSurface: AnalyzeViewSurface;
   readonly splitMode: AnalyzeSplitMode;
   readonly activeDerivedDatasetId: string | null;
+  readonly parametricCubeDatasetId?: string | null;
   readonly activeResultFieldRef: ActiveResultFieldRef | null;
   readonly secondaryResultFieldRef: ActiveResultFieldRef | null;
   readonly focus: AnalysisFocus | null;
@@ -442,6 +445,7 @@ export interface OpenAnalyzeForSourceInput {
   readonly source: AnalysisSource;
   readonly moduleId?: AnalyzeModuleId;
   readonly derivedDatasetId?: string;
+  readonly parametricCubeDatasetId?: string | null;
   readonly focus?: AnalysisFocus;
   readonly viewSurface?: AnalyzeViewSurface;
   readonly splitMode?: AnalyzeSplitMode;

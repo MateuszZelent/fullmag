@@ -15,6 +15,10 @@ import {
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
 import { ModalPublicationStatusBanner } from "@/modules/inspector/public";
+import {
+  ParametricModeWorkbench,
+  resolveActiveParametricCubeDatasetId,
+} from "@/modules/analysis-parametric/public";
 import { eigensolveBulkModeLoader } from "./bulkModeLoader";
 import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
@@ -44,9 +48,13 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const parametricCubeDatasetId = useAnalysisContextSelector(
+    (s) => s.parametricCubeDatasetId ?? null,
+  );
   const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
-  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
-  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
+  const focus = useAnalysisContextSelector((s) => s.focus);
+  const focusDatasetId = focus?.datasetId ?? null;
+  const focusStageId = focus?.stageId ?? null;
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [rev, setRev] = useState(0);
 
@@ -157,6 +165,26 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       )
     : bundle.sortedModes;
 
+  const resolvedParametricCubeId = useMemo(() => {
+    void rev;
+    return resolveActiveParametricCubeDatasetId(
+      {
+        activeSource,
+        activeDerivedDatasetId,
+        parametricCubeDatasetId,
+        focus,
+      },
+      derivedRegistry,
+    );
+  }, [
+    activeDerivedDatasetId,
+    activeSource,
+    derivedRegistry,
+    focus,
+    parametricCubeDatasetId,
+    rev,
+  ]);
+
   const effectiveModeCount =
     nativeStatus === "ready"
       ? bundle.sortedModes.length
@@ -181,6 +209,13 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         spectrumConfirmed={nativeStatus === "ready" || activeCatalogRun?.mode_count === 0}
         windowCompleteness={scopedWindowCompleteness}
       />
+
+      {resolvedParametricCubeId && (
+        <ParametricModeWorkbench
+          datasetId={resolvedParametricCubeId}
+          defaultXAxis={{ kind: "sweep_axis", axisIndex: 0 }}
+        />
+      )}
 
       {nativeStatus === "loading" && !bundle.hasRealModes && (
         <div
@@ -254,7 +289,7 @@ export const eigensolveAnalysisPlugin: AnalyzeModulePlugin = {
   icon: Atom,
   order: 40,
   acceptsSources: ["active-study", "saved-run"],
-  acceptsDatasetKinds: ["eigen_spectrum"],
+  acceptsDatasetKinds: ["eigen_spectrum", "parametric_cube"],
   supportsBatchFolder: false,
   SyncController: EigensolveSyncController,
   LeftPanel: EigensolveLeftPanel,
