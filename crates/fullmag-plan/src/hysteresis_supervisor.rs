@@ -340,6 +340,12 @@ pub fn resolve_and_lower_hysteresis_supervisor(
             Some("disabled on non-conservative STT/SOT/bias-current sweep".to_string()),
         )
     } else {
+        if thermal_kick.policy == ToolPolicyIR::Auto && !thermal_kick.quench_to_zero_K {
+            errors.push(
+                "hysteresis_supervisor_thermal_kick_quench_required: thermal_kick.quench_to_zero_K must be true when thermal_kick.policy='auto' (Mode 1 variational criterion requires quenching back to T=0; use supervisor.isothermal for finite-temperature sweeps)"
+                    .to_string(),
+            );
+        }
         if thermal_kick.policy == ToolPolicyIR::Auto && !thermal_kick_qualified {
             let reason = lane_thermal_unavailable_reason
                 .as_deref()
@@ -1836,5 +1842,52 @@ mod tests {
             !planned.preflight_advisories.is_empty(),
             "grains_policy=Advise on ideal PBC uniaxial film must emit preflight advisory"
         );
+    }
+
+    #[test]
+    fn thermal_kick_auto_with_quench_to_zero_k_false_fails_closed() {
+        let mut ir = base_hysteresis_problem();
+        let mut custom = HysteresisSupervisorIR::custom();
+        custom.thermal_kick = Some(ThermalKickPolicyIR {
+            policy: ToolPolicyIR::Auto,
+            quench_to_zero_K: false,
+            ..Default::default()
+        });
+        set_supervisor(&mut ir, Some(custom));
+
+        // Direct planner lowering fails closed with dedicated error code.
+        let err_lower = resolve_and_lower_hysteresis_supervisor(&ir, BackendTarget::Fdm, false)
+            .expect_err("thermal_kick(policy=Auto, quench_to_zero_K=false) must fail closed in planner");
+        assert!(
+            err_lower
+                .reasons
+                .iter()
+                .any(|r| r.contains("hysteresis_supervisor_thermal_kick_quench_required")),
+            "unexpected planner error: {:?}",
+            err_lower.reasons
+        );
+
+        // Full plan() entry point also fails closed.
+        let err_plan = plan(&ir)
+            .expect_err("plan() must reject thermal_kick(policy=Auto, quench_to_zero_K=false)");
+        assert!(
+            err_plan
+                .reasons
+                .iter()
+                .any(|r| r.contains("quench_to_zero_K")),
+            "unexpected full plan error: {:?}",
+            err_plan.reasons
+        );
+
+        // Policy Off with quench_to_zero_K=false remains accepted.
+        let mut ir_off = base_hysteresis_problem();
+        let mut custom_off = HysteresisSupervisorIR::custom();
+        custom_off.thermal_kick = Some(ThermalKickPolicyIR {
+            policy: ToolPolicyIR::Off,
+            quench_to_zero_K: false,
+            ..Default::default()
+        });
+        set_supervisor(&mut ir_off, Some(custom_off));
+        assert!(plan(&ir_off).is_ok());
     }
 }

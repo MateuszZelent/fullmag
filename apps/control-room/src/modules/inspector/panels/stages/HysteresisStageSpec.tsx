@@ -76,6 +76,7 @@ import {
   createDefaultStudyStageDraft,
   hysteresisFieldUnitScaleToTesla,
   readStageTextureAssignments,
+  seedCustomSupervisorDraftFromPriorMode,
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
   type StudyStageDraft,
@@ -381,10 +382,14 @@ function HysteresisStageInspectorPanelView({
     () => kernelFromCtx ?? createFallbackKernel(selection),
     [kernelFromCtx, selection],
   );
+  const rawSelectedStageId =
+    selection.ref?.type === "study-stage" ? selection.ref.stageId?.trim() : "";
   const stageId =
-    selection.ref?.type === "study-stage"
-      ? selection.ref.stageId
-      : hydratedDraft?.stageId || initialDraft?.stageId || "hyst_1";
+    (rawSelectedStageId && rawSelectedStageId !== "hysteresis"
+      ? rawSelectedStageId
+      : hydratedDraft?.stageId?.trim() ||
+        initialDraft?.stageId?.trim() ||
+        rawSelectedStageId) || "hyst_1";
 
   const [localBaseline, setLocalBaseline] = useState<StudyStageDraft>(() => {
     const base =
@@ -1287,13 +1292,18 @@ function HysteresisStageInspectorPanelView({
                       <div className="fm-inspector-row__control">
                         <Select
                           value={mode}
-                          onValueChange={(nextMode) =>
-                            patchDraft({
-                              supervisorMode: nextMode as NonNullable<
-                                StudyStageDraft["supervisorMode"]
-                              >,
-                            })
-                          }
+                          onValueChange={(nextMode) => {
+                            const typedNext = nextMode as NonNullable<
+                              StudyStageDraft["supervisorMode"]
+                            >;
+                            if (typedNext === "custom" && mode !== "custom") {
+                              patchDraft(
+                                seedCustomSupervisorDraftFromPriorMode(draft, mode),
+                              );
+                              return;
+                            }
+                            patchDraft({ supervisorMode: typedNext });
+                          }}
                         >
                           <SelectTrigger
                             aria-label="Hysteresis supervisor mode"
@@ -1342,7 +1352,7 @@ function HysteresisStageInspectorPanelView({
                           </span>
                           <Switch
                             aria-label="Adaptive step shrink and rollback"
-                            checked={draft.supervisorAdaptiveShrink ?? true}
+                            checked={draft.supervisorAdaptiveShrink ?? false}
                             onCheckedChange={(checked) =>
                               patchDraft({ supervisorAdaptiveShrink: checked })
                             }
@@ -1354,7 +1364,7 @@ function HysteresisStageInspectorPanelView({
                           </span>
                           <Switch
                             aria-label="Accelerate flat plateaus"
-                            checked={draft.supervisorAdaptiveGrow ?? true}
+                            checked={draft.supervisorAdaptiveGrow ?? false}
                             onCheckedChange={(checked) =>
                               patchDraft({ supervisorAdaptiveGrow: checked })
                             }
@@ -1440,7 +1450,7 @@ function HysteresisStageInspectorPanelView({
                                 { value: "advise", label: "Advise" },
                                 { value: "auto", label: "Auto" },
                               ]}
-                              value={draft.supervisorSolverEscalation ?? "auto"}
+                              value={draft.supervisorSolverEscalation ?? "off"}
                               onValueChange={(next: string) =>
                                 patchDraft({
                                   supervisorSolverEscalation: next as NonNullable<
@@ -1464,7 +1474,7 @@ function HysteresisStageInspectorPanelView({
                                 { value: "advise", label: "Advise" },
                                 { value: "auto", label: "Auto" },
                               ]}
-                              value={draft.supervisorPerturbationPolicy ?? "auto"}
+                              value={draft.supervisorPerturbationPolicy ?? "off"}
                               onValueChange={(next: string) =>
                                 patchDraft({
                                   supervisorPerturbationPolicy: next as NonNullable<
@@ -1488,7 +1498,7 @@ function HysteresisStageInspectorPanelView({
                                 { value: "advise", label: "Advise" },
                                 { value: "auto", label: "Auto" },
                               ]}
-                              value={draft.supervisorThermalKickPolicy ?? "auto"}
+                              value={draft.supervisorThermalKickPolicy ?? "off"}
                               onValueChange={(next: string) =>
                                 patchDraft({
                                   supervisorThermalKickPolicy: next as NonNullable<
@@ -1500,7 +1510,7 @@ function HysteresisStageInspectorPanelView({
                           </div>
                         </div>
 
-                        {(draft.supervisorThermalKickPolicy ?? "auto") !== "off" ? (
+                        {(draft.supervisorThermalKickPolicy ?? "off") !== "off" ? (
                           <div className="grid grid-cols-2 gap-2">
                             <label className="grid gap-1">
                               <span className="text-xs text-[var(--fm-text-muted)]">
@@ -1541,7 +1551,7 @@ function HysteresisStageInspectorPanelView({
                           </span>
                           <div className="fm-inspector-row__control">
                             <Select
-                              value={draft.supervisorGrainsPolicy ?? "advise"}
+                              value={draft.supervisorGrainsPolicy ?? "off"}
                               onValueChange={(next) =>
                                 patchDraft({
                                   supervisorGrainsPolicy: next as NonNullable<
@@ -1576,7 +1586,7 @@ function HysteresisStageInspectorPanelView({
                           </span>
                           <div className="fm-inspector-row__control">
                             <Select
-                              value={draft.supervisorNucleationSpotPolicy ?? "advise"}
+                              value={draft.supervisorNucleationSpotPolicy ?? "off"}
                               onValueChange={(next) =>
                                 patchDraft({
                                   supervisorNucleationSpotPolicy: next as NonNullable<
@@ -1749,7 +1759,7 @@ function HysteresisStageInspectorPanelView({
               render: () => (
                 <HysteresisLiveProgressSummary
                   kernel={kernel}
-                  stageId={stageId}
+                  stageId={baseline.stageId || stageId}
                   onExecuteCommand={runCommand}
                   onOpenSheet={(pts) => {
                     setLiveSheetPoints(pts);
@@ -1802,6 +1812,7 @@ function HysteresisStageInspectorPanelView({
     algorithmsAvailable,
     autoFieldEstimate,
     autoFieldEstimateLoading,
+    baseline.stageId,
     fieldUnit,
     handleOpenDiagnosticSheetFromHeader,
     kernel,

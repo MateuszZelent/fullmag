@@ -14,7 +14,7 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   analysisContextStore,
@@ -24,16 +24,49 @@ import {
   type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
 import type {
+  HysteresisPointsResource,
   HysteresisSupervisorComparisonVariantRequest,
   HysteresisSupervisorEventSchema,
   HysteresisSupervisorLogResource,
   HysteresisSupervisorSummarySchema,
 } from "@/kernel/api/apiTypes";
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useHysteresisSupervisorLogResource } from "@/kernel/resources/studyRuntimeResources";
 import type { KernelApi } from "@/kernel/types";
+import {
+  fetchRunScopedHysteresis,
+  type RunScopedHysteresisRequest,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
+
+const DEFAULT_VARIANT_POLL_INTERVAL_MS = 1500;
+const MAX_VARIANT_POLL_ATTEMPTS = 120;
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isAbortError(cause: unknown): boolean {
+  return (
+    (cause instanceof DOMException && cause.name === "AbortError") ||
+    (cause instanceof Error && cause.name === "AbortError")
+  );
+}
 
 export type SupervisorEventFilter =
   | "all"
@@ -53,7 +86,7 @@ export interface HysteresisSupervisorInspectorProps {
   readonly useLiveResource?: boolean;
   /** Optional callback to focus a field point H [mT] on the M(H) plot. */
   readonly onSelectFieldMt?: (fieldMt: number) => void;
-  /** Optional callback invoked after a comparison variant is launched. */
+  /** Optional callback invoked after a comparison variant is ready and pinned. */
   readonly onComparisonVariantLaunched?: (variant: {
     readonly variantRunId: string;
     readonly folderPath: string;
@@ -61,6 +94,13 @@ export interface HysteresisSupervisorInspectorProps {
     readonly label: string;
     readonly recommendedTool: string;
   }) => void;
+  /** Optional override for polling run-scoped hysteresis points (used in unit tests). */
+  readonly pollComparisonVariantPoints?: (
+    request: RunScopedHysteresisRequest,
+    signal: AbortSignal,
+  ) => Promise<HysteresisPointsResource>;
+  /** Check cadence in milliseconds while waiting for a launched variant's points (default 1500 ms). */
+  readonly comparisonPollIntervalMs?: number;
 }
 
 interface EventCategoryStyle {
@@ -425,6 +465,8 @@ function HysteresisSupervisorInspectorBody({
   resolvedLog: log,
   onSelectFieldMt,
   onComparisonVariantLaunched,
+  pollComparisonVariantPoints,
+  comparisonPollIntervalMs = DEFAULT_VARIANT_POLL_INTERVAL_MS,
 }: HysteresisSupervisorInspectorBodyProps) {
   const summary: HysteresisSupervisorSummarySchema | null = log?.summary ?? null;
   const events: readonly HysteresisSupervisorEventSchema[] = useMemo(
@@ -436,9 +478,20 @@ function HysteresisSupervisorInspectorBody({
   const [launchingSeq, setLaunchingSeq] = useState<number | null>(null);
   const [variantFeedback, setVariantFeedback] = useState<{
     readonly seq: number;
-    readonly tone: "ok" | "err";
+    readonly tone: "ok" | "pending" | "err";
     readonly message: string;
   } | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
+    };
+  }, []);
 
   const advisoryEvents = useMemo(
     () =>
@@ -468,8 +521,16 @@ function HysteresisSupervisorInspectorBody({
         });
         return;
       }
+      pollAbortRef.current?.abort();
+      const pollController = new AbortController();
+      pollAbortRef.current = pollController;
+
       setLaunchingSeq(event.seq);
-      setVariantFeedback(null);
+      setVariantFeedback({
+        seq: event.seq,
+        tone: "pending",
+        message: "Running comparison variant…",
+      });
       try {
         const req: HysteresisSupervisorComparisonVariantRequest = {
           recommended_tool: advisory.recommendedTool,
@@ -481,6 +542,61 @@ function HysteresisSupervisorInspectorBody({
           ...(advisory.biasFieldMt ? { bias_field_mT: advisory.biasFieldMt } : {}),
         };
         const response = await api.launchSupervisorComparisonVariant(stageId, req);
+        if (pollController.signal.aborted || !mountedRef.current) return;
+
+        // Wait for points to be written before pinning & switching to compare-ab
+        // so Analyze -> Hysteresis never flashes an empty / 404 comparison pane.
+        if (response.status === "launched") {
+          setVariantFeedback({
+            seq: event.seq,
+            tone: "pending",
+            message: "Running comparison variant…",
+          });
+          const pointsReq: RunScopedHysteresisRequest = {
+            runId: response.variant_run_id,
+            folderPath: response.folder_path,
+            stageId: response.stage_id,
+            endpoint: "points",
+          };
+          const pollOnce =
+            pollComparisonVariantPoints ??
+            ((request: RunScopedHysteresisRequest, signal: AbortSignal) =>
+              fetchRunScopedHysteresis<HysteresisPointsResource>(
+                request,
+                { api: kernel?.api, sessionless: true },
+                { signal },
+              ));
+
+          let ready = false;
+          for (let attempt = 0; attempt < MAX_VARIANT_POLL_ATTEMPTS; attempt += 1) {
+            if (pollController.signal.aborted || !mountedRef.current) return;
+            try {
+              const pointsRes = await pollOnce(pointsReq, pollController.signal);
+              if (Array.isArray(pointsRes?.points) && pointsRes.points.length > 0) {
+                ready = true;
+                break;
+              }
+            } catch (pollErr) {
+              if (isAbortError(pollErr) || pollController.signal.aborted) {
+                return;
+              }
+              const isTransientNotFound =
+                pollErr instanceof ControlRoomApiError && pollErr.status === 404;
+              if (!isTransientNotFound) {
+                throw pollErr;
+              }
+            }
+            await sleepAbortable(comparisonPollIntervalMs, pollController.signal);
+          }
+          if (!ready) {
+            throw new Error(
+              "Timed out waiting for comparison variant sweep points to become available.",
+            );
+          }
+        }
+
+        if (pollController.signal.aborted || !mountedRef.current) return;
+
         const ctxStore =
           analysisContext ?? kernel?.analysisContext ?? analysisContextStore;
         const variantSource: AnalysisSource = {
@@ -517,6 +633,7 @@ function HysteresisSupervisorInspectorBody({
           message: `Pinned "${response.label}" to Analyze → Hysteresis A/B compare (baseline untouched).`,
         });
       } catch (cause) {
+        if (isAbortError(cause) || !mountedRef.current) return;
         setVariantFeedback({
           seq: event.seq,
           tone: "err",
@@ -526,10 +643,22 @@ function HysteresisSupervisorInspectorBody({
               : "Failed to launch comparison variant.",
         });
       } finally {
-        setLaunchingSeq(null);
+        if (pollAbortRef.current === pollController) {
+          pollAbortRef.current = null;
+        }
+        if (mountedRef.current) {
+          setLaunchingSeq(null);
+        }
       }
     },
-    [analysisContext, kernel, onComparisonVariantLaunched, stageId],
+    [
+      analysisContext,
+      comparisonPollIntervalMs,
+      kernel,
+      onComparisonVariantLaunched,
+      pollComparisonVariantPoints,
+      stageId,
+    ],
   );
 
   const isEmpty = !summary && events.length === 0;
@@ -668,7 +797,7 @@ function HysteresisSupervisorInspectorBody({
                   >
                     <GitCompare aria-hidden="true" className="h-3.5 w-3.5" data-icon="" />
                     <span>
-                      {busy ? "Launching variant…" : "Run Comparison Variant"}
+                      {busy ? "Running comparison variant…" : "Run Comparison Variant"}
                     </span>
                   </Button>
                 </div>
@@ -677,7 +806,9 @@ function HysteresisSupervisorInspectorBody({
                     className={`m-0 text-xs ${
                       feedback.tone === "ok"
                         ? "text-[var(--fm-ok-text,var(--fm-success-text))]"
-                        : "text-[var(--fm-error-text,var(--fm-danger-text))]"
+                        : feedback.tone === "pending"
+                          ? "text-[var(--fm-text-secondary)]"
+                          : "text-[var(--fm-error-text,var(--fm-danger-text))]"
                     }`}
                     role="status"
                   >

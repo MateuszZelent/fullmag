@@ -4524,16 +4524,26 @@ pub(crate) async fn resolve_hysteresis_scene_stage(
         return Err(ApiError::not_found("scene document is not available"));
     };
 
+    let mut hysteresis_candidates: Vec<(usize, String, serde_json::Map<String, Value>)> = Vec::new();
     for (index, stage) in scene.study.stages.iter().enumerate() {
         let value = serde_json::to_value(stage)
             .map_err(|error| ApiError::internal(format!("failed to serialize stage: {error}")))?;
         let Some(object) = value.as_object() else {
             continue;
         };
+        let is_hysteresis = object.get("kind").and_then(Value::as_str) == Some("hysteresis");
+        let canonical_stage_id = object
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| stage_id_for_index(index));
+        if is_hysteresis {
+            hysteresis_candidates.push((index, canonical_stage_id.clone(), object.clone()));
+        }
         if !scene_stage_identifier_matches(object, index, requested) {
             continue;
         }
-        if object.get("kind").and_then(Value::as_str) != Some("hysteresis") {
+        if !is_hysteresis {
             return Err(ApiError::not_found(format!(
                 "stage '{}' is not a hysteresis stage",
                 requested
@@ -4541,14 +4551,37 @@ pub(crate) async fn resolve_hysteresis_scene_stage(
         }
         return Ok(HysteresisSceneStage {
             revision: snapshot.state_version,
-            stage_id: object
-                .get("stage_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| stage_id_for_index(index)),
+            stage_id: canonical_stage_id,
             stage_index: index as u32,
             value: object.clone(),
         });
+    }
+
+    if matches!(requested, "hysteresis" | "default" | "stage:hysteresis")
+        && !hysteresis_candidates.is_empty()
+    {
+        let active_stage_idx = snapshot
+            .stage_execution
+            .as_ref()
+            .and_then(|exec| exec.active_stage_index);
+        let picked = active_stage_idx
+            .and_then(|active_idx| {
+                hysteresis_candidates
+                    .iter()
+                    .find(|(idx, _, _)| *idx == active_idx)
+            })
+            .or_else(|| {
+                (hysteresis_candidates.len() == 1).then(|| &hysteresis_candidates[0])
+            })
+            .or_else(|| hysteresis_candidates.first());
+        if let Some((index, stage_id, value)) = picked {
+            return Ok(HysteresisSceneStage {
+                revision: snapshot.state_version,
+                stage_id: stage_id.clone(),
+                stage_index: *index as u32,
+                value: value.clone(),
+            });
+        }
     }
 
     Err(ApiError::not_found(format!(
@@ -4569,6 +4602,7 @@ fn scene_stage_identifier_matches(
 
 fn stage_identifier_matches(record: &StageExecutionRecord, index: usize, requested: &str) -> bool {
     record.stage_id.as_deref() == Some(requested)
+        || record.authored_stage_id.as_deref() == Some(requested)
         || stage_id_for_index(index) == requested
         || format!("stage_{index}") == requested
         || index.to_string() == requested
