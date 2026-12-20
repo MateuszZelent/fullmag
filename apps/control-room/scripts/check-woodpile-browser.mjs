@@ -191,6 +191,12 @@ async function previewNickel() {
     return state;
   };
   const initial = await read(20e-9);
+  // A cold OCC build can outlive the generic resource timer. A later
+  // successful retry would hide the wasted server-side work.
+  const nickelRequests = catalogRequests.filter(entry => entry.phase === phase);
+  assert.equal(nickelRequests.filter(entry => entry.status === 200).length, 1);
+  assert(!nickelRequests.some(entry => entry.status === "aborted" && entry.elapsed >= 29_000),
+    JSON.stringify(nickelRequests));
   await cad.scrollIntoViewIfNeeded();
   await capture("nickel");
   phase = "Ni reference thickness draft";
@@ -471,7 +477,7 @@ async function run() {
     if (request.method() !== "POST" || request.postDataJSON().kind !== "mesh_build") return route.continue();
     const key = request.headers()["idempotency-key"];
     assert(key && key === request.postDataJSON().client_intent_id);
-    const response = await route.fetch({ maxRetries: 0 });
+    const response = await route.fetch({ maxRetries: 0, timeout: Math.min(180_000, budget()) });
     assert(response.ok());
     const ack = await response.json();
     assert(ack.accepted && ack.command_id);
@@ -486,7 +492,8 @@ async function run() {
   await build.click();
   const [detailResponse] = await Promise.all([
     page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
-      && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id),
+      && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id,
+    { timeout: Math.min(210_000, budget()) }),
     button(dialog, "Accept & Build").click(),
   ]);
   const detail = await detailResponse.json();

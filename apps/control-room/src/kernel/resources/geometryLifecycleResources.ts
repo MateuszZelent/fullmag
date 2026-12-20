@@ -1352,6 +1352,9 @@ export function useCadEntityCatalog(revision: number | null) {
     return result.data;
   }, [api, revision]);
   const resource = useResource<CadCatalog>({
+    // The API owns the cold OCC deadline. Generic 30/60/90 s retries would
+    // restart the same assembly while the server is still computing it.
+    retryPolicy: null,
     enabled, load, resourceKey, revisionKey: SCENE_RESOURCE_KEY,
     abortStaleInflight: true, resolveRevision: data => data.revision,
   });
