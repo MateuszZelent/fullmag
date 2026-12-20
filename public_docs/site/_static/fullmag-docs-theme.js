@@ -1,9 +1,15 @@
 (() => {
   // Control Room owns the theme of embedded documentation via fullmag-embed.js.
-  if (window.parent !== window) return;
-
   const root = document.documentElement;
-  function applyTheme(scheme) {
+  if (window.parent !== window) {
+    root.dataset.fullmagEmbedded = "";
+    return;
+  }
+  function applyTheme(scheme, preference) {
+    if (preference) {
+      document.querySelector('meta[name="color-scheme"]').content =
+        preference === "system" ? "light dark" : preference;
+    }
     root.dataset.theme = scheme;
     root.style.colorScheme = scheme;
 
@@ -31,7 +37,20 @@
   // The head script runs before the Pygments link and theme button exist.
   document.addEventListener(
     "DOMContentLoaded",
-    () => applyTheme(theme.scheme),
+    () => {
+      applyTheme(theme.scheme);
+      const backToTop = document.getElementById("scroll-to-top");
+      if (backToTop) {
+        backToTop.classList.toggle(
+          "hidden",
+          root.scrollTop <= root.clientHeight,
+        );
+      }
+      const button = document.querySelector("[data-fullmag-theme-toggle]");
+      if (button && !button.hasAttribute("onclick")) {
+        button.addEventListener("click", () => theme.toggle());
+      }
+    },
     {
       once: true,
     },

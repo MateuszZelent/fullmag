@@ -15,29 +15,6 @@ document.addEventListener("fullmag-themechange", syncColorScheme);
 syncColorScheme();
 themeToggle.hidden = false;
 
-const menu = document.querySelector(".menu-toggle");
-const navigation = document.querySelector("#navigation");
-function closeMenu() {
-  navigation.removeAttribute("data-open");
-  menu.setAttribute("aria-expanded", "false");
-}
-menu.addEventListener("click", () => {
-  if (navigation.hasAttribute("data-open")) closeMenu();
-  else {
-    navigation.setAttribute("data-open", "");
-    menu.setAttribute("aria-expanded", "true");
-  }
-});
-navigation
-  .querySelectorAll("a")
-  .forEach((link) => link.addEventListener("click", closeMenu));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && navigation.hasAttribute("data-open")) {
-    closeMenu();
-    menu.focus();
-  }
-});
-
 for (const button of document.querySelectorAll("[data-copy]")) {
   const original = button.textContent;
   let reset;

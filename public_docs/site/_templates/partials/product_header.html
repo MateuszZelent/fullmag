@@ -1,0 +1,32 @@
+{# The public product navigation comes from the same template as the website. #}
+<div id="main-header" class="fm-doc-header">
+  {% include "partials/announcement.html" %}
+  {% set product_header %}{% include "header.html" %}{% endset %}
+  {{ product_header
+    | replace("@@HOME@@", "https://fullmag.mzelent.pl/")
+    | replace("@@BRAND_LOGO@@", pathto('_static/icon.png', 1))
+    | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors")
+    | replace("@@AUTHORS_CURRENT@@", "false")
+    | replace("@@DOCS_LINK@@", pathto('index'))
+    | replace("@@DOCS_CURRENT@@", "page" if pagename == "index" else "location")
+    | safe
+  }}
+  <div class="fm-doc-toolbar">
+    <div class="fm-product-shell fm-doc-toolbar__inner">
+      <nav class="fm-doc-toolbar__links" aria-label="Documentation navigation">
+        <a class="fm-doc-toolbar__title" href="{{ pathto('index') }}">Documentation</a>
+        <a href="{{ pathto('getting-started/index') }}">Getting started</a>
+        <a href="{{ pathto('tutorials/index') }}">Tutorials</a>
+        <a href="{{ pathto('python-api/index') }}">Python API</a>
+        <a href="{{ pathto('physics/index') }}">Physics</a>
+        <a href="{{ pathto('changelog/index') }}">Changelog</a>
+      </nav>
+      <button class="fm-doc-search" type="button" aria-label="Search documentation"
+              aria-haspopup="dialog" aria-controls="searchModal"
+              onclick="document.getElementById('searchModal').showModal()">
+        <svg class="icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <span>Search docs</span>
+      </button>
+    </div>
+  </div>
+</div>

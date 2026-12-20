@@ -27,7 +27,7 @@ extensions = [
     "documentation_changelog",
     "themed_diagrams",
 ]
-templates_path = ["_templates"]
+templates_path = ["_templates", "../../website"]
 
 # Site-global publication time shown as "Zbudowano w" under the doc header.
 # GitHub Actions sets FULLMAG_DOCS_BUILD_TIME; fall back to the current UTC
@@ -83,16 +83,30 @@ html_theme_options = {
         {"content": "Changelog", "url": "changelog/index"},
     ],
 }
-html_static_path = ["_static"]
+# Public documentation uses the same assets as the product website. Pass only
+# the individual files so Sphinx never copies website markup or private assets.
+html_static_path = [
+    "_static",
+    "../../website/site/theme.css",
+    "../../website/site/product-chrome.css",
+    "../../website/site/product-navigation.js",
+    "../../apps/control-room/public/fonts/InterVariable-v4.1.woff2",
+    "../../apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
+]
+html_favicon = "../../apps/desktop/src-tauri/icons/icon.png"
 html_extra_path = ["CNAME"]
 html_css_files = [
+    "theme.css",
+    "product-chrome.css",
     "fullmag-docs.css",
     "page-last-modified.css",
     "documentation-changelog.css",
     "fullmag-embed.css",
     "interactive-dispersion-figures.css",
+    "fullmag-public.css",
 ]
 html_js_files = [
+    "product-navigation.js",
     "status-navigation.js",
     "fullmag-embed.js",
     "interactive-dispersion-figures.js",
