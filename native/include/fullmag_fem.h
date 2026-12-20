@@ -4362,6 +4362,22 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v14(
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+/* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
+ * for this call and have node_count entries in compact magnetic node order.
+ * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
+ * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
+ * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_solve_result *out_result

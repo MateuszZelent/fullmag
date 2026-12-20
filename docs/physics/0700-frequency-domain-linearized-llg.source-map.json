@@ -35,7 +35,7 @@
     {
       "id": "eq-0700-forced-pencil",
       "symbols": ["omega", "B_alpha", "L", "q", "b"],
-      "sources": ["source-native-pencil", "source-runner-response"]
+      "sources": ["source-native-pencil", "source-runner-response", "source-cpu-forced-pencil", "source-open-p1-rows", "source-open-p1-static", "source-strong-p1", "test-p1-macrospin", "test-p1-torque"]
     },
     {
       "id": "eq-0700-floquet-phase",
@@ -102,6 +102,44 @@
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "try_execute_fem_frequency_response_native_production_cpu",
       "responsibility": "Dispatch the native FEM CPU response lane."
+    },
+    {
+      "id": "source-cpu-forced-pencil",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "apply_mfem_production_cpu_canonical_pencil",
+      "responsibility": "Pass the phase-sensitive field and mass rows to the forced CPU magnetic pencil."
+    },
+    {
+      "id": "source-open-p1-rows",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "assemble",
+      "responsibility": "Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra."
+    },
+    {
+      "id": "source-open-p1-static",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "internal_longitudinal_field",
+      "responsibility": "Project static internal fields in magnetic-node order."
+    },
+    {
+      "id": "source-strong-p1",
+      "path": "backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp",
+      "symbol": "apply_mfem_linearized_cpu_operator",
+      "responsibility": "Apply row scaling and the longitudinal shift before precession."
+    },
+    {
+      "id": "test-p1-macrospin",
+      "path": "backends/fem/tests/frequency_domain/driven_response_contract_test.cpp",
+      "symbol": "void test_production_cpu_macrospin_absolute_phase",
+      "responsibility": "Compare exported complex XYZ with the analytic Gilbert susceptibility.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "test-p1-torque",
+      "path": "backends/fem/tests/frequency_domain/frequency_domain_contract.cpp",
+      "symbol": "void mfem_open_p1_rows_match_cartesian_torque_derivative",
+      "responsibility": "Difference the Cartesian torque on nonparallel spins with unequal masses.",
+      "evidence_status": "source_test"
     },
     {
       "id": "source-eigensolve-ui",

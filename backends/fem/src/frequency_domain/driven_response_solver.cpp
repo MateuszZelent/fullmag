@@ -1559,6 +1559,7 @@ const char *mfem_tangent_preconditioner_variant_request_name(
 }
 
 struct MfemProductionCpuOperatorAdapter {
+    bool physical_rf_phase = false;
     const DrivenFrequencyResponseSolveRequest *request = nullptr;
     std::vector<TangentOperatorLocalBlock> zeeman_blocks;
     std::vector<TangentOperatorLocalBlock> uniaxial_anisotropy_blocks;
@@ -2784,7 +2785,8 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
     const DrivenFrequencyResponseSolveRequest &request = *adapter.request;
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
-    if (!request.requires_periodic_airbox_dynamic_demag) {
+    if (!request.requires_periodic_airbox_dynamic_demag &&
+        problem.exchange_row_scale == nullptr) {
         return FrequencyDomainStatus::ok;
     }
     const std::uint64_t node_count = problem.descriptor.node_count;
@@ -2844,6 +2846,14 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
             adapter.block_jacobi_effective_field_blocks);
     }
 
+    if (problem.internal_longitudinal_a_per_m != nullptr) {
+        for (std::uint64_t node = 0; node < node_count; ++node) {
+            double *block = adapter.block_jacobi_effective_field_blocks.data() + node * 4;
+            block[0] -= problem.internal_longitudinal_a_per_m[node];
+            block[3] -= problem.internal_longitudinal_a_per_m[node];
+        }
+    }
+
     if (problem.descriptor.exchange_enabled) {
         if (problem.exchange_edges == nullptr || problem.exchange_edge_count == 0) {
             std::snprintf(error_message, 128, "MFEM block-Jacobi preconditioner requires exchange edges");
@@ -2865,10 +2875,13 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
                 adapter.block_jacobi_effective_field_blocks.data() + edge.node_i * 4;
             double *block_j =
                 adapter.block_jacobi_effective_field_blocks.data() + edge.node_j * 4;
-            block_i[0] += edge.stiffness;
-            block_i[3] += edge.stiffness;
-            block_j[0] += edge.stiffness;
-            block_j[3] += edge.stiffness;
+            const auto *scale = problem.exchange_row_scale;
+            const double ki = edge.stiffness * (scale ? scale[edge.node_i] : 1.0);
+            const double kj = edge.stiffness * (scale ? scale[edge.node_j] : 1.0);
+            block_i[0] += ki;
+            block_i[3] += ki;
+            block_j[0] += kj;
+            block_j[3] += kj;
         }
     }
 
@@ -2940,6 +2953,7 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
     adapter.graph_preconditioner_enabled =
         (requested_variant == MfemTangentPreconditionerVariantRequest::auto_select ||
          requested_variant == MfemTangentPreconditionerVariantRequest::graph_demag_coarse) &&
+        adapter.demag_coarse_preconditioner_enabled &&
         problem.descriptor.exchange_enabled &&
         problem.exchange_edges != nullptr &&
         problem.exchange_edge_count > 0;
@@ -3064,10 +3078,13 @@ FrequencyDomainStatus apply_mfem_tangent_block_jacobi_right_preconditioner(
             std::snprintf(error_message, 128, "MFEM block-Jacobi right preconditioner encountered a singular block");
             return FrequencyDomainStatus::operator_error;
         }
-        out[dof0] = solution[0];
-        out[dof1] = solution[1];
-        out[dof0 + tangent_dof_count] = solution[2];
-        out[dof1 + tangent_dof_count] = solution[3];
+        // The local matrix above is L - i omega B. Only the magnetic
+        // forced pencil uses its negative, unlike the coupled Schur adapter.
+        const double sign = adapter->physical_rf_phase ? -1.0 : 1.0;
+        out[dof0] = sign * solution[0];
+        out[dof1] = sign * solution[1];
+        out[dof0 + tangent_dof_count] = sign * solution[2];
+        out[dof1 + tangent_dof_count] = sign * solution[3];
     }
 
     project_static_periodic_block_in_place(
@@ -3209,10 +3226,12 @@ FrequencyDomainStatus apply_mfem_tangent_graph_demag_coarse_right_preconditioner
             for (std::uint64_t node = 0; node < node_count; ++node) {
                 const std::uint64_t dof0 = node * 2;
                 const std::uint64_t dof1 = dof0 + 1;
+                const double factor = (adapter->physical_rf_phase ? -gamma0 : gamma0) *
+                    (problem.exchange_row_scale ? problem.exchange_row_scale[node] : 1.0);
                 const double off0 =
-                    gamma0 * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof1)];
+                    factor * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof1)];
                 const double off1 =
-                    -gamma0 * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof0)];
+                    -factor * adapter->graph_preconditioner_edge_tangent[static_cast<std::size_t>(dof0)];
                 corrected_phase[dof0] -= correction_relaxation * off0;
                 corrected_phase[dof1] -= correction_relaxation * off1;
             }
@@ -4528,6 +4547,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_operator(
             adapter->dmi_residual_xyz.data(),
             adapter->dmi_field_xyz.data(),
             demag_tangent,
+            problem.exchange_row_scale,
+            problem.internal_longitudinal_a_per_m,
         },
         operator_input,
         adapter->stiffness_tangent.data(),
@@ -4605,6 +4626,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_stiffness_without_demag(
             adapter->dmi_residual_xyz.data(),
             adapter->dmi_field_xyz.data(),
             nullptr,
+            problem.exchange_row_scale,
+            problem.internal_longitudinal_a_per_m,
         },
         operator_input,
         adapter->stiffness_tangent.data(),
@@ -4714,42 +4737,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_mass(
     return FrequencyDomainStatus::ok;
 }
 
-// The legacy JVP exposes RHS terms S and M used as S + i*omega*M.
-// Canonical Aomega=i*omega*B_alpha-L is identical iff L=-S and B_alpha=-M.
-// Keeping this conversion at the adapter boundary prevents a second equation
-// in the driven solver and preserves the established MFEM fixtures.
-FrequencyDomainStatus apply_mfem_production_cpu_canonical_l(
-    void *user_data,
-    const double *in,
-    double *out,
-    char error_message[128]) noexcept
-{
-    const FrequencyDomainStatus status =
-        apply_mfem_production_cpu_stiffness(user_data, in, out, error_message);
-    if (status == FrequencyDomainStatus::ok) {
-        const auto *adapter = static_cast<const MfemProductionCpuOperatorAdapter *>(user_data);
-        const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
-        for (std::uint64_t i = 0; i < n; ++i) out[i] = -out[i];
-    }
-    return status;
-}
-
-FrequencyDomainStatus apply_mfem_production_cpu_canonical_b_alpha(
-    void *user_data,
-    const double *in,
-    double *out,
-    char error_message[128]) noexcept
-{
-    const FrequencyDomainStatus status =
-        apply_mfem_production_cpu_mass(user_data, in, out, error_message);
-    if (status == FrequencyDomainStatus::ok) {
-        const auto *adapter = static_cast<const MfemProductionCpuOperatorAdapter *>(user_data);
-        const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
-        for (std::uint64_t i = 0; i < n; ++i) out[i] = -out[i];
-    }
-    return status;
-}
-
+// The tangent JVP already returns L and B_alpha. Preserve their signs for
+// (i sigma omega B_alpha - L) q = -gamma0 T^T (m0 x h), including the fused path.
 FrequencyDomainStatus apply_mfem_production_cpu_canonical_pencil(
     void *user_data,
     const double *in,
@@ -4769,8 +4758,8 @@ FrequencyDomainStatus apply_mfem_production_cpu_canonical_pencil(
     }
     const std::uint64_t n = adapter->request->solve_request.operator_request.tangent_dof_count;
     for (std::uint64_t i = 0; i < n; ++i) {
-        out_l[i] = -adapter->stiffness_tangent[i];
-        out_b_alpha[i] = -adapter->mass_tangent[i];
+        out_l[i] = adapter->stiffness_tangent[i];
+        out_b_alpha[i] = adapter->mass_tangent[i];
     }
     return FrequencyDomainStatus::ok;
 }
@@ -11233,6 +11222,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     }
 
     MfemProductionCpuOperatorAdapter adapter{};
+    adapter.physical_rf_phase = true;
     adapter.request = &request;
     adapter.zeeman_blocks.resize(static_cast<std::size_t>(problem.descriptor.node_count));
     adapter.uniaxial_anisotropy_blocks.resize(static_cast<std::size_t>(problem.descriptor.node_count));
@@ -11406,6 +11396,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
                 problem.static_periodic_node_pairs,
                 problem.static_periodic_node_pair_count,
                 periodic_airbox_dynamic_demag,
+                nullptr, 0,
+                problem.exchange_row_scale,
+                problem.internal_longitudinal_a_per_m,
             });
     const LinearizedDynamicPencil mfem_pencil =
         LinearizedDynamicPencil::from_real_callbacks(
@@ -11415,14 +11408,14 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             tangent_dof_count,
             LinearizedDynamicPencilRealCallbacks{
                 &adapter,
-                apply_mfem_production_cpu_canonical_l,
-                apply_mfem_production_cpu_canonical_b_alpha,
+                apply_mfem_production_cpu_stiffness,
+                apply_mfem_production_cpu_mass,
                 nullptr,
                 nullptr,
                 apply_mfem_production_cpu_canonical_pencil,
             },
             mfem_dependency_digest,
-            "mfem_linearized_cpu_jvp.v1");
+            "mfem_driven_cpu_gilbert_jvp.v2");
 
     ProductionCpuDrivenResponseResult production_result{};
     ProductionCpuDrivenResponseProblem production_problem{
@@ -11983,7 +11976,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             demag_tangent_probe_result,
             artifact_error);
 
-    char diagnostics_json[4200]{};
+    const std::string probe_json = right_preconditioner_probe_json(production_result, artifact_error);
+    char diagnostics_json[4608]{};
     char result_json[768]{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
@@ -11999,7 +11993,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "\"matrix_free_solver\":true,"
         "\"linearized_dynamic_pencil_digest\":\"%s\","
         "\"demag_tangent_operator_source\":\"%s\","
-        "%s"
+        "%s%s"
         "\"krylov_solver\":\"gmres\","
         "\"krylov_preconditioner_kind\":\"%s\","
         "\"krylov_preconditioner_applied\":%s,"
@@ -12025,6 +12019,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         mfem_pencil.digest().c_str(),
         demag_tangent_operator_source,
         demag_tangent_linearity_json.c_str(),
+        probe_json.c_str(),
         production_result.krylov_preconditioner,
         production_result.right_preconditioner_applied ? "true" : "false",
         production_result.right_preconditioner_applied ? "ok" : "not_configured",

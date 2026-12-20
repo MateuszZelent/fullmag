@@ -286,9 +286,8 @@ FrequencyDomainStatus assemble_mfem_modal_dense_operator_payload(
         out_result->assembled_column_count = column + 1;
     }
 
-    // The dense modal payload is a materialization of the same canonical
-    // pencil used by the matrix-free driven JVP: legacy RHS S,M map to
-    // L=-S and B_alpha=-M, preserving S q=lambda M q.
+    // Preserve the historical homogeneous modal representation (-S,-M).
+    // Forced CPU response uses (S,M) to retain the absolute drive phase.
     std::vector<std::complex<double>> l(matrix_entry_count);
     std::vector<std::complex<double>> b_alpha(matrix_entry_count);
     for (std::uint64_t index = 0; index < matrix_entry_count; ++index) {

@@ -111,6 +111,9 @@ struct DrivenFrequencyResponseMfemValidationProblem {
     void *demag_tangent_user_data = nullptr;
     const double *demag_tangent_matrix_row_major = nullptr;
     std::uint64_t demag_tangent_matrix_value_count = 0;
+    // Paired, borrowed P1 CPU rows in compact magnetic node order.
+    const double *exchange_row_scale = nullptr;
+    const double *internal_longitudinal_a_per_m = nullptr;
 };
 
 struct DrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem {

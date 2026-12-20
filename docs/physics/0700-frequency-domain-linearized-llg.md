@@ -300,6 +300,52 @@ or its equivalent in the selected `L`/`K` formulation. A frequency-domain
 operator that includes only second energy derivatives and omits this term is
 not a valid FMR operator.
 
+### Driven FEM CPU rows and the absolute phase
+
+For an orthonormal tangent frame T, write u = T q, J v = m0 x v and
+sigma = +1 or -1 for exp(i sigma omega t). With prescribed harmonic field
+h, the magnetic strong rows of the Gilbert equation without extra torques are
+
+```text
+i sigma omega (u - alpha J u)
+    + gamma0 J [delta_H[u] - (m0 dot H_eff,0) u] = -gamma0 J h.
+```
+
+Project both sides with T^T. The weak rows multiply **both** sides by the
+nodal volume. Dividing by that same volume leaves units of 1/s on each side.
+Python FrequencyResponse converts excitation_field_t to field_au_per_m in
+ProblemIR once by division by mu0. The runner supplies the projected right
+hand side. The CPU adapter must pass L and B_alpha to the canonical pencil
+with their original signs, including when both are applied together. Flipping
+both without changing the drive reverses the complex response.
+
+For magnetic P1 tetrahedra with lumped mass, scalar exchange and free surfaces,
+
+```text
+V_i = sum_{t containing i} volume(t)/4
+K_A,ij = sum_t A_t volume(t) grad(N_i) dot grad(N_j)
+delta_H_ex,i = -2 sum_j K_A,ij (T_j q_j) / (mu0 Ms_i V_i).
+```
+
+Here V_i is in m^3, K_A in J, A_t in J/m, and all H fields in A/m.
+Air tetrahedra contribute no magnetic mass. For open boundaries, include the
+static longitudinal projections of exchange and demagnetization exactly once
+alongside Zeeman and any other active terms. Perturbations must remain linear
+and must not pass through a unit-vector normalization. Dynamic demagnetization
+acts on the reconstructed Cartesian perturbation with zero magnetization in air.
+
+For m0 = +z, H0 along +z and an x-directed drive, put
+d = gamma0 H0 + i sigma alpha omega and D = d^2 - omega^2.
+The exported solution must have u_x = gamma0 h_x d / D,
+u_y = -i sigma omega gamma0 h_x / D, u_z = 0. Check below and at resonance
+with positive damping for both phasors through the production solver. Also
+compare the full directional derivative against a central difference of the
+projected torque on a nonuniform texture with unequal masses. A separate
+reconstruction of the physical residual from exported XYZ is required for
+woodpile qualification. A Krylov residual tests the supplied matrix only.
+These requirements do not certify GPU, periodic, consistent-mass or modal
+execution. Production validation remains **NOT VERIFIED**.
+
 ## Static equilibrium requirement
 
 The input equilibrium should satisfy:
@@ -658,4 +704,10 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `apps/control-room/src/modules/analysis-eigensolve/components/EigenmodeSpectrumCard.tsx` | `EigenmodeSpectrumCard` | Show source-reported modal weights and their coverage/response limitation. |
 | `apps/control-room/src/modules/analysis-eigensolve/FmrProvenance.test.ts` | `it` | Regress source-only η, partial coverage, linewidth provenance, and qualitative-envelope admission. |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Apply the phase-aware forced dynamic pencil. |
+| `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `apply_mfem_production_cpu_canonical_pencil` | Pass the magnetic field and mass rows with the phase convention of the RF drive. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `try_execute_fem_frequency_response_native_production_cpu` | Dispatch the native FEM CPU response lane. |
+| `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `assemble` | Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra. |
+| `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `internal_longitudinal_field` | Project static internal fields in magnetic-node order. |
+| `backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp` | `apply_mfem_linearized_cpu_operator` | Apply row scaling and the longitudinal shift before precession. |
+| `backends/fem/tests/frequency_domain/driven_response_contract_test.cpp` | `void test_production_cpu_macrospin_absolute_phase` | Compare exported complex XYZ with the analytic Gilbert susceptibility. |
+| `backends/fem/tests/frequency_domain/frequency_domain_contract.cpp` | `void mfem_open_p1_rows_match_cartesian_torque_derivative` | Difference the Cartesian torque on nonparallel spins with unequal masses. |

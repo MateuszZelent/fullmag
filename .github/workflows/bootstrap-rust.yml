@@ -109,9 +109,18 @@ jobs:
           done
 
       - name: Check native harmonic susceptibility ABI
+        env:
+          FULLMAG_FEM_NATIVE_BUILD_ROOT: ${{ runner.temp }}/fem-response
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::driven_response_p1_cpu_rejects_invalid_rows_and_incompatible_lanes -- --exact
+
+      - name: Check the forced CPU phase and the magnetic P1 torque derivative
+        run: |
+          cmake --build "$RUNNER_TEMP/fem-response" --parallel 2 --target fem_frequency_domain_contract fem_driven_response_contract
+          ctest --test-dir "$RUNNER_TEMP/fem-response/backends/fem" --no-tests=error --output-on-failure -R '^fem_(frequency_domain|driven_response)_contract$'
 
       - name: Run RT0 center refusal diagnostic contracts
         run: |
@@ -296,6 +305,9 @@ jobs:
 
       - name: Verify macrospin susceptibility from the production RF payload
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_payload_matches_macrospin_gyromagnetic_susceptibility -- --exact
+
+      - name: Check magnetic P1 exchange, air compaction and static projections
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_p1_rows_scale_exchange_and_project_the_static_internal_field -- --exact
 
       - name: Verify dense FEM response metadata against its preflight budget
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::accepted_artifacts::output_publication_tests::patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound -- --exact

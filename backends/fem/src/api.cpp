@@ -2759,12 +2759,19 @@ int fullmag_fem_frequency_domain_completed_sweep_progress(
     return FULLMAG_FEM_OK;
 }
 
+struct DrivenResponseP1CpuRows {
+    const double *exchange_row_scale;
+    const double *internal_longitudinal_a_per_m;
+    std::uint64_t count;
+};
+
 static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     fullmag_fem_frequency_domain_solve_result *out_result,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
-    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr,
+    const DrivenResponseP1CpuRows *p1_rows = nullptr
 ) {
     if (request == nullptr || out_result == nullptr) {
         fullmag_fem_set_global_error(
@@ -2837,6 +2844,45 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
+    if (p1_rows != nullptr) {
+        if (request->requested_execution_lane != FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU ||
+            !request->mfem_operator_enabled || request->tiny_validation_enabled ||
+            request->mfem_static_periodic_node_pair_count != 0 ||
+            request->has_floquet_k_vector || request->mfem_floquet_periodic_pair_count != 0 ||
+            request->requires_periodic_airbox_dynamic_demag ||
+            request->requires_floquet_airbox_dynamic_demag ||
+            request->magnetic_periodic_constraint_set_count != 0 ||
+            request->magnetostatic_periodic_constraint_set_count != 0 ||
+            request->periodic_airbox_magnetostatic_periodic_node_pair_count != 0 ||
+            request->periodic_airbox_delta_phi_dof_count != 0 ||
+            request->periodic_airbox_coupled_block_enabled ||
+            request->mfem_dmi_element_count != 0 || request->mfem_dmi_elements != nullptr) {
+            fullmag_fem_set_global_error(
+                "P1 rows require nonperiodic production CPU MFEM response without DMI");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (p1_rows->exchange_row_scale == nullptr ||
+            p1_rows->internal_longitudinal_a_per_m == nullptr ||
+            p1_rows->count == 0 || p1_rows->count != request->node_count ||
+            p1_rows->count > std::numeric_limits<std::size_t>::max() / sizeof(double) ||
+            (request->mfem_exchange_edge_count != 0 && request->mfem_exchange_edges == nullptr)) {
+            fullmag_fem_set_global_error(
+                "P1 CPU response requires two nonempty node-sized rows and all declared exchange edges");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
+            if (!std::isfinite(p1_rows->exchange_row_scale[i]) ||
+                p1_rows->exchange_row_scale[i] <= 0.0 ||
+                !std::isfinite(p1_rows->internal_longitudinal_a_per_m[i])) {
+                fullmag_fem_set_global_error(
+                    "P1 CPU response requires positive finite exchange scales and finite longitudinal fields");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
+        native_request.mfem_validation_problem.exchange_row_scale = p1_rows->exchange_row_scale;
+        native_request.mfem_validation_problem.internal_longitudinal_a_per_m =
+            p1_rows->internal_longitudinal_a_per_m;
+    }
     fd::DrivenFrequencyResponseDemagSparseBlocks native_demag_sparse_blocks{};
     if (direct_options != nullptr) {
         if (direct_options->abi_version != FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION ||
@@ -2844,6 +2890,12 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
             direct_options->gpu_direct_policy > FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED) {
             fullmag_fem_set_global_error(
                 "fullmag_fem_frequency_domain_solve_driven_response_v14 received invalid direct_options");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (p1_rows != nullptr &&
+            (direct_options->gpu_direct_policy == FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED ||
+             direct_options->demag_sparse_blocks != nullptr)) {
+            fullmag_fem_set_global_error("P1 CPU response cannot use GPU direct solve or sparse blocks");
             return FULLMAG_FEM_ERR_INVALID;
         }
         native_request.gpu_direct_policy =
@@ -2903,7 +2955,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     native_request.struct_size = request->struct_size == 0
         ? 0
         : sizeof(fd::DrivenFrequencyResponseSolveRequest);
-    if (artifact_identity != nullptr || direct_options != nullptr) {
+    if (artifact_identity != nullptr || direct_options != nullptr || p1_rows != nullptr) {
         native_request.abi_version = fd::kDrivenFrequencyResponseSolveRequestAbiVersion;
         native_request.struct_size = sizeof(fd::DrivenFrequencyResponseSolveRequest);
     }
@@ -3239,6 +3291,10 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                  ++edge_index) {
                 const fullmag_fem_frequency_domain_exchange_edge &edge =
                     request->mfem_exchange_edges[edge_index];
+                if (p1_rows != nullptr && !std::isfinite(edge.stiffness)) {
+                    fullmag_fem_set_global_error("P1 CPU exchange entries must be finite");
+                    return FULLMAG_FEM_ERR_INVALID;
+                }
                 frequency_domain_exchange_edges.push_back(fd::TangentOperatorEdgeBlock{
                     fd::FrequencyDomainOperatorTermKind::exchange,
                     edge.node_i,
@@ -3365,6 +3421,26 @@ int fullmag_fem_frequency_domain_solve_driven_response_v14(
         out_result,
         identity,
         direct_options);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const DrivenResponseP1CpuRows rows{
+        exchange_row_scale, internal_longitudinal_a_per_m, row_count};
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request, mfem_apply_demag_tangent_with_potential, out_result, identity, direct_options, &rows);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(

@@ -459,6 +459,10 @@ std::string mfem_linearized_pencil_dependency_digest(
     const auto &l = dependency.layout;
     digest.add_u64("layout.node_count", l.node_count); digest.add_u64("layout.full_dof_count", l.full_dof_count); digest.add_u64("layout.tangent_dof_count", l.tangent_dof_count); digest.add_u64("layout.full_components_per_node", l.full_components_per_node); digest.add_u64("layout.tangent_components_per_node", l.tangent_components_per_node); digest.add_u64("layout.tangent_stride", l.tangent_stride); digest.add_u64("layout.e1_component_offset", l.e1_component_offset); digest.add_u64("layout.e2_component_offset", l.e2_component_offset);
     for (std::uint64_t i = 0; i < d.node_count; ++i) { const auto &n = dependency.nodes[i]; for (int j = 0; j < 3; ++j) { const std::string p = "node[" + std::to_string(i) + "]"; digest.add_double(p + ".m[" + std::to_string(j) + "]", n.m[j]); digest.add_double(p + ".e1[" + std::to_string(j) + "]", n.e1[j]); digest.add_double(p + ".e2[" + std::to_string(j) + "]", n.e2[j]); } }
+    if (dependency.exchange_row_scale != nullptr) {
+        add_doubles(&digest, "exchange_row_scale", dependency.exchange_row_scale, d.node_count);
+        add_doubles(&digest, "internal_longitudinal_a_per_m", dependency.internal_longitudinal_a_per_m, d.node_count);
+    }
     digest.add_u64("exchange_edge_count", dependency.exchange_edge_count);
     for (std::uint64_t i = 0; i < dependency.exchange_edge_count; ++i) { const auto &e = dependency.exchange_edges[i]; const std::string p = "exchange[" + std::to_string(i) + "]"; digest.add_u64(p + ".kind", static_cast<std::uint64_t>(e.kind)); digest.add_u64(p + ".node_i", e.node_i); digest.add_u64(p + ".node_j", e.node_j); digest.add_double(p + ".stiffness", e.stiffness); }
     add_doubles(&digest, "h_ext_a_per_m", dependency.h_ext_a_per_m, dependency.h_ext_value_count); add_doubles(&digest, "uniaxial_anisotropy_axis", dependency.uniaxial_anisotropy_axis, dependency.uniaxial_anisotropy_axis_value_count); digest.add_double("uniaxial_anisotropy_field_a_per_m", dependency.uniaxial_anisotropy_field_a_per_m); add_doubles(&digest, "alpha_per_node", dependency.alpha_per_node, dependency.alpha_value_count); digest.add_double("gamma0_m_per_a_s", dependency.gamma0); digest.add_double("alpha", dependency.alpha);
@@ -553,6 +557,13 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
         workspace.effective_field_tangent == nullptr) {
         if (out_diagnostics != nullptr) {
             copy_error(out_diagnostics->error_message, "MFEM linearized operator requires tangent frame and workspace buffers");
+        }
+        return FrequencyDomainStatus::validation_error;
+    }
+    if ((workspace.exchange_row_scale == nullptr) !=
+        (workspace.internal_longitudinal_a_per_m == nullptr)) {
+        if (out_diagnostics != nullptr) {
+            copy_error(out_diagnostics->error_message, "incomplete magnetic P1 row data");
         }
         return FrequencyDomainStatus::validation_error;
     }
@@ -659,8 +670,16 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
             }
             return status;
         }
+        // The signed edge K_ij multiplies (u_i - u_j). By the zero row
+        // sum of K this is -K u, ready for the positive row factor.
+        if (workspace.exchange_row_scale != nullptr) {
+            for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
+                workspace.exchange_tangent[dof] *= workspace.exchange_row_scale[dof / 2];
+            }
+        }
         if (out_diagnostics != nullptr) {
-            out_diagnostics->max_abs_exchange_field = exchange_diagnostics.max_abs_output;
+            out_diagnostics->max_abs_exchange_field =
+                max_abs_buffer(workspace.exchange_tangent, tangent_dof_count);
         }
     }
 
@@ -771,8 +790,10 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
             descriptor.demag_enabled && workspace.demag_tangent != nullptr ?
             workspace.demag_tangent[dof] :
             0.0;
+        const double restoring = workspace.internal_longitudinal_a_per_m == nullptr
+            ? 0.0 : workspace.internal_longitudinal_a_per_m[dof / 2] * tangent_in[dof];
         workspace.effective_field_tangent[dof] =
-            exchange_value + zeeman_value + anisotropy_value + dmi_value + demag_value;
+            exchange_value + zeeman_value + anisotropy_value + dmi_value + demag_value - restoring;
     }
 
     TangentPrecessionDiagnostics precession_diagnostics{};

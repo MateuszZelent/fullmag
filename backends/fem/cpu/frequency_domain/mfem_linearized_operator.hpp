@@ -34,6 +34,8 @@ struct MfemLinearizedOperatorWorkspace {
     double *dmi_residual_xyz = nullptr;
     double *dmi_field_xyz = nullptr;
     const double *demag_tangent = nullptr;
+    const double *exchange_row_scale = nullptr;
+    const double *internal_longitudinal_a_per_m = nullptr;
 };
 
 struct MfemLinearizedOperatorDiagnostics {
@@ -86,6 +88,8 @@ struct MfemLinearizedPencilDependency {
     bool periodic_airbox = false;
     const FullmagFemModalMtjExtensionV1 *mtj_extension = nullptr;
     std::uint32_t mtj_term_presence_mask = 0;
+    const double *exchange_row_scale = nullptr;
+    const double *internal_longitudinal_a_per_m = nullptr;
 };
 
 FrequencyDomainStatus validate_modal_mtj_extension_v1(
@@ -126,11 +130,8 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
     double *out_mass_tangent,
     MfemLinearizedOperatorDiagnostics *out_diagnostics) noexcept;
 
-// Canonical dynamic-pencil action for the existing MFEM JVP.  The historical
-// JVP publishes S and M in S q = lambda M q; the one physical pencil uses
-// L=-S and B_alpha=-M so A(omega)=+i*omega*B_alpha-L.  Keep that sign bridge
-// at this boundary so materialization and driven response cannot each invent
-// a top-level harmonic equation.
+// The legacy homogeneous modal pair (-S,-M) has the same eigenvalues as
+// (S,M). Forced CPU response uses the unnegated JVP and the physical RF RHS.
 FrequencyDomainStatus apply_mfem_linearized_cpu_pencil(
     const MfemOperatorContextDescriptor &descriptor,
     const MfemTangentSpaceLayout &layout,

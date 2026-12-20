@@ -1,3 +1,5 @@
+#[cfg(feature = "fem-gpu")]
+mod open_p1;
 mod accepted_input;
 pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_input_descriptor};
 mod accepted_artifacts;
@@ -2151,6 +2153,11 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 ),
             });
         }
+        if !requested_gpu && open_p1::applies(plan) {
+            return Err(RunError {
+                message: "FEM CPU response could not assemble open P1 rows. Check magnetic Tet4 volumes, active-node mapping, scalar exchange, Ms and equilibrium vectors. Dense fallback is disabled.".into(),
+            });
+        }
         return Ok(None);
     };
     if trace_enabled {
@@ -2241,6 +2248,24 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         && periodic_airbox_coupled_block_problem.is_none()
     {
         Some(NativeBackendDemagTangentProvider::create(plan, &payload)?)
+    } else {
+        None
+    };
+    // The provider uploaded m0 above. Capture the static demag field before
+    // any Krylov application changes the potential or its scratch buffers.
+    let internal_longitudinal = if payload.p1_cpu_rows.is_some() {
+        let demag = if plan.enable_demag {
+            let provider = demag_tangent_provider.as_ref().ok_or_else(|| RunError {
+                message: "FEM CPU response requires the equilibrium demag provider".into(),
+            })?;
+            Some(provider.backend.copy_linearization_field(
+                ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_DEMAG,
+                provider.full_node_count,
+            )?)
+        } else {
+            None
+        };
+        Some(payload.internal_longitudinal_field(demag.as_deref())?)
     } else {
         None
     };
@@ -2426,6 +2451,8 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 drive_real: &payload.drive_tangent_real,
                 drive_imag: Some(&payload.drive_tangent_imag),
                 exchange_edges: &payload.exchange_edges,
+                p1_cpu_rows: payload.p1_cpu_rows.as_ref().zip(internal_longitudinal.as_deref())
+                    .map(|(rows, field)| (rows.exchange_row_scale.as_slice(), field)),
                 dmi_elements: &payload.dmi_elements,
                 dmi_lumped_mass: payload.dmi_lumped_mass.as_deref(),
                 dmi_ms_field: payload.dmi_ms_field.as_deref(),
@@ -2713,6 +2740,7 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
 
 #[cfg(feature = "fem-gpu")]
 struct NativeProductionCpuPayload {
+    p1_cpu_rows: Option<open_p1::Rows>,
     equilibrium_magnetization: Vec<[f64; 3]>,
     magnetic_node_indices: Vec<usize>,
     h_ext_a_per_m: [f64; 3],
@@ -3426,7 +3454,7 @@ fn build_native_production_cpu_payload(
     if production_cpu_frequency_response_rejection_reason(plan).is_some() {
         return None;
     }
-    build_native_production_payload(plan)
+    build_native_production_payload_for_rows(plan, open_p1::applies(plan))
 }
 
 #[cfg(feature = "fem-gpu")]
@@ -3442,6 +3470,14 @@ fn build_native_production_gpu_payload(
 #[cfg(feature = "fem-gpu")]
 fn build_native_production_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Option<NativeProductionCpuPayload> {
+    build_native_production_payload_for_rows(plan, false)
+}
+
+#[cfg(feature = "fem-gpu")]
+fn build_native_production_payload_for_rows(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    open_cpu: bool,
 ) -> Option<NativeProductionCpuPayload> {
     let trace_enabled = frequency_response_trace_enabled();
     let build_start = Instant::now();
@@ -3501,10 +3537,13 @@ fn build_native_production_payload(
         );
     }
     let exchange_start = Instant::now();
-    let exchange_edges = if plan.enable_exchange {
-        build_exchange_edges(plan, &node_index_map)?
+    let (exchange_edges, p1_cpu_rows) = if open_cpu {
+        let (edges, rows) = open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?;
+        (edges, Some(rows))
+    } else if plan.enable_exchange {
+        (build_exchange_edges(plan, &node_index_map)?, None)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     if trace_enabled {
         eprintln!(
@@ -3699,6 +3738,7 @@ fn build_native_production_payload(
     }
     let periodic_airbox_delta_m_tangent_dof_count = drive_tangent_real.len() as u64;
     Some(NativeProductionCpuPayload {
+        p1_cpu_rows,
         equilibrium_magnetization,
         magnetic_node_indices,
         h_ext_a_per_m,
@@ -6628,6 +6668,13 @@ mod tests {
     #[test]
     fn dense_validation_frequency_response_emits_live_progress_updates() {
         let mut plan = minimal_frequency_response_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+            preconditioner: None,
+            rtol: None,
+            max_iterations: None,
+            restart_iterations: None,
+        });
         plan.frequencies_hz.values_hz = vec![1.0e9, 2.0e9];
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6659,6 +6706,13 @@ mod tests {
     #[test]
     fn dense_validation_frequency_response_live_stop_cancels_after_first_point() {
         let mut plan = minimal_frequency_response_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+            preconditioner: None,
+            rtol: None,
+            max_iterations: None,
+            restart_iterations: None,
+        });
         plan.frequencies_hz.values_hz = vec![1.0e9, 2.0e9, 3.0e9];
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7112,6 +7166,7 @@ mod tests {
         );
 
         let mut demag = minimal_frequency_response_plan();
+        demag.enable_exchange = false; // Single-node demag fixture has no magnetic tetrahedra.
         demag.enable_demag = true;
         demag.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
         assert!(
@@ -7378,6 +7433,70 @@ mod tests {
                 .expect("DMI should require native FEM production CPU")
                 .contains("requires the native FEM production CPU solver")
         );
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn production_rf_p1_rows_scale_exchange_and_project_the_static_internal_field() {
+        let mut plan = minimal_frequency_response_plan();
+        let h = 2.0e-9;
+        plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        // Air is deliberately interleaved. The two magnetic volumes differ by a factor of two.
+        plan.mesh.nodes = vec![
+            [0., 0., 0.], [h, 0., 0.], [h, h, h], [0., h, 0.],
+            [0., 0., h], [0., 0., -2. * h],
+        ];
+        plan.mesh.set_tet4_cells(vec![[0, 1, 3, 4], [0, 3, 1, 5], [1, 3, 4, 2]]);
+        plan.mesh.element_markers = vec![1, 1, 0];
+        plan.equilibrium_magnetization = vec![[0., 0., 1.]; 6];
+        plan.equilibrium_magnetization[2] = [0.; 3];
+        plan.equilibrium_magnetization[4] = [1., 0., 0.];
+        let a = plan.material.exchange_stiffness;
+        let ms = plan.material.saturation_magnetisation;
+        let mu0 = 4.0e-7 * std::f64::consts::PI;
+        let check = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() <= 2e-13 * expected.abs().max(1e-40),
+                "got {actual:e}, expected {expected:e}");
+        };
+        let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+        assert_eq!(payload.magnetic_node_indices, [0, 1, 3, 4, 5]);
+        let edge = |i, j| payload.exchange_edges.iter()
+            .find(|e| (e.node_i, e.node_j) == (i, j)).unwrap().stiffness;
+        check(edge(0, 3), -a * h / 6.);
+        check(edge(0, 1), -a * h / 2.);
+        check(edge(0, 4), -a * h / 12.);
+        let rows = payload.p1_cpu_rows.as_ref().unwrap();
+        let scale = 2. / (mu0 * ms * h.powi(3) / 24.);
+        check(rows.exchange_row_scale[0], scale / 3.);
+        check(rows.exchange_row_scale[3], scale);
+        check(rows.exchange_row_scale[4], scale / 2.);
+        let mut demag = vec![[3., 5., 7.]; 6];
+        demag[2] = [f64::NAN; 3];
+        let h0 = payload.internal_longitudinal_field(Some(&demag)).unwrap();
+        check(h0[0], 7. - a * h * scale / 18.);
+        check(h0[3], 3. - a * h * scale / 6.);
+        check(h0[4], 7.);
+        demag[4][0] = f64::NAN;
+        assert!(payload.internal_longitudinal_field(Some(&demag)).is_err());
+
+        plan.equilibrium_magnetization[4] = [0., 0., 1.];
+        plan.material.uniaxial_anisotropy = Some(2.5e4);
+        plan.material.anisotropy_axis = Some([0., 0., 1.]);
+        let aligned = super::build_native_production_cpu_payload(&plan).unwrap();
+        for field in aligned.internal_longitudinal_field(None).unwrap() {
+            check(field, 5.0e4 / (mu0 * ms));
+        }
+        let mut gpu_plan = plan.clone();
+        gpu_plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
+        let gpu = super::build_native_production_gpu_payload(&gpu_plan).unwrap();
+        assert!(gpu.p1_cpu_rows.is_none());
+        plan.mesh.nodes[4] = plan.mesh.nodes[0];
+        assert!(super::build_native_production_cpu_payload(&plan).is_none());
+        let output = tempfile::tempdir().unwrap();
+        let err = super::execute_fem_frequency_response_validation(&plan, output.path(), None, None)
+            .expect_err("a degenerate magnetic tetrahedron must never trigger dense fallback");
+        assert!(err.message.contains("open P1 rows"), "{}", err.message);
+        assert!(std::fs::read_dir(output.path()).unwrap().next().is_none());
     }
 
     #[cfg(feature = "fem-gpu")]
@@ -8045,6 +8164,7 @@ mod tests {
             [0.0, 0.0, 1.0],
         ];
         plan.mesh.set_tet4_cells(vec![[0, 1, 2, 3]]);
+        plan.mesh.element_markers = vec![1];
         plan.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; 4];
         plan.external_field = None;
 

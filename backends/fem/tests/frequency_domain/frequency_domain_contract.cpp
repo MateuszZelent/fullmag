@@ -17418,6 +17418,76 @@ void mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass()
     check(std::abs(mass_rhs[3] - 4.3) < 1.0e-12, "MFEM linearized mass node1 e2");
 }
 
+void mfem_open_p1_rows_match_cartesian_torque_derivative()
+{
+    // One signed off-diagonal K_ij, different lumped masses, nonparallel local frames.
+    const double equilibrium[] = {0., 0., 1., 0.6, 0., 0.8};
+    fd::TangentFrameNode nodes[2]{};
+    fd::TangentFrameDiagnostics frame{};
+    check(fd::build_tangent_frame(equilibrium, 2, nodes, &frame) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative frames");
+    fd::MfemOperatorContextDescriptor d{};
+    d.node_count = 2;
+    d.element_count = 1;
+    d.element_node_count = 2;
+    d.full_dof_count = 6;
+    d.tangent_dof_count = 4;
+    d.material_region_count = 1;
+    d.exchange_enabled = true;
+    d.zeeman_enabled = true;
+    d.mfem_mesh_available = true;
+    fd::MfemTangentSpaceLayout layout{};
+    fd::MfemTangentSpaceDiagnostics layout_info{};
+    check(fd::build_mfem_tangent_space_layout(d, &layout, &layout_info) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative layout");
+    const fd::TangentOperatorEdgeBlock edge{fd::FrequencyDomainOperatorTermKind::exchange, 0, 1, -2.};
+    const double scale[] = {3., 5.};
+    const double internal[] = {-1.2, -2.}; // -2 scale_i (1 - dot(m0, m1))
+    const double ext[] = {1., 2., 3.};
+    const double q[] = {0.25, -0.5, 0.75, 0.125};
+    fd::TangentOperatorLocalBlock zeeman[2]{}, ani[2]{};
+    double ex[4]{}, hz[4]{}, ha[4]{}, field[4]{}, l[4]{}, b[4]{};
+    fd::MfemLinearizedOperatorWorkspace w{zeeman, ani, ex, hz, ha, field};
+    w.exchange_row_scale = scale;
+    w.internal_longitudinal_a_per_m = internal;
+    fd::MfemLinearizedOperatorDiagnostics diagnostics{};
+    check(fd::apply_mfem_linearized_cpu_operator(d, layout, nodes, &edge, 1, ext, nullptr,
+          0., nullptr, 10., 0.1, w, q, l, b, &diagnostics) == fd::FrequencyDomainStatus::ok,
+          "open P1 operator applies row masses and longitudinal field");
+    // Difference the nonlinear Cartesian torque with the projection frame held fixed.
+    auto sample = [&](double epsilon, double *out) {
+        double m[2][3]{};
+        for (int i = 0; i < 2; ++i) {
+            double length2 = 0.;
+            for (int k = 0; k < 3; ++k) {
+                m[i][k] = equilibrium[3*i+k] + epsilon *
+                    (q[2*i] * nodes[i].e1[k] + q[2*i+1] * nodes[i].e2[k]);
+                length2 += m[i][k] * m[i][k];
+            }
+            for (double &v : m[i]) v /= std::sqrt(length2);
+        }
+        for (int i = 0; i < 2; ++i) {
+            double h[3]{};
+            for (int k = 0; k < 3; ++k)
+                h[k] = ext[k] + 2. * scale[i] * (m[1-i][k] - m[i][k]);
+            for (int k = 0; k < 3; ++k) {
+                const int a = (k+1)%3, c = (k+2)%3;
+                const double torque = -10. * (m[i][a]*h[c] - m[i][c]*h[a]);
+                out[2*i] += nodes[i].e1[k] * torque;
+                out[2*i+1] += nodes[i].e2[k] * torque;
+            }
+        }
+    };
+    constexpr double eps = 1.e-5;
+    double plus[4]{}, minus[4]{};
+    sample(eps, plus);
+    sample(-eps, minus);
+    for (int i = 0; i < 4; ++i) {
+        check(std::abs((plus[i] - minus[i]) / (2.*eps) - l[i]) < 5.e-8,
+              "open P1 JVP matches the independently differenced Cartesian torque");
+    }
+}
+
 void mfem_linearized_operator_adds_preassembled_dmi_field()
 {
     const double equilibrium[] = {0.0, 0.0, 1.0};
@@ -18592,6 +18662,7 @@ int main()
     mfem_dmi_element_tangent_operator_rejects_unknown_kind();
     mfem_dmi_element_tangent_operator_matches_interfacial_weak_action();
     mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass();
+    mfem_open_p1_rows_match_cartesian_torque_derivative();
     mfem_linearized_operator_adds_preassembled_dmi_field();
     mfem_linearized_operator_adds_element_dmi_field();
     mfem_linearized_operator_adds_uniaxial_anisotropy_field();
