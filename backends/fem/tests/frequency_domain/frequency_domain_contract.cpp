@@ -5766,32 +5766,39 @@ void cpu_sparse_direct_engine_matches_dense_tiny_and_reports_true_residual()
     double sparse_real[2]{};
     double sparse_imag[2]{};
     fd::CpuSparseDirectSolveResult sparse_result{};
-    check(
-        fd::solve_cpu_sparse_direct_real_split(
-            fd::CpuSparseDirectRealSplitProblem{
-                2,
-                frequencies_hz[0],
-                stiffness,
-                4,
-                mass,
-                4,
-                drive_real,
-                2,
-                drive_imag,
-                2,
-                sparse_real,
-                sparse_imag,
-                2,
-            },
-            &sparse_result) == fd::FrequencyDomainStatus::ok,
-        "CPU sparse/direct real-split engine solves tiny problem");
+    const auto status = fd::solve_cpu_sparse_direct_real_split(
+        fd::CpuSparseDirectRealSplitProblem{
+            2,
+            frequencies_hz[0],
+            stiffness,
+            4,
+            mass,
+            4,
+            drive_real,
+            2,
+            drive_imag,
+            2,
+            sparse_real,
+            sparse_imag,
+            2,
+        },
+        &sparse_result);
+    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(status == fd::FrequencyDomainStatus::unavailable &&
+              contains(sparse_result.error_message, "PETSc") &&
+              std::strcmp(sparse_result.solver_package, "unavailable") == 0,
+          "a build without PETSc must reject the sparse/direct request after assembly");
+    return;
+#endif
+    check(status == fd::FrequencyDomainStatus::ok,
+          "CPU sparse/direct real-split engine solves tiny problem");
     check(
         std::strcmp(sparse_result.solver_package, "petsc") == 0,
         "CPU sparse/direct engine uses PETSc when available in managed runtime");
     check(
         std::strcmp(sparse_result.linear_solver, "ksppreonly_pclu") == 0,
         "CPU sparse/direct engine reports PETSc KSPPREONLY/PCLU");
-    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
     check(
         sparse_result.relative_residual_l2_norm < 1.0e-12,
         "CPU sparse/direct engine reports true residual");
@@ -5861,33 +5868,40 @@ void modal_response_diagonal_validation_matches_dense_direct()
             fd::FrequencyDomainStatus::ok,
         "dense direct diagonal modal reference succeeds");
 
-    const fd::FrequencyDomainStatus status =
-        fd::solve_modal_response_diagonal_validation_problem(
-            fd::ModalResponseDiagonalValidationProblem{
-                2,
-                2,
-                frequencies_hz,
-                2,
-                mode_shapes_row_major,
-                4,
-                modal_stiffness_diagonal,
-                2,
-                modal_mass_diagonal,
-                2,
-                drive_real,
-                drive_imag,
-                modal_real,
-                modal_imag,
-                4,
-                frequencies_hz,
-                2,
-            },
-            &modal_result);
-
+    fd::ModalResponseDiagonalValidationProblem problem{
+        2,
+        2,
+        frequencies_hz,
+        2,
+        mode_shapes_row_major,
+        4,
+        modal_stiffness_diagonal,
+        2,
+        modal_mass_diagonal,
+        2,
+        drive_real,
+        drive_imag,
+        modal_real,
+        modal_imag,
+        4,
+        frequencies_hz,
+        2,
+    };
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result) ==
+              fd::FrequencyDomainStatus::unavailable &&
+              contains(modal_result.error_message, "PETSc") &&
+              modal_result.sparse_direct_sample_count == 0,
+          "an explicit sparse sample must fail without PETSc");
+    // A separate modal-only request must still agree with the dense reference.
+    problem.sparse_direct_sample_frequencies_hz = nullptr;
+    problem.sparse_direct_sample_frequency_count = 0;
+#endif
+    const auto status = fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result);
     check(status == fd::FrequencyDomainStatus::ok, "modal response validation succeeds");
     check(modal_result.completed_frequency_count == 2, "modal response completes sweep");
     check(
-        modal_result.sparse_direct_sample_count == 2,
+        modal_result.sparse_direct_sample_count == problem.sparse_direct_sample_frequency_count,
         "modal response validates every requested sparse/direct sample");
     check(modal_result.mode_count == 2, "modal response reports mode count");
     check(modal_result.max_sample_error_l2_norm < 1.0e-12, "modal response reports tiny sample error");
@@ -5902,6 +5916,9 @@ void modal_response_diagonal_validation_matches_dense_direct()
         check(std::abs(modal_imag[index] - dense_imag[index]) < 1.0e-12, "modal response imag matches dense direct");
     }
 
+#if !FULLMAG_FEM_WITH_SLEPC
+    return;
+#endif
     check(
         fd::solve_cpu_sparse_direct_real_split(
             fd::CpuSparseDirectRealSplitProblem{
