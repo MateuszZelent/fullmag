@@ -294,7 +294,7 @@ export function draftFromSweepSnapshot(
     adaptiveHolonomyTrigger: bisection?.holonomy_trigger ?? true,
     hasComputeRouting: routing != null,
     routingTarget: normalizeRoutingTarget(routing?.default),
-    routingDefaultRaw: routing?.default ?? "local",
+    routingDefaultRaw: routing?.default ?? "auto",
     routingStageKindRoutes: routing?.stage_kind_routes
       ? { ...routing.stage_kind_routes }
       : {},
@@ -606,10 +606,9 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
       valuesExpr = `fm.symmetric_loop(${formatPyFloat(peak)}, points_per_branch=${g.points_per_branch})`;
     } else {
       const vals = g.values_si
-        .slice(0, 8)
         .map((v) => formatPyFloat(siToDisplayValue(v, axis.si_unit, wireUnit)))
         .join(", ");
-      valuesExpr = `[${vals}${g.values_si.length > 8 ? ", ..." : ""}]`;
+      valuesExpr = `[${vals}]`;
     }
     return `        fm.SweepAxis(${JSON.stringify(axis.name)}, ${valuesExpr}, unit=${JSON.stringify(wireUnit)}, target_path=${JSON.stringify(axis.target_path)}),`;
   });
@@ -665,7 +664,7 @@ export function buildSweepPythonSnippet(draft: SweepLoopStageDraft): string {
     ...extraArgs,
     ") as sw:",
     `    study.b_ext(sw.${primaryAxisName}, 0.0, 0.0)`,
-    "    study.stages.add_relax(torque_tolerance=1e-4)",
+    "    study.stages.add_relax(tolT=1e-4)",
     "    study.stages.add_eigenmodes(count=12)",
   ];
   return lines.join("\n");

@@ -634,11 +634,11 @@ describe("study_pipeline.v3 sweep loop Explorer tree and merge patches", () => {
       new Set([stagesNode.id, outerLoop.id, innerLoop.id]),
     );
     const rowById = new Map(rows.map((r) => [r.node.id, r]));
-    // Outer loop sits at depth 1 -> rail column stays at [1]
-    expect(rowById.get(outerLoop.id)?.loopRailGuideIndices).toEqual([1]);
-    // Inner loop sits at depth 2 -> rails stay fixed at [1, 2]
-    expect(rowById.get(innerLoop.id)?.loopRailGuideIndices).toEqual([1, 2]);
-    // Inner child sits at depth 3 -> inherits exact fixed columns [1, 2] without shifting right
+    // Outer loop sits at depth 1 -> no rail cuts through its own chevron ([])
+    expect(rowById.get(outerLoop.id)?.loopRailGuideIndices).toEqual([]);
+    // Inner loop sits at depth 2 -> inherits outer loop rail at [1], no rail cuts its own chevron
+    expect(rowById.get(innerLoop.id)?.loopRailGuideIndices).toEqual([1]);
+    // Inner child sits at depth 3 -> inherits fixed outer + inner rails [1, 2] without shifting right
     expect(rowById.get(innerRelax.id)?.loopRailGuideIndices).toEqual([1, 2]);
   });
 
@@ -802,5 +802,16 @@ describe("study_pipeline.v3 sweep loop Explorer tree and merge patches", () => {
     const minimalPatch = draftToSweepPatchInput(minimalDraft);
     expect(minimalPatch.adaptive_bisection).toBeUndefined();
     expect(minimalPatch.compute_routing).toBeUndefined();
+
+    // Editing only maxWorkers when compute_routing defaulted to Auto persists default="auto"
+    const workersOnlyPatch = draftToSweepPatchInput({
+      ...minimalDraft,
+      hasComputeRouting: true,
+      maxWorkers: 4,
+    });
+    expect(workersOnlyPatch.compute_routing).toEqual({
+      default: "auto",
+      max_workers: 4,
+    });
   });
 });

@@ -352,7 +352,7 @@ export function flattenVisibleExplorerRows(
     const expanded = hasChildren && expandedIds.has(node.id);
     const isSweepLoop = node.kind === "study.stage.sweep_loop";
     const rowLoopGuides = isSweepLoop
-      ? [...activeLoopGuides, depth]
+      ? activeLoopGuides
       : activeLoopGuides.length > 0
         ? activeLoopGuides
         : typeof node.loopRailDepth === "number" && node.loopRailDepth > 0
@@ -361,7 +361,9 @@ export function flattenVisibleExplorerRows(
               (_, idx) => Math.max(0, depth - Math.min(node.loopRailDepth!, 4) + idx),
             )
           : [];
-    const childLoopGuides = isSweepLoop ? rowLoopGuides : activeLoopGuides;
+    const childLoopGuides = isSweepLoop
+      ? [...activeLoopGuides, depth]
+      : activeLoopGuides;
     rows.push({
       depth,
       expanded,

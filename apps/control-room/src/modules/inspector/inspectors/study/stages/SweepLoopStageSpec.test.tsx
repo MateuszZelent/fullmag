@@ -556,8 +556,10 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
     expect(pipedSnippet).toContain("fm.FieldRetention.top_modes(6, store_equilibrium_m=True)");
     expect(pipedSnippet).toContain('fm.SweepComputeRouting(default="pcss_per_compute", max_workers=12)');
     expect(pipedSnippet).toContain("study.b_ext(sw.B_x, 0.0, 0.0)");
-    expect(pipedSnippet).toContain("study.stages.add_relax(");
+    expect(pipedSnippet).toContain("study.stages.add_relax(tolT=1e-4)");
+    expect(pipedSnippet).not.toContain("torque_tolerance=");
 
+    const tenExplicitValues = Array.from({ length: 10 }, (_, idx) => apm((idx + 1) * 10));
     const explicitSnippet = buildSweepPythonSnippet(
       draftFromSweepSnapshot(
         makeCoerciveSweepSnapshot({
@@ -565,17 +567,20 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
             {
               name: "B_x",
               target_path: "interactions.zeeman.field_a_per_m[0]",
-              generator: { kind: "explicit_list", values_si: [apm(100), apm(-100)] },
+              generator: { kind: "explicit_list", values_si: tenExplicitValues },
               si_unit: "A/m",
               display_unit: "mT",
-              values_si: [apm(100), apm(-100)],
+              values_si: tenExplicitValues,
             },
           ],
         }),
       ),
     );
     expect(explicitSnippet).not.toContain("fm.explicit(");
-    expect(explicitSnippet).toContain('fm.SweepAxis("B_x", [100.0, -100.0], unit="mT"');
+    expect(explicitSnippet).not.toContain("...");
+    expect(explicitSnippet).toContain(
+      'fm.SweepAxis("B_x", [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0], unit="mT"',
+    );
   });
 
   it("shows a physics warning when a coercive descending scan uses independent state policy", () => {
