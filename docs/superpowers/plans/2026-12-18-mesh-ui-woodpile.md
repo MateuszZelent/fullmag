@@ -184,6 +184,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `341fe2d2a21ffefb7130e3f31bb1656d179de76d` — zapis pomiarów mocy i residuum w czterech normach, sprawdzono 95/95 wcześniejszych commitów.
 - `33e6e319da84cfcf40b745ace69ddee620b899bf` — integracja `master` z `7ed712855a4a18d5d8e744e6fe9a1539c20a60d7`. Zachowano wspólny licznik z master, osobny limit odczytów tła oraz lokalne instrukcje i ilustracje. Przeszły testy Node 5/5, kontrola składni, odtworzenie żądań z CI, mapy źródeł i walidacja publicznych przykładów. Różnice względem master przeszły kontrolę białych znaków.
 
+- `f91223dcaff904df865510bac9d293d51ffe1587` — zapis kontroli dokumentacji i limitów Inspectora po integracji.
+- `7c5f8d605052ee062d8cf1c7fe2224452e08ca27` — integracja `master` z `4feb6bfcccce91468557c90a0dbbf3777117732d`. Ponowne generowanie schematu po zmianie BDMM zmieniło siedem numerów linii i skrót. Przeszło pięć testów DslSchemaV1ContractTests, w tym porównanie bajtowe. Lokalnie brak pytest, więc sprawdzono oddzielnie oba warianty mode_tracking z nowego testu za pomocą unittest. Pełny test pytest pozostaje po stronie CI.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
