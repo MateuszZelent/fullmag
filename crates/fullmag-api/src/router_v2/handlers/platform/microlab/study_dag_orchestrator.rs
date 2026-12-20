@@ -8,7 +8,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    fs,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -18,6 +19,8 @@ use axum::{
     routing::{get, post, MethodRouter},
     Json,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use fullmag_application::ProposedBisectionPoint;
 use fullmag_authoring::{
     PrimitiveStageNode, SceneDocument, ScriptBuilderThermalNoiseState, StudyPipelineDocument,
     StudyPipelineNode, StudyPrimitiveStageKind, SweepAxisSpec, SweepInvalidationScope,
@@ -34,10 +37,11 @@ use uuid::Uuid;
 use super::{
     no_store,
     pools::{
-        find_carried_output_file, is_valid_slurm_time_limit, sha256_hex, shard_output_dir,
-        validate_shard_id, CreatePoolRequest, FailurePolicy, MicroLabPoolDetail, PoolInputFile,
-        PoolManager, PoolShardStatus, PoolStatus, PoolTaskSpec, RequestedDevice,
-        ShardArtifactCarrySpec, ShardCompletionHook, ShardStatus, MAX_POOL_TASKS,
+        find_carried_output_file, is_symlink, is_valid_slurm_time_limit, read_nofollow_bounded,
+        sha256_hex, shard_output_dir, validate_shard_id, verify_gpu_execution_provenance,
+        CreatePoolRequest, FailurePolicy, MicroLabPoolDetail, PoolInputFile, PoolManager,
+        PoolShardStatus, PoolStatus, PoolTaskSpec, RequestedDevice, ShardArtifactCarrySpec,
+        ShardCompletionHook, ShardExecError, ShardStatus, MAX_INPUT_FILE_BYTES, MAX_POOL_TASKS,
     },
     queue::Partition,
     unix_time_ms, BoxFuture,
@@ -376,6 +380,720 @@ fn compile_study_sweep_with_scenes(
     };
 
     Ok((preview, pool_req, shard_scenes))
+}
+
+/// Compiles `AdaptiveBisection` midpoint proposals (`case_ref_{depth}_{ordinal:04}`)
+/// into ready-to-submit `PoolTaskSpec`s for a warm MicroLab worker pool before teardown
+/// (Parametric Study Loops Specification v1 §2.4 & §7.2):
+/// - `Independent`: compiles parallel refinement shards with zero inter-case
+///   dependencies and no carried seed.
+/// - `Continuation` / `PipelinedContinuation`: enforces strict hysteresis causality by
+///   seeding ONLY from the accepted left-endpoint `m_final.json` (never the right
+///   endpoint across a switching discontinuity), verifies canonical path confinement
+///   (zero symlink traversal) and SHA-256 integrity inside `completed_output_dir`,
+///   embeds `m_seed.json`, injects a declarative `LoadState` stage into the materialized
+///   shard `SceneDocument`, enforces GPU execution-lane provenance fail-closed, and
+///   preserves `requires_continuation_reverify` plus refinement metadata in `parameters`.
+pub fn compile_adaptive_refinement_tasks(
+    scene: &SceneDocument,
+    sweep_node: &SweepLoopNode,
+    proposals: &[ProposedBisectionPoint],
+    existing_case_ids: &[String],
+    completed_output_dir: &Path,
+    existing_pool_detail: &MicroLabPoolDetail,
+) -> Result<Vec<PoolTaskSpec>, ApiError> {
+    // 1. Fail-closed GPU execution-lane checks (strict parity with Task 5 / pools.rs).
+    let scene_requests_gpu = scene
+        .study
+        .requested_device
+        .trim()
+        .eq_ignore_ascii_case("gpu");
+    let gpu_required =
+        scene_requests_gpu || existing_pool_detail.requested_device == RequestedDevice::Gpu;
+
+    if scene_requests_gpu && existing_pool_detail.requested_device != RequestedDevice::Gpu {
+        return Err(execution_lane_violation(
+            "ExecutionLaneViolation: scene requests GPU execution, but the MicroLab pool is not configured for GPU (fail-closed; no silent CPU fallback).",
+        ));
+    }
+    if existing_pool_detail.requested_device == RequestedDevice::Gpu
+        && existing_pool_detail.partition != Partition::Proxima
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_gpu_partition_required",
+            "Requested GPU execution requires the 'proxima' GPU partition; Fullmag never falls back silently to CPU.",
+        ));
+    }
+    if gpu_required {
+        for shard in &existing_pool_detail.shards {
+            if shard.status == ShardStatus::Completed && shard.resolved_execution.is_some() {
+                verify_completed_shard_gpu_provenance(shard)?;
+            }
+        }
+    }
+
+    // 2. Validate sweep_node and enforce single-axis (1D) adaptive bisection contract.
+    let dag = expand_sweep_execution_dag(sweep_node).map_err(|err| sweep_invalid(err.to_string()))?;
+    if leaf_sweep_node(sweep_node).id != sweep_node.id {
+        return Err(sweep_invalid(format!(
+            "Adaptive bisection refinement requires a single 1D SweepLoopNode; nested sweep '{}' is not supported.",
+            sweep_node.id
+        )));
+    }
+    if sweep_node.axes.len() != 1 {
+        return Err(sweep_invalid(format!(
+            "Adaptive bisection refinement requires a single 1D sweep axis on '{}', found {} axes.",
+            sweep_node.id,
+            sweep_node.axes.len()
+        )));
+    }
+    let axis = &sweep_node.axes[0];
+
+    let mut direct_stages: Vec<&PrimitiveStageNode> = Vec::new();
+    collect_direct_executable_stages(&sweep_node.children, &mut direct_stages);
+    if direct_stages.is_empty() {
+        return Err(sweep_invalid(format!(
+            "SweepLoopNode '{}' has no enabled executable child stages for adaptive refinement.",
+            sweep_node.id
+        )));
+    }
+
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let total_tasks = proposals
+        .len()
+        .checked_mul(direct_stages.len())
+        .ok_or_else(|| sweep_invalid("Adaptive refinement task count overflow."))?;
+    if total_tasks > MAX_POOL_TASKS {
+        return Err(sweep_invalid(format!(
+            "Adaptive refinement produces {total_tasks} shards, exceeding the supported pool limit of 1..={MAX_POOL_TASKS}."
+        )));
+    }
+
+    let state_policy_kind = SweepStatePolicyKind::from(&sweep_node.state_policy);
+    let shared_mesh_pinned = matches!(
+        dag.invalidation_scope,
+        SweepInvalidationScope::SpectralOnly | SweepInvalidationScope::EquilibriumFixedMesh
+    );
+    let backend_hint = resolve_scene_backend(scene);
+
+    // 3. Resolve inter-case left-endpoint seed producer -> receiver stage bindings.
+    let seed_receiver_to_producer: HashMap<&str, &str> = match &sweep_node.state_policy {
+        SweepStatePolicy::Independent { .. } => HashMap::new(),
+        SweepStatePolicy::Continuation { carry_ports, .. }
+        | SweepStatePolicy::PipelinedContinuation { carry_ports, .. } => {
+            resolve_continuation_seed_bindings(&direct_stages, carry_ports)?
+        }
+    };
+
+    let existing_case_set: HashSet<&str> =
+        existing_case_ids.iter().map(String::as_str).collect();
+    let existing_shard_set: HashSet<&str> = existing_pool_detail
+        .shards
+        .iter()
+        .map(|s| s.shard_id.as_str())
+        .collect();
+    let shard_by_id: HashMap<&str, &PoolShardStatus> = existing_pool_detail
+        .shards
+        .iter()
+        .map(|s| (s.shard_id.as_str(), s))
+        .collect();
+
+    let mut seen_ref_case_ids: HashSet<&str> = HashSet::with_capacity(proposals.len());
+    let mut seen_intervals: HashSet<(usize, usize)> = HashSet::with_capacity(proposals.len());
+    let mut tasks = Vec::with_capacity(total_tasks);
+
+    for (proposal_idx, proposal) in proposals.iter().enumerate() {
+        // Validate proposal coordinates, depth, indices, and collision-free case ID.
+        if !proposal.midpoint_si.is_finite()
+            || !proposal.left_coord_si.is_finite()
+            || !proposal.right_coord_si.is_finite()
+        {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement proposal '{}' contains non-finite coordinates.",
+                proposal.refinement_case_id
+            )));
+        }
+        if !(1..=8).contains(&proposal.next_depth) {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement proposal '{}' has next_depth={} outside [1, 8].",
+                proposal.refinement_case_id, proposal.next_depth
+            )));
+        }
+        if proposal.refinement_case_id.contains("::") {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement case ID '{}' must not contain '::'.",
+                proposal.refinement_case_id
+            )));
+        }
+        validate_shard_id(&proposal.refinement_case_id)?;
+        if existing_case_set.contains(proposal.refinement_case_id.as_str()) {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement case ID '{}' collides with an existing case_id.",
+                proposal.refinement_case_id
+            )));
+        }
+        if !seen_ref_case_ids.insert(proposal.refinement_case_id.as_str()) {
+            return Err(sweep_invalid(format!(
+                "Duplicate adaptive refinement case ID '{}' in proposals.",
+                proposal.refinement_case_id
+            )));
+        }
+        if proposal.left_sample_index >= existing_case_ids.len()
+            || proposal.right_sample_index >= existing_case_ids.len()
+            || proposal.left_sample_index == proposal.right_sample_index
+        {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement proposal '{}' references invalid sample interval ({}, {}) for {} existing cases.",
+                proposal.refinement_case_id,
+                proposal.left_sample_index,
+                proposal.right_sample_index,
+                existing_case_ids.len()
+            )));
+        }
+        if !seen_intervals.insert((proposal.left_sample_index, proposal.right_sample_index)) {
+            return Err(sweep_invalid(format!(
+                "Duplicate adaptive refinement interval ({}, {}) in proposals.",
+                proposal.left_sample_index, proposal.right_sample_index
+            )));
+        }
+
+        let left_case_id = &existing_case_ids[proposal.left_sample_index];
+        let right_case_id = &existing_case_ids[proposal.right_sample_index];
+
+        // Enforce state-policy causality rules fail-closed.
+        match &sweep_node.state_policy {
+            SweepStatePolicy::Independent { .. } => {
+                if proposal.seed_from_left_case_index.is_some() {
+                    return Err(sweep_invalid(format!(
+                        "Independent sweep '{}' cannot accept refinement proposal '{}' with seed_from_left_case_index={:?}.",
+                        sweep_node.id,
+                        proposal.refinement_case_id,
+                        proposal.seed_from_left_case_index
+                    )));
+                }
+            }
+            SweepStatePolicy::Continuation { .. }
+            | SweepStatePolicy::PipelinedContinuation { .. } => match proposal.seed_from_left_case_index {
+                Some(idx) if idx == proposal.left_sample_index => {}
+                Some(wrong_idx) => {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "sweep_continuation_causality_violation",
+                        format!(
+                            "Hysteresis causality violation on '{}': continuation refinement MUST seed strictly from left endpoint {} ('{}'), never sample {} (right endpoint is {}).",
+                            proposal.refinement_case_id,
+                            proposal.left_sample_index,
+                            left_case_id,
+                            wrong_idx,
+                            proposal.right_sample_index
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "sweep_continuation_causality_violation",
+                        format!(
+                            "Hysteresis causality violation on '{}': continuation refinement MUST provide seed_from_left_case_index=Some({}).",
+                            proposal.refinement_case_id, proposal.left_sample_index
+                        ),
+                    ));
+                }
+            },
+        }
+
+        let refinement_case_index = u32::try_from(existing_case_ids.len() + proposal_idx)
+            .map_err(|_| sweep_invalid("Refinement case index overflow."))?;
+        let mut axis_values_si = BTreeMap::new();
+        axis_values_si.insert(axis.name.clone(), proposal.midpoint_si);
+        let synthetic_case = ExpandedSweepCase {
+            case_index: refinement_case_index,
+            case_id: proposal.refinement_case_id.clone(),
+            axis_values_si,
+            tuple_indices: vec![refinement_case_index as usize],
+        };
+
+        let mut stage_nodes: Vec<SweepDagStageNode> = Vec::with_capacity(direct_stages.len());
+        for (stage_idx, stage) in direct_stages.iter().enumerate() {
+            let shard_id = format!("{}::{}", proposal.refinement_case_id, stage.id);
+            validate_shard_id(&shard_id)?;
+            if existing_shard_set.contains(shard_id.as_str()) {
+                return Err(sweep_invalid(format!(
+                    "Adaptive refinement shard_id '{}' already exists in pool '{}'.",
+                    shard_id, existing_pool_detail.pool_id
+                )));
+            }
+            let predecessors = if stage_idx > 0 {
+                vec![stage_nodes[stage_idx - 1].node_id.clone()]
+            } else {
+                Vec::new()
+            };
+            stage_nodes.push(SweepDagStageNode {
+                node_id: shard_id,
+                case_index: refinement_case_index,
+                case_id: proposal.refinement_case_id.clone(),
+                stage_id: stage.id.clone(),
+                stage_kind: stage.stage_kind,
+                predecessors,
+                route_target: None,
+            });
+        }
+
+        for (stage_idx, (stage, stage_node)) in
+            direct_stages.iter().zip(stage_nodes.iter()).enumerate()
+        {
+            let depends_on_shards = stage_node.predecessors.clone();
+            let mut intra_carries: Vec<ShardArtifactCarrySpec> = Vec::new();
+            let mut materialize_carries: Vec<ShardArtifactCarrySpec> = Vec::new();
+            let mut extra_input_files: Vec<PoolInputFile> = Vec::new();
+            let mut seed_source_shard_id: Option<String> = None;
+            let mut seed_sha256: Option<String> = None;
+
+            // Attach verified left-endpoint m_seed.json for continuation seed receivers.
+            if let Some(&producer_stage_id) = seed_receiver_to_producer.get(stage.id.as_str()) {
+                let source_shard_id = format!("{left_case_id}::{producer_stage_id}");
+                validate_shard_id(&source_shard_id)?;
+                let (seed_file, verified_sha) = load_verified_left_seed_input(
+                    &source_shard_id,
+                    &shard_by_id,
+                    completed_output_dir,
+                    gpu_required,
+                )?;
+                materialize_carries.push(ShardArtifactCarrySpec {
+                    source_shard_id: source_shard_id.clone(),
+                    source_relative_path: "m_final.json".to_string(),
+                    target_remote_name: "m_seed.json".to_string(),
+                    required: true,
+                });
+                extra_input_files.push(seed_file);
+                seed_source_shard_id = Some(source_shard_id);
+                seed_sha256 = Some(verified_sha);
+            }
+
+            // Intra-case handoff from nearest preceding state-producing stage in this refinement case.
+            let nearest_intra_producer = stage_nodes[..stage_idx]
+                .iter()
+                .rev()
+                .find(|cand| is_state_producing_stage(cand.stage_kind));
+            if let Some(producer) = nearest_intra_producer {
+                if is_equilibrium_consumer_stage(stage.stage_kind) {
+                    let carry = ShardArtifactCarrySpec {
+                        source_shard_id: producer.node_id.clone(),
+                        source_relative_path: "m_final.json".to_string(),
+                        target_remote_name: "m_equilibrium.json".to_string(),
+                        required: true,
+                    };
+                    materialize_carries.push(carry.clone());
+                    intra_carries.push(carry);
+                } else if is_state_producing_stage(stage.stage_kind)
+                    && seed_source_shard_id.is_none()
+                {
+                    let carry = ShardArtifactCarrySpec {
+                        source_shard_id: producer.node_id.clone(),
+                        source_relative_path: "m_final.json".to_string(),
+                        target_remote_name: "m_seed.json".to_string(),
+                        required: true,
+                    };
+                    materialize_carries.push(carry.clone());
+                    intra_carries.push(carry);
+                }
+            }
+
+            let mut shard_scene = materialize_shard_scene_document(
+                scene,
+                sweep_node,
+                &synthetic_case,
+                stage_node,
+                &materialize_carries,
+            )?;
+            shard_scene.study.requested_device =
+                existing_pool_detail.requested_device.as_str().to_string();
+
+            let shard_scene_json = serde_json::to_string_pretty(&shard_scene).map_err(|err| {
+                sweep_invalid(format!(
+                    "Failed to serialize materialized adaptive refinement SceneDocument for '{}': {err}",
+                    stage_node.node_id
+                ))
+            })?;
+            let shard_scene_sha256 = sha256_hex(shard_scene_json.as_bytes());
+
+            let stage_kind_str = serde_json::to_value(stage_node.stage_kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "relax".to_string());
+
+            let carry_inputs: Vec<&str> = materialize_carries
+                .iter()
+                .map(|c| c.target_remote_name.as_str())
+                .collect();
+
+            let external_field_t = shard_scene.study.external_field;
+            let external_field_a_per_m =
+                external_field_t.map(|b| [b[0] / MU_0_SI, b[1] / MU_0_SI, b[2] / MU_0_SI]);
+
+            let parameters = serde_json::json!({
+                "sweep_id": sweep_node.id,
+                "shard_id": stage_node.node_id,
+                "case_index": refinement_case_index,
+                "case_id": proposal.refinement_case_id,
+                "tuple_indices": synthetic_case.tuple_indices,
+                "stage_id": stage_node.stage_id,
+                "stage_kind": stage_kind_str,
+                "axis_values_si": synthetic_case.axis_values_si,
+                "invalidation_scope": dag.invalidation_scope,
+                "state_policy": state_policy_kind,
+                "shared_mesh_pinned": shared_mesh_pinned,
+                "carry_inputs": carry_inputs,
+                "external_field_t": external_field_t,
+                "external_field_a_per_m": external_field_a_per_m,
+                "adaptive_refinement": true,
+                "refinement_depth": proposal.next_depth,
+                "left_sample_index": proposal.left_sample_index,
+                "right_sample_index": proposal.right_sample_index,
+                "left_case_id": left_case_id,
+                "right_case_id": right_case_id,
+                "left_coord_si": proposal.left_coord_si,
+                "right_coord_si": proposal.right_coord_si,
+                "midpoint_si": proposal.midpoint_si,
+                "seed_from_left_case_index": proposal.seed_from_left_case_index,
+                "seed_source_shard_id": seed_source_shard_id,
+                "seed_sha256": seed_sha256,
+                "requires_continuation_reverify": proposal.requires_continuation_reverify,
+                "triggers": proposal.triggers,
+            });
+
+            let script_source = render_shard_script(
+                backend_hint,
+                existing_pool_detail.requested_device,
+                &sweep_node.id,
+                &synthetic_case,
+                stage_node,
+                &stage_kind_str,
+                &materialize_carries,
+                shared_mesh_pinned,
+                &[],
+            );
+
+            let label = format!(
+                "{} :: {} [ref d={}] ({})",
+                sweep_node.label, proposal.refinement_case_id, proposal.next_depth, stage.id
+            );
+            let label_trimmed = if label.len() > 256 {
+                label.chars().take(256).collect()
+            } else {
+                label
+            };
+
+            let mut input_files = Vec::with_capacity(1 + extra_input_files.len());
+            input_files.push(PoolInputFile {
+                remote_name: "fullmag_shard_scene.json".to_string(),
+                local_path: None,
+                content_utf8: Some(shard_scene_json),
+                content_base64: None,
+                expected_sha256: Some(shard_scene_sha256),
+            });
+            input_files.extend(extra_input_files);
+
+            tasks.push(PoolTaskSpec {
+                shard_id: stage_node.node_id.clone(),
+                label: label_trimmed,
+                script_source,
+                input_files,
+                parameters: Some(parameters),
+                depends_on_shards,
+                carry_artifacts_from: intra_carries,
+            });
+        }
+    }
+
+    Ok(tasks)
+}
+
+fn collect_direct_executable_stages<'a>(
+    nodes: &'a [StudyPipelineNode],
+    out: &mut Vec<&'a PrimitiveStageNode>,
+) {
+    for node in nodes {
+        match node {
+            StudyPipelineNode::Primitive(p)
+                if p.enabled && !p.stage_kind.is_pipeline_input_configuration() =>
+            {
+                out.push(p);
+            }
+            StudyPipelineNode::Group(g) if g.enabled => {
+                collect_direct_executable_stages(&g.children, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_continuation_seed_bindings<'a>(
+    direct_stages: &[&'a PrimitiveStageNode],
+    carry_ports: &[fullmag_authoring::PortCarryRule],
+) -> Result<HashMap<&'a str, &'a str>, ApiError> {
+    let stage_by_id: HashMap<&str, &PrimitiveStageNode> = direct_stages
+        .iter()
+        .map(|s| (s.id.as_str(), *s))
+        .collect();
+    let mut bindings: HashMap<&'a str, &'a str> = HashMap::new();
+
+    if !carry_ports.is_empty() {
+        for rule in carry_ports {
+            let Some(&src) = stage_by_id.get(rule.from_stage_id.as_str()) else {
+                continue;
+            };
+            let Some(&dst) = stage_by_id.get(rule.to_stage_id.as_str()) else {
+                continue;
+            };
+            if is_state_producing_stage(src.stage_kind) && is_state_producing_stage(dst.stage_kind)
+            {
+                bindings.entry(dst.id.as_str()).or_insert(src.id.as_str());
+            }
+        }
+        if bindings.is_empty() {
+            return Err(sweep_invalid(
+                "Continuation carry_ports do not bind any state-producing (Relax/Run) stage for adaptive refinement seed handoff.",
+            ));
+        }
+        return Ok(bindings);
+    }
+
+    let first_state = direct_stages
+        .iter()
+        .find(|s| is_state_producing_stage(s.stage_kind))
+        .copied();
+    let last_state = direct_stages
+        .iter()
+        .rev()
+        .find(|s| is_state_producing_stage(s.stage_kind))
+        .copied();
+    match (first_state, last_state) {
+        (Some(dst), Some(src)) => {
+            bindings.insert(dst.id.as_str(), src.id.as_str());
+            Ok(bindings)
+        }
+        _ => Err(sweep_invalid(
+            "Continuation sweep has no state-producing (Relax/Run) stage to carry m_seed.json for adaptive refinement.",
+        )),
+    }
+}
+
+fn verify_completed_shard_gpu_provenance(shard: &PoolShardStatus) -> Result<(), ApiError> {
+    let Some(exec) = shard.resolved_execution.as_ref() else {
+        return Err(execution_lane_violation(format!(
+            "ExecutionLaneViolation: completed seed shard '{}' lacks resolved_execution provenance when GPU was requested (fail-closed).",
+            shard.shard_id
+        )));
+    };
+    if exec.is_null() {
+        return Err(execution_lane_violation(format!(
+            "ExecutionLaneViolation: completed shard '{}' recorded null resolved_execution when GPU was requested (fail-closed).",
+            shard.shard_id
+        )));
+    }
+    let top_fallback = exec
+        .get("resolved_fallback")
+        .or_else(|| exec.get("fallback"));
+    let top_fallback_used = exec
+        .get("fallback_used")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || top_fallback
+            .and_then(|f| {
+                f.get("occurred")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| f.as_bool())
+            })
+            .unwrap_or(false);
+    if top_fallback_used {
+        return Err(execution_lane_violation(format!(
+            "ExecutionLaneViolation: completed shard '{}' recorded fallback execution when GPU was requested (fail-closed).",
+            shard.shard_id
+        )));
+    }
+
+    let eff = exec.get("effective_execution");
+    let cmd = exec.get("command_resolved_execution");
+    let map_lane_err = |err: ShardExecError| match err {
+        ShardExecError::ExecutionLaneViolation { summary, .. } => execution_lane_violation(summary),
+        ShardExecError::Deterministic { summary, .. } => execution_lane_violation(summary),
+        ShardExecError::Transient(msg) => execution_lane_violation(msg),
+        ShardExecError::Cancelled => execution_lane_violation("Shard execution was cancelled."),
+    };
+
+    if eff.is_some() || cmd.is_some() {
+        if let Some(eff_val) = eff {
+            verify_gpu_execution_provenance(eff_val, top_fallback, "shard.effective_execution")
+                .map_err(map_lane_err)?;
+        }
+        if let Some(cmd_val) = cmd {
+            verify_gpu_execution_provenance(
+                cmd_val,
+                top_fallback,
+                "shard.command_resolved_execution",
+            )
+            .map_err(map_lane_err)?;
+        }
+    } else {
+        verify_gpu_execution_provenance(exec, top_fallback, "shard.resolved_execution")
+            .map_err(map_lane_err)?;
+    }
+
+    Ok(())
+}
+
+fn load_verified_left_seed_input(
+    source_shard_id: &str,
+    shard_by_id: &HashMap<&str, &PoolShardStatus>,
+    completed_output_dir: &Path,
+    gpu_required: bool,
+) -> Result<(PoolInputFile, String), ApiError> {
+    let src_shard = shard_by_id
+        .get(source_shard_id)
+        .copied()
+        .filter(|s| s.status == ShardStatus::Completed)
+        .ok_or_else(|| {
+            sweep_invalid(format!(
+                "Cannot seed adaptive refinement: left-endpoint shard '{source_shard_id}' is missing or not completed."
+            ))
+        })?;
+
+    if gpu_required {
+        verify_completed_shard_gpu_provenance(src_shard)?;
+    }
+
+    let matched = find_carried_output_file(&src_shard.output_files, "m_final.json").ok_or_else(
+        || {
+            sweep_invalid(format!(
+                "Cannot seed adaptive refinement: completed left-endpoint shard '{source_shard_id}' did not produce m_final.json."
+            ))
+        },
+    )?;
+
+    let expected_sha = matched.sha256.as_deref().ok_or_else(|| {
+        sweep_invalid(format!(
+            "Cannot seed adaptive refinement: completed left-endpoint artifact '{}' from shard '{source_shard_id}' lacks a verified SHA-256 digest.",
+            matched.path
+        ))
+    })?;
+
+    let canon_output_dir = fs::canonicalize(completed_output_dir).map_err(|err| {
+        ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "Could not canonicalize completed_output_dir for left-endpoint seed '{source_shard_id}': {err}"
+            ),
+        )
+    })?;
+
+    let disk_path = shard_output_dir(completed_output_dir, source_shard_id).join(&matched.path);
+    let rel_from_output = disk_path.strip_prefix(completed_output_dir).map_err(|_| {
+        ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "Left-endpoint seed '{}' from shard '{source_shard_id}' escaped completed_output_dir (fail-closed).",
+                matched.path
+            ),
+        )
+    })?;
+
+    let mut cursor = completed_output_dir.to_path_buf();
+    for comp in rel_from_output.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                if is_symlink(&cursor) {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::FORBIDDEN,
+                        "microlab_pool_path_forbidden",
+                        format!(
+                            "Left-endpoint seed '{}' from shard '{source_shard_id}' traverses a symbolic link at '{}' (fail-closed).",
+                            matched.path,
+                            seg.to_string_lossy()
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "microlab_pool_path_forbidden",
+                    format!(
+                        "Left-endpoint seed '{}' from shard '{source_shard_id}' contains an unsafe path component (fail-closed).",
+                        matched.path
+                    ),
+                ));
+            }
+        }
+    }
+
+    let canon_disk_path = fs::canonicalize(&disk_path).map_err(|err| {
+        ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "Could not canonicalize left-endpoint seed '{}' from shard '{source_shard_id}': {err}",
+                matched.path
+            ),
+        )
+    })?;
+    if !canon_disk_path.starts_with(&canon_output_dir) {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "Left-endpoint seed '{}' from shard '{source_shard_id}' resolved outside completed_output_dir (fail-closed).",
+                matched.path
+            ),
+        ));
+    }
+
+    let bytes = read_nofollow_bounded(&canon_disk_path, MAX_INPUT_FILE_BYTES)?;
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_pool_input_sha256_mismatch",
+            format!(
+                "SHA-256 verification failed for left-endpoint seed '{}' from shard '{source_shard_id}': expected {expected_sha}, computed {actual_sha}.",
+                matched.path
+            ),
+        ));
+    }
+
+    let input_file = match String::from_utf8(bytes) {
+        Ok(utf8) => PoolInputFile {
+            remote_name: "m_seed.json".to_string(),
+            local_path: None,
+            content_utf8: Some(utf8),
+            content_base64: None,
+            expected_sha256: Some(actual_sha.clone()),
+        },
+        Err(err) => PoolInputFile {
+            remote_name: "m_seed.json".to_string(),
+            local_path: None,
+            content_utf8: None,
+            content_base64: Some(BASE64_STANDARD.encode(err.into_bytes())),
+            expected_sha256: Some(actual_sha.clone()),
+        },
+    };
+
+    Ok((input_file, actual_sha))
+}
+
+fn execution_lane_violation(message: impl Into<String>) -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::BAD_REQUEST,
+        "microlab_execution_lane_violation",
+        message.into(),
+    )
 }
 
 /// Materializes an isolated per-shard `SceneDocument` from the committed scene and

@@ -6,6 +6,7 @@
 //! policy, so every entry point can use the same Create/Open/Save/Save As/
 //! Close semantics.
 
+pub mod adaptive_sweep_refinement;
 mod antenna_inspection_bundle;
 mod application;
 mod batch_expansion;
@@ -73,6 +74,10 @@ pub use parametric_cube_writer::{
 mod study_execution_materialization;
 mod task_execution;
 
+pub use adaptive_sweep_refinement::{
+    propose_bisection_midpoints_1d, propose_bisection_midpoints_2d, AdaptiveBisectionReport,
+    BisectionTriggerReason, ProposedBisectionPoint, PLAQUETTE_HOLONOMY_NONTRIVIAL_KIND,
+};
 pub use antenna_inspection_bundle::{
     decode_antenna_inspection_bundle, encode_antenna_inspection_bundle, AntennaInspectionBundle,
     ANTENNA_INSPECTION_BUNDLE_CODEC_ID, ANTENNA_INSPECTION_BUNDLE_CODEC_VERSION,

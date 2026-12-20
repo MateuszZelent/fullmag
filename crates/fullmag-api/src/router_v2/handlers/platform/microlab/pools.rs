@@ -42,7 +42,7 @@ const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
 pub(super) const MAX_POOL_TASKS: usize = 1000;
 pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
-const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SHARD_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
@@ -2606,7 +2606,7 @@ pub(super) struct UploadedFileMeta {
     pub(super) absolute_path: String,
 }
 
-fn verify_gpu_execution_provenance(
+pub(super) fn verify_gpu_execution_provenance(
     exec: &serde_json::Value,
     fallback_field: Option<&serde_json::Value>,
     context: &str,
@@ -3636,7 +3636,7 @@ fn prune_finished_pools(map: &mut HashMap<String, Arc<PoolEntry>>) {
     }
 }
 
-fn is_symlink(path: &Path) -> bool {
+pub(super) fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -3646,7 +3646,7 @@ fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+pub(super) fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
