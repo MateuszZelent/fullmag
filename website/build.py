@@ -23,6 +23,9 @@ ASSETS = {
     "fullmag-theme-preference.js": DOCS / "_static/fullmag-theme-preference.js",
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
+    "logo.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.ico": ROOT / "apps/control-room/public/favicon.ico",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
     "workspace.png": CRYSTAL / "c06-fem-eigen-mode-3d.png",
@@ -54,7 +57,7 @@ def build(output: Path, docs_base: str) -> None:
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
-        html = html.replace("@@AUTHORS_URL@@", "authors.html").replace("@@BRAND_LOGO@@", "assets/logo.png")
+        html = html.replace("@@AUTHORS_URL@@", "authors.html").replace("@@BRAND_LOGO@@", "assets/logo.svg")
         html = html.replace("@@DOCS_LINK@@", docs_base + "/").replace("@@DOCS_CURRENT@@", "false")
         html = html.replace("@@DOCS_BASE@@", docs_base).replace("@@BIBTEX@@", escape(bibtex))
         page.write_text(html, encoding="utf-8")

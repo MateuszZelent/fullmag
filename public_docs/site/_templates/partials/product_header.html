@@ -4,7 +4,7 @@
   {% set product_header %}{% include "header.html" %}{% endset %}
   {{ product_header
     | replace("@@HOME@@", "https://fullmag.mzelent.pl/")
-    | replace("@@BRAND_LOGO@@", pathto('_static/icon.png', 1))
+    | replace("@@BRAND_LOGO@@", pathto('_static/fullmag-favicon.svg', 1))
     | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors")
     | replace("@@AUTHORS_CURRENT@@", "false")
     | replace("@@DOCS_LINK@@", pathto('index'))

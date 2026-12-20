@@ -18,6 +18,7 @@
   <meta name="color-scheme" content="light dark">
   <script src="../_static/fullmag-theme-preference.js"></script>
   <script src="../_static/fullmag-docs-theme.js"></script>
+  <link rel="icon" href="../_static/fullmag-favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../_static/theme.css">
   <link rel="stylesheet" href="../_static/product-chrome.css">
   <style>
@@ -38,7 +39,7 @@
 </head>
 <body id="top">
   {% set product_header %}{% include "header.html" %}{% endset %}
-  {{ product_header | replace("@@HOME@@", "https://fullmag.mzelent.pl/") | replace("@@BRAND_LOGO@@", "../_static/icon.png") | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors") | replace("@@AUTHORS_CURRENT@@", "false") | replace("@@DOCS_LINK@@", "../index.html") | replace("@@DOCS_CURRENT@@", "location") | safe }}
+  {{ product_header | replace("@@HOME@@", "https://fullmag.mzelent.pl/") | replace("@@BRAND_LOGO@@", "../_static/fullmag-favicon.svg") | replace("@@AUTHORS_URL@@", "https://fullmag.mzelent.pl/authors") | replace("@@AUTHORS_CURRENT@@", "false") | replace("@@DOCS_LINK@@", "../index.html") | replace("@@DOCS_CURRENT@@", "location") | safe }}
   <main id="main" class="version-changes-main">
     <a href="../index.html">Documentation ↗</a>
     <h1>Changes in {{ version|e }}</h1>

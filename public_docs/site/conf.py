@@ -93,7 +93,7 @@ html_static_path = [
     "../../apps/control-room/public/fonts/InterVariable-v4.1.woff2",
     "../../apps/control-room/public/fonts/LICENSE-Inter-OFL.txt",
 ]
-html_favicon = "../../apps/desktop/src-tauri/icons/icon.png"
+html_favicon = "../../apps/control-room/public/brand/fullmag-favicon.svg"
 html_extra_path = ["CNAME"]
 html_css_files = [
     "theme.css",
