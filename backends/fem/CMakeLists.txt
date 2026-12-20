@@ -1552,6 +1552,10 @@ add_fem_source_facade_contract(
     fem_frequency_domain_contract
     tests/frequency_domain/frequency_domain_contract.cpp
 )
+# The source checks open repository-relative paths, including in out-of-tree CI builds.
+set_tests_properties(fem_frequency_domain_contract PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+)
 add_fem_source_facade_contract(
     fem_frequency_domain_checked_extent_contract
     tests/frequency_domain/checked_extent_test.cpp
