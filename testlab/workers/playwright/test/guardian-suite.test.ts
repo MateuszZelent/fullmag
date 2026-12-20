@@ -1288,4 +1288,250 @@ test("Final Fix Wave (Minor #3): WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE only fi
   }
 });
 
+test("RuntimeHygieneCollector allowlists optional GET /v2/platform/microlab/device 503 and its Chromium console noise while failing unexpected 503s", () => {
+  const allowed = filterUnexpectedHttpErrors(
+    [{ method: "GET", path: "/v2/platform/microlab/device", status: 503 }],
+    { seedKind: "python_script" },
+  );
+  assert.equal(allowed.length, 0);
+
+  const unexpected = filterUnexpectedHttpErrors(
+    [{ method: "GET", path: "/v2/sessions/current/status", status: 503 }],
+    { seedKind: "python_script" },
+  );
+  assert.equal(unexpected.length, 1);
+
+  const listeners = new Map<string, Array<(...args: any[]) => void>>();
+  const fakePage = {
+    on: (ev: string, fn: (...args: any[]) => void) => {
+      const arr = listeners.get(ev) ?? [];
+      arr.push(fn);
+      listeners.set(ev, arr);
+    },
+    off: () => {},
+  };
+  const collector = RuntimeHygieneCollector.attach(fakePage as any, { seedKind: "python_script" });
+  const emit = (ev: string, payload: unknown) => {
+    for (const fn of listeners.get(ev) ?? []) fn(payload);
+  };
+
+  emit("response", {
+    status: () => 503,
+    url: () => "http://127.0.0.1:8080/v2/platform/microlab/device",
+    request: () => ({ method: () => "GET", url: () => "http://127.0.0.1:8080/v2/platform/microlab/device" }),
+  });
+  emit("console", {
+    type: () => "error",
+    text: () => "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+  });
+  const cleanFindings = collector.consumeNewFindings({
+    stageId: "stage_1",
+    viewport: "1920x1080",
+    theme: "light",
+  });
+  assert.equal(cleanFindings.length, 0);
+
+  // A generic 503 console error with NO observed allowlisted 503 must still fail.
+  const orphanListeners = new Map<string, Array<(...args: any[]) => void>>();
+  const orphanPage = {
+    on: (ev: string, fn: (...args: any[]) => void) => {
+      const arr = orphanListeners.get(ev) ?? [];
+      arr.push(fn);
+      orphanListeners.set(ev, arr);
+    },
+    off: () => {},
+  };
+  const orphanCollector = RuntimeHygieneCollector.attach(orphanPage as any, { seedKind: "python_script" });
+  for (const fn of orphanListeners.get("console") ?? []) {
+    fn({
+      type: () => "error",
+      text: () => "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+    });
+  }
+  const orphanFindings = orphanCollector.consumeNewFindings({
+    stageId: "stage_orphan",
+    viewport: "1920x1080",
+    theme: "light",
+  });
+  assert.equal(orphanFindings.some((f) => f.code === "RUNTIME_JS_ERROR"), true);
+
+  // Exceeding the 12-request cap on /v2/platform/microlab/device 503 catches polling storms.
+  const storm = filterUnexpectedHttpErrors(
+    Array(13).fill({ method: "GET", path: "/v2/platform/microlab/device", status: 503 }),
+    { seedKind: "python_script" },
+  );
+  assert.equal(storm.length, 1);
+
+  // An unexpected 503 on a real session endpoint must still emit HTTP_5XX_ERROR + console error.
+  emit("response", {
+    status: () => 503,
+    url: () => "http://127.0.0.1:8080/v2/sessions/current/mesh",
+    request: () => ({ method: () => "GET", url: () => "http://127.0.0.1:8080/v2/sessions/current/mesh" }),
+  });
+  emit("console", {
+    type: () => "error",
+    text: () => "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+  });
+  const failFindings = collector.consumeNewFindings({
+    stageId: "stage_2",
+    viewport: "1920x1080",
+    theme: "light",
+  });
+  assert.equal(failFindings.some((f) => f.code === "HTTP_5XX_ERROR"), true);
+  assert.equal(failFindings.some((f) => f.code === "RUNTIME_JS_ERROR"), true);
+});
+
+test("sampleGlassContrastFromPng masks 1px antialiased text strokes on light glass while still catching >=3x3 glare blocks", () => {
+  // Light glass background (243, 244, 249) with dark text fgRgb (88, 92, 113) (~5.9:1 true contrast).
+  // Draw thin 1px antialiased vertical strokes whose pixels are 50% blended (165, 168, 181) —
+  // Euclidean distance > 18 from fgRgb, so naive fg-distance masking previously failed this.
+  const fg: [number, number, number] = [88, 92, 113];
+  const bg: [number, number, number] = [243, 244, 249];
+  const aaStroke: [number, number, number] = [140, 143, 158];
+  const aaPng = createSolidOrTwoTonePng({
+    width: 48,
+    height: 16,
+    fillPixel: (x, y) => {
+      if (y >= 3 && y <= 12 && x >= 4 && x <= 44 && x % 4 === 0) {
+        return [aaStroke[0], aaStroke[1], aaStroke[2], 255];
+      }
+      return [bg[0], bg[1], bg[2], 255];
+    },
+  });
+  const aaResult = sampleGlassContrastFromPng(aaPng, fg);
+  assert.equal(aaResult.status, "clean", `Expected AA stroke on light glass to pass, got crWorst=${aaResult.crWorst}`);
+  assert.ok(aaResult.crWorst >= 5.0);
+
+  // Contiguous 3x3 blended glare patch ([110,110,110] behind [80,80,80] text on [255,255,255]
+  // backdrop: dist > 18 from fgRgb, contrast ~1.55:1) must NOT be masked and MUST fail.
+  const glare3x3Fg: [number, number, number] = [80, 80, 80];
+  const glare3x3Png = createSolidOrTwoTonePng({
+    width: 12,
+    height: 6,
+    fillPixel: (x, y) => {
+      if (x >= 1 && x < 4 && y >= 1 && y < 4) {
+        return [110, 110, 110, 255];
+      }
+      return [255, 255, 255, 255];
+    },
+  });
+  const glare3x3Result = sampleGlassContrastFromPng(glare3x3Png, glare3x3Fg);
+  assert.equal(glare3x3Result.status, "failed", `Expected 3x3 blended glare band to fail, got crWorst=${glare3x3Result.crWorst}`);
+  assert.ok(glare3x3Result.crWorst < 2.0);
+});
+
+test("evaluateViewportHealthSnapshot allows SwiftShader p95 up to 300ms while enforcing 120ms hardware and 500ms freeze budgets", () => {
+  const baseSnapshot = {
+    hasNonEmptyScene: false,
+    webglContextLostCount: 0,
+    canvasRect: null,
+    charts: [],
+  };
+
+  const swElevated = evaluateViewportHealthSnapshot(
+    {
+      ...baseSnapshot,
+      webglHealth: { hasContext: true, isContextLost: false, renderer: "ANGLE (Google, SwiftShader)", drawingBuffer: [1280, 800] },
+      frameDeltasMs: [40, 240, 180],
+    },
+    { stageId: "stage_1", viewport: "1920x1080", theme: "light" },
+  );
+  assert.equal(swElevated.length, 1);
+  assert.equal(swElevated[0]?.code, "FRAME_TIME_P95_ELEVATED");
+  assert.equal(swElevated[0]?.severity, "warning");
+
+  const swExceeded = evaluateViewportHealthSnapshot(
+    {
+      ...baseSnapshot,
+      webglHealth: { hasContext: true, isContextLost: false, renderer: "ANGLE (Google, SwiftShader)", drawingBuffer: [1280, 800] },
+      frameDeltasMs: [40, 340, 180],
+    },
+    { stageId: "stage_1", viewport: "1920x1080", theme: "light" },
+  );
+  assert.equal(swExceeded[0]?.code, "FRAME_TIME_P95_EXCEEDED");
+  assert.equal(swExceeded[0]?.severity, "failed");
+
+  const swFreeze = evaluateViewportHealthSnapshot(
+    {
+      ...baseSnapshot,
+      webglHealth: { hasContext: true, isContextLost: false, renderer: "ANGLE (Google, SwiftShader)", drawingBuffer: [1280, 800] },
+      frameDeltasMs: [20, 620, 20],
+    },
+    { stageId: "stage_1", viewport: "1920x1080", theme: "light" },
+  );
+  assert.equal(swFreeze[0]?.code, "UI_MAIN_THREAD_FREEZE");
+  assert.equal(swFreeze[0]?.severity, "failed");
+
+  const hwExceeded = evaluateViewportHealthSnapshot(
+    {
+      ...baseSnapshot,
+      webglHealth: { hasContext: true, isContextLost: false, renderer: "NVIDIA RTX 3080", drawingBuffer: [1280, 800] },
+      frameDeltasMs: [16, 150, 20],
+    },
+    { stageId: "stage_1", viewport: "1920x1080", theme: "light" },
+  );
+  assert.equal(hwExceeded[0]?.code, "FRAME_TIME_P95_EXCEEDED");
+  assert.equal(hwExceeded[0]?.severity, "failed");
+});
+
+test("GuardianSuite full_matrix read-only guard allows benign /diagnostics/session-errors telemetry POSTs", async () => {
+  const artifactDir = mkdtempSync(path.join(tmpdir(), "fmv-guardian-diag-post-"));
+  try {
+    let requestListener: ((req: { method: () => string; url: () => string }) => void) | null = null;
+    const fakePage = {
+      url: () => "http://127.0.0.1:8080/workspace",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      setViewportSize: async () => {},
+      emulateMedia: async () => {},
+      screenshot: async () => createSolidOrTwoTonePng({ width: 16, height: 16, fillPixel: () => [30, 35, 50, 255] }),
+      on: (ev: string, fn: any) => {
+        if (ev === "request") requestListener = fn;
+      },
+      off: () => {},
+      evaluate: async (_fn: unknown, arg?: { guardianOp?: string }) => {
+        if (arg?.guardianOp === "collectDomAudit") {
+          requestListener?.({
+            method: () => "POST",
+            url: () => "http://127.0.0.1:8080/v2/sessions/current/diagnostics/session-errors",
+          });
+          return {
+            innerWidth: 1280,
+            innerHeight: 800,
+            scrollWidth: 1280,
+            isCoarsePointer: false,
+            theme: "dark",
+            reducedTransparency: false,
+            glassTextTargets: [],
+            corruptedTexts: [],
+            overflowCandidates: [],
+            siblingGroups: [],
+            landmarks: [],
+            controls: [],
+            hasNonEmptyScene: false,
+            webglContextLostCount: 0,
+            webglHealth: null,
+            canvasRect: null,
+            charts: [],
+            frameDeltasMs: [16],
+            stuckLoadingSelectors: [],
+          };
+        }
+        return { theme: "dark", reducedTransparency: false };
+      },
+    };
+
+    const report = await GuardianSuite.run(fakePage as any, {
+      stageId: "stage_1",
+      mode: "full_matrix",
+      policy: { viewports: ["1280x800"], themes: ["dark"], check_reduced_transparency: false },
+      artifactDir,
+      skipAxeScan: true,
+    });
+    assert.equal(report.status, "clean");
+  } finally {
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
+
 

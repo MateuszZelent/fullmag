@@ -37,7 +37,7 @@ study.exchange()
 study.disable_demag()
 study.solver(integrator="rk4", fix_dt=2.0e-14)
 study.tableautosave(
-    2.0e-14,
+    every_steps=1,
     quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ex"],
 )
 study.stages.add_relax(
