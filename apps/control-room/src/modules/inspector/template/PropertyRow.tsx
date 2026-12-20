@@ -1441,6 +1441,13 @@ export function PropertyRow<TDraft>({
                 aria-invalid={showErr ? "true" : "false"}
                 id={controlId}
                 invalid={showErr}
+                title={
+                  selectedOption
+                    ? selectedOption.subtitle
+                      ? `${selectedOption.label} — ${selectedOption.subtitle}`
+                      : selectedOption.label
+                    : undefined
+                }
               >
                 <SelectValue placeholder={`Select ${row.targetKindLabel}`} />
               </SelectTrigger>

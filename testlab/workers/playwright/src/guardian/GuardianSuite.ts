@@ -48,6 +48,8 @@ export const DEFAULT_GUARDIAN_MATRIX_VIEWPORTS: readonly string[] = [
 
 export const DEFAULT_GUARDIAN_MATRIX_THEMES: readonly GuardianTheme[] = ["dark", "light"];
 
+const PAGE_SOFTWARE_WEBGL_CACHE = new WeakMap<Page, boolean>();
+
 export interface GuardianSuiteRunOptions {
   readonly stageId: string;
   readonly mode: "quick" | "full_matrix";
@@ -414,28 +416,25 @@ async function collectDomAuditFromTarget(
         hlBox.style.display = "none";
       }
 
-      // Settle ResizeObserver + 1 warm-up frame after any resize/theme flip, then record
-      // 3 steady-state animation frame delta samples.
+      // Settle ResizeObserver + 3 warm-up frames after any resize/theme flip so synthetic
+      // Playwright setViewportSize / software WebGL reallocations finish before recording
+      // 5 steady-state animation frame delta samples.
       const frameDeltasMs: number[] = [];
       if (typeof win.requestAnimationFrame === "function") {
-        await new Promise<void>((resolve) => {
-          win.requestAnimationFrame!((t0) => {
-            const base0 = typeof t0 === "number" ? t0 : (win.performance?.now() ?? Date.now());
-            win.requestAnimationFrame!((t1) => {
-              const now1 = typeof t1 === "number" ? t1 : (win.performance?.now() ?? Date.now());
-              frameDeltasMs.push(Math.max(0, now1 - base0));
-              win.requestAnimationFrame!((t2) => {
-                const now2 = typeof t2 === "number" ? t2 : (win.performance?.now() ?? Date.now());
-                frameDeltasMs.push(Math.max(0, now2 - now1));
-                win.requestAnimationFrame!((t3) => {
-                  const now3 = typeof t3 === "number" ? t3 : (win.performance?.now() ?? Date.now());
-                  frameDeltasMs.push(Math.max(0, now3 - now2));
-                  resolve();
-                });
-              });
+        const nextFrame = () =>
+          new Promise<number>((resolve) => {
+            win.requestAnimationFrame!((ts) => {
+              resolve(typeof ts === "number" ? ts : (win.performance?.now() ?? Date.now()));
             });
           });
-        });
+        await nextFrame();
+        await nextFrame();
+        let prevTs = await nextFrame();
+        for (let i = 0; i < 5; i += 1) {
+          const curTs = await nextFrame();
+          frameDeltasMs.push(Math.max(0, curTs - prevTs));
+          prevTs = curTs;
+        }
       }
 
       const innerWidth = win.innerWidth ?? doc.documentElement.clientWidth ?? 1440;
@@ -577,6 +576,61 @@ async function collectDomAuditFromTarget(
         return acc.trim();
       };
 
+      // Compute the visible intersection of an element's rect against both the viewport and
+      // every ancestor scroll/clip container (`overflow: hidden | clip | auto | scroll`),
+      // preventing scrolled-off rows (e.g. Explorer items beneath the bottom fold) from
+      // overlapping and sampling pixels of sibling chrome such as the footer bar.
+      const getVisibleClippedBox = (
+        el: DomElementLike,
+        rect: DomRectLike,
+        style: Record<string, string>,
+      ): GuardianBoundingBox | null => {
+        let left = Math.max(0, rect.left);
+        let top = Math.max(0, rect.top);
+        let right = Math.min(innerWidth, rect.right);
+        let bottom = Math.min(innerHeight, rect.bottom);
+        if (style.position !== "fixed") {
+          let cur = el.parentElement;
+          while (cur && cur !== doc.body) {
+            const st = win.getComputedStyle!(cur);
+            const ox = st.overflowX || st.overflow || "visible";
+            const oy = st.overflowY || st.overflow || "visible";
+            const clipsX = ox === "hidden" || ox === "clip" || ox === "auto" || ox === "scroll";
+            const clipsY = oy === "hidden" || oy === "clip" || oy === "auto" || oy === "scroll";
+            if (clipsX || clipsY) {
+              const cRect = cur.getBoundingClientRect();
+              if (clipsX) {
+                left = Math.max(left, cRect.left);
+                right = Math.min(right, cRect.right);
+              }
+              if (clipsY) {
+                top = Math.max(top, cRect.top);
+                bottom = Math.min(bottom, cRect.bottom);
+              }
+              if (right <= left || bottom <= top) {
+                return null;
+              }
+            }
+            if (st.position === "fixed") {
+              break;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        const width = right - left;
+        const height = bottom - top;
+        if (width <= 0 || height <= 0) {
+          return null;
+        }
+        return { x: left, y: top, width, height };
+      };
+
+      const openModalDialogs = Array.from(
+        doc.querySelectorAll?.('[role="dialog"][aria-modal="true"], [data-slot="dialog-overlay"]') ??
+          [],
+      ).filter((dlg) => isVisible(dlg).visible);
+      const hasOpenModalDialog = openModalDialogs.length > 0;
+
       const glassTextTargets: GlassTextAuditTarget[] = [];
       const corruptedTexts: CorruptedTextCandidate[] = [];
       const overflowCandidates: OverflowElementCandidate[] = [];
@@ -596,6 +650,13 @@ async function collectDomAuditFromTarget(
           y: rect.top,
           width: rect.width,
           height: rect.height,
+        };
+        let cachedVisibleBox: GuardianBoundingBox | null | undefined;
+        const resolveVisibleBox = (): GuardianBoundingBox | null => {
+          if (cachedVisibleBox === undefined) {
+            cachedVisibleBox = getVisibleClippedBox(el, rect, style);
+          }
+          return cachedVisibleBox;
         };
 
         const directText = hasDirectTextNode(el);
@@ -618,41 +679,61 @@ async function collectDomAuditFromTarget(
           glassTextTargets.length < 256 &&
           rect.width >= 8 &&
           rect.height >= 11 &&
-          rect.right > 0 &&
-          rect.bottom > 0 &&
-          rect.left < innerWidth &&
-          rect.top < innerHeight &&
+          !(
+            hasOpenModalDialog &&
+            Boolean(el.closest?.('[aria-hidden="true"], [data-aria-hidden="true"], [inert]'))
+          ) &&
           isGlassSurface(el)
         ) {
-          const fgParsed = parseRgb(style.color);
-          if (fgParsed) {
-            const fontSizePx = Number.parseFloat(style.fontSize || "13") || 13;
-            const fontWeight = Number.parseInt(style.fontWeight || "400", 10) || 400;
-            const isLargeText = fontSizePx >= 18.66 || (fontSizePx >= 14 && fontWeight >= 700);
-            glassTextTargets.push({
-              selector: describeSelector(el),
-              fgRgb: [fgParsed[0], fgParsed[1], fgParsed[2]],
-              isLargeText,
-              isSolidBackground: reducedTransparency,
-              rect: box,
-            });
+          const visibleBox = resolveVisibleBox();
+          if (visibleBox !== null && visibleBox.width >= 8 && visibleBox.height >= 11) {
+            const fgParsed = parseRgb(style.color);
+            if (fgParsed) {
+              const fontSizePx = Number.parseFloat(style.fontSize || "13") || 13;
+              const fontWeight = Number.parseInt(style.fontWeight || "400", 10) || 400;
+              const isLargeText = fontSizePx >= 18.66 || (fontSizePx >= 14 && fontWeight >= 700);
+              glassTextTargets.push({
+                selector: describeSelector(el),
+                fgRgb: [fgParsed[0], fgParsed[1], fgParsed[2]],
+                isLargeText,
+                isSolidBackground: reducedTransparency,
+                rect: visibleBox,
+              });
+            }
           }
         }
 
         const overflowX = style.overflowX || style.overflow || "visible";
         const clientW = el.clientWidth ?? Math.round(rect.width);
         const scrollW = el.scrollWidth ?? clientW;
+        const isNonTextContainer =
+          tagLower === "canvas" ||
+          tagLower === "svg" ||
+          el.getAttribute?.("role") === "tablist" ||
+          el.getAttribute?.("data-slot") === "tabs-list" ||
+          el.getAttribute?.("data-testid") === "viewport-3d" ||
+          (typeof el.className === "string" && /\bfm-viewport-tabs__bar\b/.test(el.className)) ||
+          (directText.length === 0 &&
+            (el.children?.length ?? 0) >= 2 &&
+            style.textOverflow !== "ellipsis" &&
+            style.whiteSpace !== "nowrap" &&
+            (style.display === "block" || style.display === "flex" || style.display === "grid"));
         if (
+          !isNonTextContainer &&
           (overflowX === "hidden" || overflowX === "clip") &&
           clientW > 2 &&
           scrollW > clientW + 1 &&
-          (directText.length > 0 || (el.textContent?.trim().length ?? 0) > 0)
+          (directText.length > 0 || (el.textContent?.trim().length ?? 0) > 0) &&
+          resolveVisibleBox() !== null
         ) {
           const overflowOwner =
             el.getAttribute?.("data-slot") === "overflow-text"
               ? el
               : (el.closest?.('[data-slot="overflow-text"]') ?? null);
           const hasExplicitEllipsis = style.textOverflow === "ellipsis";
+          const parentButton = hasExplicitEllipsis ? (el.closest?.("button") ?? null) : null;
+          const parentButtonTitle =
+            parentButton?.getAttribute?.("title") || parentButton?.getAttribute?.("aria-label") || null;
           const isCompactMetadataTruncation =
             hasExplicitEllipsis &&
             Boolean(
@@ -660,13 +741,15 @@ async function collectDomAuditFromTarget(
                 '[role="treeitem"], .fm-inspector__breadcrumbs, .fm-inspector-section__header, [data-slot="inspector-section-summary"], .fm-shortcut-list, .fm-inspector__commit-bar, .fm-ribbon-action',
               ) ||
                 el.getAttribute?.("title") ||
-                el.getAttribute?.("aria-label"),
+                el.getAttribute?.("aria-label") ||
+                parentButtonTitle,
             );
           const isOverflowTextSlot = overflowOwner !== null || isCompactMetadataTruncation;
           const hasFullAccessibleTitle = Boolean(
             isCompactMetadataTruncation ||
               el.getAttribute?.("title") ||
               el.getAttribute?.("aria-label") ||
+              parentButtonTitle ||
               overflowOwner?.getAttribute?.("title") ||
               overflowOwner?.getAttribute?.("aria-label") ||
               overflowOwner?.getAttribute?.("data-truncated") === "true" ||
@@ -706,6 +789,17 @@ async function collectDomAuditFromTarget(
         }
       }
 
+      const hasDisplayNoneOrHiddenAncestor = (el: DomElementLike | null | undefined): boolean => {
+        let cur = el;
+        while (cur && cur !== doc.body) {
+          if (cur.hasAttribute?.("hidden")) return true;
+          const aStyle = win.getComputedStyle!(cur);
+          if (aStyle.display === "none" || aStyle.visibility === "hidden") return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
       const landmarkEls = Array.from(
         doc.querySelectorAll?.(
           'main, #fm-inspector, .fm-inspector, [data-testid="viewport-3d"], .tl-study-stage',
@@ -716,10 +810,19 @@ async function collectDomAuditFromTarget(
         const style = win.getComputedStyle!(lm);
         if (style.display === "none" || style.visibility === "hidden") continue;
         const rect = lm.getBoundingClientRect();
+        // Recognize intentional dock collapse (e.g. narrow-viewport PanelFrame[hidden] or explicit
+        // collapsed state) without hiding genuine flex-collapse ZERO_SIZED_PANEL bugs.
         const collapsed =
+          lm.hasAttribute?.("hidden") ||
           lm.getAttribute?.("aria-expanded") === "false" ||
           lm.getAttribute?.("data-collapsed") === "true" ||
-          lm.getAttribute?.("data-state") === "collapsed";
+          lm.getAttribute?.("data-state") === "collapsed" ||
+          Boolean(
+            lm.closest?.(
+              '[hidden], [aria-expanded="false"], [data-collapsed="true"], [data-state="collapsed"]',
+            ),
+          ) ||
+          hasDisplayNoneOrHiddenAncestor(lm.parentElement);
         landmarks.push({
           selector: describeSelector(lm),
           rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
@@ -796,9 +899,11 @@ async function collectDomAuditFromTarget(
           (!outX || isAxisScrollable(ctrl, rect, "x")) &&
           (!outY || isAxisScrollable(ctrl, rect, "y"));
         const inNonScrollableClip = hasNonScrollableClipAncestor(ctrl, rect);
+        const inDialogOrMenu = Boolean(ctrl.closest?.('[role="dialog"], [role="menu"]'));
         const inModalOrFooter = Boolean(
-          ctrl.closest?.('[role="dialog"], [role="menu"], .fm-inspector-footer, footer'),
+          inDialogOrMenu || ctrl.closest?.(".fm-inspector-footer, footer"),
         );
+        const shouldCheckOcclusion = hasOpenModalDialog ? inDialogOrMenu : inModalOrFooter;
         const isPrimary =
           inModalOrFooter ||
           (!scrollableOnOverflowAxis &&
@@ -826,7 +931,7 @@ async function collectDomAuditFromTarget(
 
         let occludedBySelector: string | null = null;
         if (
-          inModalOrFooter &&
+          shouldCheckOcclusion &&
           typeof doc.elementsFromPoint === "function" &&
           rect.left >= 0 &&
           rect.top >= 0 &&
@@ -1391,6 +1496,7 @@ export class GuardianSuite {
     const annotatedScreenshots: string[] = [];
     const writtenHeatmapPaths = new Set<string>();
     let sawHealthyWebGlContext = false;
+    let seenSoftwareWebGl = PAGE_SOFTWARE_WEBGL_CACHE.get(page) === true;
     let sweepCompletedWithoutThrow = false;
     let preRestoreLostCount = 0;
     let preRestoreIsContextLost = false;
@@ -1435,6 +1541,14 @@ export class GuardianSuite {
           domAudit.webglHealth.isContextLost === false
         ) {
           sawHealthyWebGlContext = true;
+        }
+        const rendererName = domAudit.webglHealth?.renderer ?? "";
+        if (/swiftshader|llvmpipe|software/i.test(rendererName)) {
+          seenSoftwareWebGl = true;
+          PAGE_SOFTWARE_WEBGL_CACHE.set(page, true);
+        } else if (rendererName.trim().length > 0) {
+          seenSoftwareWebGl = false;
+          PAGE_SOFTWARE_WEBGL_CACHE.set(page, false);
         }
 
         if (mutationViolationError) {
@@ -1600,6 +1714,7 @@ export class GuardianSuite {
             theme: cell.theme,
             reducedTransparency: cell.reducedTransparency,
             iframeOffsetRect,
+            isSoftwareWebGl: seenSoftwareWebGl || undefined,
           },
         );
 
