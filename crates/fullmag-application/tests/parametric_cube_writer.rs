@@ -3,10 +3,11 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use fullmag_application::parametric_cube_writer::{
-    CaseFailureRecord, CaseSlotStatus, CompletedCasePayload, CubeCompleteness, CubeWriteError,
-    EquilibriumScalarsPayload, ModalPointScalarsPayload, ModeField3DPayload, NominalMeshIdentity,
-    ParametricAxisInitSpec, ParametricCubeInitSpec, ParametricCubeWriter,
-    FULLMAG_STUDY_MANIFEST_SCHEMA_V1, PARAMETRIC_CUBE_SCHEMA_V1,
+    equilibrium_m_chunk_rel_path, mode_field_chunk_rel_path, CaseFailureRecord, CaseSlotStatus,
+    CompletedCasePayload, CubeCompleteness, CubeWriteError, EquilibriumScalarsPayload,
+    ModalPointScalarsPayload, ModeField3DPayload, NominalMeshIdentity, ParametricAxisInitSpec,
+    ParametricCubeInitSpec, ParametricCubeWriter, FULLMAG_STUDY_MANIFEST_SCHEMA_V1,
+    PARAMETRIC_CUBE_SCHEMA_V1,
 };
 use fullmag_ir::{
     ModalFieldRetentionKind, ModalFieldRetentionPolicy, PlaquetteHolonomyWarningIR,
@@ -200,6 +201,14 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
         .is_file());
     assert!(zarr_root.join("parametric_cube/zarr.json").is_file());
 
+    // Sparse Zarr v3 initialization: zero eager empty per-case chunk files created on init
+    assert!(!zarr_root
+        .join("parametric_cube/spectrum/freq_hz/c")
+        .exists());
+    assert!(!zarr_root
+        .join("parametric_cube/equilibrium_scalars/e_total_j/c")
+        .exists());
+
     // Out-of-order shard arrival: case 2 arrives BEFORE case 0
     let rev1 = writer
         .commit_case_result(
@@ -213,12 +222,45 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
     assert_eq!(rev1.pending_cases, 3);
     assert_eq!(rev1.retained_mode_field_chunks, 2);
 
-    // TopModes(2) wrote 2.0.0 and 2.0.1, NOT 2.0.2..2.0.5
-    assert!(zarr_root.join("fields/eigenmodes_dm/2.0.0").is_file());
-    assert!(zarr_root.join("fields/eigenmodes_dm/2.0.1").is_file());
-    assert!(!zarr_root.join("fields/eigenmodes_dm/2.0.2").exists());
-    assert!(!zarr_root.join("fields/eigenmodes_dm/2.0.5").exists());
-    assert!(zarr_root.join("fields/equilibrium_m/2.0.0").is_file());
+    // TopModes(2) wrote Zarr v3 5D keys 2.0.0.0.0 and 2.0.1.0.0, NOT 2.0.2.0.0..2.0.5.0.0
+    assert_eq!(
+        mode_field_chunk_rel_path(2, 0, 0),
+        "fields/eigenmodes_dm/2.0.0.0.0"
+    );
+    assert!(zarr_root.join(mode_field_chunk_rel_path(2, 0, 0)).is_file());
+    assert!(zarr_root.join(mode_field_chunk_rel_path(2, 0, 1)).is_file());
+    assert!(!zarr_root.join(mode_field_chunk_rel_path(2, 0, 2)).exists());
+    assert!(!zarr_root.join(mode_field_chunk_rel_path(2, 0, 5)).exists());
+    assert!(zarr_root.join(equilibrium_m_chunk_rel_path(2)).is_file());
+
+    // Verify Zarr v3 rank parity: shape.len() == key.split('.').count() for both 5D and 3D field arrays
+    let eig_meta: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(zarr_root.join("fields/eigenmodes_dm/zarr.json"))
+            .expect("read eigenmodes_dm zarr.json"),
+    )
+    .expect("parse eigenmodes_dm zarr.json");
+    let eig_rank = eig_meta["shape"].as_array().expect("5D shape").len();
+    let eig_key = mode_field_chunk_rel_path(2, 0, 0)
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(eig_rank, 5);
+    assert_eq!(eig_key.split('.').count(), eig_rank);
+
+    let eq_meta: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(zarr_root.join("fields/equilibrium_m/zarr.json"))
+            .expect("read equilibrium_m zarr.json"),
+    )
+    .expect("parse equilibrium_m zarr.json");
+    let eq_rank = eq_meta["shape"].as_array().expect("3D shape").len();
+    let eq_key = equilibrium_m_chunk_rel_path(2)
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(eq_rank, 3);
+    assert_eq!(eq_key.split('.').count(), eq_rank);
 
     // Commit case 0, mark case 1 failed (OOM), commit case 3
     writer
@@ -277,15 +319,15 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
 
     // Capture mtimes & bytes of committed case 0, 2, 3 chunk files BEFORE retrying case 1
     let untouched_paths = vec![
-        zarr_root.join("fields/eigenmodes_dm/0.0.0"),
-        zarr_root.join("fields/eigenmodes_dm/0.0.1"),
-        zarr_root.join("fields/eigenmodes_dm/2.0.0"),
-        zarr_root.join("fields/eigenmodes_dm/2.0.1"),
-        zarr_root.join("fields/eigenmodes_dm/3.0.0"),
-        zarr_root.join("fields/eigenmodes_dm/3.0.1"),
-        zarr_root.join("fields/equilibrium_m/0.0.0"),
-        zarr_root.join("fields/equilibrium_m/2.0.0"),
-        zarr_root.join("fields/equilibrium_m/3.0.0"),
+        zarr_root.join(mode_field_chunk_rel_path(0, 0, 0)),
+        zarr_root.join(mode_field_chunk_rel_path(0, 0, 1)),
+        zarr_root.join(mode_field_chunk_rel_path(2, 0, 0)),
+        zarr_root.join(mode_field_chunk_rel_path(2, 0, 1)),
+        zarr_root.join(mode_field_chunk_rel_path(3, 0, 0)),
+        zarr_root.join(mode_field_chunk_rel_path(3, 0, 1)),
+        zarr_root.join(equilibrium_m_chunk_rel_path(0)),
+        zarr_root.join(equilibrium_m_chunk_rel_path(2)),
+        zarr_root.join(equilibrium_m_chunk_rel_path(3)),
         zarr_root.join("parametric_cube/spectrum/freq_hz/c/0/0/0"),
         zarr_root.join("parametric_cube/spectrum/freq_hz/c/2/0/0"),
         zarr_root.join("parametric_cube/spectrum/freq_hz/c/3/0/0"),
@@ -296,7 +338,6 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
         .map(|p| fs::read(p).expect("read before"))
         .collect();
 
-    // Sleep briefly so any rewrite would produce a distinguishable mtime
     thread::sleep(Duration::from_millis(25));
 
     // Re-open existing store from disk (simulating orchestrator restart before selective retry)
@@ -337,9 +378,9 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
     }
 
     // Confirm case 1 failure was cleared and its chunks & scalars exist
-    assert!(zarr_root.join("fields/eigenmodes_dm/1.0.0").is_file());
-    assert!(zarr_root.join("fields/eigenmodes_dm/1.0.1").is_file());
-    assert!(!zarr_root.join("fields/eigenmodes_dm/1.0.2").exists());
+    assert!(zarr_root.join(mode_field_chunk_rel_path(1, 0, 0)).is_file());
+    assert!(zarr_root.join(mode_field_chunk_rel_path(1, 0, 1)).is_file());
+    assert!(!zarr_root.join(mode_field_chunk_rel_path(1, 0, 2)).exists());
     assert!(!zarr_root.join(".staging").exists());
 
     // Re-open again and verify 100% state reconstruction + chunk reader parity
@@ -355,7 +396,7 @@ fn out_of_order_shard_arrival_and_single_case_retry_converge_to_complete_cube() 
 
     let chunk_2_0_1 = ParametricCubeWriter::read_mode_field_chunk(&zarr_root, 2, 0, 1)
         .expect("read retained chunk")
-        .expect("chunk 2.0.1 must exist");
+        .expect("chunk 2.0.1.0.0 must exist");
     assert_eq!(chunk_2_0_1.len(), node_count * 6);
     assert!((chunk_2_0_1[0] - 201.1).abs() < 1e-5);
 
@@ -410,14 +451,13 @@ fn stride_and_spectrum_only_retention_policies_gate_3d_fields_while_preserving_f
         let should_retain = case_idx == 0 || case_idx == 3 || case_idx == 5;
         assert!(
             stride_root
-                .join(format!("fields/equilibrium_m/{case_idx}.0.0"))
+                .join(equilibrium_m_chunk_rel_path(case_idx))
                 .is_file(),
             "equilibrium_m must be stored for case {case_idx}"
         );
         for k_idx in 0..2 {
             for m_idx in 0..mode_count {
-                let path = stride_root
-                    .join(format!("fields/eigenmodes_dm/{case_idx}.{k_idx}.{m_idx}"));
+                let path = stride_root.join(mode_field_chunk_rel_path(case_idx, k_idx, m_idx));
                 assert_eq!(
                     path.is_file(),
                     should_retain,
@@ -437,7 +477,6 @@ fn stride_and_spectrum_only_retention_policies_gate_3d_fields_while_preserving_f
             }
         }
     }
-    // 3 retained cases * 2 k * 4 modes = 24 chunks
     assert_eq!(stride_snap.manifest.retained_mode_field_chunks, 24);
 
     // Part B: SpectrumOnly with store_equilibrium_m = false writes ZERO 3D field chunks
@@ -471,11 +510,11 @@ fn stride_and_spectrum_only_retention_policies_gate_3d_fields_while_preserving_f
     assert!(!spec_only_root.join(".staging").exists());
     for case_idx in 0..3 {
         assert!(!spec_only_root
-            .join(format!("fields/equilibrium_m/{case_idx}.0.0"))
+            .join(equilibrium_m_chunk_rel_path(case_idx))
             .exists());
         for m_idx in 0..mode_count {
             assert!(!spec_only_root
-                .join(format!("fields/eigenmodes_dm/{case_idx}.0.{m_idx}"))
+                .join(mode_field_chunk_rel_path(case_idx, 0, m_idx))
                 .exists());
         }
     }
@@ -493,7 +532,6 @@ fn stride_and_spectrum_only_retention_policies_gate_3d_fields_while_preserving_f
 fn descending_hysteresis_axis_preserves_declared_order_without_sorting() {
     let dir = tempdir().expect("tempdir");
     let zarr_root = dir.path().join("hysteresis_loop.zarr");
-    // Descending then ascending hysteresis loop: +300 mT -> +100 mT -> -100 mT -> -300 mT -> +100 mT -> +300 mT (in A/m)
     let mu0 = 4.0 * std::f64::consts::PI * 1.0e-7;
     let declared_values = vec![
         0.300 / mu0,
@@ -518,7 +556,6 @@ fn descending_hysteresis_axis_preserves_declared_order_without_sorting() {
     assert_eq!(snap.axes[0].spec.ordering, "declared");
     assert_eq!(snap.axes[0].values_si, declared_values);
 
-    // Also verify Zarr array metadata records ordering="declared"
     let axis_meta_raw =
         fs::read_to_string(zarr_root.join("parametric_cube/axes/axis_00_B_ext_x/zarr.json"))
             .expect("read axis zarr.json");
@@ -560,8 +597,8 @@ fn gpu_to_cpu_provenance_violation_is_rejected_fail_closed() {
     );
     assert_eq!(writer.revision(), 0);
     assert_eq!(writer.manifest().status, CubeCompleteness::InProgress);
-    assert!(!zarr_root.join("fields/eigenmodes_dm/0.0.0").exists());
-    assert!(!zarr_root.join("fields/equilibrium_m/0.0.0").exists());
+    assert!(!zarr_root.join(mode_field_chunk_rel_path(0, 0, 0)).exists());
+    assert!(!zarr_root.join(equilibrium_m_chunk_rel_path(0)).exists());
 
     // 2. Requested GPU, resolved GPU but fallback_used=true -> fail-closed ExecutionLaneViolation
     let bad_fallback_flag = make_completed_case(
@@ -581,12 +618,170 @@ fn gpu_to_cpu_provenance_violation_is_rejected_fail_closed() {
     ));
     assert_eq!(writer.revision(), 0);
 
-    // Verify disk snapshot remained completely untouched (NaN scalars, 0 completed)
     let snap = ParametricCubeWriter::load_snapshot(&zarr_root).expect("load untouched snap");
     assert_eq!(snap.manifest.revision, 0);
     assert_eq!(snap.manifest.completed_cases, 0);
     assert!(snap.e_total_j[0].is_nan());
     assert!(snap.freq_hz[0].is_nan());
+}
+
+#[test]
+fn pools_nested_provenance_and_fallback_occurred_and_cpu_missing_device_fail_closed() {
+    let dir = tempdir().expect("tempdir");
+    let zarr_root = dir.path().join("pools_prov.zarr");
+    let spec = make_init_spec(
+        vec![10_000.0, 20_000.0],
+        vec![[0.0, 0.0, 0.0]],
+        vec![0.0],
+        2,
+        ModalFieldRetentionPolicy::default(),
+        2,
+    );
+    let mut writer =
+        ParametricCubeWriter::initialize_study_zarr(&zarr_root, &spec).expect("init pools prov");
+
+    // 1. Nested pools.rs payload with resolved_fallback.occurred == true -> rejected
+    let bad_effective_fb = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "gpu" }),
+        json!({
+            "requested_device": "gpu",
+            "effective_execution": {
+                "backend": "fem",
+                "effective_device": "gpu",
+                "resolved_fallback": { "occurred": true, "reason": "cuda_init_failed" }
+            },
+            "command_resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "gpu_uuid": "GPU-1111"
+            }
+        }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, bad_effective_fb),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+
+    // 2. Nested pools.rs payload where command_resolved_execution has fallback.occurred == true -> rejected
+    let bad_cmd_fb = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "gpu" }),
+        json!({
+            "requested_device": "gpu",
+            "effective_execution": { "backend": "fem", "device": "gpu" },
+            "command_resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "fallback": { "occurred": true }
+            }
+        }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, bad_cmd_fb),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+
+    // 3. Nested pools.rs payload where effective_execution=gpu but command_resolved_execution=cpu -> rejected
+    let mismatch_dev = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "gpu" }),
+        json!({
+            "requested_device": "gpu",
+            "effective_execution": { "backend": "fem", "device": "gpu" },
+            "command_resolved_execution": { "backend": "fem", "device": "cpu" }
+        }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, mismatch_dev),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+
+    // 4. Nested pools.rs payload with backend mismatch between effective_execution and command_resolved_execution -> rejected
+    let mismatch_backend = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "auto", "device": "auto" }),
+        json!({
+            "effective_execution": { "backend": "fem", "device": "gpu" },
+            "command_resolved_execution": { "backend": "fdm", "device": "gpu" }
+        }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, mismatch_backend),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+
+    // 5. Empty gpu_uuid in command_resolved_execution -> rejected
+    let empty_uuid = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "gpu" }),
+        json!({
+            "requested_device": "gpu",
+            "effective_execution": { "backend": "fem", "device": "gpu" },
+            "command_resolved_execution": { "backend": "fem", "device": "gpu", "gpu_uuid": "   " }
+        }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, empty_uuid),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+
+    // 6. Explicit CPU request with missing resolved device -> rejected fail-closed
+    let cpu_missing_dev = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "cpu" }),
+        json!({ "backend": "fem" }),
+    );
+    assert!(matches!(
+        writer.commit_case_result(0, cpu_missing_dev),
+        Err(CubeWriteError::ExecutionLaneViolation { case_index: 0, .. })
+    ));
+    assert_eq!(writer.revision(), 0);
+
+    // 7. Valid nested pools.rs GPU payload succeeds
+    let valid_nested = make_completed_case(
+        0,
+        1,
+        2,
+        2,
+        json!({ "backend": "fem", "device": "gpu" }),
+        json!({
+            "requested_device": "gpu",
+            "effective_execution": {
+                "backend": "fem",
+                "effective_device": "gpu",
+                "resolved_fallback": { "occurred": false }
+            },
+            "command_resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "fallback_used": false,
+                "gpu_uuid": "GPU-abcdef01-2345-6789-abcd-ef0123456789"
+            }
+        }),
+    );
+    let rev = writer
+        .commit_case_result(0, valid_nested)
+        .expect("valid nested pools.rs provenance must succeed");
+    assert_eq!(rev.revision, 1);
 }
 
 #[test]
@@ -615,11 +810,9 @@ fn tracking_overlay_commits_branch_ids_switching_boundaries_and_holonomy_atomica
             .expect("commit 2d case");
     }
 
-    // branch_ids: [3, 2, 2] = 12 elements
     let branch_ids = vec![0, 1, 0, 1, 0, 1, 1, 0, 2, 3, 2, 3];
-    // overlap_prev_axis0: [3-1, 2, 2] = 8 elements
-    let overlap_prev_axis0 = vec![0.98, 0.96, 0.95, 0.94, 0.0, 0.0, 0.0, 0.0];
-    // overlap_prev_k: [3, 2-1, 2] = 6 elements
+    // overlap_prev_axis0: [3-1, 2, 2] = 8 elements (NaN allowed for severed switching edge)
+    let overlap_prev_axis0 = vec![0.98, 0.96, 0.95, 0.94, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
     let overlap_prev_k = vec![0.99, 0.97, 0.92, 0.91, 0.96, 0.95];
     let switching_boundaries = vec![SwitchingBoundaryMarkerIR {
         axis_index: 0,
@@ -634,6 +827,58 @@ fn tracking_overlay_commits_branch_ids_switching_boundaries_and_holonomy_atomica
         detail: "modes (0, 1) transposed around plaquette (0, 0)".to_string(),
     }];
 
+    // Reject branch_id < -1, infinite overlaps, and out-of-bounds plaquette indices
+    assert!(matches!(
+        writer.commit_tracking_overlay(
+            &[-2, 1, 0, 1, 0, 1, 1, 0, 2, 3, 2, 3],
+            &overlap_prev_axis0,
+            &overlap_prev_k,
+            &[],
+            &[]
+        ),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        writer.commit_tracking_overlay(
+            &branch_ids,
+            &[f64::INFINITY, 0.96, 0.95, 0.94, 0.0, 0.0, 0.0, 0.0],
+            &overlap_prev_k,
+            &[],
+            &[]
+        ),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        writer.commit_tracking_overlay(
+            &branch_ids,
+            &overlap_prev_axis0,
+            &overlap_prev_k,
+            &[],
+            &[PlaquetteHolonomyWarningIR {
+                axis0_index: 2, // axis0_index + 1 == 3 >= axis0_len(3) -> invalid plaquette
+                k_index: 0,
+                kind: "bad".to_string(),
+                detail: "out of bounds".to_string(),
+            }]
+        ),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        writer.commit_tracking_overlay(
+            &branch_ids,
+            &overlap_prev_axis0,
+            &overlap_prev_k,
+            &[],
+            &[PlaquetteHolonomyWarningIR {
+                axis0_index: 0,
+                k_index: 1, // k_index + 1 == 2 >= k_count(2) -> invalid plaquette
+                kind: "bad".to_string(),
+                detail: "out of bounds".to_string(),
+            }]
+        ),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+
     let rev = writer
         .commit_tracking_overlay(
             &branch_ids,
@@ -646,12 +891,6 @@ fn tracking_overlay_commits_branch_ids_switching_boundaries_and_holonomy_atomica
     assert_eq!(rev.revision, 4);
     assert_eq!(rev.status, CubeCompleteness::Complete);
     assert!(!zarr_root.join(".staging").exists());
-    assert!(zarr_root
-        .join("parametric_cube/tracking/switching_boundaries.v1.json")
-        .is_file());
-    assert!(zarr_root
-        .join("parametric_cube/tracking/plaquette_holonomy.v1.json")
-        .is_file());
 
     // Wrong length must fail closed without bumping revision
     let bad_err = writer
@@ -660,23 +899,30 @@ fn tracking_overlay_commits_branch_ids_switching_boundaries_and_holonomy_atomica
     assert!(matches!(bad_err, CubeWriteError::InvalidPayload(_)));
     assert_eq!(writer.revision(), 4);
 
-    // Load snapshot and verify exact round-trip of all tracking arrays & JSON diagnostics
     let snap = ParametricCubeWriter::load_snapshot(&zarr_root).expect("load tracked snap");
     assert!(snap.manifest.has_tracking);
     assert_eq!(snap.manifest.switching_boundary_count, 1);
     assert_eq!(snap.manifest.plaquette_holonomy_warning_count, 1);
     assert_eq!(snap.branch_id, branch_ids);
-    assert_eq!(snap.overlap_prev_axis0, overlap_prev_axis0);
+    assert_eq!(snap.overlap_prev_axis0[0], 0.98);
+    assert!(snap.overlap_prev_axis0[4].is_nan());
     assert_eq!(snap.overlap_prev_k, overlap_prev_k);
     assert_eq!(snap.switching_boundaries, switching_boundaries);
     assert_eq!(snap.plaquette_holonomy, holonomy_warnings);
+
+    // Verify flat_edge_axis0_index & flat_edge_k_index indexing helpers
+    let e0_k1_m1 = snap.flat_edge_axis0_index(0, 0, 1, 1).unwrap();
+    assert!((snap.overlap_prev_axis0[e0_k1_m1] - 0.94).abs() < 1e-12);
+    assert!(snap.flat_edge_axis0_index(2, 0, 0, 0).is_none());
+    let c2_k0_m1 = snap.flat_edge_k_index(2, 0, 1).unwrap();
+    assert!((snap.overlap_prev_k[c2_k0_m1] - 0.95).abs() < 1e-12);
+    assert!(snap.flat_edge_k_index(0, 1, 0).is_none());
 }
 
 #[test]
 fn all_failed_cases_transition_to_failed_and_auto_device_is_preserved_in_provenance() {
     let dir = tempdir().expect("tempdir");
 
-    // 1. All cases failed -> CubeCompleteness::Failed
     let failed_root = dir.path().join("all_failed.zarr");
     let spec = make_init_spec(
         vec![1.0, 2.0],
@@ -699,12 +945,10 @@ fn all_failed_cases_transition_to_failed_and_auto_device_is_preserved_in_provena
     assert_eq!(r2.failed_cases, 2);
     assert_eq!(r2.completed_cases, 0);
 
-    // Re-initializing over existing store must fail closed
     let reinit_err = ParametricCubeWriter::initialize_study_zarr(&failed_root, &spec)
         .expect_err("must not silently overwrite existing zarr store");
     assert!(matches!(reinit_err, CubeWriteError::InvalidSpecification(_)));
 
-    // 2. requested_execution.device = "auto" preserved verbatim when resolved to "cpu"
     let auto_root = dir.path().join("auto_prov.zarr");
     let mut auto_writer =
         ParametricCubeWriter::initialize_study_zarr(&auto_root, &spec).expect("init auto");
@@ -733,15 +977,452 @@ fn all_failed_cases_transition_to_failed_and_auto_device_is_preserved_in_provena
 }
 
 #[test]
+fn axis_name_path_traversal_rejected_and_128_char_axis_name_roundtrips() {
+    let dir = tempdir().expect("tempdir");
+
+    for bad_name in ["../x", "a/b", "a\\b", "", "bad name", &"a".repeat(129)] {
+        let mut spec = make_init_spec(
+            vec![1.0, 2.0],
+            vec![[0.0, 0.0, 0.0]],
+            vec![0.0],
+            1,
+            ModalFieldRetentionPolicy::default(),
+            2,
+        );
+        spec.axes[0].name = bad_name.to_string();
+        let root = dir.path().join("bad_axis.zarr");
+        assert!(
+            matches!(
+                ParametricCubeWriter::initialize_study_zarr(&root, &spec),
+                Err(CubeWriteError::InvalidSpecification(_))
+            ),
+            "axis name '{bad_name}' must be rejected"
+        );
+    }
+
+    // 128-char axis name must initialize, commit, reopen via open_existing, and load_snapshot cleanly
+    let long_name = "B".repeat(128);
+    let mut long_spec = make_init_spec(
+        vec![10.0, 20.0],
+        vec![[0.0, 0.0, 0.0]],
+        vec![0.0],
+        1,
+        ModalFieldRetentionPolicy::default(),
+        2,
+    );
+    long_spec.axes[0].name = long_name.clone();
+    let long_root = dir.path().join("long_axis_128.zarr");
+    let mut writer =
+        ParametricCubeWriter::initialize_study_zarr(&long_root, &long_spec).expect("init 128");
+    writer
+        .commit_case_result(0, make_completed_case(0, 1, 1, 2, gpu_req(), gpu_res()))
+        .expect("commit 0");
+
+    let reopened = ParametricCubeWriter::open_existing(&long_root).expect("reopen 128-char axis");
+    assert_eq!(reopened.manifest().axes[0].name, long_name);
+    assert_eq!(
+        reopened.manifest().axes[0].array_name,
+        format!("axis_00_{long_name}")
+    );
+    let snap = ParametricCubeWriter::load_snapshot(&long_root).expect("load 128-char axis");
+    assert_eq!(snap.axes[0].values_si, vec![10.0, 20.0]);
+}
+
+#[test]
+fn modal_scalars_reject_nan_inf_and_dangling_mode_fields_3d() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path().join("modal_validation.zarr");
+    let spec = make_init_spec(
+        vec![10.0, 20.0],
+        vec![[0.0, 0.0, 0.0]],
+        vec![0.0],
+        4,
+        ModalFieldRetentionPolicy::default(),
+        2,
+    );
+    let mut writer = ParametricCubeWriter::initialize_study_zarr(&root, &spec).expect("init");
+
+    // 1. NaN in modal_scalars -> rejected
+    let mut nan_case = make_completed_case(0, 1, 4, 2, gpu_req(), gpu_res());
+    nan_case.modal_scalars[0][1].v_group_m_per_s = f64::NAN;
+    assert!(matches!(
+        writer.commit_case_result(0, nan_case),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+
+    // 2. +Inf in modal_scalars -> rejected
+    let mut inf_case = make_completed_case(0, 1, 4, 2, gpu_req(), gpu_res());
+    inf_case.modal_scalars[0][0].freq_hz = f64::INFINITY;
+    assert!(matches!(
+        writer.commit_case_result(0, inf_case),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+
+    // 3. mode_fields_3d referencing mode_index >= modal_scalars[k].len() -> rejected
+    let mut dangling_field_case = make_completed_case(0, 1, 4, 2, gpu_req(), gpu_res());
+    dangling_field_case.modal_scalars[0].truncate(2); // only modes 0, 1 have scalars
+    // mode_fields_3d still has modes 0, 1, 2, 3!
+    assert!(matches!(
+        writer.commit_case_result(0, dangling_field_case),
+        Err(CubeWriteError::InvalidPayload(_))
+    ));
+
+    assert_eq!(writer.revision(), 0);
+}
+
+#[test]
+fn all_retention_overwrite_fewer_modes_and_full_tracking_invalidation() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path().join("full_invalidation.zarr");
+    let case_count = 4;
+    let k_count = 2;
+    let mode_count = 3;
+    let spec = make_init_spec(
+        vec![40.0, 30.0, 20.0, 10.0],
+        vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0e6]],
+        vec![0.0, 1.0e6],
+        mode_count,
+        ModalFieldRetentionPolicy {
+            policy: ModalFieldRetentionKind::All,
+            top_k: None,
+            stride: None,
+            store_equilibrium_m: true,
+        },
+        2,
+    );
+    let mut writer = ParametricCubeWriter::initialize_study_zarr(&root, &spec).expect("init");
+    for c in 0..case_count {
+        writer
+            .commit_case_result(
+                c,
+                make_completed_case(c, k_count, mode_count, 2, gpu_req(), gpu_res()),
+            )
+            .expect("commit case");
+    }
+    // ModalFieldRetentionKind::All retains all 4 * 2 * 3 = 24 chunks
+    assert_eq!(writer.manifest().retained_mode_field_chunks, 24);
+    assert!(root.join(mode_field_chunk_rel_path(0, 1, 2)).is_file());
+
+    // Commit full tracking overlay
+    let branch_ids = vec![0, 1, 2].repeat(case_count * k_count);
+    let overlap_axis0 = vec![0.95; (case_count - 1) * k_count * mode_count];
+    let overlap_k = vec![0.97; case_count * (k_count - 1) * mode_count];
+    let boundaries = vec![
+        SwitchingBoundaryMarkerIR {
+            axis_index: 0,
+            between_samples: (0, 1),
+            max_delta_m: 1.5,
+            antiparallel_triggered: false,
+        },
+        SwitchingBoundaryMarkerIR {
+            axis_index: 0,
+            between_samples: (2, 3),
+            max_delta_m: 1.8,
+            antiparallel_triggered: true,
+        },
+    ];
+    let holonomy = vec![
+        PlaquetteHolonomyWarningIR {
+            axis0_index: 0, // spans cases 0..=1
+            k_index: 0,
+            kind: "nontrivial_permutation".to_string(),
+            detail: "plaquette (0,0)".to_string(),
+        },
+        PlaquetteHolonomyWarningIR {
+            axis0_index: 2, // spans cases 2..=3
+            k_index: 0,
+            kind: "nontrivial_permutation".to_string(),
+            detail: "plaquette (2,0)".to_string(),
+        },
+    ];
+    writer
+        .commit_tracking_overlay(&branch_ids, &overlap_axis0, &overlap_k, &boundaries, &holonomy)
+        .expect("commit tracking");
+    assert!(writer.manifest().has_tracking);
+
+    // 1. Overwrite Completed case 0 with fewer modes (2 instead of 3):
+    //    - stale 3D chunks 0.0.2.0.0 and 0.1.2.0.0 must be deleted
+    //    - tracking touching case 0 must be fully invalidated while edges (1->2) & (2->3) remain intact
+    let mut fewer_modes = make_completed_case(0, k_count, 2, 2, gpu_req(), gpu_res());
+    fewer_modes.case_id = "case_0000_rerun".to_string();
+    writer
+        .commit_case_result(0, fewer_modes)
+        .expect("overwrite case 0 with 2 modes");
+
+    assert!(!root.join(mode_field_chunk_rel_path(0, 0, 2)).exists());
+    assert!(!root.join(mode_field_chunk_rel_path(0, 1, 2)).exists());
+    assert!(root.join(mode_field_chunk_rel_path(0, 0, 1)).is_file());
+    assert!(!writer.manifest().has_tracking);
+    assert_eq!(writer.manifest().switching_boundary_count, 1);
+    assert_eq!(writer.manifest().plaquette_holonomy_warning_count, 1);
+
+    let snap_after_overwrite = ParametricCubeWriter::load_snapshot(&root).expect("load snap 1");
+    assert!(snap_after_overwrite.freq_hz[snap_after_overwrite.flat_modal_index(0, 0, 2).unwrap()].is_nan());
+    assert_eq!(
+        snap_after_overwrite.field_retained_mask[snap_after_overwrite.flat_modal_index(0, 0, 2).unwrap()],
+        0
+    );
+    assert!(ParametricCubeWriter::read_mode_field_chunk(&root, 0, 0, 2)
+        .expect("read removed mode")
+        .is_none());
+    // Case 0 branch_ids reset to -1, case 1..3 preserved
+    assert_eq!(
+        snap_after_overwrite.branch_id[snap_after_overwrite.flat_modal_index(0, 0, 0).unwrap()],
+        -1
+    );
+    assert_eq!(
+        snap_after_overwrite.branch_id[snap_after_overwrite.flat_modal_index(2, 0, 1).unwrap()],
+        1
+    );
+    // Incident axis0 edge (0->1) is NaN, non-incident (1->2) and (2->3) preserved
+    assert!(
+        snap_after_overwrite.overlap_prev_axis0
+            [snap_after_overwrite.flat_edge_axis0_index(0, 0, 0, 0).unwrap()]
+        .is_nan()
+    );
+    assert!(
+        (snap_after_overwrite.overlap_prev_axis0
+            [snap_after_overwrite.flat_edge_axis0_index(1, 0, 0, 0).unwrap()]
+            - 0.95)
+            .abs()
+            < 1e-12
+    );
+    // Case 0 overlap_prev_k is NaN, case 2 preserved
+    assert!(
+        snap_after_overwrite.overlap_prev_k[snap_after_overwrite.flat_edge_k_index(0, 0, 0).unwrap()]
+            .is_nan()
+    );
+    assert!(
+        (snap_after_overwrite.overlap_prev_k[snap_after_overwrite.flat_edge_k_index(2, 0, 0).unwrap()]
+            - 0.97)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(snap_after_overwrite.switching_boundaries.len(), 1);
+    assert_eq!(snap_after_overwrite.switching_boundaries[0].between_samples, (2, 3));
+    assert_eq!(snap_after_overwrite.plaquette_holonomy.len(), 1);
+    assert_eq!(snap_after_overwrite.plaquette_holonomy[0].axis0_index, 2);
+
+    // 2. Now mark case 2 failed (even while has_tracking is already false!):
+    //    - case 2 branch_id, overlap_prev_k, BOTH incident edges (1->2) and (2->3),
+    //      boundary (2,3), and plaquette (2,0) must ALL be invalidated, while case 1 & 3 branch_ids survive!
+    writer
+        .mark_case_failed(2, CaseFailureRecord::timeout("post-tracking failure"))
+        .expect("mark case 2 failed");
+    let snap_after_fail = ParametricCubeWriter::load_snapshot(&root).expect("load snap 2");
+    assert!(!snap_after_fail.manifest.has_tracking);
+    assert_eq!(snap_after_fail.manifest.switching_boundary_count, 0);
+    assert_eq!(snap_after_fail.manifest.plaquette_holonomy_warning_count, 0);
+    assert!(snap_after_fail.switching_boundaries.is_empty());
+    assert!(snap_after_fail.plaquette_holonomy.is_empty());
+    assert_eq!(
+        snap_after_fail.branch_id[snap_after_fail.flat_modal_index(2, 0, 0).unwrap()],
+        -1
+    );
+    assert_eq!(
+        snap_after_fail.branch_id[snap_after_fail.flat_modal_index(3, 0, 2).unwrap()],
+        2
+    );
+    assert!(
+        snap_after_fail.overlap_prev_axis0
+            [snap_after_fail.flat_edge_axis0_index(1, 0, 0, 0).unwrap()]
+        .is_nan()
+    );
+    assert!(
+        snap_after_fail.overlap_prev_axis0
+            [snap_after_fail.flat_edge_axis0_index(2, 0, 0, 0).unwrap()]
+        .is_nan()
+    );
+    assert!(
+        snap_after_fail.overlap_prev_k[snap_after_fail.flat_edge_k_index(2, 0, 0).unwrap()]
+            .is_nan()
+    );
+    assert!(
+        (snap_after_fail.overlap_prev_k[snap_after_fail.flat_edge_k_index(3, 0, 0).unwrap()] - 0.97)
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn crash_recovery_stale_cube_zarr_json_and_pending_slot_torn_read_isolation() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path().join("crash_recovery.zarr");
+    let spec = make_init_spec(
+        vec![10.0, 20.0],
+        vec![[0.0, 0.0, 0.0]],
+        vec![0.0],
+        2,
+        ModalFieldRetentionPolicy::default(),
+        2,
+    );
+    let mut writer = ParametricCubeWriter::initialize_study_zarr(&root, &spec).expect("init");
+    writer
+        .commit_case_result(0, make_completed_case(0, 1, 2, 2, gpu_req(), gpu_res()))
+        .expect("commit case 0");
+    assert_eq!(writer.revision(), 1);
+
+    // Simulate crash during case 1 write BEFORE fullmag-study-manifest.v1.json was updated:
+    // Plant uncommitted stray files for Pending case 1!
+    let stray_freq = root.join("parametric_cube/spectrum/freq_hz/c/1/0/0");
+    fs::create_dir_all(stray_freq.parent().unwrap()).unwrap();
+    fs::write(&stray_freq, [0u8; 16]).unwrap();
+
+    let stray_dm = root.join(mode_field_chunk_rel_path(1, 0, 0));
+    fs::create_dir_all(stray_dm.parent().unwrap()).unwrap();
+    fs::write(&stray_dm, [0u8; 48]).unwrap();
+
+    let stray_eq = root.join(equilibrium_m_chunk_rel_path(1));
+    fs::create_dir_all(stray_eq.parent().unwrap()).unwrap();
+    fs::write(&stray_eq, [0u8; 48]).unwrap();
+
+    // Also simulate crash between authoritative manifest write (rev 1) and derived parametric_cube/zarr.json (rev 0)
+    let cube_meta_path = root.join("parametric_cube/zarr.json");
+    let mut cube_meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cube_meta_path).unwrap()).unwrap();
+    cube_meta["attributes"]["revision"] = json!(0);
+    fs::write(&cube_meta_path, serde_json::to_vec_pretty(&cube_meta).unwrap()).unwrap();
+
+    // 1. Readers accept recoverable cube_rev < manifest.revision AND ignore stray Pending case 1 files (zero torn reads!)
+    let snap = ParametricCubeWriter::load_snapshot(&root).expect("load snapshot with stale cube meta");
+    assert_eq!(snap.manifest.revision, 1);
+    assert!(snap.freq_hz[snap.flat_modal_index(0, 0, 0).unwrap()].is_finite());
+    assert!(snap.freq_hz[snap.flat_modal_index(1, 0, 0).unwrap()].is_nan());
+    assert_eq!(snap.field_retained_mask[snap.flat_modal_index(1, 0, 0).unwrap()], 0);
+    assert!(ParametricCubeWriter::read_mode_field_chunk(&root, 1, 0, 0)
+        .expect("read pending mode field")
+        .is_none());
+    assert!(ParametricCubeWriter::read_equilibrium_m_chunk(&root, 1)
+        .expect("read pending eq")
+        .is_none());
+
+    // 2. open_existing self-heals parametric_cube/zarr.json back to revision 1
+    let mut recovered = ParametricCubeWriter::open_existing(&root).expect("recover via open_existing");
+    let healed_meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cube_meta_path).unwrap()).unwrap();
+    assert_eq!(healed_meta["attributes"]["revision"], json!(1));
+
+    // 3. mark_case_failed on Pending case 1 unconditionally cleans up the stray files on disk
+    recovered
+        .mark_case_failed(1, CaseFailureRecord::oom("aborted write"))
+        .expect("mark pending case 1 failed");
+    assert!(!stray_freq.exists());
+    assert!(!stray_dm.exists());
+    assert!(!stray_eq.exists());
+
+    // 4. Tampered cube_rev > manifest.revision MUST still fail closed (CorruptStore)
+    let mut future_meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cube_meta_path).unwrap()).unwrap();
+    future_meta["attributes"]["revision"] = json!(99);
+    fs::write(&cube_meta_path, serde_json::to_vec_pretty(&future_meta).unwrap()).unwrap();
+    assert!(matches!(
+        ParametricCubeWriter::open_existing(&root),
+        Err(CubeWriteError::CorruptStore(_))
+    ));
+}
+
+#[test]
+fn nominal_mesh_none_updates_field_zarr_shape_uniform_and_variable_geometry() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path().join("dynamic_mesh.zarr");
+    let spec = ParametricCubeInitSpec {
+        dataset_id: "ds_geom_sweep".to_string(),
+        sweep_node_id: "sweep_width".to_string(),
+        axes: vec![ParametricAxisInitSpec {
+            name: "width_m".to_string(),
+            si_unit: "m".to_string(),
+            display_unit: "nm".to_string(),
+            components_per_entry: 1,
+            values_si: vec![100e-9, 100e-9, 200e-9],
+            shape: vec![3],
+        }],
+        case_count: 3,
+        k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+        k_path_s_rad_per_m: vec![0.0],
+        mode_count: 1,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        invalidation_scope: "geometry_and_mesh".to_string(),
+        state_policy: "independent".to_string(),
+        nominal_mesh: None,
+        study_pipeline_snapshot: None,
+    };
+
+    let mut writer = ParametricCubeWriter::initialize_study_zarr(&root, &spec).expect("init");
+    let read_shapes = || -> (serde_json::Value, serde_json::Value) {
+        let dm = serde_json::from_str(
+            &fs::read_to_string(root.join("fields/eigenmodes_dm/zarr.json")).unwrap(),
+        )
+        .unwrap();
+        let eq = serde_json::from_str(
+            &fs::read_to_string(root.join("fields/equilibrium_m/zarr.json")).unwrap(),
+        )
+        .unwrap();
+        (dm, eq)
+    };
+
+    // Initially N_nodes == 0
+    let (dm0, eq0) = read_shapes();
+    assert_eq!(dm0["shape"], json!([3, 1, 1, 0, 3]));
+    assert_eq!(eq0["shape"], json!([3, 0, 3]));
+
+    // Case 0 with 5 nodes updates both shapes to uniform N_nodes = 5
+    writer
+        .commit_case_result(0, make_completed_case(0, 1, 1, 5, gpu_req(), gpu_res()))
+        .expect("commit case 0 (5 nodes)");
+    let (dm1, eq1) = read_shapes();
+    assert_eq!(dm1["shape"], json!([3, 1, 1, 5, 3]));
+    assert_eq!(dm1["attributes"]["variable_node_count"], json!(false));
+    assert_eq!(eq1["shape"], json!([3, 5, 3]));
+
+    // Case 1 with same 5 nodes preserves uniform N_nodes = 5
+    writer
+        .commit_case_result(1, make_completed_case(1, 1, 1, 5, gpu_req(), gpu_res()))
+        .expect("commit case 1 (5 nodes)");
+    let (dm2, eq2) = read_shapes();
+    assert_eq!(dm2["shape"], json!([3, 1, 1, 5, 3]));
+    assert_eq!(eq2["shape"], json!([3, 5, 3]));
+
+    // Case 2 with 7 nodes (geometry_and_mesh) marks variable_node_count = true without falsifying shape
+    writer
+        .commit_case_result(2, make_completed_case(2, 1, 1, 7, gpu_req(), gpu_res()))
+        .expect("commit case 2 (7 nodes)");
+    let (dm3, eq3) = read_shapes();
+    assert_eq!(dm3["shape"], json!([3, 1, 1, 0, 3]));
+    assert_eq!(dm3["attributes"]["variable_node_count"], json!(true));
+    assert_eq!(dm3["attributes"]["observed_node_count_range"], json!([5, 7]));
+    assert_eq!(eq3["shape"], json!([3, 0, 3]));
+    assert_eq!(eq3["attributes"]["variable_node_count"], json!(true));
+
+    // Per-case chunk readers accurately decode both 5-node case 0 and 7-node case 2
+    assert_eq!(
+        ParametricCubeWriter::read_mode_field_chunk(&root, 0, 0, 0)
+            .unwrap()
+            .unwrap()
+            .len(),
+        5 * 6
+    );
+    assert_eq!(
+        ParametricCubeWriter::read_mode_field_chunk(&root, 2, 0, 0)
+            .unwrap()
+            .unwrap()
+            .len(),
+        7 * 6
+    );
+    assert_eq!(
+        ParametricCubeWriter::read_equilibrium_m_chunk(&root, 2)
+            .unwrap()
+            .unwrap()
+            .len(),
+        7
+    );
+}
+
+#[test]
 fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
     let dir = tempdir().expect("tempdir");
 
-    // 1. 2D product sweep (outer N0=4 x inner N1=2 => case_count=8) with Stride(2):
-    // Outer indices 0, 2, 3 (endpoint N0-1=3) are retained; outer index 1 (cases 2, 3) is omitted.
     let prod_root = dir.path().join("product_2d.zarr");
-    let b_vals = vec![
-        10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0,
-    ];
+    let b_vals = vec![10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0];
     let theta_vals = vec![0.0, 1.57, 0.0, 1.57, 0.0, 1.57, 0.0, 1.57];
     let prod_spec = ParametricCubeInitSpec {
         dataset_id: "ds_2d_product".to_string(),
@@ -752,7 +1433,7 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
                 si_unit: "A/m".to_string(),
                 display_unit: "mT".to_string(),
                 components_per_entry: 1,
-                values_si: b_vals.clone(),
+                values_si: b_vals,
                 shape: vec![4, 2],
             },
             ParametricAxisInitSpec {
@@ -760,7 +1441,7 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
                 si_unit: "rad".to_string(),
                 display_unit: "deg".to_string(),
                 components_per_entry: 1,
-                values_si: theta_vals.clone(),
+                values_si: theta_vals,
                 shape: vec![2],
             },
         ],
@@ -782,7 +1463,6 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
 
     let mut prod_writer =
         ParametricCubeWriter::initialize_study_zarr(&prod_root, &prod_spec).expect("init 2d");
-    // edge_axis0_steps = (8 / 4) * (4 - 1) = 6; overlap_axis0 len = 6 * 1 * 2 = 12
     assert_eq!(prod_writer.manifest().edge_axis0_steps(), 6);
     assert_eq!(prod_writer.manifest().overlap_axis0_element_count(), 12);
     assert_eq!(prod_writer.manifest().overlap_k_element_count(), 0);
@@ -800,20 +1480,26 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
         let expected_retained = outer == 0 || outer == 2 || outer == 3;
         assert_eq!(
             prod_root
-                .join(format!("fields/eigenmodes_dm/{case_idx}.0.0"))
+                .join(mode_field_chunk_rel_path(case_idx, 0, 0))
                 .is_file(),
             expected_retained,
             "outer={outer} case={case_idx}"
         );
     }
 
-    // 2. Equilibrium-only sweep (mode_count == 0) with 3-component vector axis
+    // Verify 2D product flat_edge_axis0_index layout
+    let ov_2d: Vec<f64> = (0..12).map(|i| 0.5 + (i as f64) * 0.01).collect();
+    prod_writer
+        .commit_tracking_overlay(&vec![0; 16], &ov_2d, &[], &[], &[])
+        .expect("commit 2d tracking");
+    let prod_snap = ParametricCubeWriter::load_snapshot(&prod_root).expect("load 2d snap");
+    // outer_edge=1 (outer 1->2), inner_index=1, k=0, mode=1 => step_idx = 1*2 + 1 = 3 => flat = 3*2 + 1 = 7
+    assert_eq!(prod_snap.flat_edge_axis0_index(1, 1, 0, 1), Some(7));
+    assert!((prod_snap.overlap_prev_axis0[7] - 0.57).abs() < 1e-12);
+
+    // Equilibrium-only sweep (mode_count == 0) with 3-component vector axis
     let eq_root = dir.path().join("eq_only_vec.zarr");
-    let vec_values = vec![
-        100.0, 0.0, 0.0,
-        0.0, 100.0, 0.0,
-        -100.0, 0.0, 0.0,
-    ];
+    let vec_values = vec![100.0, 0.0, 0.0, 0.0, 100.0, 0.0, -100.0, 0.0, 0.0];
     let eq_spec = ParametricCubeInitSpec {
         dataset_id: "ds_eq_only".to_string(),
         sweep_node_id: "sweep_vec_field".to_string(),
@@ -866,45 +1552,4 @@ fn product_2d_sweep_vector_axis_and_equilibrium_only_sweep_roundtrip() {
     assert!(eq_snap.freq_hz.is_empty());
     assert!(eq_snap.branch_id.is_empty());
     assert!(eq_snap.field_retained_mask.is_empty());
-}
-
-#[test]
-fn fail_after_tracking_resets_only_failed_case_branch_ids_and_chunks() {
-    let dir = tempdir().expect("tempdir");
-    let zarr_root = dir.path().join("tracked_invalidation.zarr");
-    let spec = make_init_spec(
-        vec![10.0, 20.0],
-        vec![[0.0, 0.0, 0.0]],
-        vec![0.0],
-        2,
-        ModalFieldRetentionPolicy::default(),
-        2,
-    );
-    let mut writer =
-        ParametricCubeWriter::initialize_study_zarr(&zarr_root, &spec).expect("init");
-    writer
-        .commit_case_result(0, make_completed_case(0, 1, 2, 2, gpu_req(), gpu_res()))
-        .expect("commit 0");
-    writer
-        .commit_case_result(1, make_completed_case(1, 1, 2, 2, gpu_req(), gpu_res()))
-        .expect("commit 1");
-    writer
-        .commit_tracking_overlay(&[0, 1, 0, 1], &[0.99, 0.98], &[], &[], &[])
-        .expect("track");
-
-    // Mark case 1 failed after tracking -> case 1 resets to NaN/-1/0 and its 3D chunks vanish,
-    // while case 0 retains its branch_ids [0, 1] and 3D chunks untouched.
-    let rev = writer
-        .mark_case_failed(1, CaseFailureRecord::timeout("post-hoc invalidation"))
-        .expect("mark 1 failed");
-    assert_eq!(rev.status, CubeCompleteness::Partial);
-    assert!(!zarr_root.join("fields/eigenmodes_dm/1.0.0").exists());
-    assert!(!zarr_root.join("fields/equilibrium_m/1.0.0").exists());
-    assert!(zarr_root.join("fields/eigenmodes_dm/0.0.0").is_file());
-
-    let snap = ParametricCubeWriter::load_snapshot(&zarr_root).expect("load snap");
-    assert_eq!(snap.branch_id, vec![0, 1, -1, -1]);
-    assert!(snap.freq_hz[0].is_finite());
-    assert!(snap.freq_hz[2].is_nan());
-    assert_eq!(snap.field_retained_mask, vec![1, 1, 0, 0]);
 }

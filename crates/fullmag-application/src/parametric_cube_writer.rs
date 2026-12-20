@@ -5,17 +5,24 @@
 //! - **Declared axis ordering (`ordering = "declared"`):** Axis coordinate arrays
 //!   are persisted verbatim in their declared scan order and are NEVER sorted
 //!   ascending (preserving descending/minor hysteresis loops).
-//! - **Atomic crash-safe commits:** Every chunk file and JSON metadata document
-//!   is written to `<zarr_root>/.staging/stage-<uuid>.tmp`, synced with
-//!   `sync_all()`, atomically renamed into place, followed by best-effort
-//!   parent-directory `sync_all()`. Empty `.staging/` directories are removed
-//!   after each commit. `fullmag-study-manifest.v1.json` is published last as
-//!   the commit barrier.
-//! - **Per-case Zarr v3 chunk isolation:** Case-indexed scalar, spectral, and
-//!   retention-mask arrays are chunked with `chunk_shape[0] = 1`, and 3D field
-//!   chunks live at `fields/eigenmodes_dm/{case}.{k}.{mode}` and
-//!   `fields/equilibrium_m/{case}.0.0`. Out-of-order shard arrival and selective
-//!   single-case retry never rewrite or touch unrelated committed cases.
+//! - **Single authoritative commit barrier & crash recovery:** Every chunk file
+//!   and JSON metadata document is written to `<zarr_root>/.staging/stage-<uuid>.tmp`,
+//!   synced with `sync_all()`, atomically renamed into place, followed by
+//!   best-effort parent-directory `sync_all()`. During mutations,
+//!   `fullmag-study-manifest.v1.json` is published first as the single
+//!   authoritative commit barrier, followed by derived `parametric_cube/zarr.json`.
+//!   `open_existing` self-heals any lagging `parametric_cube/zarr.json`
+//!   (`cube_rev < manifest.revision`), while rejecting `cube_rev > manifest.revision`
+//!   fail-closed. Readers return data exclusively for `CaseSlotStatus::Completed`
+//!   slots so uncommitted stray files from interrupted writes cannot cause torn reads.
+//! - **Standard Zarr v3 chunking & sparse initialization:** Case-indexed scalar,
+//!   spectral, and retention-mask arrays use `chunk_shape[0] = 1` with sparse
+//!   initialization (missing chunks evaluate to Zarr v3 `fill_value`: `NaN`, `-1`, `0`).
+//!   3D field chunks use Zarr v3 `v2` dot-separated keys matching array rank:
+//!   - 5D `fields/eigenmodes_dm/{case}.{k}.{mode}.0.0` (`complex64`, `[1, 1, 1, N_nodes, 3]`),
+//!   - 3D `fields/equilibrium_m/{case}.0.0` (`float64`, `[1, N_nodes, 3]`).
+//!   Out-of-order shard arrival and selective single-case retry never rewrite or
+//!   touch unrelated committed cases.
 //! - **Strict `ModalFieldRetentionPolicy` enforcement:**
 //!   - `All`: retain all supplied 3D eigenmode chunks.
 //!   - `TopModes { top_k }`: retain 3D eigenmode chunks only for `mode_index < top_k`.
@@ -28,19 +35,24 @@
 //!   Full scalar and spectral arrays (`freq_hz`, `linewidth_hz`, `eta_fmr`,
 //!   `bls_intensity`, `ipr`, `v_group_m_per_s`, `ellipticity`) are ALWAYS written
 //!   for all modes regardless of 3D field retention.
-//! - **Fail-closed GPU provenance:** When `requested_execution.device == "gpu"`,
-//!   any non-GPU `resolved_execution.device`, `fallback_used == true`, or blank
-//!   `gpu_uuid` is rejected fail-closed with [`CubeWriteError::ExecutionLaneViolation`]
-//!   before any disk mutation occurs. Authored `"auto"` tokens in
-//!   `requested_execution` are preserved verbatim.
+//! - **Fail-closed execution lane provenance:** Supports both flat execution
+//!   objects and nested `pools.rs` payloads (`effective_execution` +
+//!   `command_resolved_execution` + `resolved_fallback`/`fallback`). When
+//!   `requested_execution.device == "gpu"`, every present execution record MUST
+//!   prove `"gpu"` with zero fallback (`fallback_used`, `resolved_fallback.occurred`,
+//!   `fallback.occurred`) and non-empty `gpu_uuid` whenever present (local/unit
+//!   receipts may omit `gpu_uuid`, whereas PCSS `proxima` / `fullmag.run_manifest.v1`
+//!   receipts include `GPU-<uuid>`). Explicit `requested_execution.device == "cpu"`
+//!   likewise rejects missing or non-CPU resolved devices fail-closed. Authored
+//!   `"auto"` tokens in `requested_execution` are preserved verbatim.
 
 use fullmag_ir::{
     ModalFieldRetentionKind, ModalFieldRetentionPolicy, PlaquetteHolonomyWarningIR,
     SwitchingBoundaryMarkerIR,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
@@ -53,6 +65,15 @@ pub const PARAMETRIC_CUBE_SCHEMA_V1: &str = "fullmag.parametric_cube.v1";
 
 /// Canonical schema identifier for `<stem>.zarr/fullmag-study-manifest.v1.json`.
 pub const FULLMAG_STUDY_MANIFEST_SCHEMA_V1: &str = "fullmag.study_manifest.v1";
+
+/// Maximum allowed byte size of any JSON manifest or metadata file read from disk (64 MiB).
+pub const MAX_MANIFEST_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum allowed byte size of any single binary Zarr chunk read from disk (512 MiB).
+pub const MAX_CHUNK_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum allowed logical element count for any dense columnar cube array.
+pub const MAX_CUBE_ARRAY_ELEMENTS: usize = 64_000_000;
 
 const ZARR_FORMAT_V3: u32 = 3;
 const ROOT_ZARR_META: &str = "zarr.json";
@@ -157,6 +178,8 @@ pub struct EquilibriumScalarsPayload {
 }
 
 /// Per-`(k_index, mode_index)` modal scalar observables in SI units.
+///
+/// All seven numeric fields must be finite (`!is_nan() && !is_infinite()`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModalPointScalarsPayload {
     pub freq_hz: f64,
@@ -322,30 +345,55 @@ impl ParametricCubeManifest {
     /// (zero when `axis0_len <= 1`).
     pub fn edge_axis0_steps(&self) -> usize {
         let axis0_len = self.axis0_len();
-        if axis0_len <= 1 {
+        if axis0_len <= 1 || self.case_count % axis0_len != 0 {
             0
         } else {
-            (self.case_count / axis0_len) * (axis0_len - 1)
+            (self.case_count / axis0_len).saturating_mul(axis0_len - 1)
         }
     }
 
     /// Expected flat length of `[case_count, k_count, mode_count]` arrays.
     pub fn modal_element_count(&self) -> usize {
-        self.case_count * self.k_count * self.mode_count
+        self.checked_modal_element_count().unwrap_or(0)
     }
 
     /// Expected flat length of `overlap_prev_axis0`.
     pub fn overlap_axis0_element_count(&self) -> usize {
-        self.edge_axis0_steps() * self.k_count * self.mode_count
+        self.checked_overlap_axis0_element_count().unwrap_or(0)
     }
 
     /// Expected flat length of `overlap_prev_k`.
     pub fn overlap_k_element_count(&self) -> usize {
-        if self.k_count <= 1 {
-            0
-        } else {
-            self.case_count * (self.k_count - 1) * self.mode_count
-        }
+        self.checked_overlap_k_element_count().unwrap_or(0)
+    }
+
+    fn checked_modal_element_count(&self) -> Result<usize, CubeWriteError> {
+        checked_product_bounded(
+            &[self.case_count, self.k_count, self.mode_count],
+            "modal element count",
+        )
+    }
+
+    fn checked_case_modal_len(&self) -> Result<usize, CubeWriteError> {
+        checked_product_bounded(&[self.k_count, self.mode_count], "per-case modal length")
+    }
+
+    fn checked_overlap_axis0_element_count(&self) -> Result<usize, CubeWriteError> {
+        checked_product_bounded(
+            &[self.edge_axis0_steps(), self.k_count, self.mode_count],
+            "overlap_prev_axis0 element count",
+        )
+    }
+
+    fn checked_overlap_k_element_count(&self) -> Result<usize, CubeWriteError> {
+        checked_product_bounded(
+            &[
+                self.case_count,
+                self.k_count.saturating_sub(1),
+                self.mode_count,
+            ],
+            "overlap_prev_k element count",
+        )
     }
 
     fn recompute_aggregates(&mut self) {
@@ -364,7 +412,7 @@ impl ParametricCubeManifest {
                 }
                 CaseSlotStatus::Pending => pending += 1,
             }
-            retained_chunks += slot.retained_mode_chunks;
+            retained_chunks = retained_chunks.saturating_add(slot.retained_mode_chunks);
         }
 
         self.completed_cases = completed;
@@ -420,7 +468,10 @@ pub struct ParametricCubeSnapshot {
     pub v_group_m_per_s: Vec<f64>,
     pub ellipticity: Vec<f64>,
     pub branch_id: Vec<i32>,
+    /// Flat row-major `[edge_axis0_steps, k_count, mode_count]` where
+    /// `step_idx = outer_edge * inner_len + inner_index` (see [`Self::flat_edge_axis0_index`]).
     pub overlap_prev_axis0: Vec<f64>,
+    /// Flat row-major `[case_count, k_count - 1, mode_count]` (see [`Self::flat_edge_k_index`]).
     pub overlap_prev_k: Vec<f64>,
     pub field_retained_mask: Vec<u8>,
     pub switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
@@ -428,7 +479,8 @@ pub struct ParametricCubeSnapshot {
 }
 
 impl ParametricCubeSnapshot {
-    /// Compute the row-major flat index `(case_index * k_count + k_index) * mode_count + mode_index`.
+    /// Compute the row-major flat index `(case_index * k_count + k_index) * mode_count + mode_index`
+    /// into `[case_count, k_count, mode_count]` arrays.
     pub fn flat_modal_index(
         &self,
         case_index: usize,
@@ -441,7 +493,78 @@ impl ParametricCubeSnapshot {
         {
             return None;
         }
-        Some((case_index * self.manifest.k_count + k_index) * self.manifest.mode_count + mode_index)
+        case_index
+            .checked_mul(self.manifest.k_count)?
+            .checked_add(k_index)?
+            .checked_mul(self.manifest.mode_count)?
+            .checked_add(mode_index)
+    }
+
+    /// Compute the row-major flat index into `overlap_prev_axis0` (shape
+    /// `[edge_axis0_steps, k_count, mode_count]`, where
+    /// `edge_axis0_steps = (case_count / axis0_len) * (axis0_len - 1)`).
+    ///
+    /// Dimension order is `(outer_edge, inner_index, k_index, mode_index)`:
+    /// - `outer_edge` in `0..(axis0_len - 1)` identifies the adjacent outer-axis
+    ///   transition `outer_edge -> outer_edge + 1`,
+    /// - `inner_index` in `0..(case_count / axis0_len)` selects the fixed
+    ///   inner-axis tuple (`0` for 1D and `zip` sweeps),
+    /// - `k_index` in `0..k_count`,
+    /// - `mode_index` in `0..mode_count`.
+    ///
+    /// The linear step index is `outer_edge * inner_len + inner_index`, matching
+    /// row-major case indexing `case_index = outer_idx * inner_len + inner_index`.
+    pub fn flat_edge_axis0_index(
+        &self,
+        outer_edge: usize,
+        inner_index: usize,
+        k_index: usize,
+        mode_index: usize,
+    ) -> Option<usize> {
+        let axis0_len = self.manifest.axis0_len();
+        if axis0_len <= 1 || self.manifest.mode_count == 0 || self.manifest.case_count % axis0_len != 0
+        {
+            return None;
+        }
+        let inner_len = self.manifest.case_count / axis0_len;
+        if outer_edge >= axis0_len - 1
+            || inner_index >= inner_len
+            || k_index >= self.manifest.k_count
+            || mode_index >= self.manifest.mode_count
+        {
+            return None;
+        }
+        let step_idx = outer_edge.checked_mul(inner_len)?.checked_add(inner_index)?;
+        step_idx
+            .checked_mul(self.manifest.k_count)?
+            .checked_add(k_index)?
+            .checked_mul(self.manifest.mode_count)?
+            .checked_add(mode_index)
+    }
+
+    /// Compute the row-major flat index into `overlap_prev_k` (shape
+    /// `[case_count, k_count - 1, mode_count]`).
+    pub fn flat_edge_k_index(
+        &self,
+        case_index: usize,
+        k_edge: usize,
+        mode_index: usize,
+    ) -> Option<usize> {
+        if self.manifest.k_count <= 1 || self.manifest.mode_count == 0 {
+            return None;
+        }
+        let k_edges = self.manifest.k_count - 1;
+        if case_index >= self.manifest.case_count
+            || k_edge >= k_edges
+            || mode_index >= self.manifest.mode_count
+        {
+            return None;
+        }
+        case_index
+            .checked_mul(k_edges)?
+            .checked_add(k_edge)?
+            .checked_mul(self.manifest.mode_count)?
+            .checked_add(mode_index)
     }
 }
 
@@ -514,6 +637,27 @@ impl Error for CubeWriteError {
     }
 }
 
+/// Canonical relative path of a 5D Zarr v3 `v2`-encoded eigenmode chunk inside `<stem>.zarr`.
+///
+/// Matches `fields/eigenmodes_dm/zarr.json` shape `[N_cases, N_k, N_modes, N_nodes, 3]`
+/// and chunk shape `[1, 1, 1, N_nodes, 3]`.
+pub fn mode_field_chunk_rel_path(
+    case_index: usize,
+    k_index: usize,
+    mode_index: usize,
+) -> String {
+    format!("fields/eigenmodes_dm/{case_index}.{k_index}.{mode_index}.0.0")
+}
+
+/// Canonical relative path of a 3D Zarr v3 `v2`-encoded equilibrium magnetization chunk
+/// inside `<stem>.zarr`.
+///
+/// Matches `fields/equilibrium_m/zarr.json` shape `[N_cases, N_nodes, 3]`
+/// and chunk shape `[1, N_nodes, 3]`.
+pub fn equilibrium_m_chunk_rel_path(case_index: usize) -> String {
+    format!("fields/equilibrium_m/{case_index}.0.0")
+}
+
 /// Evaluate whether a 3D eigenmode chunk `(case_index, *, mode_index)` should be
 /// persisted under `policy`.
 ///
@@ -556,6 +700,9 @@ pub struct ParametricCubeWriter {
 impl ParametricCubeWriter {
     /// Create and initialize a fresh `<stem>.zarr` store matching spec §3.
     ///
+    /// Per-case scalar, spectral, retention-mask, and tracking arrays are
+    /// initialized sparsely via Zarr v3 `zarr.json` metadata (`fill_value`:
+    /// `NaN`, `-1`, `0`), avoiding eager materialization of empty chunk files.
     /// Fails closed if `zarr_root` already contains a study manifest (call
     /// [`Self::open_existing`] to resume or retry an existing store).
     pub fn initialize_study_zarr(
@@ -761,11 +908,10 @@ impl ParametricCubeWriter {
             &encode_f64_le(&spec.k_path_s_rad_per_m),
         )?;
 
-        // 5. Equilibrium scalar arrays (per-case chunked, initialized to NaN)
-        let m_avg_dir = zarr_root.join("parametric_cube/equilibrium_scalars/m_avg");
+        // 5. Equilibrium scalar array metadata (sparse Zarr v3 chunks, fill_value="NaN")
         write_json_atomic(
             zarr_root,
-            &m_avg_dir.join(ROOT_ZARR_META),
+            &zarr_root.join("parametric_cube/equilibrium_scalars/m_avg/zarr.json"),
             &zarr_v3_array_metadata(
                 &[spec.case_count, 3],
                 &[1, 3],
@@ -776,16 +922,6 @@ impl ParametricCubeWriter {
                 json!({ "si_unit": "1", "component_order": ["x", "y", "z"] }),
             ),
         )?;
-        let nan_vec3 = encode_f64_le(&[f64::NAN, f64::NAN, f64::NAN]);
-        for case_idx in 0..spec.case_count {
-            atomic_write_bytes(
-                zarr_root,
-                &m_avg_dir.join(format!("c/{case_idx}/0")),
-                &nan_vec3,
-            )?;
-        }
-
-        let nan_scalar = encode_f64_le(&[f64::NAN]);
         for (name, si_unit) in EQUILIBRIUM_SCALAR_ARRAYS {
             let dir = zarr_root
                 .join("parametric_cube/equilibrium_scalars")
@@ -803,14 +939,9 @@ impl ParametricCubeWriter {
                     json!({ "si_unit": si_unit }),
                 ),
             )?;
-            for case_idx in 0..spec.case_count {
-                atomic_write_bytes(zarr_root, &dir.join(format!("c/{case_idx}")), &nan_scalar)?;
-            }
         }
 
-        // 6. Spectrum arrays (per-case chunked [1, N_k, N_modes], initialized to NaN)
-        let case_modal_len = k_count * spec.mode_count;
-        let nan_modal_case = encode_f64_le(&vec![f64::NAN; case_modal_len]);
+        // 6. Spectrum array metadata (sparse Zarr v3 per-case chunks, fill_value="NaN")
         for (name, si_unit) in SPECTRUM_ARRAYS {
             let dir = zarr_root.join("parametric_cube/spectrum").join(name);
             write_json_atomic(
@@ -826,22 +957,12 @@ impl ParametricCubeWriter {
                     json!({ "si_unit": si_unit }),
                 ),
             )?;
-            if spec.mode_count > 0 {
-                for case_idx in 0..spec.case_count {
-                    atomic_write_bytes(
-                        zarr_root,
-                        &dir.join(format!("c/{case_idx}/0/0")),
-                        &nan_modal_case,
-                    )?;
-                }
-            }
         }
 
-        // 7. Tracking arrays & JSON records
-        let branch_dir = zarr_root.join("parametric_cube/tracking/branch_id");
+        // 7. Tracking array metadata (sparse Zarr v3 chunks) & JSON records
         write_json_atomic(
             zarr_root,
-            &branch_dir.join(ROOT_ZARR_META),
+            &zarr_root.join("parametric_cube/tracking/branch_id/zarr.json"),
             &zarr_v3_array_metadata(
                 &[spec.case_count, k_count, spec.mode_count],
                 &[spec.case_count, k_count, spec.mode_count.max(1)],
@@ -852,16 +973,11 @@ impl ParametricCubeWriter {
                 json!({ "si_unit": "1" }),
             ),
         )?;
-        if manifest.modal_element_count() > 0 {
-            let init_branches = encode_i32_le(&vec![-1i32; manifest.modal_element_count()]);
-            atomic_write_bytes(zarr_root, &branch_dir.join("c/0/0/0"), &init_branches)?;
-        }
 
         let edge_axis0_steps = manifest.edge_axis0_steps();
-        let overlap_axis0_dir = zarr_root.join("parametric_cube/tracking/overlap_prev_axis0");
         write_json_atomic(
             zarr_root,
-            &overlap_axis0_dir.join(ROOT_ZARR_META),
+            &zarr_root.join("parametric_cube/tracking/overlap_prev_axis0/zarr.json"),
             &zarr_v3_array_metadata(
                 &[edge_axis0_steps, k_count, spec.mode_count],
                 &[edge_axis0_steps.max(1), k_count, spec.mode_count.max(1)],
@@ -872,16 +988,11 @@ impl ParametricCubeWriter {
                 json!({ "si_unit": "1" }),
             ),
         )?;
-        if manifest.overlap_axis0_element_count() > 0 {
-            let init_ov = encode_f64_le(&vec![f64::NAN; manifest.overlap_axis0_element_count()]);
-            atomic_write_bytes(zarr_root, &overlap_axis0_dir.join("c/0/0/0"), &init_ov)?;
-        }
 
         let edge_k_steps = k_count.saturating_sub(1);
-        let overlap_k_dir = zarr_root.join("parametric_cube/tracking/overlap_prev_k");
         write_json_atomic(
             zarr_root,
-            &overlap_k_dir.join(ROOT_ZARR_META),
+            &zarr_root.join("parametric_cube/tracking/overlap_prev_k/zarr.json"),
             &zarr_v3_array_metadata(
                 &[spec.case_count, edge_k_steps, spec.mode_count],
                 &[
@@ -896,15 +1007,10 @@ impl ParametricCubeWriter {
                 json!({ "si_unit": "1" }),
             ),
         )?;
-        if manifest.overlap_k_element_count() > 0 {
-            let init_ov_k = encode_f64_le(&vec![f64::NAN; manifest.overlap_k_element_count()]);
-            atomic_write_bytes(zarr_root, &overlap_k_dir.join("c/0/0/0"), &init_ov_k)?;
-        }
 
-        let mask_dir = zarr_root.join("parametric_cube/tracking/field_retained_mask");
         write_json_atomic(
             zarr_root,
-            &mask_dir.join(ROOT_ZARR_META),
+            &zarr_root.join("parametric_cube/tracking/field_retained_mask/zarr.json"),
             &zarr_v3_array_metadata(
                 &[spec.case_count, k_count, spec.mode_count],
                 &[1, k_count, spec.mode_count.max(1)],
@@ -915,16 +1021,6 @@ impl ParametricCubeWriter {
                 json!({ "si_unit": "1" }),
             ),
         )?;
-        if spec.mode_count > 0 {
-            let zero_mask = vec![0u8; case_modal_len];
-            for case_idx in 0..spec.case_count {
-                atomic_write_bytes(
-                    zarr_root,
-                    &mask_dir.join(format!("c/{case_idx}/0/0")),
-                    &zero_mask,
-                )?;
-            }
-        }
 
         write_json_atomic(
             zarr_root,
@@ -937,55 +1033,21 @@ impl ParametricCubeWriter {
             &Vec::<PlaquetteHolonomyWarningIR>::new(),
         )?;
 
-        // 8. 3D field array metadata (sparse chunks written on demand per retention policy)
+        // 8. 3D field array metadata (Zarr v3 v2 dot-key encoding matching exact rank)
         let declared_nodes = spec.nominal_mesh.as_ref().map_or(0, |m| m.node_count);
-        let eq_m_dir = zarr_root.join("fields/equilibrium_m");
-        write_json_atomic(
+        write_equilibrium_m_array_metadata(zarr_root, spec.case_count, declared_nodes, None)?;
+        write_eigenmodes_dm_array_metadata(
             zarr_root,
-            &eq_m_dir.join(ROOT_ZARR_META),
-            &zarr_v3_array_metadata(
-                &[spec.case_count, declared_nodes, 3],
-                &[1, declared_nodes.max(1), 3],
-                "float64",
-                json!("NaN"),
-                "v2",
-                ".",
-                json!({
-                    "fullmag_chunk_key_format": "{case_index}.0.0",
-                    "component_order": ["x", "y", "z"],
-                    "si_unit": "1",
-                }),
-            ),
+            spec.case_count,
+            k_count,
+            spec.mode_count,
+            declared_nodes,
+            None,
         )?;
 
-        let eig_dm_dir = zarr_root.join("fields/eigenmodes_dm");
-        write_json_atomic(
-            zarr_root,
-            &eig_dm_dir.join(ROOT_ZARR_META),
-            &zarr_v3_array_metadata(
-                &[
-                    spec.case_count,
-                    k_count,
-                    spec.mode_count,
-                    declared_nodes,
-                    3,
-                ],
-                &[1, 1, 1, declared_nodes.max(1), 3],
-                "complex64",
-                json!([0.0, 0.0]),
-                "v2",
-                ".",
-                json!({
-                    "fullmag_chunk_key_format": "{case_index}.{k_index}.{mode_index}",
-                    "complex_layout": "interleaved_re_im_f32_le",
-                    "component_order": ["x", "y", "z"],
-                    "si_unit": "1",
-                }),
-            ),
-        )?;
-
-        // 9. Publish parametric_cube/zarr.json and root manifest last (publication barrier)
-        publish_cube_and_study_manifest(zarr_root, &manifest)?;
+        // 9. Publish parametric_cube/zarr.json and authoritative study manifest (initial barrier)
+        write_cube_group_metadata(zarr_root, &manifest)?;
+        write_json_atomic(zarr_root, &zarr_root.join(STUDY_MANIFEST_FILE), &manifest)?;
         cleanup_staging_dir(zarr_root);
 
         Ok(Self {
@@ -996,8 +1058,17 @@ impl ParametricCubeWriter {
 
     /// Re-open an existing `<stem>.zarr` store, validating its Zarr v3 metadata,
     /// schema versions, nominal mesh identity, and slot consistency.
+    ///
+    /// If `parametric_cube/zarr.json` lags behind the authoritative
+    /// `fullmag-study-manifest.v1.json` (recoverable post-crash state
+    /// `cube_rev < manifest.revision`), `open_existing` automatically
+    /// re-synchronizes `parametric_cube/zarr.json`.
     pub fn open_existing(zarr_root: &Path) -> Result<Self, CubeWriteError> {
-        let manifest = read_and_validate_manifest(zarr_root)?;
+        let (manifest, cube_meta_stale) = read_and_validate_manifest_with_sync_state(zarr_root)?;
+        if cube_meta_stale {
+            write_cube_group_metadata(zarr_root, &manifest)?;
+            cleanup_staging_dir(zarr_root);
+        }
         Ok(Self {
             zarr_root: zarr_root.to_path_buf(),
             manifest,
@@ -1062,15 +1133,16 @@ impl ParametricCubeWriter {
         let k_count = self.manifest.k_count;
         let mode_count = self.manifest.mode_count;
         let axis0_len = self.manifest.axis0_len();
+        let case_modal_len = self.manifest.checked_case_modal_len()?;
 
         // Map supplied 3D mode fields by (k_index, mode_index).
-        let mut supplied_fields = std::collections::BTreeMap::new();
+        let mut supplied_fields = BTreeMap::new();
         for field in &payload.mode_fields_3d {
             supplied_fields.insert((field.k_index, field.mode_index), field);
         }
 
         // 2. Atomically write (or omit/clean) 3D eigenmode field chunks for this case only.
-        let mut retained_mask = vec![0u8; k_count * mode_count];
+        let mut retained_mask = vec![0u8; case_modal_len];
         let mut retained_count = 0usize;
         let mut retained_mode_node_count: Option<usize> = None;
 
@@ -1148,7 +1220,6 @@ impl ParametricCubeWriter {
 
         // 5. Atomically write full per-case spectral arrays (ALL modes) and field_retained_mask.
         if mode_count > 0 {
-            let case_modal_len = k_count * mode_count;
             let mut freq_hz = vec![f64::NAN; case_modal_len];
             let mut linewidth_hz = vec![f64::NAN; case_modal_len];
             let mut eta_fmr = vec![f64::NAN; case_modal_len];
@@ -1198,15 +1269,12 @@ impl ParametricCubeWriter {
             )?;
         }
 
-        // If tracking was previously committed and this case had tracked branch_ids,
-        // reset ONLY this case's branch_id slice back to -1 until tracking is re-run.
-        if self.manifest.has_tracking && mode_count > 0 {
-            reset_case_branch_ids_if_needed(&self.zarr_root, &self.manifest, case_index)?;
-        }
-
-        // 6. Prepare candidate manifest, advance revision, and publish atomically.
+        // 6. Prepare candidate manifest, reconcile dynamic field zarr.json (when nominal_mesh=None),
+        //    invalidate any tracking touching this case, and publish via single commit barrier.
         let mut next_manifest = self.manifest.clone();
-        let next_revision = next_manifest.revision + 1;
+        let next_revision = next_manifest.revision.checked_add(1).ok_or_else(|| {
+            CubeWriteError::InvalidSpecification("manifest revision overflow".to_string())
+        })?;
         next_manifest.revision = next_revision;
         next_manifest.cases[case_index] = ParametricCaseSlotManifest {
             case_index,
@@ -1224,7 +1292,13 @@ impl ParametricCubeWriter {
         };
         next_manifest.recompute_aggregates();
 
-        publish_cube_and_study_manifest(&self.zarr_root, &next_manifest)?;
+        if next_manifest.nominal_mesh.is_none() {
+            sync_dynamic_field_array_metadata(&self.zarr_root, &next_manifest)?;
+        }
+
+        invalidate_tracking_for_case(&self.zarr_root, &mut next_manifest, case_index)?;
+
+        publish_authoritative_manifest_then_cube_meta(&self.zarr_root, &next_manifest)?;
         cleanup_staging_dir(&self.zarr_root);
 
         self.manifest = next_manifest;
@@ -1233,7 +1307,8 @@ impl ParametricCubeWriter {
 
     /// Record a case failure without mutating any other case slot.
     ///
-    /// Keeps the failed slot filled with `NaN` / `-1` / `0` and updates cube
+    /// Unconditionally removes any stray/prior chunk files for `case_index`,
+    /// invalidates any tracking touching `case_index`, and updates cube
     /// completeness (`Partial` if other cases completed, `Failed` if every case
     /// has failed, `InProgress` while other cases remain pending).
     pub fn mark_case_failed(
@@ -1259,17 +1334,13 @@ impl ParametricCubeWriter {
             ));
         }
 
-        // If the slot had previously been completed, reset ONLY this case's chunks back to NaN/0
-        // and remove ONLY this case's 3D chunks.
-        if self.manifest.cases[case_index].status == CaseSlotStatus::Completed {
-            reset_case_chunks_to_fill(&self.zarr_root, &self.manifest, case_index)?;
-        }
-        if self.manifest.has_tracking && self.manifest.mode_count > 0 {
-            reset_case_branch_ids_if_needed(&self.zarr_root, &self.manifest, case_index)?;
-        }
+        // Unconditionally clean up any prior or aborted chunk files for this case only.
+        reset_case_chunks_to_fill(&self.zarr_root, &self.manifest, case_index)?;
 
         let mut next_manifest = self.manifest.clone();
-        let next_revision = next_manifest.revision + 1;
+        let next_revision = next_manifest.revision.checked_add(1).ok_or_else(|| {
+            CubeWriteError::InvalidSpecification("manifest revision overflow".to_string())
+        })?;
         next_manifest.revision = next_revision;
         next_manifest.cases[case_index] = ParametricCaseSlotManifest {
             case_index,
@@ -1287,7 +1358,13 @@ impl ParametricCubeWriter {
         };
         next_manifest.recompute_aggregates();
 
-        publish_cube_and_study_manifest(&self.zarr_root, &next_manifest)?;
+        if next_manifest.nominal_mesh.is_none() {
+            sync_dynamic_field_array_metadata(&self.zarr_root, &next_manifest)?;
+        }
+
+        invalidate_tracking_for_case(&self.zarr_root, &mut next_manifest, case_index)?;
+
+        publish_authoritative_manifest_then_cube_meta(&self.zarr_root, &next_manifest)?;
         cleanup_staging_dir(&self.zarr_root);
 
         self.manifest = next_manifest;
@@ -1305,27 +1382,50 @@ impl ParametricCubeWriter {
         switching_boundaries: &[SwitchingBoundaryMarkerIR],
         holonomy_warnings: &[PlaquetteHolonomyWarningIR],
     ) -> Result<CommittedCubeRevision, CubeWriteError> {
-        let expected_branch_len = self.manifest.modal_element_count();
+        let expected_branch_len = self.manifest.checked_modal_element_count()?;
         if branch_ids.len() != expected_branch_len {
             return Err(CubeWriteError::InvalidPayload(format!(
                 "branch_ids length mismatch: got {}, expected {expected_branch_len}",
                 branch_ids.len()
             )));
         }
+        if let Some((idx, &val)) = branch_ids.iter().enumerate().find(|(_, &v)| v < -1) {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "branch_ids[{idx}] = {val} is invalid (must be >= -1)"
+            )));
+        }
 
-        let expected_ov_axis0_len = self.manifest.overlap_axis0_element_count();
+        let expected_ov_axis0_len = self.manifest.checked_overlap_axis0_element_count()?;
         if overlap_prev_axis0.len() != expected_ov_axis0_len {
             return Err(CubeWriteError::InvalidPayload(format!(
                 "overlap_prev_axis0 length mismatch: got {}, expected {expected_ov_axis0_len}",
                 overlap_prev_axis0.len()
             )));
         }
+        if let Some((idx, &val)) = overlap_prev_axis0
+            .iter()
+            .enumerate()
+            .find(|(_, &v)| v.is_infinite())
+        {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "overlap_prev_axis0[{idx}] = {val} must not be infinite (use NaN for missing edges)"
+            )));
+        }
 
-        let expected_ov_k_len = self.manifest.overlap_k_element_count();
+        let expected_ov_k_len = self.manifest.checked_overlap_k_element_count()?;
         if overlap_prev_k.len() != expected_ov_k_len {
             return Err(CubeWriteError::InvalidPayload(format!(
                 "overlap_prev_k length mismatch: got {}, expected {expected_ov_k_len}",
                 overlap_prev_k.len()
+            )));
+        }
+        if let Some((idx, &val)) = overlap_prev_k
+            .iter()
+            .enumerate()
+            .find(|(_, &v)| v.is_infinite())
+        {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "overlap_prev_k[{idx}] = {val} must not be infinite (use NaN for missing edges)"
             )));
         }
 
@@ -1355,15 +1455,25 @@ impl ParametricCubeWriter {
 
         let axis0_len = self.manifest.axis0_len();
         for (idx, warning) in holonomy_warnings.iter().enumerate() {
-            if warning.axis0_index >= axis0_len {
+            let axis0_next = warning.axis0_index.checked_add(1).ok_or_else(|| {
+                CubeWriteError::InvalidPayload(format!(
+                    "holonomy_warnings[{idx}].axis0_index overflow"
+                ))
+            })?;
+            if axis0_next >= axis0_len {
                 return Err(CubeWriteError::InvalidPayload(format!(
-                    "holonomy_warnings[{idx}].axis0_index {} >= axis0_len {axis0_len}",
+                    "holonomy_warnings[{idx}].axis0_index {} requires axis0_index + 1 < axis0_len ({axis0_len})",
                     warning.axis0_index
                 )));
             }
-            if warning.k_index >= self.manifest.k_count {
+            let k_next = warning.k_index.checked_add(1).ok_or_else(|| {
+                CubeWriteError::InvalidPayload(format!(
+                    "holonomy_warnings[{idx}].k_index overflow"
+                ))
+            })?;
+            if k_next >= self.manifest.k_count {
                 return Err(CubeWriteError::InvalidPayload(format!(
-                    "holonomy_warnings[{idx}].k_index {} >= k_count {}",
+                    "holonomy_warnings[{idx}].k_index {} requires k_index + 1 < k_count ({})",
                     warning.k_index, self.manifest.k_count
                 )));
             }
@@ -1414,12 +1524,14 @@ impl ParametricCubeWriter {
         )?;
 
         let mut next_manifest = self.manifest.clone();
-        next_manifest.revision += 1;
+        next_manifest.revision = next_manifest.revision.checked_add(1).ok_or_else(|| {
+            CubeWriteError::InvalidSpecification("manifest revision overflow".to_string())
+        })?;
         next_manifest.has_tracking = true;
         next_manifest.switching_boundary_count = switching_boundaries.len();
         next_manifest.plaquette_holonomy_warning_count = holonomy_warnings.len();
 
-        publish_cube_and_study_manifest(&self.zarr_root, &next_manifest)?;
+        publish_authoritative_manifest_then_cube_meta(&self.zarr_root, &next_manifest)?;
         cleanup_staging_dir(&self.zarr_root);
 
         self.manifest = next_manifest;
@@ -1428,11 +1540,19 @@ impl ParametricCubeWriter {
 
     /// Load the complete columnar scalar, spectral, and tracking snapshot from
     /// `<stem>.zarr` for API manifest / `FMPC01` binary serving (Task 9).
+    ///
+    /// Reads disk chunks exclusively for `CaseSlotStatus::Completed` slots;
+    /// `Pending` and `Failed` slots always return fill values (`NaN`, `-1`, `0`)
+    /// so interrupted writes cannot cause torn reads.
     pub fn load_snapshot(zarr_root: &Path) -> Result<ParametricCubeSnapshot, CubeWriteError> {
         let manifest = read_and_validate_manifest(zarr_root)?;
         let case_count = manifest.case_count;
         let k_count = manifest.k_count;
         let mode_count = manifest.mode_count;
+        let case_modal_len = manifest.checked_case_modal_len()?;
+        let total_modal_len = manifest.checked_modal_element_count()?;
+        let ov_axis0_len = manifest.checked_overlap_axis0_element_count()?;
+        let ov_k_len = manifest.checked_overlap_k_element_count()?;
 
         // Read declared axes verbatim
         let mut axes = Vec::with_capacity(manifest.axes.len());
@@ -1447,17 +1567,21 @@ impl ParametricCubeWriter {
                 .join("axes")
                 .join(&axis_meta.array_name)
                 .join(chunk_rel);
-            let values_si =
-                read_f64_array(&path, case_count * axis_meta.components_per_entry)?;
+            let axis_len = checked_product_bounded(
+                &[case_count, axis_meta.components_per_entry],
+                "axis values length",
+            )?;
+            let values_si = read_f64_array(&path, axis_len)?;
             axes.push(ParametricAxisData {
                 spec: axis_meta.clone(),
                 values_si,
             });
         }
 
+        let k_vec_len = checked_product_bounded(&[k_count, 3], "k_vec length")?;
         let k_vec_flat = read_f64_array(
             &zarr_root.join("parametric_cube/axes/k_vec/c/0/0"),
-            k_count * 3,
+            k_vec_len,
         )?;
         let k_vectors_rad_per_m: Vec<[f64; 3]> = k_vec_flat
             .chunks_exact(3)
@@ -1468,24 +1592,33 @@ impl ParametricCubeWriter {
             k_count,
         )?;
 
-        // Read per-case equilibrium scalars
-        let mut m_avg = Vec::with_capacity(case_count * 3);
+        // Read per-case equilibrium scalars ONLY for Completed slots (fill NaN for Pending/Failed)
+        let m_avg_len = checked_product_bounded(&[case_count, 3], "m_avg length")?;
+        let mut m_avg = Vec::with_capacity(m_avg_len);
         for case_idx in 0..case_count {
-            let path = zarr_root.join(format!(
-                "parametric_cube/equilibrium_scalars/m_avg/c/{case_idx}/0"
-            ));
-            let chunk = read_f64_array_or_fill(&path, 3, f64::NAN)?;
-            m_avg.extend_from_slice(&chunk);
+            if manifest.cases[case_idx].status == CaseSlotStatus::Completed {
+                let path = zarr_root.join(format!(
+                    "parametric_cube/equilibrium_scalars/m_avg/c/{case_idx}/0"
+                ));
+                let chunk = read_f64_array(&path, 3)?;
+                m_avg.extend_from_slice(&chunk);
+            } else {
+                m_avg.extend_from_slice(&[f64::NAN, f64::NAN, f64::NAN]);
+            }
         }
 
         let read_eq_scalar = |name: &str| -> Result<Vec<f64>, CubeWriteError> {
             let mut out = Vec::with_capacity(case_count);
             for case_idx in 0..case_count {
-                let path = zarr_root.join(format!(
-                    "parametric_cube/equilibrium_scalars/{name}/c/{case_idx}"
-                ));
-                let chunk = read_f64_array_or_fill(&path, 1, f64::NAN)?;
-                out.push(chunk[0]);
+                if manifest.cases[case_idx].status == CaseSlotStatus::Completed {
+                    let path = zarr_root.join(format!(
+                        "parametric_cube/equilibrium_scalars/{name}/c/{case_idx}"
+                    ));
+                    let chunk = read_f64_array(&path, 1)?;
+                    out.push(chunk[0]);
+                } else {
+                    out.push(f64::NAN);
+                }
             }
             Ok(out)
         };
@@ -1498,19 +1631,22 @@ impl ParametricCubeWriter {
         let e_dmi_j = read_eq_scalar("e_dmi_j")?;
         let max_torque_a_per_m = read_eq_scalar("max_torque_a_per_m")?;
 
-        // Read per-case spectrum arrays
-        let case_modal_len = k_count * mode_count;
+        // Read per-case spectrum arrays ONLY for Completed slots (fill NaN for Pending/Failed)
         let read_spectrum = |name: &str| -> Result<Vec<f64>, CubeWriteError> {
             if mode_count == 0 {
                 return Ok(Vec::new());
             }
-            let mut out = Vec::with_capacity(case_count * case_modal_len);
+            let mut out = Vec::with_capacity(total_modal_len);
             for case_idx in 0..case_count {
-                let path = zarr_root.join(format!(
-                    "parametric_cube/spectrum/{name}/c/{case_idx}/0/0"
-                ));
-                let chunk = read_f64_array_or_fill(&path, case_modal_len, f64::NAN)?;
-                out.extend_from_slice(&chunk);
+                if manifest.cases[case_idx].status == CaseSlotStatus::Completed {
+                    let path = zarr_root.join(format!(
+                        "parametric_cube/spectrum/{name}/c/{case_idx}/0/0"
+                    ));
+                    let chunk = read_f64_array(&path, case_modal_len)?;
+                    out.extend_from_slice(&chunk);
+                } else {
+                    out.resize(out.len() + case_modal_len, f64::NAN);
+                }
             }
             Ok(out)
         };
@@ -1523,31 +1659,40 @@ impl ParametricCubeWriter {
         let v_group_m_per_s = read_spectrum("v_group_m_per_s")?;
         let ellipticity = read_spectrum("ellipticity")?;
 
-        // Read tracking arrays
-        let branch_id = if manifest.modal_element_count() == 0 {
+        // Read tracking arrays (sparse missing chunk -> fill value; non-Completed slots forced to -1)
+        let mut branch_id = if total_modal_len == 0 {
             Vec::new()
         } else {
             read_i32_array_or_fill(
                 &zarr_root.join("parametric_cube/tracking/branch_id/c/0/0/0"),
-                manifest.modal_element_count(),
+                total_modal_len,
                 -1,
             )?
         };
-        let overlap_prev_axis0 = if manifest.overlap_axis0_element_count() == 0 {
+        if case_modal_len > 0 {
+            for case_idx in 0..case_count {
+                if manifest.cases[case_idx].status != CaseSlotStatus::Completed {
+                    let start = case_idx * case_modal_len;
+                    branch_id[start..start + case_modal_len].fill(-1);
+                }
+            }
+        }
+
+        let overlap_prev_axis0 = if ov_axis0_len == 0 {
             Vec::new()
         } else {
             read_f64_array_or_fill(
                 &zarr_root.join("parametric_cube/tracking/overlap_prev_axis0/c/0/0/0"),
-                manifest.overlap_axis0_element_count(),
+                ov_axis0_len,
                 f64::NAN,
             )?
         };
-        let overlap_prev_k = if manifest.overlap_k_element_count() == 0 {
+        let overlap_prev_k = if ov_k_len == 0 {
             Vec::new()
         } else {
             read_f64_array_or_fill(
                 &zarr_root.join("parametric_cube/tracking/overlap_prev_k/c/0/0/0"),
-                manifest.overlap_k_element_count(),
+                ov_k_len,
                 f64::NAN,
             )?
         };
@@ -1555,13 +1700,17 @@ impl ParametricCubeWriter {
         let field_retained_mask = if mode_count == 0 {
             Vec::new()
         } else {
-            let mut out = Vec::with_capacity(case_count * case_modal_len);
+            let mut out = Vec::with_capacity(total_modal_len);
             for case_idx in 0..case_count {
-                let path = zarr_root.join(format!(
-                    "parametric_cube/tracking/field_retained_mask/c/{case_idx}/0/0"
-                ));
-                let chunk = read_u8_array_or_fill(&path, case_modal_len, 0)?;
-                out.extend_from_slice(&chunk);
+                if manifest.cases[case_idx].status == CaseSlotStatus::Completed {
+                    let path = zarr_root.join(format!(
+                        "parametric_cube/tracking/field_retained_mask/c/{case_idx}/0/0"
+                    ));
+                    let chunk = read_u8_array(&path, case_modal_len)?;
+                    out.extend_from_slice(&chunk);
+                } else {
+                    out.resize(out.len() + case_modal_len, 0u8);
+                }
             }
             out
         };
@@ -1600,11 +1749,13 @@ impl ParametricCubeWriter {
         })
     }
 
-    /// Read a single retained 3D eigenmode chunk (`fields/eigenmodes_dm/{case}.{k}.{mode}`)
+    /// Read a single retained 3D eigenmode chunk (`fields/eigenmodes_dm/{case}.{k}.{mode}.0.0`)
     /// as interleaved little-endian `f32` `[re, im]` values (`node_count * 6`).
     ///
-    /// Returns `Ok(None)` when the chunk was omitted by `ModalFieldRetentionPolicy`
-    /// or belongs to an unsolved/failed case.
+    /// Returns `Ok(None)` when the case is `Pending`/`Failed` or when
+    /// `field_retained_mask[case, k, mode] == 0`. Fails closed with
+    /// [`CubeWriteError::CorruptStore`] if the mask claims the chunk is retained
+    /// yet the file is missing or malformed.
     pub fn read_mode_field_chunk(
         zarr_root: &Path,
         case_index: usize,
@@ -1634,14 +1785,27 @@ impl ParametricCubeWriter {
             });
         }
 
-        let path = Self::mode_field_chunk_path(zarr_root, case_index, k_index, mode_index);
-        if !path.exists() {
+        if manifest.cases[case_index].status != CaseSlotStatus::Completed {
             return Ok(None);
         }
-        let bytes = fs::read(&path).map_err(|source| CubeWriteError::Io {
-            path: path.clone(),
-            source,
-        })?;
+
+        let case_modal_len = manifest.checked_case_modal_len()?;
+        let mask_path = zarr_root.join(format!(
+            "parametric_cube/tracking/field_retained_mask/c/{case_index}/0/0"
+        ));
+        let mask = read_u8_array(&mask_path, case_modal_len)?;
+        if mask[k_index * manifest.mode_count + mode_index] == 0 {
+            return Ok(None);
+        }
+
+        let path = Self::mode_field_chunk_path(zarr_root, case_index, k_index, mode_index);
+        if !path.exists() {
+            return Err(CubeWriteError::CorruptStore(format!(
+                "field_retained_mask marks ({case_index}, {k_index}, {mode_index}) retained, but chunk {} is missing",
+                path.display()
+            )));
+        }
+        let bytes = read_bounded_bytes(&path, MAX_CHUNK_FILE_BYTES)?;
         if bytes.is_empty() || bytes.len() % 24 != 0 {
             return Err(CubeWriteError::CorruptStore(format!(
                 "mode field chunk {} has invalid byte length {} (expected non-zero multiple of 24)",
@@ -1656,7 +1820,9 @@ impl ParametricCubeWriter {
             .map(|m| m.node_count)
             .or(manifest.cases[case_index].mode_field_node_count);
         if let Some(expected_nodes) = expected_nodes {
-            let expected_floats = expected_nodes * 6;
+            let expected_floats = expected_nodes.checked_mul(6).ok_or_else(|| {
+                CubeWriteError::CorruptStore("expected mode field float count overflow".to_string())
+            })?;
             if values.len() != expected_floats {
                 return Err(CubeWriteError::CorruptStore(format!(
                     "mode field chunk {} has {} f32 values, expected {} for node_count={expected_nodes}",
@@ -1672,8 +1838,10 @@ impl ParametricCubeWriter {
     /// Read a single retained 3D equilibrium magnetization chunk
     /// (`fields/equilibrium_m/{case}.0.0`) as `[mx, my, mz]` per active node.
     ///
-    /// Returns `Ok(None)` when `store_equilibrium_m == false` or the case has no
-    /// retained equilibrium field chunk.
+    /// Returns `Ok(None)` when the case is `Pending`/`Failed` or when
+    /// `equilibrium_m_retained == false`. Fails closed with
+    /// [`CubeWriteError::CorruptStore`] if the manifest claims the chunk is
+    /// retained yet the file is missing or malformed.
     pub fn read_equilibrium_m_chunk(
         zarr_root: &Path,
         case_index: usize,
@@ -1687,14 +1855,19 @@ impl ParametricCubeWriter {
             });
         }
 
-        let path = Self::equilibrium_m_chunk_path(zarr_root, case_index);
-        if !path.exists() {
+        let slot = &manifest.cases[case_index];
+        if slot.status != CaseSlotStatus::Completed || !slot.equilibrium_m_retained {
             return Ok(None);
         }
-        let bytes = fs::read(&path).map_err(|source| CubeWriteError::Io {
-            path: path.clone(),
-            source,
-        })?;
+
+        let path = Self::equilibrium_m_chunk_path(zarr_root, case_index);
+        if !path.exists() {
+            return Err(CubeWriteError::CorruptStore(format!(
+                "manifest marks equilibrium_m retained for case {case_index}, but chunk {} is missing",
+                path.display()
+            )));
+        }
+        let bytes = read_bounded_bytes(&path, MAX_CHUNK_FILE_BYTES)?;
         if bytes.is_empty() || bytes.len() % 24 != 0 {
             return Err(CubeWriteError::CorruptStore(format!(
                 "equilibrium_m chunk {} has invalid byte length {} (expected non-zero multiple of 24)",
@@ -1708,7 +1881,7 @@ impl ParametricCubeWriter {
             .nominal_mesh
             .as_ref()
             .map(|m| m.node_count)
-            .or(manifest.cases[case_index].equilibrium_m_node_count);
+            .or(slot.equilibrium_m_node_count);
         if let Some(expected_nodes) = expected_nodes {
             if nodes.len() != expected_nodes {
                 return Err(CubeWriteError::CorruptStore(format!(
@@ -1722,24 +1895,37 @@ impl ParametricCubeWriter {
         Ok(Some(nodes))
     }
 
-    /// Canonical filesystem path of a 3D eigenmode chunk.
+    /// Canonical filesystem path of a 5D Zarr v3 eigenmode chunk
+    /// (`fields/eigenmodes_dm/{case}.{k}.{mode}.0.0`).
     pub fn mode_field_chunk_path(
         zarr_root: &Path,
         case_index: usize,
         k_index: usize,
         mode_index: usize,
     ) -> PathBuf {
-        zarr_root
-            .join("fields/eigenmodes_dm")
-            .join(format!("{case_index}.{k_index}.{mode_index}"))
+        zarr_root.join(mode_field_chunk_rel_path(case_index, k_index, mode_index))
     }
 
-    /// Canonical filesystem path of a 3D equilibrium magnetization chunk.
+    /// Canonical filesystem path of a 3D Zarr v3 equilibrium magnetization chunk
+    /// (`fields/equilibrium_m/{case}.0.0`).
     pub fn equilibrium_m_chunk_path(zarr_root: &Path, case_index: usize) -> PathBuf {
-        zarr_root
-            .join("fields/equilibrium_m")
-            .join(format!("{case_index}.0.0"))
+        zarr_root.join(equilibrium_m_chunk_rel_path(case_index))
     }
+}
+
+fn checked_product_bounded(dims: &[usize], label: &str) -> Result<usize, CubeWriteError> {
+    let mut acc = 1usize;
+    for &dim in dims {
+        acc = acc.checked_mul(dim).ok_or_else(|| {
+            CubeWriteError::InvalidSpecification(format!("{label} overflows usize"))
+        })?;
+    }
+    if acc > MAX_CUBE_ARRAY_ELEMENTS {
+        return Err(CubeWriteError::InvalidSpecification(format!(
+            "{label} ({acc}) exceeds safety bound {MAX_CUBE_ARRAY_ELEMENTS}"
+        )));
+    }
+    Ok(acc)
 }
 
 fn compute_completeness(
@@ -1779,17 +1965,17 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
             "axes must not be empty".to_string(),
         ));
     }
-    if spec.k_vectors_rad_per_m.is_empty() {
+    let k_count = spec.k_vectors_rad_per_m.len();
+    if k_count == 0 {
         return Err(CubeWriteError::InvalidSpecification(
             "k_vectors_rad_per_m must contain at least 1 wavevector (use [0,0,0] for K0)"
                 .to_string(),
         ));
     }
-    if spec.k_path_s_rad_per_m.len() != spec.k_vectors_rad_per_m.len() {
+    if spec.k_path_s_rad_per_m.len() != k_count {
         return Err(CubeWriteError::InvalidSpecification(format!(
-            "k_path_s_rad_per_m length ({}) must match k_vectors_rad_per_m length ({})",
+            "k_path_s_rad_per_m length ({}) must match k_vectors_rad_per_m length ({k_count})",
             spec.k_path_s_rad_per_m.len(),
-            spec.k_vectors_rad_per_m.len()
         )));
     }
     for (idx, kv) in spec.k_vectors_rad_per_m.iter().enumerate() {
@@ -1806,6 +1992,18 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
             )));
         }
     }
+
+    // Overflow & allocation safety checks on all cube array dimensions.
+    checked_product_bounded(&[spec.case_count, 3], "m_avg element count")?;
+    checked_product_bounded(&[k_count, 3], "k_vec element count")?;
+    checked_product_bounded(
+        &[spec.case_count, k_count, spec.mode_count],
+        "modal cube element count",
+    )?;
+    checked_product_bounded(
+        &[spec.case_count, k_count.saturating_sub(1), spec.mode_count],
+        "overlap_prev_k element count",
+    )?;
 
     spec.field_retention
         .validate()
@@ -1848,12 +2046,10 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
                 "axes[{idx}].components_per_entry must be >= 1"
             )));
         }
-        let expected_values = spec
-            .case_count
-            .checked_mul(axis.components_per_entry)
-            .ok_or_else(|| {
-                CubeWriteError::InvalidSpecification("axis element count overflow".to_string())
-            })?;
+        let expected_values = checked_product_bounded(
+            &[spec.case_count, axis.components_per_entry],
+            "axis values_si element count",
+        )?;
         if axis.values_si.len() != expected_values {
             return Err(CubeWriteError::InvalidSpecification(format!(
                 "axes[{idx}].values_si length ({}) must equal case_count * components_per_entry ({expected_values})",
@@ -1878,6 +2074,21 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
         }
     }
 
+    let axis0_len = spec.axes[0].shape[0];
+    let edge_axis0_steps = if axis0_len <= 1 {
+        0
+    } else {
+        (spec.case_count / axis0_len)
+            .checked_mul(axis0_len - 1)
+            .ok_or_else(|| {
+                CubeWriteError::InvalidSpecification("edge_axis0_steps overflow".to_string())
+            })?
+    };
+    checked_product_bounded(
+        &[edge_axis0_steps, k_count, spec.mode_count],
+        "overlap_prev_axis0 element count",
+    )?;
+
     if let Some(ref mesh) = spec.nominal_mesh {
         if mesh.topology_fingerprint.trim().is_empty() {
             return Err(CubeWriteError::InvalidSpecification(
@@ -1888,6 +2099,16 @@ fn validate_init_spec(spec: &ParametricCubeInitSpec) -> Result<(), CubeWriteErro
             return Err(CubeWriteError::InvalidSpecification(
                 "nominal_mesh.node_count and cell_count must be >= 1".to_string(),
             ));
+        }
+        let field_chunk_bytes = (mesh.node_count as u64)
+            .checked_mul(24)
+            .ok_or_else(|| {
+                CubeWriteError::InvalidSpecification("nominal_mesh chunk byte overflow".to_string())
+            })?;
+        if field_chunk_bytes > MAX_CHUNK_FILE_BYTES {
+            return Err(CubeWriteError::InvalidSpecification(format!(
+                "nominal_mesh single field chunk ({field_chunk_bytes} bytes) exceeds safety bound {MAX_CHUNK_FILE_BYTES}"
+            )));
         }
         if !matches!(mesh.discretization.as_str(), "fem" | "fdm") {
             return Err(CubeWriteError::InvalidSpecification(format!(
@@ -1926,7 +2147,7 @@ fn validate_completed_case_payload(
         )));
     }
 
-    // Strict execution lane provenance guard (fail-closed GPU-to-CPU check).
+    // Strict execution lane provenance guard (flat and nested `pools.rs` shapes).
     validate_execution_provenance(
         case_index,
         &payload.requested_execution,
@@ -1970,6 +2191,16 @@ fn validate_completed_case_payload(
                 "case {case_index}: equilibrium_m_nodes must not be empty when Some"
             )));
         }
+        let eq_bytes = (nodes.len() as u64).checked_mul(24).ok_or_else(|| {
+            CubeWriteError::InvalidPayload(format!(
+                "case {case_index}: equilibrium_m_nodes byte size overflow"
+            ))
+        })?;
+        if eq_bytes > MAX_CHUNK_FILE_BYTES {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "case {case_index}: equilibrium_m_nodes ({eq_bytes} bytes) exceeds limit {MAX_CHUNK_FILE_BYTES}"
+            )));
+        }
         if let Some(expected_nodes) = inferred_case_nodes {
             if nodes.len() != expected_nodes {
                 return Err(CubeWriteError::InvalidPayload(format!(
@@ -1987,7 +2218,7 @@ fn validate_completed_case_payload(
         }
     }
 
-    // Validate modal_scalars shape
+    // Validate modal_scalars shape and finiteness of ALL 7 scalar observables
     if manifest.mode_count == 0 {
         let non_empty = payload.modal_scalars.iter().any(|k| !k.is_empty());
         if non_empty || !payload.mode_fields_3d.is_empty() {
@@ -2011,10 +2242,26 @@ fn validate_completed_case_payload(
                     manifest.mode_count
                 )));
             }
+            for (m_idx, pt) in modes.iter().enumerate() {
+                let vals = [
+                    pt.freq_hz,
+                    pt.linewidth_hz,
+                    pt.eta_fmr,
+                    pt.bls_intensity,
+                    pt.ipr,
+                    pt.v_group_m_per_s,
+                    pt.ellipticity,
+                ];
+                if !vals.iter().all(|v| v.is_finite()) {
+                    return Err(CubeWriteError::InvalidPayload(format!(
+                        "case {case_index}: modal_scalars[{k_idx}][{m_idx}] contains non-finite values"
+                    )));
+                }
+            }
         }
     }
 
-    // Validate 3D mode fields bounds, uniqueness, dimensions, and finiteness
+    // Validate 3D mode fields bounds, modal_scalars correspondence, uniqueness, dimensions, and finiteness
     let mut seen_fields = BTreeSet::new();
     for field in &payload.mode_fields_3d {
         if field.k_index >= manifest.k_count {
@@ -2031,6 +2278,13 @@ fn validate_completed_case_payload(
                 len: manifest.mode_count,
             });
         }
+        let available_modes = payload.modal_scalars[field.k_index].len();
+        if field.mode_index >= available_modes {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "case {case_index}: mode_fields_3d references (k={}, mode={}) without corresponding modal_scalars entry (len={available_modes})",
+                field.k_index, field.mode_index
+            )));
+        }
         if !seen_fields.insert((field.k_index, field.mode_index)) {
             return Err(CubeWriteError::InvalidPayload(format!(
                 "case {case_index}: duplicate mode_fields_3d entry for (k={}, mode={})",
@@ -2045,6 +2299,19 @@ fn validate_completed_case_payload(
                 field.k_index,
                 field.mode_index,
                 field.dm_re_im_interleaved_f32.len()
+            )));
+        }
+        let field_bytes = (field.dm_re_im_interleaved_f32.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| {
+                CubeWriteError::InvalidPayload(format!(
+                    "case {case_index}: mode field byte size overflow"
+                ))
+            })?;
+        if field_bytes > MAX_CHUNK_FILE_BYTES {
+            return Err(CubeWriteError::InvalidPayload(format!(
+                "case {case_index}: mode field (k={}, mode={}) ({field_bytes} bytes) exceeds limit {MAX_CHUNK_FILE_BYTES}",
+                field.k_index, field.mode_index
             )));
         }
         let field_nodes = field.dm_re_im_interleaved_f32.len() / 6;
@@ -2069,6 +2336,76 @@ fn validate_completed_case_payload(
     Ok(())
 }
 
+fn extract_device_token(obj: &Map<String, Value>) -> Option<String> {
+    obj.get("device")
+        .or_else(|| obj.get("resolved_device"))
+        .or_else(|| obj.get("effective_device"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_backend_token(obj: &Map<String, Value>) -> Option<String> {
+    obj.get("backend")
+        .or_else(|| obj.get("resolved_backend"))
+        .or_else(|| obj.get("effective_backend"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn object_indicates_fallback(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("fallback_used")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    for key in ["resolved_fallback", "fallback"] {
+        if let Some(val) = obj.get(key) {
+            if val.as_bool() == Some(true) {
+                return true;
+            }
+            if let Some(fb_obj) = val.as_object() {
+                // Fail closed identically to `pools.rs`: any fallback object unless
+                // explicitly marked `"occurred": false` is treated as fallback occurred.
+                if fb_obj.get("occurred").and_then(Value::as_bool) != Some(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validate optional `gpu_uuid`: when the key is present and non-null, it MUST be
+/// a non-empty string. Local/unit payloads may omit `gpu_uuid`, whereas PCSS
+/// `proxima` / `fullmag.run_manifest.v1` receipts supply a physical `GPU-<uuid>`.
+fn validate_optional_gpu_uuid(
+    case_index: usize,
+    label: &str,
+    obj: &Map<String, Value>,
+) -> Result<(), CubeWriteError> {
+    if let Some(gpu_uuid_val) = obj.get("gpu_uuid") {
+        if !gpu_uuid_val.is_null() {
+            let valid = gpu_uuid_val
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !valid {
+                return Err(CubeWriteError::ExecutionLaneViolation {
+                    case_index,
+                    requested_device: "gpu".to_string(),
+                    resolved_device: "gpu".to_string(),
+                    reason: format!("{label}.gpu_uuid must be a non-empty string when present"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_execution_provenance(
     case_index: usize,
     requested: &Value,
@@ -2089,154 +2426,339 @@ fn validate_execution_provenance(
         .get("device")
         .or_else(|| req_obj.get("requested_device"))
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    let res_device = res_obj
-        .get("device")
-        .or_else(|| res_obj.get("resolved_device"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let req_backend = req_obj
+        .get("backend")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    let fallback_used = res_obj
-        .get("fallback_used")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
-    if req_device.as_deref() == Some("gpu") {
-        if res_device.as_deref() != Some("gpu") {
-            return Err(CubeWriteError::ExecutionLaneViolation {
-                case_index,
-                requested_device: "gpu".to_string(),
-                resolved_device: res_device.unwrap_or_else(|| "<missing>".to_string()),
-                reason: "forced GPU execution forbids silent CPU or non-GPU fallback".to_string(),
-            });
-        }
-        if fallback_used {
-            return Err(CubeWriteError::ExecutionLaneViolation {
-                case_index,
-                requested_device: "gpu".to_string(),
-                resolved_device: "gpu".to_string(),
-                reason:
-                    "resolved_execution.fallback_used=true is forbidden for forced GPU execution"
-                        .to_string(),
-            });
-        }
-        if let Some(gpu_uuid_val) = res_obj.get("gpu_uuid") {
-            if !gpu_uuid_val.is_null() {
-                let valid = gpu_uuid_val
-                    .as_str()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-                if !valid {
-                    return Err(CubeWriteError::ExecutionLaneViolation {
-                        case_index,
-                        requested_device: "gpu".to_string(),
-                        resolved_device: "gpu".to_string(),
-                        reason: "resolved_execution.gpu_uuid must be non-empty when present"
-                            .to_string(),
-                    });
+    // Collect either nested `pools.rs` execution objects (`effective_execution`,
+    // `command_resolved_execution`) or the flat top-level `resolved_execution` object.
+    let has_nested_keys = res_obj.contains_key("effective_execution")
+        || res_obj.contains_key("command_resolved_execution");
+    let mut exec_records: Vec<(&str, &Map<String, Value>)> = Vec::new();
+    if has_nested_keys {
+        for key in ["effective_execution", "command_resolved_execution"] {
+            if let Some(val) = res_obj.get(key) {
+                match val.as_object() {
+                    Some(obj) => exec_records.push((key, obj)),
+                    None => {
+                        return Err(CubeWriteError::ExecutionLaneViolation {
+                            case_index,
+                            requested_device: req_device
+                                .clone()
+                                .unwrap_or_else(|| "<unspecified>".to_string()),
+                            resolved_device: "<non-object>".to_string(),
+                            reason: format!(
+                                "resolved_execution.{key} must be a JSON object when present"
+                            ),
+                        });
+                    }
                 }
             }
         }
-    } else if req_device.as_deref() == Some("cpu") {
-        if let Some(res_dev) = res_device.as_deref() {
-            if res_dev != "cpu" {
+    } else {
+        exec_records.push(("resolved_execution", res_obj));
+    }
+
+    // If `pools.rs` recorded top-level `requested_device`, ensure it does not contradict
+    // an explicit non-auto `requested_execution.device`.
+    if let Some(top_req_dev) = res_obj
+        .get("requested_device")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ref authored_dev) = req_device {
+            if authored_dev != "auto" && top_req_dev != *authored_dev {
                 return Err(CubeWriteError::ExecutionLaneViolation {
                     case_index,
-                    requested_device: "cpu".to_string(),
-                    resolved_device: res_dev.to_string(),
-                    reason: "explicit CPU request cannot resolve to a non-CPU device".to_string(),
+                    requested_device: authored_dev.clone(),
+                    resolved_device: top_req_dev,
+                    reason: "resolved_execution.requested_device contradicts requested_execution.device"
+                        .to_string(),
                 });
             }
         }
     }
 
-    let req_backend = req_obj
-        .get("backend")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    let res_backend = res_obj
-        .get("backend")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if let (Some(req_b), Some(res_b)) = (req_backend.as_deref(), res_backend.as_deref()) {
-        if req_b != "auto" && res_b != req_b {
-            return Err(CubeWriteError::ExecutionLaneViolation {
-                case_index,
-                requested_device: req_device.unwrap_or_else(|| req_b.to_string()),
-                resolved_device: res_device.unwrap_or_else(|| res_b.to_string()),
-                reason: format!(
-                    "requested backend '{req_b}' does not match resolved backend '{res_b}'"
-                ),
-            });
+    // Cross-record consistency between `effective_execution` and `command_resolved_execution`.
+    let mut observed_device: Option<(&str, String)> = None;
+    let mut observed_backend: Option<(&str, String)> = None;
+    for &(label, obj) in &exec_records {
+        if let Some(dev) = extract_device_token(obj) {
+            if let Some((prev_label, ref prev_dev)) = observed_device {
+                if *prev_dev != dev {
+                    return Err(CubeWriteError::ExecutionLaneViolation {
+                        case_index,
+                        requested_device: req_device
+                            .clone()
+                            .unwrap_or_else(|| prev_dev.clone()),
+                        resolved_device: dev,
+                        reason: format!(
+                            "device mismatch between {prev_label} ('{prev_dev}') and {label}"
+                        ),
+                    });
+                }
+            } else {
+                observed_device = Some((label, dev));
+            }
+        }
+        if let Some(backend) = extract_backend_token(obj) {
+            if let Some((prev_label, ref prev_backend)) = observed_backend {
+                if *prev_backend != backend {
+                    return Err(CubeWriteError::ExecutionLaneViolation {
+                        case_index,
+                        requested_device: req_device
+                            .clone()
+                            .unwrap_or_else(|| prev_backend.clone()),
+                        resolved_device: backend,
+                        reason: format!(
+                            "backend mismatch between {prev_label} ('{prev_backend}') and {label}"
+                        ),
+                    });
+                }
+            } else {
+                observed_backend = Some((label, backend));
+            }
+        }
+    }
+
+    // Enforce device policy strictly for forced GPU and forced CPU.
+    match req_device.as_deref() {
+        Some("gpu") => {
+            if object_indicates_fallback(res_obj) {
+                return Err(CubeWriteError::ExecutionLaneViolation {
+                    case_index,
+                    requested_device: "gpu".to_string(),
+                    resolved_device: observed_device
+                        .as_ref()
+                        .map(|(_, d)| d.clone())
+                        .unwrap_or_else(|| "<missing>".to_string()),
+                    reason: "fallback indicator is forbidden for forced GPU execution".to_string(),
+                });
+            }
+            validate_optional_gpu_uuid(case_index, "resolved_execution", res_obj)?;
+
+            for &(label, obj) in &exec_records {
+                let dev = extract_device_token(obj);
+                if dev.as_deref() != Some("gpu") {
+                    return Err(CubeWriteError::ExecutionLaneViolation {
+                        case_index,
+                        requested_device: "gpu".to_string(),
+                        resolved_device: dev.unwrap_or_else(|| "<missing>".to_string()),
+                        reason: format!(
+                            "{label} resolved non-GPU or missing device when GPU was requested (fail-closed)"
+                        ),
+                    });
+                }
+                if object_indicates_fallback(obj) {
+                    return Err(CubeWriteError::ExecutionLaneViolation {
+                        case_index,
+                        requested_device: "gpu".to_string(),
+                        resolved_device: "gpu".to_string(),
+                        reason: format!(
+                            "{label} reported fallback occurred for forced GPU execution"
+                        ),
+                    });
+                }
+                validate_optional_gpu_uuid(case_index, label, obj)?;
+            }
+        }
+        Some("cpu") => {
+            for &(label, obj) in &exec_records {
+                let dev = extract_device_token(obj);
+                if dev.as_deref() != Some("cpu") {
+                    return Err(CubeWriteError::ExecutionLaneViolation {
+                        case_index,
+                        requested_device: "cpu".to_string(),
+                        resolved_device: dev.unwrap_or_else(|| "<missing>".to_string()),
+                        reason: format!(
+                            "{label} resolved missing or non-CPU device for explicit CPU request (fail-closed)"
+                        ),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Enforce explicit backend request (when authored and not "auto").
+    if let Some(req_b) = req_backend.as_deref() {
+        if req_b != "auto" {
+            for &(label, obj) in &exec_records {
+                if let Some(res_b) = extract_backend_token(obj) {
+                    if res_b != req_b {
+                        return Err(CubeWriteError::ExecutionLaneViolation {
+                            case_index,
+                            requested_device: req_device
+                                .clone()
+                                .unwrap_or_else(|| req_b.to_string()),
+                            resolved_device: observed_device
+                                .as_ref()
+                                .map(|(_, d)| d.clone())
+                                .unwrap_or(res_b.clone()),
+                            reason: format!(
+                                "requested backend '{req_b}' does not match {label} backend '{res_b}'"
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
 
     Ok(())
 }
 
-fn reset_case_branch_ids_if_needed(
+/// Fully invalidate all tracking artifacts touching `case_index` whenever that
+/// case is overwritten (`commit_case_result`) or marked failed (`mark_case_failed`).
+fn invalidate_tracking_for_case(
     zarr_root: &Path,
-    manifest: &ParametricCubeManifest,
+    manifest: &mut ParametricCubeManifest,
     case_index: usize,
 ) -> Result<(), CubeWriteError> {
-    let total = manifest.modal_element_count();
-    if total == 0 {
-        return Ok(());
+    let total_modal = manifest.checked_modal_element_count()?;
+    let case_modal_len = manifest.checked_case_modal_len()?;
+    let axis0_len = manifest.axis0_len();
+    let inner_len = if axis0_len > 0 && manifest.case_count % axis0_len == 0 {
+        manifest.case_count / axis0_len
+    } else {
+        1
+    };
+    let outer_idx = case_index / inner_len.max(1);
+    let inner_idx = case_index % inner_len.max(1);
+
+    let mut mutated_any_tracking = manifest.has_tracking;
+
+    // 1. Reset branch_id slice for `case_index` to -1
+    if total_modal > 0 {
+        let branch_path = zarr_root.join("parametric_cube/tracking/branch_id/c/0/0/0");
+        if branch_path.exists() {
+            let mut branch_ids = read_i32_array_or_fill(&branch_path, total_modal, -1)?;
+            let start = case_index * case_modal_len;
+            let end = start + case_modal_len;
+            if branch_ids[start..end].iter().any(|&v| v != -1) {
+                branch_ids[start..end].fill(-1);
+                atomic_write_bytes(zarr_root, &branch_path, &encode_i32_le(&branch_ids))?;
+                mutated_any_tracking = true;
+            }
+        }
     }
-    let path = zarr_root.join("parametric_cube/tracking/branch_id/c/0/0/0");
-    let mut branch_ids = read_i32_array_or_fill(&path, total, -1)?;
-    let case_stride = manifest.k_count * manifest.mode_count;
-    let start = case_index * case_stride;
-    let end = start + case_stride;
-    if branch_ids[start..end].iter().any(|&v| v != -1) {
-        branch_ids[start..end].fill(-1);
-        atomic_write_bytes(zarr_root, &path, &encode_i32_le(&branch_ids))?;
+
+    // 2. Reset incident outer-axis edges in `overlap_prev_axis0` to f64::NAN
+    let ov_axis0_len = manifest.checked_overlap_axis0_element_count()?;
+    if ov_axis0_len > 0 && axis0_len > 1 && case_modal_len > 0 {
+        let ov_path = zarr_root.join("parametric_cube/tracking/overlap_prev_axis0/c/0/0/0");
+        if ov_path.exists() {
+            let mut ov = read_f64_array_or_fill(&ov_path, ov_axis0_len, f64::NAN)?;
+            let mut changed = false;
+            let mut incident_steps = Vec::with_capacity(2);
+            if outer_idx > 0 {
+                incident_steps.push((outer_idx - 1) * inner_len + inner_idx);
+            }
+            if outer_idx + 1 < axis0_len {
+                incident_steps.push(outer_idx * inner_len + inner_idx);
+            }
+            for step_idx in incident_steps {
+                let start = step_idx * case_modal_len;
+                let end = start + case_modal_len;
+                if ov[start..end].iter().any(|v| !v.is_nan()) {
+                    ov[start..end].fill(f64::NAN);
+                    changed = true;
+                }
+            }
+            if changed {
+                atomic_write_bytes(zarr_root, &ov_path, &encode_f64_le(&ov))?;
+                mutated_any_tracking = true;
+            }
+        }
     }
+
+    // 3. Reset `case_index` slice in `overlap_prev_k` to f64::NAN
+    let ov_k_len = manifest.checked_overlap_k_element_count()?;
+    if ov_k_len > 0 && manifest.k_count > 1 && manifest.mode_count > 0 {
+        let ov_k_path = zarr_root.join("parametric_cube/tracking/overlap_prev_k/c/0/0/0");
+        if ov_k_path.exists() {
+            let mut ov_k = read_f64_array_or_fill(&ov_k_path, ov_k_len, f64::NAN)?;
+            let stride_k = (manifest.k_count - 1) * manifest.mode_count;
+            let start = case_index * stride_k;
+            let end = start + stride_k;
+            if ov_k[start..end].iter().any(|v| !v.is_nan()) {
+                ov_k[start..end].fill(f64::NAN);
+                atomic_write_bytes(zarr_root, &ov_k_path, &encode_f64_le(&ov_k))?;
+                mutated_any_tracking = true;
+            }
+        }
+    }
+
+    // 4. Prune switching boundaries touching `case_index`
+    if manifest.switching_boundary_count > 0 {
+        let sb_path = zarr_root.join(SWITCHING_BOUNDARIES_REL);
+        let mut boundaries: Vec<SwitchingBoundaryMarkerIR> = read_json_file(&sb_path)?;
+        let before = boundaries.len();
+        boundaries.retain(|m| {
+            let touches_case =
+                m.between_samples.0 == case_index || m.between_samples.1 == case_index;
+            let touches_outer = m.axis_index == 0
+                && (m.between_samples.0 == outer_idx || m.between_samples.1 == outer_idx);
+            !(touches_case || touches_outer)
+        });
+        if boundaries.len() != before {
+            write_json_atomic(zarr_root, &sb_path, &boundaries)?;
+            manifest.switching_boundary_count = boundaries.len();
+            mutated_any_tracking = true;
+        }
+    }
+
+    // 5. Prune plaquette holonomy warnings touching `outer_idx`
+    if manifest.plaquette_holonomy_warning_count > 0 {
+        let ph_path = zarr_root.join(PLAQUETTE_HOLONOMY_REL);
+        let mut warnings: Vec<PlaquetteHolonomyWarningIR> = read_json_file(&ph_path)?;
+        let before = warnings.len();
+        warnings.retain(|w| !(w.axis0_index == outer_idx || w.axis0_index + 1 == outer_idx));
+        if warnings.len() != before {
+            write_json_atomic(zarr_root, &ph_path, &warnings)?;
+            manifest.plaquette_holonomy_warning_count = warnings.len();
+            mutated_any_tracking = true;
+        }
+    }
+
+    if mutated_any_tracking {
+        manifest.has_tracking = false;
+    }
+
     Ok(())
 }
 
+/// Remove all per-case chunk files for `case_index`, restoring the Zarr v3
+/// sparse fill-value state (`NaN` / `0` / absent 3D chunks).
 fn reset_case_chunks_to_fill(
     zarr_root: &Path,
     manifest: &ParametricCubeManifest,
     case_index: usize,
 ) -> Result<(), CubeWriteError> {
-    atomic_write_bytes(
-        zarr_root,
-        &zarr_root.join(format!(
-            "parametric_cube/equilibrium_scalars/m_avg/c/{case_index}/0"
-        )),
-        &encode_f64_le(&[f64::NAN, f64::NAN, f64::NAN]),
-    )?;
+    remove_if_exists(&zarr_root.join(format!(
+        "parametric_cube/equilibrium_scalars/m_avg/c/{case_index}/0"
+    )))?;
 
-    let nan_scalar = encode_f64_le(&[f64::NAN]);
     for (name, _) in EQUILIBRIUM_SCALAR_ARRAYS {
-        atomic_write_bytes(
-            zarr_root,
-            &zarr_root.join(format!(
-                "parametric_cube/equilibrium_scalars/{name}/c/{case_index}"
-            )),
-            &nan_scalar,
-        )?;
+        remove_if_exists(&zarr_root.join(format!(
+            "parametric_cube/equilibrium_scalars/{name}/c/{case_index}"
+        )))?;
     }
 
-    let case_modal_len = manifest.k_count * manifest.mode_count;
-    if case_modal_len > 0 {
-        let nan_modal = encode_f64_le(&vec![f64::NAN; case_modal_len]);
+    if manifest.mode_count > 0 {
         for (name, _) in SPECTRUM_ARRAYS {
-            atomic_write_bytes(
-                zarr_root,
-                &zarr_root.join(format!(
-                    "parametric_cube/spectrum/{name}/c/{case_index}/0/0"
-                )),
-                &nan_modal,
-            )?;
+            remove_if_exists(&zarr_root.join(format!(
+                "parametric_cube/spectrum/{name}/c/{case_index}/0/0"
+            )))?;
         }
-        atomic_write_bytes(
-            zarr_root,
-            &zarr_root.join(format!(
-                "parametric_cube/tracking/field_retained_mask/c/{case_index}/0/0"
-            )),
-            &vec![0u8; case_modal_len],
-        )?;
+        remove_if_exists(&zarr_root.join(format!(
+            "parametric_cube/tracking/field_retained_mask/c/{case_index}/0/0"
+        )))?;
     }
 
     remove_if_exists(&ParametricCubeWriter::equilibrium_m_chunk_path(
@@ -2252,7 +2774,145 @@ fn reset_case_chunks_to_fill(
     Ok(())
 }
 
-fn publish_cube_and_study_manifest(
+/// Update `fields/{equilibrium_m,eigenmodes_dm}/zarr.json` when `nominal_mesh`
+/// is `None`, keeping uniform node counts synchronized and explicitly flagging
+/// heterogeneous `geometry_and_mesh` node counts without corrupting fixed shapes.
+fn sync_dynamic_field_array_metadata(
+    zarr_root: &Path,
+    manifest: &ParametricCubeManifest,
+) -> Result<(), CubeWriteError> {
+    let eq_counts: BTreeSet<usize> = manifest
+        .cases
+        .iter()
+        .filter(|s| s.status == CaseSlotStatus::Completed && s.equilibrium_m_retained)
+        .filter_map(|s| s.equilibrium_m_node_count)
+        .collect();
+    match eq_counts.len() {
+        0 => write_equilibrium_m_array_metadata(zarr_root, manifest.case_count, 0, None)?,
+        1 => {
+            let n = *eq_counts.iter().next().unwrap();
+            write_equilibrium_m_array_metadata(zarr_root, manifest.case_count, n, None)?;
+        }
+        _ => {
+            let min_n = *eq_counts.iter().next().unwrap();
+            let max_n = *eq_counts.iter().next_back().unwrap();
+            write_equilibrium_m_array_metadata(
+                zarr_root,
+                manifest.case_count,
+                0,
+                Some((min_n, max_n)),
+            )?;
+        }
+    }
+
+    let dm_counts: BTreeSet<usize> = manifest
+        .cases
+        .iter()
+        .filter(|s| s.status == CaseSlotStatus::Completed && s.retained_mode_chunks > 0)
+        .filter_map(|s| s.mode_field_node_count)
+        .collect();
+    match dm_counts.len() {
+        0 => write_eigenmodes_dm_array_metadata(
+            zarr_root,
+            manifest.case_count,
+            manifest.k_count,
+            manifest.mode_count,
+            0,
+            None,
+        )?,
+        1 => {
+            let n = *dm_counts.iter().next().unwrap();
+            write_eigenmodes_dm_array_metadata(
+                zarr_root,
+                manifest.case_count,
+                manifest.k_count,
+                manifest.mode_count,
+                n,
+                None,
+            )?;
+        }
+        _ => {
+            let min_n = *dm_counts.iter().next().unwrap();
+            let max_n = *dm_counts.iter().next_back().unwrap();
+            write_eigenmodes_dm_array_metadata(
+                zarr_root,
+                manifest.case_count,
+                manifest.k_count,
+                manifest.mode_count,
+                0,
+                Some((min_n, max_n)),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_equilibrium_m_array_metadata(
+    zarr_root: &Path,
+    case_count: usize,
+    node_count: usize,
+    variable_range: Option<(usize, usize)>,
+) -> Result<(), CubeWriteError> {
+    let mut attrs = json!({
+        "fullmag_chunk_key_format": "{case_index}.0.0",
+        "component_order": ["x", "y", "z"],
+        "si_unit": "1",
+        "variable_node_count": variable_range.is_some(),
+    });
+    if let Some((min_n, max_n)) = variable_range {
+        attrs["observed_node_count_range"] = json!([min_n, max_n]);
+        attrs["per_case_node_counts_in_manifest"] = json!(true);
+    }
+    write_json_atomic(
+        zarr_root,
+        &zarr_root.join("fields/equilibrium_m/zarr.json"),
+        &zarr_v3_array_metadata(
+            &[case_count, node_count, 3],
+            &[1, node_count.max(1), 3],
+            "float64",
+            json!("NaN"),
+            "v2",
+            ".",
+            attrs,
+        ),
+    )
+}
+
+fn write_eigenmodes_dm_array_metadata(
+    zarr_root: &Path,
+    case_count: usize,
+    k_count: usize,
+    mode_count: usize,
+    node_count: usize,
+    variable_range: Option<(usize, usize)>,
+) -> Result<(), CubeWriteError> {
+    let mut attrs = json!({
+        "fullmag_chunk_key_format": "{case_index}.{k_index}.{mode_index}.0.0",
+        "complex_layout": "interleaved_re_im_f32_le",
+        "component_order": ["x", "y", "z"],
+        "si_unit": "1",
+        "variable_node_count": variable_range.is_some(),
+    });
+    if let Some((min_n, max_n)) = variable_range {
+        attrs["observed_node_count_range"] = json!([min_n, max_n]);
+        attrs["per_case_node_counts_in_manifest"] = json!(true);
+    }
+    write_json_atomic(
+        zarr_root,
+        &zarr_root.join("fields/eigenmodes_dm/zarr.json"),
+        &zarr_v3_array_metadata(
+            &[case_count, k_count, mode_count, node_count, 3],
+            &[1, 1, 1, node_count.max(1), 3],
+            "complex64",
+            json!([0.0, 0.0]),
+            "v2",
+            ".",
+            attrs,
+        ),
+    )
+}
+
+fn write_cube_group_metadata(
     zarr_root: &Path,
     manifest: &ParametricCubeManifest,
 ) -> Result<(), CubeWriteError> {
@@ -2279,12 +2939,31 @@ fn publish_cube_and_study_manifest(
         zarr_root,
         &zarr_root.join(PARAMETRIC_CUBE_DIR).join(ROOT_ZARR_META),
         &cube_group,
-    )?;
+    )
+}
+
+/// Publish the single authoritative commit barrier (`fullmag-study-manifest.v1.json`)
+/// first, then update derived `parametric_cube/zarr.json`.
+fn publish_authoritative_manifest_then_cube_meta(
+    zarr_root: &Path,
+    manifest: &ParametricCubeManifest,
+) -> Result<(), CubeWriteError> {
     write_json_atomic(zarr_root, &zarr_root.join(STUDY_MANIFEST_FILE), manifest)?;
+    write_cube_group_metadata(zarr_root, manifest)?;
     Ok(())
 }
 
 fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest, CubeWriteError> {
+    let (manifest, _) = read_and_validate_manifest_with_sync_state(zarr_root)?;
+    Ok(manifest)
+}
+
+/// Read and validate `<stem>.zarr` metadata, returning `(manifest, cube_meta_stale)`
+/// where `cube_meta_stale == true` iff `parametric_cube/zarr.json` has a recoverable
+/// older revision (`cube_rev < manifest.revision`).
+fn read_and_validate_manifest_with_sync_state(
+    zarr_root: &Path,
+) -> Result<(ParametricCubeManifest, bool), CubeWriteError> {
     let root_meta: Value = read_json_file(&zarr_root.join(ROOT_ZARR_META))?;
     if root_meta.get("zarr_format").and_then(Value::as_u64) != Some(u64::from(ZARR_FORMAT_V3))
         || root_meta.get("node_type").and_then(Value::as_str) != Some("group")
@@ -2295,8 +2974,16 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
         )));
     }
 
-    let cube_meta: Value =
-        read_json_file(&zarr_root.join(PARAMETRIC_CUBE_DIR).join(ROOT_ZARR_META))?;
+    let cube_meta_path = zarr_root.join(PARAMETRIC_CUBE_DIR).join(ROOT_ZARR_META);
+    let cube_meta: Value = read_json_file(&cube_meta_path)?;
+    if cube_meta.get("zarr_format").and_then(Value::as_u64) != Some(u64::from(ZARR_FORMAT_V3))
+        || cube_meta.get("node_type").and_then(Value::as_str) != Some("group")
+    {
+        return Err(CubeWriteError::CorruptStore(format!(
+            "{} is not a valid Zarr v3 group",
+            cube_meta_path.display()
+        )));
+    }
     let cube_attrs = cube_meta.get("attributes").ok_or_else(|| {
         CubeWriteError::CorruptStore("parametric_cube/zarr.json missing attributes".to_string())
     })?;
@@ -2305,6 +2992,14 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
             "parametric_cube/zarr.json schema mismatch (expected {PARAMETRIC_CUBE_SCHEMA_V1})"
         )));
     }
+    let cube_rev = cube_attrs
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            CubeWriteError::CorruptStore(
+                "parametric_cube/zarr.json missing integer revision".to_string(),
+            )
+        })?;
 
     let manifest: ParametricCubeManifest = read_json_file(&zarr_root.join(STUDY_MANIFEST_FILE))?;
     if manifest.schema != FULLMAG_STUDY_MANIFEST_SCHEMA_V1 {
@@ -2319,9 +3014,10 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
             manifest.cube_schema
         )));
     }
-    if cube_attrs.get("revision").and_then(Value::as_u64) != Some(manifest.revision) {
+    if cube_rev > manifest.revision {
         return Err(CubeWriteError::CorruptStore(format!(
-            "revision mismatch between parametric_cube/zarr.json and {STUDY_MANIFEST_FILE}"
+            "parametric_cube/zarr.json revision ({cube_rev}) exceeds authoritative {STUDY_MANIFEST_FILE} revision ({})",
+            manifest.revision
         )));
     }
     if manifest.case_count == 0 || manifest.cases.len() != manifest.case_count {
@@ -2346,20 +3042,40 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
         .validate()
         .map_err(CubeWriteError::CorruptStore)?;
 
+    let mut seen_axes = BTreeSet::new();
     for (idx, axis) in manifest.axes.iter().enumerate() {
+        if axis.index != idx {
+            return Err(CubeWriteError::CorruptStore(format!(
+                "manifest axes[{idx}].index is {}, expected {idx}",
+                axis.index
+            )));
+        }
         validate_axis_name(&axis.name).map_err(|msg| {
             CubeWriteError::CorruptStore(format!("manifest axes[{idx}].name invalid: {msg}"))
         })?;
-        validate_axis_name(&axis.array_name).map_err(|msg| {
-            CubeWriteError::CorruptStore(format!(
-                "manifest axes[{idx}].array_name invalid: {msg}"
-            ))
-        })?;
+        if !seen_axes.insert(axis.name.as_str()) {
+            return Err(CubeWriteError::CorruptStore(format!(
+                "manifest contains duplicate axis name '{}'",
+                axis.name
+            )));
+        }
+        let expected_array_name = format!("axis_{idx:02}_{}", axis.name);
+        if axis.array_name != expected_array_name {
+            return Err(CubeWriteError::CorruptStore(format!(
+                "manifest axes[{idx}].array_name '{}' does not match expected '{expected_array_name}'",
+                axis.array_name
+            )));
+        }
         if axis.components_per_entry == 0 {
             return Err(CubeWriteError::CorruptStore(format!(
                 "manifest axes[{idx}].components_per_entry must be >= 1"
             )));
         }
+        checked_product_bounded(
+            &[manifest.case_count, axis.components_per_entry],
+            "manifest axis element count",
+        )
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
         if axis.shape.is_empty()
             || axis.shape.contains(&0)
             || manifest.case_count % axis.shape[0] != 0
@@ -2370,6 +3086,21 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
             )));
         }
     }
+
+    // Overflow & allocation safety checks on deserialized dimensions
+    checked_product_bounded(&[manifest.case_count, 3], "manifest m_avg count")
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
+    checked_product_bounded(&[manifest.k_count, 3], "manifest k_vec count")
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
+    manifest
+        .checked_modal_element_count()
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
+    manifest
+        .checked_overlap_axis0_element_count()
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
+    manifest
+        .checked_overlap_k_element_count()
+        .map_err(|e| CubeWriteError::CorruptStore(e.to_string()))?;
 
     for (idx, slot) in manifest.cases.iter().enumerate() {
         if slot.case_index != idx {
@@ -2405,7 +3136,8 @@ fn read_and_validate_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest
         }
     }
 
-    Ok(manifest)
+    let cube_meta_stale = cube_rev < manifest.revision;
+    Ok((manifest, cube_meta_stale))
 }
 
 fn zarr_v3_group_metadata(attributes: Value) -> Value {
@@ -2465,11 +3197,32 @@ fn write_json_atomic<T: Serialize + ?Sized>(
     atomic_write_bytes(zarr_root, target_path, &bytes)
 }
 
-fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, CubeWriteError> {
-    let bytes = fs::read(path).map_err(|source| CubeWriteError::Io {
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, CubeWriteError> {
+    let meta = fs::metadata(path).map_err(|source| CubeWriteError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if !meta.is_file() {
+        return Err(CubeWriteError::CorruptStore(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(CubeWriteError::CorruptStore(format!(
+            "file {} size ({} bytes) exceeds safety bound {max_bytes}",
+            path.display(),
+            meta.len()
+        )));
+    }
+    fs::read(path).map_err(|source| CubeWriteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, CubeWriteError> {
+    let bytes = read_bounded_bytes(path, MAX_MANIFEST_JSON_BYTES)?;
     serde_json::from_slice(&bytes).map_err(|source| CubeWriteError::Json {
         path: path.to_path_buf(),
         source,
@@ -2573,7 +3326,6 @@ fn remove_if_exists(path: &Path) -> Result<(), CubeWriteError> {
 
 fn cleanup_staging_dir(zarr_root: &Path) {
     let staging = zarr_root.join(STAGING_DIR);
-    // `remove_dir` only succeeds when empty, so concurrent/unlinked files are never harmed.
     let _ = fs::remove_dir(staging);
 }
 
@@ -2588,9 +3340,11 @@ fn encode_f64_le(values: &[f64]) -> Vec<u8> {
 fn decode_f64_le(bytes: &[u8]) -> Vec<f64> {
     bytes
         .chunks_exact(8)
-        .map(|chunk| f64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]))
+        .map(|chunk| {
+            f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
         .collect()
 }
 
@@ -2625,11 +3379,10 @@ fn decode_i32_le(bytes: &[u8]) -> Vec<i32> {
 }
 
 fn read_f64_array(path: &Path, expected_len: usize) -> Result<Vec<f64>, CubeWriteError> {
-    let bytes = fs::read(path).map_err(|source| CubeWriteError::Io {
-        path: path.to_path_buf(),
-        source,
+    let expected_bytes = expected_len.checked_mul(8).ok_or_else(|| {
+        CubeWriteError::CorruptStore("float64 expected byte size overflow".to_string())
     })?;
-    let expected_bytes = expected_len * 8;
+    let bytes = read_bounded_bytes(path, MAX_CHUNK_FILE_BYTES)?;
     if bytes.len() != expected_bytes {
         return Err(CubeWriteError::CorruptStore(format!(
             "float64 chunk {} has {} bytes, expected {expected_bytes}",
@@ -2659,11 +3412,10 @@ fn read_i32_array_or_fill(
     if !path.exists() {
         return Ok(vec![fill; expected_len]);
     }
-    let bytes = fs::read(path).map_err(|source| CubeWriteError::Io {
-        path: path.to_path_buf(),
-        source,
+    let expected_bytes = expected_len.checked_mul(4).ok_or_else(|| {
+        CubeWriteError::CorruptStore("int32 expected byte size overflow".to_string())
     })?;
-    let expected_bytes = expected_len * 4;
+    let bytes = read_bounded_bytes(path, MAX_CHUNK_FILE_BYTES)?;
     if bytes.len() != expected_bytes {
         return Err(CubeWriteError::CorruptStore(format!(
             "int32 chunk {} has {} bytes, expected {expected_bytes}",
@@ -2674,18 +3426,8 @@ fn read_i32_array_or_fill(
     Ok(decode_i32_le(&bytes))
 }
 
-fn read_u8_array_or_fill(
-    path: &Path,
-    expected_len: usize,
-    fill: u8,
-) -> Result<Vec<u8>, CubeWriteError> {
-    if !path.exists() {
-        return Ok(vec![fill; expected_len]);
-    }
-    let bytes = fs::read(path).map_err(|source| CubeWriteError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+fn read_u8_array(path: &Path, expected_len: usize) -> Result<Vec<u8>, CubeWriteError> {
+    let bytes = read_bounded_bytes(path, MAX_CHUNK_FILE_BYTES)?;
     if bytes.len() != expected_len {
         return Err(CubeWriteError::CorruptStore(format!(
             "uint8 chunk {} has {} bytes, expected {expected_len}",

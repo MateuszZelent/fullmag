@@ -60,12 +60,14 @@ pub use modal_eigen_manifest::{
     MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES, MODAL_EIGEN_MANIFEST_SCHEMA_V2,
 };
 pub use parametric_cube_writer::{
-    should_retain_mode_field, CaseFailureRecord, CaseSlotStatus, CommittedCubeRevision,
-    CompletedCasePayload, CubeCompleteness, CubeWriteError, EquilibriumScalarsPayload,
-    ModalPointScalarsPayload, ModeField3DPayload, NominalMeshIdentity, ParametricAxisData,
-    ParametricAxisInitSpec, ParametricAxisManifestEntry, ParametricCaseSlotManifest,
-    ParametricCubeInitSpec, ParametricCubeManifest, ParametricCubeSnapshot, ParametricCubeWriter,
-    FULLMAG_STUDY_MANIFEST_SCHEMA_V1, PARAMETRIC_CUBE_SCHEMA_V1,
+    equilibrium_m_chunk_rel_path, mode_field_chunk_rel_path, should_retain_mode_field,
+    CaseFailureRecord, CaseSlotStatus, CommittedCubeRevision, CompletedCasePayload,
+    CubeCompleteness, CubeWriteError, EquilibriumScalarsPayload, ModalPointScalarsPayload,
+    ModeField3DPayload, NominalMeshIdentity, ParametricAxisData, ParametricAxisInitSpec,
+    ParametricAxisManifestEntry, ParametricCaseSlotManifest, ParametricCubeInitSpec,
+    ParametricCubeManifest, ParametricCubeSnapshot, ParametricCubeWriter,
+    FULLMAG_STUDY_MANIFEST_SCHEMA_V1, MAX_CHUNK_FILE_BYTES, MAX_CUBE_ARRAY_ELEMENTS,
+    MAX_MANIFEST_JSON_BYTES, PARAMETRIC_CUBE_SCHEMA_V1,
 };
 
 mod study_execution_materialization;
