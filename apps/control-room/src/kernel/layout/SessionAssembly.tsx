@@ -1,144 +1,45 @@
 "use client";
 
 import { Check, House, Layers3, Pause, Play, RotateCcw, RotateCw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
 import { useHomeAppearance } from "./homeAppearance";
 import { homeView } from "./homeView";
-import {
-  assemblyPhase,
-  claimAssemblyCanvas,
-  createAssemblyRenderer,
-  startupFrame,
-  startupProgress,
-  paintStartupProgress,
-} from "./sessionAssembly";
+import { assemblyPlayer, presentAssembly } from "./sessionAssembly";
 
 export function AssemblyModel({
   failed,
-  onAssembled,
+  onAssemblyChange,
 }: {
   readonly failed: boolean;
-  readonly onAssembled?: () => void;
+  readonly onAssemblyChange?: (assembled: boolean) => void;
 }) {
-  const startup = !!onAssembled;
-  const clock = useRef({ seconds: 0, azimuth: 0 });
+  const startup = !!onAssemblyChange;
   const { motion } = useHomeAppearance();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const phase = useRef<HTMLSpanElement>(null);
-  const controls = useRef<{
-    rotate: (radians: number) => void;
-    pause: (value: boolean) => void;
-  } | null>(null);
+  const controls = useRef<ReturnType<typeof assemblyPlayer>>(null);
   const [paused, setPaused] = useState(false);
   const [animated, setAnimated] = useState(false);
-  const pauseRequested = useRef(false);
   const drag = useRef<number | null>(null);
 
   useEffect(() => {
-    const element = canvas.current;
-    const context = element?.getContext?.("2d");
-    // A missing canvas or unmeasurable stage must never trap the user.
-    if (!element || !context || typeof ResizeObserver === "undefined") {
-      onAssembled?.();
+    const player = canvas.current && assemblyPlayer(canvas.current);
+    controls.current = player;
+    return () => {
+      player?.dispose();
+      controls.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Missing canvas support must never trap the user behind the overlay.
+    if (!controls.current) {
+      onAssemblyChange?.(true);
       return;
     }
-    const bar = startup ? (element.closest("dialog")?.querySelector("progress") ?? null) : null;
-    let finished = false;
-    const draw = createAssemblyRenderer(context);
-    const prelude = claimAssemblyCanvas(element);
-    if (prelude) clock.current = prelude;
-    phase.current?.removeAttribute("data-assembly-phase");
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const forced = window.matchMedia("(forced-colors: active)");
-    const root = document.documentElement;
-    let previous = 0,
-      time = clock.current.seconds,
-      azimuth = clock.current.azimuth,
-      frame = 0,
-      width = 0,
-      height = 0;
-    let running = !pauseRequested.current;
-    const canAnimate = () => !failed && motion && !reduced.matches && !forced.matches;
-    const renderFrame = (now: number) => {
-      frame = 0;
-      if (document.hidden || !width || !height || forced.matches) return;
-      const moving = canAnimate() && running;
-      // Cap the illustrative canvas to 30 fps. A hidden tab never catches up.
-      if (moving) frame = requestAnimationFrame(renderFrame);
-      if (moving && previous && now - previous < 32) return;
-      if (moving && previous) time += Math.min(80, now - previous) / 1000;
-      previous = now;
-      clock.current.seconds = time;
-      clock.current.azimuth = azimuth;
-      const t = failed ? 3.9 : !canAnimate() ? 11 : startup ? startupFrame(time) : time;
-      draw(
-        t,
-        width,
-        height,
-        root.dataset.theme === "light",
-        azimuth + Math.max(0, t - 10) * 0.17,
-        failed,
-      );
-      // Keep the server-rendered guide until the first non-empty frame.
-      if (!element.hasAttribute("data-drawn")) element.setAttribute("data-drawn", "");
-      if (onAssembled && !failed && !finished) {
-        paintStartupProgress(bar, startupProgress(t, false));
-        if (startupProgress(t, true) === 100) {
-          finished = true;
-          onAssembled();
-        }
-      }
-      const label = failed ? "Paused" : assemblyPhase(t);
-      if (phase.current && phase.current.textContent !== label) phase.current.textContent = label;
-    };
-    const refresh = () => {
-      if (frame) cancelAnimationFrame(frame);
-      previous = 0;
-      renderFrame(performance.now());
-    };
-    const update = () => {
-      if (forced.matches) onAssembled?.();
-      setAnimated(canAnimate());
-      refresh();
-    };
-    controls.current = {
-      rotate(delta) {
-        azimuth += delta;
-        refresh();
-      },
-      pause(value) {
-        pauseRequested.current = value;
-        running = !value;
-        refresh();
-      },
-    };
-    const resize = new ResizeObserver(([entry]) => {
-      width = entry.contentRect.width;
-      height = entry.contentRect.height;
-      const scale = Math.min(window.devicePixelRatio || 1, 2);
-      element.width = Math.round(width * scale);
-      element.height = Math.round(height * scale);
-      refresh();
-    });
-    resize.observe(element);
-    const theme = new MutationObserver(refresh);
-    theme.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-    document.addEventListener("visibilitychange", refresh);
-    reduced.addEventListener("change", update);
-    forced.addEventListener("change", update);
-    update();
-    return () => {
-      if (frame) cancelAnimationFrame(frame);
-      resize.disconnect();
-      theme.disconnect();
-      controls.current = null;
-      document.removeEventListener("visibilitychange", refresh);
-      reduced.removeEventListener("change", update);
-      forced.removeEventListener("change", update);
-    };
-  }, [failed, motion, onAssembled, startup]);
+    controls.current.connect({ motion, failed, onAssemblyChange, onMotionChange: setAnimated });
+  }, [failed, motion, onAssemblyChange]);
 
   return (
     <div className="fm-assembly__stage">
@@ -192,7 +93,7 @@ export function AssemblyModel({
           <Layers3 size={15} />
           Sample model · 03 layers
         </span>
-        <span ref={phase} data-assembly-phase="" suppressHydrationWarning />
+        <span data-assembly-phase="" suppressHydrationWarning />
       </div>
       <div className="fm-assembly__controls" role="group" aria-label="Sample model">
         <Button
@@ -252,8 +153,6 @@ export function SessionAssembly({
   const { motion } = useHomeAppearance();
   const cover = useRef<HTMLDialogElement>(null);
   const [assembled, setAssembled] = useState(false);
-  const finishModel = useCallback(() => setAssembled(true), []);
-  const progress = useRef<HTMLProgressElement>(null);
   const connecting = target === "session";
   const waiting = checking || connecting;
   const failed = !!error;
@@ -269,80 +168,7 @@ export function SessionAssembly({
 
   useEffect(() => {
     if (waiting || !assembled) return;
-    const dialog = cover.current;
-    const shell = dialog?.parentElement;
-    const bar = progress.current;
-    if (
-      !dialog ||
-      !shell ||
-      typeof MutationObserver === "undefined" ||
-      typeof requestAnimationFrame === "undefined"
-    ) {
-      onPresented();
-      return;
-    }
-    // A resolved session is independent of lazy module readiness. Observe the
-    // committed Suspense fallbacks, including the menu, until the target is painted.
-    let frame = 0,
-      cancelled = false;
-    let fade: Animation | undefined;
-    const pending = () => shell.querySelector("[data-fm-slot-loading]");
-    const reveal = () => {
-      frame = 0;
-      if (cancelled || pending()) return;
-      paintStartupProgress(bar, startupProgress(10, true));
-      dialog.setAttribute("data-complete", "");
-      if (
-        !motion ||
-        !dialog.animate ||
-        window.matchMedia("(prefers-reduced-motion: reduce), (forced-colors: active)").matches
-      ) {
-        onPresented();
-        return;
-      }
-      const effect = dialog.animate([{ opacity: 1 }, { opacity: 0 }], {
-        delay: 180,
-        duration: 760,
-        easing: "cubic-bezier(.4,0,.2,1)",
-        fill: "forwards",
-      });
-      fade = effect;
-      void effect.finished.then(
-        () => {
-          if (!cancelled && fade === effect && !pending()) onPresented();
-        },
-        () => {},
-      );
-    };
-    const check = () => {
-      if (pending()) {
-        if (frame) cancelAnimationFrame(frame);
-        frame = 0;
-        if (fade) {
-          fade.cancel();
-          dialog.removeAttribute("data-complete");
-          paintStartupProgress(bar, startupProgress(10, false));
-          fade = undefined;
-        }
-      } else if (!frame && !fade) {
-        frame = requestAnimationFrame(() => {
-          frame = requestAnimationFrame(reveal);
-        });
-      }
-    };
-    const observer = new MutationObserver(check);
-    observer.observe(shell, { childList: true, subtree: true });
-    check();
-    return () => {
-      cancelled = true;
-      observer.disconnect();
-      if (frame) cancelAnimationFrame(frame);
-      fade?.cancel();
-      if (dialog.isConnected) {
-        dialog.removeAttribute("data-complete");
-        paintStartupProgress(bar, startupProgress(10, false));
-      }
-    };
+    return presentAssembly(cover.current, motion, onPresented);
   }, [assembled, motion, onPresented, target, waiting]);
 
   const detail =
@@ -375,7 +201,7 @@ export function SessionAssembly({
         <span aria-hidden="true" />
         Fullmag
       </div>
-      <AssemblyModel failed={failed} onAssembled={finishModel} />
+      <AssemblyModel failed={failed} onAssemblyChange={setAssembled} />
       <div className="fm-assembly__copy" role="status">
         <h1 id="fm-assembly-title">
           {error
@@ -391,7 +217,6 @@ export function SessionAssembly({
       <div className="fm-assembly__milestones">
         <div className="fm-assembly__meter" data-percent="0" suppressHydrationWarning hidden={failed}>
           <progress
-            ref={progress}
             max={100}
             value={0}
             aria-label="Startup progress"
