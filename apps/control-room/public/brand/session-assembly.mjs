@@ -661,7 +661,8 @@ function assemblySurface(canvas, report, unavailable) {
           fallback();
         }
       };
-      timer = setTimeout(fallback, 2200);
+      // Never leave the guide waiting on a slow secondary request.
+      timer = setTimeout(fallback, 450);
     } catch {
       fallback();
     }
@@ -669,6 +670,10 @@ function assemblySurface(canvas, report, unavailable) {
     fallback();
   }
   return {
+    acceptInput() {
+      // A gesture before the worker handshake needs a picture on the next frame.
+      if (worker && !transferred) fallback();
+    },
     update(next) {
       state = next;
       if (transferred) worker?.postMessage({ state });
@@ -684,15 +689,17 @@ function assemblySurface(canvas, report, unavailable) {
 
 // Bind once to the server-rendered elements. React must not replay a drag,
 // replace the camera, or install a second set of handlers during hydration.
-function bindAssemblyInput(canvas, rotate, pause, dragging) {
+function bindAssemblyInput(canvas, { acceptInput, rotate, pause, dragging }) {
   const events = new AbortController();
   const options = { signal: events.signal };
   let pointer = null, x = 0;
   canvas.addEventListener("pointerdown", (event) => {
     if (!event.isPrimary || event.button !== 0 || pointer !== null) return;
+    acceptInput();
     canvas.setPointerCapture(event.pointerId);
     pointer = event.pointerId;
     x = event.clientX;
+    canvas.setAttribute("data-dragging", "");
     dragging(true);
   }, options);
   canvas.addEventListener("pointermove", (event) => {
@@ -703,6 +710,7 @@ function bindAssemblyInput(canvas, rotate, pause, dragging) {
   const release = (event) => {
     if (event.pointerId !== pointer) return;
     pointer = null;
+    canvas.removeAttribute("data-dragging");
     dragging(false);
   };
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
@@ -710,6 +718,7 @@ function bindAssemblyInput(canvas, rotate, pause, dragging) {
   }
   const controls = canvas.parentElement.querySelector(".fm-assembly__controls");
   controls?.addEventListener("click", (event) => {
+    acceptInput();
     const button = event.target.closest("button");
     switch (button?.dataset.assemblyAction) {
       case "left": rotate(-0.33); break;
@@ -805,12 +814,12 @@ export function assemblyPlayer(canvas, initialMotion = true) {
     publish();
   }
 
-  const unbind = bindAssemblyInput(
-    canvas,
-    (delta) => { azimuth += delta; updateScene(); },
-    () => { paused = !paused; refresh(); },
-    (active) => { dragging = active; publish(); },
-  );
+  const unbind = bindAssemblyInput(canvas, {
+    acceptInput: surface.acceptInput,
+    rotate(delta) { azimuth += delta; updateScene(); },
+    pause() { paused = !paused; refresh(); },
+    dragging(active) { dragging = active; publish(); },
+  });
   const size = new ResizeObserver(([entry]) => {
     width = entry.contentRect.width;
     height = entry.contentRect.height;
@@ -915,6 +924,10 @@ export function presentAssembly(dialog, motion, onPresented) {
     fade?.cancel();
     fade = null;
     dialog.removeAttribute("data-complete");
+    // A real readiness change invalidates the last tenth. A gesture only
+    // suspends presentation, so leave the current value in place for resume.
+    const holding = dialog.querySelector("canvas[data-paused], canvas[data-dragging]");
+    if (bar?.value > 90 && (pending() || !holding)) paintStartupProgress(bar, 90);
   }
 
   function reveal(now) {

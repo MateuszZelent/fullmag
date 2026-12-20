@@ -118,7 +118,7 @@ dialog.fm-assembly::backdrop {
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .fm-assembly__stage canvas:not([data-drawn]) + .fm-assembly__guide .fm-assembly__trace {
+  .fm-assembly__stage canvas:not([data-drawn], [data-paused]) + .fm-assembly__guide .fm-assembly__trace {
     animation: fm-assembly-trace 1.8s linear infinite;
   }
   .fm-assembly__guide {

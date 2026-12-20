@@ -67,11 +67,11 @@ export async function checkSessionAssembly(page, url) {
   return sample;
 }
 
-/** Hold only Next's scripts, leaving the server-rendered page and native player intact. */
+/** Exercise native input even when both Next and the optional worker are late. */
 export async function checkEarlyInput(page, url) {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
-  const scripts = /\/_next\/.*\.js(?:\?|$)/;
+  const scripts = /\/(?:_next\/.*\.js|brand\/session-assembly\.worker\.mjs)(?:\?|$)/;
   const pending = new Set();
   const hold = (route) => {
     const operation = gate.then(() => route.continue());
@@ -79,7 +79,7 @@ export async function checkEarlyInput(page, url) {
     return operation;
   };
   await page.route(scripts, hold);
-  const model = page.locator("canvas[data-startup-model][data-drawn]");
+  const model = page.locator("canvas[data-startup-model][data-interactive]");
   const meter = page.locator("dialog.fm-assembly progress");
   const phase = page.locator("[data-assembly-phase]");
   const progress = () => meter.evaluate((el) => el.value);
@@ -89,7 +89,6 @@ export async function checkEarlyInput(page, url) {
     await page.goto(url, { waitUntil: "commit", timeout: 120_000 });
     await model.waitFor({ timeout: 30_000 });
     assert.equal(await page.locator("dialog.fm-assembly").evaluate((el) => el.open), false);
-    await page.waitForFunction(() => document.querySelector("progress")?.value >= 10);
     const box = await model.boundingBox();
     assert.ok(box?.width && box.height);
     await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.5);
@@ -101,6 +100,7 @@ export async function checkEarlyInput(page, url) {
     await page.mouse.up();
     assert.equal(await model.getAttribute("data-captured"), "yes", "Drag must work before hydration");
     await model.evaluate((el) => { delete el.dataset.captured; });
+    await page.waitForFunction(() => document.querySelector("progress")?.value >= 10);
     await pause.click({ timeout: 3000 });
     await play.waitFor({ timeout: 3000 });
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -124,7 +124,20 @@ export async function checkEarlyInput(page, url) {
     await Promise.all(pending);
     await page.unroute(scripts, hold);
   }
-  await page.locator("dialog.fm-assembly").waitFor({ state: "detached", timeout: 90_000 });
+  // A late Suspense fallback during the fade must keep the overlay in place.
+  const complete = page.locator("dialog.fm-assembly[data-complete]");
+  await complete.waitFor({ state: "attached", timeout: 90_000 });
+  await complete.evaluate((dialog) => {
+    const marker = document.createElement("span");
+    marker.hidden = true;
+    marker.setAttribute("data-fm-slot-loading", "");
+    marker.id = "smoke-late-slot";
+    dialog.parentElement.append(marker);
+  });
+  await complete.waitFor({ state: "detached", timeout: 3000 });
+  assert.equal(await progress(), 90, "A pending slot must invalidate the final tenth");
+  await page.locator("#smoke-late-slot").evaluate((marker) => marker.remove());
+  await page.locator("dialog.fm-assembly").waitFor({ state: "detached", timeout: 10_000 });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
