@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { expandSweepCases } from "@/shared/domain/study/sweepLoopModel";
 import { runScopedViewTransition } from "@/shared/utils/scopedViewTransition";
 
 import {
@@ -841,5 +842,67 @@ describe("SweepLoopStageSpec (8-slot Inspector) and SweepCasePreviewTable", () =
       value: matchMediaOriginal,
     });
     delete (document as unknown as Record<string, unknown>).startViewTransition;
+  });
+
+  it("matches ADR 0093 §4 outer-axis stride retention with mandatory endpoints in 1D and 2D product sweeps", () => {
+    // 1D: 11 points, stride 3 -> indices 0, 3, 6, 9 AND final endpoint 10 retained (5 retained)
+    const rows1d = expandSweepCases(
+      [
+        {
+          name: "H_ext",
+          generator: {
+            kind: "linspace",
+            start_si: 0,
+            stop_si: 1000,
+            count: 11,
+          },
+          si_unit: "A/m",
+          display_unit: "mT",
+          values_si: [],
+        },
+      ],
+      "product",
+      { kind: "independent" },
+      { policy: "stride", stride: 3, store_equilibrium_m: true },
+      50,
+    );
+    expect(rows1d).toHaveLength(11);
+    const retained1d = rows1d
+      .filter((r) => r.retain3DField)
+      .map((r) => r.caseIndex);
+    expect(retained1d).toEqual([0, 3, 6, 9, 10]);
+
+    // 2D product: 4 outer × 3 inner = 12 cases, stride 2 -> outer rows 0, 2, AND endpoint 3
+    // retained across ALL 3 inner slices (9 of 12 cases retained; outer row 1 omitted).
+    const rows2d = expandSweepCases(
+      [
+        {
+          name: "B_ext",
+          generator: { kind: "linspace", start_si: 0, stop_si: 300, count: 4 },
+          si_unit: "A/m",
+          display_unit: "mT",
+          values_si: [],
+        },
+        {
+          name: "angle",
+          generator: { kind: "explicit_list", values_si: [0, 0.5, 1.0] },
+          si_unit: "rad",
+          display_unit: "deg",
+          values_si: [0, 0.5, 1.0],
+        },
+      ],
+      "product",
+      { kind: "independent" },
+      { policy: "stride", stride: 2, store_equilibrium_m: true },
+      50,
+    );
+    expect(rows2d).toHaveLength(12);
+    const retainedOuterIndices = rows2d
+      .filter((r) => r.retain3DField)
+      .map((r) => r.tupleIndices[0]);
+    expect(retainedOuterIndices).toEqual([0, 0, 0, 2, 2, 2, 3, 3, 3]);
+    expect(rows2d.filter((r) => !r.retain3DField).map((r) => r.tupleIndices[0])).toEqual([
+      1, 1, 1,
+    ]);
   });
 });

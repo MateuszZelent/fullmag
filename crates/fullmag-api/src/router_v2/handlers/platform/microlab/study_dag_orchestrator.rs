@@ -271,7 +271,7 @@ fn compile_study_sweep_with_scenes(
 
         let mut shard_scene =
             materialize_shard_scene_document(scene, sweep_node, case, node, &carry_artifacts_from)?;
-        shard_scene.study.requested_device = req.requested_device.as_str().to_string();
+        apply_shard_requested_device(&mut shard_scene, req.requested_device)?;
 
         let shard_scene_json = serde_json::to_string_pretty(&shard_scene).map_err(|err| {
             sweep_invalid(format!(
@@ -762,8 +762,7 @@ pub fn compile_adaptive_refinement_tasks(
                 stage_node,
                 &materialize_carries,
             )?;
-            shard_scene.study.requested_device =
-                existing_pool_detail.requested_device.as_str().to_string();
+            apply_shard_requested_device(&mut shard_scene, existing_pool_detail.requested_device)?;
 
             let shard_scene_json = serde_json::to_string_pretty(&shard_scene).map_err(|err| {
                 sweep_invalid(format!(
@@ -2522,6 +2521,86 @@ fn is_equilibrium_consumer_stage(kind: StudyPrimitiveStageKind) -> bool {
     )
 }
 
+fn apply_shard_requested_device(
+    shard_scene: &mut SceneDocument,
+    requested_device: RequestedDevice,
+) -> Result<(), ApiError> {
+    shard_scene.study.requested_device = requested_device.as_str().to_string();
+    if shard_scene.study.execution_profile.is_none() {
+        return Ok(());
+    }
+
+    // When `requested_device == Auto`, preserve the authored profile/layers device intent
+    // without injecting a conflicting Submit-layer override, and still validate replay.
+    if requested_device != RequestedDevice::Auto {
+        let ir_device = match requested_device {
+            RequestedDevice::Auto => unreachable!(),
+            RequestedDevice::Cpu => fullmag_ir::ExecutionDevice::Cpu,
+            RequestedDevice::Gpu => fullmag_ir::ExecutionDevice::Gpu,
+        };
+
+        let apply_patch = |request: &mut fullmag_ir::ExecutionRequestPatchIR| {
+            request.device = fullmag_ir::FieldPatch::Value(ir_device);
+            if requested_device == RequestedDevice::Cpu {
+                match &mut request.resources {
+                    fullmag_ir::FieldPatch::Value(res) => {
+                        res.gpu = fullmag_ir::FieldPatch::Value(None);
+                    }
+                    fullmag_ir::FieldPatch::Absent => {
+                        request.resources = fullmag_ir::FieldPatch::Value(
+                            fullmag_ir::ComputeResourcePatchIR {
+                                gpu: fullmag_ir::FieldPatch::Value(None),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        };
+
+        if let Some(existing_submit_or_cli) =
+            shard_scene.study.execution_layers.iter_mut().find(|l| {
+                matches!(
+                    l.origin.kind,
+                    fullmag_ir::ExecutionOriginKindIR::Submit
+                        | fullmag_ir::ExecutionOriginKindIR::Cli
+                )
+            })
+        {
+            apply_patch(&mut existing_submit_or_cli.request);
+        } else {
+            let mut request = fullmag_ir::ExecutionRequestPatchIR::default();
+            apply_patch(&mut request);
+            shard_scene
+                .study
+                .execution_layers
+                .push(fullmag_ir::ExecutionRequestLayerIR {
+                    origin: fullmag_ir::ExecutionFieldOriginIR {
+                        kind: fullmag_ir::ExecutionOriginKindIR::Submit,
+                        location: "microlab.study_sweep.submit".to_string(),
+                    },
+                    request,
+                });
+        }
+    }
+
+    fullmag_ir::materialize_execution_request(
+        shard_scene.study.execution_profile.clone(),
+        shard_scene.study.execution_layers.clone(),
+    )
+    .map_err(|err| {
+        ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_execution_intent_conflict",
+            format!(
+                "MicroLab submit requested_device='{}' conflicts with scene execution_profile/layers: {err}",
+                requested_device.as_str()
+            ),
+        )
+    })?;
+    Ok(())
+}
+
 fn resolve_scene_backend(scene: &SceneDocument) -> &'static str {
     let raw = scene
         .study
@@ -2531,6 +2610,8 @@ fn resolve_scene_backend(scene: &SceneDocument) -> &'static str {
         .unwrap_or(scene.study.requested_backend.as_str());
     if raw.eq_ignore_ascii_case("fdm") {
         "fdm"
+    } else if raw.eq_ignore_ascii_case("auto") {
+        "auto"
     } else {
         "fem"
     }

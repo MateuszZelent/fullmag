@@ -50,6 +50,7 @@ import {
   MAX_SWEEP_WORKERS,
   MU0_T_PER_APM,
   normalizeWireDisplayUnit,
+  resolveAxisSampleCount,
   siToDisplayValue,
   SWEEP_SHA256_HEX_RE,
   validateSweepAxes,
@@ -551,6 +552,7 @@ export function draftToSweepPatchInput(
 
 function estimate3DStorageLabel(
   totalCases: number,
+  outerAxisLen: number,
   retention: StudyPipelineModalFieldRetentionPolicy,
 ): string {
   if (totalCases <= 0) return "0 MB";
@@ -560,12 +562,22 @@ function estimate3DStorageLabel(
       : retention.policy === "top_modes"
         ? Math.max(1, retention.top_k ?? 1)
         : 12;
-  const retainedCaseCount =
-    retention.policy === "stride"
-      ? Math.ceil(totalCases / Math.max(1, retention.stride ?? 1))
-      : retention.policy === "spectrum_only"
+  let retainedCaseCount = totalCases;
+  if (retention.policy === "spectrum_only") {
+    retainedCaseCount = 0;
+  } else if (retention.policy === "stride") {
+    const stride = Math.max(1, retention.stride ?? 1);
+    const outerLen = Math.max(0, Math.min(totalCases, outerAxisLen));
+    const retainedOuterCount =
+      outerLen <= 0
         ? 0
-        : totalCases;
+        : Math.floor((outerLen - 1) / stride) +
+          1 +
+          ((outerLen - 1) % stride !== 0 ? 1 : 0);
+    const innerLen =
+      outerLen > 0 ? Math.max(1, Math.round(totalCases / outerLen)) : 1;
+    retainedCaseCount = Math.min(totalCases, retainedOuterCount * innerLen);
+  }
   const eqMb = retention.store_equilibrium_m ? totalCases * 0.2 : 0;
   const modalMb = retainedCaseCount * modesPerRetainedCase * 0.45;
   const totalMb = eqMb + modalMb;
@@ -2028,11 +2040,23 @@ function SweepLoopStageInspectorPanelView({
               type: "readonly",
               label: "Estimated 3D Zarr volume",
               mono: true,
-              format: (d) =>
-                estimate3DStorageLabel(
-                  computeSweepAxisCaseCount(d.axes, d.combinator).count,
+              format: (d) => {
+                const totalCases = computeSweepAxisCaseCount(
+                  d.axes,
+                  d.combinator,
+                ).count;
+                const outerAxisLen =
+                  d.combinator === "zip"
+                    ? totalCases
+                    : d.axes.length > 0
+                      ? resolveAxisSampleCount(d.axes[0]!)
+                      : 0;
+                return estimate3DStorageLabel(
+                  totalCases,
+                  outerAxisLen,
                   fieldRetentionFromDraft(d),
-                ),
+                );
+              },
             },
             {
               type: "custom",

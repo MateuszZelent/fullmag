@@ -957,7 +957,13 @@ export function expandSweepCases(
       retentionLabel = `Top ${fieldRetention.top_k ?? 1} modes`;
     } else if (fieldRetention.policy === "stride") {
       const stride = Math.max(1, fieldRetention.stride ?? 1);
-      retain3DField = caseIndex % stride === 0;
+      const outerIdx = tupleIndices[0] ?? caseIndex;
+      const outerLen =
+        combinator === "zip" ? countCheck.count : (resolvedLists[0]?.length ?? 0);
+      // Parity with ADR 0093 §4, Rust `parametric_cube_writer.rs`, and `parametricWorkbenchModel.ts`:
+      // stride along outer axis0 and always retain both outer endpoints (0 and outerLen - 1).
+      retain3DField =
+        outerIdx % stride === 0 || (outerLen > 0 && outerIdx + 1 === outerLen);
       retentionLabel = retain3DField ? `Retained (÷${stride})` : "Omitted (stride)";
     }
 

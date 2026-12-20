@@ -682,11 +682,24 @@ def _capture_provenance_and_verify_lane(
         or world_device in {"gpu", "cuda"}
         or str(server_req.get("device") or "").strip().lower() in {"gpu", "cuda"}
     )
-    if forced_gpu and resolved_execution.get("device") == "cpu":
+    resolved_dev_norm = (resolved_execution.get("device") or "").strip().lower()
+    resolved_is_gpu = resolved_dev_norm in {"gpu", "cuda"} or resolved_dev_norm.startswith(
+        "cuda:"
+    )
+    fallback_obj = server_res.get("fallback") if isinstance(server_res, Mapping) else None
+    fallback_occurred = bool(server_res.get("fallback_used")) or (
+        isinstance(fallback_obj, Mapping) and bool(fallback_obj.get("occurred"))
+    )
+    if forced_gpu and (not resolved_is_gpu or fallback_occurred):
+        reason = (
+            "worker reported fallback_used/fallback.occurred=True"
+            if fallback_occurred
+            else f"worker resolved to {resolved_execution.get('device')!r} instead of GPU"
+        )
         raise ExecutionLaneViolationError(
             f"Execution lane violation on {target.worker_id or target.url}: "
             f"requested forced GPU execution ({req_device!r}), "
-            "but worker resolved to CPU ('cpu'). Silent GPU->CPU fallback is forbidden."
+            f"but {reason}. Silent GPU->CPU fallback is forbidden."
         )
 
     provenance: dict[str, Any] = {

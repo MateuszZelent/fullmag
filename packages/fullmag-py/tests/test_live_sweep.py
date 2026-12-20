@@ -94,7 +94,8 @@ class StagingWorkerSession(FakeLiveSession):
         *,
         expected_token: Optional[str] = None,
         session_id: str = "s1",
-        resolved_device: str = "gpu",
+        resolved_device: Optional[str] = "gpu",
+        fallback_used: bool = False,
         corrupt_upload_sha256: bool = False,
         command_failure_reason: Optional[str] = None,
     ) -> None:
@@ -102,6 +103,7 @@ class StagingWorkerSession(FakeLiveSession):
         self.expected_token = expected_token
         self.session_id = session_id
         self.resolved_device = resolved_device
+        self.fallback_used = fallback_used
         self.corrupt_upload_sha256 = corrupt_upload_sha256
         self.command_failure_reason = command_failure_reason
         self.transient_503_remaining = 0
@@ -153,6 +155,7 @@ class StagingWorkerSession(FakeLiveSession):
                         "backend": "fem",
                         "device": self.resolved_device,
                         "precision": "double",
+                        "fallback_used": self.fallback_used,
                     },
                 },
                 {},
@@ -508,6 +511,30 @@ def test_sweep_fails_closed_on_forced_gpu_to_cpu_lane_violation(monkeypatch) -> 
         assert isinstance(err_result.error, ExecutionLaneViolationError)
         # Never retry a GPU->CPU lane violation!
         assert err_result.attempts == 1
+
+    # Missing resolved_device or fallback_used=True on forced GPU MUST also fail closed.
+    for worker_kwargs in (
+        {"resolved_device": None, "fallback_used": False},
+        {"resolved_device": "gpu", "fallback_used": True},
+    ):
+        with StagingWorkerSession(expected_token="tok-bad-gpu", **worker_kwargs) as bad_worker:
+            with pytest.raises(SweepError) as caught_bad:
+                fm.sweep(
+                    _point,
+                    groups=[
+                        SweepTarget(
+                            url=bad_worker.url,
+                            token="tok-bad-gpu",
+                            worker_id="w-bad-gpu",
+                            requested_device="gpu",
+                        )
+                    ],
+                    H=[0.01],
+                    device="gpu",
+                    max_retries=2,
+                )
+            assert isinstance(caught_bad.value.results[0].error, ExecutionLaneViolationError)
+            assert caught_bad.value.results[0].attempts == 1
 
 
 def test_sweep_retries_transient_503_with_refresh_but_fails_closed_on_physics_errors(

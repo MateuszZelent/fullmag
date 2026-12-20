@@ -4370,3 +4370,149 @@ fn compile_adaptive_refinement_tasks_pipelined_continuation_fans_out_consumers_i
         "m_equilibrium.json"
     );
 }
+
+#[test]
+fn shard_compilation_overrides_execution_profile_device_and_preserves_auto_backend() {
+    let sweep = SweepLoopNode {
+        id: "sweep_profile_override".to_string(),
+        label: "Profile Device Override Sweep".to_string(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![build_bias_field_axis(2)],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        invalidation_scope: Some(SweepInvalidationScope::EquilibriumFixedMesh),
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![make_primitive("relax", StudyPrimitiveStageKind::Relax)],
+    };
+
+    // 1. Profile with device=Auto + existing Submit layer -> narrowing to GPU on proxima
+    //    upserts cleanly into the single Submit layer and preserves BACKEND="auto".
+    let mut auto_scene = build_scene_with_sweep(sweep.clone());
+    auto_scene.study.backend = None;
+    auto_scene.study.requested_backend = "auto".to_string();
+    auto_scene.study.execution_profile = Some(fullmag_ir::ExecutionProfileIR {
+        schema_version: fullmag_ir::EXECUTION_PROFILE_SCHEMA.to_string(),
+        profile_id: "exec:test-auto-profile".to_string(),
+        version: "1".to_string(),
+        description: "Test profile with Auto device default".to_string(),
+        defaults: fullmag_ir::ExecutionRequestPatchIR {
+            device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Auto),
+            ..Default::default()
+        },
+    });
+    auto_scene.study.execution_layers = vec![fullmag_ir::ExecutionRequestLayerIR {
+        origin: fullmag_ir::ExecutionFieldOriginIR {
+            kind: fullmag_ir::ExecutionOriginKindIR::Submit,
+            location: "existing.submit".to_string(),
+        },
+        request: fullmag_ir::ExecutionRequestPatchIR {
+            device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Auto),
+            ..Default::default()
+        },
+    }];
+
+    let req_gpu = base_submit_request(2, Partition::Proxima, RequestedDevice::Gpu);
+    let (_preview_gpu, pool_req_gpu) = compile_study_sweep_pool_request(&auto_scene, &req_gpu)
+        .expect("GPU narrowing on Auto profile scene must compile");
+    let first_task = &pool_req_gpu.tasks[0];
+    assert!(
+        first_task.script_source.contains("BACKEND = \"auto\""),
+        "auto backend must be preserved verbatim in shard header"
+    );
+    let scene_input = first_task
+        .input_files
+        .iter()
+        .find(|f| f.remote_name == "fullmag_shard_scene.json")
+        .expect("fullmag_shard_scene.json input must be present");
+    let shard_scene_gpu_json = scene_input.content_utf8.clone().unwrap();
+    let shard_scene_gpu: SceneDocument =
+        serde_json::from_str(&shard_scene_gpu_json).expect("shard scene must deserialize");
+    assert_eq!(shard_scene_gpu.study.requested_device, "gpu");
+    let mat_gpu = fullmag_ir::materialize_execution_request(
+        shard_scene_gpu.study.execution_profile.clone(),
+        shard_scene_gpu.study.execution_layers.clone(),
+    )
+    .expect("materialized execution layers must stay valid with single Submit layer");
+    assert_eq!(mat_gpu.requested.device, fullmag_ir::ExecutionDevice::Gpu);
+
+    // 2. Profile with device=Auto (no pre-existing Submit layer) -> narrowing to CPU succeeds cleanly
+    let mut auto_cpu_scene = build_scene_with_sweep(sweep.clone());
+    auto_cpu_scene.study.execution_profile = Some(fullmag_ir::ExecutionProfileIR {
+        schema_version: fullmag_ir::EXECUTION_PROFILE_SCHEMA.to_string(),
+        profile_id: "exec:test-auto-cpu-profile".to_string(),
+        version: "1".to_string(),
+        description: "Test profile with Auto device default".to_string(),
+        defaults: fullmag_ir::ExecutionRequestPatchIR {
+            device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Auto),
+            ..Default::default()
+        },
+    });
+    let req_cpu = base_submit_request(2, Partition::Standard, RequestedDevice::Cpu);
+    let (_preview_cpu, pool_req_cpu) = compile_study_sweep_pool_request(&auto_cpu_scene, &req_cpu)
+        .expect("CPU narrowing on Auto profile scene must compile");
+    let cpu_scene_input = pool_req_cpu.tasks[0]
+        .input_files
+        .iter()
+        .find(|f| f.remote_name == "fullmag_shard_scene.json")
+        .unwrap();
+    let shard_scene_cpu: SceneDocument =
+        serde_json::from_str(cpu_scene_input.content_utf8.as_deref().unwrap()).unwrap();
+    let mat_cpu = fullmag_ir::materialize_execution_request(
+        shard_scene_cpu.study.execution_profile.clone(),
+        shard_scene_cpu.study.execution_layers.clone(),
+    )
+    .expect("CPU narrowing must produce a valid execution request");
+    assert_eq!(mat_cpu.requested.device, fullmag_ir::ExecutionDevice::Cpu);
+    assert!(mat_cpu.requested.resources.gpu.is_none());
+
+    // 3. Explicit profile device=Cpu with submit requested_device=Gpu MUST fail closed
+    //    with 400 microlab_execution_intent_conflict (never silently ignore requested_device!).
+    let mut cpu_profile_scene = build_scene_with_sweep(sweep.clone());
+    cpu_profile_scene.study.execution_profile = Some(fullmag_ir::ExecutionProfileIR {
+        schema_version: fullmag_ir::EXECUTION_PROFILE_SCHEMA.to_string(),
+        profile_id: "exec:test-cpu-profile".to_string(),
+        version: "1".to_string(),
+        description: "Explicit CPU profile".to_string(),
+        defaults: fullmag_ir::ExecutionRequestPatchIR {
+            device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Cpu),
+            ..Default::default()
+        },
+    });
+    let conflict_gpu = compile_study_sweep_pool_request(&cpu_profile_scene, &req_gpu)
+        .expect_err("GPU submit contradicting explicit CPU profile must fail closed");
+    assert_eq!(conflict_gpu.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        conflict_gpu.code.as_deref(),
+        Some("microlab_execution_intent_conflict")
+    );
+
+    // 4. Explicit profile device=Gpu with submit requested_device=Cpu MUST fail closed too.
+    let mut gpu_profile_scene = build_scene_with_sweep(sweep);
+    gpu_profile_scene.study.execution_profile = Some(fullmag_ir::ExecutionProfileIR {
+        schema_version: fullmag_ir::EXECUTION_PROFILE_SCHEMA.to_string(),
+        profile_id: "exec:test-gpu-profile".to_string(),
+        version: "1".to_string(),
+        description: "Explicit GPU profile".to_string(),
+        defaults: fullmag_ir::ExecutionRequestPatchIR {
+            device: fullmag_ir::FieldPatch::Value(fullmag_ir::ExecutionDevice::Gpu),
+            resources: fullmag_ir::FieldPatch::Value(fullmag_ir::ComputeResourcePatchIR {
+                gpu: fullmag_ir::FieldPatch::Value(Some(fullmag_ir::GpuResourcesIR::default())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    });
+    let conflict_cpu = compile_study_sweep_pool_request(&gpu_profile_scene, &req_cpu)
+        .expect_err("CPU submit contradicting explicit GPU profile must fail closed");
+    assert_eq!(conflict_cpu.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        conflict_cpu.code.as_deref(),
+        Some("microlab_execution_intent_conflict")
+    );
+}
