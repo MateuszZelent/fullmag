@@ -3907,8 +3907,66 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
     )
     .expect_err("seeding from right endpoint must fail closed");
     assert_eq!(err_right.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_right.code.as_deref(),
+        Some("sweep_continuation_causality_violation")
+    );
 
-    // 2. ExecutionLaneViolation: GPU scene on CPU pool / non-Proxima GPU / CPU fallback provenance!
+    // 1b. Blocker #2 regressions: reversed interval (left=2, right=1) & non-adjacent interval (0, 2) must fail closed!
+    let mut reversed_interval = valid_proposal.clone();
+    reversed_interval.left_sample_index = 2;
+    reversed_interval.right_sample_index = 1;
+    reversed_interval.left_coord_si = coords[2];
+    reversed_interval.right_coord_si = coords[1];
+    reversed_interval.midpoint_si = 0.5 * (coords[1] + coords[2]);
+    reversed_interval.seed_from_left_case_index = Some(2);
+    let err_rev = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[reversed_interval],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("reversed interval (left=2, right=1) must fail closed");
+    assert_eq!(err_rev.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_rev.code.as_deref(), Some("microlab_study_sweep_invalid"));
+
+    let mut non_adj = valid_proposal.clone();
+    non_adj.left_sample_index = 0;
+    non_adj.right_sample_index = 2;
+    non_adj.left_coord_si = coords[0];
+    non_adj.right_coord_si = coords[2];
+    non_adj.midpoint_si = 0.5 * (coords[0] + coords[2]);
+    non_adj.seed_from_left_case_index = Some(0);
+    let err_non_adj = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[non_adj],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("non-adjacent interval (0, 2) must fail closed");
+    assert_eq!(err_non_adj.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_non_adj.code.as_deref(), Some("microlab_study_sweep_invalid"));
+
+    // 1c. Hardening: midpoint_si outside (left_coord_si, right_coord_si) must fail closed!
+    let mut bad_mid = valid_proposal.clone();
+    bad_mid.midpoint_si = coords[1] + 1000.0;
+    let err_mid = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[bad_mid],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("midpoint_si outside interval bounds must fail closed");
+    assert_eq!(err_mid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_mid.code.as_deref(), Some("microlab_study_sweep_invalid"));
+
+    // 2. ExecutionLaneViolation: GPU scene on CPU pool / non-Proxima GPU / CPU fallback / missing resolved_execution!
     let err_cpu_pool = compile_adaptive_refinement_tasks(
         &scene,
         &cont_sweep,
@@ -3919,6 +3977,10 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
     )
     .expect_err("GPU scene on CPU pool must fail closed");
     assert_eq!(err_cpu_pool.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_cpu_pool.code.as_deref(),
+        Some("microlab_execution_lane_violation")
+    );
 
     let err_bad_part = compile_adaptive_refinement_tasks(
         &scene,
@@ -3930,6 +3992,78 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
     )
     .expect_err("GPU pool on non-Proxima partition must fail closed");
     assert_eq!(err_bad_part.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_bad_part.code.as_deref(),
+        Some("microlab_gpu_partition_required")
+    );
+
+    // Blocker #1 regression: completed shard with resolved_execution: None under GPU MUST fail closed
+    // for BOTH Continuation AND Independent sweeps!
+    let err_cont_missing_exec = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[valid_proposal.clone()],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, None, Some(m_sha.clone())),
+    )
+    .expect_err("Continuation completed shard missing resolved_execution under GPU must fail closed");
+    assert_eq!(err_cont_missing_exec.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_cont_missing_exec.code.as_deref(),
+        Some("microlab_execution_lane_violation")
+    );
+
+    let indep_sweep = SweepLoopNode {
+        id: "indep_sec".to_string(),
+        label: "Independent Security".to_string(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![axis],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![make_primitive("relax", StudyPrimitiveStageKind::Relax)],
+    };
+    let indep_scene = build_scene_with_sweep(indep_sweep.clone());
+    let mut indep_prop = valid_proposal.clone();
+    indep_prop.seed_from_left_case_index = None;
+    indep_prop.requires_continuation_reverify = false;
+    let err_indep_missing_exec = compile_adaptive_refinement_tasks(
+        &indep_scene,
+        &indep_sweep,
+        &[indep_prop.clone()],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, None, Some(m_sha.clone())),
+    )
+    .expect_err("Independent completed shard missing resolved_execution under GPU must fail closed");
+    assert_eq!(err_indep_missing_exec.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_indep_missing_exec.code.as_deref(),
+        Some("microlab_execution_lane_violation")
+    );
+
+    // Hardening: Independent sweep rejects requires_continuation_reverify == true!
+    let mut indep_bad_reverify = indep_prop;
+    indep_bad_reverify.requires_continuation_reverify = true;
+    let err_indep_rev = compile_adaptive_refinement_tasks(
+        &indep_scene,
+        &indep_sweep,
+        &[indep_bad_reverify],
+        &existing_case_ids,
+        &completed_dir,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("Independent sweep must reject requires_continuation_reverify=true");
+    assert_eq!(err_indep_rev.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_indep_rev.code.as_deref(), Some("microlab_study_sweep_invalid"));
 
     let cpu_fallback = Some(json!({
         "requested_device": "gpu",
@@ -3982,7 +4116,7 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
         values_si: vec![100.0, 300.0],
     });
     let multi_scene = build_scene_with_sweep(multi_axis_sweep.clone());
-    assert!(compile_adaptive_refinement_tasks(
+    let err_multi = compile_adaptive_refinement_tasks(
         &multi_scene,
         &multi_axis_sweep,
         &[valid_proposal.clone()],
@@ -3990,12 +4124,14 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
         &completed_dir,
         &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
     )
-    .is_err());
+    .expect_err("multi-axis sweep must fail closed");
+    assert_eq!(err_multi.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_multi.code.as_deref(), Some("microlab_study_sweep_invalid"));
 
     // 5. Collision with existing_case_ids rejected fail-closed!
     let mut colliding = valid_proposal.clone();
     colliding.refinement_case_id = "case_0001".to_string();
-    assert!(compile_adaptive_refinement_tasks(
+    let err_collide = compile_adaptive_refinement_tasks(
         &scene,
         &cont_sweep,
         &[colliding],
@@ -4003,12 +4139,60 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
         &completed_dir,
         &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
     )
-    .is_err());
+    .expect_err("collision with existing_case_ids must fail closed");
+    assert_eq!(err_collide.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_collide.code.as_deref(), Some("microlab_study_sweep_invalid"));
 
-    // 6. Symlink escape inside completed_output_dir rejected fail-closed!
+    // 6. Blocker #3 regressions: relative path, '..' traversal, symlinked completed_output_dir,
+    //    AND symlinked shard output directory inside completed_output_dir all fail closed with 403!
+    let rel_err = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[valid_proposal.clone()],
+        &existing_case_ids,
+        std::path::Path::new("relative/completed-pool"),
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("relative completed_output_dir must fail closed");
+    assert_eq!(rel_err.status, StatusCode::FORBIDDEN);
+    assert_eq!(rel_err.code.as_deref(), Some("microlab_pool_path_forbidden"));
+
+    let parent_dir_path = completed_dir.join("sub").join("..").join("..");
+    let dotdot_err = compile_adaptive_refinement_tasks(
+        &scene,
+        &cont_sweep,
+        &[valid_proposal.clone()],
+        &existing_case_ids,
+        &parent_dir_path,
+        &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+    )
+    .expect_err("completed_output_dir containing '..' must fail closed");
+    assert_eq!(dotdot_err.status, StatusCode::FORBIDDEN);
+    assert_eq!(dotdot_err.code.as_deref(), Some("microlab_pool_path_forbidden"));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+
+        // 6a. completed_output_dir ITSELF is a symlink -> 403 microlab_pool_path_forbidden!
+        let sym_root = temp.path().join("symlink-completed-root");
+        symlink(&completed_dir, &sym_root).unwrap();
+        let err_sym_root = compile_adaptive_refinement_tasks(
+            &scene,
+            &cont_sweep,
+            &[valid_proposal.clone()],
+            &existing_case_ids,
+            &sym_root,
+            &make_detail(Partition::Proxima, RequestedDevice::Gpu, gpu_ok.clone(), Some(m_sha.clone())),
+        )
+        .expect_err("symlinked completed_output_dir itself must fail closed");
+        assert_eq!(err_sym_root.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            err_sym_root.code.as_deref(),
+            Some("microlab_pool_path_forbidden")
+        );
+
+        // 6b. Symlinked shard output directory inside completed_output_dir -> 403!
         let sym_completed = temp.path().join("completed-symlink");
         fs::create_dir_all(&sym_completed).unwrap();
         fs::write(outside_dir.join("m_final.json"), m_bytes).unwrap();
@@ -4029,4 +4213,160 @@ fn compile_adaptive_refinement_tasks_fails_closed_on_causality_symlink_sha256_la
             Some("microlab_pool_path_forbidden")
         );
     }
+}
+
+#[test]
+fn compile_adaptive_refinement_tasks_pipelined_continuation_fans_out_consumers_in_parallel() {
+    // Blocker #4 regression: PipelinedContinuation with Relax -> Eigenmodes + FrequencyResponse
+    // must wire BOTH stateless consumers directly to Relax (parallel fan-out), NOT serialize
+    // FrequencyResponse behind Eigenmodes!
+    let temp = tempfile::tempdir().unwrap();
+    let completed_dir = temp.path().join("completed-fanout");
+    let shard0_dir = completed_dir.join("case_0000::relax");
+    fs::create_dir_all(&shard0_dir).unwrap();
+    let m_bytes = br#"{"schema":"magnetization_state.v1","case_id":"case_0000"}"#;
+    let m_sha = sha256_hex(m_bytes);
+    fs::write(shard0_dir.join("m_final.json"), m_bytes).unwrap();
+
+    let axis = build_bias_field_axis(3);
+    let coords = axis.values_si.clone();
+    let existing_case_ids = vec![
+        "case_0000".to_string(),
+        "case_0001".to_string(),
+        "case_0002".to_string(),
+    ];
+
+    let sweep = SweepLoopNode {
+        id: "pipelined_fanout".to_string(),
+        label: "Pipelined Fanout".to_string(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![axis],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::PipelinedContinuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "relax".to_string(),
+                from_port: "final_state".to_string(),
+                to_stage_id: "relax".to_string(),
+                to_port: "initial_state".to_string(),
+            }],
+            rollback_supervisor: None,
+            sequential_prefix_until_stage_id: "relax".to_string(),
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![
+            make_primitive("relax", StudyPrimitiveStageKind::Relax),
+            make_primitive("eigen", StudyPrimitiveStageKind::Eigenmodes),
+            make_primitive("freq", StudyPrimitiveStageKind::FrequencyResponse),
+        ],
+    };
+    let scene = build_scene_with_sweep(sweep.clone());
+
+    let proposal = ProposedBisectionPoint {
+        refinement_case_id: "case_ref_1_0000".to_string(),
+        left_sample_index: 0,
+        right_sample_index: 1,
+        left_coord_si: coords[0],
+        right_coord_si: coords[1],
+        midpoint_si: 0.5 * (coords[0] + coords[1]),
+        next_depth: 1,
+        priority_score: 12.0,
+        triggers: vec![BisectionTriggerReason::SwitchingBoundary {
+            max_delta_m: 1.2,
+            antiparallel: false,
+        }],
+        seed_from_left_case_index: Some(0),
+        requires_continuation_reverify: true,
+    };
+
+    let detail = MicroLabPoolDetail {
+        pool_id: "pool-fanout".to_string(),
+        name: "sweep-pipelined_fanout".to_string(),
+        status: PoolStatus::Completed,
+        project_id: 44,
+        partition: Partition::Proxima,
+        requested_device: RequestedDevice::Gpu,
+        failure_policy: FailurePolicy::ContinueIndependent,
+        max_workers: 4,
+        num_cpus: 8,
+        memory_gb: 32,
+        time_limit: "01:00:00".to_string(),
+        total_tasks: 9,
+        completed_tasks: 9,
+        running_tasks: 0,
+        failed_tasks: 0,
+        queued_tasks: 0,
+        output_directory: completed_dir.to_string_lossy().into_owned(),
+        workers: Vec::new(),
+        shards: vec![PoolShardStatus {
+            shard_id: "case_0000::relax".to_string(),
+            label: "case_0000".to_string(),
+            status: ShardStatus::Completed,
+            worker_task_id: None,
+            attempts: 1,
+            started_at_ms: Some(1_000),
+            ended_at_ms: Some(1_100),
+            elapsed_ms: Some(100),
+            resolved_execution: Some(json!({
+                "requested_device": "gpu",
+                "effective_execution": { "backend": "fem", "device": "gpu" },
+                "command_resolved_execution": { "backend": "fem", "device": "gpu" }
+            })),
+            output_files: vec![PoolOutputFile {
+                path: "m_final.json".to_string(),
+                size: m_bytes.len() as u64,
+                sha256: Some(m_sha),
+            }],
+            error_summary: None,
+            error_details: None,
+        }],
+        created_at_ms: 1_000,
+        updated_at_ms: 1_200,
+        ended_at_ms: Some(1_200),
+    };
+
+    let tasks = compile_adaptive_refinement_tasks(
+        &scene,
+        &sweep,
+        &[proposal],
+        &existing_case_ids,
+        &completed_dir,
+        &detail,
+    )
+    .expect("PipelinedContinuation multi-consumer refinement must compile cleanly");
+
+    assert_eq!(tasks.len(), 3);
+    let relax_t = tasks.iter().find(|t| t.shard_id == "case_ref_1_0000::relax").unwrap();
+    let eigen_t = tasks.iter().find(|t| t.shard_id == "case_ref_1_0000::eigen").unwrap();
+    let freq_t = tasks.iter().find(|t| t.shard_id == "case_ref_1_0000::freq").unwrap();
+
+    assert!(relax_t.depends_on_shards.is_empty());
+    assert_eq!(eigen_t.depends_on_shards, vec!["case_ref_1_0000::relax"]);
+    assert_eq!(
+        freq_t.depends_on_shards,
+        vec!["case_ref_1_0000::relax"],
+        "FrequencyResponse must fan out in parallel from Relax, never serialized behind Eigenmodes"
+    );
+    assert_eq!(eigen_t.carry_artifacts_from.len(), 1);
+    assert_eq!(
+        eigen_t.carry_artifacts_from[0].source_shard_id,
+        "case_ref_1_0000::relax"
+    );
+    assert_eq!(
+        eigen_t.carry_artifacts_from[0].target_remote_name,
+        "m_equilibrium.json"
+    );
+    assert_eq!(freq_t.carry_artifacts_from.len(), 1);
+    assert_eq!(
+        freq_t.carry_artifacts_from[0].source_shard_id,
+        "case_ref_1_0000::relax"
+    );
+    assert_eq!(
+        freq_t.carry_artifacts_from[0].target_remote_name,
+        "m_equilibrium.json"
+    );
 }

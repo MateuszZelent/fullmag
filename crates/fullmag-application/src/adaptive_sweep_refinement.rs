@@ -139,17 +139,17 @@ pub fn propose_bisection_midpoints_1d(
 
     for (i, ov_opt) in summary.matched_min_overlap_per_interval.iter().enumerate() {
         if let Some(ov) = ov_opt {
-            if !ov.is_finite() {
+            if !ov.is_finite() || !(0.0..=1.0).contains(ov) {
                 return Err(format!(
-                    "summary.matched_min_overlap_per_interval[{i}] must be finite, got {ov}"
+                    "summary.matched_min_overlap_per_interval[{i}] must be finite and in [0.0, 1.0], got {ov}"
                 ));
             }
         }
     }
     for (i, &dm) in summary.max_delta_m_per_interval.iter().enumerate() {
-        if !dm.is_finite() {
+        if !dm.is_finite() || dm < 0.0 {
             return Err(format!(
-                "summary.max_delta_m_per_interval[{i}] must be finite, got {dm}"
+                "summary.max_delta_m_per_interval[{i}] must be finite and >= 0.0, got {dm}"
             ));
         }
     }
@@ -297,7 +297,7 @@ pub fn propose_bisection_midpoints_2d(
                 warning.axis0_index, sheets.axis0_len
             ));
         }
-        if sheets.k_len < 2 || warning.k_index + 1 >= sheets.k_len {
+        if sheets.k_len < 2 || warning.k_index >= sheets.k_len - 1 {
             return Err(format!(
                 "sheets.holonomy_warnings[{idx}].k_index ({}) is out of range for k_len={}",
                 warning.k_index, sheets.k_len
@@ -327,23 +327,23 @@ pub fn propose_bisection_midpoints_2d(
                 sheets.axis0_len
             ));
         }
-        if sheets.k_len > 0 && k_idx >= sheets.k_len {
+        if k_idx >= sheets.k_len {
             return Err(format!(
                 "sheets.points[{idx}].k_index ({k_idx}) is out of range for k_len={}",
                 sheets.k_len
             ));
         }
         if let Some(ov) = pt.overlap_prev_axis0 {
-            if !ov.is_finite() {
+            if !ov.is_finite() || !(0.0..=1.0).contains(&ov) {
                 return Err(format!(
-                    "sheets.points[{idx}].overlap_prev_axis0 must be finite, got {ov}"
+                    "sheets.points[{idx}].overlap_prev_axis0 must be finite and in [0.0, 1.0], got {ov}"
                 ));
             }
         }
         if let Some(ov) = pt.overlap_prev_k {
-            if !ov.is_finite() {
+            if !ov.is_finite() || !(0.0..=1.0).contains(&ov) {
                 return Err(format!(
-                    "sheets.points[{idx}].overlap_prev_k must be finite, got {ov}"
+                    "sheets.points[{idx}].overlap_prev_k must be finite and in [0.0, 1.0], got {ov}"
                 ));
             }
         }
@@ -398,12 +398,10 @@ pub fn propose_bisection_midpoints_2d(
             }
         }
 
-        if step_has_points[i + 1] {
+        if step_has_points[i] || step_has_points[i + 1] {
             let mut k_set: BTreeSet<usize> = BTreeSet::new();
-            for &(step, k_idx) in point_counts.keys() {
-                if step == i || step == i + 1 {
-                    k_set.insert(k_idx);
-                }
+            for (&(_step, k_idx), _) in point_counts.range((i, 0)..=(i + 1, usize::MAX)) {
+                k_set.insert(k_idx);
             }
             let mut unmatched_total = 0usize;
             for k_idx in k_set {
@@ -447,16 +445,16 @@ fn index_axis0_switching_boundaries(
 ) -> Result<BTreeMap<usize, (f64, bool)>, String> {
     let mut by_interval: BTreeMap<usize, (f64, bool)> = BTreeMap::new();
     for (idx, marker) in markers.iter().enumerate() {
-        if !marker.max_delta_m.is_finite() {
+        if !marker.max_delta_m.is_finite() || marker.max_delta_m < 0.0 {
             return Err(format!(
-                "{context} switching_boundaries[{idx}].max_delta_m must be finite, got {}",
+                "{context} switching_boundaries[{idx}].max_delta_m must be finite and >= 0.0, got {}",
                 marker.max_delta_m
             ));
         }
         let (left, right) = marker.between_samples;
         match (marker.axis_index, k_len_opt) {
             (0, _) => {
-                if right != left.saturating_add(1) || right >= axis0_len {
+                if left.checked_add(1) != Some(right) || right >= axis0_len {
                     return Err(format!(
                         "{context} switching_boundaries[{idx}].between_samples ({left}, {right}) is out of range for axis0_len={axis0_len}"
                     ));
@@ -470,7 +468,7 @@ fn index_axis0_switching_boundaries(
                     .or_insert((marker.max_delta_m, marker.antiparallel_triggered));
             }
             (1, Some(k_len)) => {
-                if right != left.saturating_add(1) || right >= k_len {
+                if left.checked_add(1) != Some(right) || right >= k_len {
                     return Err(format!(
                         "{context} switching_boundaries[{idx}].between_samples ({left}, {right}) is out of range for k_len={k_len}"
                     ));
@@ -547,7 +545,6 @@ fn finalize_proposals(
         "adaptive_bisection.min_step_si is required when adaptive_bisection.enabled=true"
             .to_string()
     })?;
-    let min_bisectable_width = 2.0 * min_step_si;
     let is_stateful_continuation = matches!(
         state_policy,
         SweepStatePolicy::Continuation { .. } | SweepStatePolicy::PipelinedContinuation { .. }
@@ -568,12 +565,14 @@ fn finalize_proposals(
 
         let left_coord_si = axis_values_si[i];
         let right_coord_si = axis_values_si[right];
-        let width = (right_coord_si - left_coord_si).abs();
-        let midpoint_si = left_coord_si + 0.5 * (right_coord_si - left_coord_si);
+        let half_left = 0.5 * left_coord_si;
+        let half_right = 0.5 * right_coord_si;
+        let half_diff = half_right - half_left;
+        let midpoint_si = half_left + half_right;
 
-        if !width.is_finite()
+        if !half_diff.is_finite()
             || !midpoint_si.is_finite()
-            || width < min_bisectable_width
+            || half_diff.abs() < min_step_si
             || midpoint_si == left_coord_si
             || midpoint_si == right_coord_si
         {

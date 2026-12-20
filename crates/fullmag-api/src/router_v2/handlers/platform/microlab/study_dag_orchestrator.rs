@@ -427,7 +427,7 @@ pub fn compile_adaptive_refinement_tasks(
     }
     if gpu_required {
         for shard in &existing_pool_detail.shards {
-            if shard.status == ShardStatus::Completed && shard.resolved_execution.is_some() {
+            if shard.status == ShardStatus::Completed {
                 verify_completed_shard_gpu_provenance(shard)?;
             }
         }
@@ -480,13 +480,32 @@ pub fn compile_adaptive_refinement_tasks(
     );
     let backend_hint = resolve_scene_backend(scene);
 
-    // 3. Resolve inter-case left-endpoint seed producer -> receiver stage bindings.
+    // 3. Resolve inter-case left-endpoint seed producer -> receiver stage bindings
+    //    and PipelinedContinuation sequential prefix boundary.
     let seed_receiver_to_producer: HashMap<&str, &str> = match &sweep_node.state_policy {
         SweepStatePolicy::Independent { .. } => HashMap::new(),
         SweepStatePolicy::Continuation { carry_ports, .. }
         | SweepStatePolicy::PipelinedContinuation { carry_ports, .. } => {
             resolve_continuation_seed_bindings(&direct_stages, carry_ports)?
         }
+    };
+    let pipelined_prefix_idx: Option<usize> = match &sweep_node.state_policy {
+        SweepStatePolicy::PipelinedContinuation {
+            sequential_prefix_until_stage_id,
+            ..
+        } => {
+            let idx = direct_stages
+                .iter()
+                .position(|s| s.id == *sequential_prefix_until_stage_id)
+                .ok_or_else(|| {
+                    sweep_invalid(format!(
+                        "PipelinedContinuation sequential_prefix_until_stage_id '{}' was not found among executable stages of sweep '{}'.",
+                        sequential_prefix_until_stage_id, sweep_node.id
+                    ))
+                })?;
+            Some(idx)
+        }
+        SweepStatePolicy::Independent { .. } | SweepStatePolicy::Continuation { .. } => None,
     };
 
     let existing_case_set: HashSet<&str> =
@@ -517,6 +536,20 @@ pub fn compile_adaptive_refinement_tasks(
                 proposal.refinement_case_id
             )));
         }
+        let (lo, hi) = if proposal.left_coord_si <= proposal.right_coord_si {
+            (proposal.left_coord_si, proposal.right_coord_si)
+        } else {
+            (proposal.right_coord_si, proposal.left_coord_si)
+        };
+        if !(lo < proposal.midpoint_si && proposal.midpoint_si < hi) {
+            return Err(sweep_invalid(format!(
+                "Adaptive refinement proposal '{}' midpoint_si ({}) must lie strictly between left_coord_si ({}) and right_coord_si ({}).",
+                proposal.refinement_case_id,
+                proposal.midpoint_si,
+                proposal.left_coord_si,
+                proposal.right_coord_si
+            )));
+        }
         if !(1..=8).contains(&proposal.next_depth) {
             return Err(sweep_invalid(format!(
                 "Adaptive refinement proposal '{}' has next_depth={} outside [1, 8].",
@@ -542,12 +575,11 @@ pub fn compile_adaptive_refinement_tasks(
                 proposal.refinement_case_id
             )));
         }
-        if proposal.left_sample_index >= existing_case_ids.len()
+        if proposal.left_sample_index.checked_add(1) != Some(proposal.right_sample_index)
             || proposal.right_sample_index >= existing_case_ids.len()
-            || proposal.left_sample_index == proposal.right_sample_index
         {
             return Err(sweep_invalid(format!(
-                "Adaptive refinement proposal '{}' references invalid sample interval ({}, {}) for {} existing cases.",
+                "Adaptive refinement proposal '{}' must target an adjacent scan-order sample interval (i, i+1), got ({}, {}) for {} existing cases.",
                 proposal.refinement_case_id,
                 proposal.left_sample_index,
                 proposal.right_sample_index,
@@ -573,6 +605,12 @@ pub fn compile_adaptive_refinement_tasks(
                         sweep_node.id,
                         proposal.refinement_case_id,
                         proposal.seed_from_left_case_index
+                    )));
+                }
+                if proposal.requires_continuation_reverify {
+                    return Err(sweep_invalid(format!(
+                        "Independent sweep '{}' cannot accept refinement proposal '{}' with requires_continuation_reverify=true.",
+                        sweep_node.id, proposal.refinement_case_id
                     )));
                 }
             }
@@ -627,7 +665,16 @@ pub fn compile_adaptive_refinement_tasks(
                     shard_id, existing_pool_detail.pool_id
                 )));
             }
-            let predecessors = if stage_idx > 0 {
+            let predecessors = if let Some(prefix_idx) = pipelined_prefix_idx {
+                if stage_idx == 0 {
+                    Vec::new()
+                } else if stage_idx <= prefix_idx {
+                    vec![stage_nodes[stage_idx - 1].node_id.clone()]
+                } else {
+                    // Downstream stateless consumers fan out in parallel from the prefix stage.
+                    vec![stage_nodes[prefix_idx].node_id.clone()]
+                }
+            } else if stage_idx > 0 {
                 vec![stage_nodes[stage_idx - 1].node_id.clone()]
             } else {
                 Vec::new()
@@ -646,7 +693,7 @@ pub fn compile_adaptive_refinement_tasks(
         for (stage_idx, (stage, stage_node)) in
             direct_stages.iter().zip(stage_nodes.iter()).enumerate()
         {
-            let depends_on_shards = stage_node.predecessors.clone();
+            let mut depends_on_shards = stage_node.predecessors.clone();
             let mut intra_carries: Vec<ShardArtifactCarrySpec> = Vec::new();
             let mut materialize_carries: Vec<ShardArtifactCarrySpec> = Vec::new();
             let mut extra_input_files: Vec<PoolInputFile> = Vec::new();
@@ -700,6 +747,11 @@ pub fn compile_adaptive_refinement_tasks(
                     };
                     materialize_carries.push(carry.clone());
                     intra_carries.push(carry);
+                }
+            }
+            for carry in &intra_carries {
+                if !depends_on_shards.contains(&carry.source_shard_id) {
+                    depends_on_shards.push(carry.source_shard_id.clone());
                 }
             }
 
@@ -886,7 +938,7 @@ fn resolve_continuation_seed_bindings<'a>(
 fn verify_completed_shard_gpu_provenance(shard: &PoolShardStatus) -> Result<(), ApiError> {
     let Some(exec) = shard.resolved_execution.as_ref() else {
         return Err(execution_lane_violation(format!(
-            "ExecutionLaneViolation: completed seed shard '{}' lacks resolved_execution provenance when GPU was requested (fail-closed).",
+            "ExecutionLaneViolation: completed shard '{}' lacks resolved_execution provenance when GPU was requested (fail-closed).",
             shard.shard_id
         )));
     };
@@ -981,6 +1033,42 @@ fn load_verified_left_seed_input(
             matched.path
         ))
     })?;
+
+    if !completed_output_dir.is_absolute() {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "completed_output_dir must be an absolute path for left-endpoint seed '{source_shard_id}' (fail-closed)."
+            ),
+        ));
+    }
+    if completed_output_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "microlab_pool_path_forbidden",
+            format!(
+                "completed_output_dir must not contain '..' components for left-endpoint seed '{source_shard_id}' (fail-closed)."
+            ),
+        ));
+    }
+    for ancestor in completed_output_dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if fs::symlink_metadata(ancestor).is_ok() && is_symlink(ancestor) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "microlab_pool_path_forbidden",
+                format!(
+                    "completed_output_dir cannot be or traverse a symbolic link for left-endpoint seed '{source_shard_id}' (fail-closed)."
+                ),
+            ));
+        }
+    }
 
     let canon_output_dir = fs::canonicalize(completed_output_dir).map_err(|err| {
         ApiError::with_status_and_code(

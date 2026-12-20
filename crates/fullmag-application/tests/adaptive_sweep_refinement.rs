@@ -711,4 +711,235 @@ fn rejects_invalid_policy_non_finite_values_length_mismatches_and_out_of_bounds_
         0,
     )
     .is_err());
+
+    // 6. Blocker #5 regression: warning.k_index == usize::MAX must return clean Err without overflow panic!
+    let overflow_k_sheets = TrackedParametricSheets2DIR {
+        axis0_len: 3,
+        k_len: 3,
+        mode_count: 1,
+        switching_boundaries: Vec::new(),
+        holonomy_warnings: vec![PlaquetteHolonomyWarningIR {
+            axis0_index: 0,
+            k_index: usize::MAX,
+            kind: "plaquette_holonomy_nontrivial".to_string(),
+            detail: "usize::MAX k_index".to_string(),
+        }],
+        points: Vec::new(),
+    };
+    assert!(propose_bisection_midpoints_2d(
+        &coords,
+        &depths,
+        &overflow_k_sheets,
+        &independent_policy(),
+        &valid_policy,
+        0,
+    )
+    .is_err());
+
+    // 7. Blocker #6a regression: k_len == 0 with non-empty points must fail closed!
+    let zero_k_sheets = TrackedParametricSheets2DIR {
+        axis0_len: 3,
+        k_len: 0,
+        mode_count: 1,
+        switching_boundaries: Vec::new(),
+        holonomy_warnings: Vec::new(),
+        points: vec![TrackedParametricPointIR {
+            case_index: 0,
+            k_index: 0,
+            raw_mode_index: 0,
+            branch_id: 0,
+            overlap_prev_axis0: None,
+            overlap_prev_k: None,
+        }],
+    };
+    assert!(propose_bisection_midpoints_2d(
+        &coords,
+        &depths,
+        &zero_k_sheets,
+        &independent_policy(),
+        &valid_policy,
+        0,
+    )
+    .is_err());
+
+    // 8. Reversed SwitchingBoundaryMarkerIR::between_samples, negative max_delta_m, out-of-domain overlap -> Err!
+    let mut rev_sb = base_summary.clone();
+    rev_sb.switching_boundaries.push(SwitchingBoundaryMarkerIR {
+        axis_index: 0,
+        between_samples: (2, 1),
+        max_delta_m: 1.0,
+        antiparallel_triggered: false,
+    });
+    assert!(propose_bisection_midpoints_1d(
+        &coords,
+        &depths,
+        None,
+        &rev_sb,
+        &independent_policy(),
+        &valid_policy,
+        0,
+    )
+    .is_err());
+
+    let mut neg_dm = base_summary.clone();
+    neg_dm.max_delta_m_per_interval[0] = -0.1;
+    assert!(propose_bisection_midpoints_1d(
+        &coords,
+        &depths,
+        None,
+        &neg_dm,
+        &independent_policy(),
+        &valid_policy,
+        0,
+    )
+    .is_err());
+
+    for bad_ov in [-0.01, 1.01] {
+        let mut oob_ov = base_summary.clone();
+        oob_ov.matched_min_overlap_per_interval[0] = Some(bad_ov);
+        assert!(propose_bisection_midpoints_1d(
+            &coords,
+            &depths,
+            None,
+            &oob_ov,
+            &independent_policy(),
+            &valid_policy,
+            0,
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn handles_2d_vanishing_step_modes_zero_remaining_budget_negative_soft_mode_and_extreme_coords() {
+    // 1. Blocker #6b regression: step i has 2 tracked modes while step i+1 has 0 points -> UnmatchedTrackedMode!
+    let coords = vec![0.0, 100.0, 200.0];
+    let depths = vec![0u8, 0u8];
+    let vanishing_sheets = TrackedParametricSheets2DIR {
+        axis0_len: 3,
+        k_len: 2,
+        mode_count: 2,
+        switching_boundaries: Vec::new(),
+        holonomy_warnings: Vec::new(),
+        points: vec![
+            TrackedParametricPointIR {
+                case_index: 0,
+                k_index: 0,
+                raw_mode_index: 0,
+                branch_id: 0,
+                overlap_prev_axis0: None,
+                overlap_prev_k: None,
+            },
+            TrackedParametricPointIR {
+                case_index: 0,
+                k_index: 1,
+                raw_mode_index: 1,
+                branch_id: 1,
+                overlap_prev_axis0: None,
+                overlap_prev_k: None,
+            },
+        ],
+    };
+    let policy = enabled_policy(1.0);
+    let vanish_report = propose_bisection_midpoints_2d(
+        &coords,
+        &depths,
+        &vanishing_sheets,
+        &independent_policy(),
+        &policy,
+        0,
+    )
+    .expect("2D vanishing modes at step i+1 must report UnmatchedTrackedMode cleanly");
+    assert_eq!(vanish_report.proposals.len(), 1);
+    assert_eq!(
+        (
+            vanish_report.proposals[0].left_sample_index,
+            vanish_report.proposals[0].right_sample_index
+        ),
+        (0, 1)
+    );
+    assert!(vanish_report.proposals[0]
+        .triggers
+        .contains(&BisectionTriggerReason::UnmatchedTrackedMode { unmatched_count: 2 }));
+
+    // 2. remaining_budget == 0 (already_inserted_cases >= max_additional_cases) -> empty proposals + capped_by_budget=true.
+    let mut exhausted_policy = policy.clone();
+    exhausted_policy.max_additional_cases = 4;
+    let summary_triggered = TrackedParametricSummary1DIR {
+        axis_len: 3,
+        mode_count: 2,
+        matched_min_overlap_per_interval: vec![Some(0.40), Some(0.95)],
+        unmatched_count_per_interval: vec![0, 0],
+        max_delta_m_per_interval: vec![0.02, 0.01],
+        switching_boundaries: Vec::new(),
+        points: Vec::new(),
+    };
+    let budget_zero = propose_bisection_midpoints_1d(
+        &coords,
+        &depths,
+        None,
+        &summary_triggered,
+        &independent_policy(),
+        &exhausted_policy,
+        4,
+    )
+    .unwrap();
+    assert!(budget_zero.proposals.is_empty());
+    assert!(budget_zero.capped_by_budget);
+
+    // 3. Negative finite soft-mode frequency (unstable mode) triggers SoftMode cleanly.
+    let mut soft_policy = policy.clone();
+    soft_policy.soft_mode_frequency_hz = Some(1.0e9);
+    let smooth_summary = TrackedParametricSummary1DIR {
+        axis_len: 3,
+        mode_count: 2,
+        matched_min_overlap_per_interval: vec![Some(0.95), Some(0.95)],
+        unmatched_count_per_interval: vec![0, 0],
+        max_delta_m_per_interval: vec![0.01, 0.01],
+        switching_boundaries: Vec::new(),
+        points: Vec::new(),
+    };
+    let neg_freqs = vec![Some(5.0e9), Some(-2.5e8), Some(5.0e9)];
+    let soft_report = propose_bisection_midpoints_1d(
+        &coords,
+        &depths,
+        Some(&neg_freqs),
+        &smooth_summary,
+        &independent_policy(),
+        &soft_policy,
+        0,
+    )
+    .unwrap();
+    assert_eq!(soft_report.proposals.len(), 2);
+    for prop in &soft_report.proposals {
+        assert!(prop.triggers.contains(&BisectionTriggerReason::SoftMode {
+            min_freq_hz: -2.5e8,
+            threshold_hz: 1.0e9,
+        }));
+    }
+
+    // 4. Extreme finite coordinates [-f64::MAX, +f64::MAX] must NOT overflow right - left to +Inf!
+    let extreme_coords = vec![-f64::MAX, f64::MAX];
+    let extreme_depths = vec![0u8];
+    let extreme_summary = TrackedParametricSummary1DIR {
+        axis_len: 2,
+        mode_count: 1,
+        matched_min_overlap_per_interval: vec![Some(0.3)],
+        unmatched_count_per_interval: vec![0],
+        max_delta_m_per_interval: vec![0.01],
+        switching_boundaries: Vec::new(),
+        points: Vec::new(),
+    };
+    let extreme_report = propose_bisection_midpoints_1d(
+        &extreme_coords,
+        &extreme_depths,
+        None,
+        &extreme_summary,
+        &independent_policy(),
+        &policy,
+        0,
+    )
+    .unwrap();
+    assert_eq!(extreme_report.proposals.len(), 1);
+    assert_eq!(extreme_report.proposals[0].midpoint_si, 0.0);
 }
