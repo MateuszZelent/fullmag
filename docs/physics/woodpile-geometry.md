@@ -480,6 +480,24 @@ grupy. Nieudana próba nie zasila porównań z publikacją. Oddzielna ścieżka
 GPU z dynamiczną demagnetyzacją korzysta z rozwiązania hybrydowego
 i pozostaje poza zakresem tej kwalifikacji CPU.
 
+Kolejne próby RF wyznaczają najwyżej 512 iteracji z restartem co 128
+i żądają tolerancji względnej $10^{-5}$. Rozdzielenie rozmiaru bazy
+GMRES od limitu iteracji ogranicza zużycie pamięci. Próg porównania
+pozostaje bez zmian. Wymagamy zgodnego residuum w manifeście i punkcie
+oraz pola stycznego do magnetyzacji. Dla każdej rzeczywistej i urojonej
+części sprawdzamy prostopadłość z tolerancją względną $10^{-8}$ względem
+maksymalnej normy odpowiedzi węzłowej. Pozwala to odrzucić np. pomieszanie
+składowych lub niezgodną kolejność wektorów.
+
+Te kontrole potwierdzają tylko wynik techniczny. W [badaniu powłoki
+z 28 prętów](../validation/2026-12-19-woodpile-mesh-qualification.md)
+stwierdzono niezgodność odpowiedzi produkcyjnej FEM CPU z
+[pełnym równaniem liniowym](0700-frequency-domain-linearized-llg.md).
+Dlatego pomiar RF ma jawny status `physical_validation="NOT VERIFIED"`.
+Przed interpretacją potrzebne jest niezależne podstawienie do równania
+dla tego samego pola, materiału i siatki, wraz z polem statycznym,
+odpowiedzią wymiany i odpowiedzią magnetostatyczną.
+
 (limitations)=
 ## 11. Granice dowodów
 

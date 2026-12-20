@@ -97,6 +97,10 @@ def response_evidence(root, nodes, magnetic, m):
     chunk = root / RF_CHUNK
     if (point["schema_version"] != "frequency_response_point.v1" or point["frequency_index"] != 0
             or point["frequency_hz"] != 14.26e9 or not 0 <= point["relative_residual_l2_norm"] <= 1e-4
+            or diag.get("residual_consistency_status") != "ok"
+            or diag.get("last_recomputed_relative_residual_l2_norm") != point["relative_residual_l2_norm"]
+            or not 0 < diag.get("solver_relative_tolerance", 0) <= 1e-5
+            or point["relative_residual_l2_norm"] > diag["solver_relative_tolerance"]
             or point["component_basis"] != "global_xyz" or point["zarr_chunk_path"] != RF_CHUNK
             or point["zarr_shape"] != shape or point["zarr_chunk_shape"] != shape
             or point["zarr_dtype"] != "<f8" or point["zarr_compressor"] is not None
@@ -105,10 +109,15 @@ def response_evidence(root, nodes, magnetic, m):
     xyz = np.fromfile(chunk, dtype="<f8").reshape(shape)
     if not np.isfinite(xyz).all() or not np.any(xyz[:, 2, :]):
         raise ValueError("response field is empty or nonfinite")
+    scale = np.linalg.norm(xyz, axis=(1, 2)).max()
+    longitudinal = np.einsum("ij,ijk->ik", m[active], xyz)
+    if not np.isfinite(scale) or not np.all(np.abs(longitudinal) <= 1e-8 * scale):
+        raise ValueError("response must be tangent to the accepted equilibrium")
     mz = np.zeros(len(nodes), dtype=complex)
     mz[active] = xyz[:, 2, 0] + 1j * xyz[:, 2, 1]
     return dict(**response_signal(nodes, magnetic, mz), frequency_hz=point["frequency_hz"],
-                maximum_abs_mz=float(np.max(np.abs(mz))),
+                # A small GMRES residual alone cannot certify the physical operator.
+                physical_validation="NOT VERIFIED", maximum_abs_mz=float(np.max(np.abs(mz))),
                 relative_residual=point["relative_residual_l2_norm"],
                 field_sha256=hashlib.sha256(xyz.view(np.uint8)).hexdigest(),
                 peak_mz_position_m=nodes[int(np.argmax(np.abs(mz)))].tolist())

@@ -43,6 +43,9 @@ class R3Tests(unittest.TestCase):
             if rf:
                 self.assertEqual((field, angle), (.79, 45))
                 response = study.to_ir(stage_index=1, include_geometry_assets=False)
+                self.assertEqual(response["study"]["solver_policy"], {
+                    "rtol": 1e-5, "restart_iterations": 128, "max_iterations": 512,
+                })
                 source["geometry_assets"] = {"fem_domain_mesh_asset": {"mesh": "pinned"}}
                 bind_response(source, response, np.eye(3))
                 self.assertIs(response["geometry_assets"], source["geometry_assets"])
@@ -91,7 +94,9 @@ class R3Tests(unittest.TestCase):
                             resolved_execution=dict(resolved_execution_lane="production_cpu",
                                                     requested_execution_lane="production_cpu", production_solver=True),
                             diagnostics=dict(validation_fallback_used=False, rhs_l2_norm=1.,
-                                             completed_frequency_point_count=1,
+                                             completed_frequency_point_count=1, solver_relative_tolerance=1e-5,
+                                             last_recomputed_relative_residual_l2_norm=1e-6,
+                                             residual_consistency_status="ok",
                                              demag_tangent_operator_source="matrix_free_demag_tangent_provider"))
             chunk = "response/field_payloads.zarr/frequency_0000/vector_xyz_complex/0.0.0"
             xyz = np.vstack((np.zeros((1, 3)), np.eye(3), np.zeros((1, 3))))*1e-9 + [2.1e-6, 0, 0]
@@ -113,7 +118,15 @@ class R3Tests(unittest.TestCase):
                 (root / path).write_text(json.dumps(obj))
             values = response_evidence(root, xyz, tet, m)
             self.assertAlmostEqual(values["total_m6"] / (2*(1e-27/6)**2), 1.)
-            for mutation in (dict(relative_residual_l2_norm=.1), dict(frequency_hz=1),
+            self.assertEqual(values["physical_validation"], "NOT VERIFIED")
+            data[1, 0, 1] = 1.e-3
+            data.tofile(root / chunk)
+            with self.assertRaisesRegex(ValueError, "tangent"):
+                response_evidence(root, xyz, tet, m)
+            data[1, 0, 1] = 0.
+            data.tofile(root / chunk)
+            for mutation in (dict(relative_residual_l2_norm=.1), dict(relative_residual_l2_norm=1e-7),
+                             dict(frequency_hz=1),
                              dict(zarr_chunk_path="../other"), dict(zarr_shape=[5, 3, 2])):
                 (root / path).write_text(json.dumps({**point, **mutation}))
                 with self.assertRaises(ValueError):

@@ -862,13 +862,18 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                       trial=dict(status="measured", static_run_id="a", response_run_id="b",
                                  static_device=dict(device="cpu", engine="fem_cpu_native"),
                                  response_engine="native_fem.frequency_domain.production_cpu",
-                                 response=dict(frequency_hz=14.26e9), elapsed_s=12., peak_rss_bytes=20000000))
+                                 response=dict(frequency_hz=14.26e9, physical_validation="NOT VERIFIED"),
+                                 elapsed_s=12., peak_rss_bytes=20000000))
         def output():
             return ("WOODPILE_R3 " + json.dumps(report) + "\n").encode()
 
         self.assertEqual(authoring._r3_report(scope, output()), report)
         with self.assertRaises(authoring.BuildControlError):
             authoring._r3_report("woodpile-r3-R1-static", output())
+        report["trial"]["response"]["physical_validation"] = "verified"
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._r3_report(scope, output())
+        report["trial"]["response"]["physical_validation"] = "NOT VERIFIED"
         report["trial"]["response_run_id"] = "a"
         with self.assertRaises(authoring.BuildControlError):
             authoring._r3_report(scope, output())

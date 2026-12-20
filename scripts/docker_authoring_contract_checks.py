@@ -309,6 +309,7 @@ def _r3_report(scope, stdout):
                 or (response and (not trial.get('response_run_id')
                     or trial['response_run_id'] == trial['static_run_id']
                     or trial.get('response_engine') != 'native_fem.frequency_domain.production_cpu'
+                    or trial['response'].get('physical_validation') != 'NOT VERIFIED'
                     or trial['response'].get('frequency_hz') != 14.26e9))):
             raise BuildControlError('R3 measurement lacks a matching CPU run or exceeded its budget')
     return report

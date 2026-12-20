@@ -149,7 +149,8 @@ study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=500, tolA=3e
         text += '''study.save_response("m_complex")
 study.stages.add_frequency_response(frequencies_hz=[14.26e9], excitation_field_t=(0., 0., 1e-3),
                                     include_demag=True, equilibrium_source="relax",
-                                    damping_policy="include", bc="free")
+                                    damping_policy="include", bc="free",
+                                    solver_rtol=1e-5, solver_restart_iterations=128, solver_max_iterations=512)
 '''
     return text
 
