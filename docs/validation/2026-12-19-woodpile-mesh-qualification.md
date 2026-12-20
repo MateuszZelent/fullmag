@@ -182,6 +182,37 @@ wymiany bliskiego zeru największa norma różnicy wyniosła
 1,21 × 10⁻¹¹ A/m. W takiej sytuacji względna różnica może przekroczyć
 100%. Są to obserwacje statyczne, bez kwalifikacji przebiegu czasowego.
 
+### Powtórzenie z poprawioną kontrolą globalną E
+
+Pełne serie Compact `635a1907d4104fd2be677b8f02763075` (CPU)
+i `62b5f3cb02a7439783c526b8684c7851` (GPU) zakończyły się kodem 0.
+Każdy z czterech poziomów przeszedł kontrolę topologii i energii P1 na
+obu urządzeniach. Zachowano tę samą numerację siatki solvera na CPU i GPU
+dla danego poziomu. Wariant B miał cel lokalny 2 nm, a E ustawiał 2 nm
+w całym materiale magnetycznym. Powietrze w E miało osobny cel 30 nm.
+
+| Wariant | Węzły | Energia wymiany [aJ] | Czas CPU / GPU [s] | Szczyt RSS CPU / GPU [MiB] |
+|---|---:|---:|---:|---:|
+| B | 21 297 | 8,861165 | 18,89 / 33,06 | 748 / 771 |
+| C1 | 25 140 | 8,861882 | 20,72 / 25,22 | 813 / 834 |
+| C0.5 | 41 463 | 8,862230 | 28,34 / 32,54 | 1057 / 1065 |
+| E | 185 339 | 8,955636 | 165,06 / 194,12 | 3267 / 3197 |
+
+Przy 88,51% mniej węzłów B względem E zmiana energii wyniosła 1,055%,
+momentu 0,369%, momentu zredukowanego 0,662% i średniej lokalnej 0,152%.
+Każda obserwabla spełniła ustalone kryterium. Mała zmiana C1 → C0.5
+opisuje dalsze zagęszczanie tylko w wybranych miejscach. Obserwacje
+z E pokazują, że dyskretyzacja poza nimi nadal wpływa na energię.
+
+Pomiar `bounded_trial` obejmował start i zakończenie osobnego procesu.
+Dla B przygotowanie modelu z siatką zajęło 4,89 / 7,10 s (CPU / GPU),
+wywołanie natywne z zapisem i odczytem metadanych 9,18 / 19,95 s,
+a reszta, w tym weryfikacja, 4,82 / 6,02 s. Łączna różnica wyniosła
+14,17 s, choć w pierwszej serii na tej samej siatce wynosiła 0,88 s.
+Zapis wykonania CUDA potwierdza operatory urządzenia bez przejścia na
+CPU i zero kroków czasowych. Sonda statyczna nie mierzy oddzielnie
+czasu obliczeń na karcie ani wydajności wielu kroków relaksacji.
+
 Niezależna kontrola `static-field-probes` z pakietu
 `b64b01a714bcba42892237c0c2c12d8811763255` przeszła w próbie
 `d2dd2ee8ab1546bfa1d7a0a1d817d6ef`. Uruchomiono dwa zadania FDM
@@ -566,6 +597,87 @@ m_z w czterech wierzchołkach. Okna określa położenie środka elementu.
 Okno styku obejmuje 0,039% objętości Ni. Tabela porównuje obszary
 jednej siatki. Nie wyznacza wpływu zagęszczenia na zbieżność magnetyzacji
 ani lokalizacji modów odpowiedzi przy 14,26 GHz.
+
+### Ponowna próba relaksacji na tej samej siatce Ni
+
+W osobnej sesji Build `fm-60a7577b-72e0-4215-be3a-754717da9011`
+trwał 445,176 s i powtórzył FMMT wariantu B. Pierwsze polecenie odrzucono
+przed uruchomieniem, ponieważ ścieżka w `study.initial_state` odnosiła
+się do hosta. Po wskazaniu tego samego pliku w obu polach sceny
+(`study.initial_state` i `magnetization_assets`) polecenie
+`fm-2157bce7-83b6-45e3-a0cd-fb09c85f641f` uruchomiło próbę
+`run-live-9274b4df4b113dd083ca9745ddbc395238bdfe0863cf171f97053d4685532f3b`.
+Zachowano pole, geometrię, składniki energii, materiały i próg 0,003 A/m.
+Zmieniono algorytm na `nonlinear_cg`, a limit na 48 zaakceptowanych kroków.
+
+Porównano współrzędne, komórki, ściany i markery obu wejść ProblemIR.
+Wszystkie 87 978 wektorów z kroku 22 pierwszej próby były identyczne
+z wejściem drugiej próby i klatką 0 odczytaną z Zarr. SHA-256 po ułożeniu
+składowych xyz w kolejności węzłów jako little-endian float64 wynosi
+`ffc8ffe688b73c9481c7ee831c5097c5eac69e0a0532b11ded674d875fd9c771`.
+Energia wyniosła −1,379503101459068 pJ, a maksymalny moment z tabeli
+0,0277102646 A/m. Po 90 redukcjach kroku warunek Armijo pozostał
+niespełniony. Solver przywrócił pierwotny stan i zakończył próbę błędem.
+Nie zaakceptował dalszych kroków. Nie uzyskano potwierdzenia równowagi.
+
+**Czułość na zakres całkowania.** Wyrażenie `int2` w źródłowym MPH
+ogranicza całki części rzeczywistej i urojonej dmZ do obszaru
+max(|x|, |y|) > 1,9 µm. Nagłówki tabel podają m³. Na siatce B płaszczyzny
+zakresu przecinają 7 820 Tet4. Dla kontroli użyto pola statycznego z kroku 22.
+Wybór środkiem elementu dał 0,6824293 µm³ oraz średnie m_z = −0,00051178.
+Całka P1 po części czworościanu po stronie końcówki dała 0,6870708 µm³
+i −0,00049015. Zmiana modułu tej średniej o −4,23% dotyczy wyłącznie
+tego pola. Nie wyznacza błędu amplitudy RF ani sposobu kwadratury COMSOL.
+Sprawdzono sumę wag po obu stronach płaszczyzny dla 324 testów, a dla
+przeciętych komórek również objętości i pierwsze momenty niezależną
+triangulacją otoczki wypukłej.
+
+### Co wyjaśniają ostatnie próby Armijo
+
+W obu przebiegach ostatnia próba dawała dodatni przyrost energii oraz
+dodatni człon liniowy wzdłuż znormalizowanej zmiany m. Ten drugi wynik
+wystarcza, aby odrzucić próbę. Sama równość zaokrąglonych energii
+całkowitych nie opisuje przyczyny. Nie zmieniono progu ani wymogu spadku.
+
+- Dla stanu po kroku 22 ponowna operacja normalizacji bez przesunięcia
+  zmieniła bity 13 454 z 70 633 aktywnych wektorów. Każdy po drugiej
+  normalizacji powrócił do poprzedniego wzorca. Przy zapisanym polu
+  krok zerowy daje człon liniowy +5,48387926 × 10⁻³¹ J. To wskazuje na
+  wrażliwość na zaokrąglenia w końcowych próbach.
+- Maksimum momentu leży w węźle 52740, około 10,41 nm od wybranych łuków.
+  W odległości do 20 nm próg przekracza 301 węzłów, poza tym obszarem
+  420. Maksimum poza obszarem to 0,02231 A/m. RMS z wagami równymi
+  sumie ćwiartek objętości sąsiednich Tet4 Ni wynosi 0,00031103 A/m.
+  Kryterium dotyczy maksimum, więc mały RMS nie potwierdza równowagi.
+- Przy stałym polu i kierunku ujemnego gradientu wśród 391 dodatkowych
+  próbek od 0,1 do 4,0 × 10⁻⁶ m/A co 10⁻⁸ m/A w 31 przypadkach człon
+  liniowy był ujemny. Nie przeliczono dla nich potencjału Poissona ani
+  pełnej energii. Nie można z tego wyprowadzić ani akceptacji kroku,
+  ani braku jakiegokolwiek dopuszczalnego kroku pomiędzy próbkami.
+
+Zarejestrowano szczyty RSS procesu 1,995 GiB dla PG-BB i 2,037 GiB
+dla NCG. Odczyty dotyczą obliczeń CPU. Pamięć GPU oraz cała grupa
+Docker Compose mają osobne budżety.
+
+### Oddzielny błąd przed uruchomieniem obliczeń
+
+Przy próbie GPU polecenie Build `fm-a224790e-418a-472f-90d9-06710967c6c7`
+odtworzyło siatkę B bajt w bajt. W przebiegu
+`run-live-237b37f097834102ec3a33a669851cf0f645e63652ce417185c08601413fcb04`
+potwierdzono rezerwację RTX 3080 i późniejsze zwolnienie zasobów. Przy
+sprawdzaniu zgody na start zarejestrowano 843 konflikty blokady, zero
+odmów z powodu wieku próbki i zero tymczasowych odmów inwentaryzacji GPU.
+Ostatnia odmowa dotyczyła magazynu sesji. Zabrakło katalogu próby solvera.
+Maksimum 920 MiB z 475 odczytów całej karty nie mierzy zapotrzebowania
+solvera. Osobna próba po wyborze krawędzi w UI na CPU zgłosiła 3579
+konfliktów i również nie zaczęła obliczeń.
+
+W teście z dwoma uchwytami do jednego magazynu sam współbieżny odczyt
+wystarczył do odtworzenia odmowy. Nie ustalono tożsamości każdego
+posiadacza blokady w sesji. Pierwsze wydanie zgody nadal wymaga wyłączności.
+Powtórne sprawdzenie wykorzystanego uprawnienia współdzieli blokadę
+z odczytami sesji, przy zachowaniu wyłącznej blokady rejestru hosta.
+Błędny token, zmiana epoki i równoczesny zapis muszą zatrzymać start.
 
 ### Chwilowa pochodna z pola początkowego
 

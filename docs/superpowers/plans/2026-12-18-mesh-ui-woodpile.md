@@ -153,6 +153,13 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `e53ff8237051b0ba2a120e92e861b9cbd2fcfc60` — próba `94f49270cf004e3cbc258ea5f7aacfcf` potwierdziła przedwczesne anulowanie trzech zapytań o katalog CAD. Po poprawce próba `7017e483dbcf4126be00a55121e6edc8` potwierdziła w Chromium położenia 56 końców, cztery łuki, edycję strefy, trzy budowy na próbce kontrolnej oraz właściwe odtworzenie reguł. Próba `09ea2a98661f42969580185be94d3e3c` przeszła, w tym 700 testów Vitest, typy, ESLint i React Doctor.
 
+- `80e94a22c15aeb3aea7d6f4e7c05d874ad34b6af` — zestawienie 22 kroków PG-BB i kontroli pola Ni z badaniem w przeglądarce. Walidacja map źródłowych i tabel raportu.
+- `611598b3a0004e53d9a514046bfe1a7de871307e` — integracja master. CI 50592860210 przeszło. W grupie DEV próba `b810ede740fb40dcb20f6371cc7800af` i pomiary Compact CPU `635a1907d4104fd2be677b8f02763075` oraz GPU `62b5f3cb02a7439783c526b8684c7851` potwierdziły wszystkie poziomy łącznie z globalnym E.
+- `496f9d44a5fba3c7713c389dd8d54efda431673f` — opis odmowy Armijo i brak fałszywej zbieżności w UI. Odtworzono błąd na obu komunikatach z Ni. Po zmianie 731 testów w 32 plikach, kontrola typów, ESLint i React Doctor przeszły w próbie `a2af84bfc6a94d50b2ef3b779e2beeed`.
+- `f080477a57a045352b1e7bb0a8698381b9d41a2e` — ponowna walidacja zgody na start pod blokadą współdzieloną. Regresja `ee881fc6556b45c9a80522f539e035f4` odtworzyła konflikt z odczytem. Po korekcie 93 testy w 11 zestawach Rust przeszły w próbie `62a9e8fbaecb414886db2afc9a15a14e`. Sesje tworzone przez testy używają tmpfs kontenera. Zapis trwały i działanie pod obciążeniem dysku wymagają osobnego sprawdzenia w działającej aplikacji.
+- `a650ecc87bda6ec3373b0c76ee72eebf15656c5d` — zarządzana kontrola testów źródeł i pochodnych energii FEM w grupie zadania. 60 testów kontrolera i kontrola składni Pythona 3.10. Wykonanie wymaga zgodnego pakietu z czystej rewizji.
+- `a6acc7a633ef0955244cbe96c750c8f9b1209a1b` — opis ostatniej odrzuconej próby oraz wycofanie zmian kierunku NCG i stanu pomocniczego na CPU i GPU. Kontrola noty 0580, przegląd naukowy i sprawdzenie diffu. Do potwierdzenia w kompilacji, testach natywnych i działającym solverze.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
@@ -192,7 +199,7 @@ Przyjmujemy robocze progi dla tego testu regresji. Błąd arytmetyczny pola anal
 | B | Jeden środek 2 nm. Porównanie z pozostałymi ośmioma.  Kryterium lokalności spełnione, stosunek median 0,3970. |
 | C | Ten sam zasięg, 1 i 0,5 nm. Obrys, jakość i zbieżność fizyczna.  C1 zmierzony. C0.5 przy promieniu 20 nm dwukrotnie przekroczył budżet pamięci. Przy promieniu 10 nm zmierzono wszystkie trzy siatki serii Compact. Próba wymiany w chwili początkowej spełniła tolerancje Compact na FEM CPU i GPU. Zbieżność statyki i RF na powłoce Ni pozostaje otwarta. |
 | D | 9 i 8 aktywnych węzłów. Ponadto 16 × 16 i więcej niż 32 grupy.  D9 i D8 zmierzone. Pokrycie 32 896 par przy 257 grupach sprawdzone w teście konstrukcji pola. Zmierzono 256/256 i 289/289 węzłów. Osobna próba Gmsh dla 33 grup wykazała 528 par i 12 zapytań odległości. |
-| E | Globalne 2 nm. Koszt i wynik w porównaniu z B.  Zmierzono siatkę, 185 339 węzłów. Porównanie obserwabli pozostaje otwarte. |
+| E | Globalne 2 nm. Koszt i wynik w porównaniu z B.  Zmierzono siatkę, 185 339 węzłów. Po poprawie odczytu raportu wszystkie cztery obserwable spełniły kryteria na CPU i GPU. Zmiana energii 1,055%, B ma o 88,51% mniej węzłów od E. |
 | F | Wciśnięcia 0,5 / 1 / 4 nm, styczność i szczelina. Powtórzyć A–C.  Odmowa zmiany stanu i próba 2 nm szczeliny potwierdzone. Zmierzono 10 z 12 dodatnich przypadków. Test lokalności B/A przeszedł dla każdego wciśnięcia. Przy 0,5 i 1 nm poziom C0.5 dwukrotnie przekroczył budżet pamięci. |
 | R0 | Zgodne sumy czterech plików [Zenodo](https://zenodo.org/records/18552513). Potwierdzone osiem podwarstw, jedna powłoka i wspólna wnęka w przekroju. Odczyt trzech przekrojów z obu źródeł wykazał rozpiętość 4110 zamiast 4310 nm. Kryterium 2% niespełnione. Ujęto różnice R2 i ograniczenia R3. |
 | R1 | Odsunięcie Ni 30 nm. Ciągłość, naroże i grubość po normalnej na odcinku prostym.  Pomiar potwierdzony. 18 sond, zakres 29,56–30,40 nm. |
