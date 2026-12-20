@@ -147,39 +147,39 @@ export function FullmagLogo({
     dialog.addEventListener("close", handleClose);
 
     // Progressive enhancement fallback for browsers without native <dialog closedby="any">
-    let removeOutsideListeners: (() => void) | undefined;
-    if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
-      const isOutside = (event: PointerEvent) => {
-        const rect = dialog.getBoundingClientRect();
-        return (
-          event.clientX < rect.left ||
-          event.clientX > rect.right ||
-          event.clientY < rect.top ||
-          event.clientY > rect.bottom
-        );
-      };
-      let pressedOutside = false;
-      const onPointerDown = (event: PointerEvent) => {
-        pressedOutside = isOutside(event);
-      };
-      const onPointerUp = (event: PointerEvent) => {
-        if (pressedOutside && isOutside(event)) {
-          void closeDialog();
-        }
-        pressedOutside = false;
-      };
+    const needsOutsideFallback =
+      typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype);
+    const isOutside = (event: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      );
+    };
+    let pressedOutside = false;
+    const onPointerDown = (event: PointerEvent) => {
+      pressedOutside = isOutside(event);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (pressedOutside && isOutside(event)) {
+        void closeDialog();
+      }
+      pressedOutside = false;
+    };
+    if (needsOutsideFallback) {
       dialog.addEventListener("pointerdown", onPointerDown);
       dialog.addEventListener("pointerup", onPointerUp);
-      removeOutsideListeners = () => {
-        dialog.removeEventListener("pointerdown", onPointerDown);
-        dialog.removeEventListener("pointerup", onPointerUp);
-      };
     }
 
     return () => {
       dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
-      removeOutsideListeners?.();
+      if (needsOutsideFallback) {
+        dialog.removeEventListener("pointerdown", onPointerDown);
+        dialog.removeEventListener("pointerup", onPointerUp);
+      }
     };
   }, [closeDialog]);
 

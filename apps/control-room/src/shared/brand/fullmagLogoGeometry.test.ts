@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildCompactMarkSvg,
+  buildFaviconSvg,
   buildLogoScene,
   buildStandaloneLogoSvg,
+  buildWordmarkLockupSvg,
   scopeSvgIds,
 } from "./fullmagLogoGeometry";
 
@@ -56,5 +58,23 @@ describe("fullmagLogoGeometry", () => {
     expect(lightCompact).toContain('viewBox="0 0 64 40"');
     expect(darkCompact.length).toBeLessThan(2_048);
     expect(lightCompact.length).toBeLessThan(2_048);
+  });
+
+  it("generates tight-cropped squircle favicons and Dark/Light wordmark lockups", () => {
+    const darkScene = buildLogoScene("liquid-morph", "dark");
+    const lightScene = buildLogoScene("liquid-morph", "light");
+
+    const favicon = buildFaviconSvg(darkScene, "fav");
+    expect(favicon).toContain('viewBox="62 62 516 516"');
+    expect(favicon).toContain('clip-path="url(#fm-sqclip-liquid-morph-dark-fav)"');
+    expect(favicon).not.toContain('x="74" y="84"');
+    expect(favicon).not.toContain("fm-glass-glint");
+
+    const darkLockup = buildWordmarkLockupSvg(darkScene, "wm-dark");
+    const lightLockup = buildWordmarkLockupSvg(lightScene, "wm-light");
+    expect(darkLockup).toContain('viewBox="0 0 248 64"');
+    expect(darkLockup).toContain(">Full<tspan");
+    expect(lightLockup).toContain('viewBox="0 0 248 64"');
+    expect(lightLockup).toContain("rgb(15 23 42)");
   });
 });

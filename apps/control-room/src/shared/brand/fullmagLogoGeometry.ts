@@ -1073,6 +1073,67 @@ ${body}
 `;
 }
 
+export function buildFaviconSvg(
+  scene: BuiltLogoScene,
+  scopeTag = "favicon",
+): string {
+  const uid = `${scene.preset}-${scene.theme}`;
+  const clipRef = `fm-sqclip-${uid}`;
+  // Strip outer drop shadow from Layer 0 so a tight 94% fill squircle crop has crisp alpha corners
+  const tightFrame = scene.planes[0]!.replace(
+    /<rect x="74" y="84"[^>]*\/>/,
+    "",
+  );
+  // Clip Layer 1 ambient halo inside the squircle silhouette so zero glow bleeds outside corners
+  const clippedHalo = `<g clip-path="url(#${clipRef})">${scene.planes[1]!}</g>`;
+  let body = [tightFrame, clippedHalo, ...scene.planes.slice(2)]
+    .join("\n")
+    .replace(/\sdata-(?:uid|layer-idx)="[^"]*"/g, "");
+  let defs = scene.defs;
+  if (scopeTag) {
+    defs = scopeSvgIds(defs, scopeTag);
+    body = scopeSvgIds(body, scopeTag);
+  }
+  const suffix = scopeTag ? `-${scopeTag.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="62 62 516 516" width="512" height="512" role="img" aria-labelledby="fm-fav-title${suffix}">
+  <title id="fm-fav-title${suffix}">Fullmag</title>
+${defs}
+${body}
+</svg>
+`;
+}
+
+export function buildWordmarkLockupSvg(
+  scene: BuiltLogoScene,
+  scopeTag = "lockup",
+): string {
+  const isLight = scene.theme === "light";
+  const textFill = isLight ? "rgb(15 23 42)" : "rgb(241 245 249)";
+  const accentFill = isLight ? "rgb(3 105 161)" : "rgb(125 211 252)";
+  const markBody = scene.planes
+    .slice(1)
+    .join("\n")
+    .replace(/\sdata-(?:uid|layer-idx)="[^"]*"/g, "");
+  let defs = scene.defs;
+  let body = markBody;
+  if (scopeTag) {
+    defs = scopeSvgIds(defs, scopeTag);
+    body = scopeSvgIds(body, scopeTag);
+  }
+  const suffix = scopeTag ? `-${scopeTag.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 248 64" width="248" height="64" role="img" aria-labelledby="fm-wm-title${suffix}">
+  <title id="fm-wm-title${suffix}">FullMag</title>
+${defs}
+  <g transform="translate(0 0) scale(0.1)">
+${body}
+  </g>
+  <text x="72" y="42" font-family="Inter, ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="700" letter-spacing="-0.8" fill="${textFill}">Full<tspan fill="${accentFill}">Mag</tspan></text>
+</svg>
+`;
+}
+
 export function buildCompactMarkSvg(theme: BrandLogoTheme): string {
   const isL = theme === "light";
   const c0 = isL ? "rgb(2 132 199)" : "rgb(125 211 252)";

@@ -84,6 +84,7 @@ html_theme_options = {
     ],
 }
 html_static_path = ["_static"]
+html_favicon = "_static/favicon.svg"
 html_extra_path = ["CNAME"]
 html_css_files = [
     "fullmag-docs.css",

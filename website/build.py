@@ -22,6 +22,9 @@ CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
+    "logo.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.ico": ROOT / "apps/control-room/public/favicon.ico",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
     "workspace.png": CRYSTAL / "c06-fem-eigen-mode-3d.png",
