@@ -6038,7 +6038,8 @@ fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration
     // CAD visualization includes triangulated surfaces, kept off the JSON control plane.
     if matches!(policy, PythonHelperOutputPolicy::BoundedCadCatalog { .. }) {
         // Two million xyz points at up to 25 bytes per number plus 40k entity records.
-        return (192 * 1024 * 1024, Duration::from_secs(180));
+        // Full 28-rod assemblies need time for both Boolean operations and tessellation.
+        return (192 * 1024 * 1024, Duration::from_secs(360));
     }
     // The pilot builds a source mesh and solves two harmonic corrections per box.
     if matches!(policy, PythonHelperOutputPolicy::BoundedAirboxEstimate { .. }) {
@@ -7579,6 +7580,17 @@ mod python_command_env_tests {
     };
     use crate::compute_operator_env::{LOCAL_COMPUTE_OPERATOR_TOKEN_ENV, SCRIPT_AUTHORING_PIN_ENV};
     use std::ffi::OsStr;
+
+    #[test]
+    fn cad_entities_cold_assembly_only_extends_catalog_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_root = temp.path();
+        let (bytes, limit) = bounded_output_budget(PythonHelperOutputPolicy::BoundedCadCatalog { workspace_root });
+        assert_eq!(bytes, 192 * 1024 * 1024);
+        assert_eq!(limit.as_secs(), 360);
+        let (_, other_limit) = bounded_output_budget(PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root });
+        assert_eq!(other_limit.as_secs(), 180);
+    }
 
     #[test]
     fn applied_run_config_budget_admits_mesh_payload_without_loosening_authoring() {

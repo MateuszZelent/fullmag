@@ -34,12 +34,13 @@ const budget = () => Math.max(100, deadline - Date.now());
 const digest = manifest => manifest.topology_fingerprint.replace(/^sha256:/, "");
 let browser, proxy, page;
 let phase = "admission";
+const catalogRequests = [];
 
 async function get(path, session = result.session) {
-  const scope = session && new URLSearchParams({
+  const scope = session?.session_scope ?? (session && new URLSearchParams({
     session: session.session_id, epoch: session.session_epoch,
     request_scope_epoch: session.request_scope_epoch,
-  }).toString();
+  }).toString());
   const response = await page.request.get(new URL(path, proxy.origin).href, {
     headers: { accept: "application/json", ...(scope ? { "x-fullmag-session-scope": scope } : {}) },
     timeout: Math.min(15_000, budget()),
@@ -123,15 +124,88 @@ async function capture(stage) {
   result.images_jpeg[stage] = jpg.toString("base64");
 }
 
-async function openMesh() {
+async function openMesh(ownerId = objectId) {
   const node = id => page.locator('.fm-explorer [role=treeitem][data-node-id="' + id + '"]');
-  const owner = node("model:object:" + objectId);
-  const target = node("model:object:" + objectId + ":mesh");
+  const owner = node("model:object:" + ownerId);
+  const target = node("model:object:" + ownerId + ":mesh");
   await owner.waitFor({ timeout: Math.min(90_000, budget()) });
   await owner.locator(".fm-explorer-tree-row__label").click();
   if (!await target.isVisible() && await owner.getAttribute("aria-expanded") === "false") await owner.press("ArrowRight");
   await target.locator(".fm-explorer-tree-row__label").click();
   return page.locator(".fm-inspector");
+}
+
+// The optional second fixture is read-only. Never apply or build in the presentation tab.
+async function previewNickel() {
+  const name = "woodpile_ni_cad_28";
+  const matches = (await get("/v2/sessions", null)).sessions.filter(row => row.name === name);
+  if (!matches.length) return;
+  phase = "Ni reference admission";
+  assert.equal(matches.length, 1);
+  const [session] = matches;
+  assert.notEqual(session.session_id, result.session.session_id);
+  assert(!session.current && session.session_scope);
+  const path = "/v2/sessions/" + encodeURIComponent(session.session_id) + "/model/scene";
+  const before = await get(path, session);
+  assert.deepEqual(before.objects.map(row => row.id), ["woodpile-ni"]);
+  const { geometry, object_mesh } = before.objects[0];
+  assert.equal(geometry.geometry_kind, "Difference");
+  function counts(node) {
+    const p = node.geometry_params;
+    if (node.geometry_kind === "Union") return [...counts(p.a), ...counts(p.b)];
+    if (node.geometry_kind === "Transform") return counts(p.child);
+    if (node.geometry_kind === "Translate") return counts(p.base);
+    assert.equal(node.geometry_kind, "Woodpile");
+    assert.equal(p.layers, 1);
+    return [p.rods_per_layer];
+  }
+  const layers = counts(geometry.geometry_params.base);
+  assert.deepEqual(layers, [4, 4, 3, 3, 4, 4, 3, 3]);
+  assert.deepEqual(counts(geometry.geometry_params.tool), layers);
+  const rule = object_mesh.size_fields.find(f => f.kind === "LocalRule" && f.params.id === "ni-crossing-2-3")?.params;
+  assert(rule?.enabled && rule.target.mode === "manual" && rule.target.level === "edge");
+  assert.equal(rule.target.include.length, 4);
+  assert.equal(rule.target.thickness, 20e-9);
+  phase = "Ni reference Edge preview";
+  await page.goto(new URL("/session/" + name, proxy.origin).href, { waitUntil: "domcontentloaded", timeout: budget() });
+  await openMesh("woodpile-ni");
+  phase = "Ni reference rendered end points";
+  await page.waitForFunction(() => window.__niRenderedTips === 56, null, { timeout: Math.min(45_000, budget()) });
+  const renderedTips = await page.evaluate(() => window.__niRenderedTips);
+  phase = "Ni reference Edge selection";
+  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
+  await page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true }).click();
+  const cad = page.locator('[data-slot="cad-selection"]');
+  const ready = cad.getByText(/^4 selected · [1-9]\d* available$/);
+  await ready.or(cad.getByText(/^CAD catalog unavailable\./)).first()
+    .waitFor({ timeout: Math.min(390_000, budget()) });
+  assert(await ready.isVisible(), await cad.getByRole("status").first().innerText());
+  const read = async thickness => {
+    await page.waitForFunction(value => {
+      const current = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
+      return current?.level === "edge" && current.zones > 0 && Math.abs(current.thickness - value) < 1e-18;
+    }, thickness, { timeout: Math.min(60_000, budget()) });
+    const state = await page.evaluate(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__());
+    assert.equal(state.revision, before.revision);
+    assert.deepEqual(state.selected.sort(), [...rule.target.include].sort());
+    return state;
+  };
+  const initial = await read(20e-9);
+  await cad.scrollIntoViewIfNeeded();
+  await capture("nickel");
+  phase = "Ni reference thickness draft";
+  const thickness = cad.getByLabel("Thickness (nm)", { exact: true });
+  await thickness.fill("25");
+  await thickness.press("Tab");
+  const draft = await read(25e-9);
+  await thickness.fill("20");
+  await thickness.press("Tab");
+  await read(20e-9);
+  assert.deepEqual(await get(path, session), before);
+  result.nickel = { name, session_id: session.session_id, object_id: "woodpile-ni",
+    revision: before.revision, unchanged: true, sublayers: layers.length, rendered_tips: renderedTips,
+    rods: layers.reduce((sum, n) => sum + n, 0), selected: initial.selected, zones: initial.zones,
+    thickness_m: initial.thickness, preview_m: draft.thickness, canvas: await canvas() };
 }
 
 async function run() {
@@ -146,17 +220,64 @@ async function run() {
   ] });
   page = await browser.newPage({ viewport: { width: 1920, height: 1180 }, serviceWorkers: "block" });
   page.setDefaultTimeout(30_000);
+  // Only collect timings and status codes, never URLs, bodies or session headers.
+  page.on("request", request => {
+    if (!new URL(request.url()).pathname.endsWith("/meshing/cad-entities.bin") || catalogRequests.length >= 8) return;
+    const started = Date.now();
+    const entry = { phase, status: "pending" };
+    catalogRequests.push(entry);
+    void request.response().then(response => {
+      entry.status = response?.status() ?? "aborted";
+      entry.elapsed = Date.now() - started;
+    }).catch(() => { entry.status = "failed"; });
+  });
   page.on("pageerror", e => {
     if (result.errors.length < 8) result.errors.push(String(e.message).slice(0, 256));
   });
   await page.addInitScript(() => {
     if (!localStorage.getItem("fullmag.control-room.theme")) localStorage.setItem("fullmag.control-room.theme", "dark");
     window.__FULLMAG_CONFIG__ = { ...window.__FULLMAG_CONFIG__, enableAuditHooks: true };
+    if (location.pathname !== "/session/woodpile_ni_cad_28") return;
+    // Inspect the actual SI positions uploaded by Three.js. The saved scene
+    // alone cannot reveal a renderer that collapses Translate.by to z = 0.
+    const expected = new Set();
+    [-1236, -886, -529, -179, 179, 529, 886, 1236].forEach((z, layer) => {
+      for (const offset of layer % 4 < 2 ? [-1500, -500, 500, 1500] : [-1000, 0, 1000]) {
+        for (const end of [-2155, 2155]) {
+          expected.add((layer % 2 ? [end, offset, z] : [offset, end, z]).join(","));
+        }
+      }
+    });
+    const proto = WebGL2RenderingContext.prototype;
+    const upload = proto.bufferData;
+    proto.bufferData = function (...args) {
+      const result = upload.apply(this, args);
+      const data = args[1];
+      if (args[0] === this.ARRAY_BUFFER && data instanceof Float32Array && data.length % 3 === 0) {
+        const found = new Set();
+        for (let i = 0; i < data.length; i += 3) {
+          const x = Math.round(data[i] * 1e9), y = Math.round(data[i + 1] * 1e9);
+          if (Math.max(Math.abs(x), Math.abs(y)) !== 2155) continue;
+          const key = [x, y, Math.round(data[i + 2] * 1e9)].join(",");
+          if (expected.has(key)) found.add(key);
+        }
+        window.__niRenderedTips = Math.max(window.__niRenderedTips || 0, found.size);
+        if (found.size === expected.size) proto.bufferData = upload;
+      }
+      return result;
+    };
   });
   phase = "waiting session";
   await page.goto(new URL("/session/woodpile_mesh_qa", proxy.origin).href,
     { waitUntil: "domcontentloaded", timeout: Math.min(100_000, budget()) });
   result.session = await fixture();
+  await previewNickel();
+  if (result.nickel) {
+    phase = "return to coupon";
+    await page.goto(new URL("/session/woodpile_mesh_qa", proxy.origin).href,
+      { waitUntil: "domcontentloaded", timeout: budget() });
+    assert.deepEqual(await fixture(), result.session);
+  }
   const scene = await get(root + "/model/scene");
   assert.equal(scene.objects.length, 1);
   assert.equal(scene.objects[0].id, objectId);
@@ -543,6 +664,8 @@ try {
 } catch (error) {
   result.failure = phase + " · " + String(error.message).replace(/Bearer\s+\S+/gi, "[redacted]").slice(0, 900);
   result.diagnostic = await page?.evaluate(() => ({
+    cadStatus: document.querySelector("[data-slot=cad-selection] [role=status]")?.innerText.slice(0, 320),
+    renderedTips: window.__niRenderedTips,
     selected: [...document.querySelectorAll('[role=treeitem][aria-selected=true]')].map(e => e.dataset.nodeId).slice(0, 4),
     owners: [...document.querySelectorAll("[data-inspector-owner]")].map(e => e.dataset.inspectorOwner).slice(0, 4),
     panel: document.querySelector(".fm-inspector")?.innerText.slice(0, 600),
@@ -551,7 +674,7 @@ try {
     marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
     controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
   })).catch(() => null);
-  result.failure_detail = { reason: result.failure.slice(0, 490), errors: result.errors.slice(0, 3) };
+  result.failure_detail = { reason: result.failure.slice(0, 490), errors: result.errors.slice(0, 3), catalogRequests };
   process.exitCode = 1;
 } finally {
   await browser?.close();

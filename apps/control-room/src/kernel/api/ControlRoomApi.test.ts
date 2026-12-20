@@ -5412,6 +5412,16 @@ describe("ControlRoomApi", () => {
         return binaryResponse(bytes.buffer.slice(0), { headers: contractHeaders });
       },
     });
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await api.meshing.cadEntities(3);
+      expect(timeout).toHaveBeenCalledWith(375_000);
+      timeout.mockClear();
+      await api.meshing.cadEntities(3, { timeoutMs: 1_234 });
+      expect(timeout).toHaveBeenCalledWith(1_234);
+    } finally {
+      timeout.mockRestore();
+    }
     const result = await api.meshing.cadEntities(3);
     expect(observed).toMatch(/\/meshing\/cad-entities\.bin\?revision=3$/);
     expect(result).toMatchObject({ status: "ready", data: { revision: 3, entities: [] } });

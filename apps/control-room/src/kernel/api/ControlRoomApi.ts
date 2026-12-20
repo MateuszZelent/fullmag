@@ -8059,6 +8059,11 @@ function resolveRequestTimeoutMs(
   ) {
     return null;
   }
+  // Cold OCC assembly and tessellation have a 360 s server budget. Allow
+  // the binary response to arrive before an expensive GET would be retried.
+  if (method === "GET" && pathname.endsWith("/meshing/cad-entities.bin")) {
+    return 375_000;
+  }
   if (
     pathname.includes("/analysis/") ||
     pathname.includes("/meshing/") ||

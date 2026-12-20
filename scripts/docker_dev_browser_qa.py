@@ -3138,7 +3138,29 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
             or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
         raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
-    if (payload.get("themes") != {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light", "edges": "light"}
+    expected_themes = {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light", "edges": "light"}
+    if "nickel" in payload:
+        nickel = payload["nickel"]
+        if not isinstance(nickel, dict):
+            raise BuildControlError("Missing nickel reference")
+        arcs, view = nickel.get("selected"), nickel.get("canvas")
+        if (nickel.get("name") != "woodpile_ni_cad_28" or nickel.get("object_id") != "woodpile-ni"
+                or not isinstance(nickel.get("session_id"), str) or not nickel["session_id"].strip()
+                or nickel["session_id"] == session["session_id"]
+                or nickel.get("rods") != 28 or nickel.get("sublayers") != 8 or nickel.get("rendered_tips") != 56
+                or nickel.get("unchanged") is not True
+                or any(type(nickel.get(k)) is not int or nickel[k] <= 0 for k in ("revision", "zones"))
+                or not isinstance(arcs, list) or len(arcs) != 4
+                or not all(isinstance(arc, str) and re.fullmatch(r"cad-edge-[0-9a-f]{32}", arc) for arc in arcs)
+                or len(set(arcs)) != 4
+                or any(type(nickel.get(k)) not in (int, float) or not math.isclose(nickel[k], value, rel_tol=1e-10)
+                       for k, value in (("thickness_m", 20e-9), ("preview_m", 25e-9)))
+                or not isinstance(view, dict) or view.get("visible") is not True
+                or view.get("context_lost") is not False
+                or any(type(view.get(k)) is not int or view[k] <= 0 for k in ("width", "height"))):
+            raise BuildControlError("Nickel shell, saved arcs or reversible zone preview differ")
+        expected_themes["nickel"] = "dark"
+    if (payload.get("themes") != expected_themes
             or payload.get("retained_after_invalid_input") is not True):
         raise BuildControlError("Woodpile theme or invalid draft recovery evidence is incomplete")
     project = payload.get("project")
@@ -3168,7 +3190,7 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or any(type(cad["canvas"].get(k)) is not int or cad["canvas"][k] <= 0 for k in ("width", "height"))):
         raise BuildControlError("Woodpile CAD selection, zone, realized hit or project restore is incomplete")
     images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
-    stages = {"before", "draft", "comparison", "reopened", "edges"}
+    stages = set(expected_themes)
     if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):
         raise BuildControlError("Woodpile screenshots are incomplete")
     for stage in stages:

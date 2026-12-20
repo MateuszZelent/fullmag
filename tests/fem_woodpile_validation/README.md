@@ -86,6 +86,30 @@ do interpretacji w raporcie zadania.
   `mean_ratio`, równej jeden dla regularnego czworościanu. Błąd, brak
   próbki lub przekroczenie limitu kończy kontrolę niezerowym kodem.
 
+## Sprawdzenie w przeglądarce
+
+Na osobnym porcie grupy przygotuj działającą sesję `woodpile_mesh_qa`
+z [przykładu 3 × 3](../../examples/fem_woodpile_mesh_qa.py). Wybierz
+ją jako bieżącą. Scenariusz zmienia jej reguły i uruchamia Build.
+Powtórzenie wymaga świeżej kopii przykładu bez lokalnych reguł.
+Dla działającego frontendu na porcie 3397 wykonaj w tym samym worktree
+
+```bash
+python3 -B scripts/docker_dev_browser_qa.py --repo-root "$PWD" --source-root "$PWD" --port 3397 --timeout 900 --woodpile
+```
+
+Aby dodatkowo sprawdzić pełną powłokę, przed testem otwórz w oddzielnej
+sesji `woodpile_ni_cad_28` [model Ni](../../examples/fem_woodpile_ni_28.py)
+z `refine_joint = True`. Nazwa jest zarezerwowana w tym scenariuszu dla
+modelu referencyjnego. Zostaw go w drugiej karcie przed pierwszą budową.
+Test porównuje liczby prętów w obu sumach i szuka 56 końców na oczekiwanych
+wysokościach w buforze pozycji wysłanym do WebGL. Uwzględnia obroty i
+przesunięcia podwarstw. Potem wybiera narzędzie Edge i odczytuje identyfikatory
+czterech łuków z podglądu WebGL. Zmienia grubość strefy z 20 do 25 nm
+i wraca do 20 nm bez Apply. Wymaga niezmienionej sceny i rewizji.
+Wynik `nickel` i dodatkowe ujęcie są obecne tylko przy tym wariancie.
+Test rozdziela podgląd pełnej powłoki od pomiarów po Build na próbce 3 × 3.
+
 ## C i kontrola wykonania natywnego
 
 Po opublikowaniu pakietu z czystego commita worktree na działającej grupie

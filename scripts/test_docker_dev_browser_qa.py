@@ -1592,6 +1592,24 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(qa.BuildControlError):
                 parse({**result, key: value})
 
+        nickel = dict(name="woodpile_ni_cad_28", object_id="woodpile-ni", rods=28, sublayers=8, rendered_tips=56,
+                      session_id="distinct", revision=1, unchanged=True, zones=4,
+                      selected=[f"cad-edge-{i:032x}" for i in range(4)],
+                      thickness_m=20e-9, preview_m=25e-9, canvas=result["canvas"])
+        image = bytes.fromhex("ffd8ff0102ffd9")
+        extra = dict(result, nickel=nickel, themes=dict(result["themes"], nickel="dark"),
+                     images_sha256=dict(result["images_sha256"], nickel=hashlib.sha256(image).hexdigest()),
+                     images_jpeg=dict(result["images_jpeg"], nickel=base64.b64encode(image).decode()))
+        self.assertEqual(parse(extra), extra)
+        for override in (dict(session_id="s"), dict(name="other"), dict(selected=nickel["selected"][:3]),
+                         dict(selected=nickel["selected"][:1] * 4), dict(rods=24), dict(sublayers=2), dict(rendered_tips=42),
+                         dict(zones=0), dict(unchanged=False), dict(thickness_m=25e-9), dict(preview_m=20e-9),
+                         dict(canvas=dict(nickel["canvas"], context_lost=True))):
+            with self.subTest(override=override), self.assertRaises(qa.BuildControlError):
+                parse(dict(extra, nickel=dict(nickel, **override)))
+        with self.assertRaises(qa.BuildControlError):
+            parse(dict(result, nickel=nickel))
+
     def test_inspector_ack_validator_requires_restoration_and_nonvacuous_bounded_proof(self):
         qa = self.qa
         sources = {key: "a" * 64 for key in qa.INSPECTOR_ACK_SOURCES}
