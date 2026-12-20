@@ -181,6 +181,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `a8d48f9d6a376449ab8d7f6048efc7e33e9d60dc` — [w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50684216714/job/156396982509) przeszły kontrakty C++ fazy i pochodnej oraz test Rust składania P1. Raport poprzedniego etapu obejmował 93/93 commitów.
 - `72bb3647717963085aefaa955d13ddcabb6e90bd` — usunięcie rozbieżności pola jednoosiowego przy nadpisanym Mₛ oraz jawna odmowa przy niejednorodnym magnetycznym Mₛ z Ku1 lub utracie DG0 przy przejściu od planu modalnego do magnetycznego RF. Przed zmianą test źródłowy wykrywał użycie domyślnego Mₛ. Po zmianie sprawdzono 4 selektory CI, mapy źródeł, dokumentację publiczną i kontroler. Nowe testy wykonawcze podłączono do CI.
 
+- `341fe2d2a21ffefb7130e3f31bb1656d179de76d` — zapis pomiarów mocy i residuum w czterech normach, sprawdzono 95/95 wcześniejszych commitów.
+- `33e6e319da84cfcf40b745ace69ddee620b899bf` — integracja `master` z `7ed712855a4a18d5d8e744e6fe9a1539c20a60d7`. Zachowano wspólny licznik z master, osobny limit odczytów tła oraz lokalne instrukcje i ilustracje. Przeszły testy Node 5/5, kontrola składni, odtworzenie żądań z CI, mapy źródeł i walidacja publicznych przykładów. Różnice względem master przeszły kontrolę białych znaków.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
