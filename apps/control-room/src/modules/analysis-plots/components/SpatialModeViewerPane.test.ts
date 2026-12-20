@@ -6,9 +6,16 @@ import {
   createAnalysisContextStore,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
 } from "@/kernel/analysis/analysisContextStore";
-import type { DecodedComplexFieldVector, DecodedTopology } from "@/kernel/api/codecs/types";
+import type {
+  DecodedComplexFieldVector,
+  DecodedFieldVector,
+  DecodedTopology,
+} from "@/kernel/api/codecs/types";
 import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
-import { sliceComplexMode2D } from "@/shared/domain/analysis/modeDiagnostics";
+import {
+  computeModeScalarField,
+  sliceComplexMode2D,
+} from "@/shared/domain/analysis/modeDiagnostics";
 
 import {
   buildSpatialSliceAndChord,
@@ -779,5 +786,137 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(sharedRange).not.toBeNull();
     expect(sharedRange![0]).toBe(0);
     expect(sharedRange![1]).toBeCloseTo(3.0, 6);
+  });
+
+  it("preserves continuous eigenmode phase angles (pi/4, -3pi/4) for BOTH paired real/imag slices and pre-projected view='phase' slices without collapsing to {0, pi}", () => {
+    const angles = [Math.PI / 4, (-3 * Math.PI) / 4, -Math.PI / 2, (2 * Math.PI) / 3];
+    const amplitudes = [1.0, 2.0, 0.5, 1.5];
+
+    // 1. Paired (realField, imagField) complex payload -> exact atan2(im, re) & true amplitude mask
+    const reValues = new Float32Array(angles.length * 3);
+    const imValues = new Float32Array(angles.length * 3);
+    for (let i = 0; i < angles.length; i += 1) {
+      reValues[i * 3] = amplitudes[i]! * Math.cos(angles[i]!);
+      imValues[i * 3] = amplitudes[i]! * Math.sin(angles[i]!);
+    }
+    const realField: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 4,
+      valueCount: 12,
+      grid: [2, 2, 1],
+      quantityId: "eigenmode_dm",
+      values: reValues,
+    };
+    const imagField: DecodedFieldVector = {
+      ...realField,
+      values: imValues,
+    };
+
+    const complexResolved = resolveSpatialFieldDataFromPayload(
+      { realField, imagField, topology: null },
+      null,
+    );
+    expect(complexResolved).not.toBeNull();
+    expect(complexResolved?.kind).toBe("fdm-grid");
+    const complexPhase = computeModeScalarField(complexResolved!.vector, "phase", 0, [0, 0, 1]);
+    for (let i = 0; i < angles.length; i += 1) {
+      expect(complexPhase.values[i]).toBeCloseTo(angles[i]!, 5);
+    }
+    // Amplitude mask reflects true relative amplitudes (node 1 amp=2.0 > node 2 amp=0.5)
+    expect(complexPhase.amplitudeMask[1]).toBeCloseTo(1.0, 5);
+    expect(complexPhase.amplitudeMask[2]!).toBeLessThan(complexPhase.amplitudeMask[1]!);
+
+    // 2. Single-slice pre-projected fieldView="phase" -> unit phasor (cos theta, sin theta)
+    // preserves continuous angles on [-pi, pi] with uniform unit amplitude mask (never {0, pi}!)
+    const phaseValues = new Float32Array(angles.length * 3);
+    for (let i = 0; i < angles.length; i += 1) {
+      phaseValues[i * 3] = angles[i]!;
+      phaseValues[i * 3 + 1] = -angles[i]!;
+      phaseValues[i * 3 + 2] = 0;
+    }
+    const phaseSlice: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 4,
+      valueCount: 12,
+      grid: [2, 2, 1],
+      quantityId: "eigenmode_dm",
+      values: phaseValues,
+    };
+    const preProjectedResolved = resolveSpatialFieldDataFromPayload(
+      { field: phaseSlice, fieldView: "phase", topology: null },
+      null,
+    );
+    expect(preProjectedResolved).not.toBeNull();
+    const preProjectedPhase = computeModeScalarField(
+      preProjectedResolved!.vector,
+      "phase",
+      0,
+      [0, 0, 1],
+    );
+    for (let i = 0; i < angles.length; i += 1) {
+      expect(preProjectedPhase.values[i]).toBeCloseTo(angles[i]!, 5);
+      expect(preProjectedPhase.amplitudeMask[i]).toBeCloseTo(1.0, 5);
+    }
+  });
+
+  it("blocks bogus 1D FDM voxel fallback for FEM refs when topology is missing or nodeCount mismatches", () => {
+    const { topology } = makeFemCubeMesh();
+    const femRealSlice: DecodedFieldVector = {
+      formatVersion: 2,
+      dtype: "float32",
+      nComp: 3,
+      pointCount: 8,
+      valueCount: 24,
+      grid: [8, 1, 1],
+      quantityId: "eigenmode_dm",
+      values: new Float32Array(24).fill(0.5),
+    };
+    const femRef = {
+      id: "fem-mode-ref",
+      sourceId: "active-study:s1:r1",
+      sourceKind: "eigen-mode" as const,
+      discretization: "fem" as const,
+      label: "FEM Mode 0",
+      representation: "phasor" as const,
+      showNodes: true,
+      showArrows: false,
+      plane: "xy" as const,
+      sliceFraction: 0.5,
+    };
+
+    // Missing topology on bare or nested FEM payload MUST return null (never 1D [8,1,1] fdm-grid!)
+    expect(resolveSpatialFieldDataFromPayload(femRealSlice, femRef)).toBeNull();
+    expect(
+      resolveSpatialFieldDataFromPayload({ field: femRealSlice, topology: null }, femRef),
+    ).toBeNull();
+    expect(
+      resolveSpatialFieldDataFromPayload(
+        { realField: femRealSlice, imagField: femRealSlice, topology: null },
+        femRef,
+      ),
+    ).toBeNull();
+
+    // Mismatched FEM topology nodeCount (12 vs 8 without nodeIndices) MUST also return null
+    const mismatchedTopology: DecodedTopology = {
+      ...topology,
+      nodeCount: 12,
+    };
+    expect(
+      resolveSpatialFieldDataFromPayload(
+        { field: femRealSlice, topology: mismatchedTopology },
+        femRef,
+      ),
+    ).toBeNull();
+
+    // Matching FEM topology nodeCount === 8 resolves cleanly as fem-surface!
+    const validFem = resolveSpatialFieldDataFromPayload(
+      { realField: femRealSlice, imagField: femRealSlice, topology },
+      femRef,
+    );
+    expect(validFem?.kind).toBe("fem-surface");
   });
 });

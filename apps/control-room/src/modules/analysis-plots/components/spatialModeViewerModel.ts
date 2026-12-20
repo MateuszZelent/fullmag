@@ -956,9 +956,128 @@ export function spatialFieldFromDecodedComplex(
   };
 }
 
+export type DecodedRealFieldViewKind = "real" | "imag" | "abs" | "phase";
+
+function isDecodedRealFieldViewKind(value: unknown): value is DecodedRealFieldViewKind {
+  return value === "real" || value === "imag" || value === "abs" || value === "phase";
+}
+
+function isValidFemTopologyForField(
+  topology: DecodedTopology | null | undefined,
+  pointCount: number,
+  nodeIndices?: readonly number[] | Uint32Array | null,
+): topology is DecodedTopology {
+  if (!topology || topology.nodeCount <= 0) return false;
+  if (nodeIndices && nodeIndices.length > 0) {
+    return topology.nodeCount >= pointCount;
+  }
+  return topology.nodeCount === pointCount;
+}
+
+function scatterComplexVectorToTopology(
+  vector: ComplexModeVector,
+  pointCount: number,
+  topology: DecodedTopology,
+  nodeIndices?: readonly number[] | Uint32Array | null,
+): ComplexModeVector {
+  if (!nodeIndices || nodeIndices.length === 0 || topology.nodeCount < pointCount) {
+    return vector;
+  }
+  const fullN = topology.nodeCount;
+  const fReX = new Float64Array(fullN);
+  const fImX = new Float64Array(fullN);
+  const fReY = new Float64Array(fullN);
+  const fImY = new Float64Array(fullN);
+  const fReZ = new Float64Array(fullN);
+  const fImZ = new Float64Array(fullN);
+  const count = Math.min(nodeIndices.length, pointCount);
+  for (let i = 0; i < count; i += 1) {
+    const target = nodeIndices[i]!;
+    if (target >= 0 && target < fullN) {
+      fReX[target] = vector.reX[i] ?? 0;
+      fImX[target] = vector.imX[i] ?? 0;
+      fReY[target] = vector.reY[i] ?? 0;
+      fImY[target] = vector.imY[i] ?? 0;
+      fReZ[target] = vector.reZ[i] ?? 0;
+      fImZ[target] = vector.imZ[i] ?? 0;
+    }
+  }
+  return { reX: fReX, imX: fImX, reY: fReY, imY: fImY, reZ: fReZ, imZ: fImZ };
+}
+
 /**
- * Unpacks a real-valued `DecodedFieldVector` (e.g. hysteresis/saved snapshot)
- * into a zero-imaginary `SpatialModeFieldData` for unified 2D/3D Canvas2D rendering.
+ * Unpacks a paired `(Re[δm], Im[δm])` set of real `DecodedFieldVector` slices
+ * into a full complex `SpatialModeFieldData` so `amplitude`, `phase`, `phasor`,
+ * `chirality`, and phase-clock animation are mathematically exact.
+ */
+export function spatialFieldFromDecodedRealImagPair(
+  realField: DecodedFieldVector,
+  imagField: DecodedFieldVector,
+  topology?: DecodedTopology | null,
+  options: {
+    readonly label?: string;
+    readonly frequencyHz?: number;
+    readonly circularDisk?: boolean;
+    readonly m0Dir?: readonly [number, number, number];
+  } = {},
+): SpatialModeFieldData {
+  const n = Math.min(realField.pointCount, imagField.pointCount);
+  const nCompRe = Math.max(1, realField.nComp);
+  const nCompIm = Math.max(1, imagField.nComp);
+  const reX = new Float64Array(n);
+  const imX = new Float64Array(n);
+  const reY = new Float64Array(n);
+  const imY = new Float64Array(n);
+  const reZ = new Float64Array(n);
+  const imZ = new Float64Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const baseRe = i * nCompRe;
+    const baseIm = i * nCompIm;
+    reX[i] = realField.values[baseRe] ?? 0;
+    imX[i] = imagField.values[baseIm] ?? 0;
+    if (nCompRe >= 2) reY[i] = realField.values[baseRe + 1] ?? 0;
+    if (nCompIm >= 2) imY[i] = imagField.values[baseIm + 1] ?? 0;
+    if (nCompRe >= 3) reZ[i] = realField.values[baseRe + 2] ?? 0;
+    if (nCompIm >= 3) imZ[i] = imagField.values[baseIm + 2] ?? 0;
+  }
+
+  const unpacked: ComplexModeVector = { reX, imX, reY, imY, reZ, imZ };
+  if (topology && topology.nodeCount > 0) {
+    const vector = scatterComplexVectorToTopology(
+      unpacked,
+      n,
+      topology,
+      realField.nodeIndices,
+    );
+    return spatialFemSurfaceFromTopology(topology, vector, {
+      ...options,
+      activeNodeIndices: realField.nodeIndices,
+    });
+  }
+
+  return {
+    kind: "fdm-grid",
+    nx: Math.max(1, realField.grid[0] || 1),
+    ny: Math.max(1, realField.grid[1] || 1),
+    nz: Math.max(1, realField.grid[2] || 1),
+    vector: unpacked,
+    m0Dir: options.m0Dir ?? [0, 0, 1],
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: options.frequencyHz,
+  };
+}
+
+/**
+ * Unpacks a real-valued `DecodedFieldVector` (e.g. hysteresis/saved snapshot or
+ * projected parametric mode slice) into a `SpatialModeFieldData` for unified
+ * 2D/3D Canvas2D/WebGL rendering.
+ *
+ * When `options.fieldView === "phase"`, each pre-projected phase angle `theta`
+ * in `[-pi, pi]` is lifted to the exact unit complex phasor `(cos(theta), sin(theta))`
+ * so downstream `atan2(im, re)` recovers `theta` faithfully with uniform unit
+ * amplitude instead of collapsing to `{0, pi}`.
  */
 export function spatialFieldFromDecodedRealVector(
   decoded: DecodedFieldVector,
@@ -968,6 +1087,7 @@ export function spatialFieldFromDecodedRealVector(
     readonly frequencyHz?: number;
     readonly circularDisk?: boolean;
     readonly m0Dir?: readonly [number, number, number];
+    readonly fieldView?: DecodedRealFieldViewKind;
   } = {},
 ): SpatialModeFieldData {
   const n = decoded.pointCount;
@@ -979,34 +1099,46 @@ export function spatialFieldFromDecodedRealVector(
   const reZ = new Float64Array(n);
   const imZ = new Float64Array(n);
 
-  for (let i = 0; i < n; i++) {
-    const base = i * nComp;
-    reX[i] = decoded.values[base] ?? 0;
-    if (nComp >= 2) reY[i] = decoded.values[base + 1] ?? 0;
-    if (nComp >= 3) reZ[i] = decoded.values[base + 2] ?? 0;
-  }
-
-  if (topology && topology.nodeCount > 0) {
-    let vector: ComplexModeVector = { reX, imX, reY, imY, reZ, imZ };
-    if (decoded.nodeIndices && decoded.nodeIndices.length > 0 && topology.nodeCount >= decoded.pointCount) {
-      const fullN = topology.nodeCount;
-      const fReX = new Float64Array(fullN);
-      const fImX = new Float64Array(fullN);
-      const fReY = new Float64Array(fullN);
-      const fImY = new Float64Array(fullN);
-      const fReZ = new Float64Array(fullN);
-      const fImZ = new Float64Array(fullN);
-      const count = Math.min(decoded.nodeIndices.length, decoded.pointCount);
-      for (let i = 0; i < count; i += 1) {
-        const target = decoded.nodeIndices[i]!;
-        if (target >= 0 && target < fullN) {
-          fReX[target] = reX[i] ?? 0;
-          fReY[target] = reY[i] ?? 0;
-          fReZ[target] = reZ[i] ?? 0;
+  if (options.fieldView === "phase") {
+    for (let i = 0; i < n; i += 1) {
+      const base = i * nComp;
+      const ax = decoded.values[base] ?? Number.NaN;
+      if (Number.isFinite(ax)) {
+        reX[i] = Math.cos(ax);
+        imX[i] = Math.sin(ax);
+      }
+      if (nComp >= 2) {
+        const ay = decoded.values[base + 1] ?? Number.NaN;
+        if (Number.isFinite(ay)) {
+          reY[i] = Math.cos(ay);
+          imY[i] = Math.sin(ay);
         }
       }
-      vector = { reX: fReX, imX: fImX, reY: fReY, imY: fImY, reZ: fReZ, imZ: fImZ };
+      if (nComp >= 3) {
+        const az = decoded.values[base + 2] ?? Number.NaN;
+        if (Number.isFinite(az)) {
+          reZ[i] = Math.cos(az);
+          imZ[i] = Math.sin(az);
+        }
+      }
     }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      const base = i * nComp;
+      reX[i] = decoded.values[base] ?? 0;
+      if (nComp >= 2) reY[i] = decoded.values[base + 1] ?? 0;
+      if (nComp >= 3) reZ[i] = decoded.values[base + 2] ?? 0;
+    }
+  }
+
+  const unpacked: ComplexModeVector = { reX, imX, reY, imY, reZ, imZ };
+  if (topology && topology.nodeCount > 0) {
+    const vector = scatterComplexVectorToTopology(
+      unpacked,
+      n,
+      topology,
+      decoded.nodeIndices,
+    );
     return spatialFemSurfaceFromTopology(topology, vector, {
       ...options,
       activeNodeIndices: decoded.nodeIndices,
@@ -1018,7 +1150,7 @@ export function spatialFieldFromDecodedRealVector(
     nx: Math.max(1, decoded.grid[0] || 1),
     ny: Math.max(1, decoded.grid[1] || 1),
     nz: Math.max(1, decoded.grid[2] || 1),
-    vector: { reX, imX, reY, imY, reZ, imZ },
+    vector: unpacked,
     m0Dir: options.m0Dir ?? [0, 0, 1],
     circularDisk: options.circularDisk,
     label: options.label,
@@ -1450,32 +1582,102 @@ export function resolveSpatialFieldDataFromPayload(
       return spatialRegularGridFromModeSlice2D(obj.mode_slice_2d, { label: ref?.label });
     }
     if (isDecodedComplexFieldVector(obj)) {
+      if (ref?.discretization === "fem") {
+        return null;
+      }
       return spatialFieldFromDecodedComplex(obj, null, {
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
       });
     }
     if (isDecodedRealFieldVector(obj)) {
+      if (ref?.discretization === "fem") {
+        return null;
+      }
       return spatialFieldFromDecodedRealVector(obj, null, {
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
       });
     }
-    const nestedField = obj.field ?? obj.decodedField;
     const nestedMesh = (obj.mesh ?? obj.topology ?? obj.decodedTopology) as
       | DecodedTopology
       | null
       | undefined;
+    const nestedRealField = obj.realField;
+    const nestedImagField = obj.imagField;
+    if (isDecodedRealFieldVector(nestedRealField) && isDecodedRealFieldVector(nestedImagField)) {
+      if (nestedRealField.pointCount !== nestedImagField.pointCount) {
+        return null;
+      }
+      if (ref?.discretization === "fem") {
+        if (
+          !isValidFemTopologyForField(
+            nestedMesh,
+            nestedRealField.pointCount,
+            nestedRealField.nodeIndices,
+          )
+        ) {
+          return null;
+        }
+      } else if (
+        nestedMesh &&
+        !isValidFemTopologyForField(
+          nestedMesh,
+          nestedRealField.pointCount,
+          nestedRealField.nodeIndices,
+        )
+      ) {
+        return null;
+      }
+      return spatialFieldFromDecodedRealImagPair(
+        nestedRealField,
+        nestedImagField,
+        nestedMesh ?? null,
+        {
+          label: ref?.label,
+          frequencyHz: ref?.frequencyHz,
+        },
+      );
+    }
+    const nestedField = obj.field ?? obj.decodedField;
+    const nestedFieldView = isDecodedRealFieldViewKind(obj.fieldView)
+      ? obj.fieldView
+      : undefined;
     if (isDecodedComplexFieldVector(nestedField)) {
+      if (ref?.discretization === "fem") {
+        if (
+          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+        ) {
+          return null;
+        }
+      } else if (
+        nestedMesh &&
+        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+      ) {
+        return null;
+      }
       return spatialFieldFromDecodedComplex(nestedField, nestedMesh ?? null, {
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
       });
     }
     if (isDecodedRealFieldVector(nestedField)) {
+      if (ref?.discretization === "fem") {
+        if (
+          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+        ) {
+          return null;
+        }
+      } else if (
+        nestedMesh &&
+        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+      ) {
+        return null;
+      }
       return spatialFieldFromDecodedRealVector(nestedField, nestedMesh ?? null, {
         label: ref?.label,
         frequencyHz: ref?.frequencyHz,
+        fieldView: nestedFieldView,
       });
     }
   }

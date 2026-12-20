@@ -21,6 +21,7 @@ export {
 export {
   axisValueToTesla,
   buildParametricModeFieldRef,
+  canonicalizeTopologyFingerprint,
   convertSiToDisplayUnit,
   cubeCellIndex,
   decodeCaseMultiIndex,
@@ -39,6 +40,7 @@ export {
   parametricModeFieldLeaseId,
   resolveActiveParametricCubeDatasetId,
   resolveAxisGridLayout,
+  resolveAxisLabelPrecision,
   resolveCaseIndicesAlongSweepAxis,
   resolvePointFieldSyncOutcome,
   stepAlongTrackedBranch,

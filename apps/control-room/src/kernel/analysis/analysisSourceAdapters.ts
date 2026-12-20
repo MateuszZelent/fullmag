@@ -108,6 +108,7 @@ export function deriveSupportedModules(
     has("dsf_1d") ||
     has("dsf_3d") ||
     has("folder_sweep_map") ||
+    has("parametric_cube") ||
     hasMaterialParamsForAnalytic
   ) {
     modules.add("analysis.dispersion");
@@ -124,7 +125,7 @@ export function deriveSupportedModules(
     modules.add("analysis.resonance");
   }
 
-  if (has("eigen_spectrum")) {
+  if (has("eigen_spectrum") || has("parametric_cube")) {
     modules.add("analysis.eigensolve");
   }
 

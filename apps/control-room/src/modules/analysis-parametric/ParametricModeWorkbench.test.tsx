@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -66,14 +68,22 @@ import {
 } from "@/kernel/resources/studyRuntimeResources";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import type { KernelApi } from "@/kernel/types";
+import type { DecodedTopology } from "@/kernel/api/codecs/types";
 import { eigensolveAnalysisPlugin } from "@/modules/analysis-eigensolve/public";
 import { dispersionAnalysisPlugin } from "@/modules/analysis-dispersion/public";
-import type { DecodedParametricCube } from "@/shared/codecs/parametricCubeCodec";
+import {
+  flatEdgeAxis0Index,
+  type DecodedParametricCube,
+} from "@/shared/codecs/parametricCubeCodec";
+import { computeModeScalarField } from "@/shared/domain/analysis/modeDiagnostics";
 import { resolveSpatialFieldDataFromPayload } from "@/modules/analysis-plots/components/spatialModeViewerModel";
 import {
+  buildParametricModeFieldRef,
   extract1DTrackedBranchSeries,
   extract2DParametricMap,
   extractCoupledHysteresisStrip,
+  isModeFieldRetained,
+  resolveAxisLabelPrecision,
   resolvePointFieldSyncOutcome,
   stepAlongTrackedBranch,
   type ParametricPointSelection,
@@ -339,7 +349,11 @@ function makeManifestForCube(cube: DecodedParametricCube): ParametricCubeManifes
   };
 }
 
-function makeFmvpV2Bytes(quantityId: string, grid: [number, number, number]): ArrayBuffer {
+function makeFmvpV2Bytes(
+  quantityId: string,
+  grid: [number, number, number],
+  customValues?: Float32Array,
+): ArrayBuffer {
   const pointCount = grid[0] * grid[1] * grid[2];
   const valueCount = pointCount * 3;
   const buf = new ArrayBuffer(48 + valueCount * 4);
@@ -356,7 +370,8 @@ function makeFmvpV2Bytes(quantityId: string, grid: [number, number, number]): Ar
   view.setUint32(24, grid[2], true);
   bytes.set(new TextEncoder().encode(quantityId.slice(0, 20)), 28);
   for (let i = 0; i < valueCount; i += 1) {
-    view.setFloat32(48 + i * 4, (i + 1) * 0.1, true);
+    const val = customValues ? (customValues[i] ?? 0) : (i + 1) * 0.1;
+    view.setFloat32(48 + i * 4, val, true);
   }
   return buf;
 }
@@ -644,6 +659,234 @@ describe("parametricWorkbenchModel pure slicing, hysteresis order, and retention
     expect(staleRes.blockStaleMeshRender).toBe(true);
     expect(staleRes.preserveExistingViewportField).toBe(true);
     expect(staleRes.noticeMessage).toContain("stale_eigen_mode_mesh");
+  });
+
+  it("Blocker #3: reads multi-axis overlapPrevAxis0 using canonical flatEdgeAxis0Index (outerEdge * innerLen + innerPos) without transposition", () => {
+    // 2-axis Cartesian cube: axis0Len = 3 (B), axis1Len = 2 (theta) -> caseCount = 6, kCount = 1, modeCount = 1
+    const base = makeDescendingHysteresisCube({ policy: "all", kCount: 1 });
+    const axis0Len = 3;
+    const innerLen = 2;
+    const caseCount = axis0Len * innerLen;
+    const kCount = 1;
+    const modeCount = 1;
+    const bVals = new Float64Array([
+      mTToAPerM(100), mTToAPerM(100),
+      mTToAPerM(200), mTToAPerM(200),
+      mTToAPerM(300), mTToAPerM(300),
+    ]);
+    const thetaVals = new Float64Array([0, 0.5, 0, 0.5, 0, 0.5]);
+    const freqHz = new Float64Array([10e9, 10.5e9, 11e9, 11.5e9, 12e9, 12.5e9]);
+    const branchId = new Int32Array([0, 0, 0, 0, 0, 0]);
+    const overlapPrevAxis0 = new Float32Array((axis0Len - 1) * innerLen * kCount * modeCount);
+    const multiCube: DecodedParametricCube = {
+      ...base,
+      header: {
+        ...base.header,
+        axisCount: 2,
+        caseCount,
+        kCount,
+        modeCount,
+        axis0Len,
+        hasKAxis: false,
+      },
+      axes: [
+        {
+          index: 0,
+          name: "B_ext_x",
+          siUnit: "A/m",
+          displayUnit: "mT",
+          shape: [axis0Len],
+          componentsPerEntry: 1,
+          values: bVals,
+        },
+        {
+          index: 1,
+          name: "theta",
+          siUnit: "rad",
+          displayUnit: "deg",
+          shape: [innerLen],
+          componentsPerEntry: 1,
+          values: thetaVals,
+        },
+      ],
+      switchingBoundaries: [],
+      plaquetteHolonomy: [],
+      freqHz,
+      linewidthHz: null,
+      etaFmr: null,
+      blsIntensity: null,
+      ipr: null,
+      vGroupMPerS: null,
+      ellipticity: null,
+      branchId,
+      overlapPrevAxis0,
+      overlapPrevK: null,
+      fieldRetainedMask: null,
+    };
+
+    // Populate unique canonical overlap values via flatEdgeAxis0Index(cube, outerEdge, innerPos, k=0, m=0):
+    // outerEdge=0, innerPos=0 -> 0.91; outerEdge=0, innerPos=1 -> 0.42
+    // outerEdge=1, innerPos=0 -> 0.83; outerEdge=1, innerPos=1 -> 0.27
+    overlapPrevAxis0[flatEdgeAxis0Index(multiCube, 0, 0, 0, 0)] = 0.91;
+    overlapPrevAxis0[flatEdgeAxis0Index(multiCube, 0, 1, 0, 0)] = 0.42;
+    overlapPrevAxis0[flatEdgeAxis0Index(multiCube, 1, 0, 0, 0)] = 0.83;
+    overlapPrevAxis0[flatEdgeAxis0Index(multiCube, 1, 1, 0, 0)] = 0.27;
+
+    // Extract slice along axis 0 for innerPos=0 (cases 0, 2, 4)
+    const sliceInner0 = extract1DTrackedBranchSeries(multiCube, {
+      xAxis: { kind: "sweep_axis", axisIndex: 0 },
+      fixedCaseIndex: 0,
+      fixedKIndex: 0,
+      colorEncoding: "overlap_confidence",
+      useTrackedBranches: true,
+    });
+    const pts0 = sliceInner0.series[0]!.segments[0]!;
+    expect(pts0.map((p) => p.caseIndex)).toEqual([0, 2, 4]);
+    expect(pts0[0]!.overlapConfidence).toBeCloseTo(1.0, 5);
+    expect(pts0[1]!.overlapConfidence).toBeCloseTo(0.91, 5);
+    expect(pts0[2]!.overlapConfidence).toBeCloseTo(0.83, 5);
+
+    // Extract slice along axis 0 for innerPos=1 (cases 1, 3, 5)
+    const sliceInner1 = extract1DTrackedBranchSeries(multiCube, {
+      xAxis: { kind: "sweep_axis", axisIndex: 0 },
+      fixedCaseIndex: 1,
+      fixedKIndex: 0,
+      colorEncoding: "overlap_confidence",
+      useTrackedBranches: true,
+    });
+    const pts1 = sliceInner1.series[0]!.segments[0]!;
+    expect(pts1.map((p) => p.caseIndex)).toEqual([1, 3, 5]);
+    expect(pts1[0]!.overlapConfidence).toBeCloseTo(1.0, 5);
+    expect(pts1[1]!.overlapConfidence).toBeCloseTo(0.42, 5);
+    expect(pts1[2]!.overlapConfidence).toBeCloseTo(0.27, 5);
+  });
+
+  it("Blocker #6: aligns stride fallback retention with Rust should_retain_mode_field (outer axis0 stride + both endpoints + inner slices)", () => {
+    const base = makeDescendingHysteresisCube({ policy: "stride", stride: 3, kCount: 1 });
+    // Multi-axis: axis0Len = 5, innerLen = 2 -> caseCount = 10, fieldRetainedMask = null
+    const strideCube: DecodedParametricCube = {
+      ...base,
+      header: {
+        ...base.header,
+        axisCount: 2,
+        caseCount: 10,
+        axis0Len: 5,
+        kCount: 1,
+        modeCount: 2,
+      },
+      fieldRetention: {
+        policy: "stride",
+        stride: 3,
+        top_k: null,
+        store_equilibrium_m: true,
+      },
+      fieldRetainedMask: null,
+    };
+
+    const retainedByCase = Array.from({ length: 10 }, (_, ci) =>
+      isModeFieldRetained(strideCube, ci, 0, 0),
+    );
+    // outerIdx 0 (cases 0,1) -> true (0 % 3 == 0)
+    // outerIdx 1 (cases 2,3) -> false
+    // outerIdx 2 (cases 4,5) -> false
+    // outerIdx 3 (cases 6,7) -> true (3 % 3 == 0)
+    // outerIdx 4 (cases 8,9) -> true (final outer endpoint outerIdx + 1 === outerLen!)
+    expect(retainedByCase).toEqual([
+      true, true,
+      false, false,
+      false, false,
+      true, true,
+      true, true,
+    ]);
+  });
+
+  it("Polish: untracked branch_id=-1 never collides with tracked branch_id=0, adaptive axis precision avoids label collapse, and buildParametricModeFieldRef reads the A/m axis", () => {
+    const base = makeDescendingHysteresisCube({ policy: "all", kCount: 1 });
+    // At case 0: mode 0 has branch_id = -1 (untracked), mode 1 has branch_id = 0 (tracked!).
+    const branchId = new Int32Array(base.branchId!);
+    const freqHz = new Float64Array(base.freqHz!);
+    branchId[0] = -1;
+    freqHz[0] = 5.0e9;
+    branchId[1] = 0;
+    freqHz[1] = 14.5e9;
+
+    // Also test small-step Tesla axis [0.01, 0.04, 0.07, 0.10, 0.13] T on axis 1 (with temperature on axis 0)
+    const smallTeslaValues = new Float64Array([0.01, 0.04, 0.07, 0.10, 0.13].map((t) => t / MU_0));
+    const cube: DecodedParametricCube = {
+      ...base,
+      branchId,
+      freqHz,
+      axes: [
+        {
+          index: 0,
+          name: "B_ext_x",
+          siUnit: "A/m",
+          displayUnit: "T",
+          shape: [5],
+          componentsPerEntry: 1,
+          values: smallTeslaValues,
+        },
+      ],
+    };
+
+    const extracted = extract1DTrackedBranchSeries(cube, {
+      xAxis: { kind: "sweep_axis", axisIndex: 0 },
+      fixedCaseIndex: 0,
+      fixedKIndex: 0,
+      colorEncoding: "branch_id",
+      useTrackedBranches: true,
+    });
+    const branch0 = extracted.series.find((s) => s.branchId === 0)!;
+    // Case 0 MUST match mode 1 (14.5 GHz, branch_id=0), NOT mode 0 (5.0 GHz, branch_id=-1)!
+    const case0Pt = branch0.segments[0]!.find((p) => p.caseIndex === 0)!;
+    expect(case0Pt.modeIndex).toBe(1);
+    expect(case0Pt.freqGHz).toBeCloseTo(14.5, 4);
+
+    // Adaptive tick labels do NOT collapse 0.01 T and 0.04 T to "0.0"
+    expect(resolveAxisLabelPrecision([0.01, 0.04, 0.07], 1)).toBe(2);
+    expect(extracted.xLabels.slice(0, 3)).toEqual(["0.01", "0.04", "0.07"]);
+
+    // buildParametricModeFieldRef reads fieldValueT from the A/m axis even when axis 0 is temperature
+    const multiAxisCube: DecodedParametricCube = {
+      ...cube,
+      axes: [
+        {
+          index: 0,
+          name: "T",
+          siUnit: "K",
+          displayUnit: "K",
+          shape: [5],
+          componentsPerEntry: 1,
+          values: new Float64Array([100, 150, 200, 250, 300]),
+        },
+        {
+          index: 1,
+          name: "B_ext_z",
+          siUnit: "A/m",
+          displayUnit: "T",
+          shape: [5],
+          componentsPerEntry: 1,
+          values: smallTeslaValues,
+        },
+      ],
+    };
+    const fieldRef = buildParametricModeFieldRef({
+      cube: multiAxisCube,
+      selection: {
+        caseIndex: 1,
+        kIndex: 0,
+        modeIndex: 0,
+        branchId: 0,
+        freqHz: 11e9,
+        fieldRetained: true,
+      },
+      fieldKind: "eigenmode_dm",
+      view: "real",
+      phaseRad: 0,
+      sourceId: "active-study:s:r",
+      payloadLeaseId: "lease-1",
+    });
+    expect(fieldRef.fieldValueT).toBeCloseTo(0.04, 5);
   });
 });
 
@@ -1312,6 +1555,442 @@ describe("ParametricModeWorkbench UI, 60 FPS local pivoting, and live 3D WebGL s
       } else {
         (globalThis.window as unknown as Record<string, unknown>).HTMLInputElement = prevHtmlInput;
       }
+      dom.restore();
+    }
+  });
+
+  it("Blocker #1 & #2: 3D View='Phase' fetches paired (real, imag) FMVP slices, preserves continuous phase angles (pi/4, -3pi/4) in 3D WebGL payload, and keeps all TypedArrays out of React useState", async () => {
+    // Source hygiene invariant (Blocker #2): ParametricModeWorkbench.tsx must NEVER store
+    // ParametricModeFieldResourceResult or DecodedFieldVector/TypedArray in React useState.
+    const workbenchSrc = readFileSync(
+      path.join(
+        process.cwd(),
+        "src/modules/analysis-parametric/ParametricModeWorkbench.tsx",
+      ),
+      "utf8",
+    );
+    expect(workbenchSrc).not.toContain("ParametricModeFieldResourceResult");
+    expect(workbenchSrc).not.toMatch(/useState<[^>]*DecodedFieldVector/);
+    expect(workbenchSrc).not.toMatch(/useState<[^>]*ParametricModeFieldSlice/);
+
+    const dom = installSimulationPreparationTestDom();
+    const cube = makeDescendingHysteresisCube({ policy: "all", topK: null });
+    const manifest = makeManifestForCube(cube);
+    const modeFieldCache = new ParametricModeFieldLruCache(16);
+    const requestedUrls: string[] = [];
+
+    // 8 voxels (2x2x2) carrying continuous phase angles including pi/4 and -3pi/4
+    const targetAngles = [
+      Math.PI / 4,
+      (-3 * Math.PI) / 4,
+      -Math.PI / 2,
+      (2 * Math.PI) / 3,
+      Math.PI / 6,
+      (-5 * Math.PI) / 6,
+      0.35,
+      -1.1,
+    ];
+    const reFloats = new Float32Array(8 * 3);
+    const imFloats = new Float32Array(8 * 3);
+    for (let i = 0; i < 8; i += 1) {
+      reFloats[i * 3] = Math.cos(targetAngles[i]!);
+      imFloats[i * 3] = Math.sin(targetAngles[i]!);
+    }
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      binaryDecodeScheduler: async ({ buffer, decodeInline }) => decodeInline(buffer),
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+        const sessionResp = respondSessionStatusIfRequested(url);
+        if (sessionResp) return sessionResp;
+        requestedUrls.push(url);
+        const isImag = url.includes("view=imag");
+        return new Response(
+          makeFmvpV2Bytes("eigenmode_dm", [2, 2, 2], isImag ? imFloats : reFloats),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              etag: isImag ? '"fmvp-c0-k0-m0-imag"' : '"fmvp-c0-k0-m0-real"',
+              "x-fullmag-mesh-topology-hash": "sha256:nominal-mesh-fp-0001",
+            },
+          },
+        );
+      },
+    });
+    const analysisContext = createAnalysisContextStore();
+    const derivedDatasets = createDerivedDatasetRegistry();
+    const kernel = makeTestKernel({ api, analysisContext, derivedDatasets });
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <ParametricModeWorkbench
+              cube={cube}
+              manifest={manifest}
+              analysisContext={analysisContext}
+              derivedRegistry={derivedDatasets}
+              modeFieldCache={modeFieldCache}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(chartInstances.length).toBeGreaterThanOrEqual(1);
+        expect(chartInstances[0]!.handlers.has("click")).toBe(true);
+      });
+
+      // Switch 3D View segmented control to "Phase"
+      const phaseBtn = findElement(
+        container,
+        (el) => el.tagName === "BUTTON" && el.textContent?.trim() === "Phase",
+        "3D View Phase button",
+      );
+      await act(async () => {
+        phaseBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+
+      // Select point (caseIndex=0, kIndex=0, modeIndex=0)
+      await act(async () => {
+        chartInstances[0]!.handlers.get("click")!({
+          seriesIndex: 0,
+          dataIndex: 0,
+          value: [300, 14.0],
+          seriesId: "branch-0",
+          seriesName: "Branch 0",
+        });
+      });
+
+      await vi.waitFor(() => {
+        expect(analysisContext.get().activeResultFieldRef?.representation).toBe("phase");
+      });
+
+      expect(requestedUrls.some((u) => u.includes("view=real"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("view=imag"))).toBe(true);
+
+      const ref = analysisContext.get().activeResultFieldRef!;
+      const leased = derivedDatasets.getPayload(ref.payloadLeaseId!);
+      const spatialData = resolveSpatialFieldDataFromPayload(leased, ref);
+      expect(spatialData).not.toBeNull();
+
+      // Verify downstream computeModeScalarField(..., "phase") preserves exact continuous angles!
+      const scalar = computeModeScalarField(spatialData!.vector, "phase", 0, [0, 0, 1]);
+      expect(scalar.values[0]).toBeCloseTo(Math.PI / 4, 5);
+      expect(scalar.values[1]).toBeCloseTo((-3 * Math.PI) / 4, 5);
+      expect(scalar.values[2]).toBeCloseTo(-Math.PI / 2, 5);
+      expect(scalar.values[3]).toBeCloseTo((2 * Math.PI) / 3, 5);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("Blocker #4 & Polish: disables Materialize single mode & Re-select mesh honestly when handlers are absent, suppresses zip sliders, and ignores Ctrl+ArrowRight", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const base = makeDescendingHysteresisCube({ policy: "top_modes", topK: 1, kCount: 1 });
+    // Build a 2-axis zipped cube (lengths [5, 5] vs caseCount = 5 -> !isCartesianProduct)
+    const zippedCube: DecodedParametricCube = {
+      ...base,
+      header: { ...base.header, axisCount: 2 },
+      axes: [
+        base.axes[0]!,
+        {
+          index: 1,
+          name: "alpha",
+          siUnit: "1",
+          displayUnit: "1",
+          shape: [5],
+          componentsPerEntry: 1,
+          values: new Float64Array([0.01, 0.02, 0.03, 0.04, 0.05]),
+        },
+      ],
+    };
+    const manifest = makeManifestForCube(zippedCube);
+    const analysisContext = createAnalysisContextStore({
+      activeResultFieldRef: makeInitialLiveFieldRef(),
+    });
+    const derivedDatasets = createDerivedDatasetRegistry();
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <ParametricModeWorkbench
+            cube={zippedCube}
+            manifest={manifest}
+            analysisContext={analysisContext}
+            derivedRegistry={derivedDatasets}
+          />,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(chartInstances.length).toBeGreaterThanOrEqual(1);
+        expect(chartInstances[0]!.handlers.has("click")).toBe(true);
+      });
+
+      // Zipped cube on sweep_axis MUST NOT render a dead secondary slider for axis 1!
+      expect(container.querySelector('[data-slot="parametric-slider-axis-1"]')).toBeNull();
+
+      // Click omitted point (Branch 1, case 0, mode 1 -> fieldRetained = false)
+      await act(async () => {
+        chartInstances[0]!.handlers.get("click")!({
+          seriesIndex: 1,
+          dataIndex: 0,
+          value: [300, 17.4],
+          seriesId: "branch-1",
+          seriesName: "Branch 1",
+        });
+      });
+
+      const materializeBtn = findElement(
+        container,
+        (el) => el.getAttribute("data-slot") === "parametric-materialize-mode-btn",
+        "disabled materialize button",
+      ) as unknown as HTMLButtonElement;
+      expect(materializeBtn.disabled).toBe(true);
+      await act(async () => {
+        materializeBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      // Must NEVER claim "Queued single-mode materialization request..." when no handler is wired!
+      expect(container.textContent).not.toContain("Queued single-mode materialization request");
+
+      // Ctrl+ArrowRight MUST NOT step the selected branch point
+      const chartCard = findElement(
+        container,
+        (el) => el.getAttribute("data-slot") === "parametric-branch-chart-card",
+        "branch chart card",
+      );
+      await act(async () => {
+        const keyEvt = new TestEvent("keydown", { bubbles: true, cancelable: true }) as unknown as {
+          key: string;
+          ctrlKey: boolean;
+        };
+        keyEvt.key = "ArrowRight";
+        keyEvt.ctrlKey = true;
+        chartCard.dispatchEvent(keyEvt as unknown as Event);
+      });
+      expect(container.textContent).toContain("case 0 · k 0 · m 1");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("Blocker #5: FEM mode sync blocks bogus 1D FDM fallback and preserves live ActiveResultFieldRef when FEM topology is missing or nodeCount mismatches", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const cube = makeDescendingHysteresisCube({ policy: "all", topK: null, kCount: 1 });
+    const baseManifest = makeManifestForCube(cube);
+    const femManifest: ParametricCubeManifestResource = {
+      ...baseManifest,
+      nominal_mesh: {
+        discretization: "fem",
+        node_count: 8,
+        cell_count: 6,
+        grid_shape: null,
+        topology_fingerprint: "sha256:nominal-mesh-fp-0001",
+      },
+    };
+
+    const runFemScenario = async (topologyResult: { status: "ready"; data: DecodedTopology } | { status: "not-modified" } | null) => {
+      const modeFieldCache = new ParametricModeFieldLruCache(8);
+      const api = new ControlRoomApi({
+        baseUrl: "http://127.0.0.1:8765",
+        binaryDecodeScheduler: async ({ buffer, decodeInline }) => decodeInline(buffer),
+        fetchImpl: async (input) => {
+          const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+          const sessionResp = respondSessionStatusIfRequested(url);
+          if (sessionResp) return sessionResp;
+          return new Response(makeFmvpV2Bytes("eigenmode_dm", [8, 1, 1]), {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              etag: '"fmvp-fem-c0"',
+              "x-fullmag-mesh-topology-hash": "sha256:nominal-mesh-fp-0001",
+            },
+          });
+        },
+      });
+      // Stub domain & shared topology endpoints to simulate missing / mismatched FEM topology
+      vi.spyOn(api.data.domain, "topology").mockImplementation(async () => {
+        if (!topologyResult) {
+          throw new Error("topology unavailable");
+        }
+        return topologyResult as Awaited<ReturnType<typeof api.data.domain.topology>>;
+      });
+      vi.spyOn(api.meshing, "sharedDomainTopology").mockImplementation(async () => {
+        if (!topologyResult) {
+          throw new Error("shared topology unavailable");
+        }
+        return topologyResult as Awaited<ReturnType<typeof api.meshing.sharedDomainTopology>>;
+      });
+
+      const initialLiveRef = makeInitialLiveFieldRef();
+      const analysisContext = createAnalysisContextStore({
+        activeResultFieldRef: initialLiveRef,
+      });
+      const setFieldRefSpy = vi.spyOn(analysisContext, "setActiveResultFieldRef");
+      const derivedDatasets = createDerivedDatasetRegistry();
+      const kernel = makeTestKernel({ api, analysisContext, derivedDatasets });
+
+      const container = dom.document.createElement("div");
+      dom.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+
+      try {
+        chartInstances.length = 0;
+        await act(async () => {
+          root.render(
+            <KernelContext.Provider value={kernel}>
+              <ParametricModeWorkbench
+                cube={cube}
+                manifest={femManifest}
+                analysisContext={analysisContext}
+                derivedRegistry={derivedDatasets}
+                modeFieldCache={modeFieldCache}
+              />
+            </KernelContext.Provider>,
+          );
+        });
+
+        await vi.waitFor(() => {
+          expect(chartInstances.length).toBeGreaterThanOrEqual(1);
+          expect(chartInstances[0]!.handlers.has("click")).toBe(true);
+        });
+
+        await act(async () => {
+          chartInstances[0]!.handlers.get("click")!({
+            seriesIndex: 0,
+            dataIndex: 0,
+            value: [300, 14.0],
+            seriesId: "branch-0",
+            seriesName: "Branch 0",
+          });
+        });
+
+        await vi.waitFor(() => {
+          expect(
+            container.querySelector('[data-slot="parametric-stale-mesh-banner"]'),
+          ).not.toBeNull();
+        });
+
+        // CRITICAL: existing live 3D WebGL ref MUST stay intact (never overwritten with bogus 1D grid!)
+        expect(setFieldRefSpy).not.toHaveBeenCalled();
+        expect(analysisContext.get().activeResultFieldRef).toBe(initialLiveRef);
+        // Without onReselectMesh handler, Re-select mesh button must be honestly disabled
+        const reselectBtn = findElement(
+          container,
+          (el) => el.getAttribute("data-slot") === "parametric-reselect-mesh-btn",
+          "reselect mesh button",
+        ) as unknown as HTMLButtonElement;
+        expect(reselectBtn.disabled).toBe(true);
+        return container.querySelector('[data-slot="parametric-stale-mesh-banner"]')?.textContent ?? "";
+      } finally {
+        await act(async () => root.unmount());
+        dom.document.body.removeChild(container);
+      }
+    };
+
+    try {
+      // Scenario A: Missing FEM topology
+      const missingText = await runFemScenario(null);
+      expect(missingText).toContain("stale_eigen_mode_mesh");
+      expect(missingText).toContain("unavailable");
+
+      // Scenario B: Mismatched FEM topology nodeCount (12 !== 8)
+      const mismatchedTopology: DecodedTopology = {
+        formatVersion: 2,
+        nodeCount: 12,
+        positions: new Float64Array(12 * 3),
+        boundaryFaceCount: 0,
+        boundaryFaces: new Uint32Array(0),
+        boundaryMarkers: new Uint32Array(0),
+        elementCount: 0,
+        elementMarkers: new Uint32Array(0),
+        indices: new Uint32Array(0),
+        topologyFingerprint: "sha256:nominal-mesh-fp-0001",
+      };
+      const mismatchText = await runFemScenario({ status: "ready", data: mismatchedTopology });
+      expect(mismatchText).toContain("nodeCount (12)");
+      expect(mismatchText).toContain("pointCount (8)");
+    } finally {
+      dom.restore();
+    }
+  });
+
+  it("Polish: re-derives selectedPoint (fieldRetained, freqHz) and enables tracking when cube.revision advances", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const base = makeDescendingHysteresisCube({ policy: "spectrum_only", topK: null, kCount: 1 });
+    const rev1Cube: DecodedParametricCube = {
+      ...base,
+      revision: 1,
+      status: "partial",
+      header: { ...base.header, hasTracking: false, isPartial: true },
+    };
+    const rev2Cube: DecodedParametricCube = {
+      ...makeDescendingHysteresisCube({ policy: "all", topK: null, kCount: 1 }),
+      revision: 2,
+      status: "complete",
+    };
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <ParametricModeWorkbench
+            cube={rev1Cube}
+            manifest={makeManifestForCube(rev1Cube)}
+            analysisContext={createAnalysisContextStore()}
+            derivedRegistry={createDerivedDatasetRegistry()}
+          />,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(chartInstances.length).toBeGreaterThanOrEqual(1);
+        expect(chartInstances[0]!.handlers.has("click")).toBe(true);
+      });
+
+      // Select point at rev 1 (spectrum_only -> fieldRetained === false)
+      await act(async () => {
+        chartInstances[0]!.handlers.get("click")!({
+          seriesIndex: 0,
+          dataIndex: 0,
+          value: [300, 14.0],
+          seriesId: "mode-0",
+          seriesName: "Mode 0",
+        });
+      });
+      expect(container.textContent).toContain("spectrum only");
+
+      // Advance cube to rev 2 (policy="all", hasTracking=true) -> selectedPoint re-derives fieldRetained=true!
+      await act(async () => {
+        root.render(
+          <ParametricModeWorkbench
+            cube={rev2Cube}
+            manifest={makeManifestForCube(rev2Cube)}
+            analysisContext={createAnalysisContextStore()}
+            derivedRegistry={createDerivedDatasetRegistry()}
+          />,
+        );
+      });
+      expect(container.textContent).toContain("3D retained");
+      expect(container.textContent).toContain("complete · r2");
+    } finally {
+      await act(async () => root.unmount());
       dom.restore();
     }
   });

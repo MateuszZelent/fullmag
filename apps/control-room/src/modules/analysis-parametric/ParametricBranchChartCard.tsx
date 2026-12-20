@@ -103,6 +103,9 @@ export function ParametricBranchChartCard({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        return;
+      }
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         onStepBranch(-1);
@@ -248,7 +251,7 @@ export function ParametricBranchChartCard({
         xAxis: {
           type: "value",
           inverse: extracted.isStrictDescending,
-          ...(xExtent ? { min: xExtent.min, max: xExtent.max } : {}),
+          ...(xExtent && xExtent.max > xExtent.min ? { min: xExtent.min, max: xExtent.max } : {}),
           name: xAxisLabel,
           nameLocation: "middle",
           nameGap: 26,

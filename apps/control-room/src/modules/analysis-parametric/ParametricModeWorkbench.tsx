@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type JSX,
+  type MutableRefObject,
 } from "react";
 
 import {
@@ -28,8 +29,10 @@ import {
   useParametricCubeManifestResource,
   useParametricCubeModeFieldResource,
   useParametricCubeTensorResource,
+  type ParametricModeFieldConflict,
   type ParametricModeFieldLruCache,
-  type ParametricModeFieldResourceResult,
+  type ParametricModeFieldSlice,
+  type ParametricModeFieldStatus,
 } from "@/kernel/resources/studyRuntimeResources";
 import type { DecodedParametricCube } from "@/shared/codecs/parametricCubeCodec";
 import { Badge } from "@/shared/ui/Badge";
@@ -40,10 +43,13 @@ import { ParametricBranchChartCard } from "./ParametricBranchChartCard";
 import { ParametricDimensionPivotBar } from "./ParametricDimensionPivotBar";
 import {
   buildParametricModeFieldRef,
+  canonicalizeTopologyFingerprint,
+  cubeCellIndex,
   extract1DTrackedBranchSeries,
   extract2DParametricMap,
   extractCoupledHysteresisStrip,
   formatRetentionPolicySummary,
+  isModeFieldRetained,
   listSelectableBranchOrModeIds,
   parametricModeFieldLeaseId,
   resolvePointFieldSyncOutcome,
@@ -79,33 +85,155 @@ export interface ParametricModeWorkbenchProps {
   readonly onReselectMesh?: () => void;
 }
 
+/**
+ * Heavy decoded FMVP TypedArray buffers live strictly in this ref — NEVER in
+ * React `useState` (`frontend.md` §9 / `frontend-v2-state-hygiene`).
+ */
+interface ModeFieldSliceRefEntry {
+  readonly queryKey: string;
+  readonly primary: ParametricModeFieldSlice | null;
+  readonly secondary: ParametricModeFieldSlice | null;
+  readonly refetch: () => void;
+}
+
+/**
+ * Lightweight scalar/JSON metadata mirrored into React state for status banners
+ * and triggering the publish effect. Contains zero `TypedArray` references.
+ */
+interface ModeFieldMetaSnapshot {
+  readonly queryKey: string;
+  readonly status: ParametricModeFieldStatus;
+  readonly conflict: ParametricModeFieldConflict | null;
+  readonly errorMessage: string | null;
+  readonly topologyHash: string | null;
+  readonly sliceVersion: number;
+}
+
 interface ModeFieldResourceBridgeProps {
   readonly queryKey: string;
   readonly datasetId: string;
   readonly revision: number;
-  readonly query: ParametricModeFieldQuery | null;
+  readonly primaryQuery: ParametricModeFieldQuery | null;
+  readonly secondaryQuery: ParametricModeFieldQuery | null;
   readonly enabled: boolean;
   readonly cache?: ParametricModeFieldLruCache;
-  readonly onSnapshot: (queryKey: string, result: ParametricModeFieldResourceResult) => void;
+  readonly sliceStoreRef: MutableRefObject<ModeFieldSliceRefEntry | null>;
+  readonly onMetadataChange: (meta: ModeFieldMetaSnapshot) => void;
 }
 
 function ParametricModeFieldResourceBridge({
   queryKey,
   datasetId,
   revision,
-  query,
+  primaryQuery,
+  secondaryQuery,
   enabled,
   cache,
-  onSnapshot,
+  sliceStoreRef,
+  onMetadataChange,
 }: ModeFieldResourceBridgeProps): null {
-  const result = useParametricCubeModeFieldResource(datasetId, revision, query, {
+  const primary = useParametricCubeModeFieldResource(datasetId, revision, primaryQuery, {
     enabled,
     cache,
   });
+  const secondary = useParametricCubeModeFieldResource(datasetId, revision, secondaryQuery, {
+    enabled: Boolean(enabled && secondaryQuery !== null),
+    cache,
+  });
+
+  const sliceVersionRef = useRef(0);
+  const lastSlicesRef = useRef<{
+    readonly queryKey: string;
+    readonly primary: ParametricModeFieldSlice | null;
+    readonly secondary: ParametricModeFieldSlice | null;
+  }>({ queryKey: "", primary: null, secondary: null });
 
   useEffect(() => {
-    onSnapshot(queryKey, result);
-  }, [onSnapshot, queryKey, result]);
+    const needsSecondary = secondaryQuery !== null;
+    const primarySlice = primary.slice;
+    const secondarySlice = needsSecondary ? secondary.slice : null;
+
+    sliceStoreRef.current = {
+      queryKey,
+      primary: primarySlice,
+      secondary: secondarySlice,
+      refetch: () => {
+        primary.refetch();
+        if (needsSecondary) {
+          secondary.refetch();
+        }
+      },
+    };
+
+    let status: ParametricModeFieldStatus;
+    let conflict: ParametricModeFieldConflict | null = null;
+    let errorMessage: string | null = null;
+
+    if (needsSecondary) {
+      const conflicts = [primary.conflict, secondary.conflict].filter(
+        (c): c is ParametricModeFieldConflict => c !== null,
+      );
+      const staleConflict = conflicts.find((c) => c.kind === "stale_eigen_mode_mesh") ?? null;
+      const resolvedConflict = staleConflict ?? conflicts[0] ?? null;
+
+      if (resolvedConflict) {
+        status = "conflict";
+        conflict = resolvedConflict;
+      } else if (primary.status === "error" || secondary.status === "error") {
+        status = "error";
+        errorMessage =
+          primary.error?.message ??
+          secondary.error?.message ??
+          "Could not load complex parametric mode field pair.";
+      } else if (
+        primary.status === "ready" &&
+        primarySlice !== null &&
+        secondary.status === "ready" &&
+        secondarySlice !== null
+      ) {
+        status = "ready";
+      } else if (
+        primary.status === "loading" ||
+        secondary.status === "loading" ||
+        primary.status === "ready" ||
+        secondary.status === "ready"
+      ) {
+        status = "loading";
+      } else {
+        status = "idle";
+      }
+    } else {
+      status = primary.status;
+      conflict = primary.conflict;
+      errorMessage = primary.error?.message ?? null;
+    }
+
+    if (
+      status === "ready" &&
+      (lastSlicesRef.current.queryKey !== queryKey ||
+        lastSlicesRef.current.primary !== primarySlice ||
+        lastSlicesRef.current.secondary !== secondarySlice)
+    ) {
+      sliceVersionRef.current += 1;
+      lastSlicesRef.current = { queryKey, primary: primarySlice, secondary: secondarySlice };
+    }
+
+    onMetadataChange({
+      queryKey,
+      status,
+      conflict,
+      errorMessage,
+      topologyHash: primarySlice?.topologyHash ?? secondarySlice?.topologyHash ?? null,
+      sliceVersion: sliceVersionRef.current,
+    });
+  }, [
+    onMetadataChange,
+    primary,
+    queryKey,
+    secondary,
+    secondaryQuery,
+    sliceStoreRef,
+  ]);
 
   return null;
 }
@@ -159,6 +287,7 @@ function ParametricModeWorkbenchBody({
   const [fixedCaseIndex, setFixedCaseIndex] = useState(0);
   const [fixedKIndex, setFixedKIndex] = useState(0);
   const [useTrackedBranches, setUseTrackedBranches] = useState(cube.header.hasTracking);
+  const [userToggledTracking, setUserToggledTracking] = useState(false);
   const [colorEncoding, setColorEncoding] = useState<ParametricColorEncoding>("branch_id");
   const [modeFieldView, setModeFieldView] = useState<ParametricModeFieldView>("real");
   const [heatmapMetric, setHeatmapMetric] = useState<Parametric2DMetric>("freq_ghz");
@@ -170,16 +299,69 @@ function ParametricModeWorkbenchBody({
     useState<ParametricModeFieldKind>("eigenmode_dm");
   const [stepNotice, setStepNotice] = useState<string | null>(null);
   const [materializeCueStatus, setMaterializeCueStatus] = useState<string | null>(null);
-  const [modeFieldSnapshot, setModeFieldSnapshot] = useState<{
+  const [modeFieldMeta, setModeFieldMeta] = useState<ModeFieldMetaSnapshot | null>(null);
+  const [femTopologyAlert, setFemTopologyAlert] = useState<{
     readonly queryKey: string;
-    readonly result: ParametricModeFieldResourceResult;
+    readonly expectedFingerprint: string;
+    readonly activeFingerprint: string;
+    readonly message: string;
   } | null>(null);
 
+  const modeFieldSliceStoreRef = useRef<ModeFieldSliceRefEntry | null>(null);
   const lastPublishedLeaseRef = useRef<string | null>(null);
   const femTopologyCacheRef = useRef<{
     readonly fingerprint: string | null;
     readonly topology: DecodedTopology;
   } | null>(null);
+
+  const effectiveUseTrackedBranches = userToggledTracking
+    ? useTrackedBranches
+    : cube.header.hasTracking;
+
+  const handleUseTrackedBranchesChange = useCallback((tracked: boolean) => {
+    setUserToggledTracking(true);
+    setUseTrackedBranches(tracked);
+  }, []);
+
+  // Re-derive selected point metadata against current `cube` revision so partial
+  // shard commits refresh `freqHz`, `branchId`, and `fieldRetained` automatically.
+  const effectiveSelectedPoint = useMemo<ParametricPointSelection | null>(() => {
+    if (!selectedPoint) return null;
+    const { caseCount, kCount, modeCount } = cube.header;
+    if (
+      selectedPoint.caseIndex < 0 ||
+      selectedPoint.caseIndex >= caseCount ||
+      selectedPoint.kIndex < 0 ||
+      selectedPoint.kIndex >= kCount ||
+      selectedPoint.modeIndex < 0 ||
+      selectedPoint.modeIndex >= modeCount
+    ) {
+      return null;
+    }
+    const cell = cubeCellIndex(
+      selectedPoint.caseIndex,
+      selectedPoint.kIndex,
+      selectedPoint.modeIndex,
+      kCount,
+      modeCount,
+    );
+    const nextFreq = cube.freqHz?.[cell];
+    const nextBranch = cube.branchId ? cube.branchId[cell]! : selectedPoint.modeIndex;
+    const nextRetained = isModeFieldRetained(
+      cube,
+      selectedPoint.caseIndex,
+      selectedPoint.kIndex,
+      selectedPoint.modeIndex,
+    );
+    return {
+      caseIndex: selectedPoint.caseIndex,
+      kIndex: selectedPoint.kIndex,
+      modeIndex: selectedPoint.modeIndex,
+      branchId: nextBranch,
+      freqHz: nextFreq !== undefined && Number.isFinite(nextFreq) ? nextFreq : selectedPoint.freqHz,
+      fieldRetained: nextRetained,
+    };
+  }, [cube, selectedPoint]);
 
   const safeCaseIndex = Math.max(0, Math.min(cube.header.caseCount - 1, fixedCaseIndex));
   const safeKIndex = Math.max(0, Math.min(cube.header.kCount - 1, fixedKIndex));
@@ -195,8 +377,8 @@ function ParametricModeWorkbenchBody({
   }, [cube.axes.length, cube.header.kCount, xAxis]);
 
   const branchOptions = useMemo(
-    () => listSelectableBranchOrModeIds(cube, useTrackedBranches),
-    [cube, useTrackedBranches],
+    () => listSelectableBranchOrModeIds(cube, effectiveUseTrackedBranches),
+    [cube, effectiveUseTrackedBranches],
   );
   const safeHeatmapBranchId = branchOptions.includes(heatmapBranchId)
     ? heatmapBranchId
@@ -210,9 +392,9 @@ function ParametricModeWorkbenchBody({
         fixedCaseIndex: safeCaseIndex,
         fixedKIndex: safeKIndex,
         colorEncoding,
-        useTrackedBranches,
+        useTrackedBranches: effectiveUseTrackedBranches,
       }),
-    [colorEncoding, cube, effectiveXAxis, safeCaseIndex, safeKIndex, useTrackedBranches],
+    [colorEncoding, cube, effectiveUseTrackedBranches, effectiveXAxis, safeCaseIndex, safeKIndex],
   );
 
   const show2DHeatmap = cube.header.kCount > 1 && cube.header.axis0Len > 1 && cube.header.modeCount > 0;
@@ -221,12 +403,12 @@ function ParametricModeWorkbenchBody({
       show2DHeatmap
         ? extract2DParametricMap(cube, {
             modeOrBranchIndex: safeHeatmapBranchId,
-            useTrackedBranches,
+            useTrackedBranches: effectiveUseTrackedBranches,
             metric: heatmapMetric,
             fixedCaseIndex: safeCaseIndex,
           })
         : null,
-    [cube, heatmapMetric, safeCaseIndex, safeHeatmapBranchId, show2DHeatmap, useTrackedBranches],
+    [cube, effectiveUseTrackedBranches, heatmapMetric, safeCaseIndex, safeHeatmapBranchId, show2DHeatmap],
   );
 
   const hasEquilibriumStrip = Boolean(cube.mAvg || cube.eTotalJ);
@@ -245,15 +427,21 @@ function ParametricModeWorkbenchBody({
   // Determine whether an on-demand FMVP mode-field fetch should execute
   const shouldFetchModeField = Boolean(
     canUseModeFieldHook &&
-      selectedPoint !== null &&
-      (requestedFieldKind === "equilibrium_m" || selectedPoint.fieldRetained),
+      effectiveSelectedPoint !== null &&
+      (requestedFieldKind === "equilibrium_m" || effectiveSelectedPoint.fieldRetained),
   );
 
-  const modeFieldQuery = useMemo<ParametricModeFieldQuery | null>(() => {
-    if (!selectedPoint || !shouldFetchModeField) return null;
+  // For `view === "phase"` on `eigenmode_dm`, fetch true `(real, imag)` complex
+  // components so downstream 3D WebGL `atan2(im, re)` phase, amplitude masking,
+  // phasor animation, and chirality are physically exact (never collapsed to {0, π}).
+  const requiresComplexPair =
+    requestedFieldKind === "eigenmode_dm" && modeFieldView === "phase";
+
+  const primaryModeFieldQuery = useMemo<ParametricModeFieldQuery | null>(() => {
+    if (!effectiveSelectedPoint || !shouldFetchModeField) return null;
     if (requestedFieldKind === "equilibrium_m") {
       return {
-        case_index: selectedPoint.caseIndex,
+        case_index: effectiveSelectedPoint.caseIndex,
         field_kind: "equilibrium_m",
         ...(cube.topologyFingerprint
           ? { expected_topology_fingerprint: cube.topologyFingerprint }
@@ -261,155 +449,304 @@ function ParametricModeWorkbenchBody({
       };
     }
     return {
-      case_index: selectedPoint.caseIndex,
+      case_index: effectiveSelectedPoint.caseIndex,
       field_kind: "eigenmode_dm",
-      k_index: selectedPoint.kIndex,
-      mode_index: selectedPoint.modeIndex,
-      view: modeFieldView,
+      k_index: effectiveSelectedPoint.kIndex,
+      mode_index: effectiveSelectedPoint.modeIndex,
+      view: requiresComplexPair ? "real" : modeFieldView,
       phase_rad: 0,
       ...(cube.topologyFingerprint
         ? { expected_topology_fingerprint: cube.topologyFingerprint }
         : {}),
     };
-  }, [cube.topologyFingerprint, modeFieldView, requestedFieldKind, selectedPoint, shouldFetchModeField]);
+  }, [
+    cube.topologyFingerprint,
+    effectiveSelectedPoint,
+    modeFieldView,
+    requestedFieldKind,
+    requiresComplexPair,
+    shouldFetchModeField,
+  ]);
+
+  const secondaryModeFieldQuery = useMemo<ParametricModeFieldQuery | null>(() => {
+    if (!effectiveSelectedPoint || !shouldFetchModeField || !requiresComplexPair) return null;
+    return {
+      case_index: effectiveSelectedPoint.caseIndex,
+      field_kind: "eigenmode_dm",
+      k_index: effectiveSelectedPoint.kIndex,
+      mode_index: effectiveSelectedPoint.modeIndex,
+      view: "imag",
+      phase_rad: 0,
+      ...(cube.topologyFingerprint
+        ? { expected_topology_fingerprint: cube.topologyFingerprint }
+        : {}),
+    };
+  }, [cube.topologyFingerprint, effectiveSelectedPoint, requiresComplexPair, shouldFetchModeField]);
 
   const activeQueryKey = useMemo(() => {
-    if (!selectedPoint || !shouldFetchModeField) return "";
+    if (!effectiveSelectedPoint || !shouldFetchModeField) return "";
     return parametricModeFieldLeaseId({
       datasetId: cube.datasetId,
       revision: cube.revision,
       fieldKind: requestedFieldKind,
-      caseIndex: selectedPoint.caseIndex,
-      kIndex: selectedPoint.kIndex,
-      modeIndex: selectedPoint.modeIndex,
+      caseIndex: effectiveSelectedPoint.caseIndex,
+      kIndex: effectiveSelectedPoint.kIndex,
+      modeIndex: effectiveSelectedPoint.modeIndex,
       view: modeFieldView,
       phaseRad: 0,
     });
   }, [
     cube.datasetId,
     cube.revision,
+    effectiveSelectedPoint,
     modeFieldView,
     requestedFieldKind,
-    selectedPoint,
     shouldFetchModeField,
   ]);
 
-  const handleModeFieldSnapshot = useCallback(
-    (queryKey: string, result: ParametricModeFieldResourceResult) => {
-      setModeFieldSnapshot({ queryKey, result });
-    },
-    [],
-  );
+  const handleModeFieldMetadataChange = useCallback((next: ModeFieldMetaSnapshot) => {
+    setModeFieldMeta((prev) => {
+      if (
+        prev &&
+        prev.queryKey === next.queryKey &&
+        prev.status === next.status &&
+        prev.conflict === next.conflict &&
+        prev.errorMessage === next.errorMessage &&
+        prev.topologyHash === next.topologyHash &&
+        prev.sliceVersion === next.sliceVersion
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
 
-  const matchedModeFieldResult =
+  const matchedModeFieldMeta =
     shouldFetchModeField &&
     activeQueryKey.length > 0 &&
-    modeFieldSnapshot?.queryKey === activeQueryKey
-      ? modeFieldSnapshot.result
+    modeFieldMeta?.queryKey === activeQueryKey
+      ? modeFieldMeta
+      : null;
+
+  const activeFemTopologyAlert =
+    femTopologyAlert !== null &&
+    activeQueryKey.length > 0 &&
+    femTopologyAlert.queryKey === activeQueryKey
+      ? femTopologyAlert
       : null;
 
   const modeFieldInputOutcome = useMemo<ModeFieldSyncInputOutcome>(() => {
     if (!shouldFetchModeField) {
       return { status: "idle" };
     }
-    if (!matchedModeFieldResult || matchedModeFieldResult.status === "loading") {
+    if (!matchedModeFieldMeta || matchedModeFieldMeta.status === "loading") {
       return { status: "loading" };
     }
-    if (matchedModeFieldResult.status === "ready" && matchedModeFieldResult.slice) {
+    if (matchedModeFieldMeta.status === "ready") {
       return { status: "ready", fieldKind: requestedFieldKind };
     }
-    if (matchedModeFieldResult.status === "conflict" && matchedModeFieldResult.conflict) {
-      return { status: "conflict", conflict: matchedModeFieldResult.conflict };
+    if (matchedModeFieldMeta.status === "conflict" && matchedModeFieldMeta.conflict) {
+      return { status: "conflict", conflict: matchedModeFieldMeta.conflict };
     }
-    if (matchedModeFieldResult.status === "error") {
-      return { status: "error", error: matchedModeFieldResult.error };
+    if (matchedModeFieldMeta.status === "error") {
+      return {
+        status: "error",
+        error: matchedModeFieldMeta.errorMessage
+          ? new Error(matchedModeFieldMeta.errorMessage)
+          : null,
+      };
     }
     return { status: "idle" };
-  }, [matchedModeFieldResult, requestedFieldKind, shouldFetchModeField]);
+  }, [matchedModeFieldMeta, requestedFieldKind, shouldFetchModeField]);
 
-  const syncOutcome = useMemo(
-    () =>
-      resolvePointFieldSyncOutcome(cube, selectedPoint, modeFieldInputOutcome, {
-        manifest,
-        requestedFieldKind,
-      }),
-    [cube, manifest, modeFieldInputOutcome, requestedFieldKind, selectedPoint],
-  );
+  const syncOutcome = useMemo(() => {
+    if (activeFemTopologyAlert && effectiveSelectedPoint) {
+      return resolvePointFieldSyncOutcome(
+        cube,
+        effectiveSelectedPoint,
+        {
+          status: "conflict",
+          conflict: {
+            kind: "stale_eigen_mode_mesh",
+            payload: {
+              error_code: "stale_eigen_mode_mesh",
+              dataset_id: cube.datasetId,
+              expected_topology_fingerprint: activeFemTopologyAlert.expectedFingerprint,
+              active_viewport_topology_fingerprint: activeFemTopologyAlert.activeFingerprint,
+              message: activeFemTopologyAlert.message,
+            },
+          },
+        },
+        { manifest, requestedFieldKind },
+      );
+    }
+    return resolvePointFieldSyncOutcome(cube, effectiveSelectedPoint, modeFieldInputOutcome, {
+      manifest,
+      requestedFieldKind,
+    });
+  }, [
+    activeFemTopologyAlert,
+    cube,
+    effectiveSelectedPoint,
+    manifest,
+    modeFieldInputOutcome,
+    requestedFieldKind,
+  ]);
+
+  const matchedSliceVersion = matchedModeFieldMeta?.sliceVersion ?? 0;
 
   // Sync loaded FMVP slice -> DerivedDatasetRegistry payload lease -> analysisContextStore.setActiveResultFieldRef
-  // CRITICAL (Review Focus #3): NEVER calls setActiveResultFieldRef(null) on retention omission or stale mesh!
+  // CRITICAL (Review Focus #3): NEVER calls setActiveResultFieldRef(null) on retention omission,
+  // stale mesh, or missing/mismatched FEM topology!
   useEffect(() => {
     if (
       syncOutcome.status !== "ready" ||
       syncOutcome.preserveExistingViewportField ||
       syncOutcome.blockStaleMeshRender ||
-      !selectedPoint ||
-      !matchedModeFieldResult?.slice
+      !effectiveSelectedPoint ||
+      matchedModeFieldMeta?.status !== "ready"
     ) {
       return;
     }
 
-    const slice = matchedModeFieldResult.slice;
+    const sliceEntry = modeFieldSliceStoreRef.current;
     const leaseId = activeQueryKey;
+    if (!sliceEntry || sliceEntry.queryKey !== leaseId || !sliceEntry.primary) {
+      return;
+    }
+    if (requiresComplexPair && !sliceEntry.secondary) {
+      return;
+    }
     if (lastPublishedLeaseRef.current === leaseId) {
       return;
     }
 
+    const primarySlice = sliceEntry.primary;
+    const secondarySlice = requiresComplexPair ? sliceEntry.secondary : null;
+
     let cancelled = false;
     const publishSlice = async () => {
-      const expectedFingerprint = slice.topologyHash ?? cube.topologyFingerprint ?? null;
-      let topology: DecodedTopology | null =
-        femTopologyCacheRef.current?.fingerprint === expectedFingerprint
-          ? femTopologyCacheRef.current.topology
-          : null;
-      const isFem = manifest?.nominal_mesh?.discretization === "fem";
-      if (isFem && !topology && kernel?.api) {
-        try {
-          const scopeKey = kernel.api.getSessionScopeKey?.() ?? undefined;
-          if (typeof kernel.api.data?.domain?.topology === "function") {
-            const res = await kernel.api.data.domain.topology({ sessionScopeKey: scopeKey });
-            if (res.status === "ready") {
-              topology = res.data;
-            }
-          }
-          if (!topology && typeof kernel.api.meshing?.sharedDomainTopology === "function") {
-            const shared = await kernel.api.meshing.sharedDomainTopology({
-              sessionScopeKey: scopeKey,
-            });
-            if (shared.status === "ready") {
-              topology = shared.data;
-            }
-          }
-          if (topology) {
-            femTopologyCacheRef.current = {
-              fingerprint: expectedFingerprint,
-              topology,
-            };
-          }
-        } catch {
-          // Keep null topology fallback cleanly without crashing sync.
+      if (secondarySlice) {
+        const pFp = canonicalizeTopologyFingerprint(primarySlice.topologyHash);
+        const sFp = canonicalizeTopologyFingerprint(secondarySlice.topologyHash);
+        if (
+          primarySlice.field.pointCount !== secondarySlice.field.pointCount ||
+          (pFp !== null && sFp !== null && pFp !== sFp)
+        ) {
+          setFemTopologyAlert({
+            queryKey: leaseId,
+            expectedFingerprint: primarySlice.topologyHash ?? cube.topologyFingerprint ?? "unknown",
+            activeFingerprint: secondarySlice.topologyHash ?? "mismatch",
+            message:
+              "stale_eigen_mode_mesh: complex real/imag mode slices disagree on mesh size or topology fingerprint; preserving active 3D viewport buffer.",
+          });
+          return;
         }
+      }
+
+      const expectedFingerprint =
+        primarySlice.topologyHash ?? cube.topologyFingerprint ?? null;
+      const expectedCanon = canonicalizeTopologyFingerprint(expectedFingerprint);
+      const isFem = manifest?.nominal_mesh?.discretization === "fem";
+
+      let topology: DecodedTopology | null = null;
+      if (isFem) {
+        const cached = femTopologyCacheRef.current;
+        if (
+          cached &&
+          (expectedCanon === null ||
+            canonicalizeTopologyFingerprint(cached.fingerprint) === expectedCanon)
+        ) {
+          topology = cached.topology;
+        }
+        if (!topology && kernel?.api) {
+          try {
+            const scopeKey = kernel.api.getSessionScopeKey?.() ?? undefined;
+            if (typeof kernel.api.data?.domain?.topology === "function") {
+              const res = await kernel.api.data.domain.topology({ sessionScopeKey: scopeKey });
+              if (res.status === "ready") {
+                topology = res.data;
+              }
+            }
+            if (!topology && typeof kernel.api.meshing?.sharedDomainTopology === "function") {
+              const shared = await kernel.api.meshing.sharedDomainTopology({
+                sessionScopeKey: scopeKey,
+              });
+              if (shared.status === "ready") {
+                topology = shared.data;
+              }
+            }
+          } catch {
+            topology = null;
+          }
+        }
+        if (cancelled) return;
+
+        const hasNodeIndices = Boolean(
+          primarySlice.field.nodeIndices && primarySlice.field.nodeIndices.length > 0,
+        );
+        const nodeCountMatches = Boolean(
+          topology &&
+            topology.nodeCount > 0 &&
+            (hasNodeIndices
+              ? topology.nodeCount >= primarySlice.field.pointCount
+              : topology.nodeCount === primarySlice.field.pointCount),
+        );
+        const actualCanon = canonicalizeTopologyFingerprint(topology?.topologyFingerprint);
+        const fingerprintMatches =
+          expectedCanon === null || actualCanon === null || actualCanon === expectedCanon;
+
+        if (!topology || !nodeCountMatches || !fingerprintMatches) {
+          const reason = !topology
+            ? "matching FEM domain topology is unavailable"
+            : !nodeCountMatches
+              ? `FEM topology nodeCount (${topology.nodeCount}) does not match mode slice pointCount (${primarySlice.field.pointCount})`
+              : `FEM topology fingerprint (${topology.topologyFingerprint ?? "unknown"}) does not match mode slice (${expectedFingerprint ?? "unknown"})`;
+          setFemTopologyAlert({
+            queryKey: leaseId,
+            expectedFingerprint: expectedFingerprint ?? "unknown",
+            activeFingerprint: topology?.topologyFingerprint ?? "unavailable",
+            message: `stale_eigen_mode_mesh: ${reason}. Blocked 1D fallback and preserved active 3D viewport buffer.`,
+          });
+          return;
+        }
+
+        femTopologyCacheRef.current = {
+          fingerprint: topology.topologyFingerprint ?? expectedFingerprint,
+          topology,
+        };
       }
       if (cancelled) return;
 
+      setFemTopologyAlert((prev) => (prev ? null : prev));
+
       // Store heavy DecodedFieldVector outside React state inside DerivedDatasetRegistry
-      derivedRegistry.putPayload(leaseId, {
-        field: slice.field,
-        topology,
-      });
+      if (secondarySlice) {
+        derivedRegistry.putPayload(leaseId, {
+          realField: primarySlice.field,
+          imagField: secondarySlice.field,
+          topology,
+        });
+      } else {
+        derivedRegistry.putPayload(leaseId, {
+          field: primarySlice.field,
+          ...(requestedFieldKind === "eigenmode_dm" ? { fieldView: modeFieldView } : {}),
+          topology,
+        });
+      }
 
       const sourceId =
         analysisContext.get().activeSource?.id ?? `parametric-cube:${cube.datasetId}`;
       const fieldRef = buildParametricModeFieldRef({
         cube,
         manifest,
-        selection: selectedPoint,
+        selection: effectiveSelectedPoint,
         fieldKind: requestedFieldKind,
         view: modeFieldView,
         phaseRad: 0,
         sourceId,
         payloadLeaseId: leaseId,
-        topologyHash: slice.topologyHash,
+        topologyHash: primarySlice.topologyHash,
       });
 
       lastPublishedLeaseRef.current = leaseId;
@@ -418,12 +755,12 @@ function ParametricModeWorkbenchBody({
         datasetId: cube.datasetId,
         datasetRevision: String(cube.revision),
         parametricCubeDatasetId: cube.datasetId,
-        branchId: String(selectedPoint.branchId),
+        branchId: String(effectiveSelectedPoint.branchId),
         modeId: fieldRef.modeId,
-        sampleIndex: selectedPoint.kIndex,
-        pointIndex: selectedPoint.caseIndex,
+        sampleIndex: effectiveSelectedPoint.kIndex,
+        pointIndex: effectiveSelectedPoint.caseIndex,
         ...(requestedFieldKind === "eigenmode_dm"
-          ? { frequencyHz: selectedPoint.freqHz }
+          ? { frequencyHz: effectiveSelectedPoint.freqHz }
           : {}),
         ...(fieldRef.fieldValueT !== undefined ? { fieldValueT: fieldRef.fieldValueT } : {}),
         ...(fieldRef.kVectorRadPerM
@@ -446,49 +783,64 @@ function ParametricModeWorkbenchBody({
     analysisContext,
     cube,
     derivedRegistry,
+    effectiveSelectedPoint,
     kernel?.api,
     manifest,
-    matchedModeFieldResult?.slice,
+    matchedModeFieldMeta?.status,
+    matchedSliceVersion,
     modeFieldView,
     requestedFieldKind,
-    selectedPoint,
+    requiresComplexPair,
     syncOutcome.blockStaleMeshRender,
     syncOutcome.preserveExistingViewportField,
     syncOutcome.status,
   ]);
 
+  const resetLeaseIfExternallyOverwritten = useCallback(() => {
+    if (
+      lastPublishedLeaseRef.current !== null &&
+      analysisContext.get().activeResultFieldRef?.payloadLeaseId !==
+        lastPublishedLeaseRef.current
+    ) {
+      lastPublishedLeaseRef.current = null;
+    }
+  }, [analysisContext]);
+
   const handleSelectPoint = useCallback(
     (selection: ParametricPointSelection) => {
-      if (
-        lastPublishedLeaseRef.current !== null &&
-        analysisContext.get().activeResultFieldRef?.payloadLeaseId !==
-          lastPublishedLeaseRef.current
-      ) {
-        lastPublishedLeaseRef.current = null;
-      }
+      resetLeaseIfExternallyOverwritten();
       setSelectedPoint(selection);
       setRequestedFieldKind("eigenmode_dm");
       setFixedCaseIndex(selection.caseIndex);
       setFixedKIndex(selection.kIndex);
       setStepNotice(null);
       setMaterializeCueStatus(null);
+      setFemTopologyAlert((prev) => (prev ? null : prev));
     },
-    [analysisContext],
+    [resetLeaseIfExternallyOverwritten],
   );
 
   const handleStepBranch = useCallback(
     (direction: -1 | 1) => {
-      if (!selectedPoint) return;
-      const step = stepAlongTrackedBranch(cube, selectedPoint, direction, effectiveXAxis, {
-        useTrackedBranches,
-      });
+      if (!effectiveSelectedPoint) return;
+      const step = stepAlongTrackedBranch(
+        cube,
+        effectiveSelectedPoint,
+        direction,
+        effectiveXAxis,
+        {
+          useTrackedBranches: effectiveUseTrackedBranches,
+        },
+      );
       if (step.moved) {
+        resetLeaseIfExternallyOverwritten();
         setSelectedPoint(step.selection);
         setRequestedFieldKind("eigenmode_dm");
         setFixedCaseIndex(step.selection.caseIndex);
         setFixedKIndex(step.selection.kIndex);
         setStepNotice(null);
         setMaterializeCueStatus(null);
+        setFemTopologyAlert((prev) => (prev ? null : prev));
         return;
       }
       if (step.blockedBy === "switching_boundary") {
@@ -502,32 +854,37 @@ function ParametricModeWorkbenchBody({
         setStepNotice("No continuous branch sample at adjacent step");
       }
     },
-    [cube, effectiveXAxis, selectedPoint, useTrackedBranches],
+    [
+      cube,
+      effectiveSelectedPoint,
+      effectiveUseTrackedBranches,
+      effectiveXAxis,
+      resetLeaseIfExternallyOverwritten,
+    ],
   );
 
   const handleShowEquilibriumFallback = useCallback(() => {
-    if (!selectedPoint) return;
+    if (!effectiveSelectedPoint) return;
+    resetLeaseIfExternallyOverwritten();
     setRequestedFieldKind("equilibrium_m");
     setMaterializeCueStatus(null);
-  }, [selectedPoint]);
+    setFemTopologyAlert(null);
+  }, [effectiveSelectedPoint, resetLeaseIfExternallyOverwritten]);
 
+  const canMaterializeSingleMode = Boolean(onMaterializeSingleMode);
   const handleMaterializeSingleMode = useCallback(() => {
-    if (!selectedPoint) return;
-    if (onMaterializeSingleMode) {
-      onMaterializeSingleMode(selectedPoint);
-    }
+    if (!effectiveSelectedPoint || !onMaterializeSingleMode) return;
+    onMaterializeSingleMode(effectiveSelectedPoint);
     setMaterializeCueStatus(
-      `Queued single-mode materialization request for case=${selectedPoint.caseIndex}, k=${selectedPoint.kIndex}, mode=${selectedPoint.modeIndex}.`,
+      `Queued single-mode materialization request for case=${effectiveSelectedPoint.caseIndex}, k=${effectiveSelectedPoint.kIndex}, mode=${effectiveSelectedPoint.modeIndex}.`,
     );
-  }, [onMaterializeSingleMode, selectedPoint]);
+  }, [effectiveSelectedPoint, onMaterializeSingleMode]);
 
+  const canReselectMesh = Boolean(onReselectMesh);
   const handleReselectMesh = useCallback(() => {
-    if (onReselectMesh) {
-      onReselectMesh();
-      return;
-    }
-    matchedModeFieldResult?.refetch();
-  }, [matchedModeFieldResult, onReselectMesh]);
+    if (!onReselectMesh) return;
+    onReselectMesh();
+  }, [onReselectMesh]);
 
   const retentionSummary = formatRetentionPolicySummary(cube.fieldRetention);
   const fpPrefix = cube.topologyFingerprint
@@ -545,10 +902,12 @@ function ParametricModeWorkbenchBody({
           cache={modeFieldCache}
           datasetId={cube.datasetId}
           enabled={shouldFetchModeField}
-          query={modeFieldQuery}
+          primaryQuery={primaryModeFieldQuery}
           queryKey={activeQueryKey}
           revision={cube.revision}
-          onSnapshot={handleModeFieldSnapshot}
+          secondaryQuery={secondaryModeFieldQuery}
+          sliceStoreRef={modeFieldSliceStoreRef}
+          onMetadataChange={handleModeFieldMetadataChange}
         />
       )}
 
@@ -580,20 +939,20 @@ function ParametricModeWorkbenchBody({
         fixedCaseIndex={safeCaseIndex}
         fixedKIndex={safeKIndex}
         modeFieldView={modeFieldView}
-        selectedPoint={selectedPoint}
+        selectedPoint={effectiveSelectedPoint}
         stepNotice={stepNotice}
-        useTrackedBranches={useTrackedBranches}
+        useTrackedBranches={effectiveUseTrackedBranches}
         xAxis={effectiveXAxis}
         onColorEncodingChange={setColorEncoding}
         onFixedCaseIndexChange={setFixedCaseIndex}
         onFixedKIndexChange={setFixedKIndex}
         onModeFieldViewChange={setModeFieldView}
         onStepBranch={handleStepBranch}
-        onUseTrackedBranchesChange={setUseTrackedBranches}
+        onUseTrackedBranchesChange={handleUseTrackedBranchesChange}
         onXAxisChange={setXAxis}
       />
 
-      {/* Non-destructive 409 stale_eigen_mode_mesh alert (blocks stale render, preserves charts) */}
+      {/* Non-destructive 409 stale_eigen_mode_mesh / FEM topology mismatch alert (blocks stale render, preserves charts) */}
       {syncOutcome.status === "stale_mesh" && (
         <div
           className="fm-parametric-banner fm-parametric-banner--danger"
@@ -616,7 +975,13 @@ function ParametricModeWorkbenchBody({
           <div className="fm-parametric-banner__actions">
             <Button
               data-slot="parametric-reselect-mesh-btn"
+              disabled={!canReselectMesh}
               size="sm"
+              title={
+                canReselectMesh
+                  ? "Re-select the matching nominal mesh for this parametric cube"
+                  : "Mesh re-selection is not wired in this session; re-select the matching nominal mesh in the workspace mesh panel."
+              }
               variant="secondary"
               onClick={handleReselectMesh}
             >
@@ -639,6 +1004,11 @@ function ParametricModeWorkbenchBody({
             <div className="fm-parametric-banner__copy">
               <strong>3D eigenmode omitted by retention ({syncOutcome.retentionPolicySummary})</strong>
               <span>{syncOutcome.noticeMessage}</span>
+              {!canMaterializeSingleMode && (
+                <span className="fm-parametric-banner__mono">
+                  On-demand single-mode recomputation is not wired in this session; use Show equilibrium m₀(B) or broader field retention.
+                </span>
+              )}
               {materializeCueStatus && (
                 <span className="fm-parametric-banner__mono">{materializeCueStatus}</span>
               )}
@@ -658,7 +1028,13 @@ function ParametricModeWorkbenchBody({
             {syncOutcome.showMaterializeSingleModeCue && (
               <Button
                 data-slot="parametric-materialize-mode-btn"
+                disabled={!canMaterializeSingleMode}
                 size="sm"
+                title={
+                  canMaterializeSingleMode
+                    ? "Request on-demand single-mode recomputation for this point"
+                    : "On-demand single-mode recomputation is not yet wired in this session; use Show equilibrium m₀(B) or broader field retention."
+                }
                 variant="ghost"
                 onClick={handleMaterializeSingleMode}
               >
@@ -699,7 +1075,7 @@ function ParametricModeWorkbenchBody({
       <ParametricBranchChartCard
         colorEncoding={colorEncoding}
         extracted={extracted1D}
-        selectedPoint={selectedPoint}
+        selectedPoint={effectiveSelectedPoint}
         onSelectPoint={handleSelectPoint}
         onStepBranch={handleStepBranch}
       />
@@ -710,8 +1086,8 @@ function ParametricModeWorkbenchBody({
           branchOrModeIndex={safeHeatmapBranchId}
           mapData={extracted2D}
           metric={heatmapMetric}
-          selectedPoint={selectedPoint}
-          useTrackedBranches={useTrackedBranches}
+          selectedPoint={effectiveSelectedPoint}
+          useTrackedBranches={effectiveUseTrackedBranches}
           onBranchOrModeChange={setHeatmapBranchId}
           onMetricChange={setHeatmapMetric}
           onSelectCell={handleSelectPoint}

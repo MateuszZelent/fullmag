@@ -161,7 +161,7 @@ export function CoupledHysteresisStripCard({
         xAxis: {
           type: "value",
           inverse: strip.isStrictDescending,
-          ...(xExtent ? { min: xExtent.min, max: xExtent.max } : {}),
+          ...(xExtent && xExtent.max > xExtent.min ? { min: xExtent.min, max: xExtent.max } : {}),
           name: `${strip.xAxisName} (${strip.xAxisDisplayUnit})`,
           nameLocation: "middle",
           nameGap: 24,

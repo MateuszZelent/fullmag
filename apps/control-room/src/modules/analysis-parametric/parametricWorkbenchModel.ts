@@ -10,11 +10,13 @@ import type {
 } from "@/kernel/api/apiTypes";
 import type { ParametricModeFieldConflict } from "@/kernel/resources/studyRuntimeResources";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
-import type {
-  DecodedParametricAxis,
-  DecodedParametricCube,
-  Fmpc01RetentionPolicyMeta,
-  Fmpc01SwitchingBoundaryMeta,
+import {
+  getEdgeOverlapAxis0,
+  getEdgeOverlapK,
+  type DecodedParametricAxis,
+  type DecodedParametricCube,
+  type Fmpc01RetentionPolicyMeta,
+  type Fmpc01SwitchingBoundaryMeta,
 } from "@/shared/codecs/parametricCubeCodec";
 
 export const MU_0_T_M_PER_A = 4 * Math.PI * 1e-7;
@@ -241,6 +243,37 @@ export interface AxisGridLayout {
   readonly strides: readonly number[];
 }
 
+export function canonicalizeTopologyFingerprint(
+  fingerprint: string | null | undefined,
+): string | null {
+  if (!fingerprint) return null;
+  const trimmed = fingerprint.trim().toLowerCase();
+  if (!trimmed) return null;
+  return trimmed.startsWith("sha256:") ? trimmed.slice("sha256:".length) : trimmed;
+}
+
+export function resolveAxisLabelPrecision(
+  coords: readonly number[],
+  minDigits = 1,
+  maxDigits = 4,
+): number {
+  let minDelta = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < coords.length; i += 1) {
+    const prev = coords[i - 1]!;
+    const curr = coords[i]!;
+    if (!Number.isFinite(prev) || !Number.isFinite(curr)) continue;
+    const delta = Math.abs(curr - prev);
+    if (delta > 1e-12 && delta < minDelta) {
+      minDelta = delta;
+    }
+  }
+  if (!Number.isFinite(minDelta) || minDelta >= 1) {
+    return minDigits;
+  }
+  const needed = Math.ceil(-Math.log10(minDelta));
+  return Math.max(minDigits, Math.min(maxDigits, needed));
+}
+
 export function formatParametricNumber(
   value: number,
   digits = 2,
@@ -457,7 +490,12 @@ export function isModeFieldRetained(
   }
   if (policy === "stride") {
     const stride = Math.max(1, cube.fieldRetention.stride ?? 1);
-    return caseIndex % stride === 0;
+    const { axis0Len } = cube.header;
+    const innerLen =
+      axis0Len > 0 && caseCount % axis0Len === 0 ? Math.max(1, caseCount / axis0Len) : 1;
+    const outerLen = Math.floor(caseCount / innerLen);
+    const outerIdx = Math.floor(caseIndex / innerLen);
+    return outerIdx % stride === 0 || (outerLen > 0 && outerIdx + 1 === outerLen);
   }
   return false;
 }
@@ -484,26 +522,27 @@ function readOverlapConfidence(
   modeIndex: number,
   xAxis: ParametricXAxisChoice,
 ): number | null {
-  const { caseCount, kCount, modeCount, axis0Len } = cube.header;
+  const { caseCount, kCount, axis0Len } = cube.header;
   if (xAxis.kind === "k_axis") {
     if (!cube.overlapPrevK || kCount <= 1) return null;
     if (kIndex === 0) return 1.0;
-    const edgeIdx = (caseIndex * (kCount - 1) + (kIndex - 1)) * modeCount + modeIndex;
-    const v = cube.overlapPrevK[edgeIdx];
-    return v !== undefined && Number.isFinite(v) ? v : null;
+    const v = getEdgeOverlapK(cube, caseIndex, kIndex - 1, modeIndex);
+    return Number.isFinite(v) ? v : null;
   }
-  if (xAxis.axisIndex !== 0 || !cube.overlapPrevAxis0 || axis0Len <= 1) {
+  if (
+    xAxis.axisIndex !== 0 ||
+    !cube.overlapPrevAxis0 ||
+    axis0Len <= 1 ||
+    caseCount % axis0Len !== 0
+  ) {
     return null;
   }
-  const innerLen = Math.max(1, Math.floor(caseCount / axis0Len));
+  const innerLen = caseCount / axis0Len;
   const outerPos = Math.floor(caseIndex / innerLen);
   const innerPos = caseIndex % innerLen;
   if (outerPos === 0) return 1.0;
-  const edgeIndex =
-    (((innerPos * (axis0Len - 1) + (outerPos - 1)) * kCount + kIndex) * modeCount) +
-    modeIndex;
-  const v = cube.overlapPrevAxis0[edgeIndex];
-  return v !== undefined && Number.isFinite(v) ? v : null;
+  const v = getEdgeOverlapAxis0(cube, outerPos - 1, innerPos, kIndex, modeIndex);
+  return Number.isFinite(v) ? v : null;
 }
 
 function analyzeSequenceOrder(coords: readonly number[]): {
@@ -653,7 +692,6 @@ export function extract1DTrackedBranchSeries(
       sampleKIndices.push(ik);
       xCoordsSi.push(kSi);
       xCoordsDisplay.push(kDisp);
-      xLabels.push(formatParametricNumber(kDisp, 2));
     }
   } else {
     const sliceCases = resolveCaseIndicesAlongSweepAxis(cube, axisIndex, clampedCase);
@@ -665,8 +703,11 @@ export function extract1DTrackedBranchSeries(
       sampleKIndices.push(clampedK);
       xCoordsSi.push(valSi);
       xCoordsDisplay.push(valDisp);
-      xLabels.push(formatParametricNumber(valDisp, 1));
     }
+  }
+  const xLabelDigits = resolveAxisLabelPrecision(xCoordsDisplay, isKAxis ? 2 : 1);
+  for (let i = 0; i < xCoordsDisplay.length; i += 1) {
+    xLabels.push(formatParametricNumber(xCoordsDisplay[i]!, xLabelDigits));
   }
 
   const orderInfo = analyzeSequenceOrder(xCoordsDisplay);
@@ -698,15 +739,18 @@ export function extract1DTrackedBranchSeries(
       };
     });
 
-  const canTrack = useTrackedBranches && cube.branchId !== null && cube.header.hasTracking;
+  const requestedTracked = useTrackedBranches && cube.branchId !== null && cube.header.hasTracking;
   const sampleCount = sampleCaseIndices.length;
 
   // Discover all distinct branch keys present along this 1D slice in deterministic order.
+  // In tracked mode, exclude untracked (`branch_id < 0`) slots rather than aliasing them
+  // onto tracked ID `im` (consistent with `extract2DParametricMap` & `listSelectableBranchOrModeIds`).
   const branchKeyOrder: number[] = [];
   const branchKeySet = new Set<number>();
+  let effectiveTracked = requestedTracked;
 
   if (modeCount > 0 && cube.freqHz) {
-    if (canTrack) {
+    if (requestedTracked) {
       for (let pos = 0; pos < sampleCount; pos += 1) {
         const ci = sampleCaseIndices[pos]!;
         const ki = sampleKIndices[pos]!;
@@ -715,14 +759,20 @@ export function extract1DTrackedBranchSeries(
           const f = cube.freqHz[cell]!;
           if (!Number.isFinite(f)) continue;
           const bId = cube.branchId![cell]!;
-          const key = bId >= 0 ? bId : im;
-          if (!branchKeySet.has(key)) {
-            branchKeySet.add(key);
-            branchKeyOrder.push(key);
+          if (bId < 0) continue;
+          if (!branchKeySet.has(bId)) {
+            branchKeySet.add(bId);
+            branchKeyOrder.push(bId);
           }
         }
       }
       branchKeyOrder.sort((a, b) => a - b);
+      if (branchKeyOrder.length === 0) {
+        effectiveTracked = false;
+        for (let im = 0; im < modeCount; im += 1) {
+          branchKeyOrder.push(im);
+        }
+      }
     } else {
       for (let im = 0; im < modeCount; im += 1) {
         branchKeyOrder.push(im);
@@ -756,14 +806,13 @@ export function extract1DTrackedBranchSeries(
 
       let matchedMode = -1;
       if (cube.freqHz) {
-        if (canTrack) {
+        if (effectiveTracked) {
           for (let im = 0; im < modeCount; im += 1) {
             const cell = cubeCellIndex(ci, ki, im, kCount, modeCount);
             const f = cube.freqHz[cell]!;
             if (!Number.isFinite(f)) continue;
             const bId = cube.branchId![cell]!;
-            const resolvedKey = bId >= 0 ? bId : im;
-            if (resolvedKey === key) {
+            if (bId >= 0 && bId === key) {
               matchedMode = im;
               break;
             }
@@ -850,10 +899,10 @@ export function extract1DTrackedBranchSeries(
     }
 
     series.push({
-      seriesId: canTrack ? `branch-${key}` : `mode-${key}`,
-      label: canTrack ? `Branch ${key}` : `Mode ${key}`,
+      seriesId: effectiveTracked ? `branch-${key}` : `mode-${key}`,
+      label: effectiveTracked ? `Branch ${key}` : `Mode ${key}`,
       branchId: key,
-      isTracked: canTrack,
+      isTracked: effectiveTracked,
       segments,
       points,
       finitePointCount,
@@ -894,7 +943,8 @@ export function extract2DParametricMap(
   const xCoordsDisplay = caseIndices.map((ci) =>
     convertSiToDisplayUnit(axis0 ? getAxisScalarValueSi(axis0, ci) : ci, xAxisSiUnit, xAxisDisplayUnit),
   );
-  const xLabels = xCoordsDisplay.map((v) => formatParametricNumber(v, 1));
+  const xLabelDigits = resolveAxisLabelPrecision(xCoordsDisplay, 1);
+  const xLabels = xCoordsDisplay.map((v) => formatParametricNumber(v, xLabelDigits));
 
   const yAxisName = "k";
   const yAxisDisplayUnit = "rad/μm";
@@ -902,7 +952,8 @@ export function extract2DParametricMap(
   const yCoordsDisplay = kIndices.map((ik) =>
     convertSiToDisplayUnit(readKCoordSi(cube, ik), "rad/m", yAxisDisplayUnit),
   );
-  const yLabels = yCoordsDisplay.map((v) => formatParametricNumber(v, 2));
+  const yLabelDigits = resolveAxisLabelPrecision(yCoordsDisplay, 2);
+  const yLabels = yCoordsDisplay.map((v) => formatParametricNumber(v, yLabelDigits));
 
   const canTrack = useTrackedBranches && cube.branchId !== null && cube.header.hasTracking;
   const cells: Parametric2DMapCell[] = [];
@@ -1044,7 +1095,8 @@ export function extractCoupledHysteresisStrip(
   const xCoordsDisplay = caseIndices.map((ci) =>
     convertSiToDisplayUnit(axis ? getAxisScalarValueSi(axis, ci) : ci, xAxisSiUnit, xAxisDisplayUnit),
   );
-  const xLabels = xCoordsDisplay.map((v) => formatParametricNumber(v, 1));
+  const xLabelDigits = resolveAxisLabelPrecision(xCoordsDisplay, 1);
+  const xLabels = xCoordsDisplay.map((v) => formatParametricNumber(v, xLabelDigits));
   const orderInfo = analyzeSequenceOrder(xCoordsDisplay);
 
   const values: (number | null)[] = [];
@@ -1488,7 +1540,13 @@ export function buildParametricModeFieldRef(input: {
   const axisSummary = axis0
     ? `${axis0.name}=${formatParametricNumber(axis0Disp, 1, axis0Unit)}`
     : `case ${selection.caseIndex}`;
-  const fieldValueT = axisValueToTesla(axis0, axis0Si);
+  const magneticFieldAxis = cube.axes.find((ax) => ax.siUnit === "A/m");
+  const fieldValueT = magneticFieldAxis
+    ? axisValueToTesla(
+        magneticFieldAxis,
+        getAxisScalarValueSi(magneticFieldAxis, selection.caseIndex),
+      )
+    : undefined;
 
   const kVectorRadPerM =
     cube.kVec && selection.kIndex * 3 + 2 < cube.kVec.length

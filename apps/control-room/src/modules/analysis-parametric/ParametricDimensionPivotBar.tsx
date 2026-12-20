@@ -193,6 +193,12 @@ export function ParametricDimensionPivotBar({
         {cube.axes.map((axis) => {
           const isAxisActive = xAxis.kind === "sweep_axis" && xAxis.axisIndex === axis.index;
           if (isAxisActive) return null;
+          if (!layout.isCartesianProduct) {
+            // In zipped multi-axis sweeps, all sweep axes co-vary with caseIndex.
+            // Suppress dead secondary sweep-axis sliders when plotting against a sweep axis,
+            // and show a single case slider (axis 0) when plotting against k.
+            if (xAxis.kind === "sweep_axis" || axis.index !== 0) return null;
+          }
           const axisLen = layout.isCartesianProduct
             ? (layout.lengths[axis.index] ?? cube.header.caseCount)
             : cube.header.caseCount;
