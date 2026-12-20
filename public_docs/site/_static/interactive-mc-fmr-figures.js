@@ -1,6 +1,6 @@
 /**
  * Self-contained interactive Magnonic Crystal FMR benchmark figures for FullMag public docs.
- * Zero external CDN dependencies; automatically tracks Sphinx Catppuccin Latte/Mocha theme.
+ * Zero external CDN dependencies; tracks the shared FullMag documentation theme.
  *
  * Mounts onto elements with `[data-fm-mc-fmr]`:
  *   - `benchmark-suite`: Multi-tab interactive explorer comparing FDM Time-Domain FFT,
@@ -13,64 +13,8 @@
   const UNICODE_MINUS = "\u2212";
   const dataCache = new Map();
 
-  function isDarkTheme() {
-    const attr = document.documentElement.dataset.theme;
-    if (attr === "dark") return true;
-    if (attr === "light") return false;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  }
-
   function themePalette() {
-    const dark = isDarkTheme();
-    return dark
-      ? {
-          dark: true,
-          bg: "#11111b",
-          panelBg: "#181825",
-          cardBg: "rgba(24, 24, 37, 0.92)",
-          border: "#45475a",
-          grid: "rgba(205, 214, 244, 0.14)",
-          text: "#cdd6f4",
-          textSec: "#bac2de",
-          muted: "#a6adc8",
-          fdm: "#89b4fa",
-          femTd: "#94e2d5",
-          femEig: "#cba6f7",
-          femEigDark: "rgba(203, 166, 247, 0.36)",
-          kittel: "#fab387",
-          accent: "#89b4fa",
-          pos: "#a6e3a1",
-          neg: "#f38ba8",
-          holeFill: "#1e1e2e",
-          holeStroke: "rgba(205, 214, 244, 0.55)",
-          halo: "rgba(17, 17, 27, 0.88)",
-          font: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-          mono: "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
-        }
-      : {
-          dark: false,
-          bg: "#f4f6fb",
-          panelBg: "#ffffff",
-          cardBg: "rgba(255, 255, 255, 0.94)",
-          border: "#bcc0cc",
-          grid: "rgba(76, 79, 105, 0.14)",
-          text: "#1e2030",
-          textSec: "#4c4f69",
-          muted: "#5c5f77",
-          fdm: "#1e66f5",
-          femTd: "#179299",
-          femEig: "#8839ef",
-          femEigDark: "rgba(136, 57, 239, 0.32)",
-          kittel: "#fe640b",
-          accent: "#1e66f5",
-          pos: "#40a02b",
-          neg: "#d20f39",
-          holeFill: "#e6e9ef",
-          holeStroke: "rgba(76, 79, 105, 0.55)",
-          halo: "rgba(255, 255, 255, 0.92)",
-          font: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-          mono: "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
-        };
+    return window.fullmagFigurePalette();
   }
 
   function fmtNum(v, decimals = 2, unit = "") {
@@ -394,7 +338,31 @@
     }
 
     function drawSpectra(ctx, W, H, pal) {
-      const pad = { l: 64, r: 24, t: 38, b: 48 };
+      const legendItems = [
+        { label: "FDM Time-Domain FFT", color: pal.fdm, show: state.showFdm, type: "line" },
+        { label: "FEM Time-Domain FFT", color: pal.femTd, show: state.showFemTd, type: "line" },
+        { label: W < 450 ? "FEM k=0 eigenmodes" : "FEM k=0 Eigenmodes (active)", color: pal.femEig, show: state.showFemEig, type: "stem" },
+        { label: W < 450 ? "Dark / odd modes" : "Dark / odd eigenmodes", color: pal.femEigDark, show: state.showFemEig && state.showDarkEig, type: "dashed" },
+      ].filter((it) => it.show);
+
+      const left = 64;
+      const right = 24;
+      const legendLayout = [];
+      const legendLeft = W < 450 ? 14 : left;
+      const legendRight = W < 450 ? 14 : right;
+      let legendX = legendLeft;
+      let legendY = 20;
+      ctx.font = `600 11px ${pal.font}`;
+      for (const item of legendItems) {
+        const itemWidth = 21 + ctx.measureText(item.label).width + 16;
+        if (legendX !== legendLeft && legendX + itemWidth > W - legendRight) {
+          legendX = legendLeft;
+          legendY += 17;
+        }
+        legendLayout.push({item, x: legendX, y: legendY});
+        legendX += itemWidth;
+      }
+      const pad = { l: left, r: right, t: Math.max(38, legendY + 18), b: 48 };
       const pw = Math.max(120, W - pad.l - pad.r);
       const ph = Math.max(120, H - pad.t - pad.b);
 
@@ -411,7 +379,7 @@
       ctx.fillRect(pad.l, pad.t, pw, ph);
 
       // Grid lines
-      const xTicks = niceTicks(xMin, xMax, 8);
+      const xTicks = niceTicks(xMin, xMax, W < 450 ? 5 : 8);
       const yTicks = state.scale === "db" ? [-40, -30, -20, -10, 0] : [0, 0.25, 0.5, 0.75, 1.0];
 
       ctx.strokeStyle = pal.grid;
@@ -638,37 +606,27 @@
       );
       ctx.restore();
 
-      // Top inline legend
-      const legendItems = [
-        { label: "FDM Time-Domain FFT", color: pal.fdm, show: state.showFdm, type: "line" },
-        { label: "FEM Time-Domain FFT", color: pal.femTd, show: state.showFemTd, type: "line" },
-        { label: "FEM k=0 Eigenmodes (active)", color: pal.femEig, show: state.showFemEig, type: "stem" },
-        { label: "Dark / odd eigenmodes", color: pal.femEigDark, show: state.showFemEig && state.showDarkEig, type: "dashed" },
-      ].filter((it) => it.show);
-
-      let lx = pad.l + 4;
-      const ly = 20;
+      // Legend uses the same measured positions that determine the plot margin.
       ctx.font = `600 11px ${pal.font}`;
       ctx.textAlign = "left";
-      for (const it of legendItems) {
+      for (const {item, x, y} of legendLayout) {
         ctx.save();
-        ctx.strokeStyle = it.color;
-        ctx.fillStyle = it.color;
+        ctx.strokeStyle = item.color;
+        ctx.fillStyle = item.color;
         ctx.lineWidth = 2.4;
-        if (it.type === "dashed") ctx.setLineDash([3, 3]);
+        if (item.type === "dashed") ctx.setLineDash([3, 3]);
         ctx.beginPath();
-        ctx.moveTo(lx, ly - 3);
-        ctx.lineTo(lx + 16, ly - 3);
+        ctx.moveTo(x, y - 3);
+        ctx.lineTo(x + 16, y - 3);
         ctx.stroke();
-        if (it.type === "stem") {
+        if (item.type === "stem") {
           ctx.beginPath();
-          ctx.arc(lx + 8, ly - 3, 3.2, 0, Math.PI * 2);
+          ctx.arc(x + 8, y - 3, 3.2, 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.restore();
         ctx.fillStyle = pal.text;
-        ctx.fillText(it.label, lx + 21, ly);
-        lx += 21 + ctx.measureText(it.label).width + 18;
+        ctx.fillText(item.label, x + 21, y);
       }
 
       if (hoverInfo) {
@@ -759,7 +717,7 @@
       matchedModes.forEach((m, idx) => {
         const yc = padL.t + (idx + 0.5) * rowH;
         if (idx === hoveredRow) {
-          ctx.fillStyle = pal.dark ? "rgba(137, 180, 250, 0.08)" : "rgba(30, 102, 245, 0.06)";
+          ctx.fillStyle = pal.blueSoft;
           ctx.fillRect(padL.l, padL.t + idx * rowH, pwL, rowH);
           ctx.fillRect(splitX + padR.l, padR.t + idx * rowH, pwR, rowH);
         }
@@ -940,6 +898,9 @@
       offCanvas.width = nx;
       offCanvas.height = ny;
       const offCtx = offCanvas.getContext("2d");
+      offCtx.fillStyle = pal.holeFill;
+      offCtx.fillRect(0, 0, 1, 1);
+      const holeColor = offCtx.getImageData(0, 0, 1, 1).data;
 
       const readoutParts = [];
       panels.forEach((p, idx) => {
@@ -956,10 +917,7 @@
             const dst = (rowOut * nx + ix) * 4;
             if (xNm * xNm + yNm * yNm < holeR2 * 0.99 || raw === 0) {
               if (xNm * xNm + yNm * yNm < holeR2) {
-                img.data[dst] = pal.dark ? 30 : 230;
-                img.data[dst + 1] = pal.dark ? 30 : 233;
-                img.data[dst + 2] = pal.dark ? 46 : 239;
-                img.data[dst + 3] = 255;
+                img.data.set(holeColor, dst);
                 continue;
               }
             }
@@ -1127,7 +1085,7 @@
         ctx.fillStyle = colors[idx % colors.length];
         ctx.fillRect(pad.l + wRelax, yc - barH * 0.5, Math.max(2, wSolve), barH);
         if (wOverhead > 1) {
-          ctx.fillStyle = pal.dark ? "rgba(166, 173, 200, 0.35)" : "rgba(92, 95, 119, 0.28)";
+          ctx.fillStyle = pal.mutedSoft;
           ctx.fillRect(pad.l + wRelax + wSolve, yc - barH * 0.5, wOverhead, barH);
         }
 
@@ -1168,7 +1126,7 @@
         { label: "FDM Run", color: pal.fdm },
         { label: "FEM Run", color: pal.femTd },
         { label: "FEM k=0 Eig", color: pal.femEig },
-        { label: "Prep/I/O", color: pal.dark ? "rgba(166, 173, 200, 0.45)" : "rgba(92, 95, 119, 0.35)" },
+        { label: "Prep/I/O", color: pal.mutedSoft },
       ];
       let lx = pad.l;
       ctx.font = `600 11px ${pal.font}`;
@@ -1187,8 +1145,13 @@
 
     function draw() {
       const pal = themePalette();
-      const cssW = Math.max(320, Math.floor(stage.clientWidth || 760));
+      // Multi-panel comparisons need a little more width to retain readable
+      // labels, full data annotations, and the same quantitative scales.
+      const minWidths = { spectra: 260, shifts: 660, spatial: 680, perf: 760 };
+      const cssW = Math.max(minWidths[state.tab], Math.floor(stage.clientWidth || 760));
       const cssH = state.tab === "spatial" ? 370 : state.tab === "perf" ? 290 : 390;
+      canvas.style.width = `${cssW}px`;
+      canvas.style.touchAction = state.tab === "spectra" ? "none" : "pan-x pan-y";
       const ctx = setupHiDpiCanvas(canvas, cssW, cssH);
 
       ctx.fillStyle = pal.bg;
@@ -1204,6 +1167,7 @@
     header.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.tab = btn.dataset.tab;
+        stage.scrollLeft = 0;
         state.hoverX = null;
         state.hoverY = null;
         header.querySelectorAll("[data-tab]").forEach((b) => {
@@ -1334,7 +1298,13 @@
     });
     mo.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme", "class"],
+      attributeFilter: ["data-theme", "data-fullmag-embedded"],
+    });
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      for (const fn of redrawers) fn();
+    });
+    document.fonts?.ready.then(() => {
+      for (const fn of redrawers) fn();
     });
   }
 

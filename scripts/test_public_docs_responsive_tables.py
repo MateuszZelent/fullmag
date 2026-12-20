@@ -42,12 +42,26 @@ class ResponsivePublicDocumentationTableTests(unittest.TestCase):
         self.assertIn("fullmag-embed.js", js_files)
         self.assertIn('"responsive_tables"', conf)
 
+        # Sphinx also copies specific product assets from the website and
+        # shared brand directories. Resolve the configured inputs exactly as
+        # the builder does instead of assuming every file lives in _static.
+        static_sources = [
+            (CONF.parent / item).resolve()
+            for item in self._conf_list(conf, "html_static_path")
+        ]
         for asset_name in [*css_files, *js_files]:
-            asset_path = STATIC_DIR / asset_name
-            self.assertTrue(
-                asset_path.is_file(),
-                f"Registered Sphinx static asset does not exist: {asset_path}",
+            candidates = [
+                source / asset_name if source.is_dir() else source
+                for source in static_sources
+                if source.is_dir() or source.name == asset_name
+            ]
+            matches = [candidate for candidate in candidates if candidate.is_file()]
+            self.assertEqual(
+                len(matches),
+                1,
+                f"Registered Sphinx static asset must resolve uniquely: {asset_name}",
             )
+            asset_path = matches[0]
             check_ignore = subprocess.run(
                 ["git", "-C", str(ROOT), "check-ignore", "-q", str(asset_path.relative_to(ROOT))],
                 capture_output=True,

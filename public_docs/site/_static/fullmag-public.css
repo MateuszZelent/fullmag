@@ -25,6 +25,8 @@ html:not([data-fullmag-embedded]) {
   --fm-docs-text-muted: var(--text);
   --fm-docs-text-disabled: color-mix(in srgb, var(--text) 70%, var(--surface));
   --fm-docs-text-on-accent: white;
+  --fm-docs-action: var(--action);
+  --fm-docs-action-hover: var(--action-hover);
   --fm-docs-accent: var(--blue);
   --fm-docs-accent-text: var(--blue);
   --fm-docs-accent-strong: var(--action-hover);
@@ -34,6 +36,7 @@ html:not([data-fullmag-embedded]) {
   --font-heading: Inter, Arial, sans-serif;
   --font-text: Inter, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  --doc-scroll-thumb: #7e8da1;
   --fm-docs-code-comment: #536579;
   --fm-docs-code-keyword: #6437a3;
   --fm-docs-code-string: #26724f;
@@ -51,6 +54,7 @@ html:not([data-fullmag-embedded]) {
   font-synthesis: none;
 }
 html[data-theme="dark"]:not([data-fullmag-embedded]) {
+  --doc-scroll-thumb: #687f9b;
   --fm-docs-code-comment: #a1aebf;
   --fm-docs-code-keyword: #c5b7ed;
   --fm-docs-code-string: #bed6b4;
@@ -59,6 +63,7 @@ html[data-theme="dark"]:not([data-fullmag-embedded]) {
 }
 @media (prefers-color-scheme: dark) {
   html:not([data-theme]):not([data-fullmag-embedded]) {
+    --doc-scroll-thumb: #687f9b;
     --fm-docs-code-comment: #a1aebf;
     --fm-docs-code-keyword: #c5b7ed;
     --fm-docs-code-string: #bed6b4;
@@ -279,17 +284,70 @@ html:not([data-fullmag-embedded]) .fm-doc-article > main :not(pre) > code {
   color: var(--blue);
   padding: 0.1em 0.28em;
 }
-html:not([data-fullmag-embedded]) .fm-doc-article > main table {
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main :is(h1, h2, h3, h4, h5, h6) code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.88em;
+  font-weight: inherit;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-doc-fig__caption {
+  margin-block: 0;
+}
+/* Keep the table in the reading column when its contents can wrap. The
+ * existing horizontal scrollport remains available for genuinely wide matrices. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper {
+  margin-block: 1.25rem 1.75rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper table {
+  width: 100%;
+  min-width: 100%;
+  max-width: none;
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0;
   font-variant-numeric: tabular-nums;
   font-size: 0.89rem;
+  line-height: 1.5;
 }
-html:not([data-fullmag-embedded]) .fm-doc-article > main th {
-  font-weight: 600;
+html:not([data-fullmag-embedded]) .fm-doc-article > main table caption {
+  padding: 0.75rem 0.9rem;
+  text-align: start;
   color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+  caption-side: top;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main thead th {
+  min-inline-size: 4.5rem;
+  font-weight: 620;
+  color: var(--ink);
+  background: var(--mist);
 }
 html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) {
-  padding: 11px 12px;
-  border-color: var(--line);
+  padding: 0.65rem 0.8rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) :is(code, a) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--mist) 40%, var(--surface));
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main tbody tr:last-child > * {
+  border-bottom: 0;
 }
 html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) p {
   margin-block: 0;
@@ -298,6 +356,137 @@ html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) p {
 html:not([data-fullmag-embedded]) .fm-doc-article > main :is(th, td) p + p {
   margin-top: 0.4em;
 }
+
+/* Display formulae as centred, numbered equations, with a local scroll area
+ * for expressions wider than the reading column. Inline mathematics stays inline. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math {
+  box-sizing: border-box;
+  margin-block: 1.15rem 1.35rem;
+  padding: 0.75rem 1rem;
+  background: color-mix(in srgb, var(--mist) 65%, var(--surface));
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--ink);
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> mjx-container[display="true"]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  column-gap: 0.85rem;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> .eqno):has(> mjx-container[display="true"]) {
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math > mjx-container[display="true"] {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  justify-content: safe center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: 0.4em 0;
+  padding-block: 0.25em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math > mjx-container[display="true"] > mjx-math {
+  flex: none;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math > .eqno {
+  grid-column: 2;
+  grid-row: 1;
+  color: var(--text);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math .headerlink {
+  margin-inline-start: 0.25rem;
+  opacity: 0;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math:hover .headerlink,
+html:not([data-fullmag-embedded]) .fm-doc-article > main div.math:focus-within .headerlink {
+  opacity: 1;
+}
+@media (max-width: 40rem) {
+  html:not([data-fullmag-embedded]) .fm-doc-article > main div.math {
+    padding: 0.6rem 0.75rem;
+  }
+  html:not([data-fullmag-embedded])
+    .fm-doc-article > main div.math:has(> .eqno):has(> mjx-container[display="true"]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  html:not([data-fullmag-embedded]) .fm-doc-article > main div.math > .eqno {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: end;
+    margin-top: 0.25rem;
+  }
+}
+/* Long inline formulae occasionally exceed a narrow reading column. Keep
+ * their TeX and accessible MathML intact, constraining only the visual box. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main span.math {
+  display: inline-block;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  vertical-align: baseline;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main span.math > mjx-container {
+  display: inline-block;
+  max-inline-size: 100%;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main span.math > mjx-container[data-fm-scrollable] {
+  display: inline-block;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: middle;
+  padding-block: 0.18em;
+  scrollbar-color: var(--doc-scroll-thumb) var(--mist);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main mjx-assistive-mml {
+  max-inline-size: 1px;
+  max-block-size: 1px;
+  overflow: hidden;
+}
+/* A scroll hint appears only when content actually exceeds the available
+ * width. The keyboard focusable region carries an equivalent accessible name. */
+html:not([data-fullmag-embedded]) .fm-doc-article > main .table-wrapper[data-fm-scrollable]::after,
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-doc-fig__stage[data-fm-scrollable]::after {
+  content: "Scroll horizontally ↔";
+  display: block;
+  position: sticky;
+  inset-inline-start: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.28rem 0.75rem;
+  background: var(--mist);
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+html:not([data-fullmag-embedded])
+  .fm-doc-article > main div.math:has(> mjx-container[data-fm-scrollable])::after {
+  content: "Scroll equation ↔";
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main :is(.table-wrapper, mjx-container, .fm-doc-fig__stage)[data-fm-scrollable]:focus-visible {
+  outline-offset: -3px;
+}
+
 html:not([data-fullmag-embedded])
   .fm-doc-article
   > main
@@ -307,6 +496,18 @@ html:not([data-fullmag-embedded])
 html:not([data-fullmag-embedded]) .fm-doc-article > main .admonition {
   background-color: var(--mist);
   border-color: var(--line);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-physics-figure {
+  background: color-mix(in srgb, var(--mist) 40%, var(--surface));
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-physics-figure figcaption,
+html:not([data-fullmag-embedded]) .fm-doc-article > main figure.fm-ui-figure figcaption {
+  font-size: 0.88rem;
+  line-height: 1.6;
+  color: var(--text);
+}
+html:not([data-fullmag-embedded]) .fm-doc-article > main .fm-ui-gallery {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
 }
 .fm-doc-sidebar-label {
   display: none;

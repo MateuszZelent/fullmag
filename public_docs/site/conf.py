@@ -109,6 +109,8 @@ html_js_files = [
     "product-navigation.js",
     "status-navigation.js",
     "fullmag-embed.js",
+    "fullmag-scientific-content.js",
+    "fullmag-figure-theme.js",
     "interactive-dispersion-figures.js",
     "interactive-mc-fmr-figures.js",
 ]
