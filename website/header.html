@@ -1,5 +1,12 @@
     <svg width="0" height="0" aria-hidden="true" style="position: absolute">
       <defs>
+        <symbol id="icon-sun" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>
+        </symbol>
+        <symbol id="icon-moon" viewBox="0 0 24 24">
+          <path d="M21 13.4A9 9 0 0 1 10.6 3a9 9 0 1 0 10.4 10.4z"/>
+        </symbol>
         <symbol id="icon-menu" viewBox="0 0 24 24">
           <path d="M3 6h18M3 12h18M3 18h18" />
         </symbol>
@@ -87,6 +94,7 @@
             <svg class="icon up" aria-hidden="true">
               <use href="#icon-up"></use></svg
           ></a>
+          <a class="mobile-start" href="@@HOME@@#get-started">Get started</a>
         </nav>
         <a
           class="source-link"
@@ -96,6 +104,11 @@
             <use href="#icon-source"></use></svg
           ><span>GitHub</span></a
         >
+        <button type="button" class="theme-toggle" hidden>
+          <svg class="icon" data-theme-icon="light" aria-hidden="true"><use href="#icon-sun"></use></svg>
+          <svg class="icon" data-theme-icon="dark" aria-hidden="true"><use href="#icon-moon"></use></svg>
+          <span class="sr-only"></span>
+        </button>
         <a class="button small" href="@@HOME@@#get-started"
           >Get started
           <svg class="icon arrow" aria-hidden="true">

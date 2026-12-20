@@ -6,6 +6,8 @@ The product tour uses three Control Room captures from [one periodic film study]
 
 The homepage and Authors page share `header.html`, `footer.html` and `site/navigation.js`. The author order and affiliations follow [the Zenodo record](../.zenodo.json), and roles follow the [acknowledgements](../public_docs/site/acknowledgements/index.md). The citation and download both use [CITATION.bib](../CITATION.bib). Keep the project DOI for all versions separate from the DOI of a specific release.
 
+The website uses a shared light and dark palette in `site/theme.css`. The first visit follows the system setting. The header toggle switches to the opposite scheme and stores an override in local storage when it differs from the system. The canvas redraws its layer labels and shadows when the theme changes.
+
 ## Preview and verification
 
 From the repository root:

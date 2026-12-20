@@ -1,0 +1,12 @@
+<meta name="color-scheme" content="light dark" />
+<script>
+  try {
+    const savedScheme = localStorage.getItem("fullmag-color-scheme");
+    if (savedScheme === "light" || savedScheme === "dark") {
+      document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+    }
+  } catch {
+    // When storage is unavailable, follow the system preference.
+  }
+</script>
+<link rel="stylesheet" href="@@THEME_CSS@@" />
