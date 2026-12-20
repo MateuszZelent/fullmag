@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const HYSTERESIS_SETTLE_STEP_DT_SECONDS: f64 = 1.0e-13;
 const MU0_H_PER_M: f64 = 1.256_637_061_435_917_2e-6;
@@ -1710,6 +1710,201 @@ struct SupervisedCandidateOutcome {
 struct SupervisedAcceptedMeta {
     snapshot: crate::hysteresis_supervisor::PointEnergySnapshot,
     point_id: usize,
+    probed_or_not_locked: bool,
+    settle_trace_start: usize,
+    steps_stats_start: usize,
+    global_step_count_start: u64,
+    snapshot_rel_path: Option<PathBuf>,
+}
+
+fn remove_trailing_zarr_csv_row_for_snapshot(
+    csv_path: &Path,
+    snapshot_id: &str,
+) -> Result<Option<(String, Option<usize>, usize)>, RunError> {
+    if !csv_path.exists() {
+        return Ok(None);
+    }
+    let contents = fs::read_to_string(csv_path).map_err(|error| RunError {
+        message: format!(
+            "Failed to read hysteresis Zarr index '{}' during rollback: {error}",
+            csv_path.display()
+        ),
+    })?;
+    let mut lines = contents.lines();
+    let Some(header) = lines.next() else {
+        return Ok(None);
+    };
+    let mut rows: Vec<&str> = lines.filter(|line| !line.trim().is_empty()).collect();
+    let Some(last_row) = rows.last().copied() else {
+        return Ok(None);
+    };
+    let cols: Vec<&str> = last_row.split(',').collect();
+    if cols.get(1).copied() != Some(snapshot_id) {
+        return Ok(None);
+    }
+    let chunk_key = cols.get(5).copied().unwrap_or("").to_string();
+    let cell_count = cols.get(8).and_then(|val| val.parse::<usize>().ok());
+    rows.pop();
+    let remaining_count = rows.len();
+    let mut updated = String::with_capacity(contents.len());
+    updated.push_str(header);
+    updated.push('\n');
+    for row in rows {
+        updated.push_str(row);
+        updated.push('\n');
+    }
+    fs::write(csv_path, updated).map_err(|error| RunError {
+        message: format!(
+            "Failed to rewrite hysteresis Zarr index '{}' during rollback: {error}",
+            csv_path.display()
+        ),
+    })?;
+    Ok(Some((chunk_key, cell_count, remaining_count)))
+}
+
+fn remove_rolled_back_hysteresis_snapshot(
+    output_dir: &Path,
+    snapshot_rel_path: &Path,
+) -> Result<(), RunError> {
+    let full_path = output_dir.join(snapshot_rel_path);
+    if full_path.is_dir() {
+        match fs::remove_dir_all(&full_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(RunError {
+                    message: format!(
+                        "Failed to remove rolled-back hysteresis snapshot directory '{}': {error}",
+                        full_path.display()
+                    ),
+                });
+            }
+        }
+    } else if full_path.exists() {
+        match fs::remove_file(&full_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(RunError {
+                    message: format!(
+                        "Failed to remove rolled-back hysteresis snapshot file '{}': {error}",
+                        full_path.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(snapshot_id) = snapshot_rel_path.file_name().and_then(|name| name.to_str()) {
+        let store_dir = output_dir.join(HYSTERESIS_ZARR_STORE);
+        let field_dir = store_dir.join(HYSTERESIS_ZARR_M_FIELD);
+        if let Some((chunk_key, cell_count, remaining_count)) =
+            remove_trailing_zarr_csv_row_for_snapshot(&field_dir.join("samples.csv"), snapshot_id)?
+        {
+            if !chunk_key.is_empty() {
+                let chunk_path = field_dir.join(&chunk_key);
+                match fs::remove_file(&chunk_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(RunError {
+                            message: format!(
+                                "Failed to remove rolled-back hysteresis Zarr chunk '{}': {error}",
+                                chunk_path.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(cells) = cell_count {
+                write_hysteresis_zarray_metadata(&field_dir, remaining_count, cells)?;
+            }
+        }
+        let _ =
+            remove_trailing_zarr_csv_row_for_snapshot(&store_dir.join("points.csv"), snapshot_id)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pop_last_accepted_point(
+    history: &mut crate::hysteresis_supervisor::SupervisorRingHistory<SupervisedAcceptedMeta>,
+    hysteresis_points: &mut Vec<HysteresisPoint>,
+    major_point_states: &mut Option<Vec<HysteresisMajorPointState>>,
+    settle_trace: &mut Vec<HysteresisSettleTraceEntry>,
+    steps_stats: &mut Vec<StepStats>,
+    global_step_count: &mut u64,
+    branch_accepted_points: &mut u32,
+    recorder: &mut crate::hysteresis_supervisor::HysteresisSupervisorRecorder,
+    output_dir: &Path,
+) -> Result<Option<SupervisedAcceptedMeta>, RunError> {
+    if *branch_accepted_points == 0 {
+        return Ok(None);
+    }
+    let Some((_, popped)) = history.pop_latest() else {
+        return Ok(None);
+    };
+    debug_assert_eq!(
+        hysteresis_points.last().map(|p| p.point_id),
+        Some(popped.point_id)
+    );
+    hysteresis_points.pop();
+    if let Some(states) = major_point_states.as_mut() {
+        states.pop();
+    }
+    settle_trace.truncate(popped.settle_trace_start);
+    steps_stats.truncate(popped.steps_stats_start);
+    *global_step_count = popped.global_step_count_start;
+    *branch_accepted_points = branch_accepted_points.saturating_sub(1);
+    recorder.summary.accepted_points = recorder.summary.accepted_points.saturating_sub(1);
+    if let Some(rel_path) = popped.snapshot_rel_path.as_deref() {
+        remove_rolled_back_hysteresis_snapshot(output_dir, rel_path)?;
+    }
+    Ok(Some(popped))
+}
+
+fn clean_hysteresis_output_dir_for_restart(output_dir: &Path) -> Result<(), RunError> {
+    for dir_name in ["hysteresis_snapshots", HYSTERESIS_ZARR_STORE] {
+        let dir_path = output_dir.join(dir_name);
+        if dir_path.exists() {
+            match fs::remove_dir_all(&dir_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(RunError {
+                        message: format!(
+                            "Failed to clean stale restart directory '{}': {error}",
+                            dir_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for file_name in [
+        "hysteresis_points.json",
+        "hysteresis_settle_trace.json",
+        "hysteresis_metrics.json",
+        "hysteresis_adaptive_refinement.json",
+    ] {
+        let file_path = output_dir.join(file_name);
+        if file_path.exists() {
+            match fs::remove_file(&file_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(RunError {
+                        message: format!(
+                            "Failed to clean stale restart artifact '{}': {error}",
+                            file_path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn saddle_probe_needs_torque_escalation(
@@ -2647,7 +2842,7 @@ fn execute_supervised_thermal_kick_and_quench(
         integrator_override: Some(fullmag_ir::IntegratorChoice::Heun),
         disable_relaxation_for_heun_dynamics: true,
     };
-    let kick_run = execute_settle_step_at_field_with_options(
+    let kick_res = execute_settle_step_at_field_with_options(
         backend_plan,
         fem_mesh_generation_id,
         problem,
@@ -2667,14 +2862,16 @@ fn execute_supervised_thermal_kick_and_quench(
         backend_session,
         None,
         kick_options,
-    )?;
+    );
+    // 2. Immediately disable thermal noise in-place (T = 0, seed = 0) unconditionally,
+    //    even if the kick step failed, so persistent GPU/CPU sessions never leak T > 0.
+    let reset_res = backend_session.supervisor_set_thermal(backend_plan, 0.0, 0);
+    let kick_run = kick_res?;
+    reset_res?;
     if !kick_run.result.final_magnetization.is_empty() {
         *cpu_m = kick_run.result.final_magnetization;
     }
     *device_state_synced = backend_session.has_active_persistent_device_backend(backend_plan);
-
-    // 2. Immediately disable thermal noise in-place (T = 0, seed = 0).
-    backend_session.supervisor_set_thermal(backend_plan, 0.0, 0)?;
 
     // 3. Deterministic T=0 quench back to local equilibrium.
     let mut quench = execute_supervised_point_settle(
@@ -3119,6 +3316,11 @@ fn run_supervised_branch(
                 SupervisedAcceptedMeta {
                     snapshot: prev_snap,
                     point_id: last_id,
+                    probed_or_not_locked: true,
+                    settle_trace_start: settle_trace.len(),
+                    steps_stats_start: steps_stats.len(),
+                    global_step_count_start: *global_step_count,
+                    snapshot_rel_path: None,
                 },
             );
         }
@@ -3128,6 +3330,12 @@ fn run_supervised_branch(
         primary_pipeline_base_limits(&plan.backend_plan, settle_pipeline, until_seconds);
     let primary_torque_tol = primary_pipeline_torque_tolerance_apm(settle_pipeline);
     let thermal_zero_override = planned_sup.needs_thermal_prealloc.then_some((0.0, 0));
+    let restart_auto_armed_for_branch = variant_index.is_none()
+        && minor_loop_index.is_none()
+        && planned_sup.budget.max_restarts > 0
+        && (planned_sup.grains_policy == fullmag_ir::ModelRealismPolicyIR::RestartAuto
+            || planned_sup.nucleation_spot_policy == fullmag_ir::ModelRealismPolicyIR::RestartAuto)
+        && crate::hysteresis_supervisor::restart_auto_allowed_by_environment();
 
     let mut branch_rollbacks: u32 = 0;
     let mut branch_probes: u32 = 0;
@@ -3137,6 +3345,8 @@ fn run_supervised_branch(
     let mut flat_streak: u32 = 0;
     let mut recovery_streak: u32 = 0;
     let mut locked_streak: u32 = 0;
+    let mut unprobed_locked_since_certified: u32 = 0;
+    let mut bisecting_nucleation = false;
     let mut consecutive_rollbacks_at_locus: u32 = 0;
     let mut attempt_counter: u64 = 0;
 
@@ -3635,14 +3845,17 @@ fn run_supervised_branch(
                             total_moment_am2,
                         );
                         if do_two_point {
-                            let _ = history.pop_latest();
-                            hysteresis_points.pop();
-                            branch_accepted_points = branch_accepted_points.saturating_sub(1);
-                            recorder.summary.accepted_points =
-                                recorder.summary.accepted_points.saturating_sub(1);
-                            if let Some(states) = major_point_states.as_mut() {
-                                states.pop();
-                            }
+                            let _ = pop_last_accepted_point(
+                                &mut history,
+                                hysteresis_points,
+                                major_point_states,
+                                settle_trace,
+                                steps_stats,
+                                global_step_count,
+                                &mut branch_accepted_points,
+                                recorder,
+                                output_dir,
+                            )?;
                             if let Some((slot_m2, meta_m2)) =
                                 history.latest().map(|(s, m)| (s, m.clone()))
                             {
@@ -3655,6 +3868,9 @@ fn run_supervised_branch(
                                 cursor.rewind_to_field(meta_m2.snapshot.field_mT);
                                 *last_accepted_snapshot = Some(meta_m2.snapshot);
                             }
+                            unprobed_locked_since_certified =
+                                history.trailing_count(|m| !m.probed_or_not_locked);
+                            locked_streak = 0;
                         } else {
                             restore_prev_state(prev_slot, backend_session, current_m, mtj_runtime)?;
                         }
@@ -3719,6 +3935,8 @@ fn run_supervised_branch(
         // -------------------------------------------------------------------
         // DETECTOR 4: Saddle / PBC Lock-In Detector (T=0 conservative only)
         // -------------------------------------------------------------------
+        let mut cand_is_anti_aligned_locked = false;
+        let mut cand_probed_or_not_locked = true;
         if saddle_detector_enabled(planned_sup) && !mtj_session_active {
             let min_probe_h = cursor
                 .min_step_mT()
@@ -3732,16 +3950,24 @@ fn run_supervised_branch(
                 primary_torque_tol,
                 !cand.non_converged,
             ) {
+                cand_is_anti_aligned_locked = true;
                 locked_streak += 1;
-                if probe_cadence_satisfied(
-                    locked_streak,
-                    planned_sup.perturbation_probe.probe_every_n_locked,
-                ) {
-                    let auto_stage_a = planned_sup.perturbation_probe.policy == ToolPolicyIR::Auto;
-                    let auto_stage_b = planned_sup.thermal_kick.policy == ToolPolicyIR::Auto
-                        && planned_sup.thermal_kick_qualified;
+                let auto_stage_a = planned_sup.perturbation_probe.policy == ToolPolicyIR::Auto;
+                let auto_stage_b = planned_sup.thermal_kick.policy == ToolPolicyIR::Auto
+                    && planned_sup.thermal_kick_qualified;
+                let active_probe_enabled = auto_stage_a || auto_stage_b;
+                let max_unprobed_in_ring = history.rollback_depth().saturating_sub(1);
+                let effective_cadence = if bisecting_nucleation && active_probe_enabled {
+                    1
+                } else {
+                    planned_sup.perturbation_probe.probe_every_n_locked.max(1)
+                };
+                let must_probe_for_ring =
+                    active_probe_enabled && unprobed_locked_since_certified >= max_unprobed_in_ring;
 
-                    if !auto_stage_a && !auto_stage_b {
+                if probe_cadence_satisfied(locked_streak, effective_cadence) || must_probe_for_ring
+                {
+                    if !active_probe_enabled {
                         recorder.summary.advisories += 1;
                         recorder.emit(
                             Some(cursor.spec().branch_id),
@@ -3770,6 +3996,7 @@ fn run_supervised_branch(
                         );
                     } else if branch_probes >= planned_sup.budget.max_probes_per_branch {
                         *unescaped_lock_in_hit_budget = true;
+                        cand_probed_or_not_locked = false;
                         if !budget_probe_logged {
                             budget_probe_logged = true;
                             recorder.summary.budget_caps_hit += 1;
@@ -3795,6 +4022,9 @@ fn run_supervised_branch(
                                 ),
                                 None,
                             );
+                        }
+                        if restart_auto_armed_for_branch {
+                            break 'field_loop;
                         }
                     } else {
                         had_intervention = true;
@@ -4022,8 +4252,14 @@ fn run_supervised_branch(
                             );
 
                             // Optional bisection rollback on escape to pinpoint nucleation onset H_nuc.
+                            let has_unprobed_prev = prev_entry
+                                .as_ref()
+                                .is_some_and(|(_, m)| !m.probed_or_not_locked)
+                                && history.second_latest().is_some()
+                                && branch_accepted_points > 0;
                             let can_bisect = planned_sup.adaptive_step.enable_shrink
-                                && cursor.can_shrink()
+                                && !cursor.is_fixed_mode()
+                                && (cursor.can_shrink() || has_unprobed_prev)
                                 && branch_rollbacks < planned_sup.budget.max_rollbacks_per_branch
                                 && branch_probes < planned_sup.budget.max_probes_per_branch;
                             if can_bisect {
@@ -4031,46 +4267,141 @@ fn run_supervised_branch(
                                     let dm_from_prev =
                                         vector_diff_norm(esc_snap.m_avg, prev_meta.snapshot.m_avg);
                                     if dm_from_prev > planned_sup.adaptive_step.max_dm {
-                                        restore_prev_state(
-                                            prev_slot,
-                                            backend_session,
-                                            current_m,
-                                            mtj_runtime,
-                                        )?;
-                                        let (step_before, step_after) = cursor
-                                            .shrink_step(planned_sup.adaptive_step.shrink_factor);
-                                        branch_rollbacks += 1;
-                                        consecutive_rollbacks_at_locus += 1;
-                                        flat_streak = 0;
-                                        recovery_streak = 0;
-                                        recorder.summary.rollbacks += 1;
-                                        recorder.summary.step_shrinks += 1;
-                                        recorder.summary.rejected_candidates += 1;
-                                        recorder.emit(
-                                            Some(cursor.spec().branch_id),
-                                            variant_index,
-                                            minor_loop_index,
-                                            field_mT,
-                                            Some(step_before),
-                                            Some(step_after),
-                                            "overshoot_jump",
-                                            "rollback_and_shrink",
-                                            "step_shrunk",
-                                            build_event_metrics(
-                                                &esc_snap,
-                                                Some(&prev_meta.snapshot),
-                                                total_moment_am2,
-                                            ),
-                                            format!(
-                                                "Bisection rollback after saddle escape (dm={dm_from_prev:.4}); shrinking dH {step_before:.3} -> {step_after:.3} mT to resolve nucleation onset"
-                                            ),
-                                            None,
-                                        );
-                                        continue 'field_loop;
+                                        if has_unprobed_prev {
+                                            let mut popped_count: u32 = 0;
+                                            let mut earliest_popped_field =
+                                                prev_meta.snapshot.field_mT;
+                                            while branch_accepted_points > 0
+                                                && history.second_latest().is_some()
+                                                && history
+                                                    .latest()
+                                                    .is_some_and(|(_, m)| !m.probed_or_not_locked)
+                                            {
+                                                if let Some(popped) = pop_last_accepted_point(
+                                                    &mut history,
+                                                    hysteresis_points,
+                                                    major_point_states,
+                                                    settle_trace,
+                                                    steps_stats,
+                                                    global_step_count,
+                                                    &mut branch_accepted_points,
+                                                    recorder,
+                                                    output_dir,
+                                                )? {
+                                                    earliest_popped_field =
+                                                        popped.snapshot.field_mT;
+                                                    popped_count += 1;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            if let Some((cert_slot, cert_meta)) =
+                                                history.latest().map(|(s, m)| (s, m.clone()))
+                                            {
+                                                restore_prev_state(
+                                                    cert_slot,
+                                                    backend_session,
+                                                    current_m,
+                                                    mtj_runtime,
+                                                )?;
+                                                cursor.rewind_to_field(cert_meta.snapshot.field_mT);
+                                                *last_accepted_snapshot = Some(cert_meta.snapshot);
+                                                let span = (earliest_popped_field
+                                                    - cert_meta.snapshot.field_mT)
+                                                    .abs();
+                                                let shrunk_step = cursor.current_step_mT()
+                                                    * planned_sup.adaptive_step.shrink_factor;
+                                                let target_step = if span > 1.0e-9 {
+                                                    (0.5 * span)
+                                                        .min(shrunk_step)
+                                                        .max(cursor.min_step_mT())
+                                                } else {
+                                                    shrunk_step.max(cursor.min_step_mT())
+                                                };
+                                                let (step_before, step_after) =
+                                                    cursor.set_step_mT(target_step);
+                                                bisecting_nucleation = true;
+                                                locked_streak = 0;
+                                                unprobed_locked_since_certified = history
+                                                    .trailing_count(|m| !m.probed_or_not_locked);
+                                                branch_rollbacks += 1;
+                                                consecutive_rollbacks_at_locus += 1;
+                                                flat_streak = 0;
+                                                recovery_streak = 0;
+                                                recorder.summary.rollbacks += 1;
+                                                if step_after < step_before - 1.0e-12 {
+                                                    recorder.summary.step_shrinks += 1;
+                                                }
+                                                recorder.summary.rejected_candidates += 1;
+                                                recorder.emit(
+                                                    Some(cursor.spec().branch_id),
+                                                    variant_index,
+                                                    minor_loop_index,
+                                                    field_mT,
+                                                    Some(step_before),
+                                                    Some(step_after),
+                                                    "overshoot_jump",
+                                                    "rollback_and_shrink",
+                                                    "step_shrunk",
+                                                    build_event_metrics(
+                                                        &esc_snap,
+                                                        Some(&cert_meta.snapshot),
+                                                        total_moment_am2,
+                                                    ),
+                                                    format!(
+                                                        "Bisection rollback after saddle escape rewound {popped_count} unprobed locked point(s) to certified H={:.3} mT (dm={dm_from_prev:.4}); shrinking dH {step_before:.3} -> {step_after:.3} mT to resolve nucleation onset",
+                                                        cert_meta.snapshot.field_mT
+                                                    ),
+                                                    None,
+                                                );
+                                                continue 'field_loop;
+                                            }
+                                        } else if cursor.can_shrink() {
+                                            restore_prev_state(
+                                                prev_slot,
+                                                backend_session,
+                                                current_m,
+                                                mtj_runtime,
+                                            )?;
+                                            let (step_before, step_after) = cursor.shrink_step(
+                                                planned_sup.adaptive_step.shrink_factor,
+                                            );
+                                            bisecting_nucleation = true;
+                                            locked_streak = 0;
+                                            branch_rollbacks += 1;
+                                            consecutive_rollbacks_at_locus += 1;
+                                            flat_streak = 0;
+                                            recovery_streak = 0;
+                                            recorder.summary.rollbacks += 1;
+                                            recorder.summary.step_shrinks += 1;
+                                            recorder.summary.rejected_candidates += 1;
+                                            recorder.emit(
+                                                Some(cursor.spec().branch_id),
+                                                variant_index,
+                                                minor_loop_index,
+                                                field_mT,
+                                                Some(step_before),
+                                                Some(step_after),
+                                                "overshoot_jump",
+                                                "rollback_and_shrink",
+                                                "step_shrunk",
+                                                build_event_metrics(
+                                                    &esc_snap,
+                                                    Some(&prev_meta.snapshot),
+                                                    total_moment_am2,
+                                                ),
+                                                format!(
+                                                    "Bisection rollback after saddle escape (dm={dm_from_prev:.4}); shrinking dH {step_before:.3} -> {step_after:.3} mT to resolve nucleation onset"
+                                                ),
+                                                None,
+                                            );
+                                            continue 'field_loop;
+                                        }
                                     }
                                 }
                             }
 
+                            cand_probed_or_not_locked = true;
                             cand = esc_cand;
                             cand_snapshot = esc_snap;
                             cand_m_parallel = cand_snapshot.m_parallel;
@@ -4082,6 +4413,7 @@ fn run_supervised_branch(
                                 current_m,
                             )?;
                             recorder.summary.minima_certified += 1;
+                            cand_probed_or_not_locked = true;
                             let mut ev_metrics = build_event_metrics(
                                 &cand_snapshot,
                                 prev_entry.as_ref().map(|(_, m)| &m.snapshot),
@@ -4109,6 +4441,8 @@ fn run_supervised_branch(
                             );
                         }
                     }
+                } else if active_probe_enabled {
+                    cand_probed_or_not_locked = false;
                 }
             } else {
                 locked_streak = 0;
@@ -4119,6 +4453,21 @@ fn run_supervised_branch(
         // ACCEPT CANDIDATE POINT
         // -------------------------------------------------------------------
         consecutive_rollbacks_at_locus = 0;
+        let accepted_still_anti_aligned = cand_is_anti_aligned_locked
+            && is_anti_aligned_saddle_locked(
+                &cand_snapshot,
+                cursor.spec().direction,
+                u_H,
+                cursor
+                    .min_step_mT()
+                    .min(cursor.spec().nominal_step_mT)
+                    .max(1.0e-3),
+                None,
+                true,
+            );
+        if !accepted_still_anti_aligned {
+            bisecting_nucleation = false;
+        }
 
         if planned_sup.isothermal.is_some() {
             recorder.emit(
@@ -4160,13 +4509,9 @@ fn run_supervised_branch(
         } else {
             backend_session.supervisor_save_slot(&plan.backend_plan, save_slot, current_m)?;
         }
-        history.push_saved(
-            save_slot,
-            SupervisedAcceptedMeta {
-                snapshot: cand_snapshot,
-                point_id: point_idx,
-            },
-        );
+        let settle_trace_start = settle_trace.len();
+        let steps_stats_start = steps_stats.len();
+        let global_step_count_start = *global_step_count;
 
         let point_quality = hysteresis_point_quality(cand.status, &cand.trace);
         let point_non_converged = cand.non_converged;
@@ -4225,6 +4570,9 @@ fn run_supervised_branch(
                 compute_per_layer_m_avg(&plan.backend_plan, current_m, averaging.weights.as_deref());
         }
 
+        let snapshot_rel_path = snapshot_id
+            .as_ref()
+            .map(|id| PathBuf::from("hysteresis_snapshots").join(id));
         if let Some(snapshot_id) = snapshot_id.as_deref() {
             write_hysteresis_magnetization_snapshot(
                 output_dir,
@@ -4244,6 +4592,19 @@ fn run_supervised_branch(
                 },
             )?;
         }
+        history.push_saved(
+            save_slot,
+            SupervisedAcceptedMeta {
+                snapshot: cand_snapshot,
+                point_id: point_idx,
+                probed_or_not_locked: cand_probed_or_not_locked,
+                settle_trace_start,
+                steps_stats_start,
+                global_step_count_start,
+                snapshot_rel_path,
+            },
+        );
+        unprobed_locked_since_certified = history.trailing_count(|m| !m.probed_or_not_locked);
 
         let elec_ref = cand.mtj_electrical.as_ref();
         let vc_ref = cand.vortex_core.as_ref();
@@ -4389,7 +4750,7 @@ fn run_supervised_branch(
         // -------------------------------------------------------------------
         // DETECTOR 5: Smooth Step Recovery & Flat Plateau Accelerator (post-accept)
         // -------------------------------------------------------------------
-        if planned_sup.adaptive_step.enable_grow && cursor.can_grow() {
+        if planned_sup.adaptive_step.enable_grow && cursor.can_grow() && !bisecting_nucleation {
             if let Some((_, ref prev_meta)) = prev_entry {
                 let check_struct =
                     planned_sup.isothermal.is_none() && planned_sup.energy_lyapunov_enabled;
@@ -4994,6 +5355,10 @@ fn run_planned_hysteresis_supervised_inner(
         let mut unescaped_lock_in_hit_budget = false;
 
         if !stop_after_saturation_probe {
+            let restart_auto_armed = planned_sup.budget.max_restarts > 0
+                && (planned_sup.grains_policy == ModelRealismPolicyIR::RestartAuto
+                    || planned_sup.nucleation_spot_policy == ModelRealismPolicyIR::RestartAuto)
+                && restart_auto_allowed_by_environment();
             for spec in branch_specs {
                 run_supervised_branch(
                     spec,
@@ -5049,6 +5414,9 @@ fn run_planned_hysteresis_supervised_inner(
                     &mut unescaped_lock_in_hit_budget,
                 )?;
                 if final_status != RunStatus::Completed {
+                    break;
+                }
+                if unescaped_lock_in_hit_budget && restart_auto_armed {
                     break;
                 }
             }
@@ -5122,6 +5490,7 @@ fn run_planned_hysteresis_supervised_inner(
                         crate::types::StageFemMeshAsset::build_from_backend_plan(
                             &restarted_plan.backend_plan,
                         );
+                    clean_hysteresis_output_dir_for_restart(output_dir)?;
                     return run_planned_hysteresis_supervised_inner(
                         &restarted_problem,
                         &restarted_plan,
@@ -20257,5 +20626,692 @@ mod tests {
         .unwrap();
         assert_eq!(summary.mode, "auto");
         assert_eq!(summary.accepted_points, 4);
+    }
+
+    #[test]
+    fn hysteresis_supervisor_pbc_stoner_wohlfarth_probe_cadence_2_recovers_true_hc_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorLogArtifact, HYSTERESIS_SUPERVISOR_LOG_FILENAME,
+        };
+        use std::collections::HashSet;
+
+        let mut sup = fullmag_ir::HysteresisSupervisorIR::auto();
+        sup.adaptive_step = Some(fullmag_ir::AdaptiveFieldStepIR {
+            min_step_mT: Some(5.0),
+            max_step_mT: Some(40.0),
+            flat_streak: 2,
+            grow_factor: 2.0,
+            shrink_factor: 0.5,
+            rollback_depth: 2,
+            preserve_exact_fields_mT: vec![0.0, -10.0, 10.0],
+            ..Default::default()
+        });
+        sup.solver_escalation = Some(fullmag_ir::ToolPolicyIR::Off);
+        sup.perturbation_probe = Some(fullmag_ir::SaddleProbeIR {
+            policy: fullmag_ir::ToolPolicyIR::Auto,
+            angle_rad: 0.08,
+            probe_every_n_locked: 2,
+            ..Default::default()
+        });
+        sup.thermal_kick = Some(fullmag_ir::ThermalKickPolicyIR::with_policy(
+            fullmag_ir::ToolPolicyIR::Off,
+        ));
+
+        // Ideal 2D-PBC Stoner-Wohlfarth with H_K = 2*Ku1/Ms = 2*40e3/800e3 = 100 mT.
+        // Both descending and ascending sweeps accelerate to 40 mT step and visit:
+        //   0 -> ±10 (certified) -> ±50 (skipped) -> ±90 (certified) -> ±130 (skipped past H_K!) -> ±170 (escapes).
+        // Bisection must pop unprobed ±130 mT, restore certified ±90 mT, and bracket true H_c ~ 100 mT.
+        // Use overdamped LLG with 20 nm in-plane cells (CFL-safe at dt=5 ps, 4x4x1=16 cells) so Stage A
+        // rolls cleanly down from the unstable hilltop at ±105 mT in a few seconds on CPU without escalation.
+        let fast_llg_step = SettleStepIR::Relax {
+            method: "llg_overdamped".to_string(),
+            alpha: 1.0,
+            torque_tolerance: 10.0,
+            max_steps: 4000,
+            applies_to: None,
+            stop_criteria: None,
+            timestep_s: Some(5.0e-12),
+            max_pseudotime_s: None,
+            max_physical_time_s: None,
+            on_non_convergence: "continue_with_warning".to_string(),
+            retry_timestep_scale: None,
+            retry_max_attempts: None,
+        };
+        let mut problem = ideal_pbc_stoner_wohlfarth_problem("cpu", Some(sup), None, fast_llg_step);
+        problem.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Box {
+            name: "pbc_film".to_string(),
+            size: [80e-9, 80e-9, 4e-9],
+        }];
+        if let Some(fdm_hints) = problem
+            .backend_policy
+            .discretization_hints
+            .as_mut()
+            .and_then(|h| h.fdm.as_mut())
+        {
+            fdm_hints.cell = [20e-9, 20e-9, 4e-9];
+        }
+        problem.materials[0].uniaxial_anisotropy = Some(4.0e4);
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            storage,
+            ..
+        } = &mut problem.study
+        {
+            *field_min_mT = Some(-200.0);
+            *field_max_mT = Some(200.0);
+            *field_step_mT = Some(20.0);
+            *storage = Some(fullmag_ir::HysteresisStorageIR {
+                scalar_history: true,
+                magnetization: "every_step".to_string(),
+                every_n: 1,
+                key_events: false,
+                key_event_threshold_dm: 0.1,
+            });
+        }
+
+        let plan = fullmag_plan::plan(&problem).expect("plan H_K=100 mT supervised PBC sweep");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut cb = |_| StepAction::Continue;
+        let mut sess = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut sess,
+        )
+        .expect("supervised PBC sweep with probe_every_n_locked=2 must succeed");
+
+        let pts: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let metrics: HysteresisMetrics = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_metrics.json")).unwrap(),
+        )
+        .unwrap();
+        let log: HysteresisSupervisorLogArtifact = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME)).unwrap(),
+        )
+        .unwrap();
+
+        let hc = metrics.H_c.expect("H_c must be computed");
+        let hc_minus = metrics
+            .H_c_minus
+            .expect("descending H_c_minus must be computed");
+        let hc_plus = metrics
+            .H_c_plus
+            .expect("ascending H_c_plus must be computed");
+        assert!(
+            (95.0..=105.0).contains(&hc.abs()),
+            "expected true |H_c| in [95.0, 105.0] mT (not locked at 120+ mT), got H_c={hc:.4} mT (H_c_minus={hc_minus:.4} mT, H_c_plus={hc_plus:.4} mT)"
+        );
+        assert!(
+            (95.0..=105.0).contains(&hc_minus.abs()),
+            "expected descending |H_c_minus| in [95.0, 105.0] mT, got {hc_minus:.4} mT"
+        );
+        assert!(
+            (95.0..=105.0).contains(&hc_plus.abs()),
+            "expected ascending |H_c_plus| in [95.0, 105.0] mT, got {hc_plus:.4} mT"
+        );
+        let rewind_events = log
+            .events
+            .iter()
+            .filter(|e| e.message.contains("rewound") && e.message.contains("unprobed locked"))
+            .count();
+        assert!(
+            rewind_events >= 2,
+            "expected Detector 4 unprobed-point rewind on both branches when skipping past H_K=100 mT, got {rewind_events}"
+        );
+
+        // Unprobed rewind must leave zero duplicate point_ids in settle trace and clean snapshots.
+        let trace: Vec<HysteresisSettleTraceEntry> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+        let mut seen_point_ids = HashSet::new();
+        let mut seen_primary_point_ids = HashSet::new();
+        let mut last_pid: Option<usize> = None;
+        for entry in &trace {
+            let pid = entry.point_id.expect("trace entry must have point_id");
+            if last_pid != Some(pid) {
+                assert!(
+                    seen_point_ids.insert(pid),
+                    "non-contiguous duplicate point_id={pid} found in hysteresis_settle_trace.json after unprobed rewind"
+                );
+                last_pid = Some(pid);
+            }
+            if entry.step_index == 0 && entry.fallback_reason.is_none() {
+                assert!(
+                    seen_primary_point_ids.insert(pid),
+                    "duplicate primary point_id={pid} found in hysteresis_settle_trace.json after unprobed rewind"
+                );
+            }
+            assert!(
+                (entry.field_value_mT - pts[pid].field_value_mT).abs() < 1e-6,
+                "trace field {} disagrees with accepted point {} field {}",
+                entry.field_value_mT,
+                pid,
+                pts[pid].field_value_mT
+            );
+        }
+        assert_eq!(seen_point_ids.len(), pts.len());
+        assert_eq!(seen_primary_point_ids.len(), pts.len());
+
+        let snapshot_dirs: Vec<String> = std::fs::read_dir(dir.path().join("hysteresis_snapshots"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            snapshot_dirs.len(),
+            pts.len(),
+            "hysteresis_snapshots/ must contain no orphaned rolled-back snapshots"
+        );
+    }
+
+    #[test]
+    fn hysteresis_supervisor_two_point_rollback_cleans_trace_and_snapshots_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorLogArtifact, HysteresisSupervisorRecorder, PointEnergySnapshot,
+            SupervisorRingHistory, HYSTERESIS_SUPERVISOR_LOG_FILENAME,
+        };
+        use std::collections::HashSet;
+
+        // Part A: End-to-end 2-point rollback on switching jump with every_step snapshots.
+        let mut sup = fullmag_ir::HysteresisSupervisorIR::custom();
+        sup.adaptive_step = Some(fullmag_ir::AdaptiveFieldStepIR {
+            enable_shrink: true,
+            enable_grow: false,
+            min_step_mT: Some(1.25),
+            max_step_mT: Some(20.0),
+            max_dm: 0.15,
+            rollback_depth: 2,
+            ..Default::default()
+        });
+        sup.solver_escalation = Some(fullmag_ir::ToolPolicyIR::Auto);
+
+        // Ku1=1.5e4 -> H_K=37.5 mT with 5 mT transverse bias switches around -24 mT:
+        // +60 -> +40 -> +20 -> 0 -> -20 -> -40 (1-pt rollback, dH 20->10) -> -30 (2-pt rollback, pops -20!).
+        let mut problem = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup),
+            Some([0.0, 5.0, 0.0]),
+            default_pg_bb_settle_step(300, "continue_with_warning"),
+        );
+        problem.materials[0].uniaxial_anisotropy = Some(1.5e4);
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            storage,
+            ..
+        } = &mut problem.study
+        {
+            *field_min_mT = Some(-60.0);
+            *field_max_mT = Some(60.0);
+            *field_step_mT = Some(20.0);
+            *storage = Some(fullmag_ir::HysteresisStorageIR {
+                scalar_history: true,
+                magnetization: "every_step".to_string(),
+                every_n: 1,
+                key_events: false,
+                key_event_threshold_dm: 0.1,
+            });
+        }
+
+        let plan = fullmag_plan::plan(&problem).expect("plan 2-point rollback sweep");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut cb = |_| StepAction::Continue;
+        let mut sess = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut sess,
+        )
+        .expect("2-point rollback supervised sweep must succeed");
+
+        let log: HysteresisSupervisorLogArtifact = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            log.events
+                .iter()
+                .any(|e| e.detector == "overshoot_jump" && e.message.contains("2-point")),
+            "expected Detector 3 2-point rollback to trigger"
+        );
+
+        let pts: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let trace: Vec<HysteresisSettleTraceEntry> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+
+        let mut seen_point_ids = HashSet::new();
+        let mut seen_primary_point_ids = HashSet::new();
+        let mut last_pid: Option<usize> = None;
+        for entry in &trace {
+            let pid = entry.point_id.expect("trace entry must have point_id");
+            if last_pid != Some(pid) {
+                assert!(
+                    seen_point_ids.insert(pid),
+                    "duplicate point_id={pid} leaked into hysteresis_settle_trace.json across 2-point rollback"
+                );
+                last_pid = Some(pid);
+            }
+            if entry.step_index == 0 && entry.fallback_reason.is_none() {
+                assert!(
+                    seen_primary_point_ids.insert(pid),
+                    "duplicate primary point_id={pid} leaked into hysteresis_settle_trace.json across 2-point rollback"
+                );
+            }
+            assert!(
+                (entry.field_value_mT - pts[pid].field_value_mT).abs() < 1e-6,
+                "trace field {} disagrees with accepted point {} field {}",
+                entry.field_value_mT,
+                pid,
+                pts[pid].field_value_mT
+            );
+        }
+        assert_eq!(seen_point_ids.len(), pts.len());
+        assert_eq!(seen_primary_point_ids.len(), pts.len());
+
+        // Every JSON snapshot file must correspond 1:1 with accepted points and match field_value_mT.
+        let mut snapshot_dirs: Vec<String> =
+            std::fs::read_dir(dir.path().join("hysteresis_snapshots"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        snapshot_dirs.sort();
+        let mut expected_ids: Vec<String> = pts
+            .iter()
+            .map(|p| p.snapshot_id.clone().expect("every_step stores snapshot_id"))
+            .collect();
+        expected_ids.sort();
+        assert_eq!(snapshot_dirs, expected_ids);
+        for pt in &pts {
+            let sid = pt.snapshot_id.as_deref().unwrap();
+            let snap_json: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(
+                    dir.path()
+                        .join("hysteresis_snapshots")
+                        .join(sid)
+                        .join("m.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let snap_field = snap_json["field_value_mT"].as_f64().unwrap();
+            assert!(
+                (snap_field - pt.field_value_mT).abs() < 1e-6,
+                "snapshot {sid} field {snap_field} disagrees with accepted point field {}",
+                pt.field_value_mT
+            );
+        }
+
+        // Zarr index files must have zero duplicate/orphaned rows after 2-point rollback.
+        for rel_csv in ["hysteresis.zarr/fields/m/samples.csv", "hysteresis.zarr/points.csv"] {
+            let csv = std::fs::read_to_string(dir.path().join(rel_csv)).unwrap();
+            let rows: Vec<&str> = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(
+                rows.len(),
+                pts.len(),
+                "{rel_csv} row count {} must equal accepted points {}",
+                rows.len(),
+                pts.len()
+            );
+            let mut seen_sids = HashSet::new();
+            for row in rows {
+                let sid = row.split(',').nth(1).unwrap();
+                assert!(
+                    seen_sids.insert(sid.to_string()),
+                    "duplicate snapshot_id '{sid}' in {rel_csv}"
+                );
+            }
+        }
+
+        // Part B: Direct pop_last_accepted_point check verifies physical deletion of rolled-back
+        // JSON snapshot directory and Zarr chunk when not overwritten by a subsequent point.
+        let pop_dir = tempfile::tempdir().expect("tempdir");
+        let planned_sup = plan.hysteresis_supervisor().unwrap();
+        let mut recorder = HysteresisSupervisorRecorder::new(planned_sup, pop_dir.path()).unwrap();
+        let mut history: SupervisorRingHistory<SupervisedAcceptedMeta> =
+            SupervisorRingHistory::new(2);
+        let mut points_vec = Vec::new();
+        let mut major_states = Some(Vec::new());
+        let mut trace_vec = Vec::new();
+        let mut steps_vec = Vec::new();
+        let mut global_step: u64 = 0;
+        let mut branch_accepted: u32 = 0;
+        let m_dummy = vec![[1.0, 0.0, 0.0]; 4];
+
+        for (idx, field_val) in [(0usize, 20.0_f64), (1usize, -20.0_f64)] {
+            let sid = format!("hysteresis_point_{:03}", idx + 1);
+            let trace_start = trace_vec.len();
+            let steps_start = steps_vec.len();
+            let gstep_start = global_step;
+            trace_vec.push(HysteresisSettleTraceEntry {
+                point_id: Some(idx),
+                protocol_role: Some("major_descending".to_string()),
+                field_value_mT: field_val,
+                step_index: 0,
+                solver_steps: Some(1),
+                solve_wall_time_ns: Some(1),
+                algorithm_id: "projected_gradient_bb".to_string(),
+                method: "projected_gradient_bb".to_string(),
+                status: "converged".to_string(),
+                stop_reason: None,
+                metric_name: None,
+                metric_value: None,
+                threshold: None,
+                fallback_reason: None,
+                retry_attempt: 0,
+                resolved_timestep_s: None,
+                resolved_parameters: None,
+                torque: Some(0.0),
+                energy: Some(0.0),
+            });
+            steps_vec.push(StepStats::default());
+            global_step += 1;
+            write_hysteresis_magnetization_snapshot(
+                pop_dir.path(),
+                &sid,
+                idx,
+                field_val,
+                [2, 2, 1],
+                &m_dummy,
+                "volume",
+                None,
+                "every_step",
+                HysteresisSnapshotIndexMetadata {
+                    branch_id: Some("descending"),
+                    protocol_role: Some("major_descending"),
+                },
+            )
+            .unwrap();
+            let pt = pts[0].clone();
+            let mut pt = pt;
+            pt.point_id = idx;
+            pt.field_value_mT = field_val;
+            pt.snapshot_id = Some(sid.clone());
+            major_states.as_mut().unwrap().push(HysteresisMajorPointState {
+                point: pt.clone(),
+                magnetization: m_dummy.clone(),
+            });
+            points_vec.push(pt);
+            history.push_saved(
+                idx as u32,
+                SupervisedAcceptedMeta {
+                    snapshot: PointEnergySnapshot::from_step_stats(
+                        field_val,
+                        [0.0; 3],
+                        [1.0, 0.0, 0.0],
+                        1.0,
+                        &StepStats::default(),
+                    ),
+                    point_id: idx,
+                    probed_or_not_locked: true,
+                    settle_trace_start: trace_start,
+                    steps_stats_start: steps_start,
+                    global_step_count_start: gstep_start,
+                    snapshot_rel_path: Some(PathBuf::from("hysteresis_snapshots").join(&sid)),
+                },
+            );
+            branch_accepted += 1;
+            recorder.summary.accepted_points += 1;
+        }
+
+        assert!(pop_dir
+            .path()
+            .join("hysteresis_snapshots/hysteresis_point_002/m.json")
+            .exists());
+        assert!(pop_dir.path().join("hysteresis.zarr/fields/m/1.0.0").exists());
+
+        let popped = pop_last_accepted_point(
+            &mut history,
+            &mut points_vec,
+            &mut major_states,
+            &mut trace_vec,
+            &mut steps_vec,
+            &mut global_step,
+            &mut branch_accepted,
+            &mut recorder,
+            pop_dir.path(),
+        )
+        .unwrap()
+        .expect("popped point 1");
+        assert_eq!(popped.point_id, 1);
+        assert_eq!(points_vec.len(), 1);
+        assert_eq!(major_states.as_ref().unwrap().len(), 1);
+        assert_eq!(trace_vec.len(), 1);
+        assert_eq!(steps_vec.len(), 1);
+        assert_eq!(global_step, 1);
+        assert_eq!(branch_accepted, 1);
+        assert_eq!(recorder.summary.accepted_points, 1);
+        assert!(
+            !pop_dir
+                .path()
+                .join("hysteresis_snapshots/hysteresis_point_002")
+                .exists(),
+            "rolled-back snapshot directory must be deleted from disk"
+        );
+        assert!(
+            !pop_dir.path().join("hysteresis.zarr/fields/m/1.0.0").exists(),
+            "rolled-back Zarr chunk must be deleted from disk"
+        );
+        assert!(pop_dir
+            .path()
+            .join("hysteresis_snapshots/hysteresis_point_001/m.json")
+            .exists());
+        let samples_after =
+            std::fs::read_to_string(pop_dir.path().join("hysteresis.zarr/fields/m/samples.csv"))
+                .unwrap();
+        let data_rows: Vec<&str> = samples_after
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(data_rows.len(), 1);
+        assert!(data_rows[0].contains("hysteresis_point_001"));
+    }
+
+    #[test]
+    fn hysteresis_supervisor_restart_auto_early_abort_and_clean_snapshots_cpu() {
+        use crate::hysteresis_supervisor::{
+            HysteresisSupervisorLogArtifact, HysteresisSupervisorSummary,
+            HYSTERESIS_SUPERVISOR_LOG_FILENAME, HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME,
+        };
+        use std::collections::HashSet;
+
+        let mut sup_restart = fullmag_ir::HysteresisSupervisorIR::custom();
+        sup_restart.perturbation_probe = Some(fullmag_ir::SaddleProbeIR::with_policy(
+            fullmag_ir::ToolPolicyIR::Auto,
+        ));
+        sup_restart.grains_policy = Some(fullmag_ir::ModelRealismPolicyIR::RestartAuto);
+        sup_restart.budget = Some(fullmag_ir::SupervisorBudgetIR {
+            max_rollbacks_per_branch: 4,
+            max_probes_per_branch: 0,
+            max_points_per_branch: 50,
+            max_restarts: 1,
+        });
+
+        let mut problem = ideal_pbc_stoner_wohlfarth_problem(
+            "cpu",
+            Some(sup_restart),
+            None,
+            default_pg_bb_settle_step(150, "continue_with_warning"),
+        );
+        if let StudyIR::Hysteresis {
+            field_min_mT,
+            field_max_mT,
+            field_step_mT,
+            storage,
+            ..
+        } = &mut problem.study
+        {
+            *field_min_mT = Some(-100.0);
+            *field_max_mT = Some(100.0);
+            *field_step_mT = Some(20.0);
+            *storage = Some(fullmag_ir::HysteresisStorageIR {
+                scalar_history: true,
+                magnetization: "every_step".to_string(),
+                every_n: 1,
+                key_events: false,
+                key_event_threshold_dm: 0.1,
+            });
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut cb = |_| StepAction::Continue;
+        let mut sess = HysteresisBackendSession::new();
+        run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &fullmag_plan::plan(&problem).unwrap(),
+            None,
+            0.0,
+            dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut cb,
+            &mut sess,
+        )
+        .expect("restart_auto sweep must succeed");
+
+        let summary: HysteresisSupervisorSummary = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_SUMMARY_FILENAME))
+                .unwrap(),
+        )
+        .unwrap();
+        let log: HysteresisSupervisorLogArtifact = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(HYSTERESIS_SUPERVISOR_LOG_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        let pts: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_points.json")).unwrap(),
+        )
+        .unwrap();
+        let trace: Vec<HysteresisSettleTraceEntry> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.restarts, 1);
+        let abort_idx = log
+            .events
+            .iter()
+            .position(|e| e.outcome == "aborted_for_realism_restart")
+            .expect("must log aborted_for_realism_restart");
+        assert!(
+            log.events[..abort_idx]
+                .iter()
+                .all(|e| e.branch_id.as_deref() != Some("ascending")),
+            "attempt 0 must abort on the first locked branch without running ascending branch"
+        );
+        assert!(
+            log.events[..abort_idx]
+                .iter()
+                .any(|e| e.branch_id.as_deref() == Some("descending")
+                    && e.outcome == "budget_exhausted"),
+            "attempt 0 must hit probe budget on descending branch"
+        );
+
+        // Attempt 0 accepts only +100, +80, +60, +40, +20, 0 (6 pts) before aborting at -20 mT;
+        // Attempt 1 accepts full major loop (11 descending + 10 ascending = 21 pts).
+        assert_eq!(pts.len(), 21);
+        assert_eq!(
+            summary.accepted_points,
+            6 + 21,
+            "attempt 0 must abort immediately on first locked field instead of completing both branches"
+        );
+
+        // Snapshot directory & Zarr indices must contain ONLY attempt 1's 21 snapshots (zero orphans).
+        let mut snapshot_dirs: Vec<String> =
+            std::fs::read_dir(dir.path().join("hysteresis_snapshots"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        snapshot_dirs.sort();
+        let mut expected_ids: Vec<String> = pts
+            .iter()
+            .map(|p| p.snapshot_id.clone().expect("every_step stores snapshot_id"))
+            .collect();
+        expected_ids.sort();
+        assert_eq!(snapshot_dirs, expected_ids);
+
+        for rel_csv in ["hysteresis.zarr/fields/m/samples.csv", "hysteresis.zarr/points.csv"] {
+            let csv = std::fs::read_to_string(dir.path().join(rel_csv)).unwrap();
+            let rows: Vec<&str> = csv.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(
+                rows.len(),
+                pts.len(),
+                "{rel_csv} must have only attempt 1 rows ({}), found {}",
+                pts.len(),
+                rows.len()
+            );
+            let mut seen = HashSet::new();
+            for row in rows {
+                let sid = row.split(',').nth(1).unwrap();
+                assert!(
+                    seen.insert(sid.to_string()),
+                    "duplicate snapshot_id '{sid}' leaked from attempt 0 into {rel_csv}"
+                );
+            }
+        }
+
+        let mut seen_trace_ids = HashSet::new();
+        let mut seen_primary_ids = HashSet::new();
+        let mut last_trace_pid: Option<usize> = None;
+        for entry in &trace {
+            let pid = entry.point_id.expect("trace entry must have point_id");
+            if last_trace_pid != Some(pid) {
+                assert!(
+                    seen_trace_ids.insert(pid),
+                    "duplicate point_id={pid} in hysteresis_settle_trace.json after restart"
+                );
+                last_trace_pid = Some(pid);
+            }
+            if entry.step_index == 0 && entry.fallback_reason.is_none() {
+                assert!(
+                    seen_primary_ids.insert(pid),
+                    "duplicate primary point_id={pid} in hysteresis_settle_trace.json after restart"
+                );
+            }
+            assert!(
+                (entry.field_value_mT - pts[pid].field_value_mT).abs() < 1e-6,
+                "trace field {} disagrees with accepted point {} field {}",
+                entry.field_value_mT,
+                pid,
+                pts[pid].field_value_mT
+            );
+        }
+        assert_eq!(seen_trace_ids.len(), pts.len());
+        assert_eq!(seen_primary_ids.len(), pts.len());
     }
 }
