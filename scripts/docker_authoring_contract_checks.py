@@ -190,7 +190,11 @@ def _woodpile_commands():
     )
     cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
-             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p')
+             # Only disposable test sessions run on the container's local tmpfs.
+             # Cargo, rustc, build scripts and verification logs stay on /build.
+             '/root/.cargo/bin/cargo', 'test', '--config',
+             """target.'cfg(target_os = "linux")'.runner = ["/usr/bin/env", "TMPDIR=/dev/shm"]""",
+             '--locked', '--profile', 'backend-dev', '-p')
     return {
         'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
@@ -201,6 +205,7 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
              'expired_compute_sample_refusal', 'previous_owner_sample_remains_typed_pending',
              'cancelled_preparation', 'cancellation_intent_fences_preparation',
+             'consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers',
              'terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer', '--',

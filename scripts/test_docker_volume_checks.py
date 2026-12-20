@@ -756,11 +756,17 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertFalse(any("@latest" in arg for arg in doctor))
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
+        for command in rust:
+            self.assertNotIn("TMPDIR=/dev/shm", command)
+            runner = command[command.index("--config") + 1]
+            self.assertIn('runner = ["/usr/bin/env", "TMPDIR=/dev/shm"]', runner)
+        self.assertIn("TMPDIR=str(temp)", authoring.CHECK_SCRIPT)
         api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
         self.assertIn("cad_entities", api)
         self.assertIn("accepted_worker_claim_retry_tests", api)
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
+                              ("fullmag-session", "consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers"),
                               ("fullmag-session", "terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history"),
                               ("fullmag-api-accepted-fem-preparer", "preparation_launch_"),
                               ("fullmag-runtime-control", "preparation_prelaunch"),

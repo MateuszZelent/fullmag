@@ -1419,7 +1419,7 @@ impl HostResourceLedger {
     /// This deliberately stops before compute-node inventory admission. A
     /// cancellation may run after the inventory owner has gone away, while
     /// the lease, runtime generation, policy, and reservation binding remain
-    /// authoritative under the host→store writer locks.
+    /// authoritative under the host→store locks.
     fn exact_worker_launch_index(
         &self,
         document: &HostResourceLedgerDocument,
@@ -1573,7 +1573,10 @@ impl HostResourceLedger {
         token: &str,
     ) -> Result<HostResourceReservation> {
         let _host_writer = self.writer.acquire()?;
-        let _store_writer = store.write_transaction()?;
+        // Start already consumed the permit under exclusive host -> store locks.
+        // Revalidation only reads the session. Share its fence with UI projections
+        // while excluding mutations and retaining the host generation lock.
+        let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.worker_launch_index(&document, store, lease)?;
         let reservation = &document.reservations[index];
@@ -12811,6 +12814,51 @@ mod tests {
         assert!(error
             .to_string()
             .contains("nonreleased v4 reservation has a stale runtime generation"));
+    }
+
+    #[test]
+    fn consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers() {
+        let fixture = v4_worker_launch_fixture("worker-launch-projection");
+        let store = &fixture.store;
+        let ledger = &fixture.ledger;
+        let lease = &fixture.lease;
+        // Slow durable fixture writes can outlive an inventory sample. Republish
+        // the same inventory before checks which require a current observation.
+        let refresh_inventory = || {
+            let mut snapshot = ledger.read_compute_node_snapshot().unwrap().unwrap();
+            snapshot.sample.collected_at = chrono::Utc::now();
+            snapshot.sample.boot_monotonic_ns =
+                Some(snapshot.sample.boot_monotonic_ns.unwrap() + 1);
+            ledger.publish_compute_node_snapshot_with_owner(
+                fixture.inventory_owner.as_ref().unwrap(),
+                &snapshot,
+            ).unwrap();
+        };
+        let observer = SessionStore::open(store.root()).unwrap();
+        refresh_inventory();
+        let token = ledger.authorize_worker_launch(store, lease).unwrap();
+        refresh_inventory();
+        let projection = observer.read_transaction().unwrap();
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = std::fs::read(&owner_record).unwrap();
+
+        let reservation = ledger.validate_worker_launch(store, lease, &token).unwrap();
+        assert_eq!(reservation.identity, fixture.request.identity);
+        assert!(ledger.validate_worker_launch(store, lease, "wrong-token").is_err());
+        let mut stale = lease.clone();
+        stale.ownership_epoch += 1;
+        assert!(ledger.validate_worker_launch(store, &stale, &token).is_err());
+        assert_eq!(std::fs::read(owner_record).unwrap(), before);
+        assert!(store.write_transaction().is_err());
+        drop(projection);
+
+        let writer = observer.write_transaction().unwrap();
+        let error = ledger.validate_worker_launch(store, lease, &token).unwrap_err();
+        assert!(error.is::<crate::writer::StoreWriterBusy>(), "{error:#}");
+        drop(writer);
+        refresh_inventory();
+        ledger.validate_worker_launch(store, lease, &token).unwrap();
+        assert!(ledger.authorize_worker_launch(store, lease).is_err());
     }
 
     #[test]
