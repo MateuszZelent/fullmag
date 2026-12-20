@@ -56,6 +56,10 @@ fn default_bisection_equilibrium_jump_trigger() -> f64 {
     0.15
 }
 
+/// Type alias preserving the shared `ModeTrackingMethodIR` enum variants in
+/// parametric mode tracking and OpenAPI schemas.
+pub type ParametricModeTrackingMethodIR = ModeTrackingMethodIR;
+
 /// Parametric parallel-transport mode tracking configuration (Note 0835 §4).
 ///
 /// Uses the squared normalized overlap metric with canonical default
@@ -65,9 +69,8 @@ fn default_bisection_equilibrium_jump_trigger() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ParametricModeTrackingIR {
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
     #[serde(default = "default_parametric_tracking_method")]
-    pub method: ModeTrackingMethodIR,
+    pub method: ParametricModeTrackingMethodIR,
     #[serde(default = "default_parametric_track_axes")]
     pub track_axes: Vec<String>,
     #[serde(default = "default_parametric_overlap_floor")]
@@ -113,9 +116,14 @@ impl ParametricModeTrackingIR {
                     "mode_tracking.track_axes[{idx}] must not be empty"
                 ));
             }
-            if !seen.insert(trimmed) {
+            if axis != trimmed {
                 return Err(format!(
-                    "mode_tracking.track_axes contains duplicate axis '{trimmed}'"
+                    "mode_tracking.track_axes[{idx}] ('{axis}') must not contain leading or trailing whitespace"
+                ));
+            }
+            if !seen.insert(axis.as_str()) {
+                return Err(format!(
+                    "mode_tracking.track_axes contains duplicate axis '{axis}'"
                 ));
             }
         }
@@ -549,6 +557,15 @@ mod tests {
         cfg.track_axes = vec!["B_ext_x".into(), "B_ext_x".into()];
         assert!(cfg.validate().is_err());
 
+        for untrimmed in [" k", "k ", " B_ext_x "] {
+            cfg = ParametricModeTrackingIR::default();
+            cfg.track_axes = vec![untrimmed.into()];
+            assert!(
+                cfg.validate().is_err(),
+                "untrimmed track_axes entry '{untrimmed}' must fail validation"
+            );
+        }
+
         for bad_floor in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             cfg = ParametricModeTrackingIR::default();
             cfg.overlap_floor = bad_floor;
@@ -621,5 +638,25 @@ mod tests {
             ..AdaptiveBisectionPolicyIR::default()
         };
         assert!(enabled_valid.validate().is_ok());
+    }
+
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn parametric_tracking_openapi_schema_preserves_typed_method_enum() {
+        use utoipa::PartialSchema;
+        let schema = serde_json::to_value(ParametricModeTrackingIR::schema())
+            .expect("serialize ParametricModeTrackingIR OpenAPI schema");
+        let method_schema = &schema["properties"]["method"];
+        assert!(
+            method_schema.get("$ref").is_some(),
+            "method property should reference typed ModeTrackingMethodIR enum schema, got: {method_schema}"
+        );
+        let enum_schema = serde_json::to_value(ModeTrackingMethodIR::schema())
+            .expect("serialize ModeTrackingMethodIR OpenAPI schema");
+        let variants = enum_schema["enum"]
+            .as_array()
+            .expect("ModeTrackingMethodIR schema should declare enum variants");
+        assert!(variants.iter().any(|v| v == "overlap_hungarian"));
+        assert!(variants.iter().any(|v| v == "overlap_greedy"));
     }
 }

@@ -8,6 +8,7 @@
 use crate::builder::{
     MacroStageNode, PrimitiveStageNode, StageGroupNode, StudyMacroStageKind, StudyPipelineDocument,
     StudyPipelineNode, StudyPipelineNodeSource, StudyPrimitiveStageKind, SweepLoopNode,
+    STUDY_PIPELINE_VERSION_V3,
 };
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -738,7 +739,7 @@ impl StudyPlan {
     ) -> Result<Self, StudyContractError> {
         let mut steps = Vec::new();
         for node in &document.nodes {
-            migrate_node(node, defaults, &mut steps, true)?;
+            migrate_node(node, &document.version, defaults, &mut steps, true)?;
         }
         let plan = Self {
             schema_version: STUDY_PLAN_SCHEMA_VERSION_V2.to_string(),
@@ -762,6 +763,7 @@ pub struct StudyPlanMigrationDefaults {
 
 fn migrate_node(
     node: &StudyPipelineNode,
+    pipeline_version: &str,
     defaults: &StudyPlanMigrationDefaults,
     steps: &mut Vec<StudyStep>,
     ancestors_enabled: bool,
@@ -825,7 +827,13 @@ fn migrate_node(
             children,
         }) => {
             for child in children {
-                migrate_node(child, defaults, steps, ancestors_enabled && *enabled)?;
+                migrate_node(
+                    child,
+                    pipeline_version,
+                    defaults,
+                    steps,
+                    ancestors_enabled && *enabled,
+                )?;
             }
             let child_step_ids = children.iter().map(node_id).collect::<Vec<_>>();
             (
@@ -839,6 +847,13 @@ fn migrate_node(
             )
         }
         StudyPipelineNode::Sweep(sweep) => {
+            if pipeline_version != STUDY_PIPELINE_VERSION_V3 {
+                return Err(StudyContractError::Invalid(format!(
+                    "sweep loop `{}` requires pipeline version `{STUDY_PIPELINE_VERSION_V3}`, got `{pipeline_version}`",
+                    sweep.id
+                )));
+            }
+            sweep.validate().map_err(StudyContractError::Invalid)?;
             let SweepLoopNode {
                 id,
                 label,

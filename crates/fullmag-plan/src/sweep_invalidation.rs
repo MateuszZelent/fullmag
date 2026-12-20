@@ -478,6 +478,18 @@ fn collect_direct_children<'a>(
     for node in nodes {
         match node {
             StudyPipelineNode::Primitive(stage) => {
+                if stage.id.trim().is_empty()
+                    || stage.id != stage.id.trim()
+                    || stage.id.contains("::")
+                {
+                    return Err(SweepPlanError::InvalidPolicy {
+                        sweep_id: sweep_id.to_string(),
+                        reason: format!(
+                            "child stage id '{}' must be non-empty, trimmed, and must not contain '::'",
+                            stage.id
+                        ),
+                    });
+                }
                 if !seen_node_ids.insert(stage.id.clone()) {
                     return Err(SweepPlanError::DuplicateIdentifier {
                         sweep_id: sweep_id.to_string(),
@@ -736,6 +748,12 @@ fn validate_tree_and_count_cases(
                     });
                 }
             }
+            if !nested_sweeps.is_empty() && !carry_ports.is_empty() {
+                return Err(SweepPlanError::InvalidPolicy {
+                    sweep_id: loop_node.id.clone(),
+                    reason: "continuation loop wrapping a nested SweepLoopNode cannot declare explicit carry_ports; declare carry_ports on the inner loop owning direct stages".to_string(),
+                });
+            }
             let direct_stage_ids: BTreeSet<&str> =
                 direct_stages.iter().map(|s| s.id.as_str()).collect();
             for rule in carry_ports {
@@ -743,9 +761,8 @@ fn validate_tree_and_count_cases(
                     sweep_id: loop_node.id.clone(),
                     reason,
                 })?;
-                if nested_sweeps.is_empty()
-                    && (!direct_stage_ids.contains(rule.from_stage_id.as_str())
-                        || !direct_stage_ids.contains(rule.to_stage_id.as_str()))
+                if !direct_stage_ids.contains(rule.from_stage_id.as_str())
+                    || !direct_stage_ids.contains(rule.to_stage_id.as_str())
                 {
                     return Err(SweepPlanError::InvalidPolicy {
                         sweep_id: loop_node.id.clone(),
@@ -801,6 +818,15 @@ fn validate_tree_and_count_cases(
                         reason: format!(
                             "pipelined_continuation downstream stage '{}' ({:?}) is not a stateless spectral consumer (eigenmodes or frequency_response)",
                             consumer.id, consumer.stage_kind
+                        ),
+                    });
+                }
+                if let Some(detail) = stage_explicitly_requests_inter_case_continuation(consumer) {
+                    return Err(SweepPlanError::InvalidPolicy {
+                        sweep_id: loop_node.id.clone(),
+                        reason: format!(
+                            "pipelined_continuation downstream stage '{}' must be stateless and cannot request inter-case continuation ({detail})",
+                            consumer.id
                         ),
                     });
                 }
@@ -871,9 +897,20 @@ fn is_continuation_marker_str(value: &str) -> bool {
     )
 }
 
+fn is_non_empty_carry_value(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
 /// Detect whether a child stage explicitly requests inter-case continuation or
 /// `previous_step_equilibrium` in its payload (fail-closed guard for
-/// `SweepStatePolicy::Independent`).
+/// `SweepStatePolicy::Independent` and downstream `PipelinedContinuation` consumers).
 fn stage_explicitly_requests_inter_case_continuation(
     stage: &PrimitiveStageNode,
 ) -> Option<String> {
@@ -884,7 +921,6 @@ fn stage_explicitly_requests_inter_case_continuation(
         "eigen_equilibrium_source",
         "frequency_equilibrium_source",
         "state_source",
-        "carry_from_port",
     ];
     for key in STATE_KEYS {
         if let Some(val) = stage.payload.get(*key) {
@@ -902,6 +938,14 @@ fn stage_explicitly_requests_inter_case_continuation(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    for carry_key in ["carry_from_port", "carry_port"] {
+        if let Some(val) = stage.payload.get(carry_key) {
+            if is_non_empty_carry_value(val) {
+                return Some(format!("{carry_key} explicitly requests inter-case carry"));
             }
         }
     }
@@ -929,6 +973,15 @@ fn stage_explicitly_requests_inter_case_continuation(
     if let Some(Value::Array(inputs)) = stage.payload.get("inputs") {
         for (idx, input) in inputs.iter().enumerate() {
             if let Some(obj) = input.as_object() {
+                for carry_key in ["carry_from_port", "carry_port"] {
+                    if let Some(val) = obj.get(carry_key) {
+                        if is_non_empty_carry_value(val) {
+                            return Some(format!(
+                                "inputs[{idx}].{carry_key} explicitly requests inter-case carry"
+                            ));
+                        }
+                    }
+                }
                 if let Some(s) = obj.get("kind").and_then(Value::as_str) {
                     if is_continuation_marker_str(s) {
                         return Some(format!("inputs[{idx}].kind={s}"));

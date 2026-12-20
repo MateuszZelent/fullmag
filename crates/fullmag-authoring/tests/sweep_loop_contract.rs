@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
 use fullmag_authoring::{
-    AdaptiveBisectionPolicyIR, ModalFieldRetentionKind, ModalFieldRetentionPolicy, PortCarryRule,
-    PrimitiveStageNode, StudyDiscretizationReference, StudyExecutionProfileReference,
-    StudyModelReference, StudyPipelineDocument, StudyPipelineNode, StudyPipelineNodeSource,
-    StudyPlan, StudyPlanMigrationDefaults, StudyPrimitiveStageKind, StudySolverConfigReference,
-    StudyStepKind, SweepAxisGenerator, SweepAxisSpec, SweepCombinator, SweepComputeRoutingSpec,
+    validate_scene_document_for_authoring, AdaptiveBisectionPolicyIR, ModalFieldRetentionKind,
+    ModalFieldRetentionPolicy, PortCarryRule, PrimitiveStageNode, SceneDocument, StageGroupNode,
+    StudyDiscretizationReference, StudyExecutionProfileReference, StudyModelReference,
+    StudyPipelineDocument, StudyPipelineNode, StudyPipelineNodeSource, StudyPlan,
+    StudyPlanMigrationDefaults, StudyPrimitiveStageKind, StudySolverConfigReference, StudyStepKind,
+    SweepAxisGenerator, SweepAxisSpec, SweepCombinator, SweepComputeRoutingSpec,
     SweepInitialStateSeed, SweepInvalidationScope, SweepLoopNode, SweepStatePolicy,
-    STUDY_PIPELINE_VERSION_V3,
+    CANONICAL_SWEEP_SI_UNITS, MAX_SWEEP_AXIS_SAMPLES, STUDY_PIPELINE_VERSION_V3,
 };
 use fullmag_ir::{
     ModeTrackingIR, ModeTrackingMethodIR, ParametricModeTrackingIR, PlaquetteHolonomyWarningIR,
@@ -477,4 +478,210 @@ fn shared_parametric_tracking_ir_types_round_trip_and_validate() {
         to_stage_id: "eq".into(),
         to_port: "initial_state".into(),
     };
+}
+
+#[test]
+fn axis_generators_reject_huge_counts_without_oom_and_handle_extreme_symmetric_peak() {
+    let huge_generators = [
+        SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1.0,
+            count: u32::MAX as usize,
+        },
+        SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1.0,
+            count: MAX_SWEEP_AXIS_SAMPLES + 1,
+        },
+        SweepAxisGenerator::Logspace {
+            start_si: 1.0,
+            stop_si: 10.0,
+            count: u32::MAX as usize,
+        },
+        SweepAxisGenerator::SymmetricLoop {
+            peak_si: 1.0,
+            points_per_branch: u32::MAX as usize,
+        },
+        SweepAxisGenerator::SymmetricLoop {
+            peak_si: 1.0,
+            points_per_branch: usize::MAX,
+        },
+        SweepAxisGenerator::SymmetricLoop {
+            peak_si: 1.0,
+            points_per_branch: (MAX_SWEEP_AXIS_SAMPLES / 2) + 2,
+        },
+    ];
+
+    for gen in huge_generators {
+        assert!(
+            gen.expected_len().is_err(),
+            "generator {gen:?} must reject huge sample count before allocation"
+        );
+        assert!(
+            gen.expand_values_si().is_err(),
+            "expand_values_si must fail cleanly without panicking for {gen:?}"
+        );
+        let axis = SweepAxisSpec {
+            name: "B_x".into(),
+            target_path: "interactions.zeeman.field_a_per_m[0]".into(),
+            expression: None,
+            generator: gen,
+            si_unit: "A/m".into(),
+            display_unit: None,
+            values_si: vec![0.0],
+        };
+        assert!(
+            axis.validate().is_err(),
+            "SweepAxisSpec::validate must fail cleanly before expansion"
+        );
+    }
+
+    // Overflow-safe SymmetricLoop near f64::MAX
+    let extreme_sym = SweepAxisGenerator::SymmetricLoop {
+        peak_si: f64::MAX,
+        points_per_branch: 3,
+    };
+    let vals = extreme_sym
+        .expand_values_si()
+        .expect("factored SymmetricLoop near f64::MAX must stay finite");
+    assert_eq!(vals.len(), 5);
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert_eq!(vals[0], f64::MAX);
+    assert_eq!(vals[1], 0.0);
+    assert_eq!(vals[2], -f64::MAX);
+    assert_eq!(vals[3], 0.0);
+    assert_eq!(vals[4], f64::MAX);
+}
+
+#[test]
+fn sweep_node_requires_v3_version_and_validates_during_from_pipeline_and_scene_validation() {
+    let valid_sweep = SweepLoopNode {
+        id: "loop_a".into(),
+        label: "Loop A".into(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![SweepAxisSpec {
+            name: "B_x".into(),
+            target_path: "interactions.zeeman.field_a_per_m[0]".into(),
+            expression: None,
+            generator: SweepAxisGenerator::Linspace {
+                start_si: 0.0,
+                stop_si: 100.0,
+                count: 2,
+            },
+            si_unit: "A/m".into(),
+            display_unit: Some("T".into()),
+            values_si: vec![0.0, 100.0],
+        }],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![StudyPipelineNode::Primitive(PrimitiveStageNode {
+            id: "eq".into(),
+            label: "Relax".into(),
+            enabled: true,
+            notes: None,
+            source: None,
+            stage_kind: StudyPrimitiveStageKind::Relax,
+            payload: BTreeMap::new(),
+        })],
+    };
+
+    // Sweep directly in v1 or v2, or nested in Group in v2 -> must fail closed
+    for legacy_version in ["study_pipeline.v1", "study_pipeline.v2"] {
+        let direct_doc = StudyPipelineDocument {
+            version: legacy_version.into(),
+            nodes: vec![StudyPipelineNode::Sweep(valid_sweep.clone())],
+        };
+        assert!(
+            StudyPlan::from_pipeline("bad-ver", 1, &direct_doc, &migration_defaults()).is_err(),
+            "Sweep in {legacy_version} must fail StudyPlan::from_pipeline"
+        );
+        let mut scene = SceneDocument::default();
+        scene.study.study_pipeline = Some(direct_doc);
+        assert!(
+            validate_scene_document_for_authoring(&scene).is_err(),
+            "Sweep in {legacy_version} must fail validate_scene_document_for_authoring"
+        );
+
+        let grouped_doc = StudyPipelineDocument {
+            version: legacy_version.into(),
+            nodes: vec![StudyPipelineNode::Group(StageGroupNode {
+                id: "grp".into(),
+                label: "Group".into(),
+                enabled: true,
+                notes: None,
+                source: None,
+                collapsed: false,
+                children: vec![StudyPipelineNode::Sweep(valid_sweep.clone())],
+            })],
+        };
+        assert!(
+            StudyPlan::from_pipeline("bad-ver-grp", 1, &grouped_doc, &migration_defaults())
+                .is_err(),
+            "Grouped Sweep in {legacy_version} must fail StudyPlan::from_pipeline"
+        );
+        let mut grouped_scene = SceneDocument::default();
+        grouped_scene.study.study_pipeline = Some(grouped_doc);
+        assert!(
+            validate_scene_document_for_authoring(&grouped_scene).is_err(),
+            "Grouped Sweep in {legacy_version} must fail validate_scene_document_for_authoring"
+        );
+    }
+
+    // Invalid SweepLoopNode inside study_pipeline.v3 must fail StudyPlan::from_pipeline
+    let mut bad_sweep = valid_sweep.clone();
+    bad_sweep.compute_routing = Some(SweepComputeRoutingSpec {
+        default: "local".into(),
+        stage_kind_routes: BTreeMap::new(),
+        max_workers: Some(0),
+    });
+    let invalid_v3 = StudyPipelineDocument {
+        version: STUDY_PIPELINE_VERSION_V3.into(),
+        nodes: vec![StudyPipelineNode::Sweep(bad_sweep)],
+    };
+    assert!(
+        StudyPlan::from_pipeline("invalid-v3", 1, &invalid_v3, &migration_defaults()).is_err(),
+        "invalid SweepLoopNode must fail StudyPlan::from_pipeline"
+    );
+
+    // Reject display-only units in si_unit and accept every canonical SI unit
+    for display_unit in ["T", "mT", "GHz", "deg", "nm", " A/m", ""] {
+        let mut bad_unit_axis = valid_sweep.axes[0].clone();
+        bad_unit_axis.si_unit = display_unit.into();
+        assert!(
+            bad_unit_axis.validate().is_err(),
+            "display-only or invalid si_unit '{display_unit}' must be rejected"
+        );
+    }
+    for &canonical in CANONICAL_SWEEP_SI_UNITS {
+        let mut ok_axis = valid_sweep.axes[0].clone();
+        ok_axis.si_unit = canonical.into();
+        assert!(
+            ok_axis.validate().is_ok(),
+            "canonical SI unit '{canonical}' must be accepted"
+        );
+    }
+
+    // Multiple sibling enabled nested sweeps rejected consistently by validate() and total_case_count()
+    let mut inner_b = valid_sweep.clone();
+    inner_b.id = "inner_b".into();
+    inner_b.axes[0].name = "B_y".into();
+    let mut inner_c = valid_sweep.clone();
+    inner_c.id = "inner_c".into();
+    inner_c.axes[0].name = "B_z".into();
+    let mut multi_nested = valid_sweep;
+    multi_nested.id = "outer_multi".into();
+    multi_nested.children = vec![
+        StudyPipelineNode::Sweep(inner_b),
+        StudyPipelineNode::Sweep(inner_c),
+    ];
+    assert!(multi_nested.total_case_count().is_err());
+    assert!(multi_nested.validate().is_err());
 }

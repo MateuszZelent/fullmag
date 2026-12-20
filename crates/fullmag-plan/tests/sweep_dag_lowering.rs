@@ -639,3 +639,176 @@ fn pipelined_continuation_validation_and_limits_fail_closed() {
     assert_eq!(cont_dag.predecessors_of("case_0001::run"), vec!["case_0001::relax"]);
 }
 
+#[test]
+fn carry_port_guards_and_nested_continuation_and_stage_id_hygiene_fail_closed() {
+    // 1. Independent rejects ANY non-null/non-empty carry_from_port or carry_port payload
+    for (key, val) in [
+        ("carry_from_port", json!("eq::final_state")),
+        (
+            "carry_from_port",
+            json!({ "from_stage_id": "eq", "from_port": "final_state" }),
+        ),
+        (
+            "carry_port",
+            json!({ "from_stage_id": "eq", "to_stage_id": "eq" }),
+        ),
+    ] {
+        let loop_node = SweepLoopNode {
+            id: "indep_carry".into(),
+            label: "Indep Carry".into(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![linspace_axis("B_x", "zeeman.field[0]", 0.0, 10.0, 3)],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![primitive_node(
+                "eq",
+                StudyPrimitiveStageKind::Relax,
+                BTreeMap::from([(key.into(), val.clone())]),
+            )],
+        };
+        assert!(
+            expand_sweep_execution_dag(&loop_node).is_err(),
+            "Independent must reject {key}={val}"
+        );
+    }
+
+    // 2. PipelinedContinuation rejects downstream spectral consumer requesting inter-case carry
+    for (key, val) in [
+        ("carry_from_port", json!("eigen::modes")),
+        (
+            "carry_port",
+            json!({ "from_stage_id": "eigen", "from_port": "modes" }),
+        ),
+        ("initial_state", json!("previous_step_equilibrium")),
+    ] {
+        let loop_node = SweepLoopNode {
+            id: "pipe_stateful_consumer".into(),
+            label: "Stateful Consumer".into(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![linspace_axis("B_x", "zeeman.field[0]", 0.0, 10.0, 3)],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::PipelinedContinuation {
+                carry_ports: vec![PortCarryRule {
+                    from_stage_id: "eq".into(),
+                    from_port: "final_state".into(),
+                    to_stage_id: "eq".into(),
+                    to_port: "initial_state".into(),
+                }],
+                rollback_supervisor: None,
+                sequential_prefix_until_stage_id: "eq".into(),
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![
+                primitive_node("eq", StudyPrimitiveStageKind::Relax, BTreeMap::new()),
+                primitive_node(
+                    "eigen",
+                    StudyPrimitiveStageKind::Eigenmodes,
+                    BTreeMap::from([(key.into(), val.clone())]),
+                ),
+            ],
+        };
+        assert!(
+            expand_sweep_execution_dag(&loop_node).is_err(),
+            "PipelinedContinuation must reject downstream consumer carrying state via {key}={val}"
+        );
+    }
+
+    // 3. Outer Continuation wrapping a nested sweep with non-empty carry_ports must fail closed
+    let inner = SweepLoopNode {
+        id: "inner_field".into(),
+        label: "Inner Field".into(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![linspace_axis("B_x", "zeeman.field[0]", 0.0, 10.0, 3)],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Continuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "eq".into(),
+                from_port: "final_state".into(),
+                to_stage_id: "eq".into(),
+                to_port: "initial_state".into(),
+            }],
+            rollback_supervisor: None,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![primitive_node(
+            "eq",
+            StudyPrimitiveStageKind::Relax,
+            BTreeMap::new(),
+        )],
+    };
+    let outer_bad_carry = SweepLoopNode {
+        id: "outer_cont".into(),
+        label: "Outer Cont".into(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![linspace_axis("theta", "interactions.zeeman.angle_rad", 0.0, 1.0, 2)],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Continuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "eq".into(),
+                from_port: "final_state".into(),
+                to_stage_id: "eq".into(),
+                to_port: "initial_state".into(),
+            }],
+            rollback_supervisor: None,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![StudyPipelineNode::Sweep(inner)],
+    };
+    assert!(
+        expand_sweep_execution_dag(&outer_bad_carry).is_err(),
+        "outer Continuation wrapping nested sweep with explicit carry_ports must fail closed"
+    );
+
+    // 4. Child PrimitiveStageNode with empty, untrimmed, or '::'-containing id fails closed
+    for bad_stage_id in ["", "   ", " eq", "eq::nested"] {
+        let bad_stage_loop = SweepLoopNode {
+            id: "bad_stage_id_loop".into(),
+            label: "Bad Stage ID".into(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![linspace_axis("B_x", "zeeman.field[0]", 0.0, 10.0, 2)],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![primitive_node(
+                bad_stage_id,
+                StudyPrimitiveStageKind::Relax,
+                BTreeMap::new(),
+            )],
+        };
+        assert!(
+            expand_sweep_execution_dag(&bad_stage_loop).is_err(),
+            "stage id '{bad_stage_id}' must be rejected fail-closed"
+        );
+    }
+}
+

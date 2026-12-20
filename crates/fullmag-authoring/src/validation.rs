@@ -4372,13 +4372,14 @@ fn validate_study_pipeline_document(
             document.version
         )));
     }
-    validate_study_pipeline_nodes(&document.nodes, &mut BTreeSet::new())?;
+    validate_study_pipeline_nodes(&document.nodes, &mut BTreeSet::new(), &document.version)?;
     Ok(())
 }
 
 fn validate_study_pipeline_nodes(
     nodes: &[StudyPipelineNode],
     node_ids: &mut BTreeSet<String>,
+    version: &str,
 ) -> Result<(), SceneDocumentValidationError> {
     for node in nodes {
         match node {
@@ -4442,9 +4443,16 @@ fn validate_study_pipeline_nodes(
                         node.id
                     )));
                 }
-                validate_study_pipeline_nodes(&node.children, node_ids)?;
+                validate_study_pipeline_nodes(&node.children, node_ids, version)?;
             }
             StudyPipelineNode::Sweep(node) => {
+                if version != crate::STUDY_PIPELINE_VERSION_V3 {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "study pipeline sweep node '{}' requires version '{}', got '{version}'",
+                        node.id,
+                        crate::STUDY_PIPELINE_VERSION_V3
+                    )));
+                }
                 if node.id.trim().is_empty() {
                     return Err(SceneDocumentValidationError::new(
                         "study pipeline sweep node ids must not be empty",
@@ -4463,7 +4471,7 @@ fn validate_study_pipeline_nodes(
                     )));
                 }
                 node.validate().map_err(SceneDocumentValidationError::new)?;
-                validate_study_pipeline_nodes(&node.children, node_ids)?;
+                validate_study_pipeline_nodes(&node.children, node_ids, version)?;
             }
         }
     }

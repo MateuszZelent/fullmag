@@ -6286,6 +6286,9 @@ fn has_authored_fem_relax_eigen_handoff_pipeline(scene: &fullmag_authoring::Scen
                         return true;
                     }
                 }
+                StudyPipelineNode::Sweep(node) if node.enabled => {
+                    *previous_task = None;
+                }
                 StudyPipelineNode::Primitive(_)
                 | StudyPipelineNode::Macro(_)
                 | StudyPipelineNode::Group(_)
@@ -6348,6 +6351,50 @@ fn fem_relax_eigen_pipeline_uses_authored_enabled_task_order_for_source_capture(
                 eigen.clone(),
             ],
             false,
+        ),
+        (
+            vec![
+                relax.clone(),
+                serde_json::json!({
+                    "node_kind": "sweep",
+                    "id": "mid_sweep",
+                    "label": "Mid Sweep",
+                    "enabled": true,
+                    "axes": [{
+                        "name": "B_x",
+                        "target_path": "interactions.zeeman.field_a_per_m[0]",
+                        "generator": {"kind": "linspace", "start_si": 0.0, "stop_si": 100.0, "count": 2},
+                        "si_unit": "A/m",
+                        "values_si": [0.0, 100.0]
+                    }],
+                    "state_policy": {"kind": "independent"},
+                    "children": [relax.clone()]
+                }),
+                eigen.clone(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                relax.clone(),
+                serde_json::json!({
+                    "node_kind": "sweep",
+                    "id": "disabled_mid_sweep",
+                    "label": "Disabled Mid Sweep",
+                    "enabled": false,
+                    "axes": [{
+                        "name": "B_x",
+                        "target_path": "interactions.zeeman.field_a_per_m[0]",
+                        "generator": {"kind": "linspace", "start_si": 0.0, "stop_si": 100.0, "count": 2},
+                        "si_unit": "A/m",
+                        "values_si": [0.0, 100.0]
+                    }],
+                    "state_policy": {"kind": "independent"},
+                    "children": [relax.clone()]
+                }),
+                eigen.clone(),
+            ],
+            true,
         ),
     ];
 

@@ -9,6 +9,17 @@ pub use fullmag_ir::{
 
 pub const STUDY_PIPELINE_VERSION_V3: &str = "study_pipeline.v3";
 
+/// Hard upper bound on sample points produced by a single sweep axis generator,
+/// preventing unbounded heap allocation from untrusted JSON counts.
+pub const MAX_SWEEP_AXIS_SAMPLES: usize = 10_000;
+
+/// Canonical SI unit strings permitted on `SweepAxisSpec::si_unit` (spec §2.2).
+/// Display-only units (such as `"T"`, `"mT"`, `"GHz"`, `"deg"`) belong strictly
+/// in `display_unit`.
+pub const CANONICAL_SWEEP_SI_UNITS: &[&str] = &[
+    "A/m", "rad/m", "Hz", "rad", "m", "A/m^2", "J/m^3", "J/m^2", "K", "1",
+];
+
 use crate::scene::{
     MagnetizationMapping, SceneMaterialParameterAssignment, SceneObjectRegion, TextureTransform3D,
 };
@@ -554,9 +565,52 @@ pub enum SweepAxisGenerator {
 }
 
 impl SweepAxisGenerator {
+    /// Compute the deterministic sample count produced by this generator and
+    /// enforce `1..=MAX_SWEEP_AXIS_SAMPLES` before any allocation occurs.
+    pub fn expected_len(&self) -> Result<usize, String> {
+        let len = match self {
+            Self::Linspace { count, .. } => {
+                if *count == 0 {
+                    return Err("linspace count must be >= 1".to_string());
+                }
+                *count
+            }
+            Self::Logspace { count, .. } => {
+                if *count == 0 {
+                    return Err("logspace count must be >= 1".to_string());
+                }
+                *count
+            }
+            Self::ExplicitList { values_si } => {
+                if values_si.is_empty() {
+                    return Err("explicit_list values_si must not be empty".to_string());
+                }
+                values_si.len()
+            }
+            Self::SymmetricLoop {
+                points_per_branch, ..
+            } => {
+                if *points_per_branch < 2 {
+                    return Err("symmetric_loop points_per_branch must be >= 2".to_string());
+                }
+                points_per_branch
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| "symmetric_loop length overflow".to_string())?
+            }
+        };
+        if len > MAX_SWEEP_AXIS_SAMPLES {
+            return Err(format!(
+                "sweep axis generator sample count {len} exceeds maximum allowed {MAX_SWEEP_AXIS_SAMPLES}"
+            ));
+        }
+        Ok(len)
+    }
+
     /// Expand this axis generator deterministically into SI sample coordinates,
     /// preserving declared scan order (including descending scans and single-point scans).
     pub fn expand_values_si(&self) -> Result<Vec<f64>, String> {
+        let expected_len = self.expected_len()?;
         match self {
             Self::Linspace {
                 start_si,
@@ -566,14 +620,11 @@ impl SweepAxisGenerator {
                 if !start_si.is_finite() || !stop_si.is_finite() {
                     return Err("linspace start_si and stop_si must be finite".to_string());
                 }
-                if *count == 0 {
-                    return Err("linspace count must be >= 1".to_string());
-                }
                 if *count == 1 {
                     return Ok(vec![*start_si]);
                 }
                 let denom = (*count - 1) as f64;
-                let mut out = Vec::with_capacity(*count);
+                let mut out = Vec::with_capacity(expected_len);
                 for i in 0..*count {
                     let value = if i == 0 {
                         *start_si
@@ -602,16 +653,13 @@ impl SweepAxisGenerator {
                         "logspace start_si and stop_si must be strictly positive".to_string()
                     );
                 }
-                if *count == 0 {
-                    return Err("logspace count must be >= 1".to_string());
-                }
                 if *count == 1 {
                     return Ok(vec![*start_si]);
                 }
                 let log_start = start_si.ln();
                 let log_stop = stop_si.ln();
                 let denom = (*count - 1) as f64;
-                let mut out = Vec::with_capacity(*count);
+                let mut out = Vec::with_capacity(expected_len);
                 for i in 0..*count {
                     let value = if i == 0 {
                         *start_si
@@ -628,9 +676,6 @@ impl SweepAxisGenerator {
                 Ok(out)
             }
             Self::ExplicitList { values_si } => {
-                if values_si.is_empty() {
-                    return Err("explicit_list values_si must not be empty".to_string());
-                }
                 for (i, value) in values_si.iter().enumerate() {
                     if !value.is_finite() {
                         return Err(format!(
@@ -649,24 +694,22 @@ impl SweepAxisGenerator {
                         "symmetric_loop peak_si must be finite and strictly positive".to_string(),
                     );
                 }
-                if *points_per_branch < 2 {
-                    return Err("symmetric_loop points_per_branch must be >= 2".to_string());
-                }
                 let denom = (*points_per_branch - 1) as f64;
-                let total = points_per_branch
-                    .checked_mul(2)
-                    .and_then(|v| v.checked_sub(1))
-                    .ok_or_else(|| "symmetric_loop length overflow".to_string())?;
-                let mut out = Vec::with_capacity(total);
-                // Descending branch: +peak_si -> -peak_si
+                let mut out = Vec::with_capacity(expected_len);
+                // Descending branch: +peak_si -> -peak_si (factored to avoid 2.0 * peak_si overflow)
                 for i in 0..*points_per_branch {
                     let value = if i == 0 {
                         *peak_si
                     } else if i + 1 == *points_per_branch {
                         -*peak_si
                     } else {
-                        *peak_si - 2.0 * (*peak_si) * (i as f64 / denom)
+                        *peak_si * (1.0 - 2.0 * (i as f64 / denom))
                     };
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "symmetric_loop produced non-finite value at descending index {i}"
+                        ));
+                    }
                     out.push(value);
                 }
                 // Ascending branch: -peak_si -> +peak_si (skipping duplicate turnaround vertex)
@@ -674,8 +717,13 @@ impl SweepAxisGenerator {
                     let value = if i + 1 == *points_per_branch {
                         *peak_si
                     } else {
-                        -*peak_si + 2.0 * (*peak_si) * (i as f64 / denom)
+                        *peak_si * (2.0 * (i as f64 / denom) - 1.0)
                     };
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "symmetric_loop produced non-finite value at ascending index {i}"
+                        ));
+                    }
                     out.push(value);
                 }
                 Ok(out)
@@ -719,30 +767,36 @@ impl SweepAxisSpec {
                 self.name
             ));
         }
-        if self.si_unit.trim().is_empty() {
+        if !CANONICAL_SWEEP_SI_UNITS.contains(&self.si_unit.as_str()) {
             return Err(format!(
-                "sweep axis '{}' si_unit must not be empty",
-                self.name
+                "sweep axis '{}' si_unit '{}' is not a canonical SI unit (allowed: {}; display-only units belong in display_unit)",
+                self.name,
+                self.si_unit,
+                CANONICAL_SWEEP_SI_UNITS.join(", ")
             ));
         }
-        let expected = self
-            .generator
-            .expand_values_si()
-            .map_err(|err| format!("sweep axis '{}' generator error: {err}", self.name))?;
         if self.values_si.is_empty() {
             return Err(format!(
                 "sweep axis '{}' values_si must not be empty",
                 self.name
             ));
         }
-        if self.values_si.len() != expected.len() {
+        let expected_len = self
+            .generator
+            .expected_len()
+            .map_err(|err| format!("sweep axis '{}' generator error: {err}", self.name))?;
+        if self.values_si.len() != expected_len {
             return Err(format!(
                 "sweep axis '{}' values_si length {} does not match generator length {}",
                 self.name,
                 self.values_si.len(),
-                expected.len()
+                expected_len
             ));
         }
+        let expected = self
+            .generator
+            .expand_values_si()
+            .map_err(|err| format!("sweep axis '{}' generator error: {err}", self.name))?;
         for (idx, (actual, exp)) in self.values_si.iter().zip(expected.iter()).enumerate() {
             if !actual.is_finite() {
                 return Err(format!(
@@ -891,34 +945,41 @@ impl SweepLoopNode {
         }
     }
 
-    /// Count total expanded cases across this loop and any enabled nested sweep children.
-    pub fn total_case_count(&self) -> Result<usize, String> {
-        fn nested_sweep_multiplier(nodes: &[StudyPipelineNode]) -> Result<usize, String> {
-            let mut multiplier = 1_usize;
+    fn enabled_nested_sweeps(&self) -> Vec<&SweepLoopNode> {
+        fn collect<'a>(nodes: &'a [StudyPipelineNode], out: &mut Vec<&'a SweepLoopNode>) {
             for node in nodes {
                 match node {
-                    StudyPipelineNode::Sweep(child) if child.enabled => {
-                        let sub = child.total_case_count()?;
-                        multiplier = multiplier.checked_mul(sub).ok_or_else(|| {
-                            format!("nested sweep '{}' case count overflowed usize", child.id)
-                        })?;
-                    }
+                    StudyPipelineNode::Sweep(child) if child.enabled => out.push(child),
                     StudyPipelineNode::Group(group) if group.enabled => {
-                        let sub = nested_sweep_multiplier(&group.children)?;
-                        multiplier = multiplier.checked_mul(sub).ok_or_else(|| {
-                            format!("nested group '{}' case count overflowed usize", group.id)
-                        })?;
+                        collect(&group.children, out);
                     }
                     _ => {}
                 }
             }
-            Ok(multiplier)
         }
+        let mut out = Vec::new();
+        collect(&self.children, &mut out);
+        out
+    }
 
+    /// Count total expanded cases across this loop and any enabled nested sweep child.
+    /// Rejects multiple sibling nested sweeps at the same level consistently with the DAG planner.
+    pub fn total_case_count(&self) -> Result<usize, String> {
         let local = self.axis_case_count()?;
-        let nested = nested_sweep_multiplier(&self.children)?;
+        let nested = self.enabled_nested_sweeps();
+        if nested.len() > 1 {
+            return Err(format!(
+                "sweep '{}' contains {} enabled sibling nested sweeps; at most 1 nested sweep per level is supported",
+                self.id,
+                nested.len()
+            ));
+        }
+        let multiplier = match nested.first() {
+            Some(child) => child.total_case_count()?,
+            None => 1,
+        };
         local
-            .checked_mul(nested)
+            .checked_mul(multiplier)
             .ok_or_else(|| format!("sweep '{}' total case count overflowed usize", self.id))
     }
 
@@ -1007,6 +1068,18 @@ impl SweepLoopNode {
                 self.id
             ));
         }
+        let nested = self.enabled_nested_sweeps();
+        if nested.len() > 1 {
+            return Err(format!(
+                "sweep '{}' contains {} enabled sibling nested sweeps; at most 1 nested sweep per level is supported",
+                self.id,
+                nested.len()
+            ));
+        }
+        if let Some(child) = nested.first() {
+            child.validate()?;
+        }
+        let _ = self.total_case_count()?;
         Ok(())
     }
 }
