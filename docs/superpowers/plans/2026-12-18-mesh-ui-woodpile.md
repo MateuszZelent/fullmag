@@ -175,6 +175,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `8432a3b173ce11c3267223fc17e6282546cfac5c` — aktualizacja raportu i dokumentacji publicznej z rozróżnieniem wcześniejszych przebiegów Ni oraz poprawki operatora. Sprawdzono linki, mapy źródeł i pokrycie 89/89 wcześniejszych commitów.
 - `d74aeade983b47b0ed585c4dd9c18952d16449c3` — [w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50680381815/job/156384891833) przeszły walidacja ABI i test produkcyjnej odpowiedzi makrospinu z obiema konwencjami czasu. Drugi program C++ nie odnalazł źródeł z katalogu kompilacji. Ustalono katalog roboczy CTest tylko dla tego programu. Odtworzono nieudane wyszukiwanie i sprawdzono 22 warunki źródłowe po zmianie. Test pochodnej momentu oraz integracja z Rust wymagają potwierdzenia po ponowieniu CI.
 
+- `e51a40a028e113b057c0cf956853ce33b0f25eab` — raport z pierwszego wykonania testu fazy i konfiguracji katalogu CTest. Sprawdzono 91/91 wcześniejszych commitów.
+- `6d5b14097288fb3d50cd8e67beaecd161b1c9bbb` — po zmianie katalogu [test CI](https://github.com/MateuszZelent/fullmag/actions/runs/50682124333/job/156390487971) odnalazł źródła i doszedł do porównania z PETSc. W tym profilu kompilacji biblioteka jest wyłączona. Dwa testy wymagają teraz jawnego odrzucenia próby z PETSc w takiej konfiguracji. Niezależne porównanie modalne z gęstą macierzą pozostaje wykonywane. Sprawdzono zachowanie trzech zestawów wejść, warunków porównania dla pełnego stosu i 22 asercji źródłowych. Wykonanie wymaga kolejnego przebiegu CI.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
