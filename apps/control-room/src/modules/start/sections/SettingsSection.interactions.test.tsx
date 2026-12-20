@@ -174,5 +174,43 @@ it("requires confirmation before restoring appearance and keeps the local author
   expect(homeAppearance.getSnapshot().motion).toBe(false);
   const confirm = document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!;
   await act(async () => confirm.click());
-  expect(homeAppearance.getSnapshot()).toMatchObject({ author, density: "comfortable", motion: true });
+  expect(homeAppearance.getSnapshot()).toMatchObject({ author, density: "comfortable", motion: true, motionMode: "system" });
+});
+
+it("lets the user select System, Always on, or Off motion policy and warns when OS reduced motion is active", async () => {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+  try {
+    await act(async () => root.render(
+      <ThemeProvider>
+        <SettingsSection
+          authorName="Desktop author"
+          compute={{ preferredBackend: "cpu", cpuThreads: 4, gpus: [], warnings: [] }}
+          recent={recent}
+        />
+      </ThemeProvider>,
+    ));
+    expect(host.textContent).toContain("System reduced motion is active");
+    const motionGroup = host.querySelector<HTMLElement>('[role="radiogroup"][aria-label="Motion"]')!;
+    const alwaysOn = Array.from(motionGroup.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent === "Always on")!;
+    await act(async () => alwaysOn.click());
+    expect(homeAppearance.getSnapshot()).toMatchObject({ motion: true, motionMode: "always" });
+    expect(host.textContent).not.toContain("System reduced motion is active");
+    const off = Array.from(motionGroup.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent === "Off")!;
+    await act(async () => off.click());
+    expect(homeAppearance.getSnapshot()).toMatchObject({ motion: false, motionMode: "off" });
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
 });
