@@ -1382,9 +1382,9 @@ mod accepted_live_observation_shape_tests {
 const ACCEPTED_WORKER_CLAIM_RETRY_LIMIT: Duration = fullmag_runtime_control::WORKER_STORE_WRITER_WAIT;
 const ACCEPTED_WORKER_CLAIM_RETRY_DELAY: Duration = Duration::from_millis(10);
 const ACCEPTED_WORKER_GPU_INVENTORY_RETRY_LIMIT: Duration = Duration::from_secs(30);
-const ACCEPTED_WORKER_GPU_INVENTORY_RETRY_DELAY: Duration = Duration::from_secs(1);
-const ACCEPTED_WORKER_GPU_WRITER_RETRY_MIN_DELAY: Duration = Duration::from_millis(5);
-const ACCEPTED_WORKER_GPU_WRITER_RETRY_MAX_DELAY: Duration = Duration::from_millis(40);
+const ACCEPTED_WORKER_SAMPLE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MIN_DELAY: Duration = Duration::from_millis(5);
+const ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MAX_DELAY: Duration = Duration::from_millis(40);
 
 pub(crate) struct AcceptedRunnerExecution {
     pub(crate) terminal_publication: Option<fullmag_runtime_control::PreparedTerminalPublicationV4>,
@@ -1744,18 +1744,19 @@ fn verify_host_worker_launch_for_claim(
             || ledger.validate_runtime_generation(expected_generation),
         )?;
     }
-    let reservation = if lease.kind == fullmag_session::FmsResourceKind::Gpu {
-        retry_worker_gpu_launch_validation(
-            store,
-            claim.run_id.as_str(),
-            claim.task_id.as_str(),
-            || ledger.validate_worker_launch(store, &lease, &token),
-        )?
+    let retry_limit = if lease.kind == fullmag_session::FmsResourceKind::Gpu {
+        ACCEPTED_WORKER_GPU_INVENTORY_RETRY_LIMIT
     } else {
-        retry_worker_claim_store_busy(store, claim.run_id.as_str(), claim.task_id.as_str(), || {
-            ledger.validate_worker_launch(store, &lease, &token)
-        })?
+        ACCEPTED_WORKER_CLAIM_RETRY_LIMIT
     };
+    let reservation = retry_worker_launch_validation(
+        store,
+        claim.run_id.as_str(),
+        claim.task_id.as_str(),
+        || ledger.validate_worker_launch(store, &lease, &token),
+        retry_limit,
+        std::thread::sleep,
+    )?;
     if lease.kind == fullmag_session::FmsResourceKind::Gpu {
         if reservation.exclusive_gpu_uuids.len() != 1
             || reservation.gpu_vram_bytes_by_uuid.len() != 1
@@ -1787,29 +1788,11 @@ fn verify_host_worker_launch_for_claim(
     Ok(None)
 }
 
-/// A GPU launch permit is one-shot, but the inventory sampler may publish a
-/// transient unavailable observation between supervisor authorization and
-/// this worker-side validation. Retry only that typed probe state (and native
-/// writer contention); every poll rechecks the same token, lease, owner,
-/// generation, UUID, and current inventory. Locks from a failed validation
-/// are released before sleeping.
-fn retry_worker_gpu_launch_validation<T>(
-    store: &SessionStore,
-    run_id: &str,
-    task_id: &str,
-    operation: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    retry_worker_gpu_launch_validation_with_sleep(
-        store,
-        run_id,
-        task_id,
-        operation,
-        ACCEPTED_WORKER_GPU_INVENTORY_RETRY_LIMIT,
-        |delay| std::thread::sleep(delay),
-    )
-}
-
-fn retry_worker_gpu_launch_validation_with_sleep<T>(
+/// A consumed launch permit can be revalidated without replaying Start.
+/// An expired sample from the same owner, transient GPU inventory and store
+/// contention are retryable. Every poll checks cancellation and revalidates
+/// the original lease and token. No ledger locks are held while sleeping.
+fn retry_worker_launch_validation<T>(
     store: &SessionStore,
     run_id: &str,
     task_id: &str,
@@ -1820,6 +1803,7 @@ fn retry_worker_gpu_launch_validation_with_sleep<T>(
     let deadline = Instant::now() + retry_limit;
     let mut writer_busy_observations = 0_u32;
     let mut transient_inventory_observations = 0_u32;
+    let mut expired_sample_observations = 0_u32;
     let mut reported_wait = false;
     loop {
         let cancellation_intent = match store.read_task_cancellation_intent(run_id, task_id) {
@@ -1827,26 +1811,27 @@ fn retry_worker_gpu_launch_validation_with_sleep<T>(
             Err(error) if is_store_writer_busy(&error) => {
                 writer_busy_observations = writer_busy_observations.saturating_add(1);
                 if Instant::now() >= deadline {
-                    return Err(gpu_launch_validation_timeout(
+                    return Err(worker_launch_validation_timeout(
                         error,
                         writer_busy_observations,
                         transient_inventory_observations,
+                        expired_sample_observations,
                     ));
                 }
                 if !reported_wait {
                     eprintln!(
-                        "accepted worker waiting for GPU launch validation (session-store writer is busy)"
+                        "accepted worker waiting for launch validation (session-store writer is busy)"
                     );
                     reported_wait = true;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                sleep(accepted_gpu_launch_writer_retry_delay(writer_busy_observations - 1)
+                sleep(accepted_launch_writer_retry_delay(writer_busy_observations - 1)
                     .min(remaining));
                 continue;
             }
             Err(error) => {
                 return Err(error).context(
-                    "failed to check durable cancellation before accepted GPU worker launch",
+                    "failed to check durable cancellation before accepted worker launch",
                 );
             }
         };
@@ -1858,25 +1843,33 @@ fn retry_worker_gpu_launch_validation_with_sleep<T>(
             Err(error) => {
                 let writer_busy = is_store_writer_busy(&error);
                 let inventory_reason = transient_gpu_inventory_reason(&error);
-                if !writer_busy && inventory_reason.is_none() {
+                let expired = error.is::<fullmag_session::host_resource_ledger::ComputeNodeSampleExpired>();
+                if !writer_busy && !expired && inventory_reason.is_none() {
                     return Err(error);
                 }
                 let retry_delay = if writer_busy {
                     writer_busy_observations = writer_busy_observations.saturating_add(1);
-                    accepted_gpu_launch_writer_retry_delay(writer_busy_observations - 1)
+                    accepted_launch_writer_retry_delay(writer_busy_observations - 1)
+                } else if expired {
+                    expired_sample_observations = expired_sample_observations.saturating_add(1);
+                    ACCEPTED_WORKER_SAMPLE_RETRY_DELAY
                 } else {
                     transient_inventory_observations =
                         transient_inventory_observations.saturating_add(1);
-                    ACCEPTED_WORKER_GPU_INVENTORY_RETRY_DELAY
+                    ACCEPTED_WORKER_SAMPLE_RETRY_DELAY
                 };
                 if Instant::now() >= deadline {
-                    return Err(gpu_launch_validation_timeout(
+                    return Err(worker_launch_validation_timeout(
                         error,
                         writer_busy_observations,
                         transient_inventory_observations,
+                        expired_sample_observations,
                     ));
                 }
-                if let Some(reason) = inventory_reason {
+                if expired && !reported_wait {
+                    eprintln!("accepted worker waiting for a fresh compute-node sample");
+                    reported_wait = true;
+                } else if let Some(reason) = inventory_reason {
                     if !reported_wait {
                         eprintln!(
                             "accepted worker waiting for a fresh GPU inventory sample (probe reason: {reason:?})"
@@ -1885,7 +1878,7 @@ fn retry_worker_gpu_launch_validation_with_sleep<T>(
                     }
                 } else if !reported_wait {
                     eprintln!(
-                        "accepted worker waiting for GPU launch validation (session-store writer is busy)"
+                        "accepted worker waiting for launch validation (session-store writer is busy)"
                     );
                     reported_wait = true;
                 }
@@ -1896,31 +1889,32 @@ fn retry_worker_gpu_launch_validation_with_sleep<T>(
     }
 }
 
-fn accepted_gpu_launch_writer_retry_delay(retry_index: u32) -> Duration {
+fn accepted_launch_writer_retry_delay(retry_index: u32) -> Duration {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::thread::current().id().hash(&mut hasher);
     std::process::id().hash(&mut hasher);
     retry_index.hash(&mut hasher);
-    let min_ms = ACCEPTED_WORKER_GPU_WRITER_RETRY_MIN_DELAY.as_millis() as u64;
-    let span_ms = ACCEPTED_WORKER_GPU_WRITER_RETRY_MAX_DELAY
-        .saturating_sub(ACCEPTED_WORKER_GPU_WRITER_RETRY_MIN_DELAY)
+    let min_ms = ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MIN_DELAY.as_millis() as u64;
+    let span_ms = ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MAX_DELAY
+        .saturating_sub(ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MIN_DELAY)
         .as_millis() as u64
         + 1;
     Duration::from_millis(min_ms + hasher.finish() % span_ms)
 }
 
-fn gpu_launch_validation_timeout(
+fn worker_launch_validation_timeout(
     error: anyhow::Error,
     writer_busy_observations: u32,
     transient_inventory_observations: u32,
+    expired_sample_observations: u32,
 ) -> anyhow::Error {
     // StoreWriterBusy must not escape as an error source: callers wrap output
     // directory reservation in a generic store retry and would replay the
     // whole launch validation after its own deadline.
     anyhow::anyhow!(
-        "timed out waiting for current GPU inventory during accepted worker launch (store_writer_busy_observations={writer_busy_observations}, transient_gpu_inventory_observations={transient_inventory_observations}): {error:#}"
+        "timed out waiting for current inventory during accepted worker launch (store_writer_busy_observations={writer_busy_observations}, transient_gpu_inventory_observations={transient_inventory_observations}, expired_sample_observations={expired_sample_observations}): {error:#}"
     )
 }
 
@@ -6739,6 +6733,60 @@ mod accepted_worker_claim_retry_tests {
     }
 
     #[test]
+    fn woodpile_worker_rechecks_only_matching_expired_samples_before_launch() {
+        use fullmag_session::host_resource_ledger::{ComputeNodeSampleExpired, ComputeNodeSampleNotCurrent};
+
+        let (_directory, store) = gpu_validation_store();
+        let expired = || anyhow::Error::new(ComputeNodeSampleNotCurrent)
+            .context(ComputeNodeSampleExpired)
+            .context("compute node sample expired");
+        let probe = |first: anyhow::Error, limit: Duration| {
+            let mut first = Some(first);
+            let mut delays = Vec::new();
+            let result = retry_worker_launch_validation(
+                &store,
+                "run-worker-gpu-launch-retry",
+                "task-worker-gpu-launch-retry",
+                || first.take().map_or(Ok(7_u32), Err),
+                limit,
+                |delay| delays.push(delay),
+            );
+            (result, delays)
+        };
+        let (result, delays) = probe(expired(), Duration::from_secs(5));
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(delays.len(), 1);
+        assert!(!delays[0].is_zero());
+        for error in [
+            anyhow::Error::new(ComputeNodeSampleNotCurrent),
+            anyhow::anyhow!("compute node sample expired"),
+            anyhow::anyhow!("worker process has no matching durable host launch permit"),
+        ] {
+            let (result, delays) = probe(error, Duration::from_secs(5));
+            assert!(result.is_err() && delays.is_empty());
+        }
+        let (result, delays) = probe(expired(), Duration::ZERO);
+        assert!(delays.is_empty());
+        let error = result.unwrap_err();
+        assert!(!error.is::<ComputeNodeSampleExpired>());
+        assert!(error.to_string().contains("expired_sample_observations=1"));
+    }
+
+    #[test]
+    fn launch_validation_checks_cancellation_before_accessing_the_ledger() {
+        let (_directory, store) = cancellation_store();
+        let result: Result<()> = retry_worker_launch_validation(
+            &store,
+            "run-worker-claim-cancel",
+            "task-worker-claim-cancel",
+            || panic!("cancelled task must not be admitted"),
+            Duration::from_secs(5),
+            |_| panic!("cancelled task must not wait"),
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled by durable task cancellation"));
+    }
+
+    #[test]
     fn gpu_launch_validation_retries_a_real_writer_conflict_with_bounded_jitter() {
         let (_directory, store) = gpu_validation_store();
         let holder_store = SessionStore::open(store.root().to_path_buf()).unwrap();
@@ -6760,7 +6808,7 @@ mod accepted_worker_claim_retry_tests {
 
         let mut release_sender = Some(release_sender);
         let mut observed_delays = Vec::new();
-        let result = retry_worker_gpu_launch_validation_with_sleep(
+        let result = retry_worker_launch_validation(
             &store,
             "run-worker-gpu-launch-retry",
             "task-worker-gpu-launch-retry",
@@ -6794,29 +6842,29 @@ mod accepted_worker_claim_retry_tests {
             "fixture must observe and retry a typed native writer conflict"
         );
         assert!(observed_delays.iter().all(|delay| {
-            *delay >= ACCEPTED_WORKER_GPU_WRITER_RETRY_MIN_DELAY
-                && *delay <= ACCEPTED_WORKER_GPU_WRITER_RETRY_MAX_DELAY
+            *delay >= ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MIN_DELAY
+                && *delay <= ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MAX_DELAY
         }));
     }
 
     #[test]
     fn gpu_launch_writer_retry_delay_is_bounded_and_phase_varied() {
-        let first = accepted_gpu_launch_writer_retry_delay(0);
+        let first = accepted_launch_writer_retry_delay(0);
         assert_eq!(
             first,
-            accepted_gpu_launch_writer_retry_delay(0),
+            accepted_launch_writer_retry_delay(0),
             "the process/thread/attempt tuple gives a reproducible delay"
         );
         let delays = (0..128)
-            .map(accepted_gpu_launch_writer_retry_delay)
+            .map(accepted_launch_writer_retry_delay)
             .collect::<std::collections::BTreeSet<_>>();
         assert!(
             delays.len() > 20,
             "retry cadence should not stay phase-locked: {delays:?}"
         );
         assert!(delays.iter().all(|delay| {
-            *delay >= ACCEPTED_WORKER_GPU_WRITER_RETRY_MIN_DELAY
-                && *delay <= ACCEPTED_WORKER_GPU_WRITER_RETRY_MAX_DELAY
+            *delay >= ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MIN_DELAY
+                && *delay <= ACCEPTED_WORKER_LAUNCH_WRITER_RETRY_MAX_DELAY
         }));
     }
 
@@ -6827,7 +6875,7 @@ mod accepted_worker_claim_retry_tests {
         let validation_attempts = std::cell::Cell::new(0_u32);
         let result: anyhow::Result<()> = fullmag_runtime_control::retry_worker_store_transient(|| {
             outer_attempts.set(outer_attempts.get().saturating_add(1));
-            retry_worker_gpu_launch_validation_with_sleep(
+            retry_worker_launch_validation(
                 &store,
                 "run-worker-gpu-launch-retry",
                 "task-worker-gpu-launch-retry",

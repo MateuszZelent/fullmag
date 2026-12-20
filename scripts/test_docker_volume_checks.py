@@ -758,6 +758,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
         api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
         self.assertIn("cad_entities", api)
+        self.assertIn("accepted_worker_claim_retry_tests", api)
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
                               ("fullmag-session", "terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history"),

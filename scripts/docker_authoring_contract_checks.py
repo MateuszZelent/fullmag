@@ -199,6 +199,7 @@ def _woodpile_commands():
         'woodpile-rust-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
+             'expired_compute_sample_refusal', 'previous_owner_sample_remains_typed_pending',
              'cancelled_preparation', 'cancellation_intent_fences_preparation',
              'terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history'),
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
@@ -220,6 +221,7 @@ def _woodpile_commands():
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
              'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
+             'accepted_worker_claim_retry_tests',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
              'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
         ),
