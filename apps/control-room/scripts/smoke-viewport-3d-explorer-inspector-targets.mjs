@@ -17,7 +17,10 @@ import { resolvePnpmInvocation } from "./resolve-pnpm-invocation.mjs";
 import {
   assertScenarioHashesUnchanged,
   captureScenarioHashes,
+  isTargetVisualizationPatch,
+  isTargetVisualizationResponse,
   resolveRepositoryScenarioPaths,
+  takeTargetVisualizationAck,
 } from "./smoke-viewport-3d-explorer-inspector-targets-isolation.mjs";
 
 const configuredUrl = process.env.CONTROL_ROOM_URL ?? null;
@@ -452,7 +455,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     const ackReleased = createDeferred();
     delayedAck = ackReleased;
     fixture.nextVisualizationAck = { released: ackReleased, started: ackStarted };
-    const quantityResponse = page.waitForResponse((response) => response.request().method() === "PATCH" && response.url().endsWith("/visualization/state"));
+    const quantityResponse = page.waitForResponse(isTargetVisualizationResponse);
     // Attach rejection handling immediately so failure cleanup cannot mask the assertion.
     void quantityResponse.catch(() => {});
     // The trigger already has focus. Opening with the keyboard avoids the
@@ -483,7 +486,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
 
     if ((await vectors.getAttribute("aria-pressed")) !== "true") {
       await Promise.all([
-        page.waitForResponse((response) => response.request().method() === "PATCH" && response.url().endsWith("/visualization/state")),
+        page.waitForResponse(isTargetVisualizationResponse),
         vectors.click(),
       ]);
     }
@@ -526,7 +529,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
       const patchesBefore = countVisualizationPatches(fixture);
       await palette.click();
       await Promise.all([
-        page.waitForResponse((response) => response.request().method() === "PATCH" && response.url().endsWith("/visualization/state")),
+        page.waitForResponse(isTargetVisualizationResponse),
         page.getByRole("option", { name: optionLabel, exact: true }).click(),
       ]);
       await waitForVisualizationMutationSettled(page, panel);
@@ -560,7 +563,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     const objectAckReleased = createDeferred();
     delayedAck = objectAckReleased;
     fixture.nextVisualizationAck = { released: objectAckReleased, started: objectAckStarted };
-    const objectResponse = page.waitForResponse((response) => response.request().method() === "PATCH" && response.url().endsWith("/visualization/state"));
+    const objectResponse = page.waitForResponse(isTargetVisualizationResponse);
     void objectResponse.catch(() => {});
     await page.keyboard.press("Enter");
     await page.getByRole("option", { name: /^External field$/i }).click();
@@ -579,7 +582,7 @@ async function verifyAirboxIndependentVisualization(browser, url) {
     assertInspectorMutationStable(objectBefore, await captureInspectorMutationProbe(page), "after the object quantity ACK");
     await objectQuantity.click();
     await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "PATCH" && response.url().endsWith("/visualization/state")),
+      page.waitForResponse(isTargetVisualizationResponse),
       page.getByRole("option", { name: "Magnetization", exact: true }).click(),
     ]);
     assertIndependentTargetState(fixture, { airboxQuantity: "H_eff", airboxPalette: "rdbu" });
@@ -783,8 +786,7 @@ async function installFixtureApi(page, fixture) {
       (fixture.visualizationPatches ??= []).push(patch);
       fixture.visualization = applyPatch(fixture.visualization, patch);
       fixture.visualization.revision += 1;
-      const delayedAck = fixture.nextVisualizationAck;
-      fixture.nextVisualizationAck = null;
+      const delayedAck = takeTargetVisualizationAck(fixture, patch);
       if (delayedAck) {
         delayedAck.started.resolve();
         await delayedAck.released.promise;
@@ -1236,7 +1238,7 @@ async function verifyFemWireframeScope(page, fixture) {
     const patchStart = countVisualizationPatches(fixture);
     const started = createDeferred(), released = createDeferred();
     fixture.nextVisualizationAck = { started, released };
-    const response = page.waitForResponse((item) => item.request().method() === "PATCH" && item.url().endsWith("/visualization/state"));
+    const response = page.waitForResponse(isTargetVisualizationResponse);
     void response.catch(() => {});
     try {
       await radio.click();
@@ -1303,8 +1305,7 @@ function assertIndependentTargetState(fixture, { airboxQuantity, airboxPalette }
 }
 
 function countVisualizationPatches(fixture) {
-  // Camera persistence uses the same endpoint; count target mutations only.
-  return (fixture.visualizationPatches ?? []).filter((patch) => Array.isArray(patch.overrides)).length;
+  return (fixture.visualizationPatches ?? []).filter(isTargetVisualizationPatch).length;
 }
 
 function createDeferred() {
