@@ -46,6 +46,20 @@ DirectMinimizerArmijoResult direct_minimizer_armijo_evaluate(
     double armijo_linear_increment_j,
     std::string &error);
 
+struct CpuArmijoFailure {
+    bool evaluated;
+    std::string message;
+};
+
+CpuArmijoFailure cpu_armijo_failure_summary(
+    const Context &ctx,
+    const std::vector<double> &previous_m,
+    const std::vector<double> &trial_m,
+    const relaxation::EnergyDifference &difference,
+    double increment_rhs_j,
+    double current_torque_apm,
+    double step_size);
+
 bool direct_minimizer_armijo_accepts(
     Context &ctx,
     const char *algorithm_name,

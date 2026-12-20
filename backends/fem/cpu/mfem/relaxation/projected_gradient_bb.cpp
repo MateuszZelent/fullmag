@@ -397,10 +397,17 @@ int run_projected_gradient_bb_step(
             relaxation::publish_representability_stationary_completion(ctx);
             return FULLMAG_FEM_OK;
         }
+        const auto failure = cpu_armijo_failure_summary(
+            ctx, previous_m, trial_m, last_direct_difference,
+            last_armijo_increment_rhs_j, current_stats.max_torque_Apm, trial_step);
+        if (!failure.evaluated) {
+            return relaxation::restore_after_failed_line_search(
+                ctx, previous_m, "projected-gradient BB", backtracks, failure.message, error);
+        }
         const double armijo_rhs =
             current_stats.total_energy_joules + last_armijo_increment_rhs_j;
         const std::string diagnostics =
-            "current_energy_j=" +
+            failure.message + " current_energy_j=" +
             format_projected_gradient_bb_scalar(current_stats.total_energy_joules) +
             " last_trial_energy_j=" +
             format_projected_gradient_bb_scalar(trial_stats.total_energy_joules) +
@@ -415,7 +422,6 @@ int run_projected_gradient_bb_step(
                 last_direct_difference.roundoff_bound_joules) +
             " armijo_increment_rhs_j=" + format_projected_gradient_bb_scalar(
                 last_armijo_increment_rhs_j) +
-            " last_trial_step=" + format_projected_gradient_bb_scalar(trial_step) +
             " direction_dot_gradient=" +
             format_projected_gradient_bb_scalar(direction_dot_gradient) +
             " gradient_norm_sq=" + format_projected_gradient_bb_scalar(g_norm_sq);

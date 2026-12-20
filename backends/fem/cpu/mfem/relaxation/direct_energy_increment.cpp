@@ -13,10 +13,14 @@
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "cpu/mfem/runtime/snapshot.hpp"
 #include "fem_common.hpp"
+#include "src/armijo_failure.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace fullmag::fem {
@@ -313,6 +317,48 @@ DirectMinimizerArmijoResult direct_minimizer_armijo_evaluate(
             error);
     }
     return result;
+}
+
+CpuArmijoFailure cpu_armijo_failure_summary(
+    const Context &ctx,
+    const std::vector<double> &previous_m,
+    const std::vector<double> &trial_m,
+    const relaxation::EnergyDifference &difference,
+    double increment_rhs_j,
+    double current_torque_apm,
+    double step_size)
+{
+    const auto *mask = ctx.mesh.magnetic_node_mask.empty()
+        ? nullptr : ctx.mesh.magnetic_node_mask.data();
+    const bool unchanged = relaxation::all_active_magnetic_dofs_bitwise_unchanged(
+        previous_m.data(), trial_m.data(), mask, previous_m.size() / 3u);
+    std::ostringstream out;
+    out << relaxation::armijo_failure_summary(
+        "cpu", ctx.state.step_count, unchanged, difference, increment_rhs_j);
+    out << std::scientific << std::setprecision(17)
+        << " current_torque_apm=" << current_torque_apm
+        << " last_trial_step=" << step_size;
+    if (ctx.stage_completion.relax_stop.has_torque_tolerance_apm != 0) {
+        out << " torque_tolerance_apm="
+            << ctx.stage_completion.relax_stop.torque_tolerance_apm;
+    }
+    if (unchanged) {
+        out << " trial_evaluated=false";
+    } else if (increment_rhs_j > 0.0 && !ctx.frozen_spins.enabled()) {
+        // Replay only the zero-step normalization. This never updates Context.
+        const auto normalized = relaxation::retracted_step(ctx, previous_m, previous_m, 0.0);
+        std::size_t changed = 0;
+        for (std::size_t node = 0; node < previous_m.size() / 3u; ++node) {
+            const auto offset = 3u * node;
+            if ((!mask || mask[node]) && std::memcmp(
+                    normalized.data() + offset, previous_m.data() + offset,
+                    3u * sizeof(double)) != 0) {
+                ++changed;
+            }
+        }
+        out << " renormalized_nodes=" << changed;
+    }
+    return {!unchanged, out.str()};
 }
 
 bool direct_minimizer_armijo_accepts(

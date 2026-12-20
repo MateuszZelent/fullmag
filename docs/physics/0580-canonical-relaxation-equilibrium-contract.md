@@ -248,7 +248,7 @@ totals:
 
 \[
 \Delta E=E(m_1)-E(m_0)
-\le c_1\lambda\langle g,p\rangle_E.
+\le c_1\Delta E_{\mathrm{lin,chord}}.
 \]
 
 Every interaction contributes its local difference before reduction. For the
@@ -267,6 +267,25 @@ threshold, a bounded internal fresh-solve refinement may resolve the decision;
 both ordinary and refined values must satisfy strict Armijo. An unresolved
 interval is a rejected trial, never an accepted energy increase or convergence
 claim.
+
+PG-BB and NCG report the last trial separately from the last accepted
+solver step. The failure diagnostic identifies an unchanged trial, an
+invalid numerical check, a positive linear increment along the normalized
+chord, a zero scaled threshold, overlap of the initial error interval with
+the threshold, or insufficient decrease. A zero scaled threshold can result
+from rounding a nonzero increment. An overlap describes the initial
+estimate only, even when a refined estimate resolved the rejection. An unchanged final trial can
+follow earlier rejected changes. In that case the CPU skips evaluation
+and must not attach an earlier energy difference to the final step size.
+
+For a non-descending chord the CPU can also count active vectors whose
+stored components would change under normalization at zero step. This
+counter is a diagnostic of sensitivity to rounding. It cannot establish
+the cause of all rejected steps. The GPU uses the existing scalar
+reductions without reading back a trial field. No diagnostic changes
+the acceptance threshold, a stopping decision, or restart eligibility.
+A restored state is reported only when restoration succeeds. It need
+not be a persisted checkpoint or an equilibrium.
 
 #### 2.3.3 Nonlinear conjugate gradient
 
@@ -460,6 +479,16 @@ realizations.
 - Every demag energy compared by a direct-minimizer line search is evaluated
   from the same deterministic zero initial Poisson iterate. Rejected trials
   must not contaminate the accepted-state energy through solver warm starts.
+  On rollback CPU/MFEM clears the Hypre initial guess before uploading the
+  previous magnetization and recomputing fields. CUDA PG-BB waits for its
+  restore stream before declaring success. It invalidates FSAL, the observable
+  cache and the previous Poisson guess even if a copy subsequently fails.
+  Until refresh, a restored magnetization does not certify the derived fields.
+  CPU NCG stages its restarted direction locally until acceptance.
+  The CUDA implementation in `gpu_relax_compute_effective_field_and_energy_terms`
+  still allows a warm start for a subsequent trial when the previous solve
+  succeeded and no fresh guess was requested. This conflicts with the
+  zero-start requirement above. Rollback tests do not qualify those solves.
 - FEM PG-BB, NCG, and development-only TPI with demag require a qualified linear-solver
   relative tolerance no looser than `1e-12` in double precision. A missing policy
   resolves to `1e-12`; an explicitly looser policy is rejected before runtime.
@@ -967,6 +996,7 @@ from the current runs.
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `cudaDirectMinimizer` / `execute_direct_minimizer` | Executes the CUDA FDM direct-minimizer loop. |
 | `backends/fdm/gpu/cuda/runtime/telemetry.cu` | `nativeF32Energy` / `context_fill_current_stats` | Publishes FP32-state energy reductions as joules. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordIncrement` / `representable_chord_energy_linear_increment` | Computes the increment from the stored chord. |
+| `backends/fem/src/armijo_failure.hpp` | `femArmijoFailure` / `armijo_failure_summary` | Explains a rejected FEM trial without changing acceptance. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordRegression` / `armijo_uses_representable_retraction_chord` | Checks the stored chord against the analytic step. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoRegression` / `single_precision_armijo_uses_bounded_energy_roundoff_budget` | Guards single-vs-double acceptance semantics. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class RelaxStop` | Validates optional public torque and energy thresholds and lowers present values into canonical stop fields. |

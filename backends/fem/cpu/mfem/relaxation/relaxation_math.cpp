@@ -1516,6 +1516,8 @@ int restore_validated_relaxation_state(
     std::string &restore_error)
 {
 #if FULLMAG_HAS_MFEM_STACK
+    // Upload immediately recomputes H_eff. Do not seed that solve with a rejected trial.
+    reset_demag_poisson_hypre_initial_guess(ctx);
     const int restore_status = context_upload_magnetization_f64(
         ctx,
         previous_m_xyz.data(),

@@ -109,6 +109,12 @@
       "responsibility": "Compute the Joule-valued Armijo increment from the actual normalized floating-point trial chord and current effective field."
     },
     {
+      "id": "femArmijoFailure",
+      "path": "backends/fem/src/armijo_failure.hpp",
+      "symbol": "armijo_failure_summary",
+      "responsibility": "Explain a rejected FEM trial without changing the acceptance rule."
+    },
+    {
       "id": "representableChordRegression",
       "path": "crates/fullmag-runner/src/relaxation/direct_minimizer.rs",
       "symbol": "armijo_uses_representable_retraction_chord",

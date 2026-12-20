@@ -14,6 +14,7 @@
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
 #include "fem_common.hpp"
 #include "src/relaxation_numerics.hpp"
+#include "src/armijo_failure.hpp"
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
 #endif
@@ -133,6 +134,31 @@ T *copy_to_device(const std::vector<T> &host);
 
 double copy_scalar_from_device(const double *device);
 #endif
+
+void armijo_failure_explains_the_final_trial_without_certifying_convergence()
+{
+    using fullmag::fem::relaxation::armijo_failure_summary;
+    using fullmag::fem::relaxation::EnergyDifference;
+    const EnergyDifference ni{5.483880051467879e-31, 1.e-23, 4.623311637983286e-39};
+    const auto text = armijo_failure_summary("cpu", 22, false, ni, 5.483880051467855e-35);
+    check(text.find("armijo_device=cpu accepted_step=22 armijo_reason=non_descent ") == 0,
+          "Ni non-descent chord must not be presented as a failed energy evaluation");
+    check(armijo_failure_summary("cpu", 22, false, ni, -0.0).find(
+              "armijo_reason=zero_threshold ") != std::string::npos,
+          "the sign of the unscaled chord cannot be inferred from a rounded zero");
+    const auto reason = [](bool unchanged, double delta, double bound) {
+        return armijo_failure_summary("gpu", 0, unchanged, {delta, 1., bound}, -1.e-31);
+    };
+    check(reason(true, 1., 0.).find("armijo_reason=unchanged ") != std::string::npos,
+          "an unchanged final trial must not inherit the previous energy diagnosis");
+    check(reason(false, -1.e-31, 1.e-37).find("armijo_reason=uncertain ") != std::string::npos,
+          "overlap with the threshold requires an uncertainty diagnosis");
+    check(reason(false, 1.e-30, 1.e-37).find("armijo_reason=insufficient ") != std::string::npos,
+          "a resolved uphill trial must not be blamed on rounding");
+    check(reason(false, std::numeric_limits<double>::quiet_NaN(), 0.).find(
+              "armijo_reason=nonfinite ") != std::string::npos,
+          "invalid numerical data must remain distinct from an uphill trial");
+}
 
 void term_complete_composition_preserves_endpoint_operand_uncertainty()
 {
@@ -1227,6 +1253,52 @@ int request_direct_armijo_interrupt(void *)
 {
     return 1;
 }
+
+#if FULLMAG_HAS_MFEM_STACK
+void exhausted_armijo_rolls_back_before_reporting_diagnostics()
+{
+    DirectArmijoTransactionFixture fixture;
+    auto &ctx = fixture.ctx_;
+    const auto step = ctx.state.step_count;
+    const auto resets = ctx.poisson_demag.fresh_zero_guess_count;
+    auto near_unit = fixture.current_m_;
+    near_unit[0] = std::nextafter(1.0, 0.0);
+    const auto rounded = fullmag::fem::cpu_armijo_failure_summary(
+        ctx, near_unit, fixture.current_m_, {1.0, 1.0, 0.0}, 1.0, 0.25, 1.e-15);
+    check(rounded.evaluated && rounded.message.find(" renormalized_nodes=1") != std::string::npos,
+          "zero-step normalization must count one changed active vector");
+    const auto saved_direction = fixture.trial_m_;
+    ctx.relaxation.nonlinear_cg_direction = saved_direction;
+    const auto skipped = fullmag::fem::cpu_armijo_failure_summary(
+        ctx, fixture.current_m_, fixture.current_m_, {1.0, 1.0, 0.0}, 1.0, 0.25, 1.e-15);
+    check(!skipped.evaluated &&
+              skipped.message.find("armijo_reason=unchanged") != std::string::npos &&
+              skipped.message.find("trial_evaluated=false") != std::string::npos &&
+              skipped.message.find("direct_delta_j=") == std::string::npos,
+          "an unchanged trial must not inherit energy data from a larger rejected step");
+    std::string error;
+    const int status = fullmag::fem::relaxation::restore_after_failed_line_search(
+        ctx, fixture.current_m_, "projected-gradient BB", 20, skipped.message, error);
+    check(status == FULLMAG_FEM_ERR_INTERNAL &&
+              error.find("previous state restored") != std::string::npos &&
+              error.find("armijo_reason=unchanged") != std::string::npos &&
+              ctx.relaxation.nonlinear_cg_direction == saved_direction &&
+              ctx.state.m_xyz == fixture.current_m_ && ctx.state.step_count == step,
+          "exhausting Armijo must restore m and fail without publishing a new step");
+    if (ctx.poisson_demag.hypre_workspace != nullptr) {
+        check(ctx.poisson_demag.fresh_zero_guess_count > resets,
+              "CPU rollback must not warm-start from a rejected trial");
+    }
+    check(ctx.demag.h_xyz.size() == fixture.previous_h_demag_.size(),
+          "restored demag field shape changed");
+    for (size_t i = 0; i < fixture.previous_h_demag_.size(); ++i) {
+        const double reference = fixture.previous_h_demag_[i];
+        check(std::abs(ctx.demag.h_xyz[i] - reference) <= 1.e-8 * (1.0 + std::abs(reference)),
+              "CPU rollback changed the demag field at the restored state");
+    }
+}
+
+#endif
 
 void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
 {
@@ -3505,6 +3577,7 @@ void cuda_heterogeneous_nodal_ms_pgbb_ncg_calibration()
 int main()
 {
     exchange_gpu_graph_canonicalization_removes_near_laplacian_residual();
+    armijo_failure_explains_the_final_trial_without_certifying_convergence();
     term_complete_composition_preserves_endpoint_operand_uncertainty();
     adverse_drive_endpoint_delta_controls_strict_armijo();
     polarized_exchange_difference_matches_long_double_and_endpoint_oracles();
@@ -3517,6 +3590,9 @@ int main()
     strict_monotone_energy_scale_sweep();
     direct_armijo_difference_resolves_sub_ulp_total_energy_decrement();
     endpoint_total_armijo_can_accept_a_sub_ulp_energy_increase();
+#if FULLMAG_HAS_MFEM_STACK
+    exhausted_armijo_rolls_back_before_reporting_diagnostics();
+#endif
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot();
     polarized_demag_energy_difference_uses_endpoint_fields();
     polarized_robin_boundary_energy_difference_uses_endpoint_potentials();
