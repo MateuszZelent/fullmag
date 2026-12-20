@@ -5,7 +5,6 @@ interface Migration {
   readonly sql: string;
   readonly disableForeignKeys?: boolean;
   readonly preCheck?: (db: DatabaseSync) => void;
-  readonly postCommit?: (db: DatabaseSync) => void;
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -1407,6 +1406,10 @@ const MIGRATIONS: readonly Migration[] = [
     sql: `
       -- Fast per-scenario latest verified commit lookup so freshness/diff discovery only
       -- tracks active scenario baselines instead of every historical commit in lab_runs.
+      -- Keep startup migrations schema-only (no bulk DELETE or VACUUM during boot) so
+      -- large SQLite files always start well within the updater readiness timeout;
+      -- historical bloat cleanup runs post-startup via periodic housekeeping or
+      -- POST /api/admin/maintenance/reset-history.
       CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_diff_base
         ON lab_runs(scenario_id, created_at DESC)
         WHERE status = 'completed'
@@ -1420,80 +1423,7 @@ const MIGRATIONS: readonly Migration[] = [
           AND verdict IN ('passed', 'failed')
           AND target_dirty = 0 AND commit_mismatch = 0
           AND executed_commit_sha IS NOT NULL;
-
-      -- Purge obsolete historical commit_diffs whose head_sha is no longer referenced by any remote ref.
-      DELETE FROM commit_diffs
-       WHERE head_sha NOT IN (
-         SELECT lower(trim(commit_sha))
-           FROM remote_refs
-          WHERE commit_sha IS NOT NULL
-       );
-
-      -- Purge old terminal provision_jobs beyond the newest 200 (keeps recent diagnostics, drops stale RPC payloads).
-      DELETE FROM provision_jobs
-       WHERE status IN ('completed', 'failed', 'cancelled')
-         AND job_id NOT IN (
-           SELECT job_id
-             FROM provision_jobs
-            WHERE status IN ('completed', 'failed', 'cancelled')
-            ORDER BY COALESCE(finished_at, updated_at, created_at) DESC
-            LIMIT 200
-         );
-
-      -- Purge old passed CI test-case rows beyond the newest 10 CI runs per scenario (retains all failed/error cases).
-      DELETE FROM attempt_test_cases
-       WHERE status = 'passed'
-         AND attempt_id IN (
-           SELECT a.attempt_id
-             FROM run_attempts a
-            WHERE a.external_source IS NOT NULL
-              AND a.attempt_id NOT IN (
-                SELECT ranked.attempt_id
-                  FROM (
-                    SELECT attempt_id,
-                           ROW_NUMBER() OVER (PARTITION BY scenario_id ORDER BY created_at DESC) AS rn
-                      FROM run_attempts
-                     WHERE external_source IS NOT NULL
-                  ) ranked
-                 WHERE ranked.rn <= 10
-              )
-         );
-
-      -- Keep at most 5,000 most recent attempt_events rows.
-      DELETE FROM attempt_events
-       WHERE rowid NOT IN (
-         SELECT rowid
-           FROM attempt_events
-          ORDER BY created_at DESC, rowid DESC
-          LIMIT 5000
-       );
-
-      -- Trim any oversized per-attempt attempt_logs to at most 2,000 lines (first 50 + last 1,950).
-      DELETE FROM attempt_logs
-       WHERE log_id IN (
-         SELECT log_id
-           FROM (
-             SELECT log_id,
-                    ROW_NUMBER() OVER (PARTITION BY attempt_id ORDER BY log_id ASC) AS rn_asc,
-                    ROW_NUMBER() OVER (PARTITION BY attempt_id ORDER BY log_id DESC) AS rn_desc
-               FROM attempt_logs
-           ) ranked
-          WHERE ranked.rn_asc > 50 AND ranked.rn_desc > 1950
-       );
     `,
-    postCommit: (db) => {
-      try {
-        const freelist = db.prepare("PRAGMA freelist_count;").get() as
-          | { freelist_count?: number }
-          | undefined;
-        if (Number(freelist?.freelist_count ?? 0) > 1024) {
-          db.exec("VACUUM;");
-          db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-      } catch {
-        // Best-effort compaction; deleted rows are already committed safely.
-      }
-    },
   },
 ];
 
@@ -1562,9 +1492,6 @@ export function applyMigrations(
           `Migration ${migration.id} left foreign key violations: ${JSON.stringify(fkViolations)}`,
         );
       }
-    }
-    if (migration.postCommit) {
-      migration.postCommit(db);
     }
     if (options?.throughMigrationId && migration.id === options.throughMigrationId) {
       break;
