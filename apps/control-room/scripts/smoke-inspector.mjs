@@ -9,6 +9,7 @@ import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
 import {
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
+  textureMutationRequests,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -2914,7 +2915,7 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
     "Magnetic Texture mutation lost control focus after ACK.");
   assert(evidence.renderCount <= 6,
     `Magnetic Texture render count exceeded budget: ${evidence.renderCount}.`);
-  const mutationRequests = fixture.requests.slice(requestStart);
+  const mutationRequests = textureMutationRequests(fixture.requests.slice(requestStart));
   assert(
     fixture.manifest.source_scene_revision === fixtureSnapshot.manifest.source_scene_revision &&
       fixture.manifest.validated_for_scene_revision === fixture.revision,

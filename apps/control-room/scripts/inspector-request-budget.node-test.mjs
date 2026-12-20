@@ -4,9 +4,40 @@ import test from "node:test";
 import {
   createInspectorRequestBudgetState,
   inspectorVisualizationMutationTarget,
+  textureMutationRequests,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
+
+test("one independent MicroLab refresh does not consume the texture Apply budget", () => {
+  const probe = "GET /v2/platform/microlab/device";
+  const apply = [
+    "POST /v2/sessions/current/model/transactions",
+    "GET /v2/sessions/current/status",
+    "GET /v2/sessions/current/simulation/preparation",
+    "GET /v2/sessions/current/model/geometry/validation",
+    "GET /v2/sessions/current/model/readiness",
+    "GET /v2/sessions/current/meshing/meshes/shared-domain/manifest",
+    "GET /v2/sessions/current/simulation/solver/status",
+    "GET /v2/sessions/current/simulation/stages/execution",
+    "GET /v2/sessions/current/model/regions",
+    "GET /v2/sessions/current/data/fields",
+    "GET /v2/sessions/current/simulation/runs/current",
+    "POST /v2/sessions/current/model/script/patch",
+    "POST /v2/sessions/current/model/syncs",
+    "POST /v2/sessions/current/model/script/analyze",
+  ];
+  assert.equal(apply.length, 14);
+  for (const index of [0, 4, apply.length]) {
+    const recorded = Object.freeze([...apply.slice(0, index), probe, ...apply.slice(index)]);
+    assert.deepEqual(textureMutationRequests(recorded), apply);
+    assert.equal(recorded.length, 15);
+  }
+  assert.deepEqual(textureMutationRequests(apply), apply);
+  for (const extra of [probe, apply[0], apply[1], "POST /v2/platform/microlab/device", probe + "?reload=1"]) {
+    assert.deepEqual(textureMutationRequests([probe, ...apply, extra]), [...apply, extra]);
+  }
+});
 
 test("resets GET budget at a document boundary while retaining cumulative evidence", () => {
   const state = createInspectorRequestBudgetState();

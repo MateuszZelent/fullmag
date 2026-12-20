@@ -43,6 +43,14 @@ function incrementCount(counts, key) {
   return count;
 }
 
+// useRestoreMicroLab probes the host on focus and every 15 s, independently
+// of Apply. Allow one exact read in this short window. It remains in the raw
+// trace and the document budget. Duplicate probes and every write still count.
+export function textureMutationRequests(requests) {
+  const probe = requests.indexOf("GET /v2/platform/microlab/device");
+  return probe < 0 ? requests : requests.filter((_, index) => index !== probe);
+}
+
 // Object overrides are sent as a full list, including in Airbox updates.
 export function inspectorVisualizationMutationTarget(patch) {
   if (typeof patch?.layers?.airbox?.bounds?.visible === "boolean") return "Airbox";
