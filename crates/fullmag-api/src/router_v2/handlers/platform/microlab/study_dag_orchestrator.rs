@@ -8,7 +8,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -20,9 +19,9 @@ use axum::{
     Json,
 };
 use fullmag_authoring::{
-    PrimitiveStageNode, SceneDocument, ScriptBuilderInitialState, ScriptBuilderThermalNoiseState,
-    StudyPipelineDocument, StudyPipelineNode, StudyPrimitiveStageKind, SweepAxisSpec,
-    SweepInvalidationScope, SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
+    PrimitiveStageNode, SceneDocument, ScriptBuilderThermalNoiseState, StudyPipelineDocument,
+    StudyPipelineNode, StudyPrimitiveStageKind, SweepAxisSpec, SweepInvalidationScope,
+    SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
 };
 use fullmag_plan::sweep_invalidation::{
     expand_sweep_execution_dag, ExpandedSweepCase, ExpandedSweepDag, SweepDagStageNode,
@@ -48,21 +47,13 @@ use crate::error::ApiError;
 const MAX_SWEEP_RUN_RECORDS: usize = 128;
 const MU_0_SI: f64 = 4.0e-7 * std::f64::consts::PI;
 
-/// Host boundary for capturing a live committed `SceneDocument` and optionally rendering
-/// canonical per-shard Python scripts via Fullmag's bounded scene renderer.
+/// Host boundary for capturing a live committed `SceneDocument`.
 pub trait StudySweepHost: Clone + Send + Sync + 'static {
     fn capture_scene<'a>(
         &'a self,
         session_id: &'a str,
         scene_revision: u64,
     ) -> BoxFuture<'a, Result<SceneDocument, ApiError>>;
-
-    fn render_shard_script<'a>(
-        &'a self,
-        _shard_scene: SceneDocument,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
-        Box::pin(async { Ok(None) })
-    }
 }
 
 impl StudySweepHost for Arc<crate::AppState> {
@@ -73,35 +64,6 @@ impl StudySweepHost for Arc<crate::AppState> {
     ) -> BoxFuture<'a, Result<SceneDocument, ApiError>> {
         Box::pin(async move {
             capture_live_scene_for_sweep(self, session_id, scene_revision).await
-        })
-    }
-
-    fn render_shard_script<'a>(
-        &'a self,
-        shard_scene: SceneDocument,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
-        let repo = self.repo_root.clone();
-        let workspace = self.current_workspace_root.clone();
-        Box::pin(async move {
-            let rendered = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
-                let generated = crate::script::render_accepted_scene_source_bounded(
-                    &repo,
-                    &workspace,
-                    &shard_scene,
-                )?;
-                let source = fs::read_to_string(&generated.path).map_err(|_| {
-                    sweep_invalid("Cannot read canonical rendered shard script from disk.")
-                })?;
-                if sha256_hex(source.as_bytes()) != generated.source_sha256 {
-                    return Err(sweep_invalid(
-                        "Canonical rendered shard script changed during export.",
-                    ));
-                }
-                Ok(source)
-            })
-            .await
-            .map_err(|_| ApiError::internal("Shard script rendering task was interrupted."))??;
-            Ok(Some(rendered))
         })
     }
 }
@@ -325,6 +287,10 @@ fn compile_study_sweep_with_scenes(
             .map(|c| c.target_remote_name.as_str())
             .collect();
 
+        let external_field_t = shard_scene.study.external_field;
+        let external_field_a_per_m =
+            external_field_t.map(|b| [b[0] / MU_0_SI, b[1] / MU_0_SI, b[2] / MU_0_SI]);
+
         let parameters = serde_json::json!({
             "sweep_id": dag.sweep_id,
             "shard_id": node.node_id,
@@ -338,7 +304,8 @@ fn compile_study_sweep_with_scenes(
             "state_policy": preview.state_policy,
             "shared_mesh_pinned": preview.shared_mesh_pinned,
             "carry_inputs": carry_inputs,
-            "external_field_a_per_m": shard_scene.study.external_field,
+            "external_field_t": external_field_t,
+            "external_field_a_per_m": external_field_a_per_m,
         });
 
         let script_source = render_shard_script(
@@ -413,13 +380,16 @@ fn compile_study_sweep_with_scenes(
 
 /// Materializes an isolated per-shard `SceneDocument` from the committed scene and
 /// active `SweepLoopNode`:
-/// - Applies every enclosing sweep axis `target_path` mutation for `case.axis_values_si`.
-/// - Evaluates preceding companion `set_field` nodes in pure SI (`h_ext_a_per_m_expr`
-///   and spherical `h_ext_spherical_si_expr`) into `study.external_field` in `A/m`.
-/// - Isolates `study.study_pipeline` to the single target stage `node.stage_id`,
-///   substituting any `$sw.<axis>` payload expressions and binding carried state inputs
-///   (`m_seed.json` / `m_equilibrium.json`) while preserving all scene objects, materials,
-///   and physics modules.
+/// - Applies every enclosing sweep axis `target_path` mutation for `case.axis_values_si`
+///   (converting SI magnetic field `A/m` to Tesla `T` for `SceneDocument.study.external_field`).
+/// - Evaluates preceding companion `set_field` nodes in pure SI `A/m` (`h_ext_a_per_m_expr`
+///   and spherical `h_ext_spherical_si_expr`) and stores `B_ext = mu_0 * H_ext` in Tesla (`T`)
+///   inside `study.external_field`.
+/// - Isolates `study.study_pipeline` to the single target stage `node.stage_id` (prepended by
+///   a declarative `LoadState` stage when `m_seed.json` is carried, never touching
+///   `study.initial_state` which would eagerly open the file at render time), substituting any
+///   `$sw.<axis>` payload expressions and binding carried `m_equilibrium.json` artifacts while
+///   preserving all scene objects, materials, and physics modules.
 pub fn materialize_shard_scene_document(
     scene: &SceneDocument,
     sweep_node: &SweepLoopNode,
@@ -468,10 +438,16 @@ pub fn materialize_shard_scene_document(
         apply_axis_target_mutation(&mut shard_scene, &mut stage, axis, val)?;
     }
 
-    // 2. Evaluate preceding companion `set_field` nodes in pure SI `A/m`.
+    // 2. Evaluate preceding companion `set_field` nodes in pure SI `A/m` and store
+    //    `B_ext = mu_0 * H_ext` in Tesla (`T`) inside `study.external_field` per
+    //    Fullmag's `SceneDocument.study.external_field` contract (`study.b_ext`).
     for sf in active_set_fields {
         let h_ext = evaluate_set_field_node_si(sf, &case.axis_values_si)?;
-        shard_scene.study.external_field = Some(h_ext);
+        shard_scene.study.external_field = Some([
+            h_ext[0] * MU_0_SI,
+            h_ext[1] * MU_0_SI,
+            h_ext[2] * MU_0_SI,
+        ]);
     }
 
     // 3. Substitute any `$sw.<axis>` tokens inside target stage payload.
@@ -481,17 +457,30 @@ pub fn materialize_shard_scene_document(
     }
     stage.payload = resolved_payload;
 
-    // 4. Bind carried upstream state artifacts (`m_seed.json` / `m_equilibrium.json`).
+    // 4. Bind carried upstream state artifacts:
+    //    - `m_seed.json`: prepend a declarative `LoadState` stage before the target stage
+    //      (never mutate `study.initial_state`, which eagerly opens the file on script render).
+    //    - `m_equilibrium.json`: wire the canonical stage equilibrium artifact fields.
+    //    Note: `Relax` / `Run` runners automatically emit `RUNNER_FINAL_STATE_FILE` (`m_final.json`).
+    let mut pipeline_nodes = Vec::with_capacity(2);
     for carry in carry_inputs {
         match carry.target_remote_name.as_str() {
             "m_seed.json" => {
-                shard_scene.study.initial_state = Some(ScriptBuilderInitialState {
-                    magnet_name: None,
-                    source_path: "m_seed.json".to_string(),
-                    format: "json".to_string(),
-                    dataset: None,
-                    sample_index: None,
-                });
+                let mut load_payload = BTreeMap::new();
+                load_payload.insert(
+                    "state_path".to_string(),
+                    Value::String("m_seed.json".to_string()),
+                );
+                load_payload.insert("format".to_string(), Value::String("json".to_string()));
+                pipeline_nodes.push(StudyPipelineNode::Primitive(PrimitiveStageNode {
+                    id: format!("{}_load_seed", stage.id),
+                    label: format!("Load Seed State ({})", stage.id),
+                    enabled: true,
+                    notes: None,
+                    source: stage.source,
+                    stage_kind: StudyPrimitiveStageKind::LoadState,
+                    payload: load_payload,
+                }));
             }
             "m_equilibrium.json" => match stage.stage_kind {
                 StudyPrimitiveStageKind::Eigenmodes => {
@@ -528,12 +517,13 @@ pub fn materialize_shard_scene_document(
             _ => {}
         }
     }
+    pipeline_nodes.push(StudyPipelineNode::Primitive(stage));
 
-    // 5. Replace study_pipeline / stages with the isolated single target stage.
+    // 5. Replace study_pipeline / stages with the isolated shard pipeline.
     shard_scene.study.stages.clear();
     shard_scene.study.study_pipeline = Some(StudyPipelineDocument {
         version: STUDY_PIPELINE_VERSION_V3.to_string(),
-        nodes: vec![StudyPipelineNode::Primitive(stage)],
+        nodes: pipeline_nodes,
     });
 
     Ok(shard_scene)
@@ -765,16 +755,17 @@ fn apply_axis_target_mutation(
         .collect();
     let head = parsed[0].0;
 
-    // 1. External / Zeeman field mutations -> `scene.study.external_field` in SI `A/m`.
+    // 1. External / Zeeman field mutations -> `scene.study.external_field` in Tesla (`T`),
+    //    matching Fullmag's `SceneDocument.study.external_field` (`study.b_ext`) contract.
     if (head == "interactions" && parsed.get(1).is_some_and(|p| p.0 == "zeeman"))
         || head == "zeeman"
         || head.starts_with("h_ext")
         || head.starts_with("b_ext")
     {
-        let h_val = if axis.si_unit.eq_ignore_ascii_case("T") {
-            val_si / MU_0_SI
-        } else {
+        let b_val = if axis.si_unit.eq_ignore_ascii_case("T") {
             val_si
+        } else {
+            val_si * MU_0_SI
         };
         let (last_name, last_idx) = *parsed.last().unwrap();
         let component_idx = match last_idx {
@@ -790,16 +781,16 @@ fn apply_axis_target_mutation(
         };
         let field = scene.study.external_field.get_or_insert([0.0, 0.0, 0.0]);
         if let Some(ci) = component_idx {
-            field[ci] = h_val;
+            field[ci] = b_val;
         } else {
             let norm = (field[0] * field[0] + field[1] * field[1] + field[2] * field[2]).sqrt();
             if norm > 0.0 {
-                let scale = h_val / norm;
+                let scale = b_val / norm;
                 field[0] *= scale;
                 field[1] *= scale;
                 field[2] *= scale;
             } else {
-                *field = [h_val, 0.0, 0.0];
+                *field = [b_val, 0.0, 0.0];
             }
         }
         return Ok(());
@@ -953,13 +944,40 @@ fn apply_axis_target_mutation(
         return Ok(());
     }
 
-    // 5. Spectral / Drive / Current density mutations -> target stage payload.
+    // 5. Canonical spectral / drive stage mutations -> write ONLY canonical keys accepted
+    //    by `direct_problem.py` (`eigen_k_vector`, `eigen_target_frequency`,
+    //    `frequency_k_vector`, `frequency_values_hz`, `frequency_excitation_field_au_per_m`)
+    //    and fail closed on unsupported stage target paths!
     let (last_name, last_idx) = *parsed.last().unwrap();
-    if head == "k_sampling" || (head == "eigen" && last_name.starts_with("k_")) {
-        if let Some(ci) = last_idx.and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < 3) {
+    let last_lower = last_name.to_ascii_lowercase();
+    let vec3_component = match last_idx {
+        Some("0") | Some("x") | Some("X") => Some(0usize),
+        Some("1") | Some("y") | Some("Y") => Some(1usize),
+        Some("2") | Some("z") | Some("Z") => Some(2usize),
+        _ => match last_lower.as_str() {
+            "x" | "kx" | "k_x" | "hx" | "h_x" => Some(0),
+            "y" | "ky" | "k_y" | "hy" | "h_y" => Some(1),
+            "z" | "kz" | "k_z" | "hz" | "h_z" => Some(2),
+            _ => None,
+        },
+    };
+
+    if head == "k_sampling" || (head == "eigen" && last_lower.starts_with("k_")) {
+        let Some(ci) = vec3_component else {
+            return Err(sweep_invalid(format!(
+                "Unsupported k-vector sweep target_path '{}' on axis '{}': expected a component selector ([0..2], k_x, k_y, or k_z).",
+                axis.target_path, axis.name
+            )));
+        };
+        let key = match stage.stage_kind {
+            StudyPrimitiveStageKind::Eigenmodes => Some("eigen_k_vector"),
+            StudyPrimitiveStageKind::FrequencyResponse => Some("frequency_k_vector"),
+            _ => None,
+        };
+        if let Some(payload_key) = key {
             let mut vec = stage
                 .payload
-                .get("eigen_k_vector")
+                .get(payload_key)
                 .and_then(Value::as_array)
                 .filter(|a| a.len() == 3)
                 .map(|a| {
@@ -973,29 +991,65 @@ fn apply_axis_target_mutation(
             vec[ci] = val_si;
             stage
                 .payload
-                .insert("eigen_k_vector".to_string(), serde_json::json!(vec));
-            return Ok(());
+                .insert(payload_key.to_string(), serde_json::json!(vec));
         }
-        stage
-            .payload
-            .insert(last_name.to_string(), serde_json::json!(val_si));
         return Ok(());
     }
-    if head == "frequency_hz"
-        || last_name == "frequency_hz"
-        || head == "rf_drive_amplitude"
-        || head == "small_signal_excitation"
-        || head == "drive"
-        || head == "frequency_response"
-        || head == "eigen"
-        || head.starts_with("current_density")
-    {
-        stage
-            .payload
-            .insert(last_name.to_string(), serde_json::json!(val_si));
+
+    let is_frequency_target = head == "frequency_hz"
+        || (head == "eigen" && matches!(last_lower.as_str(), "frequency_hz" | "target_frequency"))
+        || (head == "drive" && last_lower.starts_with("frequency"))
+        || (head == "frequency_response" && last_lower.starts_with("frequency"));
+    if is_frequency_target {
+        match stage.stage_kind {
+            StudyPrimitiveStageKind::Eigenmodes => {
+                stage
+                    .payload
+                    .insert("eigen_target_frequency".to_string(), serde_json::json!(val_si));
+            }
+            StudyPrimitiveStageKind::FrequencyResponse => {
+                stage
+                    .payload
+                    .insert("frequency_values_hz".to_string(), serde_json::json!([val_si]));
+            }
+            _ => {}
+        }
+        return Ok(());
     }
 
-    Ok(())
+    let is_rf_amplitude_target = head == "rf_drive_amplitude"
+        || head == "small_signal_excitation"
+        || (head == "drive" && last_lower.starts_with("rf_drive_amplitude"))
+        || (head == "frequency_response" && last_lower == "drive");
+    if is_rf_amplitude_target {
+        if stage.stage_kind == StudyPrimitiveStageKind::FrequencyResponse {
+            let mut exc = stage
+                .payload
+                .get("frequency_excitation_field_au_per_m")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .map(|a| {
+                    [
+                        a[0].as_f64().unwrap_or(0.0),
+                        a[1].as_f64().unwrap_or(0.0),
+                        a[2].as_f64().unwrap_or(0.0),
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let ci = vec3_component.unwrap_or(0);
+            exc[ci] = val_si;
+            stage.payload.insert(
+                "frequency_excitation_field_au_per_m".to_string(),
+                serde_json::json!(exc),
+            );
+        }
+        return Ok(());
+    }
+
+    Err(sweep_invalid(format!(
+        "Unsupported stage mutation target_path '{}' on axis '{}': no canonical SceneDocument mapping exists (fail-closed).",
+        axis.target_path, axis.name
+    )))
 }
 
 fn apply_material_property_si(
@@ -1691,9 +1745,8 @@ fn render_shard_script(
     let mut lines = Vec::new();
     lines.push("import json".to_string());
     lines.push("from pathlib import Path".to_string());
-    lines.push("import fullmag as fm".to_string());
     lines.push(
-        "from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem"
+        "from fullmag.runtime.script_builder.render import render_scene_document_as_script"
             .to_string(),
     );
     lines.push(String::new());
@@ -1744,32 +1797,41 @@ fn render_shard_script(
         serde_json::to_string(&carry_names).unwrap_or_else(|_| "[]".to_string())
     ));
     lines.push(String::new());
-    lines.push("PARAMS_PATH = Path(\"fullmag_shard_parameters.json\")".to_string());
+    lines.push(
+        "SHARD_DIR = Path(__file__).resolve().parent if \"__file__\" in globals() else Path.cwd()"
+            .to_string(),
+    );
+    lines.push("PARAMS_PATH = SHARD_DIR / \"fullmag_shard_parameters.json\"".to_string());
     lines.push(
         "PARAMS = json.loads(PARAMS_PATH.read_text(encoding=\"utf-8\")) if PARAMS_PATH.exists() else {}"
             .to_string(),
     );
-    lines.push("SCENE_PATH = Path(\"fullmag_shard_scene.json\")".to_string());
+    lines.push("SCENE_PATH = SHARD_DIR / \"fullmag_shard_scene.json\"".to_string());
     lines.push(
         "SHARD_SCENE = json.loads(SCENE_PATH.read_text(encoding=\"utf-8\"))".to_string(),
     );
     lines.push(String::new());
-    lines.push("# Materialize the isolated per-shard SceneDocument into a Fullmag LoadedProblem.".to_string());
+    lines.push(
+        "# Render the isolated per-shard SceneDocument into canonical Fullmag DSL and execute it"
+            .to_string(),
+    );
+    lines.push(
+        "# in this module namespace so load_problem_from_script / model/script/apply captures it."
+            .to_string(),
+    );
     lines.push(format!(
         "# Execution contract: backend=\"{backend_hint}\", device=\"{}\"",
         requested_device.as_str()
     ));
-    lines.push("LOADED_PROBLEM = materialize_loaded_problem(".to_string());
+    lines.push("_RENDERED_SHARD_SOURCE = render_scene_document_as_script(".to_string());
     lines.push("    SHARD_SCENE,".to_string());
-    lines.push("    source_root=Path.cwd(),".to_string());
     lines.push("    include_authored_stages=True,".to_string());
+    lines.push("    _source_root=SHARD_DIR,".to_string());
     lines.push(")".to_string());
-    lines.push(String::new());
-    lines.push("if __name__ == \"__main__\":".to_string());
-    lines.push(
-        "    fm.runtime.simulation.run_loaded_problem(LOADED_PROBLEM, backend=BACKEND, device=DEVICE)"
-            .to_string(),
-    );
+    lines.push("exec(".to_string());
+    lines.push("    compile(_RENDERED_SHARD_SOURCE, str(SHARD_DIR / \"shard_scene.py\"), \"exec\"),".to_string());
+    lines.push("    globals(),".to_string());
+    lines.push(")".to_string());
     lines.join("\n") + "\n"
 }
 
@@ -2307,12 +2369,7 @@ async fn post_study_sweep_run<S: StudySweepHost>(
     let (_, user_id, username, access_token) =
         orchestrator.pool_manager.authenticate_request(&headers).await?;
     let scene = host.capture_scene(&req.session_id, req.scene_revision).await?;
-    let (plan, mut pool_req, shard_scenes) = compile_study_sweep_with_scenes(&scene, &req)?;
-    for (task, shard_scene) in pool_req.tasks.iter_mut().zip(shard_scenes) {
-        if let Some(rendered_source) = host.render_shard_script(shard_scene).await? {
-            task.script_source = rendered_source;
-        }
-    }
+    let (plan, pool_req, _) = compile_study_sweep_with_scenes(&scene, &req)?;
     let response = orchestrator
         .submit_compiled_sweep_direct(&scene, req, plan, pool_req, user_id, username, access_token)
         .await?;
@@ -2457,7 +2514,6 @@ mod tests {
     struct MockSweepSceneHost {
         session_id: String,
         scene: Arc<Mutex<SceneDocument>>,
-        rendered_count: Arc<AtomicU64>,
     }
 
     impl StudySweepHost for MockSweepSceneHost {
@@ -2476,23 +2532,6 @@ mod tests {
                     ));
                 }
                 Ok(scene)
-            })
-        }
-
-        fn render_shard_script<'a>(
-            &'a self,
-            shard_scene: SceneDocument,
-        ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
-            let counter = self.rendered_count.clone();
-            Box::pin(async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let field = shard_scene
-                    .study
-                    .external_field
-                    .unwrap_or([0.0, 0.0, 0.0]);
-                Ok(Some(format!(
-                    "import fullmag as fm\n# rendered_by_host external_field={field:?}\n"
-                )))
             })
         }
     }
@@ -2834,11 +2873,9 @@ mod tests {
             },
         ));
         let orchestrator = Arc::new(StudyDagOrchestrator::new(pool_manager));
-        let rendered_count = Arc::new(AtomicU64::new(0));
         let host = MockSweepSceneHost {
             session_id: "live-sess-1".to_string(),
             scene: Arc::new(Mutex::new(sample_scene(7))),
-            rendered_count: rendered_count.clone(),
         };
         let app = router(orchestrator).with_state(host);
 
@@ -2952,7 +2989,6 @@ mod tests {
             run_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
-        assert_eq!(rendered_count.load(Ordering::SeqCst), 2);
         let run_doc: Value =
             serde_json::from_slice(&to_bytes(run_resp.into_body(), 64 * 1024).await.unwrap())
                 .unwrap();

@@ -3576,8 +3576,11 @@ pub fn is_valid_slurm_time_limit(raw: &str) -> bool {
 
 pub(super) fn infer_script_backend(source: &str) -> &'static str {
     let lower = source.to_ascii_lowercase();
-    if lower.contains("backend=\"fdm\"")
-        || lower.contains("backend='fdm'")
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.contains("backend=\"fdm\"")
+        || compact.contains("backend='fdm'")
+        || compact.contains("engine(\"fdm\"")
+        || compact.contains("engine('fdm'")
         || lower.contains("fdmgrid")
     {
         "fdm"
@@ -4941,6 +4944,36 @@ mod tests {
                 );
             }
             other => panic!("expected deterministic symlink error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infer_script_backend_detects_fdm_variants_and_defaults_to_fem() {
+        for fdm_src in [
+            r#"study = fm.study(backend="fdm")"#,
+            r#"study = fm.study(backend='fdm')"#,
+            r#"BACKEND = "fdm""#,
+            r#"BACKEND = 'fdm'"#,
+            r#"study.engine("fdm")"#,
+            r#"study.engine('fdm')"#,
+            r#"grid = fm.FdmGrid((10, 10, 1), (5e-9, 5e-9, 5e-9))"#,
+        ] {
+            assert_eq!(
+                infer_script_backend(fdm_src),
+                "fdm",
+                "expected fdm for source: {fdm_src}"
+            );
+        }
+        for fem_src in [
+            r#"study = fm.study(backend="fem")"#,
+            r#"BACKEND = "fem""#,
+            r#"import fullmag as fm"#,
+        ] {
+            assert_eq!(
+                infer_script_backend(fem_src),
+                "fem",
+                "expected fem for source: {fem_src}"
+            );
         }
     }
 }

@@ -2089,7 +2089,9 @@ async fn multi_stage_carry_ports_for_continuation_pipelined_and_independent() {
 #[test]
 fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_and_preserves_scene()
 {
-    // Base scene with real object, material, and host output_storage that must be cleared per shard.
+    const MU_0: f64 = 4.0e-7 * std::f64::consts::PI;
+
+    // Base scene with real object, material, magnetization asset, and host output_storage that must be cleared per shard.
     let base_scene: SceneDocument = serde_json::from_value(json!({
         "revision": 12,
         "objects": [{
@@ -2100,17 +2102,25 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
                 "geometry_kind": "cylinder",
                 "geometry_params": { "radius": 500e-9, "height": 20e-9 }
             },
-            "material_ref": "mat_yig"
+            "material_ref": "mat_yig",
+            "magnetization_ref": "mag_x"
         }],
         "materials": [{
             "id": "mat_yig",
             "name": "YIG",
             "properties": { "Ms": 140000.0, "Aex": 3.7e-12, "alpha": 0.001 }
         }],
+        "magnetization_assets": [{
+            "id": "mag_x",
+            "name": "Uniform +X",
+            "kind": "uniform",
+            "value": [1.0, 0.0, 0.0]
+        }],
         "study": {
             "backend": "fem",
             "requested_backend": "fem",
             "requested_device": "gpu",
+            "solver": { "integrator": "rk4", "fixed_timestep": "1e-13" },
             "wait_for_solve": true,
             "interactive_session_requested": true,
             "output_storage": { "output_dir": "/host/private/out" }
@@ -2118,9 +2128,10 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     }))
     .unwrap();
 
-    // 1. Cartesian `set_field` + material damping axis + carried m_seed.json & m_equilibrium.json
+    // 1. Cartesian `set_field` (0.1 T = 79577.47154594767 A/m) + material damping axis + carried m_seed.json & m_equilibrium.json
+    let h_0p1_t = 0.1_f64 / MU_0;
     let h_gen = SweepAxisGenerator::ExplicitList {
-        values_si: vec![10_000.0, 50_000.0],
+        values_si: vec![10_000.0, h_0p1_t],
     };
     let alpha_gen = SweepAxisGenerator::ExplicitList {
         values_si: vec![0.005],
@@ -2128,8 +2139,10 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     let mut cart_set_field_payload = BTreeMap::new();
     cart_set_field_payload.insert(
         "h_ext_a_per_m_expr".to_string(),
-        json!(["$sw.H_x", 1591.5494309189535, -250.0]),
+        json!(["$sw.H_x", 0.002_f64 / MU_0, -0.0005_f64 / MU_0]),
     );
+    let mut relax_payload = BTreeMap::new();
+    relax_payload.insert("torque_tolerance".to_string(), json!(1e-4));
     let mut eigen_payload = BTreeMap::new();
     eigen_payload.insert("eigen_count".to_string(), json!(12));
 
@@ -2147,7 +2160,7 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
                 generator: h_gen,
                 si_unit: "A/m".to_string(),
                 display_unit: Some("T".to_string()),
-                values_si: vec![10_000.0, 50_000.0],
+                values_si: vec![10_000.0, h_0p1_t],
             },
             SweepAxisSpec {
                 name: "alpha".to_string(),
@@ -2184,7 +2197,15 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
                 stage_kind: StudyPrimitiveStageKind::SetField,
                 payload: cart_set_field_payload,
             }),
-            make_primitive("relax", StudyPrimitiveStageKind::Relax),
+            StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: relax_payload,
+            }),
             StudyPipelineNode::Primitive(PrimitiveStageNode {
                 id: "eigen".to_string(),
                 label: "Eigenmodes".to_string(),
@@ -2206,15 +2227,21 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     let req = base_submit_request(4, Partition::Proxima, RequestedDevice::Gpu);
     let (_, pool_req) = compile_study_sweep_pool_request(&cart_scene, &req).unwrap();
 
-    // Check case_0001_0000::relax materialized SceneDocument and executable script.
+    // Check case_0001_0000::relax materialized SceneDocument and runnable bootstrap script.
     let relax_task = pool_req
         .tasks
         .iter()
         .find(|t| t.shard_id == "case_0001_0000::relax")
         .unwrap();
     assert!(
-        relax_task.script_source.contains("materialize_loaded_problem"),
-        "compiled shard script must materialize fullmag_shard_scene.json, not be metadata-only"
+        relax_task
+            .script_source
+            .contains("render_scene_document_as_script"),
+        "compiled shard script must render & exec fullmag_shard_scene.json into module globals"
+    );
+    assert!(
+        !relax_task.script_source.contains("run_loaded_problem"),
+        "compiled shard script must not reference nonexistent run_loaded_problem"
     );
     let scene_file = relax_task
         .input_files
@@ -2228,18 +2255,37 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     assert_eq!(mat_relax.materials[0].properties.ms, Some(140_000.0));
     assert_eq!(mat_relax.materials[0].properties.aex, Some(3.7e-12));
     assert_eq!(mat_relax.materials[0].properties.alpha, Some(0.005));
-    assert_eq!(
-        mat_relax.study.external_field,
-        Some([50_000.0, 1591.5494309189535, -250.0])
-    );
+    // CRITICAL UNIT CHECK: SceneDocument.study.external_field MUST be in Tesla (0.1 T), NOT 79577 A/m!
+    let ext_b = mat_relax
+        .study
+        .external_field
+        .expect("external_field must be materialized in Tesla");
+    for (got, want) in ext_b.iter().zip([0.1_f64, 0.002, -0.0005]) {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "external_field must be in Tesla: got {got}, expected {want}"
+        );
+    }
     assert_eq!(mat_relax.study.output_storage, None);
     assert_eq!(mat_relax.study.wait_for_solve, Some(false));
+    // CRITICAL LOAD-STATE CHECK: m_seed.json MUST use declarative LoadState stage, NEVER study.initial_state!
     assert_eq!(
-        mat_relax.study.initial_state.as_ref().map(|s| s.source_path.as_str()),
-        Some("m_seed.json")
+        mat_relax.study.initial_state, None,
+        "study.initial_state must remain None so rendering does not eagerly open m_seed.json"
     );
     let nodes = &mat_relax.study.study_pipeline.as_ref().unwrap().nodes;
-    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes.len(), 2);
+    let StudyPipelineNode::Primitive(load_stage) = &nodes[0] else {
+        panic!("expected prepended declarative LoadState stage");
+    };
+    assert_eq!(load_stage.stage_kind, StudyPrimitiveStageKind::LoadState);
+    assert_eq!(load_stage.id, "relax_load_seed");
+    assert_eq!(load_stage.payload.get("state_path"), Some(&json!("m_seed.json")));
+    assert_eq!(load_stage.payload.get("format"), Some(&json!("json")));
+    let StudyPipelineNode::Primitive(target_relax) = &nodes[1] else {
+        panic!("expected target Relax stage");
+    };
+    assert_eq!(target_relax.id, "relax");
 
     // Check case_0001_0000::eigen binds m_equilibrium.json and preserves eigen_count=12!
     let eigen_task = pool_req
@@ -2271,8 +2317,9 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     );
 
     // 2. Spherical `set_field` (`h_ext_spherical_si_expr`):
-    //    H = 200_000 A/m, theta = pi/3, phi = pi/6
-    let h_mag = 200_000.0_f64;
+    //    H = 0.25 / mu_0 A/m (0.25 T), theta = pi/3, phi = pi/6 -> B_ext in Tesla!
+    let b_mag_t = 0.25_f64;
+    let h_mag = b_mag_t / MU_0;
     let theta = std::f64::consts::FRAC_PI_3;
     let phi = std::f64::consts::FRAC_PI_6;
     let mut sph_payload = BTreeMap::new();
@@ -2347,22 +2394,425 @@ fn materialize_shard_scene_document_evaluates_cartesian_and_spherical_set_field_
     let field = mat_sph
         .study
         .external_field
-        .expect("spherical external_field must be materialized");
+        .expect("spherical external_field must be materialized in Tesla");
     let expected = [
-        h_mag * theta.sin() * phi.cos(),
-        h_mag * theta.sin() * phi.sin(),
-        h_mag * theta.cos(),
+        b_mag_t * theta.sin() * phi.cos(),
+        b_mag_t * theta.sin() * phi.sin(),
+        b_mag_t * theta.cos(),
     ];
     for i in 0..3 {
         assert!(
-            (field[i] - expected[i]).abs() < 1e-9,
-            "component {i}: got {}, expected {}",
+            (field[i] - expected[i]).abs() < 1e-12,
+            "component {i}: got {} T, expected {} T",
             field[i],
             expected[i]
         );
     }
     assert_eq!(mat_sph.objects[0].id, "obj_disk");
     assert_eq!(mat_sph.materials[0].id, "mat_yig");
+
+    // 3. Canonical stage mutations (`eigen.k_vector[0]` -> `eigen_k_vector`, `frequency_hz` ->
+    //    `frequency_values_hz`) and fail-closed rejection on unsupported stage target_path!
+    let k_sweep = SweepLoopNode {
+        id: "k_sweep".to_string(),
+        label: "Canonical k + frequency sweep".to_string(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![
+            SweepAxisSpec {
+                name: "k_x".to_string(),
+                target_path: "eigen.k_vector[0]".to_string(),
+                expression: None,
+                generator: SweepAxisGenerator::ExplicitList {
+                    values_si: vec![1.5e7],
+                },
+                si_unit: "rad/m".to_string(),
+                display_unit: None,
+                values_si: vec![1.5e7],
+            },
+            SweepAxisSpec {
+                name: "f_hz".to_string(),
+                target_path: "frequency_hz".to_string(),
+                expression: None,
+                generator: SweepAxisGenerator::ExplicitList {
+                    values_si: vec![9.5e9],
+                },
+                si_unit: "Hz".to_string(),
+                display_unit: Some("GHz".to_string()),
+                values_si: vec![9.5e9],
+            },
+        ],
+        combinator: SweepCombinator::Zip,
+        state_policy: SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![
+            make_primitive("eigen", StudyPrimitiveStageKind::Eigenmodes),
+            make_primitive("fmr", StudyPrimitiveStageKind::FrequencyResponse),
+        ],
+    };
+    let k_dag = fullmag_plan::sweep_invalidation::expand_sweep_execution_dag(&k_sweep).unwrap();
+    let mat_k_eigen = materialize_shard_scene_document(
+        &base_scene,
+        &k_sweep,
+        &k_dag.cases[0],
+        &k_dag.dag_nodes[0],
+        &[],
+    )
+    .unwrap();
+    let StudyPipelineNode::Primitive(st_eigen) =
+        &mat_k_eigen.study.study_pipeline.as_ref().unwrap().nodes[0]
+    else {
+        panic!("expected eigen primitive");
+    };
+    assert_eq!(
+        st_eigen.payload.get("eigen_k_vector"),
+        Some(&json!([1.5e7, 0.0, 0.0]))
+    );
+    assert_eq!(
+        st_eigen.payload.get("eigen_target_frequency"),
+        Some(&json!(9.5e9))
+    );
+    let mat_k_fmr = materialize_shard_scene_document(
+        &base_scene,
+        &k_sweep,
+        &k_dag.cases[0],
+        &k_dag.dag_nodes[1],
+        &[],
+    )
+    .unwrap();
+    let StudyPipelineNode::Primitive(st_fmr) =
+        &mat_k_fmr.study.study_pipeline.as_ref().unwrap().nodes[0]
+    else {
+        panic!("expected fmr primitive");
+    };
+    assert_eq!(
+        st_fmr.payload.get("frequency_k_vector"),
+        Some(&json!([1.5e7, 0.0, 0.0]))
+    );
+    assert_eq!(
+        st_fmr.payload.get("frequency_values_hz"),
+        Some(&json!([9.5e9]))
+    );
+
+    // Unsupported stage target_path (`k_sampling.unknown_knob` without component selector) fails closed!
+    let bad_k_sweep = SweepLoopNode {
+        id: "bad_k_sweep".to_string(),
+        label: "Unsupported k_sampling target".to_string(),
+        enabled: true,
+        notes: None,
+        source: None,
+        axes: vec![SweepAxisSpec {
+            name: "k_bad".to_string(),
+            target_path: "k_sampling.unsupported_knob".to_string(),
+            expression: None,
+            generator: SweepAxisGenerator::ExplicitList {
+                values_si: vec![1.0],
+            },
+            si_unit: "rad/m".to_string(),
+            display_unit: None,
+            values_si: vec![1.0],
+        }],
+        combinator: SweepCombinator::Product,
+        state_policy: SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        invalidation_scope: None,
+        field_retention: ModalFieldRetentionPolicy::default(),
+        adaptive_bisection: None,
+        compute_routing: None,
+        children: vec![make_primitive("eigen", StudyPrimitiveStageKind::Eigenmodes)],
+    };
+    let bad_dag = fullmag_plan::sweep_invalidation::expand_sweep_execution_dag(&bad_k_sweep).unwrap();
+    let err = materialize_shard_scene_document(
+        &base_scene,
+        &bad_k_sweep,
+        &bad_dag.cases[0],
+        &bad_dag.dag_nodes[0],
+        &[],
+    )
+    .expect_err("unsupported stage target_path must fail closed instead of injecting raw keys");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn compiled_shards_load_cleanly_through_live_python_load_problem_from_script() {
+    use std::path::Path;
+    use std::process::Command;
+
+    const MU_0: f64 = 4.0e-7 * std::f64::consts::PI;
+
+    let py_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/fullmag-py/src")
+        .canonicalize()
+        .expect("packages/fullmag-py/src must exist");
+
+    // Verify python3 is available in this test environment.
+    let probe = Command::new("python3")
+        .env("PYTHONPATH", &py_src)
+        .args(["-c", "import fullmag"])
+        .output()
+        .expect("python3 must be runnable in container test environment");
+    assert!(
+        probe.status.success(),
+        "python3 fullmag import failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    let base_scene: SceneDocument = serde_json::from_value(json!({
+        "revision": 15,
+        "objects": [{
+            "id": "obj_disk",
+            "name": "YIG Disk",
+            "role": "magnet",
+            "geometry": {
+                "geometry_kind": "cylinder",
+                "geometry_params": { "radius": 500e-9, "height": 20e-9 }
+            },
+            "material_ref": "mat_yig",
+            "magnetization_ref": "mag_x"
+        }],
+        "materials": [{
+            "id": "mat_yig",
+            "name": "YIG",
+            "properties": { "Ms": 140000.0, "Aex": 3.7e-12, "alpha": 0.005 }
+        }],
+        "magnetization_assets": [{
+            "id": "mag_x",
+            "name": "Uniform +X",
+            "kind": "uniform",
+            "value": [1.0, 0.0, 0.0]
+        }],
+        "study": {
+            "backend": "fem",
+            "requested_backend": "fem",
+            "requested_device": "gpu",
+            "solver": { "integrator": "rk4", "fixed_timestep": "1e-13" },
+            "wait_for_solve": true,
+            "interactive_session_requested": true
+        }
+    }))
+    .unwrap();
+
+    let h_0p1_t = 0.1_f64 / MU_0;
+    let mut set_field_payload = BTreeMap::new();
+    set_field_payload.insert(
+        "h_ext_a_per_m_expr".to_string(),
+        json!(["$sw.H_x", 0.002_f64 / MU_0, 0.0]),
+    );
+    let mut relax_payload = BTreeMap::new();
+    relax_payload.insert("torque_tolerance".to_string(), json!(1e-4));
+    let mut eigen_payload = BTreeMap::new();
+    eigen_payload.insert("eigen_count".to_string(), json!(12));
+
+    let make_sweep_scene = |policy: SweepStatePolicy, include_eigen: bool| {
+        let mut children = vec![
+            StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "set_field".to_string(),
+                label: "Set Field".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::SetField,
+                payload: set_field_payload.clone(),
+            }),
+            StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: relax_payload.clone(),
+            }),
+        ];
+        if include_eigen {
+            children.push(StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "eigen".to_string(),
+                label: "Eigenmodes".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Eigenmodes,
+                payload: eigen_payload.clone(),
+            }));
+        }
+        let sweep = SweepLoopNode {
+            id: "py_e2e_sweep".to_string(),
+            label: "Python E2E Sweep".to_string(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![SweepAxisSpec {
+                name: "H_x".to_string(),
+                target_path: "interactions.zeeman.field_a_per_m[0]".to_string(),
+                expression: None,
+                generator: SweepAxisGenerator::ExplicitList {
+                    values_si: vec![0.05_f64 / MU_0, h_0p1_t],
+                },
+                si_unit: "A/m".to_string(),
+                display_unit: Some("T".to_string()),
+                values_si: vec![0.05_f64 / MU_0, h_0p1_t],
+            }],
+            combinator: SweepCombinator::Product,
+            state_policy: policy,
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children,
+        };
+        let mut scene = base_scene.clone();
+        scene.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Sweep(sweep)],
+        });
+        scene
+    };
+
+    let req = base_submit_request(2, Partition::Proxima, RequestedDevice::Gpu);
+
+    // Compile all 3 target shards directly via compile_study_sweep_pool_request:
+    // (1) Independent shard with set_field = 0.1 T
+    let indep_scene = make_sweep_scene(
+        SweepStatePolicy::Independent {
+            seed: SweepInitialStateSeed::AuthoredInitialState,
+        },
+        false,
+    );
+    let (_, indep_pool) = compile_study_sweep_pool_request(&indep_scene, &req).unwrap();
+    let indep_task = indep_pool
+        .tasks
+        .iter()
+        .find(|t| t.shard_id == "case_0001::relax")
+        .unwrap();
+
+    // (2) Continuation shard carrying m_seed.json (m_seed.json does NOT exist on disk yet!)
+    let cont_scene = make_sweep_scene(
+        SweepStatePolicy::Continuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "relax".to_string(),
+                from_port: "final_state".to_string(),
+                to_stage_id: "relax".to_string(),
+                to_port: "initial_state".to_string(),
+            }],
+            rollback_supervisor: None,
+        },
+        false,
+    );
+    let (_, cont_pool) = compile_study_sweep_pool_request(&cont_scene, &req).unwrap();
+    let cont_task = cont_pool
+        .tasks
+        .iter()
+        .find(|t| t.shard_id == "case_0001::relax")
+        .unwrap();
+
+    // (3) PipelinedContinuation Eigenmodes shard carrying m_equilibrium.json
+    let pipe_scene = make_sweep_scene(
+        SweepStatePolicy::PipelinedContinuation {
+            carry_ports: vec![PortCarryRule {
+                from_stage_id: "relax".to_string(),
+                from_port: "final_state".to_string(),
+                to_stage_id: "relax".to_string(),
+                to_port: "initial_state".to_string(),
+            }],
+            rollback_supervisor: None,
+            sequential_prefix_until_stage_id: "relax".to_string(),
+        },
+        true,
+    );
+    let (_, pipe_pool) = compile_study_sweep_pool_request(&pipe_scene, &req).unwrap();
+    let pipe_eigen_task = pipe_pool
+        .tasks
+        .iter()
+        .find(|t| t.shard_id == "case_0001::eigen")
+        .unwrap();
+
+    let stage_and_run_python = |label: &str, task: &PoolTaskSpec| -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_py_path = dir.path().join("shard.py");
+        fs::write(&shard_py_path, &task.script_source).unwrap();
+        for inp in &task.input_files {
+            if let Some(ref content) = inp.content_utf8 {
+                fs::write(dir.path().join(&inp.remote_name), content).unwrap();
+            }
+        }
+        if let Some(ref params) = task.parameters {
+            fs::write(
+                dir.path().join("fullmag_shard_parameters.json"),
+                serde_json::to_vec_pretty(params).unwrap(),
+            )
+            .unwrap();
+        }
+        let verifier = r#"
+import json, sys
+from pathlib import Path
+from fullmag.runtime.loader import load_problem_from_script
+
+loaded = load_problem_from_script(Path(sys.argv[1]))
+ir = loaded.problem.to_ir()
+zeeman = [t["B"] for t in ir.get("energy_terms", []) if isinstance(t, dict) and t.get("kind") == "zeeman"]
+stages = []
+for s in loaded.stages:
+    study_obj = getattr(s.problem, "study", None)
+    stages.append({
+        "stage_id": s.stage_id,
+        "entrypoint_kind": s.entrypoint_kind,
+        "action": s.action,
+        "study_type": type(study_obj).__name__ if study_obj is not None else None,
+        "equilibrium_source": getattr(study_obj, "equilibrium_source", None),
+        "equilibrium_artifact": getattr(study_obj, "equilibrium_artifact", None),
+        "count": getattr(study_obj, "count", None),
+    })
+print(json.dumps({"zeeman": zeeman, "stages": stages}))
+"#;
+        let out = Command::new("python3")
+            .env("PYTHONPATH", &py_src)
+            .args(["-c", verifier, shard_py_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "Python load_problem_from_script failed for {label}:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid JSON from Python verifier")
+    };
+
+    // Assert (1): Independent shard with set_field = 0.1 T -> loaded Zeeman B == [0.1, 0.002, 0.0] T!
+    let r1 = stage_and_run_python("independent_0p1T", indep_task);
+    let b1 = r1["zeeman"][0].as_array().expect("zeeman B vector");
+    assert!((b1[0].as_f64().unwrap() - 0.1).abs() < 1e-12, "got {b1:?}");
+    assert!((b1[1].as_f64().unwrap() - 0.002).abs() < 1e-12, "got {b1:?}");
+    assert!(b1[2].as_f64().unwrap().abs() < 1e-12, "got {b1:?}");
+    assert_eq!(r1["stages"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["stages"][0]["stage_id"], "relax");
+
+    // Assert (2): Continuation shard with m_seed.json -> zero FileNotFoundError & declarative load_state stage!
+    let r2 = stage_and_run_python("continuation_load_seed", cont_task);
+    let s2 = r2["stages"].as_array().unwrap();
+    assert_eq!(s2.len(), 2);
+    assert_eq!(s2[0]["stage_id"], "relax_load_seed");
+    assert_eq!(s2[0]["action"]["kind"], "load_state");
+    assert_eq!(s2[0]["action"]["state_path"], "m_seed.json");
+    assert_eq!(s2[0]["action"]["format"], "json");
+    assert_eq!(s2[1]["stage_id"], "relax");
+
+    // Assert (3): PipelinedContinuation Eigenmodes shard with m_equilibrium.json!
+    let r3 = stage_and_run_python("pipelined_eigen_artifact", pipe_eigen_task);
+    let s3 = r3["stages"].as_array().unwrap();
+    assert_eq!(s3.len(), 1);
+    assert_eq!(s3[0]["stage_id"], "eigen");
+    assert_eq!(s3[0]["study_type"], "Eigenmodes");
+    assert_eq!(s3[0]["equilibrium_source"], "artifact");
+    assert_eq!(s3[0]["equilibrium_artifact"], "m_equilibrium.json");
+    assert_eq!(s3[0]["count"], 12);
 }
 
 #[tokio::test]
