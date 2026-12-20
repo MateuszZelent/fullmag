@@ -110,6 +110,18 @@
       "responsibility": "Pass the phase-sensitive field and mass rows to the forced CPU magnetic pencil."
     },
     {
+      "id": "source-rf-v3-scope",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "mixed_p1_v3_scope_failed_predicates",
+      "responsibility": "Check the mixed P1 v3 study scope before frequency-response lowering."
+    },
+    {
+      "id": "source-rf-material-transfer",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "validate_magnetic_response_material_transfer",
+      "responsibility": "Prevent loss of elementwise magnetic coefficients at modal conversion."
+    },
+    {
       "id": "source-rf-uniaxial-ms",
       "path": "crates/fullmag-ir/src/plan.rs",
       "symbol": "uniaxial_response_ms",

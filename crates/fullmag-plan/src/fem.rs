@@ -9217,6 +9217,22 @@ fn plan_fem_eigen_with_mechanics_proxy(
     })
 }
 
+pub(crate) fn validate_magnetic_response_material_transfer(
+    eigen: &FemEigenPlanIR,
+) -> Result<(), PlanError> {
+    // These element coefficients belong to the modal proxy. The magnetic
+    // response plan has no DG0 slots and must not silently lose a material jump.
+    if eigen.mtj_interfaces.as_ref().is_some_and(|fields| {
+        fields.ms_element_field.is_some()
+            || (eigen.enable_exchange && fields.a_element_field.is_some())
+    }) {
+        return Err(PlanError {
+            reasons: vec!["Magnetic FEM frequency response cannot preserve DG0 Ms or active DG0 exchange coefficients on a conformal interface.".into()],
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn plan_fem_frequency_response(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
@@ -9413,15 +9429,8 @@ pub(crate) fn plan_fem_frequency_response(
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
-    // These element coefficients belong to the modal proxy. The magnetic
-    // response plan has no DG0 slots and must not silently lose a material jump.
-    if !*include_mechanics && eigen.mtj_interfaces.as_ref().is_some_and(|fields| {
-        fields.ms_element_field.is_some()
-            || (eigen.enable_exchange && fields.a_element_field.is_some())
-    }) {
-        return Err(PlanError {
-            reasons: vec!["Magnetic FEM frequency response cannot preserve DG0 Ms or active DG0 exchange coefficients on a conformal interface.".into()],
-        });
+    if !*include_mechanics {
+        validate_magnetic_response_material_transfer(&eigen)?;
     }
 
     let mechanical_plan = if *include_mechanics {

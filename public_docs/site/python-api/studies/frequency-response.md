@@ -200,8 +200,12 @@ Fullmag uses one saturation magnetization in A/m for all magnetic nodes.
 A uniform nodal override supplies that value even when the material default
 differs. Air nodes do not participate in the uniformity comparison. If
 magnetic values differ, planning stops before the solve, even with exchange
-disabled. The magnetic response plan also rejects elementwise (DG0)
-saturation magnetization or active DG0 exchange from a conformal interface.
+disabled.
+
+Mixed P1 v3 meshes do not support this study. Planning stops with
+`v3_unsupported_study` before the conversion of a modal plan. The conversion
+also checks that no elementwise (DG0) saturation magnetization or active
+DG0 exchange would be lost at a conformal interface.
 
 ### 8.2 Backend and device support matrix
 

@@ -350,7 +350,10 @@ magnetic Ms with active Ku1 before dispatch, including when exchange is off.
 Without Ku1 the exchange row scales retain their nodal Ms. Do not discard
 elementwise Ms or active elementwise A when lowering an eigen proxy to a
 magnetic response plan that cannot encode these coefficients. This restriction
-does not apply to the independently assembled eigenproblem.
+does not apply to the independently assembled eigenproblem. The public
+mixed P1 v3 scope already rejects FrequencyResponse as an unsupported study.
+The coefficient check protects the separate internal conversion from the
+modal representation and does not enable that study for mixed v3 meshes.
 
 For m0 = +z, H0 along +z and an x-directed drive, put
 d = gamma0 H0 + i sigma alpha omega and D = d^2 - omega^2.
@@ -724,6 +727,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Apply the phase-aware forced dynamic pencil. |
 | `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `apply_mfem_production_cpu_canonical_pencil` | Pass the magnetic field and mass rows with the phase convention of the RF drive. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `try_execute_fem_frequency_response_native_production_cpu` | Dispatch the native FEM CPU response lane. |
+| `crates/fullmag-plan/src/mesh.rs` | `mixed_p1_v3_scope_failed_predicates` | Reject unsupported mixed v3 studies before lowering. |
+| `crates/fullmag-plan/src/fem.rs` | `validate_magnetic_response_material_transfer` | Guard against losing element coefficients when converting a modal proxy. |
 | `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `assemble` | Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra. |

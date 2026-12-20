@@ -24234,8 +24234,8 @@ mod mtj_m21_audit_plan_tests {
     fn fem_frequency_response_preserves_the_dg0_boundary() {
         let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
         ir.study = fem_frequency_response_mesh_asset_problem().study;
-        let error = plan(&ir).expect_err("the magnetic RF plan cannot transport element fields");
-        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
+        let error = plan(&ir).expect_err("mixed P1 v3 does not support magnetic frequency response");
+        assert!(error.reasons.iter().any(|r| r.contains("v3_unsupported_study")), "{error:?}");
     }
 
     #[test]
@@ -24284,6 +24284,20 @@ mod mtj_m21_audit_plan_tests {
             eigen.material.ms_field.is_none() && eigen.material.a_field.is_none(),
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
+
+        // Exercise the conversion independently of the earlier public v3 scope check.
+        let mut proxy = eigen;
+        proxy.enable_exchange = false;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("elementwise Ms must survive even without exchange");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
+        proxy.mtj_interfaces.as_mut().unwrap().ms_element_field = None;
+        crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect("inactive exchange does not require element coefficients");
+        proxy.enable_exchange = true;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("active elementwise exchange must survive conversion");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
     }
 
     #[test]
