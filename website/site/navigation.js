@@ -1,3 +1,50 @@
+const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+const systemScheme = window.matchMedia("(prefers-color-scheme: dark)");
+const themeToggle = document.querySelector(".theme-toggle");
+const themeStorageKey = "fullmag-color-scheme";
+let currentColorScheme;
+function syncColorScheme() {
+  const scheme = schemeMeta.content;
+  currentColorScheme =
+    scheme === "light dark"
+      ? systemScheme.matches
+        ? "dark"
+        : "light"
+      : scheme;
+  const target = currentColorScheme === "dark" ? "light" : "dark";
+  themeToggle.querySelector(".sr-only").textContent =
+    "Switch to " + target + " theme";
+  themeToggle.title = "Switch to " + target + " theme";
+  themeToggle.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+    icon.toggleAttribute("hidden", icon.dataset.themeIcon !== target);
+  });
+  document.dispatchEvent(new Event("fullmag-themechange"));
+}
+themeToggle.addEventListener("click", () => {
+  const target = currentColorScheme === "dark" ? "light" : "dark";
+  const system = systemScheme.matches ? "dark" : "light";
+  const preference = target === system ? null : target;
+  schemeMeta.content = preference ?? "light dark";
+  try {
+    if (preference) localStorage.setItem(themeStorageKey, preference);
+    else localStorage.removeItem(themeStorageKey);
+  } catch {
+    // The change still applies to this page.
+  }
+  syncColorScheme();
+});
+systemScheme.addEventListener("change", syncColorScheme);
+window.addEventListener("storage", (event) => {
+  if (event.key !== themeStorageKey && event.key !== null) return;
+  schemeMeta.content =
+    event.newValue === "light" || event.newValue === "dark"
+      ? event.newValue
+      : "light dark";
+  syncColorScheme();
+});
+syncColorScheme();
+themeToggle.hidden = false;
+
 const menu = document.querySelector(".menu-toggle");
 const navigation = document.querySelector("#navigation");
 function closeMenu() {

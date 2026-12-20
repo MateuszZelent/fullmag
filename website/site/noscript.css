@@ -4,13 +4,14 @@
 .steps,
 [data-copy],
 .menu-toggle,
+.theme-toggle,
 .enlarge-view .icon {
   display: none;
 }
 .enlarge-view {
   pointer-events: none;
 }
-@media (max-width: 1020px) {
+@media (max-width: 1120px) {
   .header {
     position: static;
   }

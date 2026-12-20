@@ -333,7 +333,108 @@ try {
     await mobileAutoplay.locator("#motion").getAttribute("aria-label"),
     "Pause motion",
   );
-  console.log("Desktop and mobile browser smoke checks passed.");
+  // Theme follows the OS until a user chooses the opposite palette.
+  const themeContext = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: "light",
+    reducedMotion: "reduce",
+  });
+  const themed = await themeContext.newPage();
+  const secondTab = await themeContext.newPage();
+  const background = (page) =>
+    page.evaluate(
+      () => getComputedStyle(document.documentElement).backgroundColor,
+    );
+  const preference = (page) =>
+    page.evaluate(() => localStorage.getItem("fullmag-color-scheme"));
+  const renderedScheme = (page) =>
+    page.locator('meta[name="color-scheme"]').getAttribute("content");
+  await themed.goto(base);
+  await secondTab.goto(base);
+  assert.equal(await background(themed), "rgb(255, 255, 255)");
+  assert.equal(await preference(themed), null);
+  const model = themed.locator("#field");
+  await themed.evaluate(() => document.fonts.ready);
+  await themed.waitForFunction(
+    () => document.querySelector("#field").width > 300,
+  );
+  const beforeTheme = await model.evaluate((element) => element.toDataURL());
+  await themed.getByRole("button", { name: "Switch to dark theme" }).click();
+  assert.equal(await background(themed), "rgb(13, 21, 35)");
+  assert.equal(await preference(themed), "dark");
+  assert.notEqual(
+    await model.evaluate((element) => element.toDataURL()),
+    beforeTheme,
+  );
+  assert.equal(await themed.evaluate(() => phase), 0);
+  assert.equal(await themed.evaluate(() => rotation), -0.65);
+  await secondTab.waitForFunction(
+    () =>
+      document.querySelector('meta[name="color-scheme"]').content === "dark",
+  );
+  await themed.locator("nav").getByRole("link", { name: "Authors" }).click();
+  assert.equal(await background(themed), "rgb(13, 21, 35)");
+  await themed.reload();
+  assert.equal(await renderedScheme(themed), "dark");
+  await themed.emulateMedia({ colorScheme: "dark" });
+  assert.equal(await preference(themed), "dark");
+  await themed.emulateMedia({ colorScheme: "light" });
+  await themed.getByRole("button", { name: "Switch to light theme" }).click();
+  assert.equal(await preference(themed), null);
+  assert.equal(await renderedScheme(themed), "light dark");
+  await themed.emulateMedia({ colorScheme: "dark" });
+  await themed.waitForFunction(
+    () =>
+      getComputedStyle(document.documentElement).backgroundColor ===
+      "rgb(13, 21, 35)",
+  );
+  await themed.getByRole("button", { name: "Switch to light theme" }).click();
+  assert.equal(await preference(themed), "light");
+  assert.equal(await background(themed), "rgb(255, 255, 255)");
+  await themed.getByRole("button", { name: "Switch to dark theme" }).click();
+  assert.equal(await preference(themed), null);
+  assert.equal(await background(themed), "rgb(13, 21, 35)");
+  await themeContext.close();
+
+  const systemDark = await browser.newPage({
+    viewport: { width: 320, height: 568 },
+    colorScheme: "dark",
+    javaScriptEnabled: false,
+  });
+  await systemDark.goto(base);
+  assert.equal(await background(systemDark), "rgb(13, 21, 35)");
+  assert.ok(await systemDark.locator(".theme-toggle").isHidden());
+  await systemDark.close();
+
+  const narrowDark = await browser.newPage({
+    viewport: { width: 320, height: 568 },
+    colorScheme: "dark",
+    reducedMotion: "no-preference",
+    isMobile: true,
+    hasTouch: true,
+  });
+  await narrowDark.goto(base);
+  await narrowDark.waitForFunction(() => phase > 0.1);
+  assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
+  for (const width of [320, 390, 768, 1024, 1121, 1181, 1440]) {
+    await narrowDark.setViewportSize({ width, height: 900 });
+    assert.ok(
+      await narrowDark.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      `Theme fits at ${width}px`,
+    );
+  }
+  await narrowDark.getByRole("link", { name: "Product tour" }).click();
+  assert.equal(
+    await narrowDark
+      .getByRole("dialog")
+      .evaluate((dialog) => getComputedStyle(dialog).backgroundColor),
+    "rgb(13, 21, 35)",
+  );
+  await narrowDark.keyboard.press("Escape");
+  await narrowDark.close();
+  console.log("Desktop, mobile and theme browser smoke checks passed.");
 } finally {
   await browser.close();
 }

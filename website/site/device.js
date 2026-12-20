@@ -92,28 +92,28 @@ const FullMagDevice = (() => {
   }
 
   // Label leaders are tied to the front of the projected cylinders.
-  function leader(c, x, y, endX, endY, text) {
+  function leader(c, x, y, endX, endY, text, isDark) {
     const sx = x * Math.cos(roll) - y * Math.sin(roll);
     const sy = y * Math.cos(roll) + x * Math.sin(roll);
     c.beginPath();
     c.moveTo(sx, sy);
     c.lineTo(endX - 18, endY);
     c.lineTo(endX + 73, endY);
-    c.strokeStyle = "#516989c9";
+    c.strokeStyle = isDark ? "#a6bfebe0" : "#516989c9";
     c.lineWidth = 1;
     c.stroke();
     c.beginPath();
     c.arc(sx, sy, 3.2, 0, tau);
-    c.fillStyle = "#1a55db";
+    c.fillStyle = isDark ? "#8ab8ff" : "#1a55db";
     c.fill();
     c.strokeStyle = "#fff";
     c.stroke();
-    c.fillStyle = "#3f526c";
+    c.fillStyle = isDark ? "#d4e4fa" : "#3f526c";
     c.font = "540 14px Inter, Arial, sans-serif";
     c.fillText(text, endX - 12, endY - 7);
   }
 
-  function stack(c, ry, top, exploded, labels) {
+  function stack(c, ry, top, exploded, labels, isDark) {
     c.save();
     c.rotate(roll);
     const bottom = exploded ? top + 231 : top + 26;
@@ -121,8 +121,8 @@ const FullMagDevice = (() => {
     c.translate(-25, bottom + 30);
     c.scale(1.13, 0.52);
     const shadow = c.createRadialGradient(0, 0, 60, 0, 0, 262);
-    shadow.addColorStop(0, "#183d6a50");
-    shadow.addColorStop(0.62, "#3155782a");
+    shadow.addColorStop(0, isDark ? "#02060db0" : "#183d6a50");
+    shadow.addColorStop(0.62, isDark ? "#050b1640" : "#3155782a");
     shadow.addColorStop(1, "#49688900");
     c.fillStyle = shadow;
     c.fillRect(-262, -262, 524, 524);
@@ -141,8 +141,8 @@ const FullMagDevice = (() => {
     if (labels && exploded) {
       const px = 193;
       const py = top + Math.sqrt(1 - (px / radius) ** 2) * ry;
-      leader(c, px, py + 28, 271, -126, "Free layer");
-      leader(c, px, py + 125, 271, -29, "MgO barrier");
+      leader(c, px, py + 28, 271, -126, "Free layer", isDark);
+      leader(c, px, py + 125, 271, -29, "MgO barrier", isDark);
       leader(
         c,
         159,
@@ -150,6 +150,7 @@ const FullMagDevice = (() => {
         271,
         109,
         "Reference",
+        isDark,
       );
     }
   }
@@ -238,7 +239,7 @@ const FullMagDevice = (() => {
   const base = document.createElement("canvas");
   const underlay = base.getContext("2d");
   let previous;
-  function draw(c, width, height, texture, rotation, tilt, phase) {
+  function draw(c, width, height, texture, rotation, tilt, phase, scheme) {
     const exploded = texture === "vortex";
     const labels = width > 545;
     const ry = radius * Math.sin(tilt);
@@ -257,6 +258,7 @@ const FullMagDevice = (() => {
       texture,
       tilt,
       document.fonts.status,
+      scheme,
     ].join("/");
     if (key !== previous) {
       base.width = c.canvas.width;
@@ -264,7 +266,7 @@ const FullMagDevice = (() => {
       underlay.setTransform(c.getTransform());
       underlay.translate(ox, oy);
       underlay.scale(scale, scale);
-      stack(underlay, ry, top, exploded, labels);
+      stack(underlay, ry, top, exploded, labels, scheme === "dark");
       previous = key;
     }
     c.clearRect(0, 0, width, height);
