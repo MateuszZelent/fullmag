@@ -19,7 +19,7 @@ use fullmag_ir::{
     TrackedParametricSummary1DIR,
 };
 use num_complex::Complex64;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 /// Canonical `PlaquetteHolonomyWarningIR::kind` emitted when a $2 \times 2$
@@ -35,6 +35,7 @@ pub const PLAQUETTE_INCOMPLETE_KIND: &str = "plaquette_incomplete";
 
 const COMPONENTS_PER_SITE: usize = 3;
 const MASS_WEIGHT_REL_TOL: f64 = 1.0e-12;
+const EQUILIBRIUM_K_INVARIANCE_TOL: f64 = 1.0e-6;
 const BLOCK_PRUNE_EPS: f64 = 1.0e-9;
 
 /// Single raw complex linearized eigenmode sample at one `(case_index, k_index)` point.
@@ -93,6 +94,15 @@ pub enum ParametricTrackingError {
     ZeroNormVector { context: String },
     /// Non-rectangular 2D `(axis0, k)` input grid.
     InvalidGridShape { detail: String },
+    /// Equilibrium magnetization $\mathbf{m}_0$ varied along the inner $\mathbf{k}$-axis
+    /// at fixed outer parameter step `axis0_index`, violating the $R = \mathbf{I}$
+    /// invariant for $\mathbf{k}$-edges (Note 0835 §2).
+    EquilibriumMismatchAlongK {
+        axis0_index: usize,
+        k_index: usize,
+        site_index: usize,
+        max_delta: f64,
+    },
     /// Duplicate `mode_index` within the same step spectrum.
     DuplicateModeIndex { location: String, mode_index: usize },
     /// Index cannot be represented as `u32` or `i32` in IR output.
@@ -138,6 +148,15 @@ impl fmt::Display for ParametricTrackingError {
                 write!(f, "zero-norm vector encountered in {context}")
             }
             Self::InvalidGridShape { detail } => write!(f, "invalid 2D grid shape: {detail}"),
+            Self::EquilibriumMismatchAlongK {
+                axis0_index,
+                k_index,
+                site_index,
+                max_delta,
+            } => write!(
+                f,
+                "equilibrium m0 mismatch along k-axis at cell ({axis0_index}, {k_index}) site {site_index}: max_delta={max_delta:.3e} exceeds {EQUILIBRIUM_K_INVARIANCE_TOL:.1e}"
+            ),
             Self::DuplicateModeIndex {
                 location,
                 mode_index,
@@ -262,8 +281,13 @@ fn apply_real_mat3_to_complex_vec3(r: &[[f64; 3]; 3], v: &[Complex64]) -> Option
 /// $R_i(\mathbf{r}_q)$ to complex modal eigenvector `mode_from` (length
 /// `3 * m0_from.len()`), rotating real and imaginary parts independently.
 ///
-/// Returns `None` if lengths disagree, any entry is non-finite, or any site
-/// trips the antiparallel guard $c_i(\mathbf{r}_q) \le -1 + \varepsilon_{\mathrm{rot}}$.
+/// Every site in `m0_from` / `m0_to` is treated as an active magnetic site;
+/// zero-norm or inactive padding sites return `None` (padded full-mesh buffers
+/// with `mass_weights[q] == 0.0` are handled automatically by
+/// [`track_parametric_branches_1d`] and [`track_parametric_sheets_2d`]).
+///
+/// Returns `None` if lengths disagree, any entry is non-finite or zero-norm, or
+/// any site trips the antiparallel guard $c_i(\mathbf{r}_q) \le -1 + \varepsilon_{\mathrm{rot}}$.
 pub fn transport_mode_vector(
     m0_from: &[[f64; 3]],
     m0_to: &[[f64; 3]],
@@ -395,12 +419,28 @@ pub fn check_switching_boundary(
         }
     }
 
+    let invalid_threshold = !switching_threshold.is_finite() || switching_threshold <= 0.0;
+    let invalid_eps = !antiparallel_eps.is_finite() || antiparallel_eps < 0.0;
+
     if !saw_active {
+        if invalid_threshold || invalid_eps {
+            return (
+                0.0,
+                1.0,
+                Some(SwitchingBoundaryMarkerIR {
+                    axis_index,
+                    between_samples: (from_idx, to_idx),
+                    max_delta_m: 0.0,
+                    antiparallel_triggered: invalid_eps,
+                }),
+            );
+        }
         return (0.0, 1.0, None);
     }
 
-    let antiparallel_triggered = min_cos <= -1.0 + antiparallel_eps;
-    let triggered = max_delta_m > switching_threshold || antiparallel_triggered;
+    let antiparallel_triggered = invalid_eps || min_cos <= -1.0 + antiparallel_eps;
+    let triggered =
+        invalid_threshold || max_delta_m > switching_threshold || antiparallel_triggered;
     let marker = if triggered {
         Some(SwitchingBoundaryMarkerIR {
             axis_index,
@@ -526,7 +566,7 @@ pub fn squared_mass_weighted_overlap(
         }
     }
 
-    let denom = norm_u_sq * norm_v_sq;
+    let denom = norm_u_sq.sqrt() * norm_v_sq.sqrt();
     if !(norm_u_sq.is_finite()
         && norm_v_sq.is_finite()
         && denom.is_finite()
@@ -539,12 +579,13 @@ pub fn squared_mass_weighted_overlap(
         });
     }
 
-    let overlap = inner.norm_sqr() / denom;
-    if !overlap.is_finite() {
+    let ratio = inner.norm() / denom;
+    if !ratio.is_finite() {
         return Err(ParametricTrackingError::NonFiniteValue {
             context: "squared_mass_weighted_overlap ratio".to_string(),
         });
     }
+    let overlap = ratio.clamp(0.0, 1.0).powi(2);
     Ok(overlap.clamp(0.0, 1.0))
 }
 
@@ -932,6 +973,13 @@ fn allocate_branch_id(next_branch_id: &mut i32) -> Result<i32, ParametricTrackin
 /// minimal-rotation $\mathrm{SO}(3)$ parallel transport, discontinuous
 /// switching-boundary detection, rectangular Kuhn–Munkres assignment, and
 /// `max_branch_gap` gap bridging (never crossing a `SwitchingBoundary`).
+///
+/// Interval diagnostics (`matched_min_overlap_per_interval`,
+/// `unmatched_count_per_interval`, `max_delta_m_per_interval`) report direct
+/// adjacent-step $(i \to i+1)$ transitions for downstream `AdaptiveBisection`.
+/// Each point records its matched squared overlap along the swept 1D axis in
+/// `overlap_prev_axis0` (with `overlap_prev_k = None`), and inactive padding
+/// sites (`mass_weights[q] == 0.0`) are skipped cleanly.
 pub fn track_parametric_branches_1d(
     steps: &[ParametricStepSpectrum],
     config: &ParametricModeTrackingIR,
@@ -1359,6 +1407,7 @@ pub fn track_parametric_sheets_2d(
     let reference = &grid[0][0];
     let mut mode_count = 0usize;
     for (i, row) in grid.iter().enumerate() {
+        let mut row_ref_m0_unit: Vec<Option<[f64; 3]>> = Vec::new();
         for (j, cell) in row.iter().enumerate() {
             let loc = format!(
                 "2D cell ({i}, {j}) (case={}, k={})",
@@ -1374,59 +1423,99 @@ pub fn track_parametric_sheets_2d(
                 &loc,
             )?;
             mode_count = mode_count.max(cell.modes.len());
+
+            if j == 0 {
+                row_ref_m0_unit = cell
+                    .mass_weights
+                    .iter()
+                    .zip(cell.m0_unit.iter())
+                    .map(|(&w, &m0)| (w > 0.0).then(|| normalize_unit_vec3(m0)).flatten())
+                    .collect();
+            } else {
+                // Fail-closed check: equilibrium magnetization m0 must be invariant along
+                // the inner k-axis at fixed outer parameter step i (Note 0835: R = I on k-edges).
+                let mut worst_delta = 0.0_f64;
+                let mut worst_site = 0usize;
+                for (q, ref_m0) in row_ref_m0_unit.iter().enumerate() {
+                    let Some(a) = ref_m0 else {
+                        continue;
+                    };
+                    let b = normalize_unit_vec3(cell.m0_unit[q]).ok_or_else(|| {
+                        ParametricTrackingError::ZeroNormVector {
+                            context: format!("{loc}.m0_unit[{q}]"),
+                        }
+                    })?;
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let dz = b[2] - a[2];
+                    let delta = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if delta > worst_delta {
+                        worst_delta = delta;
+                        worst_site = q;
+                    }
+                }
+                if worst_delta > EQUILIBRIUM_K_INVARIANCE_TOL {
+                    return Err(ParametricTrackingError::EquilibriumMismatchAlongK {
+                        axis0_index: i,
+                        k_index: j,
+                        site_index: worst_site,
+                        max_delta: worst_delta,
+                    });
+                }
+            }
         }
     }
 
     // 1. Evaluate all axis-0 (B) edges: (i, j) -> (i + 1, j).
+    //    Because m0 is verified invariant along k for each row i, check_switching_boundary
+    //    and precompute_site_rotations are computed once per interval (i -> i + 1).
     let b_intervals = axis0_len.saturating_sub(1);
     let mut b_edges: Vec<Vec<GridEdgeState>> = Vec::with_capacity(b_intervals);
-    let mut merged_boundaries: BTreeMap<usize, SwitchingBoundaryMarkerIR> = BTreeMap::new();
+    let mut switching_boundaries: Vec<SwitchingBoundaryMarkerIR> = Vec::new();
 
     for i in 0..b_intervals {
+        let row_from_ref = &grid[i][0];
+        let row_to_ref = &grid[i + 1][0];
+
+        let (_max_dm, _min_cos, marker) = check_switching_boundary(
+            0,
+            i,
+            i + 1,
+            &row_from_ref.m0_unit,
+            &row_to_ref.m0_unit,
+            &row_from_ref.mass_weights,
+            config.switching_threshold,
+            config.antiparallel_eps,
+        );
+        if let Some(m) = marker {
+            let edge_state = GridEdgeState::SeveredBySwitching {
+                max_delta_m: m.max_delta_m,
+                antiparallel_triggered: m.antiparallel_triggered,
+            };
+            switching_boundaries.push(m);
+            b_edges.push(vec![edge_state; k_len]);
+            continue;
+        }
+
+        let rotations = precompute_site_rotations(
+            &row_from_ref.m0_unit,
+            &row_to_ref.m0_unit,
+            &row_from_ref.mass_weights,
+            config.antiparallel_eps,
+        )
+        .ok_or_else(|| ParametricTrackingError::NonFiniteValue {
+            context: format!("SO(3) rotation across 2D B-interval ({i} -> {})", i + 1),
+        })?;
+
         let mut row_edges = Vec::with_capacity(k_len);
         for j in 0..k_len {
             let u = &grid[i][j];
             let v = &grid[i + 1][j];
 
-            let (_max_dm, _min_cos, marker) = check_switching_boundary(
-                0,
-                i,
-                i + 1,
-                &u.m0_unit,
-                &v.m0_unit,
-                &u.mass_weights,
-                config.switching_threshold,
-                config.antiparallel_eps,
-            );
-            if let Some(m) = marker {
-                merged_boundaries
-                    .entry(i)
-                    .and_modify(|existing| {
-                        existing.max_delta_m = existing.max_delta_m.max(m.max_delta_m);
-                        existing.antiparallel_triggered |= m.antiparallel_triggered;
-                    })
-                    .or_insert_with(|| m.clone());
-                row_edges.push(GridEdgeState::SeveredBySwitching {
-                    max_delta_m: m.max_delta_m,
-                    antiparallel_triggered: m.antiparallel_triggered,
-                });
-                continue;
-            }
-
             if u.modes.is_empty() || v.modes.is_empty() {
                 row_edges.push(GridEdgeState::EmptyMatching);
                 continue;
             }
-
-            let rotations = precompute_site_rotations(
-                &u.m0_unit,
-                &v.m0_unit,
-                &u.mass_weights,
-                config.antiparallel_eps,
-            )
-            .ok_or_else(|| ParametricTrackingError::NonFiniteValue {
-                context: format!("SO(3) rotation across 2D B-edge ({i},{j})->({},{j})", i + 1),
-            })?;
 
             let mut transported_u = Vec::with_capacity(u.modes.len());
             for (slot, mode) in u.modes.iter().enumerate() {
@@ -1752,7 +1841,11 @@ pub fn track_parametric_sheets_2d(
                 if !permuted.is_empty() {
                     let mapping_str = surviving_map
                         .iter()
-                        .map(|&(src, dst)| format!("{src}->{dst}"))
+                        .map(|&(src, dst)| {
+                            let src_mode_id = grid[i][j].modes[src].mode_index;
+                            let dst_mode_id = grid[i][j].modes[dst].mode_index;
+                            format!("{src_mode_id}->{dst_mode_id}")
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     holonomy_warnings.push(PlaquetteHolonomyWarningIR {
@@ -1767,9 +1860,6 @@ pub fn track_parametric_sheets_2d(
             }
         }
     }
-
-    let switching_boundaries: Vec<SwitchingBoundaryMarkerIR> =
-        merged_boundaries.into_values().collect();
 
     Ok(TrackedParametricSheets2DIR {
         axis0_len,

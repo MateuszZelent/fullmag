@@ -985,3 +985,372 @@ fn topology_mismatch_is_rejected_fail_closed() {
         "expected InvalidConfig, got {err_cfg:?}"
     );
 }
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[test]
+fn general_3d_so3_rotation_preserves_algebra_axis_and_tangency() {
+    // Choose general out-of-plane 3D unit vectors whose rotation axis v = m_from x m_to
+    // has all three Cartesian components strictly non-zero (vx, vy, vz != 0).
+    let m_from = normalize3([1.0, 2.0, -3.0]);
+    let m_to = normalize3([-3.0, 0.5, 4.0]);
+    let axis_v = cross3(m_from, m_to);
+    assert!(axis_v[0].abs() > 0.2);
+    assert!(axis_v[1].abs() > 0.2);
+    assert!(axis_v[2].abs() > 0.2);
+
+    let r = minimal_rotation_so3(m_from, m_to, 1e-6)
+        .expect("general 3D non-antiparallel rotation must succeed");
+
+    // 1. Exact transport R m_from == m_to.
+    assert!(vec3_dist(mat_mul_vec3(r, m_from), m_to) < 1e-14);
+
+    // 2. Orthogonality R^T R == I and proper rotation det(R) == +1.
+    for a in 0..3 {
+        for b in 0..3 {
+            let entry = r[0][a] * r[0][b] + r[1][a] * r[1][b] + r[2][a] * r[2][b];
+            let expected = if a == b { 1.0 } else { 0.0 };
+            assert!(
+                (entry - expected).abs() < 1e-14,
+                "R^T R [{a}][{b}] expected {expected}, got {entry}"
+            );
+        }
+    }
+    assert!((det3(r) - 1.0).abs() < 1e-14);
+
+    // 3. Rotation axis invariance: R v == v.
+    assert!(
+        vec3_dist(mat_mul_vec3(r, axis_v), axis_v) < 1e-14,
+        "minimal rotation must fix its own rotation axis v"
+    );
+
+    // 4. Complex tangent vector preservation: m_to . (R dm) == 0 and ||R dm|| == ||dm||.
+    let project_tangent = |raw: [f64; 3]| -> [f64; 3] {
+        let proj = dot3(raw, m_from);
+        [
+            raw[0] - proj * m_from[0],
+            raw[1] - proj * m_from[1],
+            raw[2] - proj * m_from[2],
+        ]
+    };
+    let dm_re = project_tangent([3.0, -1.5, 2.2]);
+    let dm_im = project_tangent([-0.7, 4.1, 1.3]);
+    assert!(dot3(m_from, dm_re).abs() < 1e-14);
+    assert!(dot3(m_from, dm_im).abs() < 1e-14);
+
+    let dm_from = vec![
+        Complex64::new(dm_re[0], dm_im[0]),
+        Complex64::new(dm_re[1], dm_im[1]),
+        Complex64::new(dm_re[2], dm_im[2]),
+    ];
+    let dm_transported = transport_mode_vector(&[m_from], &[m_to], &dm_from, 1e-6)
+        .expect("transport_mode_vector must succeed for general 3D rotation");
+
+    let tangency_residual = Complex64::new(m_to[0], 0.0) * dm_transported[0]
+        + Complex64::new(m_to[1], 0.0) * dm_transported[1]
+        + Complex64::new(m_to[2], 0.0) * dm_transported[2];
+    assert!(
+        tangency_residual.norm() < 1e-14,
+        "transported complex mode must stay tangent to m_to, residual={tangency_residual}"
+    );
+
+    let norm_before: f64 = dm_from.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+    let norm_after: f64 = dm_transported
+        .iter()
+        .map(|c| c.norm_sqr())
+        .sum::<f64>()
+        .sqrt();
+    assert!((norm_after - norm_before).abs() < 1e-14);
+
+    // 5. High mass-weight contrast overlap stays finite and accurate (no exponent underflow).
+    let weights_contrast = vec![1.0, 1.0e-200];
+    let u_contrast = vec![
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+    ];
+    let v_contrast = vec![
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0e-180, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0e-180, 0.0),
+        Complex64::new(0.0, 0.0),
+    ];
+    let ov_contrast = squared_mass_weighted_overlap(&u_contrast, &v_contrast, &weights_contrast)
+        .expect("high-contrast overlap must remain finite");
+    assert!((ov_contrast - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn inactive_padding_sites_ignored_in_1d_and_2d_tracking() {
+    // Layout: 4 sites total:
+    //   site 0: active (w = 1.5e-24)
+    //   site 1: inactive padding (w = 0.0, m0 = [0, 0, 0])
+    //   site 2: active (w = 2.0e-24)
+    //   site 3: inactive padding (w = 0.0, m0 flips antiparallel +1x <-> -1x with huge mode noise!)
+    let weights = vec![1.5e-24, 0.0, 2.0e-24, 0.0];
+
+    let mut steps = Vec::new();
+    for i in 0..4 {
+        let theta = (i as f64 * 12.0).to_radians(); // smooth 12 deg/step on active sites
+        let (m0, e1, e2) = xy_canting_frame(theta);
+        let anti_pad = if i % 2 == 0 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [-1.0, 0.0, 0.0]
+        };
+        let m0_unit = vec![m0, [0.0, 0.0, 0.0], m0, anti_pad];
+
+        let mut vec_mode = vec![Complex64::new(0.0, 0.0); weights.len() * 3];
+        for &active_q in &[0usize, 2usize] {
+            let base = active_q * 3;
+            for axis in 0..3 {
+                vec_mode[base + axis] =
+                    Complex64::new(e1[axis], 0.5 * e2[axis]) * Complex64::from_polar(1.0, 0.4 * i as f64);
+            }
+        }
+        // Inject huge finite garbage on inactive padding sites (must have zero effect).
+        vec_mode[3] = Complex64::new(1.0e12, -1.0e12);
+        vec_mode[9] = Complex64::new(-5.0e15, 3.0e15);
+
+        steps.push(ParametricStepSpectrum {
+            case_index: i,
+            k_index: 0,
+            m0_unit,
+            mass_weights: weights.clone(),
+            topology_fingerprint: Some("mesh-padded-v1".to_string()),
+            modes: vec![ParametricModeSample {
+                mode_index: 0,
+                freq_hz: (6.0 + 0.2 * i as f64) * 1.0e9,
+                eigenvector: vec_mode,
+            }],
+        });
+    }
+
+    // Direct check_switching_boundary must ignore inactive antiparallel & zero sites.
+    let (dm, min_c, marker) = check_switching_boundary(
+        0,
+        0,
+        1,
+        &steps[0].m0_unit,
+        &steps[1].m0_unit,
+        &weights,
+        0.35,
+        1e-6,
+    );
+    assert!(marker.is_none(), "inactive antiparallel site must not trigger SwitchingBoundary");
+    assert!(dm < 0.25 && min_c > 0.95);
+
+    // Non-finite switching_threshold or antiparallel_eps must fail-safe (trigger rather than pass).
+    let (_, _, nan_thresh_marker) = check_switching_boundary(
+        0,
+        0,
+        1,
+        &steps[0].m0_unit,
+        &steps[1].m0_unit,
+        &weights,
+        f64::NAN,
+        1e-6,
+    );
+    assert!(
+        nan_thresh_marker.is_some(),
+        "NaN switching_threshold must fail-safe by emitting a SwitchingBoundary"
+    );
+    let (_, _, nan_eps_marker) = check_switching_boundary(
+        0,
+        0,
+        1,
+        &steps[0].m0_unit,
+        &steps[1].m0_unit,
+        &weights,
+        0.35,
+        f64::NAN,
+    );
+    let nan_eps_marker =
+        nan_eps_marker.expect("NaN antiparallel_eps must fail-safe by emitting a SwitchingBoundary");
+    assert!(nan_eps_marker.antiparallel_triggered);
+
+    // 1D tracking across padded meshes must succeed cleanly with zero false boundaries.
+    let cfg = ParametricModeTrackingIR {
+        track_axes: vec!["B_ext_x".to_string()],
+        ..ParametricModeTrackingIR::default()
+    };
+    let summary_1d = track_parametric_branches_1d(&steps, &cfg)
+        .expect("1D tracking with inactive padding sites must succeed");
+    assert!(summary_1d.switching_boundaries.is_empty());
+    for interval in 0..3 {
+        let min_ov = summary_1d.matched_min_overlap_per_interval[interval]
+            .expect("each interval must match cleanly");
+        assert!(min_ov > 0.999999999999);
+    }
+    let b0 = summary_1d.points[0].branch_id;
+    assert!(summary_1d.points.iter().all(|pt| pt.branch_id == b0));
+
+    // 2D tracking across padded meshes must also succeed cleanly with zero false boundaries.
+    let grid_2d: Vec<Vec<ParametricStepSpectrum>> = steps
+        .iter()
+        .map(|s| {
+            (0..2)
+                .map(|k_idx| ParametricStepSpectrum {
+                    k_index: k_idx,
+                    ..s.clone()
+                })
+                .collect()
+        })
+        .collect();
+    let sheets_2d = track_parametric_sheets_2d(&grid_2d, &cfg)
+        .expect("2D tracking with inactive padding sites must succeed");
+    assert!(sheets_2d.switching_boundaries.is_empty());
+    assert!(sheets_2d.holonomy_warnings.is_empty());
+    let sheet_id = sheets_2d.points[0].branch_id;
+    assert!(sheets_2d.points.iter().all(|pt| pt.branch_id == sheet_id));
+}
+
+#[test]
+fn equilibrium_mismatch_along_k_is_rejected_fail_closed() {
+    let weights = vec![1.0e-24, 1.0e-24];
+    let make_cell = |case_index: usize, k_index: usize, theta_rad: f64| {
+        let (m0, e1, e2) = xy_canting_frame(theta_rad);
+        let eigenvector = build_tangent_mode(
+            &[1.0, 1.0],
+            e1,
+            e2,
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.5),
+            Complex64::new(1.0, 0.0),
+        );
+        ParametricStepSpectrum {
+            case_index,
+            k_index,
+            m0_unit: vec![m0; 2],
+            mass_weights: weights.clone(),
+            topology_fingerprint: Some("mesh-k-inv-v1".to_string()),
+            modes: vec![ParametricModeSample {
+                mode_index: 10,
+                freq_hz: 7.0e9,
+                eigenvector,
+            }],
+        }
+    };
+
+    let cfg = ParametricModeTrackingIR {
+        track_axes: vec!["B_ext_x".to_string(), "k".to_string()],
+        ..ParametricModeTrackingIR::default()
+    };
+
+    // Tilted m0 along k by 0.01 rad (> 1e-6) must fail closed with EquilibriumMismatchAlongK.
+    let bad_grid = vec![
+        vec![make_cell(0, 0, 0.0), make_cell(0, 1, 0.01)],
+        vec![make_cell(1, 0, 0.1), make_cell(1, 1, 0.1)],
+    ];
+    let err = track_parametric_sheets_2d(&bad_grid, &cfg)
+        .expect_err("varying m0 along k-axis must fail closed");
+    match err {
+        ParametricTrackingError::EquilibriumMismatchAlongK {
+            axis0_index,
+            k_index,
+            site_index,
+            max_delta,
+        } => {
+            assert_eq!(axis0_index, 0);
+            assert_eq!(k_index, 1);
+            assert_eq!(site_index, 0);
+            assert!(max_delta > 1.0e-6);
+        }
+        other => panic!("expected EquilibriumMismatchAlongK, got {other:?}"),
+    }
+
+    // Tiny FP round-off jitter (< 1e-9) along k is accepted cleanly.
+    let ok_grid = vec![
+        vec![make_cell(0, 0, 0.0), make_cell(0, 1, 1.0e-9)],
+        vec![make_cell(1, 0, 0.1), make_cell(1, 1, 0.1 + 1.0e-9)],
+    ];
+    let sheets_ok = track_parametric_sheets_2d(&ok_grid, &cfg)
+        .expect("tiny FP jitter below 1e-6 along k must be accepted");
+    assert!(sheets_ok.holonomy_warnings.is_empty());
+
+    // Verify non-zero-based mode_index values (e.g. 10 and 20) appear in holonomy warning detail.
+    let sym_profile = vec![1.0, 1.0];
+    let asym_profile = vec![1.0, -1.0];
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut holonomy_grid = Vec::new();
+    for i in 0..2 {
+        let mut row = Vec::new();
+        let (m0, e1, e2) = xy_canting_frame(i as f64 * 0.15);
+        let basis_a = build_tangent_mode(
+            &sym_profile,
+            e1,
+            e2,
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(1.0, 0.0),
+        );
+        let basis_b = build_tangent_mode(
+            &asym_profile,
+            e1,
+            e2,
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(1.0, 0.0),
+        );
+        for j in 0..2 {
+            let angle = (j as f64 - 0.5).atan2(i as f64 - 0.5);
+            let half_phase = Complex64::from_polar(inv_sqrt2, 0.5 * angle);
+            let v_plus =
+                combine_modes(&basis_a, Complex64::new(inv_sqrt2, 0.0), &basis_b, half_phase);
+            let v_minus =
+                combine_modes(&basis_a, Complex64::new(inv_sqrt2, 0.0), &basis_b, -half_phase);
+            row.push(ParametricStepSpectrum {
+                case_index: i,
+                k_index: j,
+                m0_unit: vec![m0; 2],
+                mass_weights: weights.clone(),
+                topology_fingerprint: Some("mesh-holonomy-ids".to_string()),
+                modes: vec![
+                    ParametricModeSample {
+                        mode_index: 10,
+                        freq_hz: 8.0e9,
+                        eigenvector: v_plus,
+                    },
+                    ParametricModeSample {
+                        mode_index: 20,
+                        freq_hz: 8.2e9,
+                        eigenvector: v_minus,
+                    },
+                ],
+            });
+        }
+        holonomy_grid.push(row);
+    }
+    let holonomy_res =
+        track_parametric_sheets_2d(&holonomy_grid, &cfg).expect("holonomy grid must succeed");
+    let warning = holonomy_res
+        .holonomy_warnings
+        .iter()
+        .find(|w| w.kind == "plaquette_holonomy_nontrivial")
+        .expect("must emit plaquette_holonomy_nontrivial");
+    assert!(
+        warning.detail.contains("10->20") && warning.detail.contains("20->10"),
+        "holonomy detail must report raw mode_index values (10->20, 20->10), got: {}",
+        warning.detail
+    );
+}
