@@ -169,6 +169,9 @@
 .tl-builds-table tbody th {
   font-weight: 500;
 }
+.tl-builds-table .tl-readiness-pill {
+  white-space: nowrap;
+}
 .tl-builds-ver-cell,
 .tl-builds-ready-cell,
 .tl-builds-profile-cell {

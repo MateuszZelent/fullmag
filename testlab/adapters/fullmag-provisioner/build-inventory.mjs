@@ -733,7 +733,7 @@ export async function runPostBuildCleanup({
                   String(safeMaxVersions),
                   String(safeMaxBytes),
                 ],
-                { cwd: mainRepo, timeoutMs: 180_000 },
+                { cwd: mainRepo, timeoutMs: 420_000 },
               )
             : await execCommand(
                 "docker",
@@ -747,7 +747,7 @@ export async function runPostBuildCleanup({
                   String(safeMaxVersions),
                   String(safeMaxBytes),
                 ],
-                { cwd: mainRepo, timeoutMs: 180_000 },
+                { cwd: mainRepo, timeoutMs: 420_000 },
               );
 
           const parsed = parseLastJsonLine(collectRes.stdout);

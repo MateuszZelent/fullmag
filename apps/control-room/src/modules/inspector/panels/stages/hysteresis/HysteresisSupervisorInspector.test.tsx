@@ -9,6 +9,7 @@ import type { KernelApi } from "@/kernel/types";
 import {
   buildHysteresisLoopChartOption,
   DEFAULT_HYSTERESIS_VIEW_SETTINGS,
+  resolveHysteresisTargetFromSource,
   type HysteresisStageData,
 } from "@/modules/analysis-hysteresis/hysteresisAnalysisModel";
 import type { ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
@@ -24,7 +25,9 @@ import {
 } from "../../StudyGlobalAuthoringModel";
 import {
   createStudyStageDraft,
+  seedCustomSupervisorDraftFromPriorMode,
   studyStageDraftToSceneStage,
+  supervisorPresetEffectiveDefaults,
   validateStudyStageDraft,
 } from "../../StudyStageAuthoringModel";
 import { HysteresisSupervisorInspector } from "@/shared/domain/study/HysteresisSupervisorInspector";
@@ -220,6 +223,137 @@ describe("Hysteresis authoring round-trip & audited UI-Run fixes", () => {
     expect(sup.budget).toEqual({ max_rollbacks_per_branch: 30 });
   });
 
+  it("hydrates sparse custom supervisor with omitted tools Off (1:1 fullmag-plan parity) and seeds preset defaults on preset->custom switch", () => {
+    const sparseCustom = {
+      kind: "hysteresis",
+      stage_id: "hysteresis-1",
+      field_min_mT: -50,
+      field_max_mT: 50,
+      field_step_mT: 5,
+      supervisor: {
+        mode: "custom",
+        adaptive_step: { enable_shrink: true },
+      },
+    };
+    const draft = createStudyStageDraft(sparseCustom, 0);
+    expect(draft.supervisorMode).toBe("custom");
+    expect(draft.supervisorAdaptiveShrink).toBe(true);
+    expect(draft.supervisorAdaptiveGrow).toBe(false);
+    expect(draft.supervisorSolverEscalation).toBe("off");
+    expect(draft.supervisorPerturbationPolicy).toBe("off");
+    expect(draft.supervisorThermalKickPolicy).toBe("off");
+    expect(draft.supervisorGrainsPolicy).toBe("off");
+    expect(draft.supervisorNucleationSpotPolicy).toBe("off");
+
+    const serialized = studyStageDraftToSceneStage(draft);
+    const sup = serialized.supervisor as Record<string, unknown>;
+    expect(sup.mode).toBe("custom");
+    expect((sup.adaptive_step as Record<string, unknown>).enable_shrink).toBe(true);
+    expect((sup.adaptive_step as Record<string, unknown>).enable_grow).toBe(false);
+    expect(sup.solver_escalation).toBe("off");
+    expect((sup.perturbation_probe as Record<string, unknown>).policy).toBe("off");
+    expect((sup.thermal_kick as Record<string, unknown>).policy).toBe("off");
+    expect(sup.grains_policy).toBe("off");
+    expect(sup.nucleation_spot_policy).toBe("off");
+
+    // Interactive transition from `auto` -> `custom` seeds `auto` effective defaults.
+    const autoDraft = createStudyStageDraft(
+      {
+        kind: "hysteresis",
+        stage_id: "hysteresis-1",
+        field_min_mT: -50,
+        field_max_mT: 50,
+        field_step_mT: 5,
+        supervisor: {
+          mode: "auto",
+          adaptive_step: { min_step_mT: 2.0 },
+        },
+      },
+      0,
+    );
+    const seededCustom = {
+      ...autoDraft,
+      ...seedCustomSupervisorDraftFromPriorMode(autoDraft, "auto"),
+    };
+    expect(seededCustom.supervisorMode).toBe("custom");
+    expect(seededCustom.supervisorAdaptiveShrink).toBe(true);
+    expect(seededCustom.supervisorAdaptiveGrow).toBe(true);
+    expect(seededCustom.supervisorMinStepMt).toBe("2");
+    expect(seededCustom.supervisorSolverEscalation).toBe("auto");
+    expect(seededCustom.supervisorPerturbationPolicy).toBe("auto");
+    expect(seededCustom.supervisorThermalKickPolicy).toBe("auto");
+    expect(seededCustom.supervisorGrainsPolicy).toBe("advise");
+    expect(seededCustom.supervisorNucleationSpotPolicy).toBe("advise");
+
+    // Verify preset default helper matches conservative & pbc_realistic.
+    expect(supervisorPresetEffectiveDefaults("conservative")).toMatchObject({
+      supervisorAdaptiveShrink: true,
+      supervisorAdaptiveGrow: false,
+      supervisorPerturbationPolicy: "advise",
+      supervisorThermalKickPolicy: "off",
+    });
+    expect(supervisorPresetEffectiveDefaults("pbc_realistic")).toMatchObject({
+      supervisorGrainsPolicy: "preflight_auto",
+      supervisorNucleationSpotPolicy: "advise",
+    });
+  });
+
+  it("preserves user-authored preset override fields (adaptive_step, thermal_kick, nucleation_spot) on Apply", () => {
+    const autoWithOverrides = {
+      kind: "hysteresis",
+      stage_id: "hysteresis-1",
+      field_min_mT: -80,
+      field_max_mT: 80,
+      field_step_mT: 4,
+      supervisor: {
+        mode: "auto",
+        adaptive_step: { min_step_mT: 2.0, max_step_mT: 20.0 },
+        thermal_kick: { policy: "advise", temperature_K: 200 },
+        nucleation_spot_policy: "preflight_auto",
+        nucleation_spot: {
+          position_frac: [0.25, 0.25, 0.5],
+          radius_m: 15e-9,
+          parameter: "auto",
+          scale: 0.85,
+        },
+        budget: { max_rollbacks_per_branch: 25 },
+      },
+    };
+    const draft = createStudyStageDraft(autoWithOverrides, 0);
+    // Simulate editing a non-supervisor field and clicking Apply.
+    const edited = { ...draft, fieldStepMt: "5" };
+    const serialized = studyStageDraftToSceneStage(edited);
+    const sup = serialized.supervisor as Record<string, unknown>;
+    expect(sup.mode).toBe("auto");
+    expect(sup.adaptive_step).toEqual({ min_step_mT: 2.0, max_step_mT: 20.0 });
+    expect(sup.thermal_kick).toEqual({ policy: "advise", temperature_K: 200 });
+    expect(sup.nucleation_spot_policy).toBe("preflight_auto");
+    expect(sup.nucleation_spot).toEqual({
+      position_frac: [0.25, 0.25, 0.5],
+      radius_m: 15e-9,
+      parameter: "auto",
+      scale: 0.85,
+    });
+    expect(sup.budget).toEqual({ max_rollbacks_per_branch: 25 });
+  });
+
+  it("resolves real active-study stageId instead of generic 'hysteresis' fallback", () => {
+    const target = resolveHysteresisTargetFromSource(
+      {
+        kind: "active-study",
+        id: "active-study:s1:current",
+        sessionId: "s1",
+        runId: "current",
+        stageId: "hysteresis-1",
+        status: "completed",
+        label: "Hysteresis · hysteresis-1",
+      },
+      { stageId: "hysteresis" },
+      null,
+    );
+    expect(target?.stageId).toBe("hysteresis-1");
+  });
+
   it("omits supervisor when mode is off and validates custom bounds", () => {
     const base = createStudyStageDraft(
       { kind: "hysteresis", stage_id: "hysteresis-1", field_min_mT: -50, field_max_mT: 50, field_step_mT: 5 },
@@ -308,7 +442,7 @@ describe("Hysteresis authoring round-trip & audited UI-Run fixes", () => {
 });
 
 describe("HysteresisSupervisorInspector & Analyze M(H) supervisor markers", () => {
-  it("renders decision timeline cards, sparkline, and launches comparison variant into A/B compare", async () => {
+  it("renders decision timeline cards, sparkline, polls pending comparison variant until points arrive, then pins into A/B compare", async () => {
     const launchVariant = vi.fn().mockResolvedValue({
       schema_version: "fullmag.hysteresis_supervisor_comparison_variant.v1",
       variant_run_id: "hyst_variant_voronoi_grains_123",
@@ -320,6 +454,36 @@ describe("HysteresisSupervisorInspector & Analyze M(H) supervisor markers", () =
       baseline_mutated: false,
       message: "Comparison variant cloned and launched without mutating baseline.",
     });
+    let pollResolveFirst: (() => void) | null = null;
+    const pollVariantPoints = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            pollResolveFirst = () =>
+              resolve({
+                revision: 1,
+                stage_id: "hysteresis-1",
+                stage_index: 0,
+                points: [],
+              });
+          }),
+      )
+      .mockResolvedValueOnce({
+        revision: 2,
+        stage_id: "hysteresis-1",
+        stage_index: 0,
+        points: [
+          {
+            point_id: 0,
+            field_value_mT: 50,
+            m_parallel: 0.99,
+            mx: 0.99,
+            my: 0,
+            mz: 0,
+          },
+        ],
+      });
     const ctxStore = new AnalysisContextStore();
     const onSelectFieldMt = vi.fn();
     const mockKernel = {
@@ -344,7 +508,9 @@ describe("HysteresisSupervisorInspector & Analyze M(H) supervisor markers", () =
         root.render(
           <HysteresisSupervisorInspector
             analysisContext={ctxStore}
+            comparisonPollIntervalMs={5}
             kernel={mockKernel}
+            pollComparisonVariantPoints={pollVariantPoints}
             stageId="hysteresis-1"
             supervisorLog={SAMPLE_SUPERVISOR_LOG}
             useLiveResource={false}
@@ -376,12 +542,25 @@ describe("HysteresisSupervisorInspector & Analyze M(H) supervisor markers", () =
       expect(variantBtn).toBeDefined();
       await act(async () => {
         variantBtn!.click();
+        await Promise.resolve();
       });
 
       expect(launchVariant).toHaveBeenCalledWith(
         "hysteresis-1",
         expect.objectContaining({ recommended_tool: "voronoi_grains" }),
       );
+      // While points have not arrived yet, must display running status and NOT pin compare-ab prematurely.
+      expect(container.textContent).toMatch(/Running comparison variant…/i);
+      expect(ctxStore.get().splitMode).not.toBe("compare-ab");
+      expect(ctxStore.get().pinnedCompareSources).toHaveLength(0);
+
+      // Complete poll #1 (empty) and let poll #2 deliver points.
+      await act(async () => {
+        pollResolveFirst?.();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      expect(pollVariantPoints).toHaveBeenCalledTimes(2);
       expect(ctxStore.get().splitMode).toBe("compare-ab");
       expect(
         ctxStore
@@ -390,6 +569,74 @@ describe("HysteresisSupervisorInspector & Analyze M(H) supervisor markers", () =
             (src) => src.id === "supervisor-variant:hyst_variant_voronoi_grains_123",
           ),
       ).toBe(true);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
+  it("displays comparison variant failure without pinning compare-ab", async () => {
+    const launchVariant = vi.fn().mockResolvedValue({
+      schema_version: "fullmag.hysteresis_supervisor_comparison_variant.v1",
+      variant_run_id: "hyst_variant_voronoi_grains_fail",
+      stage_id: "hysteresis-1",
+      label: "Comparison (voronoi grains)",
+      recommended_tool: "voronoi_grains",
+      folder_path: "/tmp/comparison_variants/hyst_variant_voronoi_grains_fail",
+      status: "launched",
+      baseline_mutated: false,
+      message: "Launched",
+    });
+    const pollVariantPoints = vi
+      .fn()
+      .mockRejectedValue(new Error("comparison variant failed: synthetic solver error"));
+    const ctxStore = new AnalysisContextStore();
+    const mockKernel = {
+      api: {
+        analysis: {
+          hysteresis: {
+            launchSupervisorComparisonVariant: launchVariant,
+          },
+        },
+      },
+      analysisContext: ctxStore,
+    } as unknown as KernelApi;
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+      true;
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <HysteresisSupervisorInspector
+            analysisContext={ctxStore}
+            comparisonPollIntervalMs={5}
+            kernel={mockKernel}
+            pollComparisonVariantPoints={pollVariantPoints}
+            stageId="hysteresis-1"
+            supervisorLog={SAMPLE_SUPERVISOR_LOG}
+            useLiveResource={false}
+          />,
+        );
+      });
+
+      const variantBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+        /Run Comparison Variant/i.test(btn.textContent ?? ""),
+      );
+      expect(variantBtn).toBeDefined();
+      await act(async () => {
+        variantBtn!.click();
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).toMatch(/synthetic solver error/i);
+      expect(ctxStore.get().pinnedCompareSources).toHaveLength(0);
+      expect(ctxStore.get().splitMode).not.toBe("compare-ab");
     } finally {
       await act(async () => {
         root.unmount();

@@ -164,31 +164,123 @@ export function sampleGlassContrastFromDecodedImage(
   const thresholdSq = threshold * threshold;
 
   const totalPixels = width * height;
-  const nearFg = new Uint8Array(totalPixels);
-  for (let p = 0; p < totalPixels; p += 1) {
-    const idx = p * 4;
-    if (data[idx + 3]! === 0) continue;
-    if (rgbDistanceSquared(fgRgb, data[idx]!, data[idx + 1]!, data[idx + 2]!) < thresholdSq) {
-      nearFg[p] = 1;
+
+  // Estimate dominant backdrop color from the clip's pixels furthest from fgRgb (robust against
+  // both tight text boxes and 1px pill borders) so thin 1px subpixel/antialiased glyph strokes
+  // (blended between fgRgb and backdrop) can be masked without ever masking contiguous >= 3x3
+  // bright/dark WebGL glare patches.
+  let bgRef: [number, number, number] | null = null;
+  let vx = 0;
+  let vy = 0;
+  let vz = 0;
+  let vLenSq = 0;
+  if (width >= 4 && height >= 4) {
+    const sampleStep = totalPixels > 2048 ? Math.ceil(totalPixels / 1024) : 1;
+    const scored: Array<{ distSq: number; r: number; g: number; b: number }> = [];
+    for (let p = 0; p < totalPixels; p += sampleStep) {
+      const idx = p * 4;
+      if (data[idx + 3]! === 0) continue;
+      const r = data[idx]!;
+      const g = data[idx + 1]!;
+      const b = data[idx + 2]!;
+      scored.push({ distSq: rgbDistanceSquared(fgRgb, r, g, b), r, g, b });
+    }
+    if (scored.length >= 8) {
+      scored.sort((a, b) => b.distSq - a.distSq);
+      const topCount = Math.max(4, Math.floor(scored.length * 0.35));
+      const topR = new Array<number>(topCount);
+      const topG = new Array<number>(topCount);
+      const topB = new Array<number>(topCount);
+      for (let i = 0; i < topCount; i += 1) {
+        const s = scored[i]!;
+        topR[i] = s.r;
+        topG[i] = s.g;
+        topB[i] = s.b;
+      }
+      topR.sort((a, b) => a - b);
+      topG.sort((a, b) => a - b);
+      topB.sort((a, b) => a - b);
+      const mid = topCount >> 1;
+      bgRef = [topR[mid]!, topG[mid]!, topB[mid]!];
+      vx = fgRgb[0] - bgRef[0];
+      vy = fgRgb[1] - bgRef[1];
+      vz = fgRgb[2] - bgRef[2];
+      vLenSq = vx * vx + vy * vy + vz * vz;
     }
   }
 
-  // Mark all 9 pixels of every contiguous >= 3x3 near-fg patch so solid bright WebGL glare
-  // blocks matching fgRgb are preserved as background rather than treated as glyph strokes.
+  const nearFgStrict = new Uint8Array(totalPixels);
+  const nearFgAny = new Uint8Array(totalPixels);
+  for (let p = 0; p < totalPixels; p += 1) {
+    const idx = p * 4;
+    if (data[idx + 3]! === 0) continue;
+    const r = data[idx]!;
+    const g = data[idx + 1]!;
+    const b = data[idx + 2]!;
+    if (rgbDistanceSquared(fgRgb, r, g, b) < thresholdSq) {
+      nearFgStrict[p] = 1;
+      nearFgAny[p] = 1;
+      continue;
+    }
+    if (bgRef && vLenSq > 40 * 40) {
+      const dx = r - bgRef[0];
+      const dy = g - bgRef[1];
+      const dz = b - bgRef[2];
+      const t = (dx * vx + dy * vy + dz * vz) / vLenSq;
+      if (t >= 0.18 && t <= 1.08) {
+        const px = dx - t * vx;
+        const py = dy - t * vy;
+        const pz = dz - t * vz;
+        if (px * px + py * py + pz * pz <= 24 * 24) {
+          nearFgAny[p] = 1;
+        }
+      }
+    }
+  }
+
+  // Mark contiguous >= 3x3 glare patches as background rather than glyph strokes:
+  // - Any >= 3x3 patch of strict fgRgb-matching pixels (`nearFgStrict`), OR
+  // - Any >= 3x3 patch of blended pixels (`nearFgAny`) whose RGB spread across the 3x3 patch is
+  //   uniform/smooth (max - min <= 24 per channel), preserving solid low-contrast glare bands
+  //   while masking 1px antialiased glyph strokes flanked by lower-opacity AA fringes.
   const inContiguousPatch = new Uint8Array(totalPixels);
   for (let y = 1; y < height - 1; y += 1) {
     for (let x = 1; x < width - 1; x += 1) {
-      let allNine = true;
-      for (let dy = -1; dy <= 1 && allNine; dy += 1) {
+      let allStrict = true;
+      let allAny = true;
+      let minR = 255;
+      let maxR = 0;
+      let minG = 255;
+      let maxG = 0;
+      let minB = 255;
+      let maxB = 0;
+      for (let dy = -1; dy <= 1 && allAny; dy += 1) {
         const rowOff = (y + dy) * width;
         for (let dx = -1; dx <= 1; dx += 1) {
-          if (nearFg[rowOff + (x + dx)] === 0) {
-            allNine = false;
+          const np = rowOff + (x + dx);
+          if (nearFgAny[np] === 0) {
+            allAny = false;
+            allStrict = false;
             break;
           }
+          if (nearFgStrict[np] === 0) {
+            allStrict = false;
+          }
+          const o = np * 4;
+          const r = data[o]!;
+          const g = data[o + 1]!;
+          const b = data[o + 2]!;
+          if (r < minR) minR = r;
+          if (r > maxR) maxR = r;
+          if (g < minG) minG = g;
+          if (g > maxG) maxG = g;
+          if (b < minB) minB = b;
+          if (b > maxB) maxB = b;
         }
       }
-      if (allNine) {
+      const isUniformGlarePatch =
+        allAny && maxR - minR <= 24 && maxG - minG <= 24 && maxB - minB <= 24;
+      if (allStrict || isUniformGlarePatch) {
         for (let dy = -1; dy <= 1; dy += 1) {
           const rowOff = (y + dy) * width;
           for (let dx = -1; dx <= 1; dx += 1) {
@@ -201,7 +293,7 @@ export function sampleGlassContrastFromDecodedImage(
 
   const isGlyphCore = new Uint8Array(totalPixels);
   for (let p = 0; p < totalPixels; p += 1) {
-    if (nearFg[p] === 1 && inContiguousPatch[p] === 0) {
+    if (nearFgAny[p] === 1 && inContiguousPatch[p] === 0) {
       isGlyphCore[p] = 1;
     }
   }

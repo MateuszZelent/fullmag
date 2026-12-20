@@ -667,6 +667,15 @@ impl<T> SupervisorRingHistory<T> {
     pub fn pop_latest(&mut self) -> Option<(u32, T)> {
         self.entries.pop_back()
     }
+
+    /// Count consecutive trailing entries matching `predicate` from the latest entry backwards.
+    pub fn trailing_count(&self, predicate: impl Fn(&T) -> bool) -> u32 {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|(_, meta)| predicate(meta))
+            .count() as u32
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,6 +1843,19 @@ impl AdaptiveBranchCursor {
         (before, after)
     }
 
+    /// Set `current_step_mT` directly, clamped to `[min_step_mT, max_step_mT]`.
+    /// Returns `(step_before, step_after)`.
+    pub fn set_step_mT(&mut self, target_step_mT: f64) -> (f64, f64) {
+        let before = self.current_step_mT;
+        let after = if target_step_mT.is_finite() {
+            target_step_mT.clamp(self.spec.min_step_mT, self.spec.max_step_mT)
+        } else {
+            before
+        };
+        self.current_step_mT = after;
+        (before, after)
+    }
+
     /// Grow `current_step_mT` by `grow_factor` clamped at `max_step_mT`.
     /// Returns `(step_before, step_after)`.
     pub fn grow_step(&mut self, grow_factor: f64) -> (f64, f64) {
@@ -1966,6 +1988,17 @@ mod tests {
         // 2-point rollback pops latest and exposes m_{i-2} at slot 1.
         assert_eq!(hist.pop_latest(), Some((0, 80.0)));
         assert_eq!(hist.latest(), Some((1, &90.0)));
+
+        // trailing_count counts consecutive matching entries from back.
+        let mut hist_flags = SupervisorRingHistory::new(3);
+        hist_flags.push_saved(0, true);
+        hist_flags.push_saved(1, false);
+        hist_flags.push_saved(2, false);
+        assert_eq!(hist_flags.trailing_count(|probed| !*probed), 2);
+        hist_flags.pop_latest();
+        assert_eq!(hist_flags.trailing_count(|probed| !*probed), 1);
+        hist_flags.pop_latest();
+        assert_eq!(hist_flags.trailing_count(|probed| !*probed), 0);
     }
 
     #[test]

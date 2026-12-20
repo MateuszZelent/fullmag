@@ -47,6 +47,7 @@ export interface EnvironmentsViewProps {
   readonly canAdmin?: boolean;
   readonly cleaningNodeId?: string | null;
   readonly evictingSlotKey?: string | null;
+  readonly resettingHistory?: boolean;
   readonly selectedNode: string;
   readonly selectedCheckout: string | null;
   readonly selectedEnvironment: string;
@@ -55,6 +56,7 @@ export interface EnvironmentsViewProps {
   readonly onSelectBuiltCommit?: (commitSha: string) => void;
   readonly onEvictSlot?: (slotId: string, nodeId: string) => void;
   readonly onCleanupBuildCache?: (nodeId: string) => void;
+  readonly onResetExecutionHistory?: () => void;
   readonly onRefresh: () => void;
 }
 
@@ -188,6 +190,7 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
   const buildsCaptionId = useId();
   const [confirmCleanupNode, setConfirmCleanupNode] = useState<string | null>(null);
   const [confirmEvict, setConfirmEvict] = useState<{ slotId: string; nodeId: string } | null>(null);
+  const [confirmResetHistory, setConfirmResetHistory] = useState(false);
 
   const builtRows: readonly UnifiedBuiltVersionRow[] = useMemo(
     () => buildUnifiedBuiltVersions(provisionSlots, buildInventories, remoteStatus),
@@ -210,9 +213,23 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
           <h1>Środowiska</h1>
           <p>Wybierz środowisko, zbudowaną wersję Fullmaga lub lokalne źródła do kolejnego uruchomienia.</p>
         </div>
-        <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefresh}>
-          <RefreshCw size={15} aria-hidden="true" /> Odśwież
-        </button>
+        <div className="tl-builds-row-actions">
+          {canAdmin && props.onResetExecutionHistory ? (
+            <button
+              type="button"
+              className="fm-button fm-button--secondary"
+              disabled={Boolean(props.resettingHistory)}
+              data-testid="reset-execution-history-btn"
+              onClick={() => setConfirmResetHistory(true)}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              {props.resettingHistory ? "Czyszczenie bazy…" : "Wyczyść historię bazy"}
+            </button>
+          ) : null}
+          <button type="button" className="fm-button fm-button--secondary" onClick={props.onRefresh}>
+            <RefreshCw size={15} aria-hidden="true" /> Odśwież
+          </button>
+        </div>
       </header>
 
       <section data-testid="built-versions-section">
@@ -682,6 +699,19 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
           const target = confirmEvict;
           setConfirmEvict(null);
           if (target) props.onEvictSlot?.(target.slotId, target.nodeId);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmResetHistory}
+        title="Wyczyścić historię uruchomień i skompaktować bazę?"
+        message="Usunie wszystkie zapisane uruchomienia, próby, logi, zdarzenia, stare diffy commitów, zadania provisionera i artefakty prób, a następnie wykona VACUUM bazy SQLite. Wszystkie scenariusze i ich wersje, konta użytkowników, tokeny API, środowiska i cache buildów pozostaną nienaruszone."
+        confirmLabel="Wyczyść historię i skompaktuj"
+        destructive
+        onCancel={() => setConfirmResetHistory(false)}
+        onConfirm={() => {
+          setConfirmResetHistory(false);
+          props.onResetExecutionHistory?.();
         }}
       />
     </div>

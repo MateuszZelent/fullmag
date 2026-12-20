@@ -7,9 +7,37 @@ use fullmag_runtime_control::{AcceptedStudySnapshot, AcceptedWorkerStep};
 use fullmag_session::SessionStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// RAII guard that sets `FULLMAG_HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO=1`
+/// for the duration of an accepted hysteresis worker execution so CAS-pinned
+/// accepted runs cannot be silently mutated by `restart_auto`, restoring the
+/// previous environment value cleanly on drop.
+struct DisableSupervisorRestartAutoGuard {
+    previous: Option<OsString>,
+}
+
+impl DisableSupervisorRestartAutoGuard {
+    fn activate() -> Self {
+        let key = fullmag_runner::hysteresis_supervisor::HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV;
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, "1");
+        Self { previous }
+    }
+}
+
+impl Drop for DisableSupervisorRestartAutoGuard {
+    fn drop(&mut self) {
+        let key = fullmag_runner::hysteresis_supervisor::HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV;
+        match self.previous.take() {
+            Some(prev) => std::env::set_var(key, prev),
+            None => std::env::remove_var(key),
+        }
+    }
+}
 
 use super::{
     accepted_fdm_execution_precision, collect_runner_study_outputs,
@@ -433,6 +461,7 @@ pub(crate) fn execute(
         .unwrap_or_else(|| accepted_step.step_id.clone());
 
     let execution: Result<AcceptedRunnerExecution> = (|| {
+        let _disable_restart_auto = DisableSupervisorRestartAutoGuard::activate();
         let display_selection = fullmag_runner::DisplaySelectionState::default;
         let field_every_n = live_observation.field_cadence().every_n();
         let runner_result = fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root(
@@ -611,4 +640,62 @@ pub(crate) fn execute(
     live_observation.finish();
     storage_result?;
     execution
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisableSupervisorRestartAutoGuard;
+    use fullmag_runner::hysteresis_supervisor::{
+        restart_auto_allowed_by_environment, HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV,
+    };
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn disable_supervisor_restart_auto_guard_disables_and_restores_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original = std::env::var_os(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV);
+
+        // Case 1: unset -> disabled while active -> unset after drop.
+        std::env::remove_var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV);
+        assert!(
+            restart_auto_allowed_by_environment(),
+            "restart_auto should be allowed when env var is unset"
+        );
+        {
+            let _guard = DisableSupervisorRestartAutoGuard::activate();
+            assert_eq!(
+                std::env::var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV).as_deref(),
+                Ok("1")
+            );
+            assert!(
+                !restart_auto_allowed_by_environment(),
+                "accepted hysteresis worker guard must disable restart_auto during execution"
+            );
+        }
+        assert!(
+            std::env::var_os(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV).is_none(),
+            "guard drop must restore unset state cleanly"
+        );
+        assert!(restart_auto_allowed_by_environment());
+
+        // Case 2: pre-existing value -> overridden to 1 while active -> restored on drop.
+        std::env::set_var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV, "0");
+        assert!(restart_auto_allowed_by_environment());
+        {
+            let _guard = DisableSupervisorRestartAutoGuard::activate();
+            assert!(!restart_auto_allowed_by_environment());
+        }
+        assert_eq!(
+            std::env::var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV).as_deref(),
+            Ok("0"),
+            "guard drop must restore prior env value"
+        );
+
+        match original {
+            Some(val) => std::env::set_var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV, val),
+            None => std::env::remove_var(HYSTERESIS_SUPERVISOR_DISABLE_RESTART_AUTO_ENV),
+        }
+    }
 }

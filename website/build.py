@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from html import escape
 import re
 import shutil
 from pathlib import Path
@@ -16,14 +17,18 @@ CURRENT_DOCS = "https://docs.fullmag.mzelent.pl"
 DOCS = ROOT / "public_docs/site"
 UI = DOCS / "_static/images/ui"
 FONTS = ROOT / "apps/control-room/public/fonts"
+TUTORIALS = DOCS / "_static/images/tutorials"
+CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
+    "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
-    "workspace.png": UI / "control-room-workspace-overview.png",
-    "fem-mesh.png": UI / "viewport-3d-fem-mesh-airbox.png",
+    "workspace.png": CRYSTAL / "c06-fem-eigen-mode-3d.png",
+    "mesh.png": CRYSTAL / "b04-fem-shared-domain-mesh.png",
+    "spectrum.png": CRYSTAL / "b08-fem-analyze-fmr-spectrum.png",
     "eigenmode.png": UI / "viewport-3d-eigenmode-spatial-profile.png",
-    "dispersion.png": UI / "charts-dispersion-and-fmr-spectrum.png",
+    "dispersion.png": TUTORIALS / "control-room-spin-wave-dispersion/13-dispersion-skf-2d.png",
     "hysteresis.png": UI / "charts-hysteresis-loop-playback.png",
 }
 
@@ -35,9 +40,16 @@ def build(output: Path, docs_base: str) -> None:
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    header = (WEBSITE / "header.html").read_text(encoding="utf-8")
+    footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
+    bibtex = ASSETS["CITATION.bib"].read_text(encoding="utf-8")
     for page in output.glob("*.html"):
         html = page.read_text(encoding="utf-8")
-        page.write_text(html.replace("@@DOCS_BASE@@", docs_base), encoding="utf-8")
+        html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
+        html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
+        html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
+        html = html.replace("@@DOCS_BASE@@", docs_base).replace("@@BIBTEX@@", escape(bibtex))
+        page.write_text(html, encoding="utf-8")
     assets = output / "assets"
     assets.mkdir()
     for name, source in ASSETS.items():

@@ -429,11 +429,22 @@ export function resolveHysteresisTargetFromSource(
 ): HysteresisStageTarget | null {
   if (!source || source.kind === "standalone-file") return null;
 
+  const sourceStageId =
+    source.kind === "active-study" ? source.stageId?.trim() || undefined : undefined;
+  const focusStageId = focus?.stageId?.trim() || undefined;
+  const preferred = preferredStageId?.trim() || undefined;
+  const effectiveFocusStage =
+    focusStageId &&
+    !(
+      (focusStageId === "hysteresis" || focusStageId === "default") &&
+      sourceStageId &&
+      sourceStageId !== "hysteresis" &&
+      sourceStageId !== "default"
+    )
+      ? focusStageId
+      : undefined;
   const explicitStage =
-    preferredStageId?.trim() ||
-    focus?.stageId?.trim() ||
-    (source.kind === "active-study" ? source.stageId?.trim() : undefined) ||
-    "hysteresis";
+    preferred || effectiveFocusStage || sourceStageId || "hysteresis";
 
   if (source.kind === "active-study") {
     return {

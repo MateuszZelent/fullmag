@@ -558,7 +558,17 @@ def _render_stages(
     base_dynamics=None,
     base_global_solver_call: str | None = None,
 ) -> list[str]:
-    if not stages:
+    stage_overrides = overrides.get("stages")
+    extra_scene_stages = [
+        dict(st)
+        for st in (
+            stage_overrides[len(stages):]
+            if isinstance(stage_overrides, list)
+            else ()
+        )
+        if isinstance(st, Mapping) and st.get("enabled") is not False
+    ]
+    if not stages and not extra_scene_stages:
         return []
     if mask_renderer is None:
         mask_renderer = _MaskAntennaRenderer(
@@ -566,7 +576,6 @@ def _render_stages(
             source_root=source_root,
         )
     solver_override = _normalize_mapping(overrides.get("solver"))
-    stage_overrides = overrides.get("stages")
     is_study_surface = surface == "study"
     active_outputs = list(initial_outputs)
     table_override = _table_autosave_from_override(overrides.get("table_autosave"))
@@ -1071,9 +1080,21 @@ def _render_stages(
         if isinstance(study, Hysteresis):
             if not is_study_surface:
                 raise ValueError("canonical hysteresis rewrite requires the study API surface")
-            lines.append(
-                f"study.stages.add_hysteresis_sweep({', '.join(_render_hysteresis_stage_args(study))})"
-            )
+            if stage_override and stage_override.get("kind") in (None, "hysteresis"):
+                merged_payload: dict[str, object] = dict(study.to_ir())
+                for ov_key, ov_val in stage_override.items():
+                    if ov_key in ("kind", "entrypoint_kind", "stage_id", "id", "enabled"):
+                        continue
+                    if ov_val is None:
+                        merged_payload.pop(ov_key, None)
+                    else:
+                        merged_payload[ov_key] = ov_val
+                h_args = _render_hysteresis_payload_args(
+                    _normalize_hysteresis_stage_torque_tolerance(merged_payload)
+                )
+            else:
+                h_args = _render_hysteresis_stage_args(study)
+            lines.append(f"study.stages.add_hysteresis_sweep({', '.join(h_args)})")
             continue
 
         if isinstance(study, NonlinearAutoOscillator):
@@ -2095,6 +2116,21 @@ def _render_stages(
         lines.extend(_with_run_damping(
             [run_call], _run_damping(stage, base_damping), magnet_vars_by_id
         ))
+    for offset, extra_stage in enumerate(extra_scene_stages):
+        if not is_study_surface:
+            raise ValueError(
+                "canonical rewrite appending stages requires the study API surface"
+            )
+        lines.extend(
+            _render_scene_stage_bootstrap(
+                extra_stage,
+                index=len(stages) + offset,
+                solver=solver_override,
+                magnet_vars=magnet_vars,
+                mask_renderer=mask_renderer,
+                source_preparation_assets=source_preparation_assets,
+            )
+        )
     _render_external_field_change(lines, active_field, base_field, surface)
     if base_global_solver_call is not None:
         _emit_solver_transition(base_global_solver_call)
@@ -2856,6 +2892,8 @@ def _stage_override_for(
             expected_kind = "eigenmodes"
         elif isinstance(stage.problem.study, FrequencyResponse):
             expected_kind = "frequency_response"
+        elif isinstance(stage.problem.study, Hysteresis):
+            expected_kind = "hysteresis"
         elif isinstance(
             stage.problem.study,
             (NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse),

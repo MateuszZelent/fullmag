@@ -224,6 +224,7 @@ export function App() {
   const buildsRequestSeq = useRef(0);
   const [cleaningNodeId, setCleaningNodeId] = useState<string | null>(null);
   const [evictingSlotKey, setEvictingSlotKey] = useState<string | null>(null);
+  const [resettingHistory, setResettingHistory] = useState(false);
   const [batchQueueing, setBatchQueueing] = useState(false);
   const selectedCheckout = targetRevision.kind === "worktree" ? targetRevision.checkoutId : null;
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
@@ -685,6 +686,7 @@ export function App() {
     setBuildInventories([]);
     setCleaningNodeId(null);
     setEvictingSlotKey(null);
+    setResettingHistory(false);
     setAuthStatus((prev) => ({
       auth_mode: "github_oauth",
       authenticated: false,
@@ -1007,6 +1009,7 @@ export function App() {
     setBuildInventories([]);
     setCleaningNodeId(null);
     setEvictingSlotKey(null);
+    setResettingHistory(false);
     setSelectedScenario(null);
     setSelectedVersionId(null);
     setSelectedRunId(null);
@@ -1565,6 +1568,33 @@ export function App() {
     }
   }, [notify, reportProblem]);
 
+  const handleResetExecutionHistory = useCallback(async () => {
+    setResettingHistory(true);
+    try {
+      const res = await testlabApi.resetExecutionHistory();
+      const beforeMb =
+        res.report.db_size_before_bytes !== null
+          ? `${(res.report.db_size_before_bytes / (1024 * 1024)).toFixed(1)} MiB`
+          : "—";
+      const afterMb =
+        res.report.db_size_after_bytes !== null
+          ? `${(res.report.db_size_after_bytes / (1024 * 1024)).toFixed(1)} MiB`
+          : "—";
+      notify(
+        `Wyczyszczono historię uruchomień i skompaktowano bazę (${beforeMb} → ${afterMb}). Scenariusze, użytkownicy i tokeny zostały zachowane.`,
+      );
+      setStudyCampaigns([]);
+      setSelectedDagNode(null);
+      refreshWorkspace();
+    } catch (error) {
+      reportProblem(
+        `Nie udało się wyczyścić historii uruchomień. ${error instanceof Error ? error.message : ""}`,
+      );
+    } finally {
+      setResettingHistory(false);
+    }
+  }, [notify, refreshWorkspace, reportProblem]);
+
   const handleRunBatch = useCallback(async (request: BatchRunRequest) => {
     setBatchQueueing(true);
     try {
@@ -1852,6 +1882,7 @@ export function App() {
         canAdmin={Boolean(authStatus?.is_admin && !readOnly)}
         cleaningNodeId={cleaningNodeId}
         evictingSlotKey={evictingSlotKey}
+        resettingHistory={resettingHistory}
         selectedCheckout={selectedCheckout}
         selectedNode={targetRevision.nodeId}
         selectedEnvironment={selectedEnvId}
@@ -1862,6 +1893,7 @@ export function App() {
         onSelectBuiltCommit={handleSelectBuiltCommit}
         onEvictSlot={(slotId, nodeId) => void handleEvictProvisionerSlot(slotId, nodeId)}
         onCleanupBuildCache={(nodeId) => void handleCleanupBuildCache(nodeId)}
+        onResetExecutionHistory={() => void handleResetExecutionHistory()}
         onRefresh={refreshWorkspace}
       />
     ) : studioOpen && selectedScenario ? (
