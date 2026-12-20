@@ -40,7 +40,7 @@ pub const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
 const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
-const MAX_POOL_TASKS: usize = 1000;
+pub(super) const MAX_POOL_TASKS: usize = 1000;
 pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SHARD_ATTEMPTS: u32 = 3;
@@ -328,7 +328,16 @@ pub(super) struct ShardExecutionOutcome {
 pub(super) enum ShardExecError {
     Transient(String),
     Deterministic { summary: String, details: String },
+    ExecutionLaneViolation { summary: String, details: String },
     Cancelled,
+}
+
+struct ActiveWorkerSession {
+    backend_hint: &'static str,
+    requested_device: RequestedDevice,
+    session_scope: Option<String>,
+    effective_execution: serde_json::Value,
+    uploaded_shared_files: HashSet<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1703,7 +1712,10 @@ impl PoolManager {
                         .unwrap_or_else(|| "No MicroLab workers remained available.".to_string());
                     for shard in &mut guard.shards {
                         if shard.status == ShardStatus::Queued {
+                            let now = unix_time_ms();
                             shard.status = ShardStatus::Failed;
+                            shard.ended_at_ms = Some(now);
+                            shard.elapsed_ms = Some(0);
                             shard.error_summary = Some(last_worker_err.clone());
                             finalized_shards.push(shard.clone());
                         }
@@ -1865,8 +1877,9 @@ impl PoolManager {
             guard.recompute_status();
         }
 
-        // Per-worker cache of SHA-256 verified shared_files already uploaded to this warm worker.
-        let mut uploaded_shared_files: HashSet<(String, String)> = HashSet::new();
+        // Active warm worker session retained across sequential shards on this worker so
+        // `shared_files` (such as a pinned nominal mesh) are uploaded at most once per worker.
+        let mut active_session: Option<ActiveWorkerSession> = None;
 
         // Dynamic DAG-aware work-stealing loop: immediately claim ready queued shards even while
         // other slots wait on Slurm, and wait cleanly when queued shards are blocked on running predecessors.
@@ -1979,7 +1992,7 @@ impl PoolManager {
                         &mut grant,
                         requested_device,
                         &entry.shared_files,
-                        &mut uploaded_shared_files,
+                        &mut active_session,
                         &carried_files,
                         spec,
                         &shard_out_dir,
@@ -2053,6 +2066,8 @@ impl PoolManager {
                                 for other in &mut guard.shards {
                                     if other.status == ShardStatus::Queued {
                                         other.status = ShardStatus::Cancelled;
+                                        other.ended_at_ms = Some(now);
+                                        other.elapsed_ms = Some(0);
                                         completed_notifications.push(other.clone());
                                     }
                                 }
@@ -2077,10 +2092,40 @@ impl PoolManager {
                             for other in &mut guard.shards {
                                 if other.status == ShardStatus::Queued {
                                     other.status = ShardStatus::Cancelled;
+                                    other.ended_at_ms = Some(now);
+                                    other.elapsed_ms = Some(0);
                                     completed_notifications.push(other.clone());
                                 }
                             }
                         }
+                    }
+                    Err(ShardExecError::ExecutionLaneViolation { summary, details }) => {
+                        let clean_summary = workspace::redact_and_truncate(Some(summary), 512);
+                        let shard = &mut guard.shards[shard_idx];
+                        shard.status = ShardStatus::Failed;
+                        shard.ended_at_ms = Some(now);
+                        shard.elapsed_ms = Some(now.saturating_sub(started));
+                        shard.error_summary = clean_summary.clone();
+                        shard.error_details = workspace::redact_and_truncate(Some(details), 8192);
+                        completed_notifications.push(shard.clone());
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "failed".to_string();
+                            w.current_shard_id = None;
+                            w.last_error = clean_summary;
+                        }
+                        if guard.failure_policy == FailurePolicy::StopOnFirstError {
+                            guard.stop_claiming = true;
+                            for other in &mut guard.shards {
+                                if other.status == ShardStatus::Queued {
+                                    other.status = ShardStatus::Cancelled;
+                                    other.ended_at_ms = Some(now);
+                                    other.elapsed_ms = Some(0);
+                                    completed_notifications.push(other.clone());
+                                }
+                            }
+                        }
+                        // Retire this misconfigured worker slot so it cannot claim further shards.
+                        worker_unusable = true;
                     }
                 }
                 completed_notifications.extend(propagate_blocked_dependencies(
@@ -2166,7 +2211,7 @@ impl PoolManager {
         grant: &mut WorkerGrant,
         requested_device: RequestedDevice,
         shared_files: &[ResolvedStagedFile],
-        uploaded_shared_files: &mut HashSet<(String, String)>,
+        active_session: &mut Option<ActiveWorkerSession>,
         carried_files: &[ResolvedStagedFile],
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
@@ -2178,15 +2223,17 @@ impl PoolManager {
                 grant,
                 requested_device,
                 shared_files,
-                uploaded_shared_files,
+                active_session,
                 carried_files,
                 spec,
                 shard_out_dir,
             )
             .await;
+        if res.is_err() {
+            // Drop cached warm session on any failure so the next shard recreates a clean session.
+            *active_session = None;
+        }
         if let Err(ShardExecError::Transient(_)) = &res {
-            // Clear per-worker shared_files cache on any transient transport failure or tunnel refresh.
-            uploaded_shared_files.clear();
             // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
             match self
                 .driver
@@ -2212,7 +2259,7 @@ impl PoolManager {
         grant: &WorkerGrant,
         requested_device: RequestedDevice,
         shared_files: &[ResolvedStagedFile],
-        uploaded_shared_files: &mut HashSet<(String, String)>,
+        active_session: &mut Option<ActiveWorkerSession>,
         carried_files: &[ResolvedStagedFile],
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
@@ -2226,67 +2273,102 @@ impl PoolManager {
             .map_err(ShardExecError::Transient)?;
         let base_url = grant.base_url.trim_end_matches('/');
         let token = &grant.token;
-        let mut session_scope: Option<String> = None;
 
-        // 1. Create / replace worker scratch session.
-        let create_resp = send_worker_request(
-            client
-                .post(format!("{base_url}/v2/sessions"))
-                .bearer_auth(token)
-                .header(header::ACCEPT, "application/json")
-                .json(&serde_json::json!({
-                    "name": format!("{pool_id} :: {} ({})", spec.label, spec.shard_id),
-                    "backend": spec.backend_hint,
-                    "device": requested_device.as_str(),
-                    "precision": "double",
-                    "replace_current": true,
-                })),
-            &mut session_scope,
-        )
-        .await?;
-        ensure_worker_success(create_resp, "session create").await?;
+        // 1. Reuse the warm worker session when `(backend_hint, requested_device)` matches and
+        //    non-shared files from the previous shard can be cleaned cleanly; otherwise create a
+        //    fresh worker scratch session (`POST /v2/sessions` with `replace_current: true`).
+        let mut reused_session = active_session
+            .take()
+            .filter(|s| s.backend_hint == spec.backend_hint && s.requested_device == requested_device);
 
-        // 2. Verify active session readiness & execution lane provenance (`GET /v2/sessions/current/status`).
-        let mut effective_execution = serde_json::Value::Null;
-        for _ in 0..20 {
-            let mut req = client
-                .get(format!("{base_url}/v2/sessions/current/status"))
-                .bearer_auth(token)
-                .header(header::ACCEPT, "application/json");
-            if let Some(ref scope) = session_scope {
-                req = req.header(SESSION_SCOPE_HEADER, scope);
+        if let Some(ref mut sess) = reused_session {
+            if cleanup_worker_session_files(
+                client,
+                base_url,
+                token,
+                &mut sess.session_scope,
+                shared_files,
+                &mut sess.uploaded_shared_files,
+            )
+            .await
+            .is_err()
+            {
+                reused_session = None;
             }
-            let resp = send_worker_request(req, &mut session_scope).await?;
-            if resp.status() == StatusCode::NOT_FOUND {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                continue;
-            }
-            let status_doc: serde_json::Value =
-                parse_worker_json(resp, "session status").await?;
-            effective_execution = status_doc["effective_execution"].clone();
-            break;
-        }
-        if effective_execution.is_null() {
-            return Err(ShardExecError::Transient(
-                "Worker session did not publish /v2/sessions/current/status in time.".to_string(),
-            ));
         }
 
-        // Hard GPU provenance rule: never allow forced GPU to execute on CPU!
-        if requested_device == RequestedDevice::Gpu {
-            let eff_dev = effective_execution["device"].as_str().unwrap_or("");
-            if !eff_dev.eq_ignore_ascii_case("gpu") {
-                return Err(ShardExecError::Deterministic {
-                    summary: "ExecutionLaneViolation: worker resolved CPU execution when GPU was requested (fail-closed)."
+        let mut worker_sess = if let Some(sess) = reused_session {
+            sess
+        } else {
+            let mut session_scope: Option<String> = None;
+            let create_resp = send_worker_request(
+                client
+                    .post(format!("{base_url}/v2/sessions"))
+                    .bearer_auth(token)
+                    .header(header::ACCEPT, "application/json")
+                    .json(&serde_json::json!({
+                        "name": format!("{pool_id} :: {} ({})", spec.label, spec.shard_id),
+                        "backend": spec.backend_hint,
+                        "device": requested_device.as_str(),
+                        "precision": "double",
+                        "replace_current": true,
+                    })),
+                &mut session_scope,
+            )
+            .await?;
+            ensure_worker_success(create_resp, "session create").await?;
+
+            // 2. Verify active session readiness & execution lane provenance (`GET /v2/sessions/current/status`).
+            let mut effective_execution = serde_json::Value::Null;
+            let mut status_fallback = serde_json::Value::Null;
+            for _ in 0..20 {
+                let mut req = client
+                    .get(format!("{base_url}/v2/sessions/current/status"))
+                    .bearer_auth(token)
+                    .header(header::ACCEPT, "application/json");
+                if let Some(ref scope) = session_scope {
+                    req = req.header(SESSION_SCOPE_HEADER, scope);
+                }
+                let resp = send_worker_request(req, &mut session_scope).await?;
+                if resp.status() == StatusCode::NOT_FOUND {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                let status_doc: serde_json::Value =
+                    parse_worker_json(resp, "session status").await?;
+                effective_execution = status_doc["effective_execution"].clone();
+                status_fallback = status_doc["fallback"].clone();
+                break;
+            }
+            if effective_execution.is_null() {
+                return Err(ShardExecError::Transient(
+                    "Worker session did not publish /v2/sessions/current/status in time."
                         .to_string(),
-                    details: format!(
-                        "requested_device='gpu', worker effective_execution={effective_execution}"
-                    ),
-                });
+                ));
             }
-        }
 
-        // 3. Upload shared_files (at most once per warm worker) + per-shard input_files +
+            // Hard GPU provenance rule: never allow forced GPU to execute on CPU or fallback!
+            if requested_device == RequestedDevice::Gpu {
+                verify_gpu_execution_provenance(
+                    &effective_execution,
+                    Some(&status_fallback),
+                    "effective_execution",
+                )?;
+            }
+
+            ActiveWorkerSession {
+                backend_hint: spec.backend_hint,
+                requested_device,
+                session_scope,
+                effective_execution,
+                uploaded_shared_files: HashSet::new(),
+            }
+        };
+
+        let session_scope = &mut worker_sess.session_scope;
+        let effective_execution = worker_sess.effective_execution.clone();
+
+        // 3. Upload shared_files (at most once per warm worker session) + per-shard input_files +
         //    carried upstream artifacts + shard.py via `/v2/sessions/current/files/upload`
         //    and verify every SHA-256 digest!
         let mut staged_paths = HashSet::new();
@@ -2294,7 +2376,7 @@ impl PoolManager {
             // Always register shared_files in staged_paths so collect_worker_outputs never downloads them back.
             staged_paths.insert(staged.remote_rel_path.clone());
             let cache_key = (staged.remote_rel_path.clone(), staged.sha256.clone());
-            if uploaded_shared_files.contains(&cache_key) {
+            if worker_sess.uploaded_shared_files.contains(&cache_key) {
                 continue;
             }
             if self.is_cancelled(entry) {
@@ -2304,14 +2386,14 @@ impl PoolManager {
                 client,
                 base_url,
                 token,
-                &mut session_scope,
+                session_scope,
                 &staged.target_dir,
                 &staged.file_name,
                 staged.bytes.as_slice(),
                 &staged.sha256,
             )
             .await?;
-            uploaded_shared_files.insert(cache_key);
+            worker_sess.uploaded_shared_files.insert(cache_key);
         }
         for staged in spec.input_files.iter().chain(carried_files.iter()) {
             if self.is_cancelled(entry) {
@@ -2321,7 +2403,7 @@ impl PoolManager {
                 client,
                 base_url,
                 token,
-                &mut session_scope,
+                session_scope,
                 &staged.target_dir,
                 &staged.file_name,
                 staged.bytes.as_slice(),
@@ -2335,7 +2417,7 @@ impl PoolManager {
             client,
             base_url,
             token,
-            &mut session_scope,
+            session_scope,
             "",
             "shard.py",
             spec.script_source.as_bytes(),
@@ -2349,7 +2431,7 @@ impl PoolManager {
             client,
             base_url,
             token,
-            &mut session_scope,
+            session_scope,
             &uploaded_script.absolute_path,
         )
         .await?;
@@ -2367,10 +2449,10 @@ impl PoolManager {
                     "binding_revision": binding_rev,
                 }
             }));
-        if let Some(ref scope) = session_scope {
+        if let Some(ref scope) = *session_scope {
             apply_req = apply_req.header(SESSION_SCOPE_HEADER, scope);
         }
-        let apply_resp = send_worker_request(apply_req, &mut session_scope).await?;
+        let apply_resp = send_worker_request(apply_req, session_scope).await?;
         ensure_worker_success(apply_resp, "script apply").await?;
 
         // 5. Submit `{"kind": "solve"}` and poll thin command status with exponential backoff.
@@ -2386,10 +2468,10 @@ impl PoolManager {
             .bearer_auth(token)
             .header(header::ACCEPT, "application/json")
             .json(&serde_json::json!({ "kind": "solve" }));
-        if let Some(ref scope) = session_scope {
+        if let Some(ref scope) = *session_scope {
             solve_req = solve_req.header(SESSION_SCOPE_HEADER, scope);
         }
-        let solve_resp = send_worker_request(solve_req, &mut session_scope).await?;
+        let solve_resp = send_worker_request(solve_req, session_scope).await?;
         if solve_resp.status().is_success() {
             let cmd_doc: serde_json::Value =
                 parse_worker_json(solve_resp, "submit solve").await?;
@@ -2419,7 +2501,7 @@ impl PoolManager {
                         ))
                         .bearer_auth(token)
                         .json(&serde_json::json!({ "kind": "stop" }));
-                    if let Some(ref scope) = session_scope {
+                    if let Some(ref scope) = *session_scope {
                         stop_req = stop_req.header(SESSION_SCOPE_HEADER, scope);
                     }
                     let _ = stop_req.send().await;
@@ -2432,32 +2514,27 @@ impl PoolManager {
                     ))
                     .bearer_auth(token)
                     .header(header::ACCEPT, "application/json");
-                if let Some(ref scope) = session_scope {
+                if let Some(ref scope) = *session_scope {
                     poll_req = poll_req.header(SESSION_SCOPE_HEADER, scope);
                 }
-                let poll_resp = send_worker_request(poll_req, &mut session_scope).await?;
+                let poll_resp = send_worker_request(poll_req, session_scope).await?;
                 let detail: serde_json::Value =
                     parse_worker_json(poll_resp, "poll command").await?;
                 let status_str = detail["status"].as_str().unwrap_or("");
                 match status_str.to_ascii_lowercase().as_str() {
                     "completed" | "succeeded" | "done" => {
+                        if requested_device == RequestedDevice::Gpu {
+                            verify_gpu_execution_provenance(
+                                &detail["resolved_execution"],
+                                detail
+                                    .get("resolved_fallback")
+                                    .or_else(|| detail.get("fallback")),
+                                "command.resolved_execution",
+                            )?;
+                        }
                         if !detail["resolved_execution"].is_null() {
                             resolved_execution["command_resolved_execution"] =
                                 detail["resolved_execution"].clone();
-                            if requested_device == RequestedDevice::Gpu {
-                                let dev = detail["resolved_execution"]["device"]
-                                    .as_str()
-                                    .or_else(|| {
-                                        detail["resolved_execution"]["effective_device"].as_str()
-                                    })
-                                    .unwrap_or("");
-                                if !dev.eq_ignore_ascii_case("gpu") {
-                                    return Err(ShardExecError::Deterministic {
-                                        summary: "ExecutionLaneViolation: worker command resolved non-GPU execution when GPU was requested (fail-closed).".to_string(),
-                                        details: detail["resolved_execution"].to_string(),
-                                    });
-                                }
-                            }
                         }
                         if !detail["requested_execution"].is_null() {
                             resolved_execution["command_requested_execution"] =
@@ -2501,11 +2578,14 @@ impl PoolManager {
             client,
             base_url,
             token,
-            &mut session_scope,
+            session_scope,
             &staged_paths,
             shard_out_dir,
         )
         .await?;
+
+        // Retain the healthy warm worker session for the next shard on this worker slot.
+        *active_session = Some(worker_sess);
 
         Ok(ShardExecutionOutcome {
             resolved_execution,
@@ -2524,6 +2604,161 @@ impl PoolManager {
 
 pub(super) struct UploadedFileMeta {
     pub(super) absolute_path: String,
+}
+
+fn verify_gpu_execution_provenance(
+    exec: &serde_json::Value,
+    fallback_field: Option<&serde_json::Value>,
+    context: &str,
+) -> Result<(), ShardExecError> {
+    if exec.is_null() {
+        return Err(ShardExecError::ExecutionLaneViolation {
+            summary: format!(
+                "ExecutionLaneViolation: worker returned null {context} when GPU was requested (fail-closed)."
+            ),
+            details: format!("requested_device='gpu', {context}=null"),
+        });
+    }
+    let dev = exec
+        .get("device")
+        .and_then(|v| v.as_str())
+        .or_else(|| exec.get("effective_device").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let fallback_used = exec
+        .get("fallback_used")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || exec
+            .get("resolved_fallback")
+            .and_then(|f| f.get("occurred"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || fallback_field
+            .and_then(|f| {
+                f.get("occurred")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| f.as_bool())
+            })
+            .unwrap_or(false)
+        || fallback_field.is_some_and(|f| {
+            f.is_object() && f.get("occurred").and_then(|v| v.as_bool()) != Some(false)
+        });
+    if !dev.eq_ignore_ascii_case("gpu") || fallback_used {
+        return Err(ShardExecError::ExecutionLaneViolation {
+            summary: format!(
+                "ExecutionLaneViolation: worker resolved non-GPU or fallback execution in {context} when GPU was requested (fail-closed)."
+            ),
+            details: format!(
+                "requested_device='gpu', {context}={exec}, fallback={}",
+                fallback_field.unwrap_or(&serde_json::Value::Null)
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Cleans per-shard files/directories from a warm worker session while preserving verified
+/// `shared_files`. Returns `Err(())` if cleanup cannot be verified (for example when the worker
+/// does not support `DELETE /v2/sessions/current/files`), causing the caller to fall back cleanly
+/// to creating a fresh session and re-uploading `shared_files`.
+async fn cleanup_worker_session_files(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    session_scope: &mut Option<String>,
+    shared_files: &[ResolvedStagedFile],
+    uploaded_shared_files: &mut HashSet<(String, String)>,
+) -> Result<(), ()> {
+    let keep_files: HashMap<&str, (&str, u64)> = shared_files
+        .iter()
+        .map(|f| (f.remote_rel_path.as_str(), (f.sha256.as_str(), f.bytes.len() as u64)))
+        .collect();
+    let mut keep_dirs: HashSet<String> = HashSet::new();
+    for f in shared_files {
+        let mut cursor = f.remote_rel_path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if !parent.is_empty() {
+                keep_dirs.insert(parent.to_owned());
+            }
+            cursor = parent;
+        }
+    }
+
+    let mut verified_present_shared: HashSet<(String, String)> = HashSet::new();
+    let mut pending = vec![String::new()];
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+
+    while let Some(directory) = pending.pop() {
+        if !visited_dirs.insert(directory.clone()) {
+            continue;
+        }
+        let mut req = client
+            .get(format!("{base_url}/v2/sessions/current/files"))
+            .bearer_auth(token)
+            .header(header::ACCEPT, "application/json");
+        if !directory.is_empty() {
+            req = req.query(&[("path", &directory)]);
+        }
+        if let Some(ref scope) = *session_scope {
+            req = req.header(SESSION_SCOPE_HEADER, scope);
+        }
+        let resp = send_worker_request(req, session_scope).await.map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        let doc: serde_json::Value = resp.json().await.map_err(|_| ())?;
+        if doc["truncated"] == true || !doc["next_cursor"].is_null() {
+            return Err(());
+        }
+        let entries = doc["entries"].as_array().ok_or(())?;
+        for item in entries {
+            let rel = item["relative_path"].as_str().ok_or(())?;
+            if output_path_parts(rel).is_err() {
+                return Err(());
+            }
+            let is_dir = item
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k.eq_ignore_ascii_case("dir"))
+                || item
+                    .get("size_bytes")
+                    .is_some_and(serde_json::Value::is_null);
+            if is_dir {
+                if keep_dirs.contains(rel) {
+                    pending.push(rel.to_owned());
+                    continue;
+                }
+            } else if let Some(&(expected_sha, expected_size)) = keep_files.get(rel) {
+                let size_ok = item["size_bytes"].as_u64() == Some(expected_size);
+                let sha_ok = item["sha256"]
+                    .as_str()
+                    .map_or(true, |s| s.eq_ignore_ascii_case(expected_sha));
+                let key = (rel.to_owned(), expected_sha.to_owned());
+                if size_ok && sha_ok && uploaded_shared_files.contains(&key) {
+                    verified_present_shared.insert(key);
+                    continue;
+                }
+            }
+
+            let mut del_req = client
+                .delete(format!("{base_url}/v2/sessions/current/files"))
+                .bearer_auth(token)
+                .header(header::ACCEPT, "application/json")
+                .query(&[("path", rel), ("recursive", "true")]);
+            if let Some(ref scope) = *session_scope {
+                del_req = del_req.header(SESSION_SCOPE_HEADER, scope);
+            }
+            let del_resp = send_worker_request(del_req, session_scope)
+                .await
+                .map_err(|_| ())?;
+            if !del_resp.status().is_success() && del_resp.status() != StatusCode::NOT_FOUND {
+                return Err(());
+            }
+        }
+    }
+
+    *uploaded_shared_files = verified_present_shared;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3003,7 +3238,7 @@ fn validate_remote_rel_path(raw: &str) -> Result<(String, String), ApiError> {
     Ok((subdir, file_name))
 }
 
-fn validate_shard_id(raw: &str) -> Result<String, ApiError> {
+pub(super) fn validate_shard_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -3225,8 +3460,73 @@ fn resolve_carried_artifacts(
                 details: "Refusing to transfer unverified inter-shard artifact.".to_string(),
             }
         })?;
+        let canon_output_dir = fs::canonicalize(output_dir).map_err(|err| {
+            ShardExecError::Deterministic {
+                summary: format!(
+                    "Pool output directory could not be canonicalized for carried artifact '{}'.",
+                    matched.path
+                ),
+                details: err.to_string(),
+            }
+        })?;
         let disk_path = shard_output_dir(output_dir, &carry.source_shard_id).join(&matched.path);
-        let bytes = read_nofollow_bounded(&disk_path, MAX_INPUT_FILE_BYTES).map_err(|err| {
+        let rel_from_output = disk_path.strip_prefix(output_dir).map_err(|_| {
+            ShardExecError::Deterministic {
+                summary: format!(
+                    "Carried artifact '{}' from shard '{}' escaped pool output directory.",
+                    matched.path, carry.source_shard_id
+                ),
+                details: "strip_prefix(output_dir) failed".to_string(),
+            }
+        })?;
+        let mut cursor = output_dir.to_path_buf();
+        for comp in rel_from_output.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cursor.push(seg);
+                    if is_symlink(&cursor) {
+                        return Err(ShardExecError::Deterministic {
+                            summary: format!(
+                                "Carried artifact '{}' from shard '{}' traverses a symbolic link (fail-closed).",
+                                matched.path, carry.source_shard_id
+                            ),
+                            details: format!(
+                                "symbolic link rejected at path segment '{}'",
+                                seg.to_string_lossy()
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(ShardExecError::Deterministic {
+                        summary: format!(
+                            "Carried artifact '{}' from shard '{}' contains an unsafe path component.",
+                            matched.path, carry.source_shard_id
+                        ),
+                        details: format!("unexpected component {:?}", comp),
+                    });
+                }
+            }
+        }
+        let canon_disk_path = fs::canonicalize(&disk_path).map_err(|err| {
+            ShardExecError::Deterministic {
+                summary: format!(
+                    "Could not canonicalize carried artifact '{}' from shard '{}'.",
+                    matched.path, carry.source_shard_id
+                ),
+                details: err.to_string(),
+            }
+        })?;
+        if !canon_disk_path.starts_with(&canon_output_dir) {
+            return Err(ShardExecError::Deterministic {
+                summary: format!(
+                    "Carried artifact '{}' from shard '{}' resolved outside pool output directory (fail-closed).",
+                    matched.path, carry.source_shard_id
+                ),
+                details: "canonical carried artifact path escaped pool output_dir".to_string(),
+            });
+        }
+        let bytes = read_nofollow_bounded(&canon_disk_path, MAX_INPUT_FILE_BYTES).map_err(|err| {
             ShardExecError::Deterministic {
                 summary: format!(
                     "Could not read carried artifact '{}' from shard '{}'.",
@@ -3349,7 +3649,7 @@ fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|_| {
         fs_confinement_error("Input file could not be opened safely (symlink or permission denied).")
@@ -4524,5 +4824,123 @@ mod tests {
         assert!(msg.contains("scripts: remote-controlled tasks must not pass scripts"));
         assert!(msg.contains("request_id:"));
         assert!(!msg.contains("secret_token_1234567890"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_carried_artifacts_rejects_symlinked_ancestor_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let output_dir = temp.path().join("pool-out");
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&output_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let payload = b"{\"secret\":true}";
+        let payload_sha = sha256_hex(payload);
+        fs::write(outside_dir.join("m_final.json"), payload).unwrap();
+
+        // Replace shard_0 output directory with a symlink pointing outside output_dir!
+        let symlinked_shard_dir = shard_output_dir(&output_dir, "case_0000::relax");
+        symlink(&outside_dir, &symlinked_shard_dir).unwrap();
+
+        let spec = ResolvedShardSpec {
+            shard_id: "case_0001::relax".to_string(),
+            label: "case 1".to_string(),
+            script_source: "import fullmag as fm\n".to_string(),
+            script_sha256: sha256_hex(b"import fullmag as fm\n"),
+            backend_hint: "fem",
+            input_files: Vec::new(),
+            depends_on_indices: vec![0],
+            carry_artifacts_from: vec![ResolvedCarrySpec {
+                source_shard_idx: 0,
+                source_shard_id: "case_0000::relax".to_string(),
+                source_relative_path: "m_final.json".to_string(),
+                target_remote_rel_path: "m_seed.json".to_string(),
+                target_dir: String::new(),
+                target_file_name: "m_seed.json".to_string(),
+                required: true,
+            }],
+        };
+
+        let now = unix_time_ms();
+        let entry = PoolEntry {
+            inner: Mutex::new(PoolInner {
+                pool_id: "p-symlink".to_string(),
+                owner_id: 1,
+                username: "u".to_string(),
+                access_token: "t".to_string(),
+                name: "symlink-test".to_string(),
+                status: PoolStatus::Running,
+                project_id: 1,
+                partition: Partition::Proxima,
+                requested_device: RequestedDevice::Gpu,
+                failure_policy: FailurePolicy::ContinueIndependent,
+                max_workers: 1,
+                num_cpus: 1,
+                memory_gb: 4,
+                time_limit: "01:00:00".to_string(),
+                output_directory: output_dir.clone(),
+                workers: Vec::new(),
+                shards: vec![
+                    PoolShardStatus {
+                        shard_id: "case_0000::relax".to_string(),
+                        label: "c0".to_string(),
+                        status: ShardStatus::Completed,
+                        worker_task_id: None,
+                        attempts: 1,
+                        started_at_ms: Some(now),
+                        ended_at_ms: Some(now),
+                        elapsed_ms: Some(1),
+                        resolved_execution: None,
+                        output_files: vec![PoolOutputFile {
+                            path: "m_final.json".to_string(),
+                            size: payload.len() as u64,
+                            sha256: Some(payload_sha),
+                        }],
+                        error_summary: None,
+                        error_details: None,
+                    },
+                    PoolShardStatus {
+                        shard_id: "case_0001::relax".to_string(),
+                        label: "c1".to_string(),
+                        status: ShardStatus::Running,
+                        worker_task_id: None,
+                        attempts: 1,
+                        started_at_ms: Some(now),
+                        ended_at_ms: None,
+                        elapsed_ms: None,
+                        resolved_execution: None,
+                        output_files: Vec::new(),
+                        error_summary: None,
+                        error_details: None,
+                    },
+                ],
+                created_at_ms: now,
+                updated_at_ms: now,
+                ended_at_ms: None,
+                pause_requested: false,
+                cancel_requested: false,
+                stop_claiming: false,
+            }),
+            shared_files: Arc::new(Vec::new()),
+            shard_specs: Arc::new(Vec::new()),
+            on_shard_completed: None,
+            notify: Notify::new(),
+        };
+
+        let Err(err) = resolve_carried_artifacts(&entry, &output_dir, &spec) else {
+            panic!("symlinked ancestor directory must fail closed");
+        };
+        match err {
+            ShardExecError::Deterministic { summary, .. } => {
+                assert!(
+                    summary.contains("symbolic link"),
+                    "expected symlink error, got: {summary}"
+                );
+            }
+            other => panic!("expected deterministic symlink error, got: {other:?}"),
+        }
     }
 }

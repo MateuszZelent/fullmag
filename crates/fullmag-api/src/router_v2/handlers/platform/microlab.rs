@@ -949,7 +949,9 @@ pub(crate) struct MicroLabRoutes<S> {
     pub(crate) remote_engine_run_control: axum::routing::MethodRouter<S>,
 }
 
-pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
+pub(crate) fn routes<
+    S: remote_engine::EngineHost + study_dag_orchestrator::StudySweepHost,
+>() -> MicroLabRoutes<S> {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
