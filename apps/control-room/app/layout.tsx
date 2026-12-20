@@ -12,8 +12,11 @@ export const metadata: Metadata = {
   title: "Fullmag Control Room",
   description: "Modular Fullmag frontend v2 control room for web and desktop.",
   icons: {
-    icon: "/brand/fullmag-logo-vector.svg",
-    shortcut: "/brand/fullmag-logo-vector.svg",
+    icon: [
+      { url: "/brand/fullmag-favicon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "16x16 32x32 48x48 64x64" },
+    ],
+    shortcut: "/favicon.ico",
   },
 };
 

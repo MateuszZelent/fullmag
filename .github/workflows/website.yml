@@ -9,6 +9,8 @@ on:
       - "public_docs/site/**"
       - "apps/control-room/public/fonts/**"
       - "apps/desktop/src-tauri/icons/icon.png"
+      - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   push:
     branches: [master]
@@ -19,6 +21,8 @@ on:
       - "public_docs/site/**"
       - "apps/control-room/public/fonts/**"
       - "apps/desktop/src-tauri/icons/icon.png"
+      - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   workflow_dispatch:
     inputs:

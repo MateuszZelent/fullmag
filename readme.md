@@ -4,7 +4,11 @@
 
 <div align="center">
   <a href="https://fullmag.mzelent.pl/">
-    <img src="docs/fullmag-logo-traced-optimized.svg" alt="FullMag logo" width="160" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/fullmag-logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="docs/fullmag-logo-light.svg" />
+      <img src="docs/fullmag-logo-dark.svg" alt="FullMag logo" width="160" />
+    </picture>
   </a>
 
   <h2>Micromagnetic simulations in Python and Control Room</h2>
