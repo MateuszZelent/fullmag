@@ -47,6 +47,7 @@ import {
   pickNearestFourierMode,
   projectLabXYToDispersionReference,
   rankFourierModesAtK,
+  resolveWaveguideConfinement,
   type DispersionMaterialConfig,
   type NativeEigenFourierSpectrumPayload,
 } from "../dispersionModel";
@@ -169,6 +170,7 @@ export function FourierDispersionSpectrumCard({
   const customFMin = useDispersionSelector((s) => s.fourierFMinGHz);
   const customFMax = useDispersionSelector((s) => s.fourierFMaxGHz);
   const showOverlay = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const showPssw = useDispersionSelector((s) => s.showPssw);
   const showPeaks = useDispersionSelector((s) => s.fourierShowPeaks);
   const showGrid = useDispersionSelector((s) => s.fourierShowGrid);
   const showK0Line = useDispersionSelector((s) => s.fourierShowK0Line);
@@ -272,20 +274,105 @@ export function FourierDispersionSpectrumCard({
     return grid.kAxisRadPerUm[nearestIndex] ?? 0;
   }, [direction, grid.kAxisRadPerUm, grid.kVectorsRadPerM]);
 
-  const referenceCurve = useMemo(() => {
-    if (!showOverlay || !referenceAvailable || modelAzimuth == null) return [];
-    const pts: { readonly k: number; readonly f: number }[] = [];
-    const nPts = Math.max(120, Math.min(500, grid.nK));
-    for (let i = 0; i < nPts; i++) {
-      const k = viewKMin + (viewKMax - viewKMin) * i / (nPts - 1);
-      const [x, y] = vectorAtPlotCoordinate(k);
-      const [kParallel, kPerpendicular] = projectLabXYToDispersionReference(x * 1e-6, y * 1e-6, modelAzimuth);
-      const f = evalDispersionFreqGHz(kParallel, kPerpendicular, material, 0, physicsRegime);
-      if (Number.isFinite(f)) pts.push({ k, f });
+  const { referenceCurve, secondaryReferenceCurves } = useMemo(() => {
+    if (!showOverlay || !referenceAvailable || modelAzimuth == null || !direction) {
+      return {
+        referenceCurve: [] as { readonly k: number; readonly f: number }[],
+        secondaryReferenceCurves: [] as {
+          readonly color: string;
+          readonly points: readonly { readonly k: number; readonly f: number }[];
+        }[],
+      };
     }
-    return pts;
-  }, [grid.nK, material, modelAzimuth, physicsRegime, referenceAvailable, showOverlay,
-    vectorAtPlotCoordinate, viewKMax, viewKMin]);
+    const [dirPar, dirPerp] = projectLabXYToDispersionReference(
+      direction[0],
+      direction[1],
+      modelAzimuth,
+    );
+    const dirNorm = Math.hypot(dirPar, dirPerp) || 1;
+    const uPar = dirPar / dirNorm;
+    const uPerp = dirPerp / dirNorm;
+    const waveguide = resolveWaveguideConfinement(
+      material,
+      Math.abs(uPar) >= 0.98 ? "bv" : "de",
+    );
+    const activeMat = waveguide.effectiveMaterial;
+    const kPerp0 = waveguide.kPerpFundamentalRadPerUm;
+
+    const primaryPts: { readonly k: number; readonly f: number }[] = [];
+    const transversePts: { readonly k: number; readonly f: number }[] = [];
+    const psswPts: { readonly k: number; readonly f: number }[] = [];
+    const nPts = Math.max(120, Math.min(500, grid.nK));
+    const secondarySubband = activeMat.subbandIndex > 0 ? 0 : 1;
+
+    for (let i = 0; i < nPts; i++) {
+      const k = viewKMin + ((viewKMax - viewKMin) * i) / (nPts - 1);
+      const [x, y] = vectorAtPlotCoordinate(k);
+      const [kParallel, kPerpendicular] = projectLabXYToDispersionReference(
+        x * 1e-6,
+        y * 1e-6,
+        modelAzimuth,
+      );
+      const effKPar = kParallel - kPerp0 * uPerp;
+      const effKPerp = kPerpendicular + kPerp0 * uPar;
+      const f = evalDispersionFreqGHz(
+        effKPar,
+        effKPerp,
+        activeMat,
+        activeMat.subbandIndex,
+        physicsRegime,
+      );
+      if (Number.isFinite(f)) primaryPts.push({ k, f });
+
+      if (waveguide.active && kPerp0 > 0) {
+        // First even higher transverse waveguide mode (n_y = 2 -> 3 * pi / w_eff)
+        const kPerp2 = 3 * kPerp0;
+        const fTrans = evalDispersionFreqGHz(
+          kParallel - kPerp2 * uPerp,
+          kPerpendicular + kPerp2 * uPar,
+          activeMat,
+          activeMat.subbandIndex,
+          physicsRegime,
+        );
+        if (Number.isFinite(fTrans)) transversePts.push({ k, f: fTrans });
+      }
+
+      if (showPssw) {
+        const fPssw = evalDispersionFreqGHz(
+          effKPar,
+          effKPerp,
+          activeMat,
+          secondarySubband,
+          physicsRegime,
+        );
+        if (Number.isFinite(fPssw)) psswPts.push({ k, f: fPssw });
+      }
+    }
+
+    const extras: {
+      readonly color: string;
+      readonly points: readonly { readonly k: number; readonly f: number }[];
+    }[] = [];
+    if (transversePts.length >= 2) {
+      extras.push({ color: hslColor(198, 86, 70, 0.56), points: transversePts });
+    }
+    if (psswPts.length >= 2) {
+      extras.push({ color: hslColor(272, 84, 76, 0.72), points: psswPts });
+    }
+    return { referenceCurve: primaryPts, secondaryReferenceCurves: extras };
+  }, [
+    direction,
+    grid.nK,
+    material,
+    modelAzimuth,
+    physicsRegime,
+    referenceAvailable,
+    showOverlay,
+    showPssw,
+    vectorAtPlotCoordinate,
+    viewKMax,
+    viewKMin,
+  ]);
 
   const heatmapOffscreen = useMemo(() => {
     if (!showHeatmap || typeof document === "undefined") return null;
@@ -407,6 +494,28 @@ export function FourierDispersionSpectrumCard({
       ctx.beginPath();
       ctx.moveTo(x0, padTop);
       ctx.lineTo(x0, padTop + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Secondary waveguide / PSSW analytical branches (if active)
+    for (const extra of secondaryReferenceCurves) {
+      ctx.strokeStyle = extra.color;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < extra.points.length; i++) {
+        const pt = extra.points[i]!;
+        const px = xOfK(pt.k);
+        const py = yOfF(pt.f);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -642,6 +751,7 @@ export function FourierDispersionSpectrumCard({
     heatmapOffscreen,
     hoverInfo?.nearestMode?.modeIndex,
     referenceCurve,
+    secondaryReferenceCurves,
     linearMax,
     linearMin,
     scale,
@@ -1209,6 +1319,21 @@ export function FourierDispersionSpectrumCard({
       {grid.missingComponentModeCount > 0 && (
         <p role="status" className="fm-analysis-plots__physical-context">
           {grid.missingComponentModeCount} of {payload.modes.length} modes have no saved {effectiveComponent} intensity.
+        </p>
+      )}
+
+      {payload.spectrumTruncatedByModeCount && (
+        <p
+          role="status"
+          data-testid="fourier-mode-truncation-warning"
+          className="fm-analysis-plots__physical-context"
+          style={{ color: "var(--fm-warning-text)" }}
+        >
+          Spectrum truncated by mode budget ({payload.solvedModeCount ?? payload.modes.length}
+          {payload.requestedModeCount != null ? ` / ${payload.requestedModeCount}` : ""} modes solved
+          {payload.highestModeFrequencyHz != null && payload.windowFrequencyMaxHz != null
+            ? ` up to ${(payload.highestModeFrequencyHz * 1e-9).toFixed(2)} GHz below the ${(payload.windowFrequencyMaxHz * 1e-9).toFixed(2)} GHz window ceiling`
+            : ""}); higher-k branches above this frequency require a larger mode count or sub-windows.
         </p>
       )}
 

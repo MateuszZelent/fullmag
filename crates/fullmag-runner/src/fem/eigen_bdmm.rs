@@ -45,6 +45,37 @@ fn harmonics(
             orders.push((n, g.map(|x| f64::from(sign) * x)));
         }
     }
+    let rank = lattice.reciprocal_rad_per_m.len().min(3);
+    let range = |axis: usize| -> std::ops::RangeInclusive<i32> {
+        if axis < rank {
+            -2..=2
+        } else {
+            0..=0
+        }
+    };
+    for n0 in range(0) {
+        for n1 in range(1) {
+            for n2 in range(2) {
+                let n = [n0, n1, n2];
+                let l1 = n0.abs() + n1.abs() + n2.abs();
+                // Index 0 ([0,0,0]) and single-axis +-1 (l1 == 1) are already placed first;
+                // retain the complete second reciprocal shell (l1 == 2: +-2 axial and (+-1,+-1) diagonal).
+                if l1 <= 1 || l1 > 2 {
+                    continue;
+                }
+                let mut g_vec = [0.0; 3];
+                for (axis, &order) in n.iter().enumerate().take(rank) {
+                    if order != 0 {
+                        let basis = lattice.reciprocal_rad_per_m[axis];
+                        for comp in 0..3 {
+                            g_vec[comp] += f64::from(order) * basis[comp];
+                        }
+                    }
+                }
+                orders.push((n, g_vec));
+            }
+        }
+    }
     let coords = metric
         .node_indices()
         .iter()
@@ -258,5 +289,29 @@ mod tests {
         assert!((plus["weights_xyz"][0].as_f64().unwrap() - 0.2).abs() < 1e-13);
         assert!((plus["weights_xyz"][2].as_f64().unwrap() - 0.8).abs() < 1e-13);
         assert!(result[1]["weights_xyz"][2].as_f64().unwrap() < 0.79);
+    }
+
+    #[test]
+    fn bdmm_harmonics_include_second_order_and_diagonal_brillouin_zones() {
+        let metric = ConsistentP1TrackingMetric::new(
+            "mesh_2d".into(),
+            vec![0, 1, 2, 3],
+            vec![[0, 1, 2, 3]],
+            &[2e-26],
+        )
+        .unwrap();
+        let nodes = [[0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 0.25]];
+        let cell = BlochLattice {
+            translations_m: vec![[1., 0., 0.], [0., 1., 0.]],
+            reciprocal_rad_per_m: vec![[TAU, 0., 0.], [0., TAU, 0.]],
+        };
+        let refs = harmonics(&cell, &nodes, &metric).unwrap();
+        // 2D l1 <= 2 shell has 13 reciprocal orders: (0,0), 4 unit axial, 4 second-order axial, and 4 diagonal (+-1,+-1).
+        assert_eq!(refs.len(), 13);
+        assert_eq!(refs[0].orders, [0, 0, 0]);
+        assert!(refs.iter().any(|h| h.orders == [1, 1, 0]));
+        assert!(refs.iter().any(|h| h.orders == [-1, 1, 0]));
+        assert!(refs.iter().any(|h| h.orders == [2, 0, 0]));
+        assert!(refs.iter().any(|h| h.orders == [0, -2, 0]));
     }
 }

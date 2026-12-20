@@ -933,7 +933,7 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
                 ),
             })?
             .magnetic_node_volumes;
-        StreamingFourierProjector::from_outputs_with_context(
+        let mut projector = StreamingFourierProjector::from_outputs_with_context(
             outputs,
             &plan.mesh,
             &volumes,
@@ -941,7 +941,11 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
             &plan.object_segments,
             &plan.mesh_parts,
             sample_index,
-        )?
+        )?;
+        if let Some(proj) = projector.as_mut() {
+            proj.set_window_completeness_context(plan.count as usize, &plan.target);
+        }
+        projector
     } else {
         None
     };

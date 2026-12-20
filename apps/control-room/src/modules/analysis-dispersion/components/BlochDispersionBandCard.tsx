@@ -4,7 +4,14 @@ import type { EChartsOption } from "echarts";
 import { Box, Columns2, ExternalLink, Layers, X } from "lucide-react";
 import { useCallback, useMemo, type JSX } from "react";
 
-import { useAnalysisContextStore } from "@/kernel/analysis";
+import {
+  useAnalysisContextSelector,
+  useAnalysisContextStore,
+} from "@/kernel/analysis";
+import {
+  evalDispersionFreqGHz,
+  type DispersionRegime,
+} from "@/shared/domain/analysis/magnonicsPhysics";
 import {
   ScientificEChart,
   type ResolvedChartThemePalette,
@@ -18,7 +25,12 @@ import { escapeHtml } from "@/shared/analysis-charts/scientificChartFormatting";
 import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { formatScientificNumber } from "../dispersionModel";
+import {
+  formatScientificNumber,
+  projectLabXYToDispersionReference,
+  resolveWaveguideConfinement,
+  type DispersionMaterialConfig,
+} from "../dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
 import {
   jumpToBlochModeVisualization,
@@ -27,6 +39,8 @@ import {
 
 export interface BlochDispersionBandCardProps {
   readonly payload: NativeBlochDispersionPayload;
+  readonly material?: DispersionMaterialConfig;
+  readonly physicsRegime?: DispersionRegime;
 }
 
 /**
@@ -37,8 +51,11 @@ export interface BlochDispersionBandCardProps {
  */
 export function BlochDispersionBandCard({
   payload,
+  material,
+  physicsRegime = "dipolar_saddle",
 }: BlochDispersionBandCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const showOverlay = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const selectedBlochMode = useDispersionSelector((s) => s.selectedBlochMode);
 
   const branches = useMemo(() => groupBlochDispersionBands(payload.modes), [payload.modes]);
@@ -48,15 +65,79 @@ export function BlochDispersionBandCard({
     return payload.modes.find((m) => m.id === selectedBlochMode.id) ?? null;
   }, [payload.modes, selectedBlochMode]);
 
+  const analyticReferencePoints = useMemo(() => {
+    if (!showOverlay || !material || material.referenceAzimuthDeg == null) return [];
+    if (payload.samples.some((s) => Math.abs(s.kVectorRadPerM[2]) > 1e-3)) return [];
+    const azimuth = material.referenceAzimuthDeg;
+    const first = payload.samples[0];
+    const last = payload.samples[payload.samples.length - 1];
+    let isLongitudinalBv = false;
+    if (first && last) {
+      const dx = last.kVectorRadPerM[0] - first.kVectorRadPerM[0];
+      const dy = last.kVectorRadPerM[1] - first.kVectorRadPerM[1];
+      const dNorm = Math.hypot(dx, dy);
+      if (dNorm > 0) {
+        const [uPar] = projectLabXYToDispersionReference(dx / dNorm, dy / dNorm, azimuth);
+        isLongitudinalBv = Math.abs(uPar) >= 0.98;
+      }
+    }
+    const wg = resolveWaveguideConfinement(material, isLongitudinalBv ? "bv" : "de");
+    const activeMat = wg.effectiveMaterial;
+    const kPerp0 = wg.kPerpFundamentalRadPerUm;
+
+    const pts: [number, number][] = [];
+    for (const sample of payload.samples) {
+      const [kx, ky] = sample.kVectorRadPerM;
+      const [kPar, kPerp] = projectLabXYToDispersionReference(kx * 1e-6, ky * 1e-6, azimuth);
+      const effKPar = isLongitudinalBv ? kPar : Math.hypot(kPar, kPerp0);
+      const effKPerp = isLongitudinalBv ? Math.hypot(kPerp, kPerp0) : kPerp;
+      const f = evalDispersionFreqGHz(
+        effKPar,
+        effKPerp,
+        activeMat,
+        activeMat.subbandIndex,
+        physicsRegime,
+      );
+      if (Number.isFinite(f)) {
+        pts.push([sample.kCoordRadPerUm, f]);
+      }
+    }
+    return pts;
+  }, [material, payload.samples, physicsRegime, showOverlay]);
+
+  const waypointMarks = useMemo(() => {
+    if (payload.isCollinear) return [];
+    const marks: { readonly xAxis: number; readonly name: string }[] = [];
+    for (let i = 0; i < payload.samples.length; i++) {
+      const s = payload.samples[i]!;
+      const isEndpoint = i === 0 || i === payload.samples.length - 1;
+      const isShortSymmetryLabel = s.label.trim().length > 0 && s.label.trim().length <= 6;
+      let isCorner = false;
+      if (i > 0 && i + 1 < payload.samples.length) {
+        const prev = payload.samples[i - 1]!.kVectorRadPerM;
+        const cur = s.kVectorRadPerM;
+        const next = payload.samples[i + 1]!.kVectorRadPerM;
+        const d1 = [cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]] as const;
+        const d2 = [next[0] - cur[0], next[1] - cur[1], next[2] - cur[2]] as const;
+        const n1 = Math.hypot(...d1);
+        const n2 = Math.hypot(...d2);
+        if (n1 > 0 && n2 > 0) {
+          const cos = (d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2]) / (n1 * n2);
+          isCorner = cos < 0.999;
+        }
+      }
+      if (isEndpoint || isCorner || isShortSymmetryLabel) {
+        marks.push({ xAxis: s.kCoordRadPerUm, name: s.label });
+      }
+    }
+    return marks;
+  }, [payload.isCollinear, payload.samples]);
+
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
       const selectedId = activeMode?.id ?? null;
-      const useCategoryAxis = !payload.isCollinear;
-      const xLabels = payload.samples.map((s) => s.label);
-      const samplePosByIndex = new Map<number, number>();
-      payload.samples.forEach((s, idx) => samplePosByIndex.set(s.sampleIndex, idx));
 
-      const series = branches.map(({ label, modes, tracked }, idx) => {
+      const series: NonNullable<EChartsOption["series"]> = branches.map(({ label, modes, tracked }, idx) => {
         const color = palette.series[idx % palette.series.length] ?? palette.accent;
         const pointAtSample = new Map(modes.map((mode) => [mode.sampleIndex, mode]));
         const points = tracked
@@ -69,14 +150,29 @@ export function BlochDispersionBandCard({
           connectNulls: false,
           lineStyle: { width: tracked ? 1.75 : 0, color },
           itemStyle: { color },
+          ...(idx === 0 && waypointMarks.length > 0
+            ? {
+                markLine: {
+                  silent: true,
+                  symbol: ["none", "none"],
+                  lineStyle: { color: palette.borderSubtle, type: "dashed", width: 1 },
+                  label: {
+                    show: true,
+                    position: "end",
+                    color: palette.textSecondary,
+                    fontFamily: palette.fontFamily,
+                    fontSize: 10,
+                    formatter: (p: { name?: string }) => p.name ?? "",
+                  },
+                  data: waypointMarks.map((w) => ({ xAxis: w.xAxis, name: w.name })),
+                },
+              }
+            : {}),
           data: points.map((m) => {
             if (!m) return null;
             const isSel = m.id === selectedId;
-            const xVal = useCategoryAxis
-              ? (samplePosByIndex.get(m.sampleIndex) ?? 0)
-              : m.kCoordRadPerUm;
             return {
-              value: [xVal, m.frequencyGHz],
+              value: [m.kCoordRadPerUm, m.frequencyGHz],
               modeId: m.id,
               symbolSize: isSel ? 12 : 7,
               itemStyle: {
@@ -88,6 +184,23 @@ export function BlochDispersionBandCard({
           }),
         };
       });
+
+      if (analyticReferencePoints.length >= 2) {
+        (series as unknown[]).push({
+          name: "Analytical model",
+          type: "line",
+          symbol: "none",
+          silent: true,
+          lineStyle: {
+            width: 1.75,
+            type: "dashed",
+            color: palette.accent,
+          },
+          data: analyticReferencePoints,
+        });
+      }
+
+      const legendCount = branches.length + (analyticReferencePoints.length >= 2 ? 1 : 0);
 
       return {
         animation: false,
@@ -115,7 +228,7 @@ export function BlochDispersionBandCard({
           },
         },
         legend:
-          branches.length > 1 && branches.length <= 8
+          legendCount > 1 && legendCount <= 8
             ? {
                 top: 2,
                 right: 12,
@@ -124,29 +237,23 @@ export function BlochDispersionBandCard({
                 textStyle: { color: palette.textSecondary, fontFamily: palette.fontFamily, fontSize: 11 },
               }
             : undefined,
-        grid: { left: 56, right: 20, top: branches.length > 1 && branches.length <= 8 ? 34 : 20, bottom: 42 },
-        xAxis: useCategoryAxis
-          ? {
-              type: "category",
-              data: xLabels,
-              name: "Bloch wavevector k",
-              nameLocation: "middle",
-              nameGap: 26,
-              nameTextStyle: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
-              axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
-              axisLine: { lineStyle: { color: palette.borderControl } },
-            }
-          : {
-              type: "value",
-              scale: true,
-              name: payload.axisLabel,
-              nameLocation: "middle",
-              nameGap: 26,
-              nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
-              axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
-              axisLine: { lineStyle: { color: palette.borderControl } },
-              splitLine: { show: true, lineStyle: { color: palette.borderSubtle, type: "dashed" } },
-            },
+        grid: {
+          left: 56,
+          right: 20,
+          top: legendCount > 1 && legendCount <= 8 ? 34 : (waypointMarks.length > 0 ? 28 : 20),
+          bottom: 42,
+        },
+        xAxis: {
+          type: "value",
+          scale: true,
+          name: payload.axisLabel,
+          nameLocation: "middle",
+          nameGap: 26,
+          nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
+          axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
+          axisLine: { lineStyle: { color: palette.borderControl } },
+          splitLine: { show: true, lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+        },
         yAxis: {
           type: "value",
           scale: true,
@@ -160,7 +267,7 @@ export function BlochDispersionBandCard({
         series,
       };
     },
-    [activeMode?.id, branches, payload],
+    [activeMode?.id, analyticReferencePoints, branches, payload, waypointMarks],
   );
 
   const handlePointSelect = useCallback(
