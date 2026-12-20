@@ -7,9 +7,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 ## Kolejność i kryteria odbioru
 
-- [ ] Odtworzyć utratę pól. Porównać scenę, skrypt, IR, wejście Gmsh, raport po generacji i identyfikator siatki użytej w Compute.
+- [x] Odtworzyć utratę pól. Porównać scenę, skrypt, IR, wejście Gmsh, raport po generacji i identyfikator siatki użytej w Compute.
 - [x] Dodać parametryczny szkielet, powłokę i stabilne reguły. Sprawdzić przesunięcia, obrót, zmianę topologii, odmowy i zgodność starych pól.
-- [ ] Przeprowadzić edycję i pomiary przez Inspector oraz viewport. Odtworzyć zapis, undo/redo, konflikt, anulowanie, błąd i powrót do ostatniej siatki.
+- [x] Przeprowadzić edycję i pomiary przez Inspector oraz viewport. Odtworzyć zapis, undo/redo, konflikt, anulowanie, błąd i powrót do ostatniej siatki.
 - [ ] Wykonać pomiary poniżej, kwalifikację czterech ścieżek, kontrolę API, przeglądarki i dokumentacji. Przejrzeć diff i dowody, następnie CI, merge i zamknięcie grupy.
 
 | Usterka | Stan i przewidziany dowód |
@@ -23,7 +23,7 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 ## Rozszerzenie z 19.12.2026 • Mesh → Edge
 
-- [ ] Po aktywacji pokazać w jednym widoku wszystkie krzywe CAD, oddzielić wskazanie i wybór. Zweryfikować kliknięcia wielu krawędzi, wyjątki, zmianę poziomu encji i podgląd grubości przed Apply.
+- [x] Po aktywacji pokazać w jednym widoku wszystkie krzywe CAD, oddzielić wskazanie i wybór. Zweryfikować kliknięcia wielu krawędzi, wyjątki, zmianę poziomu encji i podgląd grubości przed Apply.
 - [x] Sprawdzić regułę pochodzącą z katalogu zgodnej geometrii przed budową. Porównać Python, zapis sesji, manifest i ponowny odczyt .fms. Zmiana rewizji, utrata lub niejednoznaczność referencji wymaga odmowy.
 - [x] Zmierzyć rzeczywistą siatkę Gmsh dla dwóch odseparowanych sześcianów. Porównać tło, jedną krawędź, wszystkie 24 i 23 z wyjątkiem. Na środkowych 50% każdej krzywej mierzyć długości boków liniowych czworościanów dokładnie na krawędzi. Wymagać co najmniej 20% spadku mediany na wybranych krawędziach obu obiektów względem tła. Na drugim, nietkniętym obiekcie w próbie pojedynczej dopuścić 15% zmiany. Wykluczona krawędź ma być co najmniej 25% grubsza niż przy zaznaczeniu wszystkich. Pominięcie naroży ogranicza wpływ zgodności na końcach, a margines 15% uwzględnia dyskretną zmianę liczby odcinków.
 - [x] Dla dwóch prostopadłych prętów po Union sprawdzić wciśnięcia 5 i 3 nm. Niezależnie od generatora sprawdzić oba równania elips na próbkach krzywej z tolerancją 0,01 dla bezwymiarowej reszty i wymagać niezerowej rozpiętości pionowej ponad 1 nm. Dla 25 nm × 10 nm półosi granica odpowiada w przybliżeniu 0,05–0,13 nm błędu normalnego. Sprawdzić ręczne wiązanie i filtr przecięć. Wymagać spadku mediany średnic najbliższych magnetycznych czworościanów o co najmniej 20% przy krzywej względem tła przy tym samym wciśnięciu. Osobno raportować sondy dalekie. Próg jest znacznie słabszy od stosunku celów 1,5 do 12 nm, bo rozmiar tła ogranicza też geometria złącza.
@@ -149,11 +149,15 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `3c78bb0e83f1d35dbbbdcb52e930ee9fe5823447` — szybsza identyfikacja przecięć na rzeczywistych krzywych OCC. Na archiwalnym katalogu potwierdzono 688 z 688 przecięć. Próba `b2c37ffac9be44dcabb7144207a6a806` wykryła zbyt mały obszar w teście zakończeń. Po powiększeniu go do 320 nm w obu kierunkach poziomych przeszło 240 testów, w tym pomiary Gmsh `8f65532e1476419a97f8f674d84418d0`.
 
+- `29d7a4988f6dcbe99d96bc8fdec740e1f700a8ef` — publiczne instrukcje wyboru CAD, pomiary na dwóch bryłach i poruszającym się styku. Kontrole dokumentacji i 36 wykonanych zadań CI przeszły. Na tym pakiecie uruchomiono natywną próbę 28 prętów i potwierdzono ponownie siatkę B.
+
+- `e53ff8237051b0ba2a120e92e861b9cbd2fcfc60` — próba `94f49270cf004e3cbc258ea5f7aacfcf` potwierdziła przedwczesne anulowanie trzech zapytań o katalog CAD. Po poprawce próba `7017e483dbcf4126be00a55121e6edc8` potwierdziła w Chromium położenia 56 końców, cztery łuki, edycję strefy, trzy budowy na próbce kontrolnej oraz właściwe odtworzenie reguł. Próba `09ea2a98661f42969580185be94d3e3c` przeszła, w tym 700 testów Vitest, typy, ESLint i React Doctor.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
 
-- Geometria i pomiary. Skrajny obrys, rozłączenie wnętrz, porównanie okien pomiarowych, własność po fragmentacji i warunki pełnego pokrycia. Poprawki przeszły testy logiki i testy CAD dla pojedynczej pary. Próba ośmiu warstw pozostaje otwarta.
+- Geometria i pomiary. Skrajny obrys, rozłączenie wnętrz, porównanie okien pomiarowych, własność po fragmentacji i warunki pełnego pokrycia. Poprawki przeszły testy logiki i testy CAD dla pojedynczej pary. Na ośmiu podwarstwach sprawdzono 56 końców, 688 łuków i pomiary wokół czterech wybranych krzywych. Pozostają ograniczenia powłoki i rozdzielczości na końcach.
 - Kontrakt API. Rozmiar i układ współrzędnych regionu, przestarzała generacja, zmiana polityki interfejsu bez budowy. Dodano regresje Pythona i Rust.
 - Interfejs. Przesunięcie i obrót podglądu, przynależność wybranej powierzchni, spójność markerów z listą, oddzielenie intencji od raportu oraz ponowienie po utracie odpowiedzi. Dodano próby w Vitest i Playwright.
 
@@ -193,4 +197,4 @@ Przyjmujemy robocze progi dla tego testu regresji. Błąd arytmetyczny pola anal
 | R0 | Zgodne sumy czterech plików [Zenodo](https://zenodo.org/records/18552513). Potwierdzone osiem podwarstw, jedna powłoka i wspólna wnęka w przekroju. Odczyt trzech przekrojów z obu źródeł wykazał rozpiętość 4110 zamiast 4310 nm. Kryterium 2% niespełnione. Ujęto różnice R2 i ograniczenia R3. |
 | R1 | Odsunięcie Ni 30 nm. Ciągłość, naroże i grubość po normalnej na odcinku prostym.  Pomiar potwierdzony. 18 sond, zakres 29,56–30,40 nm. |
 | R2 | Osiem podwarstw. Tło, węzły, końce oraz oba zakresy. Oddzielić rekonstrukcję od źródła.  Pierwsza próba obu stref przekroczyła 600 s. Po grupowaniu zmierzono wszystkie pięć wariantów. Tło i same węzły nie spełniły tolerancji położenia końców. Pozostałe trzy warianty przeszły. Dla obu stref potwierdzono 111/111 trafień. |
-| R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Obie próby R1 przekroczyły 600 s. Na oddzielnej powłoce 28 prętów zmierzono energie i pola w kroku 0 przy 0,794 T i 45°. Brak potwierdzenia równowagi i RF. |
+| R3 | Statyka 0,2 / 0,8 T i kąty 0° / 45°, porównanie trybu 14,26 GHz tylko dla zgodnego modelu.  Obie próby R1 przekroczyły 600 s. Na oddzielnej powłoce 28 prętów zmierzono stan początkowy i 22 zaakceptowane kroki przy 0,794 T i 45°. PGBB zatrzymał się na 0,02771 A/m przy progu 0,003 A/m. Brak potwierdzenia równowagi i RF. |

@@ -504,6 +504,69 @@ Pakiety mają różne identyfikatory. Składniki energii i skróty tablic
 wszystkich dziewięciu pól zgadzają się dokładnie. Proces zakończył się
 przed pierwszym krokiem przy wieku próbki 57,45 s. Obie dzierżawy zwolniono.
 
+### Relaksacja pełnej powłoki po aktualizacji obsługi zadania
+
+Próba DEV `3822a277c8804c00b537cf08771dff33` używała źródeł
+`29d7a4988f6dcbe99d96bc8fdec740e1f700a8ef`. Budowa
+`fm-64b1cca8-b47b-4698-84dc-975c38941162` trwała 515,330 s.
+Powtórzyła całą zawartość FMMT wariantu B, w tym 87 978 węzłów i 524 889
+czworościanów. Cztery wskazane krzywe otrzymały statusy `applied` i
+`measured`. Polecenie `fm-5f0ca71f-1a7f-4949-8d2f-bd4e6885a107` uruchomiło
+osobny etap relaksacji
+`run-live-6b3b49a1f87a2114ef14db6a959228dd3e162f297323ade8079384fc786da6cd`.
+
+**Warunki próby.** Parametry geometrii i lokalnej reguły jak w B.
+Początkowe m = (1, 1, 0) / √2, pole 0,794 T pod kątem 45°,
+FEM CPU double strict, wymiana, Zeeman i rozmagnesowanie Poisson–Robin.
+Metoda `projected_gradient_bb`, limit 500 kroków, próg
+max ‖m × H_eff‖ = 0,003 A/m. Zapisano 23 wiersze z czasem 0 s.
+Numer iteracji minimalizacji nie jest czasem fizycznym.
+
+| Krok | Energia całkowita [pJ] | Maksymalny moment [A/m] |
+|---:|---:|---:|
+| 0 | −1,337705246389 | 194 646,464 |
+| 1 | −1,375837643287 | 74 947,441 |
+| 5 | −1,379503067314 | 1 498,813 |
+| 10 | −1,379503101456 | 28,4223 |
+| 15 | −1,379503101459 | 1,10085 |
+| 20 | −1,379503101459 | 0,050970 |
+| 22 | −1,379503101459 | 0,027710 |
+
+**Próba nie osiągnęła zbieżności.** Po 22 zaakceptowanych iteracjach
+solver nie znalazł następnego kroku spełniającego warunek Armijo.
+Po 20 redukcjach przywrócił ostatni zaakceptowany stan i zgłosił błąd.
+Górna granica przyrostu energii ostatniej próby wyniosła +5,5150 × 10⁻³¹ J.
+Zwolnienie obu dzierżaw potwierdzono. Spadek o 41,798 fJ oraz pozornie
+stała energia pod koniec nie są dowodem spełnienia kryterium momentu.
+Brak certyfikatu równowagi dla tego przebiegu.
+
+Zachowano ostatni zaakceptowany wektor m w kolejności węzłów solvera.
+SHA-256 składowych xyz w układzie węzłowym, float64 little-endian, to
+`ffc8ffe688b73c9481c7ee831c5097c5eac69e0a0532b11ded674d875fd9c771`.
+Weryfikacja obejmowała odcisk topologii, maskę, skróty danych, normy
+w węzłach Ni, zgodność średniej objętościowej z zapisem skalarnym,
+energię Zeemana i maksimum z iloczynu wektorowego. Dla kroków 10 i 20
+sprawdzono też identyczność wszystkich 87 978 wektorów między obserwacją
+bieżącą a zapisem Zarr po zmianie kolejności osi. Krok 22 pochodzi
+z obserwacji bieżącej, ostatnia klatka okresowa ma numer kroku 20.
+
+W kroku 22 zakres m_z w Ni to od −0,22016 do +0,22770, a średnia
+objętościowa wynosi −0,00008163. Aby uniknąć znoszenia znaków,
+obliczono wartość skuteczną po objętości. Na liniowym Tet4 całka
+z kwadratu m_z wynosi V[(Σ zᵢ)² + Σ zᵢ²]/20, gdzie zᵢ to wartości
+m_z w czterech wierzchołkach. Okna określa położenie środka elementu.
+
+| Okno w Ni | Tet4 | Objętość [µm³] | RMS m_z | Średnia m wzdłuż pola |
+|---|---:|---:|---:|---:|
+| Całość | 220 916 | 4,807651 | 0,08012 | 0,97679 |
+| Do 20 nm od czterech łuków | 4 818 | 0,001894 | 0,08681 | 0,98762 |
+| Końce do 255 nm | 28 740 | 0,682429 | 0,08003 | 0,98241 |
+| Pozostała część | 187 358 | 4,123328 | 0,08014 | 0,97586 |
+
+Okno styku obejmuje 0,039% objętości Ni. Tabela porównuje obszary
+jednej siatki. Nie wyznacza wpływu zagęszczenia na zbieżność magnetyzacji
+ani lokalizacji modów odpowiedzi przy 14,26 GHz.
+
 ### Chwilowa pochodna z pola początkowego
 
 Dla pola efektywnego z pierwszej próby obliczono prawą stronę
@@ -595,7 +658,7 @@ Warto porównywać osobno obie domeny i obejrzeć strefę przejścia w powietrzu
 
 Próba Chromium `51f1a17c17094c2e91808cd52332cb0a` dotyczyła
 [próbki 3 × 3](../../examples/fem_woodpile_mesh_qa.py) z sześciu pełnych
-prętów. Weryfikacja modelu z 28 prętów powyżej używała bezpośrednio API.
+prętów. Do pomiaru siatki modelu z 28 prętów powyżej użyto API.
 W próbce wskaźnik wybrał środkowe skrzyżowanie, a potem dwie krawędzie
 CAD, z których jedną wykluczono. Katalog zawierał 90 krawędzi, w tym
 36 łuków przecięć. Tryb automatyczny pomijał szwy. Podgląd obejmował
@@ -617,6 +680,50 @@ było kolejno 6, 15 i 20 odcinków, na wykluczonym po 6. Do pomiaru daleko
 od złączy wybieramy środki odcinków ponad 50 nm od najbliższego skrzyżowania
 w obszarze |x|, |y| < 150 nm i |z| < 19 nm. Zmiana w otoczeniu może
 obejmować również wykluczoną krzywą, jeśli leży wewnątrz innej strefy.
+
+### Kontrola w ośmiu warstwach oraz regresja czasu pobierania
+
+Chromium w próbie `94f49270cf004e3cbc258ea5f7aacfcf` potwierdził 56
+końców. Warstwa zasobów przerywała budowę katalogu CAD po 30, 60 i 90 s.
+Każde ponowienie zaczynało obliczenia od początku. Po zmianie pobranie
+ma jeden limit klienta 375 s przy limicie serwera 360 s. Anulowanie
+po zmianie rewizji nadal obowiązuje. Pierwsze pełne pobranie po zmianie
+trwało 111,413 s. W dwóch kolejnych próbach `eebd9dd218474e9fa75883f639b0bb50`
+i `1cb7b23724eb44afa102cfb0cb254e32` test zakończył się przed potwierdzeniem
+całego scenariusza, odpowiednio podczas odzyskiwania odpowiedzi i odczytu
+po przeładowaniu. Stany poleceń oraz reguły sprawdzono w API.
+Archiwa osobnych sesji testowych zachowano przed ponowieniem.
+
+**Pełna próba Chromium** `7017e483dbcf4126be00a55121e6edc8` przeszła
+bez błędów. W modelu 28 prętów potwierdzono położenie wszystkich
+56 końców w danych wierzchołków przesłanych do WebGL. Na 1368 krzywych
+katalogu sprawdzono dokładne cztery identyfikatory reguły. Obserwacja
+strefy w widoku potwierdziła 20 nm, zmianę na 25 nm oraz przywrócenie
+20 nm przed zatwierdzeniem. Porównanie całej sceny potwierdziło brak zmian.
+Canvas był widoczny, kontekst aktywny, bufor 1009 × 594.
+
+W tej samej próbie na osobnym modelu sześciu prętów wykonano trzy budowy,
+porównanie, wybór wskaźnikiem, wykluczenie i ponowne otwarcie projektu.
+Po celowym zgubieniu obu odpowiedzi wysłano dwa identyczne żądania
+i potwierdzono jedno polecenie `fm-ba054265-105a-4eb2-9e38-03e4d8963607`.
+Ostatnia generacja `15264416089384891332` zachowała regułę skrzyżowania
+i wybór jednego łuku z jednym wykluczeniem. Mediana raportowana w strefie
+Edge to 2,4514 nm z 2644 próbek. Ta miara obejmuje otoczenie. Pomiar
+odcinków na samej krzywej podano w tabeli powyżej.
+
+### Pojedynczy krok na sześciu pełnych prętach
+
+Próba `run-live-2a786a9d76f10d2c2373252a257763ec53fc0f092d1d09b546b0fa2555720123`
+z polecenia `fm-0e92c866-5810-4e6a-843c-beb836fdbf7c` sprawdzała
+przekazanie do solvera siatki początkowej próbki 3 × 3. Plan zawierał
+20 401 węzłów i 120 028 Tet4, w tym 15 844 węzły aktywne i 64 431
+elementów magnetycznych. Użyto FEM CPU double strict, wymiany
+i rozmagnesowania, Mₛ = 800 kA/m i A = 13 pJ/m, bez pola zewnętrznego.
+Początkowe m wskazywało oś x. Po jednym kroku energia zmalała z 91,9041
+do 88,7489 aJ, a μ₀ max ‖m × H_eff‖ z 259,499 do 118,777 mT.
+Zakres m_z wyniósł od −0,12329 do +0,12277. Celowo zadano
+`max_steps=1`. Zakończenie `max_steps` i `converged=false` nie oznacza
+równowagi. To inny materiał i pełne pręty, bez powłoki z modelu Ni.
 
 ## Identyfikatory prób
 
