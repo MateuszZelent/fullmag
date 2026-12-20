@@ -28,6 +28,7 @@
 @import "../src/design/styles/gpu-selector.css" layer(fm-primitives);
 @import "../src/design/styles/instance-tabs.css" layer(fm-components);
 @import "../src/design/styles/header.css" layer(fm-components);
+@import "../src/design/styles/brand-logo.css" layer(fm-components);
 @import "../src/design/styles/ribbon.css" layer(fm-components);
 @import "../src/design/styles/explorer.css" layer(fm-components);
 @import "../src/design/styles/file-browser.css" layer(fm-components);
