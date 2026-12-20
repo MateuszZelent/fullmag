@@ -1586,7 +1586,9 @@ export class TestLabStore {
   private liveFrameSeq = 0;
   private transactionDepth = 0;
   private deferredStreamMessages: PortalStreamMessage[] = [];
-  private lastCommitDiffPruneAtMs = 0;
+  // Defer automatic remote-sync commit_diffs pruning for one throttle window after startup so
+  // initial boot/healthcheck verification never contends with bulk SQLite deletes on slow disks.
+  private lastCommitDiffPruneAtMs = Date.now();
 
   constructor(options: TestLabStoreOptions) {
     this.dbPath = options.dbPath;
@@ -14580,12 +14582,13 @@ export class TestLabStore {
   /**
    * Prunes historical `commit_diffs` rows whose `head_sha` is no longer referenced by any
    * tracked `remote_refs` entry and whose `synced_at` is older than `maxAgeHours` (default 24 h).
-   * Throttled to once per 30 minutes unless `force: true`.
+   * Throttled to once per 30 minutes and bounded to 500 rows per batch unless `force: true`.
    */
   pruneObsoleteCommitDiffs(options?: {
     readonly maxAgeHours?: number;
     readonly force?: boolean;
     readonly nowMs?: number;
+    readonly maxRows?: number;
   }): number {
     const nowMs = options?.nowMs ?? Date.now();
     const minIntervalMs = 30 * 60 * 1000;
@@ -14598,17 +14601,41 @@ export class TestLabStore {
         ? options.maxAgeHours
         : 24;
     const cutoffIso = new Date(nowMs - maxAgeHours * 3600 * 1000).toISOString();
-    const res = this.db
-      .prepare(
-        `DELETE FROM commit_diffs
-          WHERE synced_at < ?
-            AND head_sha NOT IN (
-              SELECT lower(trim(commit_sha))
-                FROM remote_refs
-               WHERE commit_sha IS NOT NULL
-            )`,
-      )
-      .run(cutoffIso);
+    const effectiveLimit =
+      typeof options?.maxRows === "number" && Number.isFinite(options.maxRows) && options.maxRows > 0
+        ? Math.trunc(options.maxRows)
+        : options?.force
+          ? null
+          : 500;
+    const res =
+      effectiveLimit !== null
+        ? this.db
+            .prepare(
+              `DELETE FROM commit_diffs
+                WHERE rowid IN (
+                  SELECT rowid
+                    FROM commit_diffs
+                   WHERE synced_at < ?
+                     AND head_sha NOT IN (
+                       SELECT lower(trim(commit_sha))
+                         FROM remote_refs
+                        WHERE commit_sha IS NOT NULL
+                     )
+                   LIMIT ?
+                )`,
+            )
+            .run(cutoffIso, effectiveLimit)
+        : this.db
+            .prepare(
+              `DELETE FROM commit_diffs
+                WHERE synced_at < ?
+                  AND head_sha NOT IN (
+                    SELECT lower(trim(commit_sha))
+                      FROM remote_refs
+                     WHERE commit_sha IS NOT NULL
+                  )`,
+            )
+            .run(cutoffIso);
     return Number(res.changes ?? 0);
   }
 

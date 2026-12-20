@@ -459,11 +459,34 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
       ]);
       assert.equal(upserted, 2);
 
-      // Backdate the retired diff by 48h and verify pruneObsoleteCommitDiffs deletes only it
-      db.prepare("UPDATE commit_diffs SET synced_at = ? WHERE head_sha = ?").run(
+      // Backdate two retired diffs and verify startup grace + bounded maxRows + full force prune
+      const shaRetiredHead2 = "6".repeat(40);
+      store.upsertCommitDiffsBatch([
+        {
+          base_sha: shaOld,
+          head_sha: shaRetiredHead2,
+          status: "ahead",
+          ahead_by: 3,
+          behind_by: 0,
+          changed_files: ["scripts/c.py"],
+          source: "provisioner_git",
+        },
+      ]);
+      db.prepare("UPDATE commit_diffs SET synced_at = ? WHERE head_sha IN (?, ?)").run(
         "2026-12-01T00:00:00.000Z",
         shaRetiredHead,
+        shaRetiredHead2,
       );
+      // Startup grace window prevents immediate non-forced pruning right after boot
+      assert.equal(store.pruneObsoleteCommitDiffs({ maxAgeHours: 24 }), 0);
+      // Bounded non-forced batch after throttle interval deletes at most maxRows per call
+      const bounded = store.pruneObsoleteCommitDiffs({
+        maxAgeHours: 24,
+        nowMs: Date.now() + 60 * 60 * 1000,
+        maxRows: 1,
+      });
+      assert.equal(bounded, 1);
+      // Forced prune clears the remaining obsolete row while retaining active remote_refs head
       const pruned = store.pruneObsoleteCommitDiffs({
         force: true,
         maxAgeHours: 24,
@@ -471,6 +494,7 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
       });
       assert.equal(pruned, 1);
       assert.equal(store.getCommitDiff(shaOld, shaRetiredHead), null);
+      assert.equal(store.getCommitDiff(shaOld, shaRetiredHead2), null);
       assert.ok(store.getCommitDiff(shaLatest, shaMaster));
 
       // Verify releaseUndeliveredClaim restores queued state, frees exclusive reservations, and keeps fencing
