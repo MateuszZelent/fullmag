@@ -726,7 +726,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
     def test_woodpile_checks_have_explicit_targets_and_private_receipts(self):
         import docker_authoring_contract_checks as authoring
 
-        for scope in ("woodpile-meshing-contracts", "woodpile-rust-contracts",
+        for scope in ("woodpile-meshing-contracts", "woodpile-rust-contracts", "woodpile-relaxation-contracts",
                       "frontend-woodpile", "woodpile-qualify-AB", "woodpile-qualify-R2-both",
                       "woodpile-qualify-F0.5-C0.5", "woodpile-convergence-cpu", "woodpile-convergence-gpu",
                       "woodpile-r3-R1-static", "woodpile-r3-R2-rf", "woodpile-r3-R2-800mT-45deg"):
@@ -798,6 +798,25 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             self.assertGreater(authoring._check_timeout(scope, cmd), 600 * len(trials))
             covered.extend(trials)
         self.assertCountEqual(covered, authoring.WOODPILE_CASES)
+
+    def test_relaxation_checks_use_one_pinned_architecture_and_both_contracts(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = "woodpile-relaxation-contracts"
+        command, = authoring.WOODPILE_COMMANDS[scope]
+        self.assertIn("tests/fem_woodpile_validation/relaxation_contracts.py", command)
+        self.assertGreater(authoring._check_timeout(scope, command), 1800)
+        self.assertEqual(authoring._relaxation_architecture(
+            {"build": {"cuda_architectures": "86-real"}}), "86-real")
+        for invalid in ("86-real;90-real", "all", "native", "", None):
+            with self.subTest(invalid=invalid), self.assertRaises(authoring.BuildControlError):
+                authoring._relaxation_architecture({"build": {"cuda_architectures": invalid}})
+        with self.assertRaises(authoring.BuildControlError):
+            authoring._relaxation_architecture({})
+        for output in ("", "PASS: FEM relaxation energy derivative matrix"):
+            self.assertFalse(authoring._both_relaxation_contracts_passed(output))
+        self.assertTrue(authoring._both_relaxation_contracts_passed(
+            "PASS: FEM relaxation source contract\nPASS: FEM relaxation energy derivative matrix\n"))
 
     def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
         import docker_authoring_contract_checks as authoring

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -200,6 +201,7 @@ def _woodpile_commands():
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py')),
+        'woodpile-relaxation-contracts': ((*native, 'tests/fem_woodpile_validation/relaxation_contracts.py'),),
         'woodpile-rust-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
@@ -309,7 +311,23 @@ def _r3_report(scope, stdout):
     return report
 
 
+def _relaxation_architecture(receipt):
+    target = receipt.get("build", {}).get("cuda_architectures")
+    if not isinstance(target, str) or not re.fullmatch(r"[1-9][0-9]{1,2}-real", target):
+        raise BuildControlError("Native relaxation checks require one resolved DEV CUDA architecture")
+    return target
+
+
+def _both_relaxation_contracts_passed(output):
+    lines = output.splitlines()
+    return all(lines.count(marker) == 1 for marker in (
+        "PASS: FEM relaxation source contract", "PASS: FEM relaxation energy derivative matrix",
+    ))
+
+
 def _check_timeout(scope, command):
+    if scope == 'woodpile-relaxation-contracts':
+        return 2 * 60 * 60
     if scope in WOODPILE_TRIALS:
         return 600 * len(WOODPILE_TRIALS[scope]) + 120
     if scope in WOODPILE_R3:
@@ -672,17 +690,27 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    requires_fem = (probes or scope == 'magnetoelastic-native-contracts'
+    requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
+    if scope == 'woodpile-relaxation-contracts':
+        receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
+        package = inputs['fdm_cuda_package']
+        if receipt_sha != package['package_receipt_sha256']:
+            raise BuildControlError('Native package changed before relaxation verification')
+        arch = _relaxation_architecture(receipt)
+        inputs['cuda_architectures'] = arch
+        commands = ((*commands[0], package['snapshot'], arch),)
+        inputs['commands'] = [list(commands[0])]
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
+            'woodpile-relaxation-contracts': 'Isolated FEM source and energy derivative tests in the selected backend',
         }.get(scope, 'source tests only')
         if scope in WOODPILE_TRIALS:
             qualification = 'Gmsh mesh measurements only, no solver execution'
@@ -709,6 +737,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             if ('/root/.cargo/bin/cargo' in command
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
+                break
+            if scope == 'woodpile-relaxation-contracts' and not _both_relaxation_contracts_passed(output):
+                harness_error = 'Both native relaxation contracts must complete'
                 break
             if scope == 'woodpile-rust-contracts':
                 filters = command[command.index('--test-threads=1') + 1:]
