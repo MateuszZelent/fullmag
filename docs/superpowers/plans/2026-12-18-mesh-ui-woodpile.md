@@ -172,6 +172,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `2e2c4fe1b43a6173dec6b6a1534c05e27c65f5f6` — uzupełnienie rejestru etapów i przeglądu odpowiedzi dla obu tolerancji, sprawdzono 87/87 wcześniejszych commitów.
 - `0c2f6d413f457d59cc8508d6d3718dfdbc4ae6bb` — poprawa fazy wymuszonej odpowiedzi FEM CPU, wymiany i statycznego pola wewnętrznego dla otwartego P1 bez DMI. Na wektorach Ni z dwóch poprzednich prób niezależne porównanie wymiany krawędziowej z macierzą kartezjańską dało błędy względne 1,32 × 10⁻¹⁴ i 1,28 × 10⁻¹⁴. Dla małego testu różnicy centralnej maksymalny błąd wzoru spadł z 85 do 5,37 × 10⁻⁹. Kontrola recept 60/60, mapa źródeł i selektory CI poprawne. Recenzenci wskazali włączenie preconditionera dla otwartego P1, kontrolę jego znaku, jawny błąd montażu, oznaczenie testów DenseReference i prawidłowe urządzenie w teście GPU. Uwagi uwzględniono. Testy C++ i Rust podłączono do CI. Lokalna przebudowa nadal zablokowana przez kontroler próby `737f1d03e5ab4fffbf77035d11e22bc7`. Wymagane ponowne obliczenie Ni i niezależna weryfikacja LLG.
 
+- `8432a3b173ce11c3267223fc17e6282546cfac5c` — aktualizacja raportu i dokumentacji publicznej z rozróżnieniem wcześniejszych przebiegów Ni oraz poprawki operatora. Sprawdzono linki, mapy źródeł i pokrycie 89/89 wcześniejszych commitów.
+- `d74aeade983b47b0ed585c4dd9c18952d16449c3` — [w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50680381815/job/156384891833) przeszły walidacja ABI i test produkcyjnej odpowiedzi makrospinu z obiema konwencjami czasu. Drugi program C++ nie odnalazł źródeł z katalogu kompilacji. Ustalono katalog roboczy CTest tylko dla tego programu. Odtworzono nieudane wyszukiwanie i sprawdzono 22 warunki źródłowe po zmianie. Test pochodnej momentu oraz integracja z Rust wymagają potwierdzenia po ponowieniu CI.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
