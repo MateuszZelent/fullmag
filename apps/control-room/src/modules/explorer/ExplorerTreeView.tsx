@@ -667,14 +667,22 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   const clickable =
     selectable || (node.kind === "model.results.shortcut" && Boolean(node.stageResultLink));
 
+  const loopRailDepth =
+    typeof node.loopRailDepth === "number" && node.loopRailDepth > 0
+      ? Math.min(node.loopRailDepth, 4)
+      : 0;
+
   const row = (
     <div
       className={cn(
         "fm-explorer-tree-row",
         node.activeAnalysisField && "fm-explorer-tree-row--active-analysis-field",
+        loopRailDepth > 0 && "fm-explorer-tree-row--loop-rail",
+        node.kind === "study.stage.sweep_loop" && "fm-explorer-tree-row--sweep-loop",
         explorerStatusClassName(node.status),
       )}
       data-active={active}
+      data-loop-rail-depth={loopRailDepth > 0 ? loopRailDepth : undefined}
       data-multi-selected={multiSelected ? "true" : undefined}
       data-active-analysis-field={node.activeAnalysisField ? "true" : undefined}
       data-node-id={node.id}
@@ -735,6 +743,25 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
               style={{ left: `calc(var(--fm-space-1) + ${i} * var(--fm-tree-indent) + var(--fm-tree-guide-offset))` } as CSSProperties}
             />
           ))
+        : null}
+      {loopRailDepth > 0
+        ? Array.from({ length: loopRailDepth }, (_, railIdx) => {
+            const guideIndex = Math.max(0, depth - loopRailDepth + railIdx);
+            return (
+              <span
+                key={`loop-rail-${railIdx}`}
+                aria-hidden="true"
+                className={cn(
+                  "fm-explorer-tree-loop-rail",
+                  railIdx > 0 && "fm-explorer-tree-loop-rail--nested",
+                )}
+                data-rail-level={railIdx + 1}
+                style={{
+                  left: `calc(var(--fm-space-1) + ${guideIndex} * var(--fm-tree-indent) + var(--fm-tree-guide-offset) - 1px)`,
+                } as CSSProperties}
+              />
+            );
+          })
         : null}
       <span
         className="fm-explorer-tree-row__branch"

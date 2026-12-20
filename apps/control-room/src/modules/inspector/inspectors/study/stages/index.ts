@@ -8,3 +8,5 @@ export * from "./DeviceAndUtilityStageSpecs";
 export * from "./EigenmodesStageSpec";
 export * from "./FrequencyResponseStageSpec";
 export * from "./FftResponseStageSpec";
+export * from "./SweepCasePreviewTable";
+export * from "./SweepLoopStageSpec";

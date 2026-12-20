@@ -812,7 +812,9 @@ export type SelectionRef =
         | "study.stage.run"
         | "study.stage.table_autosave"
         | "study.stage.change_device"
-        | "study.stage.save_state";
+        | "study.stage.save_state"
+        | "study.stage.set_field"
+        | "study.stage.sweep_loop";
       hysteresisExecutionNodeId?: string;
       hysteresisExecutionNodeKind?: string;
       hysteresisPointId?: number;
