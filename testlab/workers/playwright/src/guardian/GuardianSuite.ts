@@ -738,7 +738,7 @@ async function collectDomAuditFromTarget(
             hasExplicitEllipsis &&
             Boolean(
               el.closest?.(
-                '[role="treeitem"], .fm-inspector__breadcrumbs, .fm-inspector-section__header, [data-slot="inspector-section-summary"], .fm-shortcut-list, .fm-inspector__commit-bar, .fm-ribbon-action',
+                '[role="treeitem"], .fm-inspector__breadcrumbs, .fm-inspector-section__header, .fm-inspector-section__trigger, [data-slot="inspector-section-summary"], [data-slot="select-trigger"], .fm-shortcut-list, .fm-inspector__commit-bar, .fm-ribbon-action',
               ) ||
                 el.getAttribute?.("title") ||
                 el.getAttribute?.("aria-label") ||

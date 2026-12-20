@@ -173,12 +173,7 @@ export function InspectorSection<TDraft>({
       <CollapsibleTrigger className="fm-inspector-section__trigger">
         <ChevronRight aria-hidden="true" className="fm-inspector-section__chevron" size={14} />
         <SectionIcon aria-hidden="true" className="fm-inspector-section__icon" size={16} />
-        <span
-          className="fm-inspector-section__title"
-          title={section.title}
-        >
-          {section.title}
-        </span>
+        <span className="fm-inspector-section__title">{section.title}</span>
         {showLiveBadge ? (
           <Badge className="fm-inspector-live-badge" variant="secondary">
             Live
@@ -189,7 +184,6 @@ export function InspectorSection<TDraft>({
             className="fm-inspector-section__summary"
             data-slot="inspector-section-summary"
             data-visible={effectiveOpen ? "false" : "true"}
-            title={summaryText}
           >
             {summaryText}
           </span>
