@@ -935,6 +935,36 @@ Wariant z Ku1 wymaga dodatkowo wspólnego Mₛ węzłów magnetycznych.
 Przy Ku1 = 25 kJ/m³ podwojenie Mₛ z 400 do 800 kA/m zmniejsza Hk
 z 99,47 do 49,74 kA/m. W pomiarach Ni nie było tego członu.
 
+### Znak pochodnej momentu na całej siatce Ni
+
+Na siatce B wybrano jeden kierunek q. Jest to część rzeczywista pola
+z 34 iteracji starego solvera, rzutowana na płaszczyzny styczne i dzielona
+przez największą długość wektora węzłowego. Dla każdej pary
+m± = normalize(m₀ ± εq) ponownie złożono pole i moment
+τ = −γ₀ m × H_eff. W stałych płaszczyznach stycznych przy m₀ porównano
+P₀[τ(m+) − τ(m−)]/(2ε) z Lq = −γ₀ m₀ × [δH − q(m₀·H_eff,0)].
+Błąd oznacza normę różnicy ważoną objętościami węzłowymi podzieloną
+przez tę samą normę Lq. Różnice skończone korzystają z pełnej macierzy
+sztywności, a Lq z sumy po parach z zachowaniem znaku każdej wagi.
+Obie realizacje dynamicznej wymiany różnią się względnie o 5,95 × 10⁻¹⁵.
+
+| ε | Błąd przy tolerancji Poissona 10⁻¹¹ | Błąd przy 10⁻¹³ | Błąd po zastąpieniu L przez −L przy 10⁻¹¹ |
+|---|---:|---:|---:|
+| 0,01 | 3,38833 × 10⁻⁵ | nie badano | 1,999967 |
+| 0,005 | 8,47116 × 10⁻⁶ | nie badano | 1,999992 |
+| 0,0025 | 2,11783 × 10⁻⁶ | nie badano | 1,999998 |
+| 0,0001 | 3,53337 × 10⁻⁹ | 3,38852 × 10⁻⁹ | ≈ 2 |
+| 0,00001 | 2,56955 × 10⁻⁸ | 2,59523 × 10⁻¹⁰ | ≈ 2 |
+
+Przy ε od 0,04 do 0,0025 każde zmniejszenie kroku o połowę obniża błąd
+od 3,997 do 4,000 razy. Przy najmniejszym ε wynik silnie zależy od
+tolerancji Poissona. Przy ε = 10⁻⁵ i tolerancji 10⁻¹³ pominięcie
+statycznego przesunięcia od pola odmagnesowania daje błąd 0,179194,
+a pominięcie obu wkładów wymiany daje 0,004845. Niezależny rachunek
+NumPy i SciPy sprawdza jeden kierunek dla 70 633 węzłów magnetycznych
+i 703 661 stopni swobody P2. Nadal brakuje obliczeń poprawionym
+natywnym solverem dla tej próbki oraz porównania jej widma z publikacją.
+
 ### Oddzielny błąd przed uruchomieniem obliczeń
 
 Przy próbie GPU polecenie Build `fm-a224790e-418a-472f-90d9-06710967c6c7`

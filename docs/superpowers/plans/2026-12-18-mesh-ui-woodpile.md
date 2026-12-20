@@ -187,6 +187,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `f91223dcaff904df865510bac9d293d51ffe1587` — zapis kontroli dokumentacji i limitów Inspectora po integracji.
 - `7c5f8d605052ee062d8cf1c7fe2224452e08ca27` — integracja `master` z `4feb6bfcccce91468557c90a0dbbf3777117732d`. Ponowne generowanie schematu po zmianie BDMM zmieniło siedem numerów linii i skrót. Przeszło pięć testów DslSchemaV1ContractTests, w tym porównanie bajtowe. Lokalnie brak pytest, więc sprawdzono oddzielnie oba warianty mode_tracking z nowego testu za pomocą unittest. Pełny test pytest pozostaje po stronie CI.
 
+- `bbd4faa911a95764358d8c24120f48488f7a6c8c` — [CI](https://github.com/MateuszZelent/fullmag/actions/runs/50689239468/job/156413029194) potwierdziło fazę, pochodną momentu, makrospin i test niejednorodnego Mₛ. Test DG0 trafił najpierw na odmowę `v3_unsupported_study`.
+- `002b390fa8eee6544ae924033e957d47b6d49d9f` — rozdzielono test publicznej odmowy mixed P1 v3 i kontrolę wewnętrznego przenoszenia współczynników z planu modalnego. Sprawdzono cztery selektory CI, obie mapy, przykłady, strukturę i granice dokumentacji. Wykonanie testów Rust wymaga CI.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
