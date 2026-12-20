@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -38 690 414" fill="none">
+  <defs>
+    <linearGradient id="ink">
+      <stop offset=".10" stop-color="#487deb" stop-opacity="0"/>
+      <stop offset=".35" stop-color="#3c74dc"/>
+      <stop offset=".7" stop-color="#0e57dd"/>
+      <stop offset="1" stop-color="#60a2df" stop-opacity=".18"/>
+    </linearGradient>
+    <path id="wave" d="M-20 177 C95 177 102 240 176 219 S285 5 390 120 S510 343 594 197 S689 25 761 106"/>
+  </defs>
+  <g stroke="url(#ink)" stroke-width="1.25">
+    <use href="#wave" transform="translate(-48 -36) rotate(-6 380 170)"/>
+    <use href="#wave" transform="translate(-44 -33) rotate(-5.5 380 170)"/>
+    <use href="#wave" transform="translate(-40 -30) rotate(-5 380 170)"/>
+    <use href="#wave" transform="translate(-36 -27) rotate(-4.5 380 170)"/>
+    <use href="#wave" transform="translate(-32 -24) rotate(-4 380 170)"/>
+    <use href="#wave" transform="translate(-28 -21) rotate(-3.5 380 170)"/>
+    <use href="#wave" transform="translate(-24 -18) rotate(-3 380 170)"/>
+    <use href="#wave" transform="translate(-20 -15) rotate(-2.5 380 170)"/>
+    <use href="#wave" transform="translate(-16 -12) rotate(-2 380 170)"/>
+    <use href="#wave" transform="translate(-12 -9) rotate(-1.5 380 170)"/>
+    <use href="#wave" transform="translate(-8 -6) rotate(-1 380 170)"/>
+    <use href="#wave" transform="translate(-4 -3) rotate(-0.5 380 170)"/>
+    <use href="#wave" transform="translate(0 0) rotate(0 380 170)"/>
+    <use href="#wave" transform="translate(4 3) rotate(0.5 380 170)"/>
+    <use href="#wave" transform="translate(8 6) rotate(1 380 170)"/>
+    <use href="#wave" transform="translate(12 9) rotate(1.5 380 170)"/>
+    <use href="#wave" transform="translate(16 12) rotate(2 380 170)"/>
+    <use href="#wave" transform="translate(20 15) rotate(2.5 380 170)"/>
+    <use href="#wave" transform="translate(24 18) rotate(3 380 170)"/>
+    <use href="#wave" transform="translate(28 21) rotate(3.5 380 170)"/>
+    <use href="#wave" transform="translate(32 24) rotate(4 380 170)"/>
+    <use href="#wave" transform="translate(36 27) rotate(4.5 380 170)"/>
+    <use href="#wave" transform="translate(40 30) rotate(5 380 170)"/>
+    <use href="#wave" transform="translate(44 33) rotate(5.5 380 170)"/>
+    <use href="#wave" transform="translate(48 36) rotate(6 380 170)"/>
+  </g>
+</svg>
