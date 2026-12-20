@@ -205,9 +205,9 @@ impl FemCpuAcceptedStateSnapshotV1 {
         Self::from_native_snapshot(state, probe, dt_seconds)
     }
 
-    /// Only a Relax producer with a verified modal handoff may terminate at
-    /// iteration zero. Preserve the native clock and all state digests verbatim.
-    pub(crate) fn from_stationary_relax_handoff(
+    /// Only a verified unchanged Relax input may terminate at iteration
+    /// zero without an explicit probe. Modal handoffs have separate checks.
+    pub(crate) fn from_stationary_relax(
         state: &MagnetizationStateArtifact,
         plan: &FemPlanIR,
         completion: &fullmag_ir::StageCompletionIR,

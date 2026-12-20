@@ -229,6 +229,7 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
              'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
              'accepted_worker_claim_retry_tests',
+             'bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
              'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
         ),

@@ -348,7 +348,8 @@ pub(crate) fn execute_accepted_fem_attempt(
         accepted_state_ref
     } else {
         let snapshot = cpu_endpoint_snapshot(
-            &state, probe.as_ref(), accepted_step, &prepared.output_ports, result.completion.as_ref(),
+            &state, probe.as_ref(), &prepared.problem.study,
+            &prepared.execution_plan.backend_plan, result.completion.as_ref(),
         ).context("construct accepted FEM CPU state identity")?;
         let accepted_state_ref = snapshot
             .to_accepted_state_ref(
@@ -382,24 +383,24 @@ pub(crate) fn execute_accepted_fem_attempt(
     ))
 }
 
-fn cpu_endpoint_snapshot(
+pub(crate) fn cpu_endpoint_snapshot(
     state: &fullmag_application::MagnetizationStateArtifact,
     probe: Option<&AcceptedFemStaticProbe>,
-    step: &AcceptedWorkerStep,
-    outputs: &[StudyOutputPort],
+    study: &StudyIR,
+    backend: &BackendPlanIR,
     completion: Option<&fullmag_ir::StageCompletionIR>,
 ) -> Result<FemCpuAcceptedStateSnapshotV1> {
-    if state.step == 0 && probe.is_none() && outputs.iter().any(is_relax_handoff_output) {
-        let BackendPlanIR::Fem(plan) = &step.execution_plan.backend_plan else {
-            bail!("stationary Relax handoff requires a FEM plan");
+    // A native direct minimizer can confirm the unchanged initial state.
+    // The presence of an optional modal output does not determine the clock.
+    if state.step == 0 && probe.is_none() && matches!(study, StudyIR::Relaxation { .. }) {
+        let BackendPlanIR::Fem(plan) = backend else {
+            bail!("stationary Relax requires a FEM plan");
         };
-        if !matches!(&step.problem.study, StudyIR::Relaxation { algorithm, .. }
-            if plan.relaxation.as_ref().is_some_and(|relax| relax.algorithm == *algorithm))
-        {
-            bail!("stationary Relax handoff differs from the accepted minimizer");
+        if plan.relaxation != study.relaxation() {
+            bail!("stationary Relax differs from the accepted minimizer or stop criteria");
         }
-        return FemCpuAcceptedStateSnapshotV1::from_stationary_relax_handoff(
-            state, plan, completion.context("stationary Relax handoff has no completion receipt")?,
+        return FemCpuAcceptedStateSnapshotV1::from_stationary_relax(
+            state, plan, completion.context("stationary Relax has no completion receipt")?,
         ).map_err(anyhow::Error::msg);
     }
     FemCpuAcceptedStateSnapshotV1::from_magnetization_state(state, probe).map_err(anyhow::Error::msg)
@@ -435,7 +436,7 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
     attempt_output_dir: &Path,
     accepted_step: &AcceptedWorkerStep,
     runtime: &crate::accepted_study_worker::AcceptedFemRuntime,
-    outputs: &[StudyOutputPort],
+    store: &SessionStore,
     completion: Option<&fullmag_ir::StageCompletionIR>,
 ) -> Result<fullmag_quantities::AcceptedStateRef> {
     let snapshot_file = match runtime.resolved_device.as_str() {
@@ -518,8 +519,19 @@ pub(crate) fn accepted_state_ref_from_attempt_snapshot(
             .context("validate accepted FEM CPU state snapshot for recovery")?;
         if probe.is_some() || snapshot.clock.accepted_step == 0 {
             let state = read_final_state()?;
+            // Resolve the same immutable predecessor and overlay used for
+            // dispatch, without trusting the m_initial file of this attempt.
+            let resolved;
+            let plan = if probe.is_none() && state.step == 0 {
+                resolved = crate::accepted_study_worker::materialize_resolved_study_inputs(
+                    store, accepted_step,
+                ).context("resolve stationary Relax input during recovery")?;
+                &resolved
+            } else {
+                &accepted_step.execution_plan
+            };
             let rebuilt = cpu_endpoint_snapshot(
-                &state, probe.as_ref(), accepted_step, outputs, completion,
+                &state, probe.as_ref(), &accepted_step.problem.study, &plan.backend_plan, completion,
             ).context("rebuild accepted FEM CPU endpoint during recovery")?;
             if rebuilt != snapshot {
                 bail!("accepted FEM CPU snapshot differs from the immutable final state receipt");

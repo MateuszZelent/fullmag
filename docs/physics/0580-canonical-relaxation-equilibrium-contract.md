@@ -581,6 +581,20 @@ Budgets, cancellation, unsupported paths, and backend failures never set
 Completion is emitted from the state that owned the stop decision. It is not
 reconstructed from sparsely sampled output rows.
 
+For strict FEM CPU P1 direct minimization, the initial magnetization may
+already satisfy the enabled torque criterion. Native PG-BB and NCG can
+confirm fresh torque observations without advancing the iteration counter.
+The final state then has step zero, the exact stage start time in seconds
+and no physical time increment. An initial output row alone never certifies
+convergence. Publication and receipt recovery require a consistent native
+torque completion in A/m, the plan threshold, matching minimizer and indexed
+geometry, and the unchanged initial magnetization after resolving any
+predecessor state and overlay. The same check applies to standalone Relax
+and to a producer with modal outputs. A state snapshot grants no additional
+modal eligibility. The modal handoff retains its own field and provenance
+requirements. This CPU admission rule does not authorize an ordinary
+time evolution, static probe or GPU endpoint under a zero clock.
+
 ### 3.5 Same-tolerance CPU/GPU equilibrium parity
 
 Execution coverage and equilibrium parity are separate claims. A fixed-budget
@@ -996,6 +1010,7 @@ from the current runs.
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `cudaDirectMinimizer` / `execute_direct_minimizer` | Executes the CUDA FDM direct-minimizer loop. |
 | `backends/fdm/gpu/cuda/runtime/telemetry.cu` | `nativeF32Energy` / `context_fill_current_stats` | Publishes FP32-state energy reductions as joules. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordIncrement` / `representable_chord_energy_linear_increment` | Computes the increment from the stored chord. |
+| `crates/fullmag-api/src/accepted_fem_study_worker.rs` | `stationaryFemCpuEndpoint` / `cpu_endpoint_snapshot` | Validates the unchanged initial state, native clock and torque completion on CPU. |
 | `backends/fem/src/armijo_failure.hpp` | `femArmijoFailure` / `armijo_failure_summary` | Explains a rejected FEM trial without changing acceptance. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordRegression` / `armijo_uses_representable_retraction_chord` | Checks the stored chord against the analytic step. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoRegression` / `single_precision_armijo_uses_bounded_energy_roundoff_budget` | Guards single-vs-double acceptance semantics. |

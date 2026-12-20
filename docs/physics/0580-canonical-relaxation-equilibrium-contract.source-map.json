@@ -115,6 +115,12 @@
       "responsibility": "Explain a rejected FEM trial without changing the acceptance rule."
     },
     {
+      "id": "stationaryFemCpuEndpoint",
+      "path": "crates/fullmag-api/src/accepted_fem_study_worker.rs",
+      "symbol": "cpu_endpoint_snapshot",
+      "responsibility": "Validate the stationary initial FEM CPU Relax endpoint at publication and recovery."
+    },
+    {
       "id": "representableChordRegression",
       "path": "crates/fullmag-runner/src/relaxation/direct_minimizer.rs",
       "symbol": "armijo_uses_representable_retraction_chord",

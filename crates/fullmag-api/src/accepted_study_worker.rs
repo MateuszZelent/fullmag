@@ -4728,7 +4728,7 @@ fn recover_accepted_fem_worker_attempt(
             &existing_path,
             accepted_step,
             runtime,
-            declared_outputs,
+            store,
             completion,
         )
         .context("load accepted FEM state identity for receipt recovery")?;

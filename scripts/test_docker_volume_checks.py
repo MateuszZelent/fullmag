@@ -764,6 +764,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
         self.assertIn("cad_entities", api)
         self.assertIn("accepted_worker_claim_retry_tests", api)
+        self.assertIn("bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint", api)
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
                               ("fullmag-session", "consumed_launch_validation_can_share_a_projection_read_but_still_fences_writers"),
