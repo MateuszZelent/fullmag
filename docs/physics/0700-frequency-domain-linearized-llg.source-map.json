@@ -35,7 +35,7 @@
     {
       "id": "eq-0700-forced-pencil",
       "symbols": ["omega", "B_alpha", "L", "q", "b"],
-      "sources": ["source-native-pencil", "source-runner-response", "source-cpu-forced-pencil", "source-open-p1-rows", "source-open-p1-static", "source-strong-p1", "test-p1-macrospin", "test-p1-torque"]
+      "sources": ["source-native-pencil", "source-runner-response", "source-cpu-forced-pencil", "source-open-p1-rows", "source-rf-uniaxial-ms", "test-rf-uniaxial-ms", "source-open-p1-static", "source-strong-p1", "test-p1-macrospin", "test-p1-torque"]
     },
     {
       "id": "eq-0700-floquet-phase",
@@ -108,6 +108,19 @@
       "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
       "symbol": "apply_mfem_production_cpu_canonical_pencil",
       "responsibility": "Pass the phase-sensitive field and mass rows to the forced CPU magnetic pencil."
+    },
+    {
+      "id": "source-rf-uniaxial-ms",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "uniaxial_response_ms",
+      "responsibility": "Resolve the common Ms for the magnetic RF anisotropy coefficient."
+    },
+    {
+      "id": "test-rf-uniaxial-ms",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "production_rf_uniaxial_field_uses_only_uniform_magnetic_ms",
+      "responsibility": "Check the static and transverse anisotropy coefficient using the magnetic node subset.",
+      "evidence_status": "source_test"
     },
     {
       "id": "source-open-p1-rows",

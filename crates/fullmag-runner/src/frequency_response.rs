@@ -364,6 +364,7 @@ pub fn validate_accepted_frequency_response_physics(
             message: "accepted_coupled_driven_artifacts_unsupported: the accepted FEM worker publishes magnetic FMR artifacts; execute the coupled frequency response with the native study runner".into(),
         });
     }
+    plan.uniaxial_response_ms().map_err(|message| RunError { message: message.into() })?;
     Ok(())
 }
 
@@ -496,6 +497,8 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
             output_dir,
         );
     }
+    // Plans supplied directly by callers may not have passed the planner.
+    plan.uniaxial_response_ms().map_err(|message| RunError { message: message.into() })?;
     let fem_mesh_generation_id = stage_context.generation_id();
     let mut on_step = on_step;
     #[cfg(not(feature = "fem-gpu"))]
@@ -4697,19 +4700,7 @@ fn frequency_response_magnetic_node_indices(
     if plan.mesh.nodes.len() != plan.equilibrium_magnetization.len() {
         return None;
     }
-    let indices =
-        if plan.domain_mesh_mode == fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir {
-            plan.equilibrium_magnetization
-                .iter()
-                .enumerate()
-                .filter_map(|(node_index, m)| {
-                    let norm = dot3(*m, *m).sqrt();
-                    (norm > 1.0e-12).then_some(node_index)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            (0..plan.equilibrium_magnetization.len()).collect::<Vec<_>>()
-        };
+    let indices = plan.magnetic_response_nodes().collect::<Vec<_>>();
     if indices.is_empty() {
         return None;
     }
@@ -4972,15 +4963,9 @@ fn build_uniaxial_anisotropy_payload(
     if ku1.abs() <= 1.0e-30 {
         return Some((None, 0.0));
     }
-    if !ku1.is_finite() || !material.saturation_magnetisation.is_finite() {
-        return None;
-    }
-    if material.saturation_magnetisation <= 0.0 {
-        return None;
-    }
+    let ms = plan.uniaxial_response_ms().ok()?;
     let axis = normalize3(material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]))?;
-    let field_a_per_m =
-        2.0 * ku1 / (4.0 * std::f64::consts::PI * 1.0e-7) / material.saturation_magnetisation;
+    let field_a_per_m = 2.0 * ku1 / (4.0 * std::f64::consts::PI * 1.0e-7) / ms;
     if !field_a_per_m.is_finite() {
         return None;
     }
@@ -7433,6 +7418,53 @@ mod tests {
                 .expect("DMI should require native FEM production CPU")
                 .contains("requires the native FEM production CPU solver")
         );
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn production_rf_uniaxial_field_uses_only_uniform_magnetic_ms() {
+        let mut plan = minimal_frequency_response_plan();
+        plan.enable_exchange = false;
+        plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        plan.mesh.nodes = vec![
+            [0., 0., 0.], [1., 0., 0.], [1., 1., 1.], [0., 1., 0.], [0., 0., 1.],
+        ];
+        plan.mesh.set_tet4_cells(vec![[0, 1, 3, 4], [1, 3, 4, 2]]);
+        plan.mesh.element_markers = vec![1, 0];
+        plan.equilibrium_magnetization = vec![[0., 0., 1.]; 5];
+        plan.equilibrium_magnetization[2] = [0.; 3];
+        plan.material.anisotropy_axis = Some([0., 0., 1.]);
+        plan.material.ms_field = Some(vec![4e5, 4e5, 1., 4e5, 4e5]);
+        for ku in [2.5e4, -2.5e4] {
+            plan.material.uniaxial_anisotropy = Some(ku);
+            let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+            let expected = 2. * ku / (4e-7 * std::f64::consts::PI * 4e5);
+            assert!((payload.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
+            let field = payload.internal_longitudinal_field(None).unwrap();
+            assert_eq!(field.len(), 4);
+            assert!(field.iter().all(|v| (v - expected).abs() < 1e-8));
+        }
+        plan.material.ms_field.as_mut().unwrap()[4] = 8e5;
+        let output = tempfile::tempdir().unwrap();
+        for exchange in [false, true] {
+            plan.enable_exchange = exchange;
+            assert!(super::build_native_production_cpu_payload(&plan).is_none());
+            assert!(super::build_native_production_gpu_payload(&plan).is_none());
+            let err = super::execute_fem_frequency_response_validation(&plan, output.path(), None, None)
+                .expect_err("variable magnetic Ms with scalar Ku1 must fail before dispatch");
+            assert!(err.message.contains("uniform magnetic Ms"), "{}", err.message);
+            assert!(super::validate_accepted_frequency_response_physics(&plan).is_err());
+        }
+        assert!(std::fs::read_dir(output.path()).unwrap().next().is_none());
+        plan.material.uniaxial_anisotropy = None;
+        let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+        let rows = payload.p1_cpu_rows.unwrap();
+        assert_eq!(rows.exchange_row_scale[0], 2. * rows.exchange_row_scale[3]);
+        plan.enable_exchange = false;
+        for invalid in [0., -1., f64::NAN, f64::INFINITY] {
+            plan.material.ms_field.as_mut().unwrap()[4] = invalid;
+            assert!(super::build_native_production_cpu_payload(&plan).is_none());
+        }
     }
 
     #[cfg(feature = "fem-gpu")]

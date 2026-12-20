@@ -334,6 +334,24 @@ alongside Zeeman and any other active terms. Perturbations must remain linear
 and must not pass through a unit-vector normalization. Dynamic demagnetization
 acts on the reconstructed Cartesian perturbation with zero magnetization in air.
 
+For uniform first-order uniaxial anisotropy Ku1 (J/m^3) with unit axis a,
+the local transverse field and the longitudinal shift use the same coefficient
+Hk_i = 2 Ku1 / (mu0 Ms_i) in A/m. Their combined contribution before precession is
+
+```text
+Hk_i [(a dot u_i) a - (a dot m0_i)^2 u_i].
+```
+
+The magnetic driven-response descriptor carries one Hk. For active Ku1, use
+the common positive Ms of the magnetic nodes, including a uniform nodal
+override of the material default. Exclude air from this uniformity check
+using the same magnetic indices as the tangent operator. Reject varying
+magnetic Ms with active Ku1 before dispatch, including when exchange is off.
+Without Ku1 the exchange row scales retain their nodal Ms. Do not discard
+elementwise Ms or active elementwise A when lowering an eigen proxy to a
+magnetic response plan that cannot encode these coefficients. This restriction
+does not apply to the independently assembled eigenproblem.
+
 For m0 = +z, H0 along +z and an x-directed drive, put
 d = gamma0 H0 + i sigma alpha omega and D = d^2 - omega^2.
 The exported solution must have u_x = gamma0 h_x d / D,
@@ -706,6 +724,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Apply the phase-aware forced dynamic pencil. |
 | `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `apply_mfem_production_cpu_canonical_pencil` | Pass the magnetic field and mass rows with the phase convention of the RF drive. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `try_execute_fem_frequency_response_native_production_cpu` | Dispatch the native FEM CPU response lane. |
+| `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `assemble` | Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra. |
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `internal_longitudinal_field` | Project static internal fields in magnetic-node order. |
 | `backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp` | `apply_mfem_linearized_cpu_operator` | Apply row scaling and the longitudinal shift before precession. |

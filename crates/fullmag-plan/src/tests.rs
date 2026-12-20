@@ -16071,6 +16071,23 @@ fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
 }
 
 #[test]
+fn fem_frequency_response_rejects_nonuniform_ms_only_with_active_ku1() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.materials[0].ms_field = Some(vec![4e5, 5e5, 6e5, 8e5]);
+    let planned = plan(&ir).expect("exchange supports nodal Ms");
+    let BackendPlanIR::FemFrequencyResponse(response) = planned.backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.material.ms_field, ir.materials[0].ms_field);
+    ir.materials[0].anisotropy_axis = Some([0., 0., 1.]);
+    for ku in [2.5e4, -2.5e4] {
+        ir.materials[0].uniaxial_anisotropy = Some(ku);
+        let err = plan(&ir).expect_err("the RF descriptor carries only one anisotropy field");
+        assert!(err.reasons.iter().any(|r| r.contains("uniform magnetic Ms")), "{err:?}");
+    }
+}
+
+#[test]
 fn fem_frequency_response_rejects_unsupported_production_slice_cases() {
     let mut demag = fem_frequency_response_mesh_asset_problem();
     demag.energy_terms = vec![
@@ -24201,6 +24218,14 @@ mod mtj_m21_audit_plan_tests {
             operator.include_demag = false;
         }
         plan(&eig_nodemag).expect("touching_split_interface without demag should plan");
+    }
+
+    #[test]
+    fn fem_frequency_response_preserves_the_dg0_boundary() {
+        let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let error = plan(&ir).expect_err("the magnetic RF plan cannot transport element fields");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
     }
 
     #[test]

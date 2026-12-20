@@ -9413,6 +9413,16 @@ pub(crate) fn plan_fem_frequency_response(
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
+    // These element coefficients belong to the modal proxy. The magnetic
+    // response plan has no DG0 slots and must not silently lose a material jump.
+    if !*include_mechanics && eigen.mtj_interfaces.as_ref().is_some_and(|fields| {
+        fields.ms_element_field.is_some()
+            || (eigen.enable_exchange && fields.a_element_field.is_some())
+    }) {
+        return Err(PlanError {
+            reasons: vec!["Magnetic FEM frequency response cannot preserve DG0 Ms or active DG0 exchange coefficients on a conformal interface.".into()],
+        });
+    }
 
     let mechanical_plan = if *include_mechanics {
         let lowered = crate::mechanics::lower_fem_v2_mechanics(
@@ -9541,6 +9551,11 @@ pub(crate) fn plan_fem_frequency_response(
 fn fem_frequency_response_production_slice_rejection_reason(
     plan: &FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if !plan.include_mechanics {
+        if let Err(reason) = plan.uniaxial_response_ms() {
+            return Some(reason);
+        }
+    }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
         if plan.requested_device != fullmag_ir::ExecutionDevice::Gpu {
             return Some(

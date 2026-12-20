@@ -48,6 +48,7 @@
         "source-1",
         "source-2",
         "source-5",
+        "source-rf-uniaxial-ms",
         "source-6"
       ]
     }
@@ -94,6 +95,12 @@
       "path": "crates/fullmag-plan/src/fem.rs",
       "symbol": "plan_fem_frequency_response",
       "responsibility": "Lowers FrequencyResponse IR into FemFrequencyResponsePlanIR"
+    },
+    {
+      "id": "source-rf-uniaxial-ms",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "uniaxial_response_ms",
+      "responsibility": "Check the scalar anisotropy coefficient on active magnetic nodes."
     },
     {
       "id": "source-6",
