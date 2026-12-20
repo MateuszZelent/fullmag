@@ -5,7 +5,6 @@ import {
   completionProgress,
   pieceProgress,
   startupFrame,
-  startupPrelude,
   startupProgress,
 } from "./sessionAssembly";
 
@@ -21,18 +20,16 @@ describe("session assembly", () => {
     expect(startupProgress(10, true)).toBe(100);
   });
 
-  it("keeps the wireframe turning without assembling any layers while scripts load", () => {
-    expect(startupPrelude(0)).toEqual({ seconds: 0, azimuth: 0 });
-    const first = startupPrelude(0.25);
-    expect(startupProgress(startupFrame(first.seconds), false)).toBeGreaterThan(0);
-    const slow = startupPrelude(8);
-    const later = startupPrelude(60);
-    expect(later.seconds).toBe(slow.seconds);
-    expect(later.azimuth).toBeGreaterThan(slow.azimuth);
-    const frame = startupFrame(later.seconds);
-    expect(assemblyPhase(frame)).toBe("Wireframe");
-    expect(pieceProgress(frame, 0, 0)).toBe(0);
-    expect(startupProgress(frame, false)).toBeLessThan(16);
+  it("assembles the whole model before the session is ready and continues orbiting", () => {
+    expect(assemblyPhase(startupFrame(0))).toBe("Wireframe");
+    const middle = startupFrame(3);
+    expect(assemblyPhase(middle)).toBe("Layer assembly");
+    expect(pieceProgress(middle, 0, 0)).toBe(1);
+    expect(pieceProgress(middle, 2, 0)).toBe(0);
+    expect(startupProgress(middle, false)).toBeGreaterThan(15);
+    expect(assemblyPhase(startupFrame(7))).toBe("Shaded model");
+    expect(startupProgress(startupFrame(7), false)).toBe(90);
+    expect(startupFrame(60)).toBeGreaterThan(startupFrame(7));
   });
 
   it("only advances on presented frames, even if a long task delays a callback", () => {
@@ -41,7 +38,7 @@ describe("session assembly", () => {
     expect(assemblyStep(14000, 14016)).toBeCloseTo(0.016);
     const step = assemblyStep(14016, 30000);
     expect(step).toBeCloseTo(0.04);
-    const elapsed = startupPrelude(9).seconds;
+    const elapsed = 0.8;
     const frame = startupFrame(elapsed + step);
     expect(assemblyPhase(frame)).toBe("Wireframe");
     expect(pieceProgress(frame, 0, 0)).toBe(0);
@@ -50,11 +47,11 @@ describe("session assembly", () => {
   });
 
   it("displays the final tenth progressively once the interface is ready", () => {
-    const values = Array.from({ length: 41 }, (_, n) => completionProgress(n * 0.016));
+    const values = Array.from({ length: 80 }, (_, n) => completionProgress(n * 0.016));
     expect([...new Set(values)]).toEqual([90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]);
     expect(values).toEqual([...values].sort((a, b) => a - b));
-    expect(completionProgress(0.51)).toBeLessThan(100);
-    expect(completionProgress(0.52)).toBe(100);
+    expect(completionProgress(1.09)).toBeLessThan(100);
+    expect(completionProgress(1.1)).toBe(100);
   });
 
   it("builds each sector in sequence and only then finishes the top layer", () => {

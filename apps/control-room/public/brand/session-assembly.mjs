@@ -521,20 +521,11 @@ export function createAssemblyRenderer(ctx) {
 const startupIntro = 1.15;
 const startupEnd = 10;
 
-/** Draw the wireframe immediately, then keep orbiting until the player can
- * present the assembly. Download time must never consume the layer sequence.
- * @param {number} elapsed
- */
-export function startupPrelude(elapsed) {
-  const seconds = Math.min(0.8, Math.max(0, elapsed));
-  return { seconds, azimuth: Math.max(0, elapsed - seconds) * 0.17 };
-}
-
 /** Start on the wireframe and settle into the normal orbit speed after assembly. */
 export function startupFrame(seconds) {
   const end = startupEnd;
   const intro = startupIntro;
-  const speed = 1.85;
+  const speed = 1.45;
   return (
     Math.min(end, intro + Math.max(0, seconds) * speed) + Math.max(0, seconds - (end - intro) / speed)
   );
@@ -564,109 +555,265 @@ export function assemblyStep(previous, now) {
 }
 
 export function completionProgress(seconds) {
-  return Math.floor(90 + 10 * ease(seconds, 0, 0.52));
+  return Math.floor(90 + 10 * ease(seconds, 0, 1.1));
 }
 
-/**
- * The standalone module and the bundled client share the player on the actual
- * canvas. Hydration connects the controls without replacing the renderer,
- * resetting the camera or calculating a new clock from navigation time.
- */
-export function assemblyPlayer(canvas, initialMotion = true) {
-  if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
-  if (typeof ResizeObserver === "undefined" || typeof matchMedia !== "function") return null;
-  const context = canvas.getContext?.("2d");
-  if (!context) return null;
+// The same clock drives both the worker and the main-thread fallback. It starts
+// with the first rendered frame, independently of scripts, session and UI state.
+export function runAssembly(canvas, report) {
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Missing assembly canvas context");
   const draw = createAssemblyRenderer(context);
-  const root = document.documentElement;
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-  const forced = matchMedia("(forced-colors: active)");
-  const startup = canvas.hasAttribute("data-startup-model");
-  const phase = canvas.parentElement.querySelector("[data-assembly-phase]");
-  let progress = null;
-  let interactive = false;
-  let motion = initialMotion;
-  let failed = false;
-  let paused = false;
-  let assembled = false;
-  let onAssemblyChange, onMotionChange;
-  let seconds = 0, azimuth = 0, previous = null, frame = 0;
-  let width = 0, height = 0;
-  let stopped = false;
-  const canAnimate = () => motion && !failed && !reduced.matches && !forced.matches;
-
-  function setAssembled(value) {
-    if (assembled === value || !interactive || !startup) return;
-    assembled = value;
-    onAssemblyChange?.(value);
-  }
+  let state, frame = 0, previous = null, seconds = 0;
+  let lastPhase, lastValue;
 
   function render(now) {
     frame = 0;
-    if (stopped) return;
-    if (!canvas.isConnected) {
-      dispose();
-      return;
-    }
-    if (document.hidden || forced.matches || !width || !height) return;
-    const animated = canAnimate();
-    const moving = animated && !paused;
+    const { width, height, scale, light, startup, motion, paused, azimuth, failed } = state;
+    const moving = motion && !paused;
     if (moving) frame = requestAnimationFrame(render);
-    // Reserve display-rate drawing for the build. A long wait only needs a slow orbit.
-    const orbit = !startup || assembled || (!interactive && seconds >= 0.8);
-    if (moving && orbit && previous !== null && now - previous < 32) return;
-    const dt = moving ? assemblyStep(previous, now) : 0;
+    if (moving && previous !== null && (!startup || startupFrame(seconds) >= startupEnd)
+      && now - previous < 32) return;
+    if (moving) seconds += assemblyStep(previous, now);
     previous = moving ? now : null;
-
-    // Keep an orbiting wireframe while the application downloads. Once the
-    // controls connect, all 60 sectors are still ahead of the visible clock.
-    if (!interactive) {
-      const prelude = startupPrelude(seconds + dt);
-      seconds = prelude.seconds;
-      azimuth += prelude.azimuth;
-    } else {
-      seconds += dt;
-    }
-    const t = failed ? 3.9 : !animated ? 11 : startup ? startupFrame(seconds) : seconds;
-    draw(t, width, height, root.dataset.theme === "light", azimuth + Math.max(0, t - 10) * 0.17, failed);
-    if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
-    const label = failed
-      ? "Paused"
-      : !motion
-        ? "Motion off"
-        : reduced.matches
-          ? "Reduced motion"
-          : assemblyPhase(t);
-    if (phase && phase.dataset.assemblyPhase !== label) phase.dataset.assemblyPhase = label;
-    if (startup && !failed && !assembled) {
-      progress ??= canvas.closest("dialog")?.querySelector("progress");
-      // A static illustration is not evidence that the assembly has played.
-      if (animated) paintStartupProgress(progress, startupProgress(t, false));
-      setAssembled(!animated || t >= startupEnd);
-    }
-  }
-
-  function refresh() {
-    if (frame) cancelAnimationFrame(frame);
-    previous = null;
-    render(performance.now());
-  }
-
-  function updateMotion() {
-    onMotionChange?.(canAnimate());
-    if (!failed && !canAnimate()) setAssembled(true);
-    else if (startupFrame(seconds) < startupEnd) setAssembled(false);
-    refresh();
-  }
-
-  const size = new ResizeObserver(([entry]) => {
-    width = entry.contentRect.width;
-    height = entry.contentRect.height;
-    const scale = Math.min(devicePixelRatio || 1, 2);
+    const t = failed ? 3.9 : !motion ? 11 : startup ? startupFrame(seconds) : seconds;
     const w = Math.round(width * scale);
     const h = Math.round(height * scale);
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
+    draw(t, width, height, light, azimuth + Math.max(0, t - startupEnd) * 0.17, failed);
+    const phase = assemblyPhase(t);
+    const value = startup && motion ? startupProgress(t, false) : 0;
+    if (lastValue !== value || lastPhase !== phase) {
+      lastValue = value;
+      lastPhase = phase;
+      report({ phase, value });
+    }
+  }
+
+  return {
+    update(next) {
+      const wasMoving = state?.motion && !state.paused && !state.hidden;
+      state = next;
+      if (state.hidden || !state.width || !state.height) {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        previous = null;
+        return;
+      }
+      if (!wasMoving || !state.motion || state.paused) previous = null;
+      if (!frame) frame = requestAnimationFrame(render);
+    },
+    dispose() {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+    },
+  };
+}
+
+// The worker must acknowledge support before the canvas is transferred. If
+// loading is blocked (for example by CSP), the same canvas is still usable here.
+function assemblySurface(canvas, report, unavailable) {
+  let worker, local, timer, transferred = false, state, disposed = false;
+
+  function stopWorker() {
+    clearTimeout(timer);
+    worker?.terminate();
+    worker = null;
+  }
+
+  function fallback() {
+    if (disposed || local) return;
+    stopWorker();
+    if (!transferred) {
+      try {
+        local = runAssembly(canvas, report);
+        if (state) local.update(state);
+        return;
+      } catch {
+        // The SVG guide remains available without a drawing context.
+      }
+    }
+    unavailable();
+  }
+
+  if (canvas.hasAttribute("data-startup-model") && canvas.transferControlToOffscreen
+    && typeof Worker !== "undefined" && typeof OffscreenCanvas !== "undefined") {
+    try {
+      worker = new Worker("/brand/session-assembly.worker.mjs?player=3", {
+        type: "module", name: "Fullmag assembly",
+      });
+      worker.onerror = fallback;
+      worker.onmessageerror = fallback;
+      worker.onmessage = ({ data }) => {
+        if (disposed || !worker) return;
+        if (data === "unsupported") return fallback();
+        if (data !== "ready") {
+          report(data);
+          return;
+        }
+        clearTimeout(timer);
+        try {
+          const surface = canvas.transferControlToOffscreen();
+          transferred = true;
+          worker.postMessage({ surface, state }, [surface]);
+        } catch {
+          fallback();
+        }
+      };
+      timer = setTimeout(fallback, 2200);
+    } catch {
+      fallback();
+    }
+  } else {
+    fallback();
+  }
+  return {
+    update(next) {
+      state = next;
+      if (transferred) worker?.postMessage({ state });
+      else local?.update(next);
+    },
+    dispose() {
+      disposed = true;
+      stopWorker();
+      local?.dispose();
+    },
+  };
+}
+
+// Bind once to the server-rendered elements. React must not replay a drag,
+// replace the camera, or install a second set of handlers during hydration.
+function bindAssemblyInput(canvas, rotate, pause, dragging) {
+  const events = new AbortController();
+  const options = { signal: events.signal };
+  let pointer = null, x = 0;
+  canvas.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0 || pointer !== null) return;
+    canvas.setPointerCapture(event.pointerId);
+    pointer = event.pointerId;
+    x = event.clientX;
+    dragging(true);
+  }, options);
+  canvas.addEventListener("pointermove", (event) => {
+    if (event.pointerId !== pointer) return;
+    rotate((event.clientX - x) * 0.012);
+    x = event.clientX;
+  }, options);
+  const release = (event) => {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    dragging(false);
+  };
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(name, release, options);
+  }
+  const controls = canvas.parentElement.querySelector(".fm-assembly__controls");
+  controls?.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    switch (button?.dataset.assemblyAction) {
+      case "left": rotate(-0.33); break;
+      case "right": rotate(0.33); break;
+      case "pause": pause(); break;
+    }
+  }, options);
+  return () => events.abort();
+}
+
+export function assemblyPlayer(canvas, initialMotion = true) {
+  if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
+  if (typeof ResizeObserver === "undefined" || typeof matchMedia !== "function") return null;
+  const root = document.documentElement;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const forced = matchMedia("(forced-colors: active)");
+  const startup = canvas.hasAttribute("data-startup-model");
+  const stage = canvas.parentElement;
+  const phase = stage.querySelector("[data-assembly-phase]");
+  const pauseButton = stage.querySelector('[data-assembly-action="pause"]');
+  const bar = startup ? canvas.closest("dialog")?.querySelector("progress") : null;
+  let motion = initialMotion, failed = false, paused = false, dragging = false;
+  let disposed = false, unavailable = false, connected = false;
+  let azimuth = 0, width = 0, height = 0;
+  let target = 0, displayed = 0, frame = 0;
+  let onAssemblyChange, lastComplete;
+  let label = "Wireframe";
+  const canAnimate = () => motion && !failed && !reduced.matches && !forced.matches && !unavailable;
+
+  function publish() {
+    if (!startup || !connected) return;
+    const complete = !dragging && (!canAnimate() || (!paused && displayed === 90));
+    if (lastComplete === complete) return;
+    lastComplete = complete;
+    onAssemblyChange?.(complete);
+  }
+
+  // A busy main thread can receive multiple worker messages in the same task.
+  // Show the intermediate values instead of snapping to the latest report.
+  function advance() {
+    frame = 0;
+    if (document.hidden || paused || !canAnimate() || disposed) return;
+    displayed = Math.min(target, displayed + 1);
+    paintStartupProgress(bar, displayed);
+    if (displayed < target) frame = requestAnimationFrame(advance);
+    publish();
+  }
+
+  function updateLabel() {
+    if (!phase) return;
+    const value = failed ? "Paused" : !motion ? "Motion off"
+      : reduced.matches ? "Reduced motion" : label;
+    if (phase.dataset.assemblyPhase !== value) phase.dataset.assemblyPhase = value;
+  }
+
+  const surface = assemblySurface(canvas, (message) => {
+    if (disposed || unavailable) return;
+    if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
+    if (label !== message.phase) {
+      label = message.phase;
+      updateLabel();
+    }
+    if (!startup || !canAnimate()) return;
+    target = Math.max(target, message.value);
+    if (target > displayed && !frame) frame = requestAnimationFrame(advance);
+  }, () => {
+    unavailable = true;
+    canvas.removeAttribute("data-drawn");
+    canvas.removeAttribute("data-interactive");
+    publish();
+  });
+
+  function updateScene() {
+    surface.update({
+      startup, width, height, scale: Math.min(devicePixelRatio || 1, 2),
+      light: root.dataset.theme === "light", motion: canAnimate(), failed, paused,
+      azimuth, hidden: document.hidden || forced.matches,
+    });
+  }
+
+  function refresh() {
+    if (disposed) return;
+    if (!canvas.isConnected) return dispose();
+    const animated = canAnimate();
+    if (!animated) paused = false;
+    canvas.toggleAttribute("data-interactive", !unavailable);
+    canvas.toggleAttribute("data-animated", animated);
+    canvas.toggleAttribute("data-paused", paused);
+    pauseButton?.setAttribute("aria-label", paused ? "Play animation" : "Pause animation");
+    updateLabel();
+    updateScene();
+    if (target > displayed && !frame && !paused && animated) frame = requestAnimationFrame(advance);
+    publish();
+  }
+
+  const unbind = bindAssemblyInput(
+    canvas,
+    (delta) => { azimuth += delta; updateScene(); },
+    () => { paused = !paused; refresh(); },
+    (active) => { dragging = active; publish(); },
+  );
+  const size = new ResizeObserver(([entry]) => {
+    width = entry.contentRect.width;
+    height = entry.contentRect.height;
     refresh();
   });
   const theme = new MutationObserver(refresh);
@@ -675,52 +822,53 @@ export function assemblyPlayer(canvas, initialMotion = true) {
   });
 
   function dispose() {
-    stopped = true;
+    if (disposed) return;
+    disposed = true;
     if (frame) cancelAnimationFrame(frame);
+    surface.dispose();
+    unbind();
     size.disconnect();
     theme.disconnect();
     removed.disconnect();
-    reduced.removeEventListener("change", updateMotion);
-    forced.removeEventListener("change", updateMotion);
+    reduced.removeEventListener("change", refresh);
+    forced.removeEventListener("change", refresh);
     document.removeEventListener("visibilitychange", refresh);
     delete canvas.assemblyPlayer;
   }
 
   canvas.assemblyPlayer = {
     connect(options) {
-      interactive = true;
-      // React now owns unmount. No need to observe further shell mutations.
+      connected = true;
       removed.disconnect();
-      canvas.setAttribute("data-interactive", "");
       motion = options.motion;
       failed = options.failed;
       onAssemblyChange = options.onAssemblyChange;
-      onMotionChange = options.onMotionChange;
-      updateMotion();
-    },
-    pause(value) {
-      paused = value;
+      lastComplete = undefined;
       refresh();
+      // React may disconnect and reconnect effects on the same DOM node in
+      // development. A transferred canvas cannot be transferred a second time.
+      return () => {
+        connected = false;
+        onAssemblyChange = undefined;
+        queueMicrotask(() => { if (!connected) dispose(); });
+      };
     },
-    rotate(delta) {
-      azimuth += delta;
-      refresh();
-    },
-    dispose,
   };
   if (startup) removed.observe(document.body, { childList: true, subtree: true });
   size.observe(canvas);
   theme.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-  reduced.addEventListener("change", updateMotion);
-  forced.addEventListener("change", updateMotion);
+  reduced.addEventListener("change", refresh);
+  forced.addEventListener("change", refresh);
   document.addEventListener("visibilitychange", refresh);
+  refresh();
   return canvas.assemblyPlayer;
 }
 
 export function startBeforeHydration(appearanceKey) {
-  const selector = "canvas[data-startup-model]";
+  // Wait for the controls and meter when the HTML arrives in multiple chunks.
+  const selector = "dialog.fm-assembly:has(progress) canvas[data-startup-model]";
   function mount(canvas) {
-    if (canvas.hasAttribute("data-interactive")) return;
+    if (canvas.assemblyPlayer) return;
     let motion = true;
     try {
       motion = JSON.parse(localStorage.getItem(appearanceKey) || "null")?.motion !== false;
@@ -767,7 +915,6 @@ export function presentAssembly(dialog, motion, onPresented) {
     fade?.cancel();
     fade = null;
     dialog.removeAttribute("data-complete");
-    if (bar && bar.value > 90) paintStartupProgress(bar, 90);
   }
 
   function reveal(now) {
@@ -780,7 +927,8 @@ export function presentAssembly(dialog, motion, onPresented) {
     }
     elapsed += assemblyStep(previous, now);
     previous = now;
-    const percent = completionProgress(elapsed);
+    // Resuming after a late drag or pause must never rewind a visible percentage.
+    const percent = Math.max(bar.value, completionProgress(elapsed));
     paintStartupProgress(bar, percent);
     if (percent < 100) {
       frame = requestAnimationFrame(reveal);

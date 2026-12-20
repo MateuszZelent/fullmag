@@ -93,6 +93,8 @@ dialog.fm-assembly::backdrop {
   width: 100%;
   height: 100%;
   touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
   cursor: grab;
 }
 .fm-assembly__guide {
@@ -150,6 +152,11 @@ dialog.fm-assembly::backdrop {
 .fm-assembly__controls button {
   min-width: 34px;
   min-height: 34px;
+}
+.fm-assembly__stage canvas:not([data-animated]) ~ .fm-assembly__controls [data-assembly-action="pause"],
+.fm-assembly__stage canvas:not([data-paused]) ~ .fm-assembly__controls .lucide-play,
+.fm-assembly__stage canvas[data-paused] ~ .fm-assembly__controls .lucide-pause {
+  display: none;
 }
 .fm-assembly__copy {
   display: grid;

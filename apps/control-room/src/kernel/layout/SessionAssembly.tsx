@@ -18,27 +18,14 @@ export function AssemblyModel({
   const startup = !!onAssemblyChange;
   const { motion } = useHomeAppearance();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const controls = useRef<ReturnType<typeof assemblyPlayer>>(null);
-  const [paused, setPaused] = useState(false);
-  const [animated, setAnimated] = useState(false);
-  const drag = useRef<number | null>(null);
-
   useEffect(() => {
-    const player = canvas.current && assemblyPlayer(canvas.current);
-    controls.current = player;
-    return () => {
-      player?.dispose();
-      controls.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    // Missing canvas support must never trap the user behind the overlay.
-    if (!controls.current) {
+    const player = canvas.current && assemblyPlayer(canvas.current, motion);
+    if (!player) {
+      // Missing canvas support must never trap the user behind the overlay.
       onAssemblyChange?.(true);
       return;
     }
-    controls.current.connect({ motion, failed, onAssemblyChange, onMotionChange: setAnimated });
+    return player.connect({ motion, failed, onAssemblyChange });
   }, [failed, motion, onAssemblyChange]);
 
   return (
@@ -48,19 +35,6 @@ export function AssemblyModel({
         ref={canvas}
         data-startup-model={startup ? "" : undefined}
         suppressHydrationWarning
-        onPointerDown={(event) => {
-          if (!event.isPrimary || event.button !== 0) return;
-          event.currentTarget.setPointerCapture(event.pointerId);
-          drag.current = event.clientX;
-        }}
-        onPointerMove={(event) => {
-          if (!event.isPrimary || drag.current === null) return;
-          controls.current?.rotate((event.clientX - drag.current) * 0.012);
-          drag.current = event.clientX;
-        }}
-        onLostPointerCapture={() => {
-          drag.current = null;
-        }}
       />
       <svg
         className="fm-assembly__guide"
@@ -101,30 +75,27 @@ export function AssemblyModel({
           size="sm"
           type="button"
           aria-label="Rotate sample left"
-          onClick={() => controls.current?.rotate(-0.33)}
+          data-assembly-action="left"
         >
           <RotateCcw size={15} />
         </Button>
-        {animated && (
-          <Button
-            variant="ghost"
-            size="sm"
-            type="button"
-            aria-label={paused ? "Play animation" : "Pause animation"}
-            onClick={() => {
-              controls.current?.pause(!paused);
-              setPaused(!paused);
-            }}
-          >
-            {paused ? <Play size={15} /> : <Pause size={15} />}
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          type="button"
+          aria-label="Pause animation"
+          data-assembly-action="pause"
+          suppressHydrationWarning
+        >
+          <Pause size={15} />
+          <Play size={15} />
+        </Button>
         <Button
           variant="ghost"
           size="sm"
           type="button"
           aria-label="Rotate sample right"
-          onClick={() => controls.current?.rotate(0.33)}
+          data-assembly-action="right"
         >
           <RotateCw size={15} />
         </Button>
