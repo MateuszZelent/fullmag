@@ -14,6 +14,17 @@ mod accepted_fem_preparation_supervisor;
 mod accepted_study_supervisor;
 #[doc(hidden)]
 pub use accepted_study_supervisor::released_native_failure_matches_catalog;
+
+/// Public MicroLab pool & Study DAG orchestration API surface (used by integration tests and downstream tooling).
+pub mod microlab {
+    pub use crate::error::{ApiDiagnostic, ApiError};
+    pub use crate::router_v2::handlers::platform::microlab::{
+        pools,
+        queue::{self, Partition},
+        study_dag_orchestrator,
+        BoxFuture,
+    };
+}
 #[path = "accepted_worker_execution_receipt.rs"]
 mod accepted_worker_execution_receipt;
 #[path = "accepted_profile_admission.rs"]

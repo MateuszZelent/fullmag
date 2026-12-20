@@ -6,7 +6,7 @@
 //! storage I/O, transient tunnel recovery, and automatic Slurm worker teardown.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -36,7 +36,7 @@ use crate::{error::ApiError, server_mode::ServerDeploymentMode};
 
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
 const WORKLOAD_ORIGIN: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
-pub(super) const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
+pub const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
 const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
@@ -45,16 +45,16 @@ pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SHARD_ATTEMPTS: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum RequestedDevice {
+pub enum RequestedDevice {
     Auto,
     Gpu,
     Cpu,
 }
 
 impl RequestedDevice {
-    pub(super) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Gpu => "gpu",
@@ -63,17 +63,17 @@ impl RequestedDevice {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum FailurePolicy {
+pub enum FailurePolicy {
     #[default]
     ContinueIndependent,
     StopOnFirstError,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PoolStatus {
+pub enum PoolStatus {
     Provisioning,
     Running,
     Paused,
@@ -83,14 +83,14 @@ pub(super) enum PoolStatus {
 }
 
 impl PoolStatus {
-    fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ShardStatus {
+pub enum ShardStatus {
     Queued,
     Running,
     Completed,
@@ -99,14 +99,14 @@ pub(super) enum ShardStatus {
 }
 
 impl ShardStatus {
-    fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PoolControlAction {
+pub enum PoolControlAction {
     Pause,
     Resume,
     Cancel,
@@ -118,118 +118,132 @@ pub(super) struct PoolControlRequest {
     action: PoolControlAction,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PoolInputFile {
-    pub(super) remote_name: String,
+pub struct PoolInputFile {
+    pub remote_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) local_path: Option<String>,
+    pub local_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) content_utf8: Option<String>,
+    pub content_utf8: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) content_base64: Option<String>,
+    pub content_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) expected_sha256: Option<String>,
+    pub expected_sha256: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PoolTaskSpec {
-    pub(super) shard_id: String,
-    pub(super) label: String,
-    pub(super) script_source: String,
+pub struct ShardArtifactCarrySpec {
+    pub source_shard_id: String,
+    pub source_relative_path: String,
+    pub target_remote_name: String,
     #[serde(default)]
-    pub(super) input_files: Vec<PoolInputFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) parameters: Option<serde_json::Value>,
+    pub required: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CreatePoolRequest {
-    name: String,
-    project_id: u64,
-    partition: Partition,
-    max_workers: usize,
-    num_cpus: u32,
-    memory_gb: u32,
-    time_limit: String,
-    requested_device: RequestedDevice,
+pub struct PoolTaskSpec {
+    pub shard_id: String,
+    pub label: String,
+    pub script_source: String,
     #[serde(default)]
-    failure_policy: FailurePolicy,
-    #[serde(default)]
-    output_directory: Option<String>,
-    #[serde(default)]
-    shared_files: Vec<PoolInputFile>,
-    tasks: Vec<PoolTaskSpec>,
+    pub input_files: Vec<PoolInputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on_shards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carry_artifacts_from: Vec<ShardArtifactCarrySpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct PoolOutputFile {
-    pub(super) path: String,
-    pub(super) size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) sha256: Option<String>,
+#[serde(deny_unknown_fields)]
+pub struct CreatePoolRequest {
+    pub name: String,
+    pub project_id: u64,
+    pub partition: Partition,
+    pub max_workers: usize,
+    pub num_cpus: u32,
+    pub memory_gb: u32,
+    pub time_limit: String,
+    pub requested_device: RequestedDevice,
+    #[serde(default)]
+    pub failure_policy: FailurePolicy,
+    #[serde(default)]
+    pub output_directory: Option<String>,
+    #[serde(default)]
+    pub shared_files: Vec<PoolInputFile>,
+    pub tasks: Vec<PoolTaskSpec>,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct PoolWorkerStatus {
-    pub(super) slot: usize,
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct PoolOutputFile {
+    pub path: String,
+    pub size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) task_id: Option<u64>,
-    pub(super) status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_shard_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) last_error: Option<String>,
+    pub sha256: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct PoolShardStatus {
-    pub(super) shard_id: String,
-    pub(super) label: String,
-    pub(super) status: ShardStatus,
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct PoolWorkerStatus {
+    pub slot: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) worker_task_id: Option<u64>,
-    pub(super) attempts: u32,
+    pub task_id: Option<u64>,
+    pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) started_at_ms: Option<u64>,
+    pub current_shard_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ended_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) elapsed_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) resolved_execution: Option<serde_json::Value>,
-    pub(super) output_files: Vec<PoolOutputFile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) error_summary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) error_details: Option<String>,
+    pub last_error: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct MicroLabPoolSummary {
-    pub(super) pool_id: String,
-    pub(super) name: String,
-    pub(super) status: PoolStatus,
-    pub(super) project_id: u64,
-    pub(super) partition: Partition,
-    pub(super) requested_device: RequestedDevice,
-    pub(super) failure_policy: FailurePolicy,
-    pub(super) max_workers: usize,
-    pub(super) num_cpus: u32,
-    pub(super) memory_gb: u32,
-    pub(super) time_limit: String,
-    pub(super) total_tasks: usize,
-    pub(super) completed_tasks: usize,
-    pub(super) running_tasks: usize,
-    pub(super) failed_tasks: usize,
-    pub(super) queued_tasks: usize,
-    pub(super) output_directory: String,
-    pub(super) created_at_ms: u64,
-    pub(super) updated_at_ms: u64,
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct PoolShardStatus {
+    pub shard_id: String,
+    pub label: String,
+    pub status: ShardStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ended_at_ms: Option<u64>,
+    pub worker_task_id: Option<u64>,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_execution: Option<serde_json::Value>,
+    pub output_files: Vec<PoolOutputFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct MicroLabPoolSummary {
+    pub pool_id: String,
+    pub name: String,
+    pub status: PoolStatus,
+    pub project_id: u64,
+    pub partition: Partition,
+    pub requested_device: RequestedDevice,
+    pub failure_policy: FailurePolicy,
+    pub max_workers: usize,
+    pub num_cpus: u32,
+    pub memory_gb: u32,
+    pub time_limit: String,
+    pub total_tasks: usize,
+    pub completed_tasks: usize,
+    pub running_tasks: usize,
+    pub failed_tasks: usize,
+    pub queued_tasks: usize,
+    pub output_directory: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -237,32 +251,34 @@ pub(super) struct ListPoolsResponse {
     pub(super) pools: Vec<MicroLabPoolSummary>,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct MicroLabPoolDetail {
-    pub(super) pool_id: String,
-    pub(super) name: String,
-    pub(super) status: PoolStatus,
-    pub(super) project_id: u64,
-    pub(super) partition: Partition,
-    pub(super) requested_device: RequestedDevice,
-    pub(super) failure_policy: FailurePolicy,
-    pub(super) max_workers: usize,
-    pub(super) num_cpus: u32,
-    pub(super) memory_gb: u32,
-    pub(super) time_limit: String,
-    pub(super) total_tasks: usize,
-    pub(super) completed_tasks: usize,
-    pub(super) running_tasks: usize,
-    pub(super) failed_tasks: usize,
-    pub(super) queued_tasks: usize,
-    pub(super) output_directory: String,
-    pub(super) workers: Vec<PoolWorkerStatus>,
-    pub(super) shards: Vec<PoolShardStatus>,
-    pub(super) created_at_ms: u64,
-    pub(super) updated_at_ms: u64,
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct MicroLabPoolDetail {
+    pub pool_id: String,
+    pub name: String,
+    pub status: PoolStatus,
+    pub project_id: u64,
+    pub partition: Partition,
+    pub requested_device: RequestedDevice,
+    pub failure_policy: FailurePolicy,
+    pub max_workers: usize,
+    pub num_cpus: u32,
+    pub memory_gb: u32,
+    pub time_limit: String,
+    pub total_tasks: usize,
+    pub completed_tasks: usize,
+    pub running_tasks: usize,
+    pub failed_tasks: usize,
+    pub queued_tasks: usize,
+    pub output_directory: String,
+    pub workers: Vec<PoolWorkerStatus>,
+    pub shards: Vec<PoolShardStatus>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ended_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
 }
+
+pub type ShardCompletionHook = Arc<dyn Fn(&str, &PoolShardStatus) + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub(super) struct ResolvedStagedFile {
@@ -274,6 +290,17 @@ pub(super) struct ResolvedStagedFile {
 }
 
 #[derive(Clone)]
+struct ResolvedCarrySpec {
+    source_shard_idx: usize,
+    source_shard_id: String,
+    source_relative_path: String,
+    target_remote_rel_path: String,
+    target_dir: String,
+    target_file_name: String,
+    required: bool,
+}
+
+#[derive(Clone)]
 struct ResolvedShardSpec {
     shard_id: String,
     label: String,
@@ -281,13 +308,15 @@ struct ResolvedShardSpec {
     script_sha256: String,
     backend_hint: &'static str,
     input_files: Vec<ResolvedStagedFile>,
+    depends_on_indices: Vec<usize>,
+    carry_artifacts_from: Vec<ResolvedCarrySpec>,
 }
 
 #[derive(Clone)]
-pub(super) struct WorkerGrant {
-    pub(super) ready: bool,
-    pub(super) base_url: String,
-    pub(super) token: String,
+pub struct WorkerGrant {
+    pub ready: bool,
+    pub base_url: String,
+    pub token: String,
 }
 
 pub(super) struct ShardExecutionOutcome {
@@ -303,12 +332,12 @@ pub(super) enum ShardExecError {
 }
 
 #[derive(Clone)]
-pub(super) struct PoolTimingConfig {
-    pub(super) connect_poll_interval: Duration,
-    pub(super) max_connect_polls: usize,
-    pub(super) command_initial_poll: Duration,
-    pub(super) command_max_poll: Duration,
-    pub(super) max_command_polls: usize,
+pub struct PoolTimingConfig {
+    pub connect_poll_interval: Duration,
+    pub max_connect_polls: usize,
+    pub command_initial_poll: Duration,
+    pub command_max_poll: Duration,
+    pub max_command_polls: usize,
 }
 
 impl Default for PoolTimingConfig {
@@ -324,13 +353,13 @@ impl Default for PoolTimingConfig {
 }
 
 #[derive(Clone)]
-pub(super) struct PoolFsPolicy {
+pub struct PoolFsPolicy {
     allowed_roots: Vec<PathBuf>,
     default_pool_base: Option<PathBuf>,
 }
 
 impl PoolFsPolicy {
-    pub(super) fn from_env() -> Self {
+    pub fn from_env() -> Self {
         let mut candidates = Vec::new();
         if let Some(script_out) = std::env::var_os("FULLMAG_SCRIPT_OUTPUT_DIRECTORY")
             .filter(|v| !v.is_empty())
@@ -377,8 +406,7 @@ impl PoolFsPolicy {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn for_tests(roots: Vec<PathBuf>) -> Self {
+    pub fn for_roots(roots: Vec<PathBuf>) -> Self {
         let allowed_roots: Vec<PathBuf> = roots
             .into_iter()
             .filter_map(|p| fs::canonicalize(p).ok())
@@ -390,6 +418,11 @@ impl PoolFsPolicy {
             allowed_roots,
             default_pool_base,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests(roots: Vec<PathBuf>) -> Self {
+        Self::for_roots(roots)
     }
 
     fn resolve_confined_read_file(&self, raw_path: &str) -> Result<Vec<u8>, ApiError> {
@@ -492,7 +525,7 @@ impl PoolFsPolicy {
 
 /// Only ambiguous admissions retain their credential-free submission for reconciliation.
 #[derive(Debug)]
-pub(super) struct SubmissionError {
+pub struct SubmissionError {
     pub message: String,
     pub unresolved: Option<serde_json::Value>,
 }
@@ -517,7 +550,7 @@ fn admission_receipt(
     Err("MicroLab did not return a valid single-worker receipt.".to_owned())
 }
 
-pub(super) trait PoolControlDriver: Send + Sync + 'static {
+pub trait PoolControlDriver: Send + Sync + 'static {
     fn resolve_worker<'a>(
         &'a self,
         _access_token: &'a str,
@@ -1074,11 +1107,12 @@ struct PoolEntry {
     inner: Mutex<PoolInner>,
     shared_files: Arc<Vec<ResolvedStagedFile>>,
     shard_specs: Arc<Vec<ResolvedShardSpec>>,
+    on_shard_completed: Option<ShardCompletionHook>,
     notify: Notify,
 }
 
-pub(super) struct PoolManager {
-    sessions: Arc<MicroLabSessions>,
+pub struct PoolManager {
+    sessions: Option<Arc<MicroLabSessions>>,
     driver: Arc<dyn PoolControlDriver>,
     fs_policy: PoolFsPolicy,
     timings: PoolTimingConfig,
@@ -1088,10 +1122,24 @@ pub(super) struct PoolManager {
 impl PoolManager {
     pub(super) fn new(sessions: Arc<MicroLabSessions>) -> Self {
         Self {
-            sessions,
+            sessions: Some(sessions),
             driver: Arc::new(ReqwestPoolControlDriver::new()),
             fs_policy: PoolFsPolicy::from_env(),
             timings: PoolTimingConfig::default(),
+            pools: Mutex::default(),
+        }
+    }
+
+    pub fn with_driver_and_policy(
+        driver: Arc<dyn PoolControlDriver>,
+        fs_policy: PoolFsPolicy,
+        timings: PoolTimingConfig,
+    ) -> Self {
+        Self {
+            sessions: None,
+            driver,
+            fs_policy,
+            timings,
             pools: Mutex::default(),
         }
     }
@@ -1104,7 +1152,7 @@ impl PoolManager {
         timings: PoolTimingConfig,
     ) -> Self {
         Self {
-            sessions,
+            sessions: Some(sessions),
             driver,
             fs_policy,
             timings,
@@ -1112,8 +1160,25 @@ impl PoolManager {
         }
     }
 
+    pub fn fs_policy(&self) -> &PoolFsPolicy {
+        &self.fs_policy
+    }
+
+    fn invalidate_owner_history(&self, owner_id: i64) {
+        if let Some(sessions) = &self.sessions {
+            sessions.invalidate_history_cache(owner_id);
+        }
+    }
+
     fn ensure_local_mode(&self) -> Result<(), ApiError> {
-        if !self.sessions.vault.is_local_mode()
+        let Some(sessions) = &self.sessions else {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "microlab_pool_unavailable",
+                "Autonomous MicroLab pools are available only on local Fullmag deployments.",
+            ));
+        };
+        if !sessions.vault.is_local_mode()
             || ServerDeploymentMode::from_env() != Ok(ServerDeploymentMode::Local)
         {
             return Err(ApiError::with_status_and_code(
@@ -1125,15 +1190,22 @@ impl PoolManager {
         Ok(())
     }
 
+    pub(super) async fn authenticate_request(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(String, i64, String, String), ApiError> {
+        self.authenticate(headers).await
+    }
+
     async fn authenticate(
         &self,
         headers: &HeaderMap,
     ) -> Result<(String, i64, String, String), ApiError> {
         self.ensure_local_mode()?;
+        let sessions = self.sessions.as_ref().ok_or_else(registry_unavailable)?;
         let handle = session_handle(headers)?;
-        let (session, user) = self.sessions.revalidate_session(&handle).await?;
-        let mut registry = self
-            .sessions
+        let (session, user) = sessions.revalidate_session(&handle).await?;
+        let mut registry = sessions
             .registry
             .lock()
             .map_err(|_| registry_unavailable())?;
@@ -1171,15 +1243,23 @@ impl PoolManager {
         Ok(ListPoolsResponse { pools: summaries })
     }
 
+    pub fn get_pool_direct(
+        &self,
+        pool_id: &str,
+        owner_id: i64,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
+        let entry = self.lookup_owned_pool(pool_id, owner_id)?;
+        let guard = entry.inner.lock().map_err(|_| pool_registry_error())?;
+        Ok(guard.detail())
+    }
+
     async fn get_pool(
         &self,
         headers: &HeaderMap,
         pool_id: &str,
     ) -> Result<MicroLabPoolDetail, ApiError> {
         let (_, user_id, _, _) = self.authenticate(headers).await?;
-        let entry = self.lookup_owned_pool(pool_id, user_id)?;
-        let guard = entry.inner.lock().map_err(|_| pool_registry_error())?;
-        Ok(guard.detail())
+        self.get_pool_direct(pool_id, user_id)
     }
 
     async fn control_pool(
@@ -1191,6 +1271,7 @@ impl PoolManager {
         let (_, user_id, _, access_token) = self.authenticate(headers).await?;
         let entry = self.lookup_owned_pool(pool_id, user_id)?;
         let mut tasks_to_cancel = Vec::new();
+        let mut cancelled_shards = Vec::new();
         let detail = {
             let mut guard = entry.inner.lock().map_err(|_| pool_registry_error())?;
             guard.access_token = access_token.clone();
@@ -1222,6 +1303,7 @@ impl PoolManager {
                         for shard in &mut guard.shards {
                             if shard.status == ShardStatus::Queued {
                                 shard.status = ShardStatus::Cancelled;
+                                cancelled_shards.push(shard.clone());
                             }
                         }
                         for worker in &mut guard.workers {
@@ -1238,6 +1320,9 @@ impl PoolManager {
             }
             guard.detail()
         };
+        if !cancelled_shards.is_empty() {
+            notify_shard_hook(&entry, pool_id, &cancelled_shards);
+        }
         entry.notify.notify_waiters();
 
         if !tasks_to_cancel.is_empty() {
@@ -1261,7 +1346,9 @@ impl PoolManager {
                         }
                     }
                 }
-                sessions.invalidate_history_cache(user_id);
+                if let Some(sessions) = sessions {
+                    sessions.invalidate_history_cache(user_id);
+                }
             });
         }
 
@@ -1274,7 +1361,18 @@ impl PoolManager {
         req: CreatePoolRequest,
     ) -> Result<MicroLabPoolDetail, ApiError> {
         let (_, user_id, username, access_token) = self.authenticate(headers).await?;
+        self.create_pool_direct(user_id, username, access_token, req, None)
+            .await
+    }
 
+    pub async fn create_pool_direct(
+        self: &Arc<Self>,
+        user_id: i64,
+        username: String,
+        access_token: String,
+        req: CreatePoolRequest,
+        on_shard_completed: Option<ShardCompletionHook>,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
         // 1. Validate GPU partition rule (never silently fall back to CPU!).
         if req.requested_device == RequestedDevice::Gpu && req.partition != Partition::Proxima {
             return Err(ApiError::with_status_and_code(
@@ -1315,13 +1413,22 @@ impl PoolManager {
         }
 
         let shared_files = resolve_staged_files(&req.shared_files, &self.fs_policy)?;
-        let mut seen_shard_ids = HashSet::with_capacity(req.tasks.len());
+        let shared_rel_paths: HashSet<String> = shared_files
+            .iter()
+            .map(|f| f.remote_rel_path.clone())
+            .collect();
+
+        // Pass 1: validate shard IDs, labels, scripts, and staged files.
+        let mut shard_index_by_id: HashMap<String, usize> =
+            HashMap::with_capacity(req.tasks.len());
+        let mut raw_deps: Vec<(Vec<String>, Vec<ShardArtifactCarrySpec>)> =
+            Vec::with_capacity(req.tasks.len());
         let mut shard_specs = Vec::with_capacity(req.tasks.len());
         let mut initial_shards = Vec::with_capacity(req.tasks.len());
 
-        for task in req.tasks {
+        for (idx, task) in req.tasks.into_iter().enumerate() {
             let shard_id = validate_shard_id(&task.shard_id)?;
-            if !seen_shard_ids.insert(shard_id.clone()) {
+            if shard_index_by_id.insert(shard_id.clone(), idx).is_some() {
                 return Err(invalid_pool_request("Duplicate shard_id in pool tasks."));
             }
             let label = task.label.trim().to_string();
@@ -1365,6 +1472,7 @@ impl PoolManager {
                 error_summary: None,
                 error_details: None,
             });
+            raw_deps.push((task.depends_on_shards, task.carry_artifacts_from));
             shard_specs.push(ResolvedShardSpec {
                 shard_id,
                 label,
@@ -1372,8 +1480,93 @@ impl PoolManager {
                 script_sha256,
                 backend_hint,
                 input_files,
+                depends_on_indices: Vec::new(),
+                carry_artifacts_from: Vec::new(),
             });
         }
+
+        // Pass 2: fail-closed DAG dependency & carry-artifact validation + cycle detection.
+        for (idx, (deps, carries)) in raw_deps.into_iter().enumerate() {
+            let shard_id = shard_specs[idx].shard_id.clone();
+            let mut dep_indices = Vec::new();
+            let mut dep_seen = HashSet::new();
+            for dep_raw in deps {
+                let dep_id = dep_raw.trim();
+                let Some(&dep_idx) = shard_index_by_id.get(dep_id) else {
+                    return Err(pool_dag_invalid(format!(
+                        "Shard '{shard_id}' depends on unknown upstream shard '{dep_id}'."
+                    )));
+                };
+                if dep_idx == idx {
+                    return Err(pool_dag_invalid(format!(
+                        "Shard '{shard_id}' cannot depend on itself."
+                    )));
+                }
+                if dep_seen.insert(dep_idx) {
+                    dep_indices.push(dep_idx);
+                }
+            }
+
+            let mut existing_targets: HashSet<String> = shared_rel_paths.clone();
+            for input in &shard_specs[idx].input_files {
+                existing_targets.insert(input.remote_rel_path.clone());
+            }
+            let mut resolved_carries = Vec::with_capacity(carries.len());
+            for carry in carries {
+                let src_id = carry.source_shard_id.trim();
+                let Some(&src_idx) = shard_index_by_id.get(src_id) else {
+                    return Err(pool_dag_invalid(format!(
+                        "Shard '{shard_id}' carry_artifacts_from references unknown upstream shard '{src_id}'."
+                    )));
+                };
+                if src_idx == idx {
+                    return Err(pool_dag_invalid(format!(
+                        "Shard '{shard_id}' cannot carry artifacts from itself."
+                    )));
+                }
+                let src_rel = carry.source_relative_path.trim();
+                output_path_parts(src_rel).map_err(|_| {
+                    pool_dag_invalid(format!(
+                        "Shard '{shard_id}' carry_artifacts_from has unsafe source_relative_path '{src_rel}'."
+                    ))
+                })?;
+                let (target_dir, target_file_name) =
+                    validate_remote_rel_path(&carry.target_remote_name).map_err(|_| {
+                        pool_dag_invalid(format!(
+                            "Shard '{shard_id}' carry_artifacts_from has unsafe target_remote_name '{}'.",
+                            carry.target_remote_name
+                        ))
+                    })?;
+                let target_remote_rel_path = if target_dir.is_empty() {
+                    target_file_name.clone()
+                } else {
+                    format!("{target_dir}/{target_file_name}")
+                };
+                if target_remote_rel_path == "shard.py"
+                    || !existing_targets.insert(target_remote_rel_path.clone())
+                {
+                    return Err(pool_dag_invalid(format!(
+                        "Shard '{shard_id}' carry_artifacts_from target '{target_remote_rel_path}' collides with an existing input or reserved file."
+                    )));
+                }
+                if dep_seen.insert(src_idx) {
+                    dep_indices.push(src_idx);
+                }
+                resolved_carries.push(ResolvedCarrySpec {
+                    source_shard_idx: src_idx,
+                    source_shard_id: src_id.to_owned(),
+                    source_relative_path: src_rel.to_owned(),
+                    target_remote_rel_path,
+                    target_dir,
+                    target_file_name,
+                    required: carry.required,
+                });
+            }
+
+            shard_specs[idx].depends_on_indices = dep_indices;
+            shard_specs[idx].carry_artifacts_from = resolved_carries;
+        }
+        validate_pool_dag_acyclic(&shard_specs)?;
 
         let pool_id = Uuid::new_v4().to_string();
         let output_directory = self
@@ -1420,6 +1613,7 @@ impl PoolManager {
             }),
             shared_files: Arc::new(shared_files),
             shard_specs: Arc::new(shard_specs),
+            on_shard_completed,
             notify: Notify::new(),
         });
 
@@ -1487,13 +1681,17 @@ impl PoolManager {
 
         // Finalize any remaining queued shards if all worker slots failed to provision.
         let mut owner_to_invalidate = None;
+        let mut pool_id_for_hook = String::new();
+        let mut finalized_shards = Vec::new();
         if let Ok(mut guard) = entry.inner.lock() {
             owner_to_invalidate = Some(guard.owner_id);
+            pool_id_for_hook = guard.pool_id.clone();
             if !guard.status.is_terminal() {
                 if guard.cancel_requested {
                     for shard in &mut guard.shards {
                         if !shard.status.is_terminal() {
                             shard.status = ShardStatus::Cancelled;
+                            finalized_shards.push(shard.clone());
                         }
                     }
                     guard.status = PoolStatus::Cancelled;
@@ -1507,6 +1705,7 @@ impl PoolManager {
                         if shard.status == ShardStatus::Queued {
                             shard.status = ShardStatus::Failed;
                             shard.error_summary = Some(last_worker_err.clone());
+                            finalized_shards.push(shard.clone());
                         }
                     }
                     let any_failed = guard.shards.iter().any(|s| s.status == ShardStatus::Failed);
@@ -1520,8 +1719,11 @@ impl PoolManager {
                 guard.touch();
             }
         }
+        if !finalized_shards.is_empty() {
+            notify_shard_hook(&entry, &pool_id_for_hook, &finalized_shards);
+        }
         if let Some(uid) = owner_to_invalidate {
-            self.sessions.invalidate_history_cache(uid);
+            self.invalidate_owner_history(uid);
         }
     }
 
@@ -1594,7 +1796,7 @@ impl PoolManager {
             }
         };
 
-        self.sessions.invalidate_history_cache(owner_id);
+        self.invalidate_owner_history(owner_id);
         let should_cancel_immediately = {
             let Ok(mut guard) = entry.inner.lock() else {
                 return;
@@ -1663,18 +1865,37 @@ impl PoolManager {
             guard.recompute_status();
         }
 
-        // Dynamic work-stealing loop: immediately claim queued shards even while other slots wait on Slurm!
+        // Per-worker cache of SHA-256 verified shared_files already uploaded to this warm worker.
+        let mut uploaded_shared_files: HashSet<(String, String)> = HashSet::new();
+
+        // Dynamic DAG-aware work-stealing loop: immediately claim ready queued shards even while
+        // other slots wait on Slurm, and wait cleanly when queued shards are blocked on running predecessors.
         loop {
+            let mut cascade_notifications: Vec<PoolShardStatus> = Vec::new();
             let claimed_idx = loop {
                 enum NextAction {
                     Claim(usize),
                     WaitPaused,
+                    WaitBlocked,
                     Exit,
                 }
+                // Register Notify waiter BEFORE locking Mutex so no concurrent notify_waiters() can be missed.
+                let notified = entry.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let next = {
                     let Ok(mut guard) = entry.inner.lock() else {
                         break None;
                     };
+                    cascade_notifications.extend(propagate_blocked_dependencies(
+                        &mut guard,
+                        &entry.shard_specs,
+                    ));
+                    if !cascade_notifications.is_empty() {
+                        guard.recompute_status();
+                    }
+
                     if guard.cancel_requested || guard.stop_claiming {
                         NextAction::Exit
                     } else if guard.pause_requested {
@@ -1684,11 +1905,7 @@ impl PoolManager {
                         }
                         guard.recompute_status();
                         NextAction::WaitPaused
-                    } else if let Some(idx) = guard
-                        .shards
-                        .iter()
-                        .position(|s| s.status == ShardStatus::Queued)
-                    {
+                    } else if let Some(idx) = find_next_ready_shard(&guard, &entry.shard_specs) {
                         let started = unix_time_ms();
                         let shard_id = guard.shards[idx].shard_id.clone();
                         let shard = &mut guard.shards[idx];
@@ -1704,14 +1921,42 @@ impl PoolManager {
                         }
                         guard.recompute_status();
                         NextAction::Claim(idx)
+                    } else if has_queued_shards(&guard) && has_running_shards(&guard) {
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "ready".to_string();
+                            w.current_shard_id = None;
+                        }
+                        guard.recompute_status();
+                        NextAction::WaitBlocked
                     } else {
+                        if has_queued_shards(&guard) {
+                            let now = unix_time_ms();
+                            for shard in &mut guard.shards {
+                                if shard.status == ShardStatus::Queued {
+                                    shard.status = ShardStatus::Failed;
+                                    shard.ended_at_ms = Some(now);
+                                    shard.elapsed_ms = Some(0);
+                                    shard.error_summary = Some(
+                                        "Shard dependencies could not be satisfied (no running upstream shard)."
+                                            .to_string(),
+                                    );
+                                    cascade_notifications.push(shard.clone());
+                                }
+                            }
+                            guard.recompute_status();
+                        }
                         NextAction::Exit
                     }
                 };
+                if !cascade_notifications.is_empty() {
+                    notify_shard_hook(&entry, &pool_id, &cascade_notifications);
+                    cascade_notifications.clear();
+                    entry.notify.notify_waiters();
+                }
                 match next {
                     NextAction::Claim(idx) => break Some(idx),
-                    NextAction::WaitPaused => {
-                        entry.notify.notified().await;
+                    NextAction::WaitPaused | NextAction::WaitBlocked => {
+                        notified.await;
                     }
                     NextAction::Exit => break None,
                 }
@@ -1722,23 +1967,30 @@ impl PoolManager {
             };
 
             let spec = &entry.shard_specs[shard_idx];
-            let shard_out_dir = output_dir.join(&spec.shard_id);
-            let outcome = self
-                .execute_shard_with_worker(
-                    &entry,
-                    &pool_id,
-                    &access_token,
-                    &username,
-                    task_id,
-                    &mut grant,
-                    requested_device,
-                    &entry.shared_files,
-                    spec,
-                    &shard_out_dir,
-                )
-                .await;
+            let shard_out_dir = shard_output_dir(&output_dir, &spec.shard_id);
+            let outcome = match resolve_carried_artifacts(&entry, &output_dir, spec) {
+                Ok(carried_files) => {
+                    self.execute_shard_with_worker(
+                        &entry,
+                        &pool_id,
+                        &access_token,
+                        &username,
+                        task_id,
+                        &mut grant,
+                        requested_device,
+                        &entry.shared_files,
+                        &mut uploaded_shared_files,
+                        &carried_files,
+                        spec,
+                        &shard_out_dir,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
 
             let mut worker_unusable = false;
+            let mut completed_notifications: Vec<PoolShardStatus> = Vec::new();
             {
                 let Ok(mut guard) = entry.inner.lock() else {
                     break;
@@ -1756,6 +2008,7 @@ impl PoolManager {
                         shard.output_files = done.output_files;
                         shard.error_summary = None;
                         shard.error_details = None;
+                        completed_notifications.push(shard.clone());
                         if let Some(w) = guard.workers.get_mut(slot) {
                             w.status = "ready".to_string();
                             w.current_shard_id = None;
@@ -1767,6 +2020,7 @@ impl PoolManager {
                         shard.status = ShardStatus::Cancelled;
                         shard.ended_at_ms = Some(now);
                         shard.elapsed_ms = Some(now.saturating_sub(started));
+                        completed_notifications.push(shard.clone());
                         if let Some(w) = guard.workers.get_mut(slot) {
                             w.current_shard_id = None;
                         }
@@ -1793,11 +2047,13 @@ impl PoolManager {
                             shard.elapsed_ms = Some(now.saturating_sub(started));
                             shard.error_summary = Some(clean_msg.clone());
                             shard.error_details = Some(clean_msg.clone());
+                            completed_notifications.push(shard.clone());
                             if guard.failure_policy == FailurePolicy::StopOnFirstError {
                                 guard.stop_claiming = true;
                                 for other in &mut guard.shards {
                                     if other.status == ShardStatus::Queued {
                                         other.status = ShardStatus::Cancelled;
+                                        completed_notifications.push(other.clone());
                                     }
                                 }
                             }
@@ -1811,6 +2067,7 @@ impl PoolManager {
                         shard.elapsed_ms = Some(now.saturating_sub(started));
                         shard.error_summary = workspace::redact_and_truncate(Some(summary), 512);
                         shard.error_details = workspace::redact_and_truncate(Some(details), 8192);
+                        completed_notifications.push(shard.clone());
                         if let Some(w) = guard.workers.get_mut(slot) {
                             w.status = "ready".to_string();
                             w.current_shard_id = None;
@@ -1820,12 +2077,20 @@ impl PoolManager {
                             for other in &mut guard.shards {
                                 if other.status == ShardStatus::Queued {
                                     other.status = ShardStatus::Cancelled;
+                                    completed_notifications.push(other.clone());
                                 }
                             }
                         }
                     }
                 }
+                completed_notifications.extend(propagate_blocked_dependencies(
+                    &mut guard,
+                    &entry.shard_specs,
+                ));
                 guard.recompute_status();
+            }
+            if !completed_notifications.is_empty() {
+                notify_shard_hook(&entry, &pool_id, &completed_notifications);
             }
             entry.notify.notify_waiters();
 
@@ -1851,7 +2116,7 @@ impl PoolManager {
         &self, entry:&PoolEntry, slot:usize, token:&str, owner:i64, task:u64, status:&str, error:Option<String>,
     ) {
         let released = self.driver.cancel_worker(token,owner,task).await;
-        self.sessions.invalidate_history_cache(owner);
+        self.invalidate_owner_history(owner);
         match released {
             Ok(()) => self.mark_worker_finished(entry,slot,status,error),
             Err(reason) => {
@@ -1901,6 +2166,8 @@ impl PoolManager {
         grant: &mut WorkerGrant,
         requested_device: RequestedDevice,
         shared_files: &[ResolvedStagedFile],
+        uploaded_shared_files: &mut HashSet<(String, String)>,
+        carried_files: &[ResolvedStagedFile],
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
     ) -> Result<ShardExecutionOutcome, ShardExecError> {
@@ -1911,11 +2178,15 @@ impl PoolManager {
                 grant,
                 requested_device,
                 shared_files,
+                uploaded_shared_files,
+                carried_files,
                 spec,
                 shard_out_dir,
             )
             .await;
         if let Err(ShardExecError::Transient(_)) = &res {
+            // Clear per-worker shared_files cache on any transient transport failure or tunnel refresh.
+            uploaded_shared_files.clear();
             // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
             match self
                 .driver
@@ -1941,6 +2212,8 @@ impl PoolManager {
         grant: &WorkerGrant,
         requested_device: RequestedDevice,
         shared_files: &[ResolvedStagedFile],
+        uploaded_shared_files: &mut HashSet<(String, String)>,
+        carried_files: &[ResolvedStagedFile],
         spec: &ResolvedShardSpec,
         shard_out_dir: &Path,
     ) -> Result<ShardExecutionOutcome, ShardExecError> {
@@ -2004,7 +2277,7 @@ impl PoolManager {
             let eff_dev = effective_execution["device"].as_str().unwrap_or("");
             if !eff_dev.eq_ignore_ascii_case("gpu") {
                 return Err(ShardExecError::Deterministic {
-                    summary: "Worker resolved CPU execution when GPU was requested (fail-closed)."
+                    summary: "ExecutionLaneViolation: worker resolved CPU execution when GPU was requested (fail-closed)."
                         .to_string(),
                     details: format!(
                         "requested_device='gpu', worker effective_execution={effective_execution}"
@@ -2013,10 +2286,34 @@ impl PoolManager {
             }
         }
 
-        // 3. Upload shared_files + per-shard input_files + shard.py via `/v2/sessions/current/files/upload`
+        // 3. Upload shared_files (at most once per warm worker) + per-shard input_files +
+        //    carried upstream artifacts + shard.py via `/v2/sessions/current/files/upload`
         //    and verify every SHA-256 digest!
         let mut staged_paths = HashSet::new();
-        for staged in shared_files.iter().chain(spec.input_files.iter()) {
+        for staged in shared_files {
+            // Always register shared_files in staged_paths so collect_worker_outputs never downloads them back.
+            staged_paths.insert(staged.remote_rel_path.clone());
+            let cache_key = (staged.remote_rel_path.clone(), staged.sha256.clone());
+            if uploaded_shared_files.contains(&cache_key) {
+                continue;
+            }
+            if self.is_cancelled(entry) {
+                return Err(ShardExecError::Cancelled);
+            }
+            upload_verified_file(
+                client,
+                base_url,
+                token,
+                &mut session_scope,
+                &staged.target_dir,
+                &staged.file_name,
+                staged.bytes.as_slice(),
+                &staged.sha256,
+            )
+            .await?;
+            uploaded_shared_files.insert(cache_key);
+        }
+        for staged in spec.input_files.iter().chain(carried_files.iter()) {
             if self.is_cancelled(entry) {
                 return Err(ShardExecError::Cancelled);
             }
@@ -2153,10 +2450,10 @@ impl PoolManager {
                                     .or_else(|| {
                                         detail["resolved_execution"]["effective_device"].as_str()
                                     })
-                                    .unwrap_or("gpu");
-                                if dev.eq_ignore_ascii_case("cpu") {
+                                    .unwrap_or("");
+                                if !dev.eq_ignore_ascii_case("gpu") {
                                     return Err(ShardExecError::Deterministic {
-                                        summary: "Worker command resolved CPU when GPU was requested (fail-closed).".to_string(),
+                                        summary: "ExecutionLaneViolation: worker command resolved non-GPU execution when GPU was requested (fail-closed).".to_string(),
                                         details: detail["resolved_execution"].to_string(),
                                     });
                                 }
@@ -2709,21 +3006,257 @@ fn validate_remote_rel_path(raw: &str) -> Result<(String, String), ApiError> {
 fn validate_shard_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.len() > 96
+        || trimmed.len() > 128
         || trimmed == "."
-        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.starts_with(':')
+        || trimmed.ends_with(':')
         || !trimmed
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
         return Err(invalid_pool_request(
-            "shard_id must contain 1 to 96 ASCII alphanumeric, '.', '_', or '-' characters.",
+            "shard_id must contain 1 to 128 ASCII alphanumeric, '.', '_', '-', or internal ':' characters.",
         ));
     }
     Ok(trimmed.to_owned())
 }
 
-pub(super) fn is_valid_slurm_time_limit(raw: &str) -> bool {
+pub(super) fn shard_output_dir(output_dir: &Path, shard_id: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        output_dir.join(shard_id.replace(':', "__"))
+    }
+    #[cfg(not(windows))]
+    {
+        output_dir.join(shard_id)
+    }
+}
+
+pub(super) fn find_carried_output_file<'a>(
+    outputs: &'a [PoolOutputFile],
+    source_relative_path: &str,
+) -> Option<&'a PoolOutputFile> {
+    if let Some(exact) = outputs.iter().find(|f| f.path == source_relative_path) {
+        return Some(exact);
+    }
+    if !source_relative_path.contains('/') {
+        let artifacts_candidate = format!("results.zarr/artifacts/{source_relative_path}");
+        if let Some(found) = outputs.iter().find(|f| f.path == artifacts_candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn validate_pool_dag_acyclic(shard_specs: &[ResolvedShardSpec]) -> Result<(), ApiError> {
+    let n = shard_specs.len();
+    let mut in_degree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, spec) in shard_specs.iter().enumerate() {
+        in_degree[idx] = spec.depends_on_indices.len();
+        for &dep_idx in &spec.depends_on_indices {
+            dependents[dep_idx].push(idx);
+        }
+    }
+    let mut ready: VecDeque<usize> = in_degree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(node) = ready.pop_front() {
+        visited += 1;
+        for &dependent in &dependents[node] {
+            in_degree[dependent] -= 1;
+            if in_degree[dependent] == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+    if visited != n {
+        return Err(pool_dag_invalid(
+            "Pool shard dependency graph contains a cycle.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_next_ready_shard(guard: &PoolInner, shard_specs: &[ResolvedShardSpec]) -> Option<usize> {
+    guard.shards.iter().enumerate().find_map(|(idx, shard)| {
+        if shard.status != ShardStatus::Queued {
+            return None;
+        }
+        let all_deps_completed = shard_specs[idx]
+            .depends_on_indices
+            .iter()
+            .all(|&dep| guard.shards[dep].status == ShardStatus::Completed);
+        all_deps_completed.then_some(idx)
+    })
+}
+
+fn propagate_blocked_dependencies(
+    guard: &mut PoolInner,
+    shard_specs: &[ResolvedShardSpec],
+) -> Vec<PoolShardStatus> {
+    let mut transitioned = Vec::new();
+    loop {
+        let mut round_changed = false;
+        let now = unix_time_ms();
+        for idx in 0..guard.shards.len() {
+            if guard.shards[idx].status != ShardStatus::Queued {
+                continue;
+            }
+            if let Some(&failed_dep) = shard_specs[idx]
+                .depends_on_indices
+                .iter()
+                .find(|&&dep| guard.shards[dep].status == ShardStatus::Failed)
+            {
+                let dep_id = guard.shards[failed_dep].shard_id.clone();
+                let shard = &mut guard.shards[idx];
+                shard.status = ShardStatus::Failed;
+                shard.ended_at_ms = Some(now);
+                shard.elapsed_ms = Some(0);
+                shard.error_summary = Some(format!("Upstream dependency shard '{dep_id}' failed."));
+                shard.error_details = Some(format!(
+                    "Blocked deterministically because upstream dependency shard '{dep_id}' failed."
+                ));
+                transitioned.push(shard.clone());
+                round_changed = true;
+                continue;
+            }
+            if let Some(&cancelled_dep) = shard_specs[idx]
+                .depends_on_indices
+                .iter()
+                .find(|&&dep| guard.shards[dep].status == ShardStatus::Cancelled)
+            {
+                let dep_id = guard.shards[cancelled_dep].shard_id.clone();
+                let shard = &mut guard.shards[idx];
+                shard.status = ShardStatus::Cancelled;
+                shard.ended_at_ms = Some(now);
+                shard.elapsed_ms = Some(0);
+                shard.error_summary =
+                    Some(format!("Upstream dependency shard '{dep_id}' was cancelled."));
+                transitioned.push(shard.clone());
+                round_changed = true;
+            }
+        }
+        if !round_changed {
+            break;
+        }
+    }
+    transitioned
+}
+
+fn notify_shard_hook(entry: &PoolEntry, pool_id: &str, completed: &[PoolShardStatus]) {
+    if let Some(hook) = &entry.on_shard_completed {
+        for shard in completed {
+            hook(pool_id, shard);
+        }
+    }
+}
+
+fn resolve_carried_artifacts(
+    entry: &PoolEntry,
+    output_dir: &Path,
+    spec: &ResolvedShardSpec,
+) -> Result<Vec<ResolvedStagedFile>, ShardExecError> {
+    if spec.carry_artifacts_from.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source_metadata: Vec<(ResolvedCarrySpec, Option<PoolOutputFile>)> = {
+        let guard = entry
+            .inner
+            .lock()
+            .map_err(|_| ShardExecError::Transient("Pool registry mutex poisoned.".to_string()))?;
+        let mut out = Vec::with_capacity(spec.carry_artifacts_from.len());
+        for carry in &spec.carry_artifacts_from {
+            let src_shard = guard.shards.get(carry.source_shard_idx).ok_or_else(|| {
+                ShardExecError::Deterministic {
+                    summary: format!(
+                        "Carried artifact source shard '{}' does not exist.",
+                        carry.source_shard_id
+                    ),
+                    details: format!(
+                        "target_remote_name='{}', source_relative_path='{}'",
+                        carry.target_remote_rel_path, carry.source_relative_path
+                    ),
+                }
+            })?;
+            if src_shard.status != ShardStatus::Completed {
+                return Err(ShardExecError::Deterministic {
+                    summary: format!(
+                        "Upstream dependency shard '{}' is not completed.",
+                        carry.source_shard_id
+                    ),
+                    details: format!("status={:?}", src_shard.status),
+                });
+            }
+            let matched =
+                find_carried_output_file(&src_shard.output_files, &carry.source_relative_path);
+            out.push((carry.clone(), matched.cloned()));
+        }
+        out
+    };
+
+    let mut carried = Vec::with_capacity(source_metadata.len());
+    for (carry, matched_opt) in source_metadata {
+        let Some(matched) = matched_opt else {
+            if carry.required {
+                return Err(ShardExecError::Deterministic {
+                    summary: format!(
+                        "Required carried artifact '{}' from shard '{}' was not produced.",
+                        carry.source_relative_path, carry.source_shard_id
+                    ),
+                    details: format!(
+                        "Expected '{}' in completed outputs of '{}'.",
+                        carry.source_relative_path, carry.source_shard_id
+                    ),
+                });
+            }
+            continue;
+        };
+        let expected_sha = matched.sha256.as_deref().ok_or_else(|| {
+            ShardExecError::Deterministic {
+                summary: format!(
+                    "Carried artifact '{}' from shard '{}' lacks verified SHA-256 digest.",
+                    matched.path, carry.source_shard_id
+                ),
+                details: "Refusing to transfer unverified inter-shard artifact.".to_string(),
+            }
+        })?;
+        let disk_path = shard_output_dir(output_dir, &carry.source_shard_id).join(&matched.path);
+        let bytes = read_nofollow_bounded(&disk_path, MAX_INPUT_FILE_BYTES).map_err(|err| {
+            ShardExecError::Deterministic {
+                summary: format!(
+                    "Could not read carried artifact '{}' from shard '{}'.",
+                    matched.path, carry.source_shard_id
+                ),
+                details: err.message,
+            }
+        })?;
+        let actual_sha = sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(ShardExecError::Deterministic {
+                summary: format!(
+                    "SHA-256 verification failed for carried artifact '{}' from shard '{}'.",
+                    matched.path, carry.source_shard_id
+                ),
+                details: format!("expected {expected_sha}, computed {actual_sha}"),
+            });
+        }
+        carried.push(ResolvedStagedFile {
+            remote_rel_path: carry.target_remote_rel_path,
+            target_dir: carry.target_dir,
+            file_name: carry.target_file_name,
+            bytes: Arc::new(bytes),
+            sha256: actual_sha,
+        });
+    }
+    Ok(carried)
+}
+
+pub fn is_valid_slurm_time_limit(raw: &str) -> bool {
     let trimmed = raw.trim();
     let hms_part = match trimmed.split_once('-') {
         Some((days, rest)) => {
@@ -2771,12 +3304,16 @@ pub(super) fn sanitize_worker_label(name: &str) -> String {
     out
 }
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 fn has_queued_shards(inner: &PoolInner) -> bool {
     inner.shards.iter().any(|s| s.status == ShardStatus::Queued)
+}
+
+fn has_running_shards(inner: &PoolInner) -> bool {
+    inner.shards.iter().any(|s| s.status == ShardStatus::Running)
 }
 
 fn prune_finished_pools(map: &mut HashMap<String, Arc<PoolEntry>>) {
@@ -2899,6 +3436,10 @@ fn invalid_pool_request(message: &'static str) -> ApiError {
         "microlab_pool_request_invalid",
         message,
     )
+}
+
+fn pool_dag_invalid(message: String) -> ApiError {
+    ApiError::with_status_and_code(StatusCode::BAD_REQUEST, "microlab_pool_dag_invalid", message)
 }
 
 fn pool_not_found_error() -> ApiError {
