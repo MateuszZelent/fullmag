@@ -1572,6 +1572,22 @@ fn patch_frequency_response_manifest_equilibrium_provenance(
     )
 }
 
+// The preflight budget accounts for compact native point and sweep arrays.
+// Patching metadata must not expand them by indenting each scalar.
+#[cfg(any(feature = "fem-gpu", test))]
+fn write_patched_frequency_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let dense = path.parent().is_some_and(|parent| parent.ends_with("response/frequency_points"))
+        || path.ends_with("response/magnetic_response_sweep.v1.json")
+        || path.ends_with("response/magnetic_response_sweep.v2.json");
+    let bytes = if dense {
+        serde_json::to_vec(value)
+    } else {
+        serde_json::to_vec_pretty(value)
+    }
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    std::fs::write(path, bytes)
+}
+
 #[cfg(any(feature = "fem-gpu", test))]
 fn patch_frequency_response_periodic_airbox_flux_diagnostics(
     output_dir: &Path,
@@ -1607,11 +1623,7 @@ fn patch_frequency_response_periodic_airbox_flux_diagnostics(
         let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         if patch_delta_phi_flux_fields(&mut value, diagnostics) {
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(&value)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-            )?;
+            write_patched_frequency_json(&path, &value)?;
         }
     }
     Ok(())
@@ -1828,11 +1840,7 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
             changed |= patch_demag_solver_policy_fields(&mut value, policy);
         }
         if changed {
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(&value)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-            )?;
+            write_patched_frequency_json(&path, &value)?;
         }
     }
     patch_frequency_response_sweep_point_consistency(output_dir)?;
@@ -1892,7 +1900,6 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
             let Some(point_artifact) = point_artifact.as_object() else {
                 continue;
             };
-            let mut copied_from_point_artifact = false;
             for key in [
                 "angular_frequency_rad_per_s",
                 "absorbed_power_density",
@@ -1916,24 +1923,11 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
                 if point_object.get(key) != Some(point_value) {
                     point_object.insert(key.to_string(), point_value.clone());
                     changed = true;
-                    copied_from_point_artifact = true;
                 }
-            }
-            if copied_from_point_artifact {
-                std::fs::write(
-                    point_path,
-                    serde_json::to_vec_pretty(&point_artifact).map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                    })?,
-                )?;
             }
         }
         if changed {
-            std::fs::write(
-                sweep_path,
-                serde_json::to_vec_pretty(&sweep)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-            )?;
+            write_patched_frequency_json(&sweep_path, &sweep)?;
         }
     }
     Ok(())

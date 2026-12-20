@@ -2593,6 +2593,77 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound() {
+        // Two complex tangent components per magnetic node, plus amplitude and phase.
+        // Pretty-printing these arrays exhausted the Ni-28 budget after a successful solve.
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().canonicalize().unwrap();
+        let nodes = 2048_usize;
+        let point = json!({
+            "frequency_point_artifact_path": POINT_PATHS[0],
+            "m_complex": vec![[2.8922903647093807e-5, -0.0006204737962794289]; 2 * nodes],
+            "component_response_amplitude": vec![0.0006211475398202791; 2 * nodes],
+            "component_response_phase": vec![-1.5242158227222187; 2 * nodes],
+            "demag_contribution": {"delta_phi_flux_validation_status": "pending"},
+        });
+        let bound = native_dense_point_json_upper_bound(nodes as u64).unwrap();
+        assert!(serde_json::to_vec_pretty(&point).unwrap().len() as u64 > bound);
+        write_json(&native, POINT_PATHS[0], &point);
+        let sweeps = ["response/magnetic_response_sweep.v1.json", "response/magnetic_response_sweep.v2.json"];
+        for path in sweeps {
+            write_json(&native, path, &json!({"points": [{"frequency_point_artifact_path": POINT_PATHS[0]}]}));
+        }
+        let verify = || {
+            let paths = vec![POINT_PATHS[0].to_owned()];
+            let mut budget = SourceBudget::new(default_limits());
+            for path in [POINT_PATHS[0], sweeps[0], sweeps[1]] {
+                let bytes = fs::read(native.join(path)).unwrap();
+                budget.register(path, bytes.len() as u64, true).unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                let updated = if path == POINT_PATHS[0] { &doc } else { &doc["points"][0] };
+                for key in ["m_complex", "component_response_amplitude", "component_response_phase"] {
+                    assert_eq!(updated[key], point[key]);
+                }
+            }
+            validate_native_dense_source_bounds(
+                &budget, &paths, sweeps[0], sweeps[1], nodes as u64, 1,
+            ).unwrap();
+        };
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        verify();
+        super::super::patch_frequency_response_periodic_airbox_flux_diagnostics(
+            &native, super::super::PeriodicAirboxDynamicFluxDiagnostics { max_residual_t: 1.0e-12 },
+        ).unwrap();
+        verify();
+        let updated: Value = serde_json::from_slice(&fs::read(native.join(POINT_PATHS[0])).unwrap()).unwrap();
+        assert_eq!(updated["demag_contribution"]["input_preflight"]["status"], "ok");
+        assert_eq!(updated["demag_contribution"]["delta_phi_flux_validation_status"], "ok");
+
+        // A genuine overrun must still fail before parsing or publishing.
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| {
+            point["unexpected"] = json!("x".repeat(JSON_OBJECT_SLOP_BYTES as usize + 2048));
+        });
+        expect_error_contains(&native, &published, "exceeds its estimated dense JSON bound", default_limits());
+
+        // Patching a complete writer fixture must preserve the compact accepted index.
+        let (_temp, native, published) = temp_roots();
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &fixture_plan(), &fixture_identity(), &native, &published, default_limits(),
+        ).unwrap();
+        let index = artifacts.global_files.iter()
+            .find(|file| file.relative_path.ends_with("magnetic_response_sweep.v3.json")).unwrap();
+        let v3: Value = serde_json::from_slice(&index.bytes).unwrap();
+        assert_eq!(v3["points"].as_array().unwrap().len(), 2);
+        assert!(v3["points"][0].get("m_complex").is_none());
+    }
+
+    #[test]
     fn collects_and_publishes_valid_two_frequency_native_fixture() {
         let (_temp, native, published) = temp_roots();
         write_bytes(&native, "response/field_payloads/frequency_9876/unreferenced.bin", b"ignore me");

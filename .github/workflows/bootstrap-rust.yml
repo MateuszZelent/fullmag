@@ -297,6 +297,9 @@ jobs:
       - name: Verify macrospin susceptibility from the production RF payload
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_payload_matches_macrospin_gyromagnetic_susceptibility -- --exact
 
+      - name: Verify dense FEM response metadata against its preflight budget
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::accepted_artifacts::output_publication_tests::patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound -- --exact
+
       - name: Check FDM CUDA runner contracts
         # cargo check type-checks the CUDA Rust path without linking a native
         # library. The actual cuFFT operator is qualified on the managed GPU.

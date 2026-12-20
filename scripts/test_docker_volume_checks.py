@@ -765,6 +765,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertIn("cad_entities", api)
         self.assertIn("accepted_worker_claim_retry_tests", api)
         self.assertIn("bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint", api)
+        self.assertTrue(any("fullmag-runner" in cmd and "patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound" in cmd for cmd in rust))
         self.assertIn("src/modules/viewport-3d/layers/Viewport3DScene.tsx", doctor)
         for package, test in (("fullmag-session", "cancelled_preparation"),
                               ("fullmag-session", "consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers"),

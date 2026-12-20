@@ -218,6 +218,8 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparation-scheduler', '--',
              '--test-threads=1', 'preparation_prelaunch', 'only_a_matching_expired_sample'),
             (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', 'cad_entities'),
+            (*cargo, 'fullmag-runner', '--lib', '--', '--test-threads=1',
+             'patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound'),
             (*cargo, 'fullmag-ir', '--test', 'woodpile_geometry', '--', '--test-threads=1', 'woodpile'),
             (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
             (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
