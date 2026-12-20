@@ -337,6 +337,9 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/modules/footer/runProgressModel.test.ts',
+    'src/kernel/layout/stageRecoveryPresentation.test.ts',
+    'src/kernel/layout/StageRecoveryDialog.test.tsx',
     'src/kernel/api/codecs/cadEntitiesCodec.test.ts',
     'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
     'src/shared/domain/mesh/cadSelection.test.ts',
@@ -369,6 +372,8 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/modules/footer/runProgressModel.ts',
+    'src/kernel/layout/stageRecoveryPresentation.ts',
     'src/kernel/api/apiPaths.ts',
     'src/kernel/api/binaryDecodePayload.ts',
     'src/kernel/api/codecs/cadEntitiesCodec.ts',

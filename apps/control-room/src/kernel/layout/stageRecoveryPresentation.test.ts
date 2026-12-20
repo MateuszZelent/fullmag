@@ -3,6 +3,57 @@ import { describe, expect, it } from "vitest";
 import { stageDescription, stageRecoveryMessage } from "./stageRecoveryPresentation";
 
 describe("stage recovery presentation", () => {
+  it("explains Armijo failures without asserting mesh defects or convergence", () => {
+    const message = stageRecoveryMessage(
+      "RunError: projected-gradient BB relaxation failed Armijo line search after 20 backtracks; previous state restored; " +
+      "armijo_device=cpu accepted_step=22 armijo_reason=non_descent renormalized_nodes=13454 current_torque_apm=2.771026e-2 torque_tolerance_apm=3.0e-3",
+    );
+    expect(message).toContain("PG-BB (CPU)");
+    expect(message).toContain("after 20 reductions");
+    expect(message).toContain("after normalization");
+    expect(message).toContain("Rounding may");
+    expect(message).toContain("step was 22");
+    expect(message).toContain("0.02771 A/m");
+    expect(message).toContain("0.003 A/m");
+    expect(message).toContain("Equilibrium is unconfirmed");
+    expect(message).not.toContain("mesh");
+  });
+
+  it("distinguishes unchanged trials, energy bounds and unsuccessful rollback", () => {
+    const gpu = "GPU nonlinear-CG failed Armijo line search after 90 backtracks; ";
+    expect(stageRecoveryMessage(gpu + "armijo_reason=uncertain")).toContain("overlaps");
+    expect(stageRecoveryMessage(gpu + "armijo_reason=insufficient")).toContain("missed");
+    expect(stageRecoveryMessage(gpu + "armijo_reason=nonfinite")).toContain("invalid numerical");
+    const skipped = stageRecoveryMessage(gpu + "armijo_reason=unchanged armijo_increment_rhs_j=1e-32");
+    expect(skipped).toContain("NCG (GPU)");
+    expect(skipped).toContain("unchanged");
+    expect(stageRecoveryMessage(gpu + "accepted_step=0")).toContain("No step was accepted");
+    expect(stageRecoveryMessage(gpu + "armijo_reason=zero_threshold")).toContain("rounded to zero");
+    expect(skipped).not.toContain("after normalization");
+    const failed = stageRecoveryMessage("GPU nonlinear-CG failed to restore previous device state after exhausted Armijo line search; original error: " + gpu);
+    expect(failed).toContain("could not restore");
+    expect(failed).not.toContain("restored the previous state");
+    expect(stageRecoveryMessage("nonlinear-CG relaxation failed to restore state after exhausted Armijo line search: bad state")).toContain("could not restore");
+    const other = "accepted Armijo proof is invalid";
+    expect(stageRecoveryMessage(other)).toBe(other);
+  });
+
+  it("handles old records without guessing the accepted step or blaming normalization", () => {
+    const legacy = stageRecoveryMessage(
+      "nonlinear-CG relaxation failed Armijo line search after 90 backtracks; previous state restored; " +
+      "armijo_increment_rhs_j=5.48388005146785543e-35 current_torque_apm=nan torque_tolerance_apm=3e-3",
+    );
+    expect(legacy).toContain("after normalization");
+    expect(legacy).toContain("restored the previous state");
+    expect(legacy).not.toMatch(/Rounding may|step was|NaN|A\/m|CPU|GPU/);
+  });
+
+  it("distinguishes session contention at launch from a failed numerical step", () => {
+    const failure = "timed out waiting for current inventory during accepted worker launch (store_writer_busy_observations=3579): session store writer is busy";
+    expect(stageRecoveryMessage(failure)).toContain("session store stayed busy");
+    expect(stageRecoveryMessage(failure.replace("3579", "0"))).toContain("timed out");
+  });
+
   it("distinguishes a missing GPU identity from a memory budget failure", () => {
     const message = stageRecoveryMessage(
       "k0_poisson_airbox_gpu_attestation_unavailable; native solve error: session_scoped_gpu_context_identity_unavailable",
