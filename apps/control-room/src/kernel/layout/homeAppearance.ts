@@ -9,15 +9,18 @@ export interface HomeAuthor {
   readonly orcid: string;
 }
 
+export type MotionPreference = "system" | "always" | "off";
+
 export function sameHomeAuthor(a: HomeAuthor, b: HomeAuthor): boolean {
   return a.name === b.name && a.email === b.email && a.affiliation === b.affiliation && a.orcid === b.orcid;
 }
 
-interface HomeAppearance {
+export interface HomeAppearance {
   readonly author: HomeAuthor;
   readonly density: "compact" | "comfortable";
   readonly glass: boolean;
   readonly motion: boolean;
+  readonly motionMode: MotionPreference;
   readonly homeLayout: "studio" | "focus" | "gallery";
 }
 
@@ -26,19 +29,36 @@ const AUTHOR_KEY = "fullmag.home.author.v1";
 type DisplaySettings = Omit<HomeAppearance, "author">;
 const DEFAULTS: HomeAppearance = {
   author: { name: "", affiliation: "", email: "", orcid: "" },
-  density: "comfortable", glass: true, motion: true, homeLayout: "studio",
+  density: "comfortable",
+  glass: true,
+  motion: true,
+  motionMode: "system",
+  homeLayout: "studio",
 };
 
 function text(value: unknown, limit: number): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
 }
 
+function normalizeMotion(
+  rawMode: unknown,
+  rawMotion: unknown,
+): { motion: boolean; motionMode: MotionPreference } {
+  if (rawMode === "system" || rawMode === "always" || rawMode === "off") {
+    return { motion: rawMode !== "off", motionMode: rawMode };
+  }
+  const motion = rawMotion !== false;
+  return { motion, motionMode: motion ? "system" : "off" };
+}
+
 export function parseHomeAppearance(raw: unknown): HomeAppearance {
   if (!raw || typeof raw !== "object") return DEFAULTS;
   const data = raw as Partial<HomeAppearance>;
+  const { motion, motionMode } = normalizeMotion(data.motionMode, data.motion);
   return {
     density: data.density === "compact" ? "compact" : "comfortable",
-    motion: data.motion !== false,
+    motion,
+    motionMode,
     glass: data.glass !== false,
     homeLayout: data.homeLayout === "focus" || data.homeLayout === "gallery" ? data.homeLayout : "studio",
     author: {
@@ -134,7 +154,21 @@ class HomeAppearanceStore {
   }
 
   update(patch: Partial<HomeAppearance>): boolean {
-    return this.commit(this.readLatest(), patch);
+    const current = this.readLatest();
+    const resolvedPatch: Partial<HomeAppearance> =
+      patch.motionMode !== undefined && patch.motion === undefined
+        ? { ...patch, motion: patch.motionMode !== "off" }
+        : patch.motion !== undefined && patch.motionMode === undefined
+          ? {
+              ...patch,
+              motionMode: patch.motion
+                ? current.motionMode === "always"
+                  ? "always"
+                  : "system"
+                : "off",
+            }
+          : patch;
+    return this.commit(current, resolvedPatch);
   }
 
   private commit(current: HomeAppearance, patch: Partial<HomeAppearance>): boolean {

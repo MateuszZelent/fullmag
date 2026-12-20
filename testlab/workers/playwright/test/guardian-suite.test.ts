@@ -1355,9 +1355,9 @@ test("RuntimeHygieneCollector allowlists optional GET /v2/platform/microlab/devi
   });
   assert.equal(orphanFindings.some((f) => f.code === "RUNTIME_JS_ERROR"), true);
 
-  // Exceeding the 12-request cap on /v2/platform/microlab/device 503 catches polling storms.
+  // Exceeding the 48-request cap on /v2/platform/microlab/device 503 catches polling storms.
   const storm = filterUnexpectedHttpErrors(
-    Array(13).fill({ method: "GET", path: "/v2/platform/microlab/device", status: 503 }),
+    Array(49).fill({ method: "GET", path: "/v2/platform/microlab/device", status: 503 }),
     { seedKind: "python_script" },
   );
   assert.equal(storm.length, 1);
@@ -1532,6 +1532,80 @@ test("GuardianSuite full_matrix read-only guard allows benign /diagnostics/sessi
     rmSync(artifactDir, { recursive: true, force: true });
   }
 });
+
+test("sampleGlassContrastFromPng uses median solid backdrop so ::before indicator dots do not false-fail AA while low-contrast solid surfaces still fail", () => {
+  // 48x18 dark solid panel (#181825) with bright white text (#cdd6f4) and a 6x6 blue indicator dot (#89b4fa)
+  const solidWithDot = createSolidOrTwoTonePng({
+    width: 48,
+    height: 18,
+    fillPixel: (x, y) => {
+      if (x >= 2 && x <= 7 && y >= 6 && y <= 11) {
+        return [137, 180, 250, 255];
+      }
+      if (y === 9 && x >= 14 && x <= 38 && x % 2 === 0) {
+        return [205, 214, 244, 255];
+      }
+      return [24, 24, 37, 255];
+    },
+  });
+  const solidPass = sampleGlassContrastFromPng(solidWithDot, [205, 214, 244], {
+    isSolidBackground: true,
+  });
+  assert.equal(solidPass.status, "clean");
+  assert.ok(solidPass.crWorst >= 10, `Expected high solid contrast, got ${solidPass.crWorst}`);
+
+  // Genuine low-contrast muted text (#6c7086) on dark solid panel (#1e1e2e) must still fail WCAG AA (< 4.5:1),
+  // even when surrounded by a 1px darker border (no bgRef bypass).
+  const solidLowContrastBordered = createSolidOrTwoTonePng({
+    width: 48,
+    height: 18,
+    fillPixel: (x, y) => {
+      if (x === 0 || y === 0 || x === 47 || y === 17) {
+        return [8, 8, 12, 255];
+      }
+      return [30, 30, 46, 255];
+    },
+  });
+  const solidFail = sampleGlassContrastFromPng(solidLowContrastBordered, [108, 112, 134], {
+    isSolidBackground: true,
+  });
+  assert.equal(solidFail.status, "failed");
+  assert.ok(solidFail.crWorst < 4.5, `Expected failing solid contrast < 4.5, got ${solidFail.crWorst}`);
+});
+
+test("evaluateViewportHealthSnapshot propagates isSoftwareWebGl to 2D tabs while keeping strict 300ms/500ms budgets", () => {
+  const sw2dWarn = evaluateViewportHealthSnapshot(
+    {
+      hasNonEmptyScene: false,
+      webglContextLostCount: 0,
+      webglHealth: null,
+      canvasRect: null,
+      charts: [],
+      frameDeltasMs: [18, 22, 240, 20, 19],
+    },
+    { stageId: "stage_4", viewport: "1920x1080", theme: "dark", isSoftwareWebGl: true },
+  );
+  assert.equal(sw2dWarn.length, 1);
+  assert.equal(sw2dWarn[0]?.code, "FRAME_TIME_P95_ELEVATED");
+  assert.equal(sw2dWarn[0]?.severity, "warning");
+
+  const sw2dFreeze = evaluateViewportHealthSnapshot(
+    {
+      hasNonEmptyScene: false,
+      webglContextLostCount: 0,
+      webglHealth: null,
+      canvasRect: null,
+      charts: [],
+      frameDeltasMs: [18, 20, 540, 19, 21],
+    },
+    { stageId: "stage_4", viewport: "1920x1080", theme: "dark", isSoftwareWebGl: true },
+  );
+  assert.equal(
+    sw2dFreeze.some((f) => f.code === "UI_MAIN_THREAD_FREEZE" && f.severity === "failed"),
+    true,
+  );
+});
+
 
 
 

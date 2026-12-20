@@ -352,6 +352,34 @@ export function sampleGlassContrastFromDecodedImage(
     }
   }
 
+  if (isSolidBackground) {
+    // On reduced-transparency / opaque solid surfaces there is no translucent 3D glare behind
+    // text: evaluate WCAG AA against the median surface luminance so decorative 6x6 ::before dots
+    // or 1px AA fringes do not masquerade as low-contrast backgrounds while genuine low-contrast
+    // solid tokens (including bordered badges) still fail < 4.5:1.
+    const fgLum = computeRelativeLuminance(fgRgb);
+    const solidSamples =
+      dilatedBgSamples.length >= 4
+        ? dilatedBgSamples
+        : coreOnlyBgSamples.length >= 4
+          ? coreOnlyBgSamples
+          : allOpaqueSamples;
+    const solidLuminances = solidSamples
+      .map((rgb) => computeRelativeLuminance(rgb))
+      .sort((a, b) => a - b);
+    const medianLum =
+      solidLuminances.length > 0 ? interpolateSortedPercentile(solidLuminances, 0.5) : fgLum;
+    const crSolid = solidLuminances.length > 0 ? computeContrastRatio(fgLum, medianLum) : 1;
+    const status = classifyGlassTextContrast(crSolid, isLargeText, true);
+    return {
+      crWorst: crSolid,
+      p10Lum: medianLum,
+      p90Lum: medianLum,
+      status,
+      sampleCount: solidSamples.length,
+    };
+  }
+
   const effectiveSamples =
     dilatedBgSamples.length >= 4
       ? dilatedBgSamples

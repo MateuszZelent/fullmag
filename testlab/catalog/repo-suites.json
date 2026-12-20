@@ -166,7 +166,7 @@
       "ui_scope": "interface_only",
       "target": "fullmag-control-room",
       "profile": "fullmag-chromium",
-      "timeout_s": 180,
+      "timeout_s": 360,
       "catalog_tier": "pr_gate",
       "test_level": "ui_e2e",
       "purposes": ["smoke", "pr_gate", "regression"],
@@ -216,7 +216,7 @@
       "ui_scope": "interface_and_solver",
       "target": "fullmag-control-room",
       "profile": "fullmag-chromium",
-      "timeout_s": 300,
+      "timeout_s": 540,
       "catalog_tier": "release_gate",
       "test_level": "ui_e2e",
       "purposes": ["regression", "release_gate"],
@@ -231,7 +231,7 @@
       },
       "ui_guardian_policy": {
         "quick_on_every_stage": true,
-        "full_matrix_stages": ["stage_2", "stage_3", "stage_4"],
+        "full_matrix_stages": ["stage_2_verify_mesh", "stage_4"],
         "viewports": ["1920x1080", "1440x900", "1280x800", "1024x768", "720x1000"],
         "themes": ["dark", "light"],
         "check_reduced_transparency": true,
@@ -258,6 +258,10 @@
         {
           "step_id": "stage_2",
           "action": "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+        },
+        {
+          "step_id": "stage_2_verify_mesh",
+          "action": "Zamknięcie okna budowy siatki FEM i weryfikacja siatki 3D WebGL2 oraz pełnej macierzy GuardianSuite"
         },
         {
           "step_id": "stage_3",

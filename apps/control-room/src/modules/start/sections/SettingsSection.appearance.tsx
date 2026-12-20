@@ -30,7 +30,28 @@ const LAYOUTS = [
   { label: "Studio", value: "studio" }, { label: "Focus", value: "focus" }, { label: "Gallery", value: "gallery" },
 ] as const;
 const DENSITIES = [{ label: "Comfortable", value: "comfortable" }, { label: "Compact", value: "compact" }] as const;
+const MOTION_MODES = [
+  { label: "System", value: "system" },
+  { label: "Always on", value: "always" },
+  { label: "Off", value: "off" },
+] as const;
 const KIND_LABELS = { all: "All work", project: "Projects", script: "Scripts", result: "Results" };
+
+function subscribeOsReducedMotion(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => undefined;
+  }
+  const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+  query.addEventListener?.("change", onStoreChange);
+  return () => query.removeEventListener?.("change", onStoreChange);
+}
+
+function readOsReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
 
 export function SettingRow({ title, hint, children }: {
   readonly title: ReactNode;
@@ -59,8 +80,8 @@ export function ResetAppearance() {
   const restore = () => {
     setTheme(DEFAULT_THEME_PREFERENCE);
     startSettings.update(startSettings.getServerSnapshot());
-    const { density, glass, motion, homeLayout } = homeAppearance.getServerSnapshot();
-    homeAppearance.update({ density, glass, motion, homeLayout });
+    const { density, glass, motion, motionMode, homeLayout } = homeAppearance.getServerSnapshot();
+    homeAppearance.update({ density, glass, motion, motionMode, homeLayout });
     setReset(true);
   };
   return (
@@ -97,7 +118,20 @@ export function AppearanceSettings() {
   const id = useId();
   const { preference, setTheme } = useTheme();
   const prefs = useHomeAppearance();
+  const osReducedMotion = useSyncExternalStore(
+    subscribeOsReducedMotion,
+    readOsReducedMotion,
+    () => false,
+  );
   const recent = useSyncExternalStore(startSettings.subscribe, startSettings.getSnapshot, startSettings.getServerSnapshot);
+  const motionHint =
+    prefs.motionMode === "system" && osReducedMotion
+      ? "System reduced motion is active, so animations are paused. Choose Always on to play startup and interface animations."
+      : prefs.motionMode === "always"
+        ? "Play startup and interface animations even when system reduced motion is enabled."
+        : prefs.motionMode === "off"
+          ? "Disable startup and interface animations."
+          : "Follow your device’s reduced motion setting.";
   return (
     <>
       <section className="fm-prefs-panel">
@@ -137,8 +171,13 @@ export function AppearanceSettings() {
         <SettingRow title={<label htmlFor={`${id}-glass`}>Transparency</label>} hint="Show the background through glass panels.">
           <Switch checked={prefs.glass} id={`${id}-glass`} onCheckedChange={(glass) => homeAppearance.update({ glass })} />
         </SettingRow>
-        <SettingRow title={<label htmlFor={`${id}-motion`}>Motion</label>} hint="Follow your device’s reduced motion preference when enabled.">
-          <Switch checked={prefs.motion} id={`${id}-motion`} onCheckedChange={(motion) => homeAppearance.update({ motion })} />
+        <SettingRow title="Motion" hint={motionHint}>
+          <SegmentedControl
+            aria-label="Motion"
+            options={MOTION_MODES}
+            value={prefs.motionMode}
+            onValueChange={(motionMode) => homeAppearance.update({ motionMode })}
+          />
         </SettingRow>
       </section>
       <section className="fm-prefs-panel">

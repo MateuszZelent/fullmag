@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -12,16 +14,13 @@ import {
   ANALYZE_VIEWPORT_MODULE_ID,
   useAnalysisContextSelector,
 } from "@/kernel/analysis";
-import {
-  DeleteObjectImpactDialogHost,
-  ImportStlDialogHost,
-} from "@/modules/inspector/public";
 import { Button } from "@/shared/ui/Button";
 import { ToastHost } from "@/shared/ui/Toast";
 
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
 import { SessionAssembly } from "./SessionAssembly";
+import { startupSplashBridge, useStartupSplashState } from "./startupSplashBridge";
 import { StlImportLimitDialogHost } from "./StlImportLimitDialogHost";
 import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
@@ -64,13 +63,28 @@ import {
 import { StageRecoveryDialogHost } from "./StageRecoveryDialog";
 import { SlotHost } from "./SlotHost";
 import { useSessionTabAddress } from "./useSessionTabAddress";
-import { ScriptAuthoringSessionBridge } from "@/modules/script-editor/public";
 import { WorkspaceContentScopeProvider } from "./WorkspaceContentScope";
 import { WorkspaceDockLayout } from "./WorkspaceDockLayout";
 import {
   resolveWorkspaceSessionMode,
   type WorkspaceSessionMode,
 } from "./workspaceSessionMode";
+
+const DeleteObjectImpactDialogHost = lazy(() =>
+  import("@/modules/inspector/public").then((mod) => ({
+    default: mod.DeleteObjectImpactDialogHost,
+  })),
+);
+const ImportStlDialogHost = lazy(() =>
+  import("@/modules/inspector/public").then((mod) => ({
+    default: mod.ImportStlDialogHost,
+  })),
+);
+const ScriptAuthoringSessionBridge = lazy(() =>
+  import("@/modules/script-editor/public").then((mod) => ({
+    default: mod.ScriptAuthoringSessionBridge,
+  })),
+);
 
 function stageRecoveryStateEqual(
   prev: StageRecoveryResourceState | null,
@@ -274,17 +288,52 @@ export function WorkspaceShellClient() {
   const awaitingSession =
     !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
   const homeState = sessionState === "ready" ? "loading" : sessionState;
-  const [presented, setPresented] = useState(false);
-  const reveal = useCallback(() => setPresented(true), []);
+  const externallyHostedSplash = startupSplashBridge.isExternallyHosted();
+  const externalSplash = useStartupSplashState();
+  const [localPresented, setLocalPresented] = useState(false);
+  const [initialSessionCheckDone, setInitialSessionCheckDone] = useState(false);
+  if (!initialSessionCheckDone && (!startOwnsPage || homeState !== "loading")) {
+    setInitialSessionCheckDone(true);
+  }
+  const reveal = useCallback(() => setLocalPresented(true), []);
+  const presented = externallyHostedSplash ? externalSplash.presented : localPresented;
   const connecting = startOwnsPage && awaitingSession;
+  const splashTarget = connecting ? "session" : startOwnsPage ? "home" : "workspace";
+  const splashChecking = startOwnsPage && homeState === "loading" && !initialSessionCheckDone;
+  const splashCollectionReady = sessions.state === "ready";
+  const splashError =
+    !connecting || homeState === "loading" || homeState === "no-session"
+      ? null
+      : homeState;
+
+  useEffect(() => {
+    if (!externallyHostedSplash) return;
+    startupSplashBridge.publishFromShell({
+      connecting,
+      target: splashTarget,
+      checking: splashChecking,
+      collectionReady: splashCollectionReady,
+      error: splashError,
+      onRetry,
+    });
+  }, [
+    connecting,
+    externallyHostedSplash,
+    onRetry,
+    splashChecking,
+    splashCollectionReady,
+    splashError,
+    splashTarget,
+  ]);
+
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
-      {(!presented || connecting) && (
+      {!externallyHostedSplash && (!presented || connecting) && (
         <SessionAssembly
-          target={connecting ? "session" : startOwnsPage ? "home" : "workspace"}
-          collectionReady={sessions.state === "ready"}
-          checking={startOwnsPage && homeState === "loading"}
-          error={!connecting || homeState === "loading" || homeState === "no-session" ? null : homeState}
+          target={splashTarget}
+          collectionReady={splashCollectionReady}
+          checking={splashChecking}
+          error={splashError}
           onRetry={onRetry}
           onPresented={reveal}
         />
@@ -495,10 +544,12 @@ function UnifiedWorkspaceShell({
             presented={presented}
             onStageRecoveryChange={onStageRecoveryChange}
           >
-            <DeleteObjectImpactDialogHost />
-            <ImportStlDialogHost />
+            <Suspense fallback={null}>
+              <DeleteObjectImpactDialogHost />
+              <ImportStlDialogHost />
+              <ScriptAuthoringSessionBridge />
+            </Suspense>
             <StlImportLimitDialogHost />
-            <ScriptAuthoringSessionBridge />
           </LiveSimulationStartupOverlayHost>
         ) : null}
       </div>
