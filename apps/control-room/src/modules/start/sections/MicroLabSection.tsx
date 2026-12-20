@@ -29,7 +29,9 @@ import type {
   MicroLabPoolDetail,
   MicroLabPoolSummary,
   MicroLabWorkspaceResource,
+  StudySweepDagRunResponse,
 } from "@/kernel/api/apiTypes";
+import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
 import { useHomeAppearance } from "@/kernel/layout/homeAppearance";
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
@@ -191,6 +193,7 @@ function SignedInOrOnboarding({ client, onSettings }: MicroLabProps) {
     poolError,
     createPool,
     controlPool,
+    retryPool,
     refresh,
     reconnectNow,
     togglePaused,
@@ -227,6 +230,7 @@ function SignedInOrOnboarding({ client, onSettings }: MicroLabProps) {
       queue={queue}
       reconnectNow={reconnectNow}
       refresh={refresh}
+      retryPool={retryPool}
       signOut={signOut}
       togglePaused={togglePaused}
       workspace={workspace}
@@ -257,6 +261,7 @@ interface ComputeHubProps {
     poolId: string,
     action: MicroLabPoolControlAction,
   ) => Promise<MicroLabPoolDetail | null>;
+  readonly retryPool: (poolId: string) => Promise<StudySweepDagRunResponse | null>;
   readonly refresh: () => Promise<void>;
   readonly reconnectNow: () => Promise<void>;
   readonly togglePaused: () => void;
@@ -285,6 +290,7 @@ function ComputeHub({
   poolError,
   createPool,
   controlPool,
+  retryPool,
   refresh,
   reconnectNow,
   togglePaused,
@@ -317,6 +323,7 @@ function ComputeHub({
   const [handledInspectSeq, setHandledInspectSeq] = useState(0);
   const [cancelTarget, setCancelTarget] = useState<Workload | null>(null);
   const [cancelPoolTarget, setCancelPoolTarget] = useState<MicroLabPoolSummary | null>(null);
+  const [retryingPoolId, setRetryingPoolId] = useState<string | null>(null);
 
   // Launch dialog state
   const [launcherOpen, setLauncherOpen] = useState(false);
@@ -519,6 +526,15 @@ function ComputeHub({
     if (!target) return;
     setCancelPoolTarget(null);
     await controlPool(target.pool_id, "cancel");
+  }
+
+  async function handleRetryPool(poolId: string) {
+    setRetryingPoolId(poolId);
+    try {
+      await retryPool(poolId);
+    } finally {
+      setRetryingPoolId(null);
+    }
   }
 
   async function handleConfirmCancel() {
@@ -780,9 +796,11 @@ function ComputeHub({
                           <MicroLabPoolMonitor
                             onControlPool={controlPool}
                             onRequestCancelPool={setCancelPoolTarget}
+                            onRetryPool={handleRetryPool}
                             onSelectShard={handleSelectPoolShard}
                             poolDetails={poolDetails}
                             pools={visiblePools}
+                            retryingPoolId={retryingPoolId}
                             selectedShardKey={
                               selectedShard
                                 ? `${selectedShard.pool.pool_id}:${selectedShard.shard.shard_id}`
@@ -1033,6 +1051,10 @@ function ComputeHub({
                     setActiveTab("headless");
                   }}
                   onDirtyChange={setLauncherDirty}
+                  onOpenComputeEngine={() => {
+                    leaveLauncher("close", true);
+                    requestComputeEngineDialogOpen();
+                  }}
                   pending={poolSubmitting}
                   poolError={poolError}
                 />

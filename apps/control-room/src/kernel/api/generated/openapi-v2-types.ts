@@ -1616,6 +1616,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/study-sweeps/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dry-run compile and validate a Study Sweep DAG execution plan for a committed scene without allocating Slurm resources */
+        post: operations["platform_post_platform_microlab_study_sweeps_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compile and launch an autonomous PCSS MicroLab parallel worker pool from a committed Study Sweep DAG */
+        post: operations["platform_post_platform_microlab_study_sweeps_runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect live progress, worker pool status, and Pilot (#0) sizing recommendations for a Study Sweep DAG run */
+        get: operations["platform_get_platform_microlab_study_sweeps_runs_pool_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Selectively retry failed or specified cases in a Study Sweep DAG run while preserving completed outputs and verified upstream artifacts */
+        post: operations["platform_post_platform_microlab_study_sweeps_runs_pool_id_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/workspace": {
         parameters: {
             query?: never;
@@ -15212,6 +15280,8 @@ export interface components {
             base_revision: number;
             resource: components["schemas"]["SceneExternalCircuit"];
         };
+        /** @enum {string} */
+        FailurePolicy: "continue_independent" | "stop_on_first_error";
         FdmCommonTransformLayoutResource: {
             cell_size: number[];
             fft_shape: number[];
@@ -20207,6 +20277,36 @@ export interface components {
             /** Format: double */
             tip_monopole_Am: number;
         };
+        MicroLabPoolDetail: {
+            completed_tasks: number;
+            /** Format: int64 */
+            created_at_ms: number;
+            /** Format: int64 */
+            ended_at_ms?: number | null;
+            failed_tasks: number;
+            failure_policy: components["schemas"]["FailurePolicy"];
+            max_workers: number;
+            /** Format: int32 */
+            memory_gb: number;
+            name: string;
+            /** Format: int32 */
+            num_cpus: number;
+            output_directory: string;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pool_id: string;
+            /** Format: int64 */
+            project_id: number;
+            queued_tasks: number;
+            requested_device: components["schemas"]["RequestedDevice"];
+            running_tasks: number;
+            shards: components["schemas"]["PoolShardStatus"][];
+            status: components["schemas"]["PoolStatus"];
+            time_limit: string;
+            total_tasks: number;
+            /** Format: int64 */
+            updated_at_ms: number;
+            workers: components["schemas"]["PoolWorkerStatus"][];
+        };
         MicroLabRemoteEngineReadPolicy: {
             /** Format: uuid */
             continue_run_id?: string;
@@ -21094,6 +21194,17 @@ export interface components {
             reason: string;
             source_path: string;
         };
+        PilotSizingEstimate: {
+            /** Format: int64 */
+            estimated_full_sweep_wall_s: number;
+            /** Format: int64 */
+            measured_wall_ms: number;
+            pilot_case_id: string;
+            /** Format: int32 */
+            recommended_memory_gb: number;
+            recommended_time_limit: string;
+            recommended_workers: number;
+        };
         /** @enum {string} */
         PlanarAxisPlane: "xy" | "xz" | "yz";
         /** @enum {string} */
@@ -21749,6 +21860,48 @@ export interface components {
             sample_time_unix_ms: number;
             schema_version: string;
             status: string;
+        };
+        PoolInputFile: {
+            content_base64?: string | null;
+            content_utf8?: string | null;
+            expected_sha256?: string | null;
+            local_path?: string | null;
+            remote_name: string;
+        };
+        PoolOutputFile: {
+            path: string;
+            sha256?: string | null;
+            /** Format: int64 */
+            size: number;
+        };
+        PoolShardStatus: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: int64 */
+            elapsed_ms?: number | null;
+            /** Format: int64 */
+            ended_at_ms?: number | null;
+            error_details?: string | null;
+            error_summary?: string | null;
+            label: string;
+            output_files: components["schemas"]["PoolOutputFile"][];
+            resolved_execution?: unknown;
+            shard_id: string;
+            /** Format: int64 */
+            started_at_ms?: number | null;
+            status: components["schemas"]["ShardStatus"];
+            /** Format: int64 */
+            worker_task_id?: number | null;
+        };
+        /** @enum {string} */
+        PoolStatus: "provisioning" | "running" | "paused" | "completed" | "failed" | "cancelled";
+        PoolWorkerStatus: {
+            current_shard_id?: string | null;
+            last_error?: string | null;
+            slot: number;
+            status: string;
+            /** Format: int64 */
+            task_id?: number | null;
         };
         PositiveThreadCountSchema: number;
         PostprocessComputeTelemetry: {
@@ -23057,6 +23210,8 @@ export interface components {
         };
         /** @enum {string} */
         RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit";
+        /** @enum {string} */
+        RequestedDevice: "auto" | "gpu" | "cpu";
         RequestedExecutionPreviewSchema: {
             backend: components["schemas"]["ExecutionBackendSchema"];
             device: components["schemas"]["ExecutionDeviceSchema"];
@@ -23192,6 +23347,13 @@ export interface components {
             n_elements?: number | null;
             /** Format: int64 */
             n_nodes?: number | null;
+        };
+        RetryStudySweepCasesRequest: {
+            case_ids?: string[] | null;
+            max_workers?: number | null;
+            /** Format: int32 */
+            memory_gb?: number | null;
+            time_limit?: string | null;
         };
         /** @description One output the run produced, relative to the results folder. */
         RunOutput: {
@@ -26178,6 +26340,14 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
         };
+        ShardArtifactCarrySpec: {
+            required?: boolean;
+            source_relative_path: string;
+            source_shard_id: string;
+            target_remote_name: string;
+        };
+        /** @enum {string} */
+        ShardStatus: "queued" | "running" | "completed" | "failed" | "cancelled";
         SimulationPreparationResource: {
             active_stage_id?: null | components["schemas"]["PreparationStageId"];
             /** Format: int64 */
@@ -27616,10 +27786,56 @@ export interface components {
             /** Format: int64 */
             scene_revision?: number | null;
         };
+        StudySweepDagPlanPreview: {
+            clamping_reason?: string | null;
+            dag_effective_max_parallelism?: number;
+            effective_max_workers: number;
+            invalidation_scope: components["schemas"]["SweepInvalidationScope"];
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pilot_only: boolean;
+            requested_device: components["schemas"]["RequestedDevice"];
+            requested_max_workers: number;
+            sequential_prefix_stage_ids?: string[];
+            shared_mesh_pinned: boolean;
+            stages_per_case: number;
+            state_policy: components["schemas"]["SweepStatePolicyKind"];
+            sweep_node_id: string;
+            total_cases: number;
+            total_dag_shards: number;
+        };
+        StudySweepDagRunResponse: {
+            pilot_sizing?: null | components["schemas"]["PilotSizingEstimate"];
+            plan: components["schemas"]["StudySweepDagPlanPreview"];
+            pool: components["schemas"]["MicroLabPoolDetail"];
+            pool_id: string;
+        };
         /** @description Study-level thermodynamic scaling configuration authored on `scene.study.thermodynamics`. */
         StudyThermodynamicsResource: {
             allow_zero_ms?: boolean;
             scaling?: null | components["schemas"]["StrainThermodynamicLawResource"];
+        };
+        SubmitStudySweepDagRequest: {
+            max_workers: number;
+            /** Format: int32 */
+            memory_gb: number;
+            /** Format: int32 */
+            num_cpus: number;
+            output_directory?: string | null;
+            parallel_override?: boolean | null;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pilot_only?: boolean;
+            /** Format: int64 */
+            project_id: number;
+            /** Format: uuid */
+            request_id: string;
+            requested_device: components["schemas"]["RequestedDevice"];
+            retry_case_ids?: string[] | null;
+            /** Format: int64 */
+            scene_revision: number;
+            session_id: string;
+            shared_mesh_files?: components["schemas"]["PoolInputFile"][];
+            sweep_node_id?: string | null;
+            time_limit: string;
         };
         /** @enum {string} */
         SurfaceColorSource: "solid" | "orientation" | "component_x" | "component_y" | "component_z" | "magnitude" | "colormap";
@@ -27635,6 +27851,16 @@ export interface components {
             rebase_safe: boolean;
             unpatchable?: components["schemas"]["UnpatchableItem"][];
         };
+        /**
+         * @description Three-level mesh & equilibrium invalidation scope (ADR 0093 §3, spec §2.3).
+         *
+         *     Ordered strictly by invalidation severity:
+         *     `SpectralOnly < EquilibriumFixedMesh < GeometryAndMesh`.
+         * @enum {string}
+         */
+        SweepInvalidationScope: "spectral_only" | "equilibrium_fixed_mesh" | "geometry_and_mesh";
+        /** @enum {string} */
+        SweepStatePolicyKind: "independent" | "continuation" | "pipelined_continuation";
         TableColumnMeta: {
             column_id: string;
             component?: string | null;
@@ -34163,6 +34389,8 @@ export interface operations {
                         remote_name: string;
                     }[];
                     tasks: {
+                        carry_artifacts_from?: components["schemas"]["ShardArtifactCarrySpec"][];
+                        depends_on_shards?: string[];
                         input_files?: {
                             content_base64?: string;
                             content_utf8?: string;
@@ -35751,6 +35979,239 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_plan: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitStudySweepDagRequest"];
+            };
+        };
+        responses: {
+            /** @description Compiled Study Sweep DAG plan preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagPlanPreview"];
+                };
+            };
+            /** @description Invalid sweep request, GPU partition mismatch, or causal continuation violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale scene revision or session mismatch */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_runs: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitStudySweepDagRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted and launched Study Sweep DAG worker pool */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Invalid sweep request, GPU partition mismatch, or causal continuation violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or unconfined storage path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale scene revision or session mismatch */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_study_sweeps_runs_pool_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current Study Sweep DAG run status and optional pilot sizing estimate */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_runs_pool_id_retry: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryStudySweepCasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted selective retry pool for failed Study Sweep DAG cases */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Invalid retry case IDs or resource overrides */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep pool is still running or has no failed cases to retry */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };

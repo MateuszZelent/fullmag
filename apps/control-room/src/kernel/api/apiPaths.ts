@@ -91,6 +91,22 @@ export const PLATFORM_MICROLAB_POOL_CONTROL_PATH = openApiV2Path(
   "/v2/platform/microlab/pools/{pool_id}/control",
 );
 
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/plan",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+);
+
 export const PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH = openApiV2Path(
   "/v2/platform/microlab/remote-engine/catalog",
 );

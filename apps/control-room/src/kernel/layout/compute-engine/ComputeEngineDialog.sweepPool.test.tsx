@@ -1,0 +1,639 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  MicroLabPoolDetail,
+  MicroLabPoolSummary,
+  StudySweepDagRunResponse,
+} from "@/kernel/api/apiTypes";
+import { MicroLabPoolMonitor } from "@/modules/start/sections/MicroLabPoolMonitor";
+
+import { ComputeEngineDialog } from "./ComputeEngineDialog";
+import {
+  createDefaultRemoteEnginePolicy,
+  FALLBACK_STAGE_CATALOG,
+} from "./computeEngineModel";
+
+let activeScene: Record<string, unknown> = {};
+let activeSessionId: string | null = "session-sweep-1";
+const mockRemoteEngine = vi.fn();
+const mockRunners = vi.fn();
+const mockQueue = vi.fn();
+const mockPlanStudySweep = vi.fn();
+const mockLaunchStudySweep = vi.fn();
+const mockGetStudySweepRun = vi.fn();
+const mockRetryStudySweepCases = vi.fn();
+
+const mockKernel = {
+  api: {
+    microLab: {
+      queue: mockQueue,
+      planStudySweep: mockPlanStudySweep,
+      launchStudySweep: mockLaunchStudySweep,
+      getStudySweepRun: mockGetStudySweepRun,
+      retryStudySweepCases: mockRetryStudySweepCases,
+    },
+  },
+};
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@/kernel/KernelContext", () => ({
+  useKernel: () => mockKernel,
+}));
+
+vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
+  useProjectDocumentSnapshot: () => ({ state: "idle" }),
+}));
+
+vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
+  useSceneResource: () => ({ data: activeScene }),
+}));
+
+vi.mock("@/kernel/resources/useSessionStatus", () => ({
+  useSessionResourceIdentity: () => (activeSessionId ? { sessionId: activeSessionId } : null),
+}));
+
+vi.mock("@/kernel/resources/useRemoteEngine", () => ({
+  useRemoteEngine: () => mockRemoteEngine(),
+}));
+
+vi.mock("@/kernel/resources/useMicroLabRunners", () => ({
+  useMicroLabRunners: (...args: unknown[]) => mockRunners(...args),
+}));
+
+vi.mock("./ComputeActivity", async () => {
+  const actual = await vi.importActual<typeof import("./ComputeActivity")>("./ComputeActivity");
+  return {
+    ...actual,
+    ComputeActivity: ({ run }: { run: { name: string } }) => <div>{run.name}</div>,
+  };
+});
+
+function makeSweepScene(options: {
+  readonly policyKind: "independent" | "continuation" | "pipelined_continuation";
+  readonly count?: number;
+  readonly maxWorkers?: number;
+  readonly revision?: number;
+}): Record<string, unknown> {
+  const count = options.count ?? 30;
+  const valuesSi = Array.from({ length: count }, (_, idx) => 7957.747154594767 * (idx + 1));
+  const statePolicy =
+    options.policyKind === "independent"
+      ? { kind: "independent", seed: { kind: "authored_initial_state" } }
+      : options.policyKind === "continuation"
+        ? {
+            kind: "continuation",
+            carry_ports: [
+              {
+                from_stage_id: "eq",
+                from_port: "final_state",
+                to_stage_id: "eq",
+                to_port: "initial_state",
+              },
+            ],
+          }
+        : {
+            kind: "pipelined_continuation",
+            carry_ports: [
+              {
+                from_stage_id: "eq",
+                from_port: "final_state",
+                to_stage_id: "eq",
+                to_port: "initial_state",
+              },
+            ],
+            sequential_prefix_until_stage_id: "eq",
+          };
+
+  const children =
+    options.policyKind === "continuation"
+      ? [
+          {
+            node_kind: "primitive",
+            id: "set_field",
+            label: "Set External Field",
+            enabled: true,
+            stage_kind: "set_field",
+            payload: { h_ext_a_per_m_expr: ["$sw.B_ext_x", 0, 0] },
+          },
+          {
+            node_kind: "primitive",
+            id: "eq",
+            label: "Relax Equilibrium",
+            enabled: true,
+            stage_kind: "relax",
+            payload: {},
+          },
+        ]
+      : [
+          {
+            node_kind: "primitive",
+            id: "set_field",
+            label: "Set External Field",
+            enabled: true,
+            stage_kind: "set_field",
+            payload: { h_ext_a_per_m_expr: ["$sw.B_ext_x", 0, 0] },
+          },
+          {
+            node_kind: "primitive",
+            id: "eq",
+            label: "Relax Equilibrium",
+            enabled: true,
+            stage_kind: "relax",
+            payload: {},
+          },
+          {
+            node_kind: "primitive",
+            id: "eigen",
+            label: "Eigenmodes",
+            enabled: true,
+            stage_kind: "eigenmodes",
+            payload: { count: 12 },
+          },
+        ];
+
+  return {
+    revision: options.revision ?? 14,
+    study: {
+      requested_backend: "fem",
+      requested_device: "gpu",
+      requested_precision: "double",
+      study_pipeline: {
+        version: "study_pipeline.v3",
+        nodes: [
+          {
+            node_kind: "sweep",
+            id: "sweep_bias_field",
+            label: "Bias Field B_x [10 -> 300 mT]",
+            enabled: true,
+            axes: [
+              {
+                name: "B_ext_x",
+                target_path: "interactions.zeeman.field_a_per_m[0]",
+                generator: {
+                  kind: "linspace",
+                  start_si: valuesSi[0]!,
+                  stop_si: valuesSi[valuesSi.length - 1]!,
+                  count,
+                },
+                si_unit: "A/m",
+                display_unit: "mT",
+                values_si: valuesSi,
+              },
+            ],
+            combinator: "product",
+            state_policy: statePolicy,
+            invalidation_scope: "equilibrium_fixed_mesh",
+            field_retention: {
+              policy: "top_modes",
+              top_k: 6,
+              store_equilibrium_m: true,
+            },
+            compute_routing: {
+              default: "pcss_per_compute",
+              max_workers: options.maxWorkers ?? 20,
+            },
+            children,
+          },
+        ],
+      },
+    },
+  };
+}
+
+function makePoolDetail(overrides: Partial<MicroLabPoolDetail> = {}): MicroLabPoolDetail {
+  return {
+    pool_id: "pool-sweep-123",
+    name: "sweep-sweep_bias_field",
+    status: "failed",
+    project_id: 8,
+    partition: "proxima",
+    requested_device: "gpu",
+    failure_policy: "continue_independent",
+    max_workers: 20,
+    num_cpus: 8,
+    memory_gb: 32,
+    time_limit: "02:00:00",
+    total_tasks: 30,
+    completed_tasks: 28,
+    running_tasks: 0,
+    failed_tasks: 2,
+    queued_tasks: 0,
+    output_directory: "/user-data/pools/pool-sweep-123",
+    workers: [],
+    shards: [
+      {
+        shard_id: "case_0000::eq",
+        label: "Bias Field :: case_0000 (eq)",
+        status: "completed",
+        attempts: 1,
+        output_files: [],
+      },
+      {
+        shard_id: "case_0014::eigen",
+        label: "Bias Field :: case_0014 (eigen)",
+        status: "failed",
+        attempts: 1,
+        output_files: [],
+        error_summary: "OUT_OF_MEMORY",
+      },
+    ],
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_020_000,
+    ...overrides,
+  };
+}
+
+describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+
+  afterEach(async () => {
+    activeScene = {};
+    activeSessionId = "session-sweep-1";
+    mockPlanStudySweep.mockReset();
+    mockLaunchStudySweep.mockReset();
+    mockGetStudySweepRun.mockReset();
+    mockRetryStudySweepCases.mockReset();
+    mockQueue.mockReset();
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container?.remove();
+    container = null;
+    document.body.innerHTML = "";
+  });
+
+  function setupEngine() {
+    mockRunners.mockReturnValue({
+      items: [],
+      details: {},
+      logs: {},
+      readiness: null,
+      loading: false,
+      submitting: false,
+      updatedAtMs: 1000,
+      error: null,
+      refresh: vi.fn(),
+      loadDetail: vi.fn(),
+      loadLog: vi.fn(),
+      checkReadiness: vi.fn(),
+      reserve: vi.fn(),
+      control: vi.fn(),
+    });
+    const policy = createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG);
+    const configuredPolicy = {
+      ...policy,
+      pcss_defaults: {
+        ...policy.pcss_defaults,
+        project_id: 8,
+        partition: "proxima" as const,
+        requested_device: "gpu" as const,
+        num_cpus: 8,
+        memory_gb: 32,
+        per_compute_time_limit: "02:00:00",
+        pool_max_workers: 20,
+      },
+    };
+    mockQueue.mockResolvedValue({
+      operation: "catalog",
+      enabled: true,
+      temporary_engine_protocol: 1,
+      temporary_engine_partitions: ["proxima", "standard", "proxima-cpu"],
+      partitions: ["proxima", "standard", "proxima-cpu"],
+      projects: [{ id: 8, name: "Ångström" }],
+    });
+    mockRemoteEngine.mockReturnValue({
+      microLabEnabled: true,
+      sessionHandle: "microlab-handle-1",
+      signedIn: true,
+      reservations: [],
+      runs: [],
+      updatePolicy: vi.fn().mockResolvedValue({}),
+      policy: configuredPolicy,
+      createReservation: vi.fn().mockResolvedValue({ task_id: 1 }),
+      planStudySweep: mockPlanStudySweep,
+      launchStudySweep: mockLaunchStudySweep,
+      getStudySweepRun: mockGetStudySweepRun,
+      retryStudySweepCases: mockRetryStudySweepCases,
+      state: {
+        policy: configuredPolicy,
+        session_policies: {},
+        locked_sessions: [],
+        auth_preflight: { signed_in: true },
+        runs: [],
+      },
+    });
+  }
+
+  async function mountDialog() {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ComputeEngineDialog
+          open={true}
+          onOpenChange={vi.fn()}
+          onNavigateToHomeSection={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  function findButtonByText(text: string): HTMLButtonElement {
+    const btn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(text),
+    );
+    if (!btn) {
+      throw new Error(`Button containing "${text}" not found in dialog`);
+    }
+    return btn;
+  }
+
+  it.each(["independent", "pipelined_continuation"] as const)(
+    "displays 30 cases · effective 20 parallel workers on proxima GPU for %s sweeps",
+    async (policyKind) => {
+      activeScene = makeSweepScene({ policyKind, count: 30, maxWorkers: 20 });
+      setupEngine();
+      mockPlanStudySweep.mockResolvedValue({
+        sweep_node_id: "sweep_bias_field",
+        total_cases: 30,
+        effective_max_workers: 20,
+        requested_max_workers: 20,
+        dag_effective_max_parallelism: 30,
+        shared_mesh_pinned: true,
+        invalidation_scope: "equilibrium_fixed_mesh",
+        state_policy: policyKind,
+        clamping_reason: null,
+        stages_per_case: 2,
+        total_dag_shards: 60,
+        pilot_only: false,
+        requested_device: "gpu",
+        partition: "proxima",
+        sequential_prefix_stage_ids: policyKind === "pipelined_continuation" ? ["eq"] : [],
+      });
+
+      await mountDialog();
+
+      expect(document.body.textContent).toContain("Parametric Study Sweep — PCSS Parallel Pool");
+      expect(document.body.textContent).toContain(
+        "30 cases · effective 20 parallel workers on proxima GPU",
+      );
+    },
+  );
+
+  it("automatically clamps pure Continuation hysteresis sweeps to 1 worker (sequential continuation) with explanation", async () => {
+    activeScene = makeSweepScene({ policyKind: "continuation", count: 30, maxWorkers: 20 });
+    setupEngine();
+    mockPlanStudySweep.mockResolvedValue({
+      sweep_node_id: "sweep_bias_field",
+      total_cases: 30,
+      effective_max_workers: 1,
+      requested_max_workers: 20,
+      dag_effective_max_parallelism: 1,
+      shared_mesh_pinned: true,
+      invalidation_scope: "equilibrium_fixed_mesh",
+      state_policy: "continuation",
+      clamping_reason: "pure_continuation_chain_serial",
+      stages_per_case: 1,
+      total_dag_shards: 30,
+      pilot_only: false,
+      requested_device: "gpu",
+      partition: "proxima",
+      sequential_prefix_stage_ids: [],
+    });
+
+    await mountDialog();
+
+    expect(document.body.textContent).toContain("1 worker (sequential continuation)");
+    expect(document.body.textContent).toMatch(/continuation|causality|hysteresis|serial/i);
+  });
+
+  it("launches the full sweep pool with pinned session_id, scene_revision, UUID request_id, and pilot_only=false", async () => {
+    activeScene = makeSweepScene({
+      policyKind: "pipelined_continuation",
+      count: 30,
+      maxWorkers: 20,
+      revision: 17,
+    });
+    setupEngine();
+    const runReply: StudySweepDagRunResponse = {
+      pool_id: "pool-sweep-123",
+      plan: {
+        sweep_node_id: "sweep_bias_field",
+        total_cases: 30,
+        effective_max_workers: 20,
+        requested_max_workers: 20,
+        dag_effective_max_parallelism: 30,
+        shared_mesh_pinned: true,
+        invalidation_scope: "equilibrium_fixed_mesh",
+        state_policy: "pipelined_continuation",
+        clamping_reason: null,
+        stages_per_case: 2,
+        total_dag_shards: 60,
+        pilot_only: false,
+        requested_device: "gpu",
+        partition: "proxima",
+        sequential_prefix_stage_ids: ["eq"],
+      },
+      pool: makePoolDetail(),
+      pilot_sizing: null,
+    };
+    mockLaunchStudySweep.mockResolvedValueOnce(runReply);
+    mockRetryStudySweepCases.mockResolvedValueOnce({
+      ...runReply,
+      pool_id: "pool-sweep-123-retry",
+    });
+
+    await mountDialog();
+
+    const launchBtn = findButtonByText("Launch Sweep Pool");
+    expect(launchBtn.disabled).toBe(false);
+    await act(async () => {
+      launchBtn.click();
+    });
+
+    expect(mockLaunchStudySweep).toHaveBeenCalledTimes(1);
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: "session-sweep-1",
+        scene_revision: 17,
+        request_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+        project_id: 8,
+        partition: "proxima",
+        requested_device: "gpu",
+        max_workers: 20,
+        pilot_only: false,
+        sweep_node_id: "sweep_bias_field",
+      }),
+    );
+
+    // Returned partial/failed run exposes Retry Failed Cases action directly.
+    const retryBtn = findButtonByText("Retry Failed Cases");
+    await act(async () => {
+      retryBtn.click();
+    });
+    expect(mockRetryStudySweepCases).toHaveBeenCalledWith(
+      "pool-sweep-123",
+      expect.objectContaining({
+        memory_gb: 32,
+        time_limit: "02:00:00",
+        max_workers: 20,
+      }),
+    );
+  });
+
+  it("runs Pilot (#0) with pilot_only=true and pinned session_id / scene_revision", async () => {
+    activeScene = makeSweepScene({
+      policyKind: "independent",
+      count: 30,
+      maxWorkers: 20,
+      revision: 23,
+    });
+    setupEngine();
+    mockLaunchStudySweep.mockResolvedValueOnce({
+      pool_id: "pool-pilot-0",
+      plan: {
+        sweep_node_id: "sweep_bias_field",
+        total_cases: 30,
+        effective_max_workers: 1,
+        requested_max_workers: 20,
+        dag_effective_max_parallelism: 30,
+        shared_mesh_pinned: true,
+        invalidation_scope: "equilibrium_fixed_mesh",
+        state_policy: "independent",
+        clamping_reason: "pilot_only_single_case",
+        stages_per_case: 2,
+        total_dag_shards: 2,
+        pilot_only: true,
+        requested_device: "gpu",
+        partition: "proxima",
+        sequential_prefix_stage_ids: [],
+      },
+      pool: makePoolDetail({
+        pool_id: "pool-pilot-0",
+        status: "completed",
+        total_tasks: 2,
+        completed_tasks: 2,
+        failed_tasks: 0,
+      }),
+      pilot_sizing: {
+        pilot_case_id: "case_0000",
+        measured_wall_ms: 42_000,
+        recommended_memory_gb: 40,
+        recommended_time_limit: "00:30:00",
+        recommended_workers: 20,
+        estimated_full_sweep_wall_s: 84,
+      },
+    });
+
+    await mountDialog();
+
+    const pilotBtn = findButtonByText("Run Pilot (#0)");
+    expect(pilotBtn.disabled).toBe(false);
+    await act(async () => {
+      pilotBtn.click();
+    });
+
+    expect(mockLaunchStudySweep).toHaveBeenCalledTimes(1);
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: "session-sweep-1",
+        scene_revision: 23,
+        request_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+        project_id: 8,
+        partition: "proxima",
+        requested_device: "gpu",
+        pilot_only: true,
+      }),
+    );
+
+    // Pilot sizing recommendation surfaces and can be applied directly to the pool form.
+    expect(document.body.textContent).toContain("Pilot (#0) sizing recommendation");
+    expect(document.body.textContent).toContain("40 GB RAM");
+    await act(async () => {
+      findButtonByText("Apply sizing").click();
+    });
+    const ramInput = document.querySelector<HTMLInputElement>('input[aria-label="Sweep RAM per worker"]')!;
+    expect(ramInput.value).toBe("40");
+  });
+
+  it("enforces fail-closed GPU partition lock and computes 30-case client-side preview without server plan", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 30, maxWorkers: 20 });
+    setupEngine();
+    // Leave mockPlanStudySweep returning undefined to prove client-side preview calculates 30 cases cleanly.
+    await mountDialog();
+
+    expect(document.body.textContent).toContain(
+      "30 cases · effective 20 parallel workers on proxima GPU",
+    );
+
+    // Switching partition to CPU-only 'standard' while GPU is requested must disable launch & show fail-closed alert.
+    const partSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Sweep PCSS partition"]',
+    )!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(partSelect, "standard");
+      partSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(document.body.textContent).toContain("Forced GPU execution requires the 'proxima' GPU partition");
+    expect(findButtonByText("Launch Sweep Pool").disabled).toBe(true);
+    expect(findButtonByText("Run Pilot (#0)").disabled).toBe(true);
+  });
+
+  it("calls onRetryPool when clicking Retry failed shards in MicroLabPoolMonitor for pools with failed_tasks > 0", async () => {
+    const failedPool: MicroLabPoolSummary = makePoolDetail({
+      pool_id: "pool-failed-7",
+      name: "Bias Sweep Pool",
+      status: "failed",
+      total_tasks: 30,
+      completed_tasks: 27,
+      failed_tasks: 3,
+    });
+    const okPool: MicroLabPoolSummary = makePoolDetail({
+      pool_id: "pool-ok-8",
+      name: "Clean Sweep Pool",
+      status: "completed",
+      total_tasks: 10,
+      completed_tasks: 10,
+      failed_tasks: 0,
+    });
+    const onRetryPool = vi.fn().mockResolvedValue(null);
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <MicroLabPoolMonitor
+          onControlPool={vi.fn().mockResolvedValue(null)}
+          onRequestCancelPool={vi.fn()}
+          onRetryPool={onRetryPool}
+          onSelectShard={vi.fn()}
+          poolDetails={{ "pool-failed-7": makePoolDetail({ pool_id: "pool-failed-7", failed_tasks: 3 }) }}
+          pools={[failedPool, okPool]}
+          selectedShardKey={null}
+        />,
+      );
+    });
+
+    const retryButtons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter((b) =>
+      b.textContent?.includes("Retry failed shards"),
+    );
+    expect(retryButtons).toHaveLength(1);
+    await act(async () => {
+      retryButtons[0]!.click();
+    });
+    expect(onRetryPool).toHaveBeenCalledTimes(1);
+    expect(onRetryPool).toHaveBeenCalledWith("pool-failed-7");
+  });
+});

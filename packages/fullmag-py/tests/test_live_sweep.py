@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import struct
 import threading
 import time
 from pathlib import Path
@@ -595,4 +596,145 @@ def test_sweep_retries_transient_503_with_refresh_but_fails_closed_on_physics_er
                 )
             assert caught.value.results[0].attempts == 1
             assert refresh_count == 0
+
+
+def test_sweep_writes_parametric_zarr_preserving_descending_order_and_provenance(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FULLMAG_URL", raising=False)
+    zarr_dir = tmp_path / "bias_scan.zarr"
+    descending_fields = [0.30, 0.20, 0.10]
+
+    with StagingWorkerSession(expected_token="tok-zarr", resolved_device="gpu") as worker:
+        results = fm.sweep(
+            _point,
+            groups=[SweepTarget(url=worker.url, token="tok-zarr", worker_id="w-zarr")],
+            H=descending_fields,
+            parametric_zarr=zarr_dir,
+        )
+
+    assert [r.value for r in results] == [0.60, 0.40, 0.20]
+
+    root_meta = json.loads((zarr_dir / "zarr.json").read_text(encoding="utf-8"))
+    assert root_meta["zarr_format"] == 3
+    assert root_meta["node_type"] == "group"
+
+    cube_meta = json.loads(
+        (zarr_dir / "parametric_cube" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert cube_meta["zarr_format"] == 3
+    assert cube_meta["node_type"] == "group"
+    assert cube_meta["attributes"]["schema"] == "fullmag.parametric_cube.v1"
+    assert cube_meta["attributes"]["status"] == "complete"
+    assert cube_meta["attributes"]["failed_case_indices"] == []
+
+    manifest = json.loads(
+        (zarr_dir / "fullmag-study-manifest.v1.json").read_text(encoding="utf-8")
+    )
+    assert manifest["schema"] == "fullmag.study_manifest.v1"
+    assert manifest["cube_schema"] == "fullmag.parametric_cube.v1"
+    assert manifest["status"] == "complete"
+    assert manifest["case_count"] == 3
+    assert manifest["completed_cases"] == 3
+    assert manifest["failed_cases"] == 0
+    assert manifest["failed_case_indices"] == []
+    assert manifest["axes"][0]["name"] == "H"
+    assert manifest["axes"][0]["array_name"] == "axis_00_H"
+    assert manifest["axes"][0]["ordering"] == "declared"
+    assert manifest["axes"][0]["shape"] == [3]
+
+    # Axis binary chunk MUST preserve exact declared descending order (NEVER sorted ascending!).
+    axis_meta = json.loads(
+        (zarr_dir / "parametric_cube" / "axes" / "axis_00_H" / "zarr.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert axis_meta["zarr_format"] == 3
+    assert axis_meta["node_type"] == "array"
+    assert axis_meta["data_type"] == "float64"
+    assert axis_meta["shape"] == [3]
+    assert axis_meta["attributes"]["ordering"] == "declared"
+    raw_axis = (zarr_dir / "parametric_cube" / "axes" / "axis_00_H" / "c" / "0").read_bytes()
+    assert list(struct.unpack("<3d", raw_axis)) == pytest.approx(descending_fields)
+
+    assert len(manifest["cases"]) == 3
+    for idx, slot in enumerate(manifest["cases"]):
+        assert slot["case_index"] == idx
+        assert slot["status"] == "completed"
+        assert slot["requested_execution"]["device"] == "auto"
+        assert slot["resolved_execution"]["device"] == "gpu"
+
+    staging_dir = zarr_dir / ".staging"
+    assert not staging_dir.exists() or not any(staging_dir.iterdir())
+
+
+def test_sweep_writes_partial_and_failed_parametric_zarr_with_failed_case_indices(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FULLMAG_URL", raising=False)
+    partial_dir = tmp_path / "partial_scan.zarr"
+    descending_fields = [0.40, 0.20, 0.00]
+
+    def flaky_descending(H: float) -> float:
+        if abs(H - 0.20) < 1e-9:
+            raise ValueError("unstable switching point")
+        return _point(H)
+
+    with StagingWorkerSession(expected_token="tok-partial", resolved_device="gpu") as worker:
+        results = fm.sweep(
+            flaky_descending,
+            groups=[SweepTarget(url=worker.url, token="tok-partial", worker_id="w-partial")],
+            H=descending_fields,
+            raise_on_error=False,
+            parametric_zarr=partial_dir,
+        )
+
+    assert [r.ok for r in results] == [True, False, True]
+
+    manifest = json.loads(
+        (partial_dir / "fullmag-study-manifest.v1.json").read_text(encoding="utf-8")
+    )
+    assert manifest["status"] == "partial"
+    assert manifest["case_count"] == 3
+    assert manifest["completed_cases"] == 2
+    assert manifest["failed_cases"] == 1
+    assert manifest["failed_case_indices"] == [1]
+    assert manifest["cases"][0]["status"] == "completed"
+    assert manifest["cases"][1]["status"] == "failed"
+    assert "unstable switching point" in manifest["cases"][1]["failure"]["message"]
+    assert manifest["cases"][2]["status"] == "completed"
+
+    cube_meta = json.loads(
+        (partial_dir / "parametric_cube" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert cube_meta["attributes"]["status"] == "partial"
+    assert cube_meta["attributes"]["failed_case_indices"] == [1]
+
+    raw_axis = (partial_dir / "parametric_cube" / "axes" / "axis_00_H" / "c" / "0").read_bytes()
+    assert list(struct.unpack("<3d", raw_axis)) == pytest.approx(descending_fields)
+
+    # All-failed sweep -> status == "failed" and still persists before raising SweepError.
+    failed_dir = tmp_path / "all_failed.zarr"
+
+    def always_fail(H: float) -> float:
+        raise RuntimeError(f"solver failed at H={H}")
+
+    with StagingWorkerSession(expected_token="tok-fail", resolved_device="gpu") as worker:
+        with pytest.raises(SweepError):
+            fm.sweep(
+                always_fail,
+                groups=[SweepTarget(url=worker.url, token="tok-fail", worker_id="w-fail")],
+                H=[0.50, 0.10],
+                raise_on_error=True,
+                parametric_zarr=failed_dir,
+            )
+
+    failed_manifest = json.loads(
+        (failed_dir / "fullmag-study-manifest.v1.json").read_text(encoding="utf-8")
+    )
+    assert failed_manifest["status"] == "failed"
+    assert failed_manifest["completed_cases"] == 0
+    assert failed_manifest["failed_cases"] == 2
+    assert failed_manifest["failed_case_indices"] == [0, 1]
+
 

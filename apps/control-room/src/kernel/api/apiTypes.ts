@@ -2071,12 +2071,16 @@ export interface MicroLabPoolInputFile {
   readonly expected_sha256?: string;
 }
 
+export type MicroLabShardArtifactCarrySpec = components["schemas"]["ShardArtifactCarrySpec"];
+
 export interface MicroLabPoolTaskSpec {
   readonly shard_id: string;
   readonly label: string;
   readonly script_source: string;
   readonly input_files?: readonly MicroLabPoolInputFile[];
   readonly parameters?: Record<string, unknown>;
+  readonly depends_on_shards?: readonly string[];
+  readonly carry_artifacts_from?: readonly MicroLabShardArtifactCarrySpec[];
 }
 
 export interface MicroLabCreatePoolRequest {
@@ -2154,6 +2158,19 @@ export interface MicroLabPoolDetail extends MicroLabPoolSummary {
   readonly workers: readonly MicroLabPoolWorkerStatus[];
   readonly shards: readonly MicroLabPoolShardStatus[];
 }
+
+export type SweepStatePolicyKind = components["schemas"]["SweepStatePolicyKind"];
+export type SweepInvalidationScope = components["schemas"]["SweepInvalidationScope"];
+export type SubmitStudySweepDagRequest = components["schemas"]["SubmitStudySweepDagRequest"];
+export type StudySweepDagPlanPreview = components["schemas"]["StudySweepDagPlanPreview"];
+export type PilotSizingEstimate = components["schemas"]["PilotSizingEstimate"];
+export type RetryStudySweepCasesRequest = components["schemas"]["RetryStudySweepCasesRequest"];
+export type StudySweepDagRunResponse = Omit<
+  components["schemas"]["StudySweepDagRunResponse"],
+  "pool"
+> & {
+  readonly pool: MicroLabPoolDetail;
+};
 
 export type EngineTarget = "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
 export type LocalExecutionLane = "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";

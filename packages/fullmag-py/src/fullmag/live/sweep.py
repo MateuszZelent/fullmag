@@ -15,9 +15,13 @@ import hashlib
 import http.client
 import inspect
 import json
+import math
+import os
 import queue
+import re
 import socket
 import ssl
+import struct
 import threading
 import time
 import traceback
@@ -151,6 +155,7 @@ def sweep(
     point_files: Optional[PointFilesSpec] = None,
     output_dir: Optional[Union[str, Path]] = None,
     collect_files: Optional[CollectFilesSpec] = None,
+    parametric_zarr: Optional[Union[str, Path]] = None,
     max_retries: int = 2,
     retry_backoff_s: float = 0.25,
     command_timeout: Optional[float] = None,
@@ -164,7 +169,10 @@ def sweep(
     reset, optional ``shared_files`` (once per worker session) and ``point_files``
     (such as relaxed equilibrium ``.zarr`` directories or archives) are staged
     and verified via SHA-256, and any ``collect_files`` are downloaded to
-    ``output_dir / f"point_{index:04d}"``.
+    ``output_dir / f"point_{index:04d}"``. When ``parametric_zarr`` is provided,
+    an atomic Zarr v3 ``<stem>.zarr/parametric_cube`` archive and study manifest
+    are written preserving the exact declared point ordering and per-case
+    requested vs. resolved execution provenance.
     """
     import fullmag as fm
 
@@ -231,6 +239,7 @@ def sweep(
         error: BaseException,
         run_id: Optional[str] = None,
     ) -> None:
+        req_dev = (device or target.requested_device or "auto").strip().lower()
         record_point_result(
             index,
             SweepResult(
@@ -243,6 +252,18 @@ def sweep(
                 traceback=traceback.format_exc(),
                 worker_id=target.worker_id,
                 attempts=attempts,
+                provenance={
+                    "group": target.url,
+                    "worker_id": target.worker_id,
+                    "task_id": target.task_id,
+                    "run_id": run_id,
+                    "requested_execution": {
+                        "backend": "auto",
+                        "device": req_dev,
+                        "precision": "auto",
+                    },
+                    "resolved_execution": None,
+                },
             ),
         )
 
@@ -425,6 +446,13 @@ def sweep(
         )
         raise RuntimeError(
             f"fm.sweep() could not evaluate points {missing}; no group accepted them ({reasons})"
+        )
+    if parametric_zarr is not None:
+        _write_parametric_cube_zarr(
+            zarr_root=Path(parametric_zarr),
+            points=resolved,
+            results=final,
+            explicit_device=device,
         )
     if raise_on_error and any(not result.ok for result in final):
         raise SweepError(final)
@@ -997,3 +1025,566 @@ def _download_one_file(session: Any, remote_rel: str, point_dir: Path) -> Path:
     tmp_dest.write_bytes(response.body)
     tmp_dest.replace(dest)
     return dest
+
+
+# ---- unified <stem>.zarr/parametric_cube writer (ADR 0093, spec §3) ------
+
+_ZARR_FORMAT_V3 = 3
+_STUDY_MANIFEST_SCHEMA_V1 = "fullmag.study_manifest.v1"
+_PARAMETRIC_CUBE_SCHEMA_V1 = "fullmag.parametric_cube.v1"
+_AXIS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EQUILIBRIUM_SCALAR_SPECS: tuple[tuple[str, str], ...] = (
+    ("e_total_j", "J"),
+    ("e_zeeman_j", "J"),
+    ("e_demag_j", "J"),
+    ("e_exchange_j", "J"),
+    ("e_anisotropy_j", "J"),
+    ("e_dmi_j", "J"),
+    ("max_torque_a_per_m", "A/m"),
+)
+_SPECTRUM_SPECS: tuple[tuple[str, str], ...] = (
+    ("freq_hz", "Hz"),
+    ("linewidth_hz", "Hz"),
+    ("eta_fmr", "1"),
+    ("bls_intensity", "1"),
+    ("ipr", "1"),
+    ("v_group_m_per_s", "m/s"),
+    ("ellipticity", "1"),
+)
+
+
+def _zarr_v3_group(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "zarr_format": _ZARR_FORMAT_V3,
+        "node_type": "group",
+        "attributes": dict(attributes),
+    }
+
+
+def _zarr_v3_array(
+    *,
+    shape: Sequence[int],
+    chunk_shape: Sequence[int],
+    data_type: str,
+    fill_value: Any,
+    chunk_key_encoding_name: str = "default",
+    chunk_key_separator: str = "/",
+    attributes: Mapping[str, Any] = (),
+) -> dict[str, Any]:
+    bytes_codec: dict[str, Any] = (
+        {"name": "bytes"}
+        if data_type == "uint8"
+        else {"name": "bytes", "configuration": {"endian": "little"}}
+    )
+    return {
+        "zarr_format": _ZARR_FORMAT_V3,
+        "node_type": "array",
+        "shape": list(shape),
+        "data_type": data_type,
+        "chunk_grid": {
+            "name": "regular",
+            "configuration": {"chunk_shape": list(chunk_shape)},
+        },
+        "chunk_key_encoding": {
+            "name": chunk_key_encoding_name,
+            "configuration": {"separator": chunk_key_separator},
+        },
+        "fill_value": fill_value,
+        "codecs": [bytes_codec],
+        "attributes": dict(attributes),
+    }
+
+
+def _atomic_write_bytes(zarr_root: Path, target_path: Path, data: bytes) -> None:
+    staging_dir = zarr_root / ".staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = staging_dir / f"stage-{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_json(zarr_root: Path, target_path: Path, payload: Any) -> None:
+    encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(zarr_root, target_path, encoded)
+
+
+def _sanitize_axis_name(raw_name: str, index: int, used: set[str]) -> str:
+    candidate = raw_name if _AXIS_NAME_RE.match(raw_name) else re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+    if not candidate or not (candidate[0].isalpha() or candidate[0] == "_"):
+        candidate = f"axis_{index:02d}_{candidate}" if candidate else f"axis_{index:02d}"
+    base = candidate
+    suffix = 1
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _extract_axis_column(
+    points: Sequence[Mapping[str, Any]],
+    key: str,
+) -> tuple[int, list[float], Optional[list[str]]]:
+    raw_values = [pt.get(key) for pt in points]
+    first_non_none = next((v for v in raw_values if v is not None), None)
+
+    if isinstance(first_non_none, (list, tuple)) and first_non_none:
+        width = len(first_non_none)
+        flat: list[float] = []
+        valid_vec = True
+        for val in raw_values:
+            if isinstance(val, (list, tuple)) and len(val) == width:
+                for comp in val:
+                    if isinstance(comp, bool) or not isinstance(comp, (int, float)):
+                        valid_vec = False
+                        break
+                    fcomp = float(comp)
+                    flat.append(fcomp if math.isfinite(fcomp) else float("nan"))
+            else:
+                valid_vec = False
+            if not valid_vec:
+                break
+        if valid_vec:
+            return width, flat, None
+
+    scalar_values: list[float] = []
+    all_numeric = True
+    for val in raw_values:
+        if val is None:
+            scalar_values.append(float("nan"))
+        elif not isinstance(val, bool) and isinstance(val, (int, float)):
+            fval = float(val)
+            scalar_values.append(fval if math.isfinite(fval) else float("nan"))
+        else:
+            all_numeric = False
+            break
+    if all_numeric:
+        return 1, scalar_values, None
+
+    labels = ["" if v is None else str(v) for v in raw_values]
+    return 1, [float(i) for i in range(len(points))], labels
+
+
+def _write_parametric_cube_zarr(
+    *,
+    zarr_root: Path,
+    points: Sequence[Mapping[str, Any]],
+    results: Sequence[SweepResult],
+    explicit_device: Optional[str],
+) -> None:
+    if zarr_root.exists() and not zarr_root.is_dir():
+        raise ValueError(f"parametric_zarr path exists and is not a directory: {zarr_root}")
+    zarr_root.mkdir(parents=True, exist_ok=True)
+
+    case_count = len(points)
+    k_count = 1
+    mode_count = 0
+    dataset_id = zarr_root.name[:-5] if zarr_root.name.endswith(".zarr") else zarr_root.name
+    dataset_id = dataset_id.strip() or "imperative_sweep"
+    sweep_node_id = "imperative_sweep"
+
+    # Collect declared parameter keys in exact first-seen order (never sorted).
+    declared_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for pt in points:
+        for key in pt.keys():
+            skey = str(key)
+            if skey not in seen_keys:
+                seen_keys.add(skey)
+                declared_keys.append(skey)
+    if not declared_keys:
+        declared_keys = ["case_index"]
+
+    # 1. Root & subgroup Zarr v3 group metadata.
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "zarr.json",
+        _zarr_v3_group(
+            {
+                "schema": _STUDY_MANIFEST_SCHEMA_V1,
+                "dataset_id": dataset_id,
+                "sweep_node_id": sweep_node_id,
+            }
+        ),
+    )
+    for rel_group in (
+        "parametric_cube/axes/zarr.json",
+        "parametric_cube/equilibrium_scalars/zarr.json",
+        "parametric_cube/spectrum/zarr.json",
+        "parametric_cube/tracking/zarr.json",
+        "fields/zarr.json",
+    ):
+        _atomic_write_json(zarr_root, zarr_root / rel_group, _zarr_v3_group({}))
+
+    # 2. Axis coordinate arrays in exact declared order (NEVER sorted ascending!).
+    axes_manifest: list[dict[str, Any]] = []
+    used_axis_names: set[str] = set()
+    for idx, raw_key in enumerate(declared_keys):
+        axis_name = _sanitize_axis_name(raw_key, idx, used_axis_names)
+        array_name = f"axis_{idx:02d}_{axis_name}"
+        if raw_key == "case_index" and not any("case_index" in pt for pt in points):
+            components, values_si, raw_labels = 1, [float(i) for i in range(case_count)], None
+        else:
+            components, values_si, raw_labels = _extract_axis_column(points, raw_key)
+        array_shape = [case_count] if components == 1 else [case_count, components]
+        axis_attrs: dict[str, Any] = {
+            "name": axis_name,
+            "si_unit": "1",
+            "display_unit": "1",
+            "components_per_entry": components,
+            "declared_shape": [case_count],
+            "ordering": "declared",
+        }
+        if raw_labels is not None:
+            axis_attrs["raw_values"] = raw_labels
+        axis_dir = zarr_root / "parametric_cube" / "axes" / array_name
+        _atomic_write_json(
+            zarr_root,
+            axis_dir / "zarr.json",
+            _zarr_v3_array(
+                shape=array_shape,
+                chunk_shape=array_shape,
+                data_type="float64",
+                fill_value="NaN",
+                attributes=axis_attrs,
+            ),
+        )
+        chunk_rel = Path("c") / "0" if components == 1 else Path("c") / "0" / "0"
+        _atomic_write_bytes(
+            zarr_root,
+            axis_dir / chunk_rel,
+            struct.pack(f"<{len(values_si)}d", *values_si),
+        )
+        axes_manifest.append(
+            {
+                "index": idx,
+                "name": axis_name,
+                "array_name": array_name,
+                "si_unit": "1",
+                "display_unit": "1",
+                "components_per_entry": components,
+                "shape": [case_count],
+                "ordering": "declared",
+            }
+        )
+
+    # K0 reciprocal-space axis arrays (k_vec [1, 3], k_path_s [1]).
+    k_vec_dir = zarr_root / "parametric_cube" / "axes" / "k_vec"
+    _atomic_write_json(
+        zarr_root,
+        k_vec_dir / "zarr.json",
+        _zarr_v3_array(
+            shape=[k_count, 3],
+            chunk_shape=[k_count, 3],
+            data_type="float64",
+            fill_value="NaN",
+            attributes={"si_unit": "rad/m", "ordering": "declared"},
+        ),
+    )
+    _atomic_write_bytes(zarr_root, k_vec_dir / "c" / "0" / "0", struct.pack("<3d", 0.0, 0.0, 0.0))
+
+    k_path_dir = zarr_root / "parametric_cube" / "axes" / "k_path_s"
+    _atomic_write_json(
+        zarr_root,
+        k_path_dir / "zarr.json",
+        _zarr_v3_array(
+            shape=[k_count],
+            chunk_shape=[k_count],
+            data_type="float64",
+            fill_value="NaN",
+            attributes={"si_unit": "rad/m", "ordering": "declared"},
+        ),
+    )
+    _atomic_write_bytes(zarr_root, k_path_dir / "c" / "0", struct.pack("<1d", 0.0))
+
+    # 3. Sparse Zarr v3 metadata for equilibrium_scalars, spectrum, tracking, and fields.
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "equilibrium_scalars" / "m_avg" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, 3],
+            chunk_shape=[1, 3],
+            data_type="float64",
+            fill_value="NaN",
+            attributes={"si_unit": "1", "component_order": ["x", "y", "z"]},
+        ),
+    )
+    for scalar_name, si_unit in _EQUILIBRIUM_SCALAR_SPECS:
+        _atomic_write_json(
+            zarr_root,
+            zarr_root / "parametric_cube" / "equilibrium_scalars" / scalar_name / "zarr.json",
+            _zarr_v3_array(
+                shape=[case_count],
+                chunk_shape=[1],
+                data_type="float64",
+                fill_value="NaN",
+                attributes={"si_unit": si_unit},
+            ),
+        )
+    for spec_name, si_unit in _SPECTRUM_SPECS:
+        _atomic_write_json(
+            zarr_root,
+            zarr_root / "parametric_cube" / "spectrum" / spec_name / "zarr.json",
+            _zarr_v3_array(
+                shape=[case_count, k_count, mode_count],
+                chunk_shape=[1, k_count, max(1, mode_count)],
+                data_type="float64",
+                fill_value="NaN",
+                attributes={"si_unit": si_unit},
+            ),
+        )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "branch_id" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, k_count, mode_count],
+            chunk_shape=[case_count, k_count, max(1, mode_count)],
+            data_type="int32",
+            fill_value=-1,
+            attributes={"si_unit": "1"},
+        ),
+    )
+    edge_axis0_steps = max(0, case_count - 1)
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "overlap_prev_axis0" / "zarr.json",
+        _zarr_v3_array(
+            shape=[edge_axis0_steps, k_count, mode_count],
+            chunk_shape=[max(1, edge_axis0_steps), k_count, max(1, mode_count)],
+            data_type="float64",
+            fill_value="NaN",
+            attributes={"si_unit": "1"},
+        ),
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "overlap_prev_k" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, 0, mode_count],
+            chunk_shape=[case_count, 1, max(1, mode_count)],
+            data_type="float64",
+            fill_value="NaN",
+            attributes={"si_unit": "1"},
+        ),
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "field_retained_mask" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, k_count, mode_count],
+            chunk_shape=[1, k_count, max(1, mode_count)],
+            data_type="uint8",
+            fill_value=0,
+            attributes={"si_unit": "1"},
+        ),
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "switching_boundaries.v1.json",
+        [],
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "tracking" / "plaquette_holonomy.v1.json",
+        [],
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "fields" / "equilibrium_m" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, 0, 3],
+            chunk_shape=[1, 1, 3],
+            data_type="float64",
+            fill_value="NaN",
+            chunk_key_encoding_name="v2",
+            chunk_key_separator=".",
+            attributes={"si_unit": "1", "component_order": ["x", "y", "z"]},
+        ),
+    )
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "fields" / "eigenmodes_dm" / "zarr.json",
+        _zarr_v3_array(
+            shape=[case_count, k_count, mode_count, 0, 3],
+            chunk_shape=[1, 1, 1, 1, 3],
+            data_type="complex64",
+            fill_value=["NaN", "NaN"],
+            chunk_key_encoding_name="v2",
+            chunk_key_separator=".",
+            attributes={"si_unit": "1", "component_order": ["x", "y", "z"]},
+        ),
+    )
+
+    # 4. Assemble per-case slots, optional scalar chunks, and provenance records.
+    completed_cases = 0
+    failed_cases = 0
+    failed_case_indices: list[int] = []
+    case_slots: list[dict[str, Any]] = []
+    default_req_device = (explicit_device or "auto").strip().lower()
+
+    for res in results:
+        prov = res.provenance if isinstance(res.provenance, Mapping) else {}
+        req_exec = (
+            dict(prov["requested_execution"])
+            if isinstance(prov.get("requested_execution"), Mapping)
+            else {"backend": "auto", "device": default_req_device, "precision": "auto"}
+        )
+        res_exec = (
+            dict(prov["resolved_execution"])
+            if isinstance(prov.get("resolved_execution"), Mapping)
+            else None
+        )
+        if res.ok:
+            completed_cases += 1
+            if isinstance(res.value, Mapping):
+                m_avg = res.value.get("m_avg")
+                if (
+                    isinstance(m_avg, (list, tuple))
+                    and len(m_avg) == 3
+                    and all(
+                        not isinstance(c, bool) and isinstance(c, (int, float)) and math.isfinite(float(c))
+                        for c in m_avg
+                    )
+                ):
+                    _atomic_write_bytes(
+                        zarr_root,
+                        zarr_root
+                        / "parametric_cube"
+                        / "equilibrium_scalars"
+                        / "m_avg"
+                        / "c"
+                        / str(res.index)
+                        / "0",
+                        struct.pack("<3d", float(m_avg[0]), float(m_avg[1]), float(m_avg[2])),
+                    )
+                for scalar_name, _ in _EQUILIBRIUM_SCALAR_SPECS:
+                    sval = res.value.get(scalar_name)
+                    if (
+                        not isinstance(sval, bool)
+                        and isinstance(sval, (int, float))
+                        and math.isfinite(float(sval))
+                    ):
+                        _atomic_write_bytes(
+                            zarr_root,
+                            zarr_root
+                            / "parametric_cube"
+                            / "equilibrium_scalars"
+                            / scalar_name
+                            / "c"
+                            / str(res.index),
+                            struct.pack("<1d", float(sval)),
+                        )
+            slot: dict[str, Any] = {
+                "case_index": res.index,
+                "status": "completed",
+                "case_id": f"case_{res.index:04d}",
+                "requested_execution": req_exec,
+                "resolved_execution": res_exec,
+                "equilibrium_m_retained": False,
+                "retained_mode_chunks": 0,
+                "committed_at_revision": 1,
+            }
+        else:
+            failed_cases += 1
+            failed_case_indices.append(res.index)
+            err = res.error
+            slot = {
+                "case_index": res.index,
+                "status": "failed",
+                "case_id": f"case_{res.index:04d}",
+                "requested_execution": req_exec,
+                "resolved_execution": res_exec,
+                "failure": {
+                    "code": type(err).__name__ if err is not None else "SweepCaseFailed",
+                    "message": str(err) if err is not None else "Sweep case failed",
+                    **({"details": res.traceback} if res.traceback else {}),
+                },
+                "equilibrium_m_retained": False,
+                "retained_mode_chunks": 0,
+                "committed_at_revision": 1,
+            }
+        case_slots.append(slot)
+
+    if completed_cases == case_count:
+        cube_status = "complete"
+    elif completed_cases > 0:
+        cube_status = "partial"
+    else:
+        cube_status = "failed"
+
+    field_retention = {
+        "policy": "spectrum_only",
+        "top_k": None,
+        "stride": None,
+        "store_equilibrium_m": False,
+    }
+
+    manifest = {
+        "schema": _STUDY_MANIFEST_SCHEMA_V1,
+        "cube_schema": _PARAMETRIC_CUBE_SCHEMA_V1,
+        "dataset_id": dataset_id,
+        "sweep_node_id": sweep_node_id,
+        "revision": 1,
+        "status": cube_status,
+        "case_count": case_count,
+        "k_count": k_count,
+        "mode_count": mode_count,
+        "completed_cases": completed_cases,
+        "failed_cases": failed_cases,
+        "pending_cases": 0,
+        "failed_case_indices": failed_case_indices,
+        "retained_mode_field_chunks": 0,
+        "axes": axes_manifest,
+        "field_retention": field_retention,
+        "invalidation_scope": "equilibrium_fixed_mesh",
+        "state_policy": "independent",
+        "has_tracking": False,
+        "switching_boundary_count": 0,
+        "plaquette_holonomy_warning_count": 0,
+        "cases": case_slots,
+    }
+
+    # 5. Single authoritative commit barrier: publish manifest FIRST, then parametric_cube/zarr.json.
+    _atomic_write_json(zarr_root, zarr_root / "fullmag-study-manifest.v1.json", manifest)
+    _atomic_write_json(
+        zarr_root,
+        zarr_root / "parametric_cube" / "zarr.json",
+        _zarr_v3_group(
+            {
+                "schema": _PARAMETRIC_CUBE_SCHEMA_V1,
+                "dataset_id": dataset_id,
+                "sweep_node_id": sweep_node_id,
+                "revision": 1,
+                "status": cube_status,
+                "case_count": case_count,
+                "k_count": k_count,
+                "mode_count": mode_count,
+                "completed_cases": completed_cases,
+                "failed_cases": failed_cases,
+                "pending_cases": 0,
+                "failed_case_indices": failed_case_indices,
+                "retained_mode_field_chunks": 0,
+                "field_retention": field_retention,
+                "invalidation_scope": "equilibrium_fixed_mesh",
+                "state_policy": "independent",
+                "has_tracking": False,
+            }
+        ),
+    )
+
+    staging_dir = zarr_root / ".staging"
+    try:
+        staging_dir.rmdir()
+    except OSError:
+        pass

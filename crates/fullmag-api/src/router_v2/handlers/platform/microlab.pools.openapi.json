@@ -173,7 +173,15 @@
                         }
                       }
                     },
-                    "parameters": {}
+                    "parameters": {},
+                    "depends_on_shards": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    },
+                    "carry_artifacts_from": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/ShardArtifactCarrySpec" }
+                    }
                   }
                 }
               }

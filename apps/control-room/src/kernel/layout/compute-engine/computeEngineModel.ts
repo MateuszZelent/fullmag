@@ -8,12 +8,27 @@ import type {
   MicroLabRequestedDevice,
   RemoteEnginePolicy,
   StageFamilyId,
+  StudySweepDagPlanPreview,
+  SubmitStudySweepDagRequest,
+  SweepStatePolicyKind,
 } from "@/kernel/api/apiTypes";
 import {
   primaryRunnerDevice,
   runnerSupportsCapability,
   type RunnerConfiguration,
 } from "@/kernel/api/microLabRunners";
+import {
+  readStudyStageSource,
+  type StudyPipelineSweepNodeSnapshot,
+  type StudyPipelineTreeNode,
+} from "@/shared/domain/study/studyStageSource";
+import {
+  computeEffectiveSweepParallelism,
+  computeSweepAxisCaseCount,
+  inferSweepInvalidationScope,
+  MAX_SWEEP_WORKERS,
+  type ResolvedSweepInvalidationScope,
+} from "@/shared/domain/study/sweepLoopModel";
 
 export interface ReservedDurationPreset {
   readonly minutes: number;
@@ -546,4 +561,261 @@ export function groupCatalogStages(
       );
     }),
   }));
+}
+
+export interface ActiveStudySweepSummary {
+  readonly sweepNodeId: string;
+  readonly label: string;
+  readonly totalCases: number;
+  readonly statePolicyKind: SweepStatePolicyKind;
+  readonly invalidationScope: ResolvedSweepInvalidationScope;
+  readonly defaultMaxWorkers: number;
+  readonly hasStatelessDownstreamStage: boolean;
+  readonly sequentialPrefixUntilStageId: string | null;
+  readonly stageCount: number;
+  readonly axesSummary: string;
+  readonly sceneRevision: number | null;
+}
+
+export interface StudySweepPoolPreviewSummary {
+  readonly totalCases: number;
+  readonly requestedMaxWorkers: number;
+  readonly effectiveMaxWorkers: number;
+  readonly statePolicy: SweepStatePolicyKind;
+  readonly invalidationScope: ResolvedSweepInvalidationScope;
+  readonly sharedMeshPinned: boolean;
+  readonly clampingReason: string | null;
+  readonly isSequentialContinuation: boolean;
+  readonly headline: string;
+  readonly clampingExplanation: string | null;
+  readonly stagesPerCase: number;
+  readonly totalDagShards: number;
+}
+
+export function extractSceneRevision(scene: unknown): number | null {
+  const root = record(scene);
+  const candidate = root.revision ?? root.scene_revision ?? record(root.scene).revision;
+  return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 0
+    ? candidate
+    : null;
+}
+
+function findFirstEnabledSweepNode(
+  nodes: readonly StudyPipelineTreeNode[],
+): StudyPipelineSweepNodeSnapshot | null {
+  for (const node of nodes) {
+    if (node.nodeKind === "sweep") {
+      if (node.sweep.enabled) return node.sweep;
+      continue;
+    }
+    if (node.nodeKind === "group" && node.enabled) {
+      const nested = findFirstEnabledSweepNode(node.children);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function flattenEnabledComputeStages(
+  nodes: readonly StudyPipelineTreeNode[],
+): Array<{ readonly stageId: string; readonly stageKind: string }> {
+  const out: Array<{ readonly stageId: string; readonly stageKind: string }> = [];
+  for (const node of nodes) {
+    if (node.nodeKind === "stage") {
+      if (!node.entry.enabled) continue;
+      const rawKind = node.entry.stageKind ?? "";
+      const normalized = normalizeStageKindForUi(rawKind);
+      if (!normalized || PIPELINE_CONFIG_KIND_SET.has(normalized)) continue;
+      const rawId =
+        typeof node.entry.payload.id === "string"
+          ? node.entry.payload.id
+          : typeof node.entry.queueId === "string"
+            ? node.entry.queueId
+            : `stage-${node.entryIndex}`;
+      out.push({ stageId: rawId, stageKind: normalized });
+    } else if (node.nodeKind === "group" && node.enabled) {
+      out.push(...flattenEnabledComputeStages(node.children));
+    }
+  }
+  return out;
+}
+
+export function extractActiveSweepLoopFromScene(scene: unknown): ActiveStudySweepSummary | null {
+  const root = record(scene);
+  const study = root.study ?? record(root.scene).study ?? root;
+  const source = readStudyStageSource(study);
+  if (source.kind !== "pipeline" || !source.treeNodes?.length) return null;
+  const sweep = findFirstEnabledSweepNode(source.treeNodes);
+  if (!sweep) return null;
+
+  const caseCountResult = computeSweepAxisCaseCount(sweep.axes, sweep.combinator);
+  const totalCases = Math.max(1, caseCountResult.count || 1);
+  const computeStages = flattenEnabledComputeStages(sweep.children);
+  const sequentialPrefixUntilStageId =
+    sweep.state_policy.kind === "pipelined_continuation"
+      ? sweep.state_policy.sequential_prefix_until_stage_id
+      : null;
+
+  let hasStatelessDownstreamStage = false;
+  if (sweep.state_policy.kind === "pipelined_continuation") {
+    const prefixIdx = computeStages.findIndex((s) => s.stageId === sequentialPrefixUntilStageId);
+    hasStatelessDownstreamStage =
+      prefixIdx >= 0
+        ? prefixIdx < computeStages.length - 1
+        : computeStages.length > 1;
+  } else if (sweep.state_policy.kind === "independent") {
+    hasStatelessDownstreamStage = computeStages.length > 0;
+  }
+
+  const rawMaxWorkers = sweep.compute_routing?.max_workers;
+  const defaultMaxWorkers =
+    typeof rawMaxWorkers === "number" && Number.isFinite(rawMaxWorkers) && rawMaxWorkers >= 1
+      ? Math.min(MAX_SWEEP_WORKERS, Math.round(rawMaxWorkers))
+      : 4;
+
+  const axesSummary = sweep.axes
+    .map((axis) => `${axis.name || "axis"} (${axis.values_si.length || 0})`)
+    .join(" × ");
+
+  return {
+    sweepNodeId: sweep.id,
+    label: sweep.label || sweep.id,
+    totalCases,
+    statePolicyKind: sweep.state_policy.kind,
+    invalidationScope: inferSweepInvalidationScope(sweep.axes, sweep.invalidation_scope),
+    defaultMaxWorkers,
+    hasStatelessDownstreamStage,
+    sequentialPrefixUntilStageId,
+    stageCount: Math.max(1, computeStages.length),
+    axesSummary: axesSummary || "1 axis",
+    sceneRevision: extractSceneRevision(scene),
+  };
+}
+
+function formatRequestedDeviceTag(device: MicroLabRequestedDevice): string {
+  switch (device) {
+    case "gpu":
+      return "GPU";
+    case "cpu":
+      return "CPU";
+    case "auto":
+      return "Auto";
+  }
+}
+
+export function computeStudySweepPoolPreview(input: {
+  readonly sweep: ActiveStudySweepSummary;
+  readonly requestedMaxWorkers: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requestedDevice: MicroLabRequestedDevice;
+  readonly serverPlan?: StudySweepDagPlanPreview | null;
+}): StudySweepPoolPreviewSummary {
+  const { sweep, partition, requestedDevice, serverPlan } = input;
+  const clampedRequested = Math.max(
+    1,
+    Math.min(MAX_SWEEP_WORKERS, Math.round(input.requestedMaxWorkers || 1)),
+  );
+  const localPolicy =
+    sweep.statePolicyKind === "pipelined_continuation"
+      ? {
+          kind: "pipelined_continuation" as const,
+          sequential_prefix_until_stage_id: sweep.sequentialPrefixUntilStageId ?? "",
+        }
+      : { kind: sweep.statePolicyKind };
+
+  const localEstimate = computeEffectiveSweepParallelism(
+    localPolicy,
+    sweep.totalCases,
+    clampedRequested,
+    sweep.hasStatelessDownstreamStage,
+  );
+
+  const totalCases = serverPlan?.total_cases ?? sweep.totalCases;
+  const statePolicy = serverPlan?.state_policy ?? sweep.statePolicyKind;
+  const effectiveMaxWorkers =
+    serverPlan && !serverPlan.pilot_only
+      ? serverPlan.effective_max_workers
+      : localEstimate.effectiveWorkers;
+  const clampingReason =
+    serverPlan && !serverPlan.pilot_only
+      ? (serverPlan.clamping_reason ?? null)
+      : localEstimate.clampedReason;
+  const invalidationScope: ResolvedSweepInvalidationScope =
+    serverPlan?.invalidation_scope ?? sweep.invalidationScope;
+  const sharedMeshPinned =
+    serverPlan?.shared_mesh_pinned ??
+    (invalidationScope === "spectral_only" || invalidationScope === "equilibrium_fixed_mesh");
+
+  const isSequentialContinuation =
+    statePolicy === "continuation" ||
+    (effectiveMaxWorkers === 1 && clampingReason === "no_stateless_downstream_stage");
+
+  const deviceTag = formatRequestedDeviceTag(requestedDevice);
+  const headline = isSequentialContinuation
+    ? "1 worker (sequential continuation)"
+    : `${totalCases} ${totalCases === 1 ? "case" : "cases"} · effective ${effectiveMaxWorkers} parallel ${effectiveMaxWorkers === 1 ? "worker" : "workers"} on ${partition} ${deviceTag}`;
+
+  const clampingExplanation =
+    statePolicy === "continuation"
+      ? "Pure Continuation hysteresis sweeps carry magnetization causally from case i−1 to case i, so the pool is clamped to 1 serial worker to preserve physical branch causality."
+      : clampingReason === "no_stateless_downstream_stage"
+        ? "Pipelined Continuation requires at least one stateless downstream stage (such as Eigenmodes or Frequency Response) after the sequential prefix; clamped to 1 serial worker."
+        : null;
+
+  const stagesPerCase = serverPlan?.stages_per_case ?? sweep.stageCount;
+  const totalDagShards = serverPlan?.total_dag_shards ?? totalCases * stagesPerCase;
+
+  return {
+    totalCases,
+    requestedMaxWorkers: clampedRequested,
+    effectiveMaxWorkers,
+    statePolicy,
+    invalidationScope,
+    sharedMeshPinned,
+    clampingReason,
+    isSequentialContinuation,
+    headline,
+    clampingExplanation,
+    stagesPerCase,
+    totalDagShards,
+  };
+}
+
+export function buildSubmitStudySweepDagRequest(input: {
+  readonly sessionId: string;
+  readonly sceneRevision: number;
+  readonly projectId: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requestedDevice: MicroLabRequestedDevice;
+  readonly maxWorkers: number;
+  readonly numCpus: number;
+  readonly memoryGb: number;
+  readonly timeLimit: string;
+  readonly pilotOnly: boolean;
+  readonly sweepNodeId: string;
+  readonly outputDirectory?: string;
+  readonly requestId?: string;
+}): SubmitStudySweepDagRequest {
+  const clampedWorkers = Math.max(
+    1,
+    Math.min(MAX_SWEEP_WORKERS, Math.round(input.maxWorkers || 1)),
+  );
+  const req: SubmitStudySweepDagRequest = {
+    session_id: input.sessionId,
+    scene_revision: input.sceneRevision,
+    request_id: input.requestId ?? crypto.randomUUID(),
+    project_id: input.projectId,
+    partition: input.partition,
+    requested_device: input.requestedDevice,
+    max_workers: clampedWorkers,
+    num_cpus: Math.max(1, Math.round(input.numCpus || 1)),
+    memory_gb: Math.max(1, Math.round(input.memoryGb || 1)),
+    time_limit: input.timeLimit.trim(),
+    pilot_only: input.pilotOnly,
+    sweep_node_id: input.sweepNodeId,
+    ...(input.outputDirectory?.trim()
+      ? { output_directory: input.outputDirectory.trim() }
+      : {}),
+  };
+  return req;
 }

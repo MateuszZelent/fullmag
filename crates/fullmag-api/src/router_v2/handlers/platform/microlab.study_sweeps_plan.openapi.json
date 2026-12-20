@@ -1,0 +1,45 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "summary": "Dry-run compile and validate a Study Sweep DAG execution plan for a committed scene without allocating Slurm resources",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": { "$ref": "#/components/schemas/SubmitStudySweepDagRequest" }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Compiled Study Sweep DAG plan preview",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/StudySweepDagPlanPreview" }
+          }
+        }
+      },
+      "400": {
+        "description": "Invalid sweep request, GPU partition mismatch, or causal continuation violation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "409": {
+        "description": "Stale scene revision or session mismatch",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

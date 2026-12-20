@@ -345,6 +345,10 @@ import {
   PLATFORM_MICROLAB_POOLS_PATH,
   PLATFORM_MICROLAB_POOL_DETAIL_PATH,
   PLATFORM_MICROLAB_POOL_CONTROL_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_STATE_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_POLICY_PATH,
@@ -427,6 +431,7 @@ import type {
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
   MicroLabCreatePoolRequest, MicroLabListPoolsResource, MicroLabPoolControlAction, MicroLabPoolDetail,
+  RetryStudySweepCasesRequest, StudySweepDagPlanPreview, StudySweepDagRunResponse, SubmitStudySweepDagRequest,
   ComputeStageRoutingCatalog, CreateHybridRunRequest, CreateReservationRequest,
   HybridExecutionPlan, HybridRunControlAction, HybridRunDetail, PlanDagRequest,
   RemoteEnginePolicy, RemoteEngineStateResource, ReservationControlRequest, ReservedEngineLease,
@@ -2378,6 +2383,104 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabPoolDetail>(result);
+    },
+    planStudySweep: async (
+      handle: string,
+      body: SubmitStudySweepDagRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagPlanPreview> => {
+      this.requireMicroLabTarget();
+      if (body.requested_device === "gpu" && body.partition !== "proxima") {
+        throw new ControlRoomApiError(
+          "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
+          400,
+          null,
+          "microlab_gpu_partition_required",
+        );
+      }
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
+        {
+          body: body as never,
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagPlanPreview>(result);
+    },
+    launchStudySweep: async (
+      handle: string,
+      body: SubmitStudySweepDagRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      if (body.requested_device === "gpu" && body.partition !== "proxima") {
+        throw new ControlRoomApiError(
+          "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
+          400,
+          null,
+          "microlab_gpu_partition_required",
+        );
+      }
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
+        {
+          body: body as never,
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
+    getStudySweepRun: async (
+      handle: string,
+      poolId: string,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH,
+        {
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
+    retryStudySweepCases: async (
+      handle: string,
+      poolId: string,
+      body: RetryStudySweepCasesRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
+        {
+          body: body as never,
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
     },
     runners: {
       list: async (handle: string, before?: number, signal?: AbortSignal): Promise<RunnerList> => {

@@ -56,6 +56,10 @@ function client() {
     createPool: vi.fn(),
     getPool: vi.fn(),
     controlPool: vi.fn(),
+    planStudySweep: vi.fn(),
+    launchStudySweep: vi.fn(),
+    getStudySweepRun: vi.fn(),
+    retryStudySweepCases: vi.fn(),
   } satisfies ControlRoomApi["microLab"];
 }
 
@@ -566,9 +570,18 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
   await show();
   await act(async () => findButton("Parallel Pool").click());
 
-  // The launch dialog renders in the body portal. verify GPU (forced) locks out CPU-only partitions with DisabledReason
+  // The launch dialog renders in the body portal. Study Sweep DAG is promoted first while the
+  // legacy {{B_EXT_T}} template lives under a collapsed <details>; verify GPU (forced) locks out CPU-only partitions.
   const sheet = document.body.querySelector(".fm-ml-launch-sheet")!;
   expect(sheet).not.toBeNull();
+  expect(sheet.textContent).toContain("Study Sweep DAG");
+  expect(sheet.textContent).toContain("Simulation → Compute Engine");
+  const legacyDetails = sheet.querySelector<HTMLDetailsElement>("details.fm-ml-legacy-pool-details")!;
+  expect(legacyDetails).not.toBeNull();
+  expect(legacyDetails.open).toBe(false);
+  expect(legacyDetails.querySelector("summary")?.textContent).toContain(
+    "Advanced manual script template (legacy)",
+  );
   const cpuTiles = Array.from(sheet.querySelectorAll<HTMLButtonElement>(".fm-ml-partition-tile")).filter(
     (b) => b.textContent?.includes("CPU only"),
   );

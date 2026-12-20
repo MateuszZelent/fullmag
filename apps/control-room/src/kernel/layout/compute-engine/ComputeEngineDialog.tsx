@@ -19,9 +19,11 @@ import { ComputeActivity, Reservations } from "./ComputeActivity";
 import { allocationProblem, matchesAllocation } from "./allocationRules";
 import { ComputeAllocation } from "./ComputeAllocation";
 import {
-  canSplitStudy, describeHandoff, extractStudyDagStages, forSession, runnerStudyProblem, setStudyRouting,
-  studyMode, studyTargets, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
+  canSplitStudy, describeHandoff, extractActiveSweepLoopFromScene, extractStudyDagStages,
+  forSession, runnerStudyProblem, setStudyRouting, studyMode, studyTargets,
+  type ActiveStudySweepSummary, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
 } from "./computeEngineModel";
+import { StudySweepPoolSection } from "./StudySweepPoolSection";
 import { useEngineProjects } from "./useEngineProjects";
 
 export interface ComputeEngineDialogProps {
@@ -261,6 +263,7 @@ function useComputeConfiguration(
   const scene = useSceneResource({ enabled: open && identity !== null });
   const sessionId = identity?.sessionId;
   const stages = extractStudyDagStages(scene.data);
+  const activeSweep = extractActiveSweepLoopFromScene(scene.data);
   const source = sessionId
     ? engine.state?.session_policies?.[sessionId] ?? engine.policy
     : engine.policy;
@@ -268,16 +271,20 @@ function useComputeConfiguration(
   const routing = useRoutingDraft(source, stages, sessionId, engine.state?.auth_preflight.username);
   const signedIn = engine.signedIn && Boolean(engine.state?.auth_preflight.signed_in);
   const connected = routing.mode !== "local" && signedIn;
-  const catalog = useEngineProjects(open && connected && routing.target !== "pcss_runner" ? engine.sessionHandle : null);
-  return computeFormState({ engine, routing, signedIn, stages, sessionId, catalog, runnerResource, accountLocked, scene: scene.data });
+  const needsProjectCatalog = (connected && routing.target !== "pcss_runner") || (activeSweep !== null && signedIn);
+  const catalog = useEngineProjects(open && needsProjectCatalog ? engine.sessionHandle : null);
+  return computeFormState({
+    engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene: scene.data,
+  });
 }
 
-function computeFormState({ engine, routing, signedIn, stages, sessionId, catalog, runnerResource, accountLocked, scene }: {
+function computeFormState({ engine, routing, signedIn, stages, activeSweep, sessionId, catalog, runnerResource, accountLocked, scene }: {
   scene: unknown;
   engine: ReturnType<typeof useRemoteEngine>;
   routing: ReturnType<typeof useRoutingDraft>;
   signedIn: boolean;
   stages: readonly StudyDagStageItem[];
+  activeSweep: ActiveStudySweepSummary | null;
   sessionId?: string;
   catalog: ReturnType<typeof useEngineProjects>;
   runnerResource: ReturnType<typeof useMicroLabRunners>;
@@ -311,7 +318,7 @@ function computeFormState({ engine, routing, signedIn, stages, sessionId, catalo
   const mayApply = !locked && !accountLocked && !checkingRunner && !issue && (!remote || signedIn) && (draft !== null || reserve);
 
   return {
-    sessionId, stages, routing, signedIn, catalog, split, locked, accountLocked, issue, matchingLease,
+    sessionId, stages, activeSweep, routing, signedIn, catalog, split, locked, accountLocked, issue, matchingLease,
     reserve, activity, mayApply, runnerResource, runnerChoices, selectedRunner, continuationRuns, runnerLoading,
   };
 }
@@ -380,6 +387,19 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
           snippet={draft ? "" : engine.canonicalPythonSnippet} />
       </>}
       {issue && !accountLocked && <p className="fm-ce__notice" role="status">{issue}</p>}
+      {config.activeSweep && !accountLocked && (
+        <StudySweepPoolSection
+          key={config.activeSweep.sweepNodeId}
+          sweep={config.activeSweep}
+          sessionId={sessionId}
+          signedIn={signedIn}
+          defaults={p}
+          catalog={catalog}
+          engine={engine}
+          onConnect={connect}
+          onOpenMicroLab={openMicroLab}
+        />
+      )}
       {signedIn && !accountLocked && <Reservations engine={engine} sessionId={sessionId} />}
     </>
   );
