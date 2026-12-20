@@ -223,6 +223,7 @@ function HeaderDropdown({
           ref={triggerRef}
           className="fm-header__nav-item"
           disabled={disabled}
+          role="menuitem"
           size="sm"
           tabIndex={tabIndex}
           type="button"
@@ -431,7 +432,7 @@ function HeaderRunControls({
 function HeaderBrand({ home }: { readonly home: boolean }) {
   return (
     <div className="fm-header__brand">
-      <FullmagMark size={home ? 34 : 20} className="fm-header__logo" />
+      <FullmagMark size={home ? 34 : 24} className="fm-header__logo" />
       <span className="fm-header__title">Fullmag</span>
     </div>
   );

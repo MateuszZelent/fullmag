@@ -829,6 +829,10 @@ export async function warmUpFrontendRoute(
 export interface PlaywrightUiExecutorOptions {
   readonly observer?: UiTargetObserverAdapter;
   readonly overrideTargetUrl?: string;
+  readonly playwrightCommandOverride?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
 }
 
 export interface CollectedPlaywrightGuardianOutcome {
@@ -1521,10 +1525,15 @@ export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options
 export class PlaywrightUiExecutor {
   private readonly explicitObserver?: UiTargetObserverAdapter;
   private readonly overrideTargetUrl?: string;
+  private readonly playwrightCommandOverride?: {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
 
   constructor(options: PlaywrightUiExecutorOptions = {}) {
     this.explicitObserver = options.observer;
     this.overrideTargetUrl = options.overrideTargetUrl;
+    this.playwrightCommandOverride = options.playwrightCommandOverride;
   }
 
   async executeAttempt(ctx: AttemptExecutionContext): Promise<AttemptExecutionResult> {
@@ -2091,9 +2100,16 @@ export default class TestLabLiveReporter {
     let exitCode: number | null = null;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
+        const spawnCmd = this.playwrightCommandOverride?.command ?? process.execPath;
+        const spawnArgs = this.playwrightCommandOverride?.args ?? [
+          playwrightCli,
+          "test",
+          "--config",
+          pwConfigPath,
+        ];
         const child = spawn(
-          process.execPath,
-          [playwrightCli, "test", "--config", pwConfigPath],
+          spawnCmd,
+          [...spawnArgs],
           {
             cwd: ctx.workDir,
             env: childEnv,
@@ -2154,8 +2170,9 @@ export default class TestLabLiveReporter {
         loopbackProxy = null;
         await proxyToClose.close().catch(() => {});
       }
-      // ALWAYS remove the Fullmag isolated test directory on disk, regardless of pass/fail/abort.
-      await cleanupEphemeralIfAllocated();
+      // Defer cleanupEphemeralIfAllocated() until after interface_and_solver
+      // calls attemptObserver.resolveSolverExecutionLink() against the slot
+      // backend; the outer finally block guarantees cleanup on every exit path.
       await ctx.flushLogs();
     }
 
@@ -2246,7 +2263,7 @@ export default class TestLabLiveReporter {
     let fdmGpuReceipt: FdmGpuExecutionReceiptV2 | null = null;
     let telemetrySummary: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null = null;
 
-    if (assignment.ui_scope === "interface_and_solver") {
+    if (assignment.ui_scope === "interface_and_solver" && !ctx.isCancelled() && !ctx.isTimedOut()) {
       const linked = await attemptObserver.resolveSolverExecutionLink(assignment, sessionId);
       targetExecutionId = linked.targetExecutionId;
       solverCompleted = linked.status === "completed" && Boolean(targetExecutionId);
@@ -2281,6 +2298,9 @@ export default class TestLabLiveReporter {
       }
       telemetrySummary = linked.telemetrySummary;
     }
+
+    // Release ephemeral test directory and detach slot network now that observer queries are done.
+    await cleanupEphemeralIfAllocated();
 
     try {
       await ctx.emitEvent({

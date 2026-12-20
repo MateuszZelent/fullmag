@@ -1739,4 +1739,232 @@ test("PlaywrightUiExecutor releases provisioned slot in outer finally when Stage
   }
 });
 
+test("seedControlRoomSession infers backend='fem' from Python study.engine('fem') seed when laneSpec is unset", async () => {
+  let createdPayload: Record<string, unknown> | null = null;
+  let sessionCreated = false;
+  const srv = http.createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/v2/sessions/current") {
+      if (!sessionCreated) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_fem_seed",
+          name: "fmv-att_fem_seed",
+          current: true,
+          script: {
+            script_binding_id: "bind_fem_1",
+            binding_revision: 1,
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions") {
+      createdPayload = JSON.parse(await readRequestBody(req)) as Record<string, unknown>;
+      sessionCreated = true;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_fem_seed",
+          name: "fmv-att_fem_seed",
+          backend: createdPayload.backend,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_fem_seed",
+            session_epoch: "1",
+            request_scope_epoch: "inst:1",
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v2/sessions/current/model/script/apply") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ scene_revision: 2, script_revision: 1 }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v2/sessions/current/model/readiness") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ready" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const apiBaseUrl = `http://127.0.0.1:${port}`;
+  const pkg = mkdtempSync(path.join(tmpdir(), "fmv-fem-seed-"));
+  try {
+    const src = '"""Example: study.engine("fdm")"""\nimport fullmag as fm\n# study.engine("fdm")\nstudy = fm.study("fem_seed")\nstudy.engine(backend="fem")\n';
+    const expectedSha = createHash("sha256").update(src, "utf8").digest("hex");
+    writeFileSync(path.join(pkg, "seed.py"), src, "utf8");
+    const tracker = await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fem_seed",
+      seed: { kind: "python_script", script_path: "seed.py", expected_sha256: expectedSha },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+    assert.equal(tracker.current()?.session_id, "sess_fem_seed");
+    assert.equal(createdPayload?.backend, "fem");
+
+    // Commented-out study.engine("fem") before active study.engine("fdm") must resolve to "fdm".
+    const fdmSrc = '# study.engine("fem")\nimport fullmag as fm\nstudy = fm.study("fdm_seed")\nstudy.engine("fdm")\n';
+    const fdmSha = createHash("sha256").update(fdmSrc, "utf8").digest("hex");
+    writeFileSync(path.join(pkg, "seed_fdm.py"), fdmSrc, "utf8");
+    createdPayload = null;
+    sessionCreated = false;
+    await seedControlRoomSession({
+      apiBaseUrl,
+      attemptId: "att_fdm_seed",
+      seed: { kind: "python_script", script_path: "seed_fdm.py", expected_sha256: fdmSha },
+      packageDir: pkg,
+      isActiveUserWorktree: false,
+    });
+    assert.equal(createdPayload?.backend, "fdm");
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(pkg, { recursive: true, force: true });
+  }
+});
+
+test("PlaywrightUiExecutor keeps slot network attached until after interface_and_solver observer queries complete", async () => {
+  const callOrder: string[] = [];
+  const workDir = mkdtempSync(path.join(tmpdir(), "fmv-observer-order-"));
+  const packageDir = path.join(workDir, "pkg");
+  const fakeBinDir = path.join(workDir, "bin");
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakePlaywright = path.join(fakeBinDir, "playwright");
+  writeFileSync(fakePlaywright, "#!/bin/sh\nexit 0\n", "utf8");
+  chmodSync(fakePlaywright, 0o755);
+  writeFileSync(path.join(packageDir, "scenario.spec.ts"), "export {};\n", "utf8");
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/v2/health" || req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html><body>ok</body></html>");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const targetUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const fakeObserver = {
+      readApplicationVersion: async () => "fullmag-test",
+      resolveSolverExecutionLink: async () => {
+        callOrder.push("observer.resolveSolverExecutionLink");
+        return {
+          targetExecutionId: "exec_ordered_1",
+          status: "completed" as const,
+          solverDurationMs: 42,
+          resolvedProfile: "cpu_double",
+          resolvedLane: null,
+          resolvedSolverSpec: null,
+          confirmedGpuUuid: null,
+          confirmedGpuModel: null,
+          femGpuReceipt: null,
+          fdmGpuReceipt: null,
+          resultSummary: { ok: true },
+          telemetryJsonl: null,
+          telemetrySummary: null,
+        };
+      },
+    };
+    const executor = new PlaywrightUiExecutor({
+      observer: fakeObserver as any,
+      playwrightCommandOverride: {
+        command: fakePlaywright,
+        args: [],
+      },
+    });
+    const fakeCtx = {
+      assignment: {
+        attempt_id: "att_obs_order",
+        lab_run_id: "run_obs_order",
+        scenario_id: "control-room-workspace-e2e",
+        version_id: "control-room-workspace-e2e@v3",
+        ui_scope: "interface_and_solver",
+        requested_profile: "cpu_double",
+        timeout_s: 30,
+        requested_commit_sha: "8".repeat(40),
+        environment: {
+          environment_id: "env-fullmag-ui",
+          target_key: "fullmag-control-room",
+          target_url: targetUrl,
+          capabilities: ["fullmag-checkout-provision"],
+        },
+        manifest: {
+          target: "fullmag-control-room",
+          readiness: { skip_dom_probe: true },
+        },
+      },
+      workDir,
+      packageDir,
+      outputDir: path.join(workDir, "out"),
+      signal: new AbortController().signal,
+      isCancelled: () => false,
+      isTimedOut: () => false,
+      setTargetExecutionId: async () => {},
+      emitEvent: async () => {},
+      updateStage: async () => {},
+      appendLog: () => {},
+      appendLogs: async () => {},
+      flushLogs: async () => {},
+      pushLiveFrame: async () => {},
+      provisionFullmagCheckout: async () => ({
+        targetUrl,
+        backendApiUrl: targetUrl,
+        hostUrl: null,
+        checkoutId: "valid-slot-1",
+        branch: "master",
+        commitSha: "8".repeat(40),
+        commitDate: null,
+        dirty: false,
+        sourceSnapshotSha256: null,
+        composeProject: "fullmag-worktree-valid-slot-1-abc",
+        reusedRunningGroup: true,
+        backendContainer: "fullmag-worktree-valid-slot-1-abc-backend-1",
+        ephemeralDir: "/tmp/testlab-ephemeral-att_obs_order",
+        resultsDir: "/tmp/testlab-ephemeral-att_obs_order/results",
+        tempDir: "/tmp/testlab-ephemeral-att_obs_order/temp",
+        attachedNetwork: "fullmag-worktree-valid-slot-1-abc_fullmag",
+        attachedContainer: "fullmagvalid-remote-runner-runner-ui-1",
+      }),
+      fetchFullmagBuildIdentity: async () => null,
+      cleanupFullmagEphemeralDir: async () => {
+        callOrder.push("cleanupFullmagEphemeralDir");
+      },
+      uploadArtifact: async () => ({}) as never,
+      uploadFile: async () => ({}) as never,
+    } as unknown as Parameters<PlaywrightUiExecutor["executeAttempt"]>[0];
+
+    await executor.executeAttempt(fakeCtx);
+    assert.deepEqual(callOrder, [
+      "observer.resolveSolverExecutionLink",
+      "cleanupFullmagEphemeralDir",
+    ]);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+
 

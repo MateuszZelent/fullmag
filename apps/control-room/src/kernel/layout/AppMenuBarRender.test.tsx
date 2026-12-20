@@ -67,6 +67,8 @@ describe("AppMenuBar", () => {
 
     expect(html).toContain("fm-button");
     expect(html).toContain("fm-header__nav-item");
+    expect(html).toContain('role="menubar"');
+    expect(html).toContain('role="menuitem"');
     // Theme selection lives in View -> Color Theme instead of permanently occupying header space.
     expect(html).not.toContain('class="fm-theme-switcher"');
     // Brand renders concisely without duplicating the active tab/session name.
