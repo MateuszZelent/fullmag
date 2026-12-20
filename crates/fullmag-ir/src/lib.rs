@@ -51,6 +51,7 @@ pub use mtj::{
 };
 pub mod output_storage;
 pub mod object_binding;
+pub mod parametric_tracking;
 pub mod physics_object;
 pub mod plan;
 mod fdm_plane_stress;
@@ -123,6 +124,12 @@ pub use mixed_certificate_v3::{
 pub use model::*;
 pub use output_storage::*;
 pub use object_binding::*;
+pub use parametric_tracking::{
+    AdaptiveBisectionPolicyIR, ModalFieldRetentionKind, ModalFieldRetentionPolicy,
+    ParametricModeTrackingIR, PlaquetteHolonomyWarningIR, PortCarryRule, SweepInitialStateSeed,
+    SweepInvalidationScope, SweepStatePolicy, SwitchingBoundaryMarkerIR, TrackedParametricPointIR,
+    TrackedParametricSheets2DIR, TrackedParametricSummary1DIR,
+};
 pub use physics_object::*;
 pub use plan::*;
 pub use planar_monitor::*;

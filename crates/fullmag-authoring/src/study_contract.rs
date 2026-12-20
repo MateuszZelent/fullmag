@@ -7,7 +7,7 @@
 
 use crate::builder::{
     MacroStageNode, PrimitiveStageNode, StageGroupNode, StudyMacroStageKind, StudyPipelineDocument,
-    StudyPipelineNode, StudyPipelineNodeSource, StudyPrimitiveStageKind,
+    StudyPipelineNode, StudyPipelineNodeSource, StudyPrimitiveStageKind, SweepLoopNode,
 };
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -169,6 +169,10 @@ pub enum StudyStepKind {
     Group {
         child_step_ids: Vec<String>,
     },
+    SweepLoop {
+        sweep_id: String,
+        case_count: usize,
+    },
     Unsupported {
         #[serde(rename = "original_kind")]
         unsupported_kind: String,
@@ -189,7 +193,7 @@ impl<'de> Deserialize<'de> for StudyStepKind {
 
         match kind {
             "closed_loop_inspection" | "retained_current_field_inspection" => serde_json::from_value::<KnownStudyStepKind>(raw.clone()).map(Into::into).map_err(D::Error::custom),
-            "primitive" | "macro" | "group" | "unsupported" => {
+            "primitive" | "macro" | "group" | "sweep_loop" | "unsupported" => {
                 match serde_json::from_value::<KnownStudyStepKind>(raw.clone()) {
                     Ok(known) => Ok(known.into()),
                     Err(_) => Ok(Self::Unsupported {
@@ -229,6 +233,10 @@ enum KnownStudyStepKind {
     Group {
         child_step_ids: Vec<String>,
     },
+    SweepLoop {
+        sweep_id: String,
+        case_count: usize,
+    },
     Unsupported {
         #[serde(rename = "original_kind")]
         unsupported_kind: String,
@@ -244,6 +252,13 @@ impl From<KnownStudyStepKind> for StudyStepKind {
             KnownStudyStepKind::Primitive { stage_kind } => Self::Primitive { stage_kind },
             KnownStudyStepKind::Macro { macro_kind } => Self::Macro { macro_kind },
             KnownStudyStepKind::Group { child_step_ids } => Self::Group { child_step_ids },
+            KnownStudyStepKind::SweepLoop {
+                sweep_id,
+                case_count,
+            } => Self::SweepLoop {
+                sweep_id,
+                case_count,
+            },
             KnownStudyStepKind::Unsupported {
                 unsupported_kind,
                 payload,
@@ -263,6 +278,7 @@ impl StudyStepKind {
             Self::Primitive { .. } => "primitive",
             Self::Macro { .. } => "macro",
             Self::Group { .. } => "group",
+            Self::SweepLoop { .. } => "sweep_loop",
             Self::Unsupported {
                 unsupported_kind, ..
             } => unsupported_kind,
@@ -503,6 +519,19 @@ impl StudyPlan {
             if matches!(step.kind, StudyStepKind::RetainedCurrentFieldInspection { .. })
                 && step.acquisition != StudyAcquisitionPolicy::Exclusive {
                 return Err(StudyContractError::Invalid("retained-current inspection requires Exclusive acquisition".into()));
+            }
+            if let StudyStepKind::SweepLoop {
+                sweep_id,
+                case_count,
+            } = &step.kind
+            {
+                require_identifier(sweep_id, "sweep_id")?;
+                if step.enabled && *case_count == 0 {
+                    return Err(StudyContractError::Invalid(format!(
+                        "enabled sweep_loop step `{}` must expand to at least 1 case",
+                        step.step_id
+                    )));
+                }
             }
             if !matches!(self.schema_version.as_str(), STUDY_PLAN_SCHEMA_VERSION | STUDY_PLAN_SCHEMA_VERSION_V4)
                 && !step.completion_dependencies.is_empty()
@@ -809,6 +838,34 @@ fn migrate_node(
                 Some(serde_json::json!({ "collapsed": collapsed })),
             )
         }
+        StudyPipelineNode::Sweep(sweep) => {
+            let SweepLoopNode {
+                id,
+                label,
+                enabled,
+                notes,
+                source,
+                ..
+            } = sweep;
+            let case_count = sweep.total_case_count().map_err(StudyContractError::Invalid)?;
+            let serialized = serde_json::to_value(sweep).map_err(|error| {
+                StudyContractError::Invalid(format!(
+                    "sweep loop `{id}` serialization failed: {error}"
+                ))
+            })?;
+            (
+                id,
+                label,
+                *enabled,
+                notes.clone(),
+                *source,
+                StudyStepKind::SweepLoop {
+                    sweep_id: id.clone(),
+                    case_count,
+                },
+                Some(serialized),
+            )
+        }
     };
     let until_seconds = match &kind {
         StudyStepKind::Primitive {
@@ -890,6 +947,7 @@ fn node_id(node: &StudyPipelineNode) -> String {
         StudyPipelineNode::Primitive(node) => node.id.clone(),
         StudyPipelineNode::Macro(node) => node.id.clone(),
         StudyPipelineNode::Group(node) => node.id.clone(),
+        StudyPipelineNode::Sweep(node) => node.id.clone(),
     }
 }
 

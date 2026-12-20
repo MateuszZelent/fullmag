@@ -6288,7 +6288,8 @@ fn has_authored_fem_relax_eigen_handoff_pipeline(scene: &fullmag_authoring::Scen
                 }
                 StudyPipelineNode::Primitive(_)
                 | StudyPipelineNode::Macro(_)
-                | StudyPipelineNode::Group(_) => {}
+                | StudyPipelineNode::Group(_)
+                | StudyPipelineNode::Sweep(_) => {}
             }
         }
         false
