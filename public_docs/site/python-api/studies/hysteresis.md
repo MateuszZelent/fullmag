@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-studies-hysteresis-problem-statement)=
 ## Sweep the applied field
 
-Use `study.stages.add_hysteresis_sweep(...)` to trace a quasistatic hysteresis
-loop as a single stage, or `study.stages.add_hysteresis_branch(...)` for an
-explicit one-branch sequence of `add_relax(...)` stages. Choose the initial
+Use `study.stages.add_hysteresis_sweep(...)` to trace a quasistatic loop in one stage. Use `study.stages.add_hysteresis_branch(...)` for a branch represented by a sequence of `add_relax(...)` stages. Choose the initial
 protocol, field schedule (explicit uniform bounds, piecewise segments, or
 physics-based `"auto"` bounds and step sizing via `field_min_mT="auto"`,
 `field_max_mT="auto"`, `field_step_mT="auto"`, and `fm.AutoFieldSchedule`),
@@ -62,6 +60,8 @@ $\mathbf{H}_{\text{bias}}$, the applied {doc}`Zeeman field <../interactions/zeem
 \mathbf{H}_{\text{ext}, i} = \mathbf{H}_{\text{bias}} + h_i \mathbf{u}_H
 ```
 
+The vector $\mathbf u_H$ sets the sweep direction, and $h_i$ sets the signed field amplitude. The optional bias adds a constant vector in the laboratory frame.
+
 The bias $\mathbf{H}_{\text{bias}}$ is zero unless `bias_field_mT` is authored
 explicitly; when set, it applies uniformly to preparation, auto-saturation
 probes, major-loop points, angular-family variants, adaptive refinement, and
@@ -69,13 +69,14 @@ minor loops. Each field point relaxes from the previous settled magnetization
 state (warm start) using the configured `settle_pipeline`. See
 {doc}`relaxation` for stopping criteria at a fixed field.
 
-The reported loop magnetization $\langle \mathbf{m} \rangle$ is the
-moment-weighted average over the magnetic volume:
+The reported loop magnetization $\langle\mathbf m\rangle$ weights the local unit direction by saturation magnetization:
 
 ```{math}
 :label: public-hysteresis-moment-average
 \langle \mathbf{m} \rangle = \frac{\int M_s(\mathbf{r})\,\mathbf{m}(\mathbf{r})\,dV}{\int M_s(\mathbf{r})\,dV}
 ```
+
+The integrals cover the magnetic volume. A region with larger $M_s$ contributes proportionally more to the average.
 
 Loop metrics (`H_c+`, `H_c-`, `M_r+`, `M_r-`, `loop_area`) are evaluated
 against the swept amplitude $h_i$ (not $|\mathbf{H}_{\text{ext}, i}|$), while

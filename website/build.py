@@ -20,8 +20,12 @@ FONTS = ROOT / "apps/control-room/public/fonts"
 TUTORIALS = DOCS / "_static/images/tutorials"
 CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
+    "fullmag-theme-preference.js": DOCS / "_static/fullmag-theme-preference.js",
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
+    "logo.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "favicon.ico": ROOT / "apps/control-room/public/favicon.ico",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
     "LICENSE-Inter-OFL.txt": FONTS / "LICENSE-Inter-OFL.txt",
     "workspace.png": CRYSTAL / "c06-fem-eigen-mode-3d.png",
@@ -40,14 +44,21 @@ def build(output: Path, docs_base: str) -> None:
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    theme_head = (WEBSITE / "theme-head.html").read_text(encoding="utf-8")
     header = (WEBSITE / "header.html").read_text(encoding="utf-8")
     footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
     bibtex = ASSETS["CITATION.bib"].read_text(encoding="utf-8")
     for page in output.glob("*.html"):
         html = page.read_text(encoding="utf-8")
+        html = html.replace("@@THEME_HEAD@@", theme_head)
+        html = html.replace("@@THEME_CSS@@", "/theme.css" if page.name == "404.html" else "theme.css")
+        theme_script = "assets/fullmag-theme-preference.js"
+        html = html.replace("@@THEME_SCRIPT@@", "/" + theme_script if page.name == "404.html" else theme_script)
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
+        html = html.replace("@@AUTHORS_URL@@", "authors.html").replace("@@BRAND_LOGO@@", "assets/logo.svg")
+        html = html.replace("@@DOCS_LINK@@", docs_base + "/").replace("@@DOCS_CURRENT@@", "false")
         html = html.replace("@@DOCS_BASE@@", docs_base).replace("@@BIBTEX@@", escape(bibtex))
         page.write_text(html, encoding="utf-8")
     assets = output / "assets"

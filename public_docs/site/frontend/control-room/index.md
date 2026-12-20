@@ -11,8 +11,8 @@ owner: fullmag-public-docs
 
 Build the model in **Model**, choose what to compute in **Study**, then
 inspect the output in **Results**. The Inspector shows settings for the
-item you select. Use **Apply** to save a draft. Building the mesh and
-running the study are separate steps.
+item you select. Use **Apply** to save a draft to the scene. Building
+the mesh and running the study are separate steps.
 
 ```{image} /_static/images/ui/control-room-workspace-overview.png
 :alt: FullMag Control Room v2 dark Catppuccin Mocha workspace layout

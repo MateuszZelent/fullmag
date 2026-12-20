@@ -10,11 +10,7 @@ source_of_truth: docs/physics/0421-fdm-multilayer-convolution-demag.md
 (public-docs-physics-interactions-demagnetization-multilayer-convolution)=
 # FDM multilayer demagnetizing-field convolution
 
-This page describes the physics, discretization, and public configuration contract for
-`multilayer_convolution`. The method computes the demagnetizing field of disconnected
-magnetic layers or objects on separate FDM grids. It is not a FEM Poisson or BEM model;
-choosing this strategy changes the numerical realization but does not change the physical
-definition of the demagnetizing field.
+Multilayer convolution computes the demagnetizing field of disconnected magnetic objects on separate FDM grids. The method retains each object’s native grid and uses a temporary common grid for FFTs. The field has the same magnetostatic definition as in the other demagnetization methods.
 
 Each magnetic object owns a native FDM grid. The common convolution grid is an FFT supercell used
 for pair kernels and transfers; it is neither a material mesh nor a FEM universe mesh. Geometry
@@ -56,6 +52,8 @@ The magnetostatic field is defined by
 \mathbf M(\mathbf r')\,\mathrm dV'.
 ```
 
+The kernel $\mathcal N$ describes how magnetization at source position $\mathbf r\prime$ contributes to the field at $\mathbf r$. The integral includes all magnetic layers.
+
 The implemented FDM contract is a directed source-to-destination pair sum corresponding
 to equation (3) of Lepadatu (2019):
 
@@ -67,6 +65,8 @@ to equation (3) of Lepadatu (2019):
 \mathbf r_{d,l}-\mathbf r_{s,j},\mathbf h_d,\mathbf h_s
 \right)\mathbf M(\mathbf r_{s,j}).
 ```
+
+For each destination cell $l$ in layer $d$, the sum includes every source cell in every layer $s$. The pair tensor depends on the separation and both cell sizes.
 
 The tensor $\mathsf N$ has six independent components:
 $N_{xx}$, $N_{yy}$, $N_{zz}$, $N_{xy}$, $N_{xz}$, and $N_{yz}$. The minus sign
@@ -84,6 +84,8 @@ V_d\,\mathsf N_{d\leftarrow s}(\mathbf q)
 =V_s\,\mathsf N_{s\leftarrow d}^{\mathsf T}(-\mathbf q).
 ```
 
+The two directions of a cell pair are related by a transpose and the ratio of cell volumes. This relation is needed when source and destination cells have different sizes.
+
 Simple equality of the two directions is valid only when $V_d=V_s$. The demagnetization
 energy over active cells in all layers is
 
@@ -94,6 +96,8 @@ E_{\mathrm d}
 \sum_{c\in\mathcal A_d}V_{d,c}\,
 \mathbf M_{d,c}\mathbin\cdot\mathbf H_{d,c}.
 ```
+
+The energy sums the magnetization-field product over active cells in all layers. Each term uses its own cell volume.
 
 The factor $1/2$ removes double counting of pair energy. The field, active mask, volumes,
 and precision used by the energy reduction must match the field path.
@@ -112,6 +116,8 @@ tensor product, and each destination receives one inverse transform:
 \qquad
 \mathbf H_d=\mathcal F^{-1}\!\left[\widehat{\mathbf H}_d\right].
 ```
+
+Each source layer is transformed once. For every destination, the pair tensors multiply the source spectra before the inverse transform returns the field.
 
 One complete operator refresh for $L$ layers therefore has $L$ forward transforms, $L$
 inverse transforms, and $L^2$ pair accumulations. These counters describe the demagnetization
@@ -135,6 +141,8 @@ When native and scratch grids differ, magnetization is transferred by operator $
 \mathbf M(\mathbf r')=\sum_{i\in\mathcal P}w_i\mathbf M(\mathbf r_i).
 ```
 
+The transferred magnetization is a weighted sum of native-cell values. The weights represent the geometric overlap used by the transfer.
+
 The weights from equations (4)-(5) of Lepadatu are
 
 ```{math}
@@ -148,6 +156,8 @@ w_i=\frac{\widetilde d_i\delta_i}{\widetilde d_T},
 -\lvert\mathbf r'-\mathbf r_i\rvert.
 ```
 
+The overlap factors are normalized by their sum over contributing cells. The resulting weights determine how much each native cell contributes to the target cell.
+
 Returning the field to a native grid must use the volume-adjoint $P^*$:
 
 ```{math}
@@ -155,6 +165,8 @@ Returning the field to a native grid must use the volume-adjoint $P^*$:
 \left\langle P\mathbf M,\mathbf H_c\right\rangle_{V_c}
 =\left\langle\mathbf M,P^*\mathbf H_c\right\rangle_{V_n}.
 ```
+
+The two inner products use the native and scratch cell volumes. The adjoint transfers the field back so that the discrete magnetization-field product is preserved.
 
 This identity is the work and energy conservation condition. Pointwise field interpolation
 alone is not sufficient evidence of a correct transfer.
@@ -173,6 +185,8 @@ N_{xy}(\mathbf s)=
 \mathcal L[g;\mathbf h_s,\mathbf h_d](\mathbf s).
 ```
 
+The functions $f$ and $g$ generate diagonal and off-diagonal tensor components. The operator $\mathcal L$ combines their values at the cell corners for unequal layer thicknesses.
+
 ```{math}
 :label: eq-multilayer-public-newell-a2
 \begin{aligned}
@@ -186,6 +200,8 @@ N_{xy}(\mathbf s)=
 &+w(x+\epsilon_1h_x,y+\epsilon_2h_y,z-\Delta)\bigr].
 \end{aligned}
 ```
+
+The sum takes signed differences over the common in-plane cell edges and the two thicknesses. The factor $\tau$ supplies the normalization for the destination cell.
 
 ```{math}
 :label: eq-multilayer-public-newell-a3
@@ -202,6 +218,8 @@ f(x,y,z)&=\frac{(2x^2-y^2-z^2)R}{6}
 \end{aligned}
 ```
 
+The function $f$ is the Newell primitive used for a diagonal component. Here $R$ is the distance from the origin and $\Delta$ is the thickness difference.
+
 ```{math}
 :label: eq-multilayer-public-newell-a4
 \begin{aligned}
@@ -217,6 +235,8 @@ g(x,y,z)&=-\frac{xyR}{3}
 \ln\!\left(1+\frac{2z(z+R)}{x^2+y^2}\right).
 \end{aligned}
 ```
+
+The function $g$ supplies an off-diagonal component. Axis permutations give the other tensor components within the stated common-XY geometry.
 
 The remaining components follow by axis permutations consistent with Newell-tensor
 symmetry. Appendix A covers unequal Z thickness with a common XY cell size; it does not

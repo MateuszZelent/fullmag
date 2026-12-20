@@ -9,9 +9,7 @@ owner: fullmag-public-docs
 (public-docs-python-api-runtime-root)=
 # Runtime
 
-For a script, follow {doc}`simulation`. For a notebook or shell, use
-{doc}`live-session` to connect to a running instance. Both paths let
-you work with the same model in Control Room.
+Use {doc}`simulation` to run a script. From a notebook or shell, use {doc}`live-session` to connect to a running instance. Control Room can display the same model in both workflows.
 
 Check {doc}`runtime-selection` and {doc}`backend-policy` to see how
 engine, device and precision are chosen. Use {doc}`provenance` to find

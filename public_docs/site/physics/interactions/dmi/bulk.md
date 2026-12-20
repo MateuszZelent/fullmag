@@ -10,9 +10,7 @@ source_of_truth: docs/physics/0405-bulk-dmi.md
 (public-docs-physics-interactions-dmi-bulk)=
 # Bulk Dzyaloshinskii–Moriya interaction
 
-This is the canonical public reference for isotropic bulk
-Dzyaloshinskii–Moriya interaction (bulk or Bloch DMI). Common physics is
-defined once here; FDM/FEM and CPU/GPU differences are realization sections.
+Isotropic bulk DMI, also called Bloch DMI, favours a particular handedness of magnetization twist. The sections below describe its energy, field and boundary law, followed by the differences between solver implementations.
 
 The public coefficient is $D_b$ in $\mathrm{J\,m^{-2}}$. It multiplies one
 spatial derivative, so the resulting volume density is in
@@ -30,10 +28,14 @@ $\lvert\mathbf m\rvert=1$ on magnetic degrees of freedom:
 w_b(\mathbf m,\nabla\mathbf m)=D_b\,\mathbf m\cdot(\nabla\times\mathbf m).
 ```
 
+The density is the scalar product of magnetization with its curl. It measures the handedness of the local twist, and $D_b$ sets its energy scale and sign.
+
 ```{math}
 :label: eq-bulk-dmi-energy
 E_b[\mathbf m]=\int_{\Omega_m}w_b\,\mathrm dV.
 ```
+
+Integrating the density over the magnetic region gives the bulk DMI energy.
 
 ```{math}
 :label: eq-bulk-dmi-cartesian
@@ -42,6 +44,8 @@ E_b[\mathbf m]=\int_{\Omega_m}w_b\,\mathrm dV.
 +m_y(\partial_zm_x-\partial_xm_z)
 +m_z(\partial_xm_y-\partial_ym_x).
 ```
+
+The Cartesian expansion shows which spatial derivatives enter each component of the curl.
 
 This is a volume invariant, distinct from interfacial DMI.
 
@@ -58,6 +62,8 @@ For an admissible variation $\mathbf v$,
 +\mathbf m\cdot(\nabla\times\mathbf v)\right]\mathrm dV.
 ```
 
+The variation changes both the magnetization and its curl. Both terms are needed to obtain the field and the surface contribution.
+
 Using $\nabla\cdot(\mathbf v\times\mathbf m)=\mathbf m\cdot(\nabla\times\mathbf v)-\mathbf v\cdot(\nabla\times\mathbf m)$:
 
 ```{math}
@@ -68,6 +74,8 @@ Using $\nabla\cdot(\mathbf v\times\mathbf m)=\mathbf m\cdot(\nabla\times\mathbf 
 (\mathbf v\times\mathbf m)\cdot\boldsymbol\nu\,\mathrm dS.
 ```
 
+Integration by parts separates the volume term from the boundary term. The expression assumes $D_b$ is constant in the region being varied.
+
 With the Fullmag energy-field convention
 $\delta E=-\mu_0\int_{\Omega_m}M_s\mathbf H_b\cdot\mathbf v\,\mathrm dV$:
 
@@ -75,6 +83,8 @@ $\delta E=-\mu_0\int_{\Omega_m}M_s\mathbf H_b\cdot\mathbf v\,\mathrm dV$:
 :label: eq-bulk-dmi-effective-field
 \mathbf H_b=-\frac{2D_b}{\mu_0M_s}(\nabla\times\mathbf m).
 ```
+
+For constant $D_b$, the volume field is the negative energy derivative divided by $\mu_0M_s$. Spatial changes in the coefficient are handled through the weak variation.
 
 The natural boundary term and exchange-coupled free boundary law are
 
@@ -85,11 +95,15 @@ The natural boundary term and exchange-coupled free boundary law are
 [\mathbf m\times\boldsymbol\nu]\cdot\mathbf v\,\mathrm dS.
 ```
 
+The boundary contribution depends on the outward normal $\boldsymbol\nu$. It describes the surface term left by integration by parts.
+
 ```{math}
 :label: eq-bulk-dmi-exchange-boundary
 2A\,\partial_{\boldsymbol\nu}\mathbf m
 +D_b(\mathbf m\times\boldsymbol\nu)=\mathbf0.
 ```
+
+At a free surface, the exchange and DMI boundary terms balance. The magnetization can therefore tilt at the edge even when the interior favours a uniform direction.
 
 The non-periodic FDM planner does not expose this natural closure and fails
 closed; FEM carries it through the weak residual.
@@ -281,6 +295,8 @@ In `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs`, the double-precision refer
 (\delta_zm_\alpha)_i=\frac{m_{\alpha,i+\hat z}-m_{\alpha,i-\hat z}}{2\Delta z}.
 ```
 
+Each centred difference estimates a derivative from the two cells on opposite sides of the active cell.
+
 ```{math}
 :label: eq-bulk-dmi-fdm-field
 (\nabla_h\times\mathbf m)_i=
@@ -292,11 +308,15 @@ In `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs`, the double-precision refer
 -\frac{2D_b}{\mu_0M_{s,i}}(\nabla_h\times\mathbf m)_i.
 ```
 
+The stencil combines these differences into the discrete curl. The bulk field is proportional to its negative, with the scale set by $D_b$ and $M_{s,i}$.
+
 ```{math}
 :label: eq-bulk-dmi-fdm-energy
 E_b^{\mathrm{FDM}}=\sum_{i\in\mathcal A}
 D_b\left[\mathbf m_i\cdot(\nabla_h\times\mathbf m)_i\right]V_i.
 ```
+
+Each active cell contributes its volume times the local bulk DMI density.
 
 ### FDM GPU
 
@@ -313,16 +333,22 @@ R_{b,e}(\mathbf m_h;\mathbf v_h)=D_{b,e}\int_{\Omega_e}
 +\mathbf m_h\cdot(\nabla\times\mathbf v_h)\right]\mathrm dV.
 ```
 
+The element residual tests the energy variation against the finite-element vector $\mathbf v_h$. The element coefficient multiplies both terms of the variation.
+
 ```{math}
 :label: eq-bulk-dmi-fem-energy
 E_{b,e}=D_{b,e}\sum_q
 \left[\mathbf m_q\cdot(\nabla\times\mathbf m_q)\right]w_q.
 ```
 
+The element energy is evaluated at quadrature points $q$ and summed with their weights $w_q$.
+
 ```{math}
 :label: eq-bulk-dmi-fem-projection
 H_{b,a}=-\frac{g_{b,a}}{\mu_0M_{s,a}M_a^{\mathrm{lump}}}.
 ```
+
+The nodal residual $g_{b,a}$ is converted to a field by dividing by the lumped nodal mass and $\mu_0M_{s,a}$, with the sign set by the energy variation.
 
 The native loop uses the arithmetic mean of nodal `Dbulk_field`, periodic
 reduced-node projection, MFEM quadrature, and lumped projection across `tet4`, `prism6`, and

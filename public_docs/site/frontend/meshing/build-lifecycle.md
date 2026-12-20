@@ -9,8 +9,10 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-build-lifecycle)=
 # Mesh Build Lifecycle
 
-**Apply** saves a draft. A build creates a new grid or mesh from saved
-settings. Before changing the size near a defect, you can
+**Apply** saves mesh settings. **Build** creates a grid or mesh from
+the saved settings. After changing geometry or mesh settings, compare the
+mesh revision with the current model before running a study.
+Before changing the size near a defect, you can
 {doc}`pin a reference section <quality-and-reports>` through it.
 
 ## Choose a build action

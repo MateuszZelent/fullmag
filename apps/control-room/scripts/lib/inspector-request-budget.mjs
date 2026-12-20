@@ -1,3 +1,5 @@
+import { isMicroLabDeviceRead } from "./microlab-device-fixture.mjs";
+
 // Idempotent reads repeat after each document reload; mutation caps remain
 // scenario-scoped so a reload cannot hide duplicate authoring writes.
 const DOCUMENT_SCOPED_METHODS = new Set(["GET"]);
@@ -37,18 +39,19 @@ export function recordInspectorRequestBudget(
   };
 }
 
+// The workspace refreshes its MicroLab profile independently of model edits.
+// That read remains covered by the per-document request budget and raw log.
+export function countInspectorActionRequests(requests) {
+  return requests.filter((request) => {
+    const [method, path] = request.split(" ", 2);
+    return !isMicroLabDeviceRead(path, method);
+  }).length;
+}
+
 function incrementCount(counts, key) {
   const count = (counts.get(key) ?? 0) + 1;
   counts.set(key, count);
   return count;
-}
-
-// useRestoreMicroLab probes the host on focus and every 15 s, independently
-// of Apply. Allow one exact read in this short window. It remains in the raw
-// trace and the document budget. Duplicate probes and every write still count.
-export function textureMutationRequests(requests) {
-  const probe = requests.indexOf("GET /v2/platform/microlab/device");
-  return probe < 0 ? requests : requests.filter((_, index) => index !== probe);
 }
 
 // Object overrides are sent as a full list, including in Airbox updates.

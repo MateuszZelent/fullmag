@@ -83,9 +83,9 @@ just docker-dev-toolchain
 just docker-dev "$PWD"
 ```
 
-The first command prepares the dependency image. The second starts two
-services. The backend builds the solver if needed and serves the API.
-The frontend serves Control Room. Open the URL printed by the launcher.
+The first command prepares the dependency image. The second starts the
+backend and frontend. The backend builds the solver if needed and serves
+the API. Open the frontend URL printed by the launcher.
 If you run several checkouts, give each a different free port, for example
 `just docker-dev "$PWD" 3198`.
 

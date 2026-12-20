@@ -132,11 +132,20 @@ the worst elements and their locations. Where available, **Refine worst
 region** requests a shared-domain refinement. Check the resulting
 generation and quality distribution again.
 
+Check the raw report for exact values, the applied size field and any
+change of meshing strategy.
+
+```{image} /_static/images/ui/explorer-jobs-and-diagnostics-tabs.png
+:alt: Explorer Diagnostics tab opened alongside the Jobs tab showing Problem, Health, Capabilities, Solver, Mesh, Frequency Domain, and Performance nodes
+:align: center
+:width: 100%
+```
+
 Compare part and region counts under **Mesh → Regions And Mesh Parts**.
 For a swept film, also check the generated topology and layer count in
 the thin-film diagnostics. Finally, repeat the solve with finer meshes
-and compare a physical quantity such as a resonance frequency. Changes
-in local edge lengths alone cannot establish physical convergence.
+and compare a physical quantity such as a resonance frequency. Repeat
+until the change is small enough for your study.
 
 ## Source-code index
 

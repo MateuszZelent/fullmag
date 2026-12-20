@@ -12,14 +12,12 @@ owner: fullmag-public-docs
 (python-api-magnets-and-textures-uniform-texture-problem-statement)=
 ## Contract
 
-`texture.uniform` creates a versioned analytic preset for constant reduced magnetization. Version
-2 rejects a zero or non-finite direction; version 1 is retained only for compatibility.
+`fm.texture.uniform(...)` creates a constant initial magnetization direction. Version 2 rejects a zero or non-finite direction. Version 1 remains available for compatibility with older studies.
 
 (python-api-magnets-and-textures-uniform-texture-governing-equations)=
 ## Governing equations
 
-The preset evaluates $\mathbf m(\mathbf x)=\mathbf m_0$ at every active sample point. The runtime
-normalization policy belongs to the initial-state evaluator.
+The preset evaluates $\mathbf m(\mathbf x)=\mathbf m_0$ at every active sample point, where $\mathbf m_0$ is the resolved unit direction. The initial-state evaluator applies the normalization policy.
 
 (python-api-magnets-and-textures-uniform-texture-symbols-and-si-units)=
 ## Symbols and SI units

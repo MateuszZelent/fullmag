@@ -19,8 +19,8 @@ the mesh settings in your Python script with the Inspector.
   validates the result. For `swept_prism`, check the layer count and
   the transition to tetrahedra.
 - `config` records what you asked for. `effective_config` includes
-  resolved settings. Compare the mesh report and digest to check which
-  mesh a run actually used.
+  the settings used after defaults and constraints are resolved. Compare
+  the mesh report and digest to check which mesh a run used.
 
 For a {doc}`Woodpile <woodpile>`, compare the axis spacing and half-height
 in the script with the penetration displayed in the Inspector. After

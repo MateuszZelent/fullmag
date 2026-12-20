@@ -9,10 +9,10 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-root)=
 # Meshing UI
 
-Select **Mesh** for model-wide settings. For FEM, you can then refine
-an object, a region or the air around it. To refine a small volume, see
-{doc}`local size rules <local-rules>`. For a worked example with nine
-crossings and one exception, see {doc}`woodpile`.
+Select **Mesh** for model-wide settings. For FEM, you can refine an object,
+a region or the surrounding air. For FDM, set the regular grid spacing.
+See {doc}`local size rules <local-rules>` for a small volume, or follow
+{doc}`woodpile` to refine nine crossings with one exception.
 
 | Selection | What you can do |
 |---|---|

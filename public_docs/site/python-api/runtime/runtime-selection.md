@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-runtime-selection-problem-statement)=
 ## Contract
 
-Choose the backend, device and precision before adding stages. Use
-`study.stages.change_device(...)` if a later stage needs a different device.
-Use `fm.execution_context` to keep settings for separate studies apart.
+Choose the backend, device and precision before adding stages. Use `study.stages.change_device(...)` when a later stage needs another device. Use `fm.execution_context` to keep settings for separate studies apart.
 
 (python-api-runtime-runtime-selection-governing-equations)=
 ## Governing equations

@@ -14,10 +14,7 @@ source_of_truth: FEM, FemLinearSolverPolicy, PerObjectMeshRecipe, StudyBuilder m
 :::{admonition} Requested mesh policy is not the realized mesh
 :class: important
 
-Python and Control Room author **mesh intent**. Gmsh produces a concrete shared-domain asset, and
-MFEM/native extraction turns that asset into the solver mesh. Scientific provenance must preserve
-both layers: requested values, resolved values, build mode, fallbacks, region markers, element
-families, quality statistics, and the final mesh digest.
+Python and Control Room record the requested mesh policy. Gmsh generates the shared-domain asset, which native extraction converts to the MFEM solver mesh. Keep the requested and resolved values, build mode, fallbacks, markers, element families, quality statistics and mesh digest in the study record.
 :::
 
 (python-api-discretization-fem-problem-statement)=
@@ -42,16 +39,14 @@ The precedence for an object maximum-size target is, from highest to lowest:
 3. mesh-workflow object default;
 4. study-level `FEM.maximum_element_size` or `hmax`.
 
-The realized mesh report derives provenance from the field that supplied the effective maximum-size
-target, not merely from the presence of an object recipe. It reports `recipe_override`,
+The mesh report identifies the field that supplied the effective maximum-size target. An object recipe can exist while the target still comes from a study or workflow default. It reports `recipe_override`,
 `local_override`, `workflow_default`, or `study_default` for the four levels above. An inherited
 value in the UI is therefore not equivalent to a numeric zero or to deleting the mesh policy.
 
 (python-api-discretization-fem-governing-equations)=
 ## Numerical meaning
 
-This API page introduces no new physical interaction. It selects the finite-element trial/test
-space used by all enabled operators. For standard `tet4` and mixed prism–pyramid–tetrahedron
+The mesh selects the finite-element trial and test spaces used by the enabled operators. These spaces approximate magnetization and magnetic potential on the elements. For standard `tet4` and mixed prism–pyramid–tetrahedron
 meshes, both magnetization components and the scalar magnetic potential $\phi$ use nodal linear P1
 bases (`order=1`). On certified pure-prism thin-film meshes authored with
 `transition="pure_prism"` (`pure_prism_p2`), magnetization remains P1 nodal while the native FEM

@@ -9,13 +9,7 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-magnetoelastic-boundary-conditions-and-meshing)=
 # Magnetoelastic boundary conditions and spatial meshing
 
-Coupled magnon–phonon simulations span two distinct physical domains—the magnetic subdomain
-$\Omega_{\mathrm{mag}}$ and the larger elastic host solid $\Omega_{\mathrm{mech}} \supseteq \Omega_{\mathrm{mag}}$—embedded
-inside a magnetostatic airbox $\Omega_{\mathrm{air}}$ for finite-element stray-field solves.
-Correct mechanical boundary conditions, multilayer interface jump conditions, absorbing boundary
-layers, rigid-body-mode well-posedness, and locking-free spatial discretizations are essential to
-obtain physically accurate Rayleigh/Love waves, acoustic impedance reflection, spontaneous
-magnetostrictive equilibria, and conservative energy transfer.
+Coupled simulations use a magnetic domain inside a larger elastic solid. Finite-element stray-field solves may also include an airbox. The mechanical boundaries, interfaces and mesh determine how waves reflect and how the solid relaxes under magnetostriction.
 
 This page complements {doc}`index` (continuum physics and constitutive laws) and
 {doc}`numerical-methods-and-libraries` (time integration, linear/eigen solvers, and HPC/GPU/MPI
@@ -40,16 +34,37 @@ execution lanes against the applicable gates and the pure-phonon isolated-wave b
 (magnetoelastic-bc-problem-statement)=
 ## Physical problem
 
-Mechanical wave propagation and static magnetostriction depend critically on how the elastic
-boundary $\partial\Omega_{\mathrm{mech}} = \Gamma_u \cup \Gamma_t \cup \Gamma_{\mathrm{roll}} \cup \Gamma_{\mathrm{per}} \cup \Gamma_{\mathrm{imp}} \cup \Gamma_{\mathrm{abs}}$
-and internal ferromagnet–substrate interfaces $\Gamma_{\mathrm{FM/NM}} = \partial\Omega_{\mathrm{mag}} \cap \operatorname{int}(\Omega_{\mathrm{mech}})$
-are treated:
+Mechanical waves and static magnetostriction depend on the boundary conditions and on the
+interfaces between solids. The mechanical boundary is partitioned into displacement, traction,
+symmetry, periodic, impedance and absorbing regions. The magnetic film also has an internal
+interface with its elastic substrate.
 
-1. **Free magnetic surfaces and internal interfaces** must balance the **total** stress
-   $\boldsymbol{\sigma}^{\mathrm{tot}} = \boldsymbol{\sigma}^{\mathrm{el}} + \boldsymbol{\sigma}^{\mathrm{visc}} + \mathbf{1}_{\Omega_{\mathrm{mag}}}(\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}}) + \boldsymbol{\sigma}^{\mathrm{drive}}$,
-   not the elastic stress $\boldsymbol{\sigma}^{\mathrm{el}}$ alone. Enforcing
-   $\boldsymbol{\sigma}^{\mathrm{el}}\cdot\hat{\mathbf{n}} = \mathbf{0}$ on a magnetic surface
-   violates variational equilibrium and corrupts spontaneous strain and bilayer stress jumps.
+```{math}
+:label: eq-mel-bc-domain-parts
+\partial\Omega_{\mathrm{mech}}
+= \Gamma_u \cup \Gamma_t \cup \Gamma_{\mathrm{roll}}
+\cup \Gamma_{\mathrm{per}} \cup \Gamma_{\mathrm{imp}} \cup \Gamma_{\mathrm{abs}},
+\qquad
+\Gamma_{\mathrm{FM/NM}} = \partial\Omega_{\mathrm{mag}} \cap \operatorname{int}(\Omega_{\mathrm{mech}}).
+```
+
+The first line lists the boundary regions used by the mechanical model. The second identifies the internal magnetic–substrate interface.
+
+1. **Free surfaces and bonded interfaces** balance the total stress. It includes elastic,
+   viscous, magnetostrictive, rotational and drive contributions where they are present.
+   Setting the elastic traction alone to zero can give the wrong equilibrium strain at a magnetic
+   surface.
+
+```{math}
+:label: eq-mel-bc-total-stress
+\boldsymbol{\sigma}^{\mathrm{tot}}
+= \boldsymbol{\sigma}^{\mathrm{el}} + \boldsymbol{\sigma}^{\mathrm{visc}}
++ \mathbf{1}_{\Omega_{\mathrm{mag}}}\bigl(\boldsymbol{\sigma}^{\mathrm{mel}}+\boldsymbol{\sigma}^{\mathrm{rot}}\bigr)
++ \boldsymbol{\sigma}^{\mathrm{drive}}.
+```
+
+   The indicator restricts the magnetostrictive and rotational stresses to the magnetic solid.
+
 2. **Open substrates** (semi-infinite $\mathrm{GGG}$, $\mathrm{LiNbO}_3$, or $\mathrm{Si}$
    wafers carrying GHz surface acoustic waves) require non-reflecting boundaries
    (`lysmer_kuhlemeyer` impedance, volumetric `SpatialAbsorbingLayer` sponge ABL, or
@@ -129,6 +144,8 @@ interior drive stress $\boldsymbol{\sigma}^{\mathrm{drive}}$ whose support reach
 \qquad \text{on } \Gamma_t \cap \partial\Omega_{\mathrm{mag}}.
 ```
 
+At a free magnetic surface, the elastic, viscous and drive tractions balance the magnetostrictive and rotational tractions.
+
 For **`"periodic"` / Bloch–Floquet** boundaries across a pair translation vector $\mathbf{a}$ with
 Bloch wave vector $\mathbf{k}_B$ (FullMag's canonical `exp_minus_i_k_dot_delta_r` convention
 paired with $\exp(+i\omega t)$ harmonic time dependence), both displacement and total traction
@@ -142,6 +159,8 @@ transform by the unimodular phase factor $e^{-i\mathbf{k}_B\cdot\mathbf{a}}$:
 =
 -e^{-i\mathbf{k}_B\cdot\mathbf{a}}\,\boldsymbol{\sigma}^{\mathrm{tot}}(\mathbf{r}, t)\cdot\hat{\mathbf{n}}(\mathbf{r}),
 ```
+
+A translation by $\mathbf{a}$ changes displacement by the Bloch phase. The traction has an additional minus sign because the paired outward normals point in opposite directions.
 
 reducing to standard periodic boundary conditions (with optional affine macroscopic strain
 `allow_affine_macrostrain` for stress-free unit-cell relaxation) when $\mathbf{k}_B = \mathbf{0}$.
@@ -162,6 +181,8 @@ order $p \ge 2$ (default $p = 3$ or smootherstep):
 \alpha_{\max} = -\frac{(p+1)\,c_{\max}}{2 L_{\mathrm{ABL}}}\ln R_0.
 ```
 
+The damping rises from zero at the inner edge of the collar. The chosen target reflection $R_0$ and wave speed set the maximum rate.
+
 Because $\Delta\alpha_{\mathrm{ABL}}(\xi) \ge 0$ enters purely as a positive-semidefinite
 dissipation term in the global energy balance {eq}`eq-mel-energy-power-balance`, acoustic ABL is
 **unconditionally stable for every Born-stable anisotropic crystal symmetry** (including strongly
@@ -176,19 +197,28 @@ $\mathbf{t} = \boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}\big|_{\Gam
 with isotropic tensor
 $\mathbf{Z}_{\mathrm{LK}} = \rho\left[c_L\,\hat{\mathbf{n}}\hat{\mathbf{n}}^\top + c_T(\mathbf{I}_3 - \hat{\mathbf{n}}\hat{\mathbf{n}}^\top)\right]$.
 
-- **Passivity vs. weak-form and dynamic-stiffness structure:** For any passive impedance
-  ($\frac{1}{2}(\mathbf{Z} + \mathbf{Z}^\top) \succeq \mathbf{0}$), outgoing boundary power is
-  strictly nonnegative,
-  $P_{\mathrm{imp}}(t) = -\int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{t}\,dS = \int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{Z}\mathbf{v}\,dS \ge 0$.
-  However, the boundary bilinear form
-  $b_{\mathrm{imp}}(\mathbf{w}, \mathbf{v}) = \int_{\Gamma_{\mathrm{imp}}} \mathbf{w}^\top \mathbf{Z}\mathbf{v}\,dS$
-  is **not** nonnegative for distinct test and velocity fields ($\mathbf{w} \neq \mathbf{v}$),
-  is **not** symmetric in general when $\mathbf{Z} \neq \mathbf{Z}^\top$, and in the frequency
-  domain the assembled dynamic stiffness $\mathbf{K} - \omega^2\mathbf{M} + i\omega\mathbf{D}$ is
-  complex (not a real SPD matrix). In implicit time stepping such as Generalized-$\alpha$, a
-  symmetric $\mathbf{Z} = \mathbf{Z}^\top \succ \mathbf{0}$ contributes a real symmetric
-  positive-semidefinite damping matrix $\mathbf{D}_{\mathrm{imp}} \succeq \mathbf{0}$ to the
-  effective tangent $\alpha_m\mathbf{M} + \alpha_f\gamma\Delta t\,\mathbf{D} + \alpha_f\beta\Delta t^2\mathbf{K}$.
+The impedance is passive when its symmetric part is positive semidefinite. The outgoing power
+is then nonnegative.
+
+```{math}
+:label: eq-mel-bc-impedance-power
+\begin{aligned}
+P_{\mathrm{imp}}(t)
+&= -\int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{t}\,dS
+= \int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{Z}\mathbf{v}\,dS \ge 0,\
+b_{\mathrm{imp}}(\mathbf{w},\mathbf{v})
+&= \int_{\Gamma_{\mathrm{imp}}} \mathbf{w}^\top\mathbf{Z}\mathbf{v}\,dS.
+\end{aligned}
+```
+
+The first integral measures power leaving through the boundary. The second is the bilinear form used in the weak problem. Its positivity follows when the two arguments coincide and the impedance is passive.
+
+The bilinear form need not be nonnegative for distinct test and velocity fields. It is symmetric
+when $\mathbf{Z}$ is symmetric. In the frequency domain, the dynamic stiffness
+$\mathbf{K}-\omega^2\mathbf{M}+i\omega\mathbf{D}$ is generally complex. In implicit time stepping,
+a symmetric positive-semidefinite impedance contributes a positive-semidefinite damping matrix
+$\mathbf{D}_{\mathrm{imp}}$ to the effective tangent.
+
 - **Oblique-incidence reflection and anisotropic Christoffel impedance:** The isotropic damper
   $\mathbf{Z}_{\mathrm{LK}}$ is **exact at normal incidence** ($\theta = 0$), whereas a plane SH
   wave arriving at oblique incidence angle $\theta$ experiences power reflection
@@ -216,6 +246,8 @@ d_j(\xi) = d_{\max}\left(\frac{\xi}{L_{\mathrm{PML}}}\right)^p,
 \kappa_j(\xi) = 1 + (\kappa_{\max} - 1)\left(\frac{\xi}{L_{\mathrm{PML}}}\right)^p,
 ```
 
+The complex stretch changes the derivative along each absorbing axis. The profiles increase the damping and coordinate stretch with depth into the layer.
+
 ```{math}
 :label: eq-mel-bc-cfs-pml-alpha-dmax
 \alpha_{\mathrm{PML},j}(\xi) = \alpha_0\!\left(1 - \frac{\xi}{L_{\mathrm{PML}}}\right),
@@ -223,7 +255,9 @@ d_j(\xi) = d_{\max}\left(\frac{\xi}{L_{\mathrm{PML}}}\right)^p,
 d_{\max} = -\frac{(p+1)\,c_{\max}}{2 L_{\mathrm{PML}}}\ln R_0,
 ```
 
-where $\alpha_0 > 0$ shifts the PML pole off the real frequency axis to absorb grazing-incidence
+The frequency shift decreases across the layer. The target reflection and maximum wave speed set the damping scale $d_{\max}$.
+
+Here $\alpha_0 > 0$ shifts the PML pole off the real frequency axis to absorb grazing-incidence
 Rayleigh surface waves and low-frequency evanescent tails without late-time drift, and
 $\kappa_{\max} \ge 1$ damps evanescent modes. In the time domain, each stretched derivative
 $\tilde{\partial}_j f = \kappa_j^{-1}\partial_j f + \psi_{j}[f]$ is marched via an exact
@@ -240,6 +274,8 @@ exponential-integrator update for the memory variable $\psi_j$:
 
 with $b_j = \exp\!\left[-(\alpha_{\mathrm{PML},j} + d_j/\kappa_j)\Delta t\right]$ and
 $a_j = \frac{d_j}{\kappa_j(\kappa_j \alpha_{\mathrm{PML},j} + d_j)}(b_j - 1)$.
+
+The memory variable represents the frequency-dependent stretch in the time domain. Its update uses the local damping and shift coefficients.
 
 :::{warning}
 **Anisotropic PML stability guard (Bécache–Fauqueux–Joly condition).**
@@ -274,6 +310,8 @@ mechanical compatibility requires continuous displacement and continuous **total
 -\llbracket (\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}})\cdot\hat{\mathbf{n}}_{12} \rrbracket.
 ```
 
+Displacement and total traction are continuous at a perfectly bonded interface. The elastic traction can jump when magnetostrictive stress changes across the interface.
+
 Thus, at a passive ferromagnet–substrate boundary, the magnetostrictive stress inside the magnetic
 film induces an abrupt jump in the elastic stress across $\Gamma_{\mathrm{FM/NM}}$ even when the
 displacement field is smooth and continuous.
@@ -301,6 +339,8 @@ $Z_{\mathrm{GGG}} = 2.5262\times 10^7\,\mathrm{Pa\,s\,m^{-1}}$), Equation
 {eq}`eq-mel-acoustic-impedance-fresnel` gives $T_{u,v} = 0.8805$, $T_\sigma = 1.1195$, and
 $T_P = 0.9857$ (Benchmark G6).
 
+For normal incidence, the impedance mismatch sets the reflected amplitude and transmitted amplitudes. The transmitted power fraction and squared reflection amplitude add to one.
+
 #### FDM staggered averaging and conditional interface stabilizer $\theta_c \in (0, 1]$
 
 On Cartesian FDM staggered grids with piecewise-constant cell materials, accurate interface
@@ -326,6 +366,8 @@ stabilizer** $\theta_c \in (0, 1]$:
 \max\bigl\{\theta \in (0,1] : \mathbf{C}_c^{\mathrm{diag,harm}} + \theta\Delta\mathbf{C}_c^{\mathrm{anis}} \succeq \mu_{\mathrm{SPD},c}\mathbf{I}_6\bigr\}, & \text{otherwise.}
 \end{cases}
 ```
+
+The factor $\theta_c$ scales the anisotropic correction only when needed to preserve the positive stiffness bound. Homogeneous cells retain $\theta_c=1$.
 
 Crucially, $\theta_c \equiv 1$ **unconditionally on every homogeneous cell** (even extreme
 monoclinic crystals with $\mathbf{C}_V = \mathbf{I}_6$ and $C_{16} = 0.99$), so bulk anisotropic
@@ -360,8 +402,12 @@ vanish on every free component $s$:
 = \mathbf{0},
 ```
 
-where $\boldsymbol{\tau}_{\mathrm{mag}}^{(s)} = \int_{\Omega_{\mathrm{mag}}^{(s)}} \mu_0 M_s (\mathbf{m} \times \mathbf{H}_{\mathrm{ani}})\,dV$
-is the net anisotropy torque from Melcher rotational coupling. FullMag v2 (enforced by
+Here $\boldsymbol{\tau}_{\mathrm{mag}}^{(s)} = \int_{\Omega_{\mathrm{mag}}^{(s)}} \mu_0 M_s (\mathbf{m} \times \mathbf{H}_{\mathrm{ani}})\,dV$
+is the net anisotropy torque from Melcher rotational coupling.
+
+Each free component must have zero net force and zero net torque. The torque balance includes the magnetic contribution when rotational coupling is active.
+
+FullMag v2 (enforced by
 `evaluate_multicomponent_fredholm`) applies three strict rules:
 
 1. **Unbalanced external loads fail closed:** if the projected external force/torque residual
@@ -403,6 +449,8 @@ $D_x u_i = \frac{u_{i+1}-u_{i-1}}{2\Delta x}$ has Fourier symbol
 \qquad
 \widehat{D}_x^{\mathrm{stag}}(k_x) = \frac{2i}{\Delta x}\sin\!\left(\frac{k_x \Delta x}{2}\right).
 ```
+
+At the Nyquist wave number the collocated derivative vanishes, so it misses an alternating grid pattern. The staggered derivative remains nonzero there.
 
 Because $\widehat{D}_x^{\mathrm{colloc}}(\pi/\Delta x) = 0$, the Nyquist mode $(-1)^i$ lies in
 the discrete gradient nullspace, causing undamped odd–even checkerboard oscillations. By contrast,
@@ -465,6 +513,8 @@ exact **plane-stress Schur condensation** (`plane_stress_2d`):
 -\mathbf{C}_{oo}^{-1}\!\left(\mathbf{C}_{op}\boldsymbol{\varepsilon}_p^{\mathrm{eng}} + \boldsymbol{\sigma}_o^{\mathrm{mel}}\right).
 ```
 
+Eliminating the out-of-plane strains gives the in-plane stiffness and magnetostrictive stress. The last relation recovers the out-of-plane strains from zero total traction.
+
 Because $\mathbf{C}_V \succ 0$, the Schur complement $\mathbf{C}_V^{\mathrm{2D}} \succ 0$ is
 strictly symmetric positive-definite for all seven crystal classes and arbitrary Bond orientations,
 and recovers the exact out-of-plane Poisson contraction $\varepsilon_{zz}$ needed inside
@@ -503,6 +553,8 @@ average bulk and shear moduli $(K_{\mathrm{VRH}}, G_{\mathrm{VRH}})$:
 :label: eq-mel-fem-nu-eff
 \nu_{\mathrm{eff}} = \frac{3 K_{\mathrm{VRH}} - 2 G_{\mathrm{VRH}}}{2(3 K_{\mathrm{VRH}} + G_{\mathrm{VRH}})}.
 ```
+
+This effective Poisson ratio uses the Hill averages of bulk and shear moduli. It is used to select the displacement or mixed formulation.
 
 FullMag v2/v2.1 enforces a three-tier locking policy for tetrahedral meshes and near-incompressible solids:
 
@@ -544,6 +596,8 @@ FullMag v2/v2.1 enforces a three-tier locking policy for tetrahedral meshes and 
 (\mathbf{M}_p^{(\lambda^{-1})})_{IK} = \int_{\Omega_{\mathrm{mech}}} \lambda_{\mathrm{split}}^{-1}\,q_I q_K\,dV,
 ```
 
+The first block row balances displacement forces and pressure. The second couples pressure to volumetric strain. The pressure term makes the system symmetric indefinite.
+
     solved via `oneMKL PARDISO mtype = -2` / `MUMPS SYM = 2` on FEM CPU and `cuDSS`
     (`CUDSS_MTYPE_SYMMETRIC` + scaled pivoting + 2-step iterative refinement) on FEM GPU across
     quasistatic and Generalized-$\alpha$ time-domain stages.
@@ -576,6 +630,8 @@ FullMag v2 equips `Prism6` with:
 \operatorname{rank}\!\left(\mathbf{K}_e^{\mathrm{MITC6+EAS1}}\right) = 12 \;\; (\text{on } 18\text{ DOFs}).
 ```
 
+Static condensation eliminates the internal enhanced-strain variable. The stated rank leaves six rigid-body modes among the 18 displacement degrees of freedom.
+
 The resulting element has exact physical rank $12 = 18 - 6\text{ RBM}$ (**zero spurious hourglass
 modes**), eliminates both shear and Poisson thickness locking in flexural Lamb/SAW modes, and
 remains strictly SPD on the non-RBM subspace.
@@ -607,6 +663,11 @@ remains strictly SPD on the non-RBM subspace.
 | Symbol | Meaning | SI unit |
 |---|---|---:|
 | $\hat{\mathbf{n}}$ | unit outward boundary or interface normal vector | $1$ |
+| $\boldsymbol{\sigma}^{\mathrm{tot}}$ | total mechanical stress | $\mathrm{Pa}$ |
+| $\Gamma_u, \Gamma_t, \Gamma_{\mathrm{roll}}, \Gamma_{\mathrm{per}}, \Gamma_{\mathrm{imp}}, \Gamma_{\mathrm{abs}}, \Gamma_{\mathrm{FM/NM}}$ | mechanical boundary regions and internal magnetic–substrate interface | $\mathrm{m^2}$ |
+| $P_{\mathrm{imp}}$ | outgoing mechanical power at an impedance boundary | $\mathrm{W}$ |
+| $b_{\mathrm{imp}}$ | impedance boundary bilinear form for velocity fields | $\mathrm{W}$ |
+| $\mathbf{Z}$ | mechanical impedance tensor | $\mathrm{Pa\,s\,m^{-1}}$ |
 | $\bar{\mathbf{u}}$ | prescribed Dirichlet boundary displacement | $\mathrm{m}$ |
 | $\bar{\mathbf{t}}$ | prescribed Neumann boundary traction vector | $\mathrm{Pa}$ |
 | $\mathbf{k}_B$ | Floquet–Bloch wave vector across periodic cell | $\mathrm{rad\,m^{-1}}$ |

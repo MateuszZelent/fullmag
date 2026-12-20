@@ -29,7 +29,8 @@ requires a new selection. Check the center and both end planes in
 section after editing the geometry.
 
 Build the mesh and check which elements belong to the region. The
-transition to a coarser mesh can also refine neighbouring elements.
+transition to a coarser mesh can also refine neighbouring elements,
+so inspect the surrounding mesh as well.
 Check the {doc}`quality report <quality-and-reports>` to see how far the
 refinement extends.
 

@@ -14,13 +14,10 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-primitives-problem-statement)=
 ## Problem statement
 
+Primitive constructors describe basic solids before meshing. Use `fm.Box`, `fm.Cylinder`, `fm.Ellipsoid`, `fm.Sphere`, `fm.Ellipse`, `fm.Cone`, `fm.Torus` or `fm.PolygonPrism`. The centered factories under `fm.shapes` can also place a primitive at a chosen position. Construction checks dimensions and input shapes. `to_ir()` returns the geometry record used by the mesher.
+
 For alternating layers of rounded rods, see
 {doc}`Local FEM rules and Woodpile <../meshing/fem/local-rules>`.
-
-Primitive constructors normalize their typed geometric representation before mesh generation.
-FullMag exposes both direct primitive classes (`fm.Box`, `fm.Cylinder`, `fm.Ellipsoid`, `fm.Sphere`,
-`fm.Ellipse`, `fm.Cone`, `fm.Torus`, `fm.PolygonPrism`) and ergonomic centered factories under
-`fm.shapes.*`.
 
 This page covers the Python authoring contract: construction validates positive dimensions, polygon
 vertex lists, and finite axis vectors in Python, while `to_ir()` emits the canonical `ProblemIR`
@@ -29,12 +26,7 @@ record before mesh generation.
 (python-api-geometry-primitives-governing-equations)=
 ## Governing equations
 
-Each primitive defines a bounded three-dimensional region $\Omega_k \subset \mathbb{R}^3$
-parameterized by its Cartesian extents, principal radii, toroidal radii, frustum/cone radii, or
-extruded 2D polygon cross-section in metres ($\mathrm{m}$) and, for oriented solids (`Cylinder`,
-`Cone`, `Torus`), a normalized unit axis vector $\hat{\mathbf{a}} \in \mathbb{S}^2$. Domain
-conventions and CAD/mesh realization semantics are documented in
-{doc}`../../physics/geometry-and-materials` and {doc}`../../numerical-methods/meshing/index`.
+Each primitive defines a bounded region $\Omega_k\subset\mathbb R^3$. Its dimensions give the extent of the solid in metres. A cylinder, cone or torus also has an axis $\hat{\mathbf a}\in\mathbb S^2$, a unit vector that fixes its orientation. An elliptical prism uses two semi-axes and a height; a polygonal prism extrudes its planar vertices through the specified thickness. See {doc}`../../physics/geometry-and-materials` and {doc}`../../numerical-methods/meshing/index` for domain and mesh conventions.
 
 (python-api-geometry-primitives-symbols-and-si-units)=
 ## Symbols and SI units
@@ -146,10 +138,10 @@ compose it with `fm.Transform`, Boolean CSG operators, `SlicePlane`, `Array3D`, 
 (python-api-geometry-primitives-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves primitive kind, dimensions, normalized axes, vertex lists, and
-identifiers in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid
+ProblemIR records the requested intent, including primitive kind, dimensions, normalized axes, vertex lists, and
+identifiers in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify invalid
 types, missing arguments, non-finite values, non-positive extents, degenerate polygons, and
-contradictory `Box` size forms, while `unsupported combinations` fail closed in downstream meshers.
+contradictory `Box` size forms, while unsupported combinations are rejected in downstream meshers.
 
 (python-api-geometry-primitives-discrete-realization)=
 ## Discrete realization

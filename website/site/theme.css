@@ -1,0 +1,123 @@
+:root {
+  color-scheme: light dark;
+  --ink: #101d31;
+  --text: #445367;
+  --blue: #104dca;
+  --line: #d6e0ea;
+  --mist: #f2f6fa;
+  --surface: #fff;
+  --header: #ffffffed;
+  --header-line: #18345818;
+  --action: #104dca;
+  --action-hover: #0b3c9f;
+  --secondary-line: #b7c5d5;
+  --glass: #ffffffaa;
+  --hero-glow: #e1edfc;
+  --hero-end: #f3f8fe;
+  --hero-grid: #7697ba1a;
+  --controls: #ffffffbe;
+  --controls-line: #ffffffd9;
+  --controls-hover: #e8effb;
+  --active-control: #152b49;
+  --media-line: #becce0;
+  --media-overlay: #ffffffef;
+  --install-bg: #e5e9ef;
+  --footer-bg: #f5f8fc;
+  --author-start: #f7fbff;
+  --author-end: #edf5ff;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+/* The explicit palette fallback also covers browsers without light-dark(). */
+@supports not (color: light-dark(white, black)) {
+  @media (prefers-color-scheme: dark) {
+    :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+      --ink: #e5edf8;
+      --text: #aebed2;
+      --blue: #8ab8ff;
+      --line: #2b3a4e;
+      --mist: #131f30;
+      --surface: #0d1523;
+      --header: #0d1523e9;
+      --header-line: #a6c5ed19;
+      --action: #2862d4;
+      --action-hover: #2e69d9;
+      --secondary-line: #425774;
+      --glass: #142338aa;
+      --hero-glow: #1c3659;
+      --hero-end: #101c2f;
+      --hero-grid: #8eafe71c;
+      --controls: #17263acc;
+      --controls-line: #3a4f6ccc;
+      --controls-hover: #243b56;
+      --active-control: #355686;
+      --media-line: #344961;
+      --media-overlay: #17263af0;
+      --install-bg: #1b2b40;
+      --footer-bg: #111d2d;
+      --author-start: #101c2e;
+      --author-end: #172b46;
+    }
+  }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+    --ink: #e5edf8;
+    --text: #aebed2;
+    --blue: #8ab8ff;
+    --line: #2b3a4e;
+    --mist: #131f30;
+    --surface: #0d1523;
+    --header: #0d1523e9;
+    --header-line: #a6c5ed19;
+    --action: #2862d4;
+    --action-hover: #2e69d9;
+    --secondary-line: #425774;
+    --glass: #142338aa;
+    --hero-glow: #1c3659;
+    --hero-end: #101c2f;
+    --hero-grid: #8eafe71c;
+    --controls: #17263acc;
+    --controls-line: #3a4f6ccc;
+    --controls-hover: #243b56;
+    --active-control: #355686;
+    --media-line: #344961;
+    --media-overlay: #17263af0;
+    --install-bg: #1b2b40;
+    --footer-bg: #111d2d;
+    --author-start: #101c2e;
+    --author-end: #172b46;
+  }
+}
+@supports (color: light-dark(white, black)) {
+  :root {
+    --ink: light-dark(#101d31, #e5edf8);
+    --text: light-dark(#445367, #aebed2);
+    --blue: light-dark(#104dca, #8ab8ff);
+    --line: light-dark(#d6e0ea, #2b3a4e);
+    --mist: light-dark(#f2f6fa, #131f30);
+    --surface: light-dark(#fff, #0d1523);
+    --header: light-dark(#ffffffed, #0d1523e9);
+    --header-line: light-dark(#18345818, #a6c5ed19);
+    --action: light-dark(#104dca, #2862d4);
+    --action-hover: light-dark(#0b3c9f, #2e69d9);
+    --secondary-line: light-dark(#b7c5d5, #425774);
+    --glass: light-dark(#ffffffaa, #142338aa);
+    --hero-glow: light-dark(#e1edfc, #1c3659);
+    --hero-end: light-dark(#f3f8fe, #101c2f);
+    --hero-grid: light-dark(#7697ba1a, #8eafe71c);
+    --controls: light-dark(#ffffffbe, #17263acc);
+    --controls-line: light-dark(#ffffffd9, #3a4f6ccc);
+    --controls-hover: light-dark(#e8effb, #243b56);
+    --active-control: light-dark(#152b49, #355686);
+    --media-line: light-dark(#becce0, #344961);
+    --media-overlay: light-dark(#ffffffef, #17263af0);
+    --install-bg: light-dark(#e5e9ef, #1b2b40);
+    --footer-bg: light-dark(#f5f8fc, #111d2d);
+    --author-start: light-dark(#f7fbff, #101c2e);
+    --author-end: light-dark(#edf5ff, #172b46);
+  }
+}

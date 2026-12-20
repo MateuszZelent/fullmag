@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-inter-region-couplings-problem-statement)=
 ## Problem statement
 
-`fm.CouplingRegistry`, `fm.Coupling`, `fm.CouplingEndpoint`, the `fm.couplings` helper namespace, and `study.couplings` keep cross-object, cross-region, and cross-surface endpoint identity, coupling parameters, and runtime capability policy explicit.
+Couplings connect magnetic regions or surfaces that have separate identities. Use `fm.CouplingRegistry` or `study.couplings` to name the endpoints, choose exchange or interlayer coupling, and state what should happen when a solver cannot run it. The registry preserves these choices in `ProblemIR`.
 
 This page covers the Python authoring contract: construction validates endpoint kinds, averaging modes, finite coupling constants, and capability policies in Python, while `to_ir()` emits the canonical `ProblemIR` list of coupling records before planning.
 
 (python-api-interactions-inter-region-couplings-governing-equations)=
 ## Governing equations
 
-Inter-region couplings connect distinct magnetic subdomains $\Omega_A$ and $\Omega_B$ across an interface or non-magnetic spacer via bilinear/biquadratic RKKY and interlayer areal energy density $w_{\mathrm{inter}} = -J_1(\mathbf{m}_A\cdot\mathbf{m}_B) - J_2(\mathbf{m}_A\cdot\mathbf{m}_B)^2$, or via continuous interface exchange averaging (harmonic mean, explicit interfacial exchange, or disabled decoupling). Constitutive formulas and averaging modes are documented in {doc}`../../physics/interactions/inter-region-couplings/index`.
+For bilinear and biquadratic interlayer coupling, the energy per unit area is $w_{\mathrm{inter}}=-J_1(\mathbf{m}_A\cdot\mathbf{m}_B)-J_2(\mathbf{m}_A\cdot\mathbf{m}_B)^2$. The dot product measures alignment between the two unit magnetizations. A positive $J_1$ favors parallel alignment; a negative $J_1$ favors antiparallel alignment. The squared term depends on alignment without distinguishing its sign. Continuous exchange across an interface uses its own stiffness or averaging rule. See {doc}`../../physics/interactions/inter-region-couplings/index`.
 
 (python-api-interactions-inter-region-couplings-symbols-and-si-units)=
 ## Symbols and SI units
@@ -120,7 +120,7 @@ canonical_ir = registry.to_ir()
 (python-api-interactions-inter-region-couplings-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves endpoint identity, coupling family, signed `J1`/`J2` constants, exchange averaging mode, and `capability_policy` in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid endpoint kinds (such as non-surface endpoints for `rkky`/`interlayer_exchange`), invalid surface selectors, contradictory `exchange` mode/parameter combinations, or non-finite constants. `Unsupported combinations` fail closed when a requested coupling family lacks solver support under `"require_runtime"`.
+ProblemIR records the requested intent, including endpoint identity, coupling family, signed `J1`/`J2` constants, exchange averaging mode, and `capability_policy` in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify invalid endpoint kinds (such as non-surface endpoints for `rkky`/`interlayer_exchange`), invalid surface selectors, contradictory `exchange` mode/parameter combinations, or non-finite constants. The planner rejects unsupported combinations when a requested coupling family lacks solver support under `"require_runtime"`.
 
 (python-api-interactions-inter-region-couplings-discrete-realization)=
 ## Discrete realization

@@ -21,9 +21,24 @@ describe("Home appearance and local author", () => {
     expect(parseHomeAppearance(null)).toEqual(defaults);
     expect(parseHomeAppearance({
       author: { name: 7, email: [], orcid: {}, affiliation: null },
-      density: "dense", homeLayout: "debug", motion: 0, glass: "off",
+      density: "dense", homeLayout: "debug", motion: 0, motionMode: "turbo", glass: "off",
     })).toEqual(defaults);
     expect(defaults.homeLayout).toBe("studio");
+    expect(defaults.motionMode).toBe("system");
+  });
+
+  it("supports system, always, and off motion modes with backward-compatible boolean sync", () => {
+    expect(parseHomeAppearance({ motion: false })).toMatchObject({ motion: false, motionMode: "off" });
+    expect(parseHomeAppearance({ motion: true })).toMatchObject({ motion: true, motionMode: "system" });
+    expect(parseHomeAppearance({ motionMode: "always" })).toMatchObject({ motion: true, motionMode: "always" });
+    expect(parseHomeAppearance({ motionMode: "off", motion: true })).toMatchObject({ motion: false, motionMode: "off" });
+
+    homeAppearance.update({ motionMode: "always" });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ motion: true, motionMode: "always" });
+    homeAppearance.update({ motion: false });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ motion: false, motionMode: "off" });
+    homeAppearance.update({ motion: true });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ motion: true, motionMode: "system" });
   });
 
   it("retains only the four author fields and display preferences across reloads", () => {
@@ -34,7 +49,7 @@ describe("Home appearance and local author", () => {
     expect(onChange).toHaveBeenCalledOnce();
     unsubscribe();
     homeAppearance.resetForTests();
-    expect(homeAppearance.getSnapshot()).toMatchObject({ author, density: "compact", motion: false });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ author, density: "compact", motion: false, motionMode: "off" });
     expect(parseHomeAppearance({ author: { ...author, secret: "ignore" } }).author).toEqual(author);
     expect(homeAppearance.getServerSnapshot().author.name).toBe("");
   });
@@ -51,7 +66,7 @@ describe("Home appearance and local author", () => {
     homeAppearance.update({ density: "compact" });
     expect(localStorage.getItem(AUTHOR)).toBeNull();
     expect(JSON.parse(localStorage.getItem(DISPLAY)!)).toEqual({
-      density: "compact", homeLayout: "gallery", motion: false, glass: true,
+      density: "compact", homeLayout: "gallery", motion: false, motionMode: "off", glass: true,
     });
     expect(homeAppearance.getSnapshot().author.name).toBe("");
   });
@@ -87,7 +102,7 @@ describe("Home appearance and local author", () => {
     window.dispatchEvent(new StorageEvent("storage", { key: DISPLAY, storageArea: localStorage }));
     expect(notify).toHaveBeenCalledOnce();
     const stopAgain = homeAppearance.subscribe(notify);
-    expect(homeAppearance.getSnapshot()).toMatchObject({ author: { name: "" }, motion: false });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ author: { name: "" }, motion: false, motionMode: "off" });
     localStorage.clear();
     window.dispatchEvent(new StorageEvent("storage", { key: null, storageArea: localStorage }));
     expect(homeAppearance.getSnapshot()).toEqual(homeAppearance.getServerSnapshot());
@@ -127,6 +142,6 @@ describe("Home appearance and local author", () => {
     const stop = homeAppearance.subscribe(vi.fn());
     expect(homeAppearance.update({ motion: false })).toBe(false);
     stop();
-    expect(homeAppearance.getSnapshot()).toMatchObject({ glass: false, homeLayout: "focus", motion: false });
+    expect(homeAppearance.getSnapshot()).toMatchObject({ glass: false, homeLayout: "focus", motion: false, motionMode: "off" });
   });
 });

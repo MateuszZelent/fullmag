@@ -17,10 +17,12 @@ source_of_truth: "current public authoring, ProblemIR lowering, STL shell cavity
 (imported-mesh-problem-statement)=
 ## Problem statement
 
-The supported study-level imported mesh contract is `FEM(mesh=...)`, not a per-object source recipe.
+Use the study-level `FEM(mesh=...)` setting to import a mesh. The per-object mesh recipe does not accept a source path.
 
 (imported-mesh-governing-equations)=
 ## Governing equations
+
+On cell $K$, the discrete magnetization is the sum of nodal vectors $\mathbf m_i$ multiplied by their basis functions $\phi_i$:
 
 ```{math}
 :label: eq-imported-mesh-contract

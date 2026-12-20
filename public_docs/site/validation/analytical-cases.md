@@ -28,6 +28,12 @@ E_{\mathrm{demag}}^{\mathrm{Aharoni}}
 N_x + N_y + N_z = 1.
 ```
 
+Here $V=L_xL_yL_z$ is the prism volume, $m_i$ is the component of the unit magnetization
+along axis $i$, and $N_i$ is the dimensionless demagnetizing factor for that axis. The sum
+of the three factors is one. The expression gives the total magnetostatic self-energy for
+uniform magnetization.
+
+
 FullMag benchmarks a $300 \times 300 \times 5\;\mathrm{nm}$ Permalloy thin film with
 $M_s = 800\;\mathrm{kA\,m^{-1}}$, $A_{\mathrm{ex}} = 13\;\mathrm{pJ\,m^{-1}}$
 (exchange length $\ell_{\mathrm{ex}} = \sqrt{2 A_{\mathrm{ex}} / (\mu_0 M_s^2)} \approx 5.69\;\mathrm{nm}$),
@@ -59,7 +65,7 @@ FEM discretizations using
 The Aharoni benchmark demonstrates two key discretization facts:
 
 1. FullMag's analytic Newell demagnetizing tensor on FDM reproduces the exact rectangular prism
-   energy to $-6 \times 10^{-7}\%$ (near FP64 round-off), whereas MuMax3's numerical quadrature
+   energy to $-6 \times 10^{-7}\%$ (a relative difference of about $6 \times 10^{-9}$), whereas MuMax3's numerical quadrature
    converges monotonically toward Aharoni as `DemagAccuracy` increases.
 2. On thin films ($L_z \ll L_x, L_y$), first-order scalar-potential FEM (`mixed prism P1`)
    underestimates $E_{\mathrm{demag}}$ by $26\%\text{–}33\%$, whereas pure extruded prismatic meshes
@@ -80,6 +86,11 @@ $k = 2\pi / \lambda$ has a closed-form exchange effective field and total exchan
 \qquad
 E_{\mathrm{ex}} = A_{\mathrm{ex}} k^2 V.
 ```
+
+The spatial Laplacian of this helix is $-k^2\mathbf{m}$, so the exchange field points
+opposite to the local magnetization. The energy increases with $k^2$ and with the magnetic
+volume $V$. Here $\lambda$ is the helix wavelength.
+
 
 The FEM acceptance gate is scripted in
 [`tests/fem_exchange_validation/sinusoidal_mode.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/tests/fem_exchange_validation/sinusoidal_mode.py)
@@ -188,6 +199,14 @@ M_y = \frac{Y_s \Delta z}{6 \Delta y}
 \qquad
 b_y = Y_s E_{\mathrm{inc}} d_y \Delta z.
 ```
+
+In the surface condition, $\mathbf{n}$ is the outward unit normal, $\mathbf{E}_t$ is
+the tangential electric field, and $\mathbf{H}$ is the magnetic field. The incident
+electric-field phasor $E_{\mathrm{inc}}$ has phase $\phi$, and $Y_s$ is the sheet
+admittance. In the discrete block, $M_y$ contributes to the surface conductance matrix
+and $b_y$ is the drive contribution along $y$, with $d_y$ the corresponding component
+of the unit drive direction.
+
 
 Analytical validation gates implemented in
 [`scripts/test_rf_fit_surface_gap_port.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/scripts/test_rf_fit_surface_gap_port.py)

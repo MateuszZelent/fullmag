@@ -42,6 +42,8 @@ external drive field are represented in the $\mathrm e^{-\mathrm i\omega t}$ pha
 \mathbf h_{\mathrm{ext}}(\mathbf x, t) = \operatorname{Re}\!\left\{\widehat{\mathbf h}_{\mathrm{ext}}(\mathbf x)\,\mathrm e^{-\mathrm i\omega t}\right\}.
 ```
 
+The hat denotes a complex amplitude and the real part gives the physical time-dependent field. The chosen phase convention makes a time derivative multiply the amplitude by $-\mathrm i\omega$.
+
 Projecting onto the local orthonormal tangent basis $(\mathbf e_1(\mathbf x), \mathbf e_2(\mathbf x))$
 yields the shifted complex linear system at each frequency sample $\omega$:
 
@@ -56,11 +58,16 @@ yields the shifted complex linear system at each frequency sample $\omega$:
 \widehat{\mathbf b}(\omega) = \mathsf C\,\widehat{\mathbf h}_{\mathrm{ext}}.
 ```
 
-In the canonical rate-operator normalization (`LinearizedDynamicPencil`), $\mathsf K = L = \gamma_0 J A_{\mathrm{tot}}$
-(in $\mathrm{s^{-1}}$), $\mathsf G = B_\alpha = I - \alpha_{\mathrm{eff}}J$ (dimensionless, $1$),
-$\mathsf A(\omega)$ has unit $\mathrm{s^{-1}}$, and the drive coupling operator $\mathsf C = \gamma_0 J T^\top$
-(in $\mathrm{m\,A^{-1}\,s^{-1}}$) maps $\widehat{\mathbf h}_{\mathrm{ext}}$ (in $\mathrm{A\,m^{-1}}$)
-to $\widehat{\mathbf b}$ (in $\mathrm{s^{-1}}$). Once $\widehat{\mathbf q} = [\widehat q_1, \widehat q_2]^\top$
+Each frequency gives a linear solve for the tangent amplitudes $\widehat{\mathbf q}$. The shifted operator combines the stiffness and the time-derivative term, while $\widehat{\mathbf b}$ contains the projected drive.
+
+In the canonical rate normalization (`LinearizedDynamicPencil`),
+$\mathsf K=-L$ and $\mathsf G=B_\alpha$ for the time convention shown here. The native
+pencil evaluates the phase-dependent term minus $L$, so the sign of the stiffness
+in $\mathsf A(\omega)$ follows this definition. The operators $L$ and $B_\alpha$ are
+defined in {doc}`../eigensolvers/linearized-llg`. The drive operator $\mathsf C$
+maps the applied field in $\mathrm{A\,m^{-1}}$ to the right-hand side in
+$\mathrm{s^{-1}}$. The rate operator $\mathsf A(\omega)$ has unit $\mathrm{s^{-1}}$.
+Once $\widehat{\mathbf q} = [\widehat q_1, \widehat q_2]^\top$
 is obtained, the three-component Cartesian perturbation is reconstructed via:
 
 ```{math}
@@ -71,6 +78,8 @@ is obtained, the three-component Cartesian perturbation is reconstructed via:
 \qquad
 \mathbf m_0(\mathbf x)\cdot\widehat{\mathbf m}(\mathbf x) = 0.
 ```
+
+The two tangent amplitudes reconstruct a Cartesian vector perpendicular to the equilibrium magnetization at each point.
 
 ### 2.2 Coupled augmented system and GPU `cuDSS` direct sparse solver
 
@@ -118,6 +127,8 @@ M_s\,\widehat{\mathbf m}(\omega)
 \widehat{\boldsymbol\chi}_m(\omega)\,\widehat{\mathbf h}_{\mathrm{ext}}(\omega).
 ```
 
+The reduced susceptibility relates the dimensionless magnetization change to the applied field. Multiplication by $M_s$ gives the physical magnetization response.
+
 In the current v1 dense sweep writer (`field_driven_response_point`), the scalar drive-projected
 reduced susceptibility is evaluated as:
 
@@ -128,7 +139,10 @@ reduced susceptibility is evaluated as:
 \frac{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf m}(\omega)}{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf h}_{\mathrm{ext}}}.
 ```
 
-The cycle-averaged absorbed magnetic power density (in $\mathrm{W\,m^{-3}}$) is:
+This scalar projects the response onto the drive direction. It is defined for a nonzero drive. The superscript $H$ denotes the conjugate transpose.
+
+For a local physical magnetization and field, the cycle-averaged absorbed magnetic power density
+(in $\mathrm{W\,m^{-3}}$) under the stated $e^{-\mathrm i\omega t}$ convention is:
 
 ```{math}
 :label: eq-numerical-frequency-response-absorbed-power
@@ -136,6 +150,8 @@ p_{\mathrm{abs}}(\omega)
 =
 \frac{1}{2}\mu_0\omega\,\operatorname{Im}\!\left\{\widehat{\mathbf h}_{\mathrm{ext}}^H\widehat{\mathbf M}(\omega)\right\}.
 ```
+
+The imaginary part measures the out-of-phase response. The sign changes if the time convention is reversed. The native output named `absorbed_power_density` is a drive-projected proxy. Its provenance marks `physical_power_density=false` and records the reduction and units. It is not a volume-weighted evaluation of the local expression above.
 
 ### 2.4 Unpreconditioned true residual gate
 
@@ -154,6 +170,8 @@ unpreconditioned unscaled residual of the original shifted operator $\mathsf A(\
 \frac{\lVert\mathbf r(\omega)\rVert_2}{\max\!\bigl(\lVert\widehat{\mathbf b}(\omega)\rVert_2,\, b_{\mathrm{scale}}\bigr)}.
 ```
 
+The denominator uses the drive norm unless it is smaller than the absolute scale $b_{\mathrm{scale}}$. This floor prevents division by a vanishing right-hand side.
+
 On GPU `cuDSS`, `launch_driven_response_unscaled_residual_cert` independently evaluates both the
 magnetic residual $\rho_q$ and the Poisson residual $\rho_\phi$ (using a scale-aware roundoff floor
 for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one scalar D2H readback.
@@ -170,13 +188,13 @@ for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one 
 | $M_s$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
 | $\widehat{\mathbf h}_{\mathrm{ext}}$ | complex harmonic excitation-field amplitude | $\mathrm{A\,m^{-1}}$ |
 | $\mathsf A(\omega)$ | shifted complex tangent response operator $\mathsf K - \mathrm i\omega\mathsf G$ (rate normalization) | $\mathrm{s^{-1}}$ |
-| $\mathsf K$ | tangent rate-stiffness dynamic matrix (or $\mathrm{J}$ in energy-Hessian form) | $\mathrm{s^{-1}}$ |
+| $\mathsf K$ | negative of the canonical rate operator $L$ for the stated time convention (or $\mathrm{J}$ in energy-Hessian form) | $\mathrm{s^{-1}}$ |
 | $\mathsf G$ | damping-modified tangent metric $I - \alpha_{\mathrm{eff}}J$ (or $\mathrm{J\,s}$ in energy-Hessian form) | $1$ |
 | $\omega$ | angular drive frequency $2\pi f$ | $\mathrm{rad\,s^{-1}}$ |
 | $t$ | time | $\mathrm{s}$ |
 | $\widehat{\mathbf q}$ | complex tangent-coordinate response vector | $1$ |
 | $\widehat{\mathbf b}$ | assembled harmonic drive right-hand side vector (rate normalization) | $\mathrm{s^{-1}}$ |
-| $\mathsf C$ | gyromagnetic tangent drive-coupling operator $\gamma_0 J T^\top$ | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $\mathsf C$ | assembled tangent drive-coupling operator | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
 | $\mathbf e_1$ | first local orthonormal tangent basis vector | $1$ |
 | $\mathbf e_2$ | second local orthonormal tangent basis vector | $1$ |
 | $\widehat{\boldsymbol\chi}_M$ | physical Polder susceptibility tensor ($\widehat{\mathbf M}$ per $\widehat{\mathbf h}_{\mathrm{ext}}$) | $1$ |
@@ -464,6 +482,8 @@ See {ref}`numerical-methods-performance-fem-spectral-multiphysics` for complete 
 | [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | [`build_field_driven_response_sweep_artifact`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L199) | Dense response artifact assembly. |
 | [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | [`response_sweep_si_units`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L305) | Current v1 serialized unit metadata. |
 | [`crates/fullmag-runner/src/eigen/response_block_real.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | [`field_driven_response_point`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/eigen/response_block_real.rs#L328) | Current v1 derived response observables. |
+| [`backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp#L18) | [`LinearizedDynamicPencil::apply_Aomega`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp#L18) | Phase-dependent canonical rate operator. |
+| [`crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L1597) | [`validate_absorption_proxy_provenance`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs#L1597) | Validation of the native absorption proxy and its units. |
 
 ## Cross-links
 

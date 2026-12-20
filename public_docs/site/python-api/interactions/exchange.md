@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-exchange-problem-statement)=
 ## Problem statement
 
-The exchange term (`fm.Exchange()`) is a typed zero-parameter interaction enabled or disabled on a study via `study.exchange(enabled=True)` and `study.disable_exchange()`, while exchange stiffness $A$ is supplied by the owning `MagnetHandle` (`film.Aex`) or `fm.Material`.
+Exchange favors nearby magnetization directions that align. Enable it with `study.exchange()` or omit it with `study.disable_exchange()`. The stiffness $A$ belongs to the material and can be set as `film.Aex` or on `fm.Material`. The zero-argument `fm.Exchange()` object represents the interaction in `ProblemIR`.
 
 This page covers the Python authoring contract: `fm.Exchange()` takes no numerical arguments and lowers via `to_ir()` into `ProblemIR`, while `study.exchange()` and `study.disable_exchange()` control whether the exchange interaction is active in stage-first scripts.
 
 (python-api-interactions-exchange-governing-equations)=
 ## Governing equations
 
-Isotropic micromagnetic exchange contributes energy density $w_{\mathrm{ex}} = A\lVert\nabla\mathbf{m}\rVert^2$ and effective field $\mathbf{H}_{\mathrm{ex}} = \frac{2A}{\mu_0 M_s}\nabla^2\mathbf{m}$ (with natural Neumann boundary condition $\partial_n\mathbf{m} = 0$ at exterior boundaries) where stiffness $A$ is owned by `Material`. The full formulation and cross-interface rules are documented in {doc}`../../physics/interactions/exchange/index` and {doc}`../materials/material`.
+For constant stiffness $A$, the exchange energy density is $w_{\mathrm{ex}}=A\lVert\nabla\mathbf{m}\rVert^2$ and the effective field is $\mathbf{H}_{\mathrm{ex}}=\frac{2A}{\mu_0 M_s}\nabla^2\mathbf{m}$. The gradient measures changes in the unit magnetization $\mathbf{m}$ across space. The Laplacian measures how its local direction differs from its surroundings. At a free exterior surface the natural condition $\partial_n\mathbf{m}=0$ sets the normal derivative to zero. Spatially varying stiffness and interface rules are described in {doc}`../../physics/interactions/exchange/index`.
 
 (python-api-interactions-exchange-symbols-and-si-units)=
 ## Symbols and SI units
@@ -86,7 +86,7 @@ To omit exchange intentionally (for instance in single-spin macrospin or demagne
 (python-api-interactions-exchange-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves the explicit exchange-term marker (or explicit omission via `study.disable_exchange()`) in `ProblemIR` independently of `resolved execution`. `Validation errors` reject unexpected constructor arguments on `fm.Exchange()`, while `unsupported combinations` (such as missing material `A` when required by strict checks) fail closed at planning.
+ProblemIR records the requested intent, including the explicit exchange-term marker (or explicit omission via `study.disable_exchange()`) in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify unexpected constructor arguments on `fm.Exchange()`, while `unsupported combinations` (such as missing material `A` when required by strict checks) fail closed at planning.
 
 (python-api-interactions-exchange-discrete-realization)=
 ## Discrete realization

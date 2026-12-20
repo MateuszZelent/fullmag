@@ -45,6 +45,8 @@ positive-(semi)definite finite-volume system for the scalar electric potential $
 \mathbf J_c = -\sigma\,\nabla_h V.
 ```
 
+The first equation enforces discrete charge conservation. The second gives current density from the electric-potential gradient and conductivity.
+
 The default GPU solver builds a 6--7 level $2 \times 2 \times 2$ geometric Galerkin RAP hierarchy
 directly on the GPU (`assign_geometric_aggregates_kernel`, `build_geometric_rap_kernel`) and solves
 {eq}`eq-perf-fdm-charge-fv` via a multi-block cooperative W-cycle AMG-preconditioned conjugate
@@ -67,6 +69,8 @@ device:
 \qquad
 \mathbf V \leftarrow \mathbf V - \langle \mathbf V \rangle_{\Omega_c}.
 ```
+
+The residual drives an iterative correction using the pinned system. Subtracting the component mean then restores the requested zero-mean gauge.
 
 ### $O(\log N)$ face/interface lookup and multi-block spin closure diagnostics
 
@@ -95,6 +99,8 @@ Torque closure across volumetric exchange/dephasing spin-reaction sinks $(\mathb
 c_{\tau,i} = -\frac{\gamma_e \hbar}{2 e M_{s,i}}.
 ```
 
+The residual compares the total torque with the contributions from volumetric reactions and absorbed interface flux. The area-to-volume factor converts face flux into a cell contribution.
+
 ### Deferred accepted-endpoint observation materialization and fused FP64 local torques
 
 During coupled CUDA LLG integration, every RK substep solves the exact steady-spin equation and
@@ -118,6 +124,8 @@ LLG RHS kernel:
   + \boldsymbol\tau_{\mathrm{STT}}(\mathbf m)
   + \boldsymbol\tau_{\mathrm{SOT}}(\mathbf m),
 ```
+
+The two additional terms are the local spin-transfer and spin-orbit torques. The fused kernel evaluates them alongside the field-driven LLG terms.
 
 combining field composition, LLG damping/precession, and local spin-torque evaluation in one device
 kernel launch.

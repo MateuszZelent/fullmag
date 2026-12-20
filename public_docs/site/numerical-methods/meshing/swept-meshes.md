@@ -34,7 +34,7 @@ Thin-film and layered micromagnetic structures require controlled through-thickn
 (swept-governing-equations)=
 ## Governing equations
 
-An exact layered sweep satisfies the requested through-thickness element count
+An exact sweep places $N_z$ element layers across the film, matching the requested count $n_{\mathrm{layers}}$
 
 ```{math}
 :label: eq-swept-layer-contract
@@ -42,7 +42,7 @@ An exact layered sweep satisfies the requested through-thickness element count
 N_z=n_{\mathrm{layers}}.
 ```
 
-Let $s\in[0,1]$ parameterize thickness from source to destination. Uniform layer planes lie at
+Let $s\in[0,1]$ measure the fraction of thickness from the source face. For uniform layers, plane $j$ lies at
 
 ```{math}
 :label: eq-swept-uniform-planes-swept-meshes
@@ -50,7 +50,7 @@ Let $s\in[0,1]$ parameterize thickness from source to destination. Uniform layer
 s_j=\frac{j}{N_z},\qquad j=0,\ldots,N_z.
 ```
 
-For geometric element thicknesses $d_j=d_0 q^j$ with ratio $q>0$ and total thickness $t$,
+For geometrically spaced layers, each thickness $d_j$ is $q$ times the preceding one. Summing the $N_z$ layers to the film thickness $t$ gives the first thickness
 
 ```{math}
 :label: eq-swept-geometric-layers-swept-meshes
@@ -59,7 +59,7 @@ d_0=t\frac{1-q}{1-q^{N_z}}\quad(q\ne 1),
 \qquad d_0=\frac{t}{N_z}\quad(q=1).
 ```
 
-For `pure_prism_p2` (`transition="pure_prism"`), the shared magnetic-plus-air domain is extruded in three consecutive stages (lower graded air slabs, $L=N_z$ uniform film layers plus lateral air, and upper graded air slabs) from a conforming 2D triangular base mesh with lateral distance-graded target size
+For `pure_prism_p2`, a conforming triangular base mesh is extruded through lower air slabs, $L=N_z$ uniform film layers with lateral air, and upper air slabs. In the base plane, the target size grows with distance $d_{\mathrm{film}}$ from the film footprint until it reaches $h_{\mathrm{air}}.
 
 ```{math}
 :label: eq-swept-pure-prism-lateral-size

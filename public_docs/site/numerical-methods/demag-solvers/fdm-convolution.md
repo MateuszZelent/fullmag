@@ -22,14 +22,14 @@ shared physical convention.
 (numerical-methods-demag-fdm-governing-equations)=
 ## Scientific and numerical model
 
-The cell-averaged field is the tensor convolution
+For each destination cell $p$, the field component $i$ sums contributions from source cells $q$ and magnetization components $j$. The tensor is averaged over the source and destination cells:
 
 ```{math}
 :label: eq-numerical-demag-fdm-field
 H_{\mathrm d,p,i}=-\sum_q\sum_jN^{\mathrm{cell}}_{pq,ij}M_{q,j}.
 ```
 
-The energy is reduced from the accepted field and magnetization:
+The energy sums the magnetization–field dot product in each cell, weighted by its volume $V_p$. The factor $1/2$ accounts for the self-interaction:
 
 ```{math}
 :label: eq-numerical-demag-fdm-energy
@@ -37,7 +37,7 @@ E_{\mathrm d}=-\frac{\mu_0}{2}\sum_pV_p\,
 \mathbf M_p\cdot\mathbf H_{\mathrm d,p}.
 ```
 
-The open-boundary FFT implementation embeds the finite convolution in a padded domain:
+For open boundaries, the FFT embeds the finite convolution in a padded grid. Padding prevents values from wrapping around to the opposite side. In Fourier space, multiply the transformed tensor by the transformed magnetization, then apply the inverse transform $\mathcal F^{-1}$:
 
 ```{math}
 :label: eq-numerical-demag-fdm-fft
@@ -56,8 +56,7 @@ kernel spectrum storage without altering the real-space convolution operator.
 
 For single-layer mixed-boundary geometries (one lateral periodic axis and one open lateral axis),
 distant cell lags satisfy $r \ge 40\max(h_x, h_y, h_z)$ and switch from direct Newell differences
-(which lose precision in binary64 as $r^3$ differences cancel toward $r^{-3}$) to the exact
-point-dipole pair limit in [`compute_single_layer_mixed_newell_kernels`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-fdm-demag/src/newell/mixed_single_layer.rs#L5).
+(which lose precision when terms of order $r^3$ cancel to produce a field of order $r^{-3}$ in binary64 arithmetic) to the point-dipole approximation in [`compute_single_layer_mixed_newell_kernels`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-fdm-demag/src/newell/mixed_single_layer.rs#L5).
 
 (numerical-methods-demag-fdm-symbols-and-si-units)=
 ## Symbols and SI units

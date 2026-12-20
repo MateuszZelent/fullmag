@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-microstrip-antenna-problem-statement)=
 ## Problem statement
 
-Fullmag supports both 2.5D rectangular microstrip authoring (`fm.MicrostripAntenna`) and a general family of 3D conductor-backed antenna layouts (`fm.MicrostripAntennaLayout`, `fm.MicrostripWidthStation`, `fm.MeanderAntennaLayout`, `fm.InductiveLoopLayout`, `fm.PiecewisePath3DLayout`, and `fm.Path3DWaypoint`) that feed the 3D quasi-static conduction and Biot–Savart field-solve pipeline (`fm.AntennaPortMode`, `fm.AntennaFieldSolveStage`, `fm.SolvedAntennaDrive`, `fm.AntennaSpectrumRequest`).
+Use `fm.MicrostripAntenna` for a 2.5D rectangular trace. For a meshed signal and return path, use `fm.MicrostripAntennaLayout` or a meander, loop or piecewise-path layout. The 3D workflow combines a port mode, a quasistatic field solve and a projection onto the magnetic target. The study also records the drive and any requested excitation spectrum.
 
 Construction validates typed geometry, station monotonicity, conductivity, and port contracts in Python; `to_ir()` lowers each object into canonical `ProblemIR` records for study capture and field-basis generation.
 
 (python-api-current-and-excitations-microstrip-antenna-governing-equations)=
 ## Governing equations
 
-`fm.MicrostripAntenna` specifies a rectangular microstrip trace of width $w$, thickness $t$, and preview length $L$ at standoff $h$ (`height_above_magnet`) above the magnetic film, while the 3D layout classes define meshed copper/gold signal and return conductors with conductivity $\sigma$. Driven by an RF current $I(t)$, the conductor current density $\mathbf{J}(\mathbf{x})$ produces a spatially varying induction field $\mathbf{B}(\mathbf{x}, t) = I(t)\,\mu_0\,\mathbf{h}_{\mathrm{basis}}(\mathbf{x})$ ($\mathbf{H} = \mathbf{B}/\mu_0$) governed by 2.5D $A_z$ or 3D Ohmic conduction + Biot–Savart / vector-potential magnetostatics as documented in {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
+A rectangular microstrip has width $w$, thickness $t$, preview length $L$ and standoff $h$ above the film. In 3D, the layout defines the signal and return conductors and their conductivity. For a fixed field basis per unit current, the induction is $\mathbf B(\mathbf x,t)=I(t)\mu_0\mathbf h_{\mathrm{basis}}(\mathbf x)$. The basis gives the spatial pattern and $I(t)$ sets its time dependence. The corresponding field is $\mathbf H=\mathbf B/\mu_0$. The 2.5D model uses the vector potential $A_z$; the 3D model solves Ohmic conduction and evaluates the magnetic field by Biot–Savart or a vector-potential solve. See {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
 
 > [!NOTE]
 > Full-wave finite-integration-technique (FIT) gap-port excitation is currently a Rust CPU research reference implementation with no public Python authoring API yet. Public Python antenna excitation uses the 2.5D `mqs_2p5d_az` and 3D `quasistatic_conduction_biot_savart3d` contracts documented here and on {doc}`cpw-antenna`.
@@ -189,7 +189,7 @@ canonical_ir = ms_2p5d.to_ir()
 (python-api-current-and-excitations-microstrip-antenna-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` is preserved in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid types, missing required fields (such as omitted `return_width_m` on `fm.MicrostripAntennaLayout`), non-finite values, non-positive geometric lengths, and unsupported distribution values. `Unsupported combinations` (including full-wave FIT gap ports not yet exposed in Python) fail closed at the planner or backend boundary.
+ProblemIR records the requested intent. The resolved execution is recorded separately. Validation errors identify invalid types, missing required fields (such as omitted `return_width_m` on `fm.MicrostripAntennaLayout`), non-finite values, non-positive geometric lengths, and unsupported distribution values. `Unsupported combinations` (including full-wave FIT gap ports not yet exposed in Python) fail closed at the planner or backend boundary.
 
 (python-api-current-and-excitations-microstrip-antenna-discrete-realization)=
 ## Discrete realization

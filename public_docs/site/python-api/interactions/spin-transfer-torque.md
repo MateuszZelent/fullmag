@@ -13,14 +13,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (stt-api-problem-statement)=
 ## Problem statement
 
-The spin-transfer torque (STT) classes `fm.SlonczewskiSTT`, `fm.ZhangLiSTT`, and `fm.InterfaceCppSTT` (plus `fm.TimeExpression` for time-modulated prescribed Slonczewski current density) are registered on a study via `study.spin_torque(module)` (or flat `fm.spin_torque(module)`). Both legacy object-level fields and canonical versioned module contracts are retained, and mutually exclusive current definitions fail closed.
+Spin-transfer torque (STT) transfers angular momentum from a spin-polarized current to the magnetization. Register `fm.SlonczewskiSTT`, `fm.ZhangLiSTT` or `fm.InterfaceCppSTT` with `study.spin_torque(module)`. Each term takes either a prescribed current density or a named current source. `fm.TimeExpression` can modulate the prescribed current for the supported canonical thin-layer Slonczewski model.
 
 This page covers the Python authoring contract: construction validates mutually exclusive current definitions, polarization/stack/interface axes, formula-specific constants, and time expressions in Python, while `to_ir_module()` emits the canonical `ProblemIR` module record.
 
 (python-api-interactions-spin-transfer-torque-governing-equations)=
 ## Governing equations
 
-Slonczewski and interface CPP spin-transfer torques describe damping-like and field-like angular momentum transfer from a spin-polarized current orthogonal or transverse to a fixed polarizer $\hat{\mathbf{p}}$, while Zhang–Li torque models adiabatic $(\mathbf{u}\cdot\nabla)\mathbf{m}$ and non-adiabatic $-\beta\,\mathbf{m}\times(\mathbf{u}\cdot\nabla)\mathbf{m}$ spin drift in smoothly varying magnetization textures. Continuum equations and formula versions (`slonczewski.fullmag.v2`, `zhang_li.fullmag.v1`, `zhang_li.mumax3.v1`) are documented in {doc}`../../physics/interactions/spin-transfer-torque/index`.
+Slonczewski and interface CPP models describe torque from a current polarized along $\hat{\mathbf{p}}$. Their damping-like and field-like terms depend on the angle between the polarizer and magnetization. Zhang–Li torque instead depends on the spatial change of magnetization along the spin-drift velocity $\mathbf{u}$. Its adiabatic contribution involves $(\mathbf{u}\cdot\nabla)\mathbf{m}$, and the nonadiabatic contribution involves $-\beta\,\mathbf{m}\times(\mathbf{u}\cdot\nabla)\mathbf{m}$. The parameter $\beta$ controls the latter contribution. See {doc}`../../physics/interactions/spin-transfer-torque/index` for the version-specific signs.
 
 (python-api-interactions-spin-transfer-torque-symbols-and-si-units)=
 ## Symbols and SI units
@@ -156,7 +156,7 @@ cpp_ir = fm.InterfaceCppSTT(
 (python-api-interactions-spin-transfer-torque-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves formula version, realization/operator version, target scope, polarization/stack parameters, `TimeExpression`, and current definitions independently of `resolved execution`. `Validation errors` reject conflicting `current_density`/`current_source`, conflicting `beta`/`xi`, mixing `fixed_layer_position` with canonical `SlonczewskiSTT`, mixing `interface_id` with `free_layer_thickness_m` or `time_expression`, `lande_g != 2.0` under `zl_mumax3_central_v1`, or zero polarization/stack axes in canonical mode. `Unsupported combinations` (such as `InterfaceCppSTT` runtime execution or `time_expression` outside CUDA FP64 RK45 `extended` mode) fail closed at planning.
+ProblemIR records the requested intent, including formula version, realization/operator version, target scope, polarization/stack parameters, `TimeExpression`, and current definitions. The resolved execution is recorded separately. Validation errors identify conflicting `current_density`/`current_source`, conflicting `beta`/`xi`, mixing `fixed_layer_position` with canonical `SlonczewskiSTT`, mixing `interface_id` with `free_layer_thickness_m` or `time_expression`, `lande_g != 2.0` under `zl_mumax3_central_v1`, or zero polarization/stack axes in canonical mode. `Unsupported combinations` (such as `InterfaceCppSTT` runtime execution or `time_expression` outside CUDA FP64 RK45 `extended` mode) fail closed at planning.
 
 (python-api-interactions-spin-transfer-torque-discrete-realization)=
 ## Discrete realization

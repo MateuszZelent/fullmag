@@ -30,7 +30,7 @@ When multiple magnetic bodies touch or a magnet is embedded inside an exterior a
 (assembly-governing-equations)=
 ## Governing equations
 
-The shared assembly domain is the disjoint union of airbox and magnetic component volumes:
+The shared domain contains the air region $\Omega_a$ and magnetic components $\Omega_i$. Their volume interiors do not overlap:
 
 ```{math}
 :label: eq-assembly-fragment-contract
@@ -51,7 +51,7 @@ When Gmsh Delaunay triangulation in thin lateral air slabs emits pairs of invert
 \quad\forall t\in\mathcal{S}(v),
 ```
 
-where $\hat{\mathbf{u}}_t^{\mathrm{in}}$ points toward $v$ for non-inverted $t\notin I$ and opposite to it for inverted $t\in I$. Whenever $r^*>0$ strictly reduces `same_side_two_owner_face` while preserving positive incident determinants $|\det|>\tau_{\det}$, the node is relocated and the affected inverted tetrahedra in $I\cap\mathcal{S}(v)$ are locally reoriented.
+where $\hat{\mathbf{u}}_t^{\mathrm{in}}$ points toward $v$ for non-inverted $t\notin I$ and opposite to it for inverted $t\in I$. The inequalities require the candidate vertex $\mathbf x$ to lie on the inward side of each opposite face, at distance at least $r$. Maximizing $r$ finds a point with the largest common margin. Whenever $r^*>0$ strictly reduces `same_side_two_owner_face` while preserving positive incident determinants $|\det|>\tau_{\det}$, the node is relocated and the affected inverted tetrahedra in $I\cap\mathcal{S}(v)$ are locally reoriented.
 
 Exchange-length scaling follows
 

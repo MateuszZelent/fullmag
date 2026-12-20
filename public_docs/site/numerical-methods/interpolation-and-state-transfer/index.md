@@ -21,15 +21,12 @@ can introduce an energy/torque jump even when the magnetization looks visually u
 
 ## Scope
 
-Fullmag automatically selects a transfer when an accepted continuation artifact is consumed by a
-stage with a different spatial representation:
+A continuation can require sampling an accepted state on a new spatial representation. The two mathematical directions are:
 
 - {doc}`fem-to-fdm`: evaluate the FEM field at target FDM cell centres;
-- {doc}`fdm-to-fem`: evaluate the FDM field at target FEM interpolation points.
+- {doc}`fdm-to-fem`: evaluate the FDM field at target FEM interpolation points. This direction is described mathematically and is currently rejected by the CLI continuation dispatcher.
 
-There is no separate public energy term or `transfer_*()` physical model. The requested backend
-sequence is author intent; the realized interpolation, coverage, normalization, counters, and
-artifact identities are runtime continuation metadata.
+There is no separate public energy term for transfer. The requested backend sequence records the author’s intent. For supported transfers, the runtime records the interpolation, coverage, normalization, counters, and artifact identities.
 
 ## Common coordinate contract
 
@@ -105,15 +102,11 @@ the cell-centre coordinate convention rather than reinterpret values as grid ver
 points outside the source coverage require an explicit error/fallback result; extrapolation and
 nearest-neighbour sampling are different algorithms and cannot be silent substitutes.
 
-The stable primitive is
-`crates/fullmag-engine/src/fem_solution_transfer.rs` — `transfer_vector_field`.
-Cross-backend routing is owned by
-`crates/fullmag-cli/src/step_utils.rs` — `resample_continuation_if_cross_backend`.
+These equations describe trilinear interpolation on a cell-centred grid. The CLI currently rejects FDM-to-FEM continuation in `resample_continuation_if_cross_backend` in `crates/fullmag-cli/src/step_utils.rs`. The similarly named `transfer_vector_field` in `crates/fullmag-engine/src/fem_solution_transfer.rs` transfers between FEM meshes.
 
 ## Unit-vector normalization
 
-A convex interpolation of unit vectors generally has norm smaller than one. Fullmag's documented
-continuation policy applies
+A weighted average of unit vectors generally has length below one. For a nonzero interpolated vector $\widetilde{\mathbf m}_i$, normalization restores unit length:
 
 ```{math}
 :label: eq-transfer-root-normalization
@@ -195,7 +188,7 @@ where $w_i$ is a target cell volume or FEM quadrature/mass weight.
 
 ### Directional error
 
-For normalized vectors,
+For two unit vectors, their dot product is the cosine of the angle between them. Clipping it to $[-1,1]$ prevents roundoff from making the inverse cosine undefined. The directional error is
 
 ```{math}
 :label: eq-transfer-root-angular-error
@@ -211,7 +204,7 @@ small but physically localized.
 
 ### Round-trip error
 
-A diagnostic round trip $A\rightarrow B\rightarrow A$ gives
+A diagnostic round trip $A\rightarrow B\rightarrow A$ transfers a field to representation $B$ and back to $A$. With transfer operators $\mathcal T$ and the weighted norm $\|\cdot\|_W$, its relative error is
 
 ```{math}
 :label: eq-transfer-root-roundtrip
@@ -227,7 +220,7 @@ point-location defects.
 
 ## Continuation workflow
 
-A safe cross-backend continuation is:
+For a supported direction, a continuation should follow these checks:
 
 1. require a successfully accepted source stage and content-addressed source artifact;
 2. validate source mesh/grid metadata and field length;
@@ -259,8 +252,7 @@ transition, and runtime continuation metadata records what happened. The essenti
 | Validation | finite-value status, target norm error, transfer error/round-trip cases |
 | Scientific discontinuity | source and initial-target energy, torque, volume magnetization, optional topology metrics |
 
-Requested backend intent and resolved source/target execution must not be collapsed into a single
-“continued” flag.
+Record the requested backend transition and the resolved source and target execution separately. A single status flag cannot identify the representations used.
 
 ## Realization matrix
 
@@ -268,8 +260,8 @@ Requested backend intent and resolved source/target execution must not be collap
 |---|---|---|
 | FEM CPU source $\rightarrow$ FDM CPU target | source-backed | source topology point location and target cell-centre initialization |
 | FEM source $\rightarrow$ FDM GPU target | partial/target-dependent | transfer artifact is validated before target device upload/execution |
-| FDM CPU source $\rightarrow$ FEM CPU target | source-backed | Cartesian interpolation and target FEM initialization |
-| FDM GPU source $\rightarrow$ FEM target | partial/source-artifact-dependent | GPU state must first be exported as a validated continuation artifact |
+| FDM CPU source $\rightarrow$ FEM CPU target | unsupported | CLI rejects this direction until an explicit transfer is implemented |
+| FDM GPU source $\rightarrow$ FEM target | unsupported | The same CLI rejection applies to FDM source states |
 
 The interpolation is runtime continuation work. A target GPU label does not imply that point
 location or interpolation itself executed on the GPU.

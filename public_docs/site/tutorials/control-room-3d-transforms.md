@@ -9,7 +9,9 @@ owner: fullmag-public-docs
 (public-docs-tutorials-control-room-3d-transforms)=
 # Move and Rotate an Object in Control Room
 
-Place a rectangular box at a precise point in the 3D scene, then turn it around its center. The different side lengths make the change of orientation visible.
+Place a rectangular box at a precise point in the 3D scene, then turn it
+around its center. The unequal side lengths make the change of orientation
+visible. The pivot is the point about which the box rotates.
 
 ## 1. Create a reference shape
 

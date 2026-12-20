@@ -48,8 +48,7 @@ discrete variational identities, and requested-versus-resolved provenance:
 
 ## Measured speedups
 
-All speedup ratios below are sourced from controlled A/B campaigns on identified hardware with
-verified numerical parity against the unmodified baseline or CPU reference. They are workload- and
+The reported speedups come from controlled comparisons on identified hardware. Each comparison checks numerical parity against the baseline or CPU reference. They are workload- and
 hardware-specific measurements, not universal scaling guarantees.
 
 | Subsystem & optimization | Lane | Hardware & representative workload | Verified A/B speedup | Parity / memory note | Detailed page |

@@ -9,7 +9,6 @@ import {
   type CSSProperties,
 } from "react";
 
-import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
 import { KernelContext } from "../KernelContext";
 import { useSetLocalActivitySuspended } from "../KernelProvider";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
@@ -28,6 +27,11 @@ import { WorkspaceShellClient } from "./WorkspaceShellClient";
 import { workspaceSurfaceForViewportModule } from "./workspaceSessionMode";
 
 const SessionPreviewShell = lazy(() => import("./SessionPreviewShell"));
+const ConnectRemoteBackendDialog = lazy(() =>
+  import("./ConnectRemoteBackendDialog").then((mod) => ({
+    default: mod.ConnectRemoteBackendDialog,
+  })),
+);
 
 const subscribeNever = () => () => undefined;
 
@@ -126,13 +130,15 @@ export function WorkspaceShell() {
         ) : null}
         {embedded || remoteInFront ? null : <InstanceTabFrames />}
       </div>
-      {embedded ? null : (
-        <ConnectRemoteBackendDialog
-          microLab={microLab}
-          open={remoteState.dialogOpen}
-          onOpenChange={remoteBackends.setDialogOpen}
-        />
-      )}
+      {!embedded && remoteState.dialogOpen ? (
+        <Suspense fallback={null}>
+          <ConnectRemoteBackendDialog
+            microLab={microLab}
+            open={remoteState.dialogOpen}
+            onOpenChange={remoteBackends.setDialogOpen}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

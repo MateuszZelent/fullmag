@@ -27,14 +27,72 @@
       "reason": "FDM uses per-magnet Cartesian grids, not this FEM policy."
     }
   ],
-  "equations": [],
-  "symbols": [],
+  "equations": [
+    {
+      "id": "eq-python-airbox-geometric-profile",
+      "symbols": [
+        "h_t",
+        "h_min",
+        "h_max",
+        "t",
+        "g"
+      ],
+      "sources": [
+        "source-2",
+        "source-3"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "h_t",
+      "latex": "$h(t)$",
+      "meaning": "target element size at normalized coordinate $t$",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "h_min",
+      "latex": "$h_{\\min}$",
+      "meaning": "inner target element size",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "h_max",
+      "latex": "$h_{\\max}$",
+      "meaning": "outer target element size",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "t",
+      "latex": "$t$",
+      "meaning": "normalized clipped grading coordinate",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "g",
+      "latex": "$g$",
+      "meaning": "geometric profile growth parameter",
+      "si_unit": "$1$"
+    }
+  ],
   "sources": [
     {
       "id": "source-1",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
       "symbol": "class MeshOptions",
       "responsibility": "Gmsh mesh sizing and grading options."
+    },
+    {
+      "id": "source-2",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
+      "symbol": "_geometric_size_profile_expression",
+      "responsibility": "Constructs the normalized geometric size profile used by the airbox field."
+    },
+    {
+      "id": "source-3",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py",
+      "symbol": "_add_airbox_grading_field",
+      "responsibility": "Combines local distance grading and the airbox envelope."
     }
   ],
   "public_api": {

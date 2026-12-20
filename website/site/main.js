@@ -23,7 +23,16 @@ let height = 0;
 
 function render() {
   if (!ctx || !width || !height) return;
-  FullMagDevice.draw(ctx, width, height, texture, rotation, tilt, phase);
+  FullMagDevice.draw(
+    ctx,
+    width,
+    height,
+    texture,
+    rotation,
+    tilt,
+    phase,
+    currentColorScheme,
+  );
 }
 
 function canAnimate() {
@@ -105,6 +114,7 @@ if (ctx) {
   canvas.addEventListener("lostpointercapture", releasePointer);
   new ResizeObserver(resize).observe(canvas);
   document.fonts.ready.then(render);
+  document.addEventListener("fullmag-themechange", render);
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
     updateMotion();

@@ -4,10 +4,12 @@ export {
   presentAssembly,
   assemblyStep,
   completionProgress,
+  computeAutoplayStopReason,
   createAssemblyRenderer,
   pieceProgress,
+  resolveMotionMode,
+  runAssembly,
   startupFrame,
-  startupPrelude,
   startupProgress,
   paintStartupProgress,
 } from "../../../public/brand/session-assembly.mjs";

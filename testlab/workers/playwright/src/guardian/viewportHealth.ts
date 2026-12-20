@@ -110,7 +110,7 @@ export function computeCanvasLuminanceEntropyBits(pngBuffer: Uint8Array | Buffer
  */
 export function evaluateFrameTimeBudget(
   frameDeltasMs: readonly number[],
-  options?: { readonly failP95Ms?: number },
+  options?: { readonly failP95Ms?: number; readonly failMaxBlockMs?: number },
 ): FrameTimeBudgetEvaluation {
   const finite = frameDeltasMs.filter((d) => Number.isFinite(d) && d >= 0);
   if (finite.length === 0) {
@@ -121,8 +121,9 @@ export function evaluateFrameTimeBudget(
   const p95Index = Math.min(sorted.length - 1, Math.floor(0.95 * sorted.length));
   const p95Ms = sorted[p95Index]!;
   const failP95Ms = options?.failP95Ms ?? 120;
+  const failMaxBlockMs = options?.failMaxBlockMs ?? 500;
 
-  if (maxDeltaMs > 500) {
+  if (maxDeltaMs > failMaxBlockMs) {
     return { status: "failed", p95Ms, maxDeltaMs, code: "UI_MAIN_THREAD_FREEZE" };
   }
   if (p95Ms > failP95Ms) {
@@ -286,7 +287,7 @@ export function evaluateViewportHealthSnapshot(
       measured_value: measured,
       threshold_value: threshold,
       message: isFreeze
-        ? `Main thread froze for ${measured} ms (> 500 ms budget)`
+        ? `Main thread froze for ${measured} ms (> ${threshold} ms budget)`
         : `Frame-time p95 is ${measured} ms (> ${threshold} ms budget)`,
     });
   }

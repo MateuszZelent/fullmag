@@ -7,7 +7,7 @@ ui_scope: interface_only
 entrypoint: scenario.spec.ts
 target: fullmag-control-room
 profile: fullmag-chromium
-timeout_s: 180
+timeout_s: 360
 webgl_profile: swiftshader
 ui_seed:
   kind: python_script

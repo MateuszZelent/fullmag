@@ -9,9 +9,10 @@ owner: fullmag-public-docs
 (public-docs-frontend-inspectors-root)=
 # Semantic Inspectors
 
-Selecting an object, stage, mesh, or result opens its matching inspector. Inspectors use typed
-controls, SI-aware inputs, and validation for the selected resource. Some changes are drafts that
-you apply or revert. View settings can update immediately, and result inspectors are read-only.
+Selecting an object, stage, mesh or result opens its Inspector. Inputs
+show the units of the selected setting and validate values before applying
+them. Some edits remain drafts until you choose **Apply**. View settings
+can update immediately, and result inspectors are read-only.
 
 ```{image} /_static/images/ui/inspector-panel-draft.png
 :alt: Staged Geometry inspector showing STATE modified badge, SI Size X edit, active Revert and Apply buttons, and Draft ready to apply footer

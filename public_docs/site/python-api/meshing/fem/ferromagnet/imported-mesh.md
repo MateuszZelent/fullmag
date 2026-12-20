@@ -56,7 +56,7 @@ on imported meshes see {ref}`numerical-methods-performance-fem-gpu-demag`.
 (python-api-meshing-fem-ferromagnet-imported-mesh-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-Check that each element has a positive Jacobian determinant after import.
+After import, check the Jacobian determinant of each element's map from reference to physical coordinates:
 
 $$
 J_K = \det \frac{\partial \mathbf{x}}{\partial \boldsymbol{\xi}} > 0
@@ -64,8 +64,7 @@ J_K = \det \frac{\partial \mathbf{x}}{\partial \boldsymbol{\xi}} > 0
 $$
 
 where $\mathbf{x}$ — physical node coordinates ($\mathrm{m}$),
-$\boldsymbol{\xi}$ — reference coordinates ($1$). A negative or degenerate $J_K$
-disqualifies the element.
+$\boldsymbol{\xi}$ — reference coordinates ($1$). A negative determinant indicates inverted orientation. A zero determinant indicates a degenerate element.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|

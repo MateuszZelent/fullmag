@@ -4,29 +4,10 @@
 .steps,
 [data-copy],
 .menu-toggle,
+.theme-toggle,
 .enlarge-view .icon {
   display: none;
 }
 .enlarge-view {
   pointer-events: none;
-}
-@media (max-width: 1020px) {
-  .header {
-    position: static;
-  }
-  .header-inner {
-    flex-wrap: wrap;
-    padding-top: 12px;
-  }
-  #navigation {
-    display: flex;
-    position: static;
-    order: 4;
-    flex-wrap: wrap;
-    padding: 0;
-    gap: 0 16px;
-    border: 0;
-    box-shadow: none;
-    font-size: 0.85rem;
-  }
 }

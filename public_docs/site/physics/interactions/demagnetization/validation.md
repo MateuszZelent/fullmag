@@ -10,9 +10,7 @@ source_of_truth: docs/physics/0910-permalloy-film-fem-demag-benchmark.md
 (public-docs-physics-interactions-demagnetization-validation)=
 # Validation
 
-Demagnetization validation establishes physical correctness, numerical convergence, and backend
-qualification separately. A source-level contract test is evidence of an implementation contract,
-not proof of an executed GPU result. For full timing and VRAM benchmark matrices, see
+Demagnetization validation checks the physical result, numerical convergence and execution lane separately. A source-level test checks the implementation contract. GPU qualification also requires evidence that the device ran the calculation. For full timing and VRAM benchmark matrices, see
 {ref}`numerical-methods-performance`, {ref}`numerical-methods-performance-fdm-core`, and
 {ref}`numerical-methods-performance-fem-gpu-demag`.
 
@@ -33,12 +31,16 @@ apparently small error for the wrong reason.
 E_{\mathrm d}=-\frac{\mu_0}{2}\int_{\Omega_m}\mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
 
+This energy combines the magnetization and its own field. Check both its magnitude and sign against an independent reference using the same volume weights.
+
 ```{math}
 :label: eq-demag-validation-residual
 r=\nabla\cdot(\mathbf H_{\mathrm d}+\mathbf M),
 \qquad
 \nabla\times\mathbf H_{\mathrm d}=\mathbf 0.
 ```
+
+The divergence measures the residual in the magnetic-flux condition. In the source-free problem the demagnetizing field also has zero curl.
 
 (demag-validation-symbols-and-si-units)=
 ## Symbols and SI units

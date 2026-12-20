@@ -72,7 +72,8 @@ trajectory, the path field recognizes `.zarr`, `.zarr.zip`, `.h5` and
 `.hdf5`. The backend needs access to that path. The file contents determine
 which plots you can open.
 
-For a run saved in a project, supply its project and run identifiers.
+For a run saved in a project, supply both its project identifier and its
+run identifier.
 See {doc}`../visualization/charts-and-playback` for the analysis tools.
 
 ## Return to a simulation

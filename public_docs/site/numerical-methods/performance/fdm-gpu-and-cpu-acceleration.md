@@ -52,6 +52,8 @@ conjugate symmetry:
 0 \le k_x \le \left\lfloor \frac{P_x}{2} \right\rfloor.
 ```
 
+For a real input, coefficients at opposite frequency indices are complex conjugates. The indices are interpreted modulo the padded grid dimensions, so one half of the spectrum is sufficient.
+
 Packing all three Cartesian components into a contiguous batched real buffer with inner row stride
 $2 s_x$ where $s_x = \lfloor P_x / 2 \rfloor + 1$ allows a single in-place batched real-to-complex
 transform (`batch = 3`) in `cufftExecD2Z`/`cufftExecZ2D` (FP64) or `cufftExecR2C`/`cufftExecC2R`
@@ -64,6 +66,8 @@ transform (`batch = 3`) in `cufftExecD2Z`/`cufftExecZ2D` (FP64) or `cufftExecR2C
 \qquad
 \mathbf k \in \Omega_{\mathrm{half}},
 ```
+
+At each stored frequency, the demagnetizing tensor multiplies the three magnetization components. The minus sign follows the demagnetizing-field convention.
 
 with a single shared Context-owned cuFFT scratch workspace of size
 $W_{\mathrm{fft}} = \max(W_{\mathrm{fwd}}, W_{\mathrm{inv}})$. This halves both the active
@@ -86,24 +90,28 @@ B_{\mathrm{req}}
 \le M_{\mathrm{free}} - B_{\mathrm{reserve}},
 ```
 
+The budget includes the state, stored kernel, auxiliary buffers and the larger of the two FFT work areas. The reserve leaves room for other device allocations.
+
 failing closed atomically with `fdm_gpu_workspace_oom_preflight` and zero leaked allocations if
 violated.
 
 ### Device-resident projected-gradient Barzilai--Borwein retraction
 
 In `native_cuda_pgbb`, each relaxation step evaluates the tangent gradient
-$\mathbf g^{(k)} = \mathbf m^{(k)} \times (\mathbf H_{\mathrm{eff}}^{(k)} \times \mathbf m^{(k)})$
-and performs the unit-sphere Cayley/normalized trial retraction and Barzilai--Borwein scalar
+$\mathbf g^{(k)} = \mathbf m^{(k)} \times (\mathbf m^{(k)} \times \mathbf H_{\mathrm{eff}}^{(k)})$
+and performs the normalized trial retraction and Barzilai--Borwein scalar
 accumulations directly on the GPU:
 
 ```{math}
 :label: eq-perf-fdm-pgbb-retract
 \mathbf m_{\mathrm{trial}}(\lambda_k)
-= \frac{\mathbf m^{(k)} + \lambda_k \mathbf g^{(k)}}
-       {\left\|\mathbf m^{(k)} + \lambda_k \mathbf g^{(k)}\right\|_2},
+= \frac{\mathbf m^{(k)} - \lambda_k \mathbf g^{(k)}}
+       {\left\|\mathbf m^{(k)} - \lambda_k \mathbf g^{(k)}\right\|_2},
 \qquad
 \Delta E_k = E(\mathbf m_{\mathrm{trial}}) - E(\mathbf m^{(k)}),
 ```
+
+Here $\mathbf g^{(k)}$ is the negative of the projected field and is the field-scaled energy gradient. Subtracting it gives a descent trial. The normalization restores unit length, and $\Delta E_k$ measures the trial energy change.
 
 eliminating full-vector host--device transfers during the inner Armijo backtracking loop while
 preserving strict device-only operator execution receipts (`required == executed_device`).
@@ -123,6 +131,8 @@ neighbor $j \in \mathcal N(i)$:
 \qquad
 w_{ij} = \frac{2 A_i A_j}{A_i + A_j}.
 ```
+
+Each neighbor contributes a magnetization difference divided by the squared cell spacing. The harmonic mean $w_{ij}$ accounts for the two adjacent exchange stiffnesses.
 
 Precomputing $w_{ij}$ once during grid setup supports unbounded material-region counts without the
 $256 \times 256$ lookup-table cap and avoids recomputing harmonic means inside the hot kernel. When

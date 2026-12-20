@@ -22,8 +22,7 @@ open for FDM CUDA Exchange.
 
 ## Solver and backend realizations
 
-The canonical physical model is defined once on this page. The four solver/device lanes differ
-in discretization, precision, preconditioning, and qualification status:
+The four solver and device combinations use the same bulk model. Their discretization, precision, preconditioning and verification differ.
 
 | Solver | Device | Status | Realization |
 |---|---|---|---|
@@ -39,15 +38,9 @@ kernels, fused `H_eff` composition, and `bb_exchange_mass` PGBB preconditioning 
 ## Physical problem
 
 The exchange interaction penalizes spatial variation of the reduced magnetization
-$\mathbf m=\mathbf M/M_s$. In the bulk micromagnetic model used by FullMag, the exchange
-stiffness $A>0$ favors parallel neighboring magnetization and contributes both an energy
-$E_{\mathrm{ex}}$ and an effective field $\mathbf H_{\mathrm{ex}}$. The physical contract is
-shared, but its finite-difference and finite-element realizations are not interchangeable
-implementation details.
+$\mathbf m=\mathbf M/M_s$. In the bulk model, positive exchange stiffness $A$ favours parallel magnetization in neighbouring regions. Exchange contributes an energy $E_{\mathrm{ex}}$ and a field $\mathbf H_{\mathrm{ex}}$. The field resists rapid changes in direction and helps determine how spin waves propagate.
 
-This page describes only bulk exchange on conforming magnetic domains. It does not silently fold
-surface exchange, RKKY/interlayer exchange, atomistic exchange, or nonconforming contact coupling
-into the bulk coefficient $A$.
+This model applies to bulk exchange within conforming magnetic domains. Surface exchange, RKKY and interlayer coupling, atomistic exchange and nonconforming contacts require separate models.
 
 (physics-interactions-exchange-index-governing-equations)=
 ## Governing equations
@@ -63,6 +56,8 @@ E_{\mathrm{ex}}[\mathbf m]
 \int_{\Omega_m} A(\mathbf x)\sum_{q\in\{x,y,z\}}\lvert\nabla m_q\rvert^2\,\mathrm dV.
 ```
 
+Exchange penalizes changes in magnetization direction between nearby points. The gradient measures those changes, and $A$ sets their energy cost. The integral gives the total exchange energy over the magnetic material.
+
 The effective field follows the FullMag SI convention
 
 ```{math}
@@ -74,6 +69,8 @@ The effective field follows the FullMag SI convention
 \frac{2}{\mu_0M_s}\nabla\!\cdot\!\left(A\nabla\mathbf m\right).
 ```
 
+The field is obtained by varying the energy. When $A$ varies in space, the divergence acts on $A$ as well as on the magnetization gradient. The expression applies inside a region where the fields are sufficiently smooth.
+
 For constant $A$, this becomes
 
 ```{math}
@@ -82,6 +79,8 @@ For constant $A$, this becomes
 =
 \frac{2A}{\mu_0M_s}\nabla^2\mathbf m.
 ```
+
+For uniform stiffness, the field is proportional to the Laplacian of $\mathbf m$. The Laplacian measures how the local magnetization differs from its surroundings.
 
 The energy derivative and field must satisfy
 
@@ -93,6 +92,8 @@ The energy derivative and field must satisfy
 =
 2\int_{\Omega_m}A\nabla\mathbf m:\nabla\boldsymbol\eta\,\mathrm dV.
 ```
+
+A small change $\boldsymbol\eta$ in magnetization gives the same energy variation whether calculated from the field or directly from the gradient energy. This identity provides a check on the sign and scale of the field.
 
 The free-surface condition used by the implemented bulk operator is the natural zero-flux
 condition
@@ -106,6 +107,8 @@ A(\nabla\mathbf m)\mathbf n
 \mathbf 0
 \qquad\text{on }\partial\Omega_m.
 ```
+
+At a free surface, exchange has no flux through the boundary. The outward normal derivative of magnetization therefore vanishes when $A>0$. Other active surface interactions can change this condition.
 
 ```{figure} /_static/diagrams/exchange-fdm-stencil-vs-fem-weak.svg
 :alt: Three-panel diagram comparing continuum exchange stiffness and natural Neumann boundary condition, the FDM six-neighbor stencil with inactive-neighbor clamping and FP64 T0/T1 sub-cell corrections, and the FEM P1 H1 weak form with lumped and consistent mass projections.
@@ -179,9 +182,7 @@ interaction, and each magnetic material supplies the coefficient used on its dom
 
 ### Executable user workflow: study and stages
 
-The normal user script declares one study and appends its execution stages. The physical model is
-captured by each stage; the sequence is not represented by manually constructing a flat
-canonical stage workflow. This is the form used by the public script loader and by the stage tests.
+A user script declares one study and appends its stages in order. Each stage captures the physical model at the time it is added.
 
 The following block is both a regular Python script and a Jupyter-compatible sequence of `# %%`
 cells. It builds an exchange-only study with relaxation followed by a physical-time run.
@@ -223,10 +224,7 @@ requested intent.
 
 ### Interaction and material lowering
 
-The stage-first script above is the only public simulation workflow. The JSON below records the
-canonical interaction and material normalization without introducing a second Python authoring
-workflow. The stage builder owns the complete physical request; the planner resolves its backend
-policy, installed capabilities, and execution context after the ordered stages are captured.
+The JSON below shows how the script represents exchange and material values after conversion to SI. The planner later resolves the requested backend policy against the installed capabilities and execution context.
 
 ### Object-level interaction fragment
 
@@ -365,13 +363,7 @@ replacement schema. The complete object printed by the Python block is the autho
 | `SaveScalar("E_ex", ...)` | `study.sampling.outputs[]` scalar record | Rejected if Exchange is absent or the selected executable path cannot materialize the scalar. |
 | FDM/FEM hints | `backend_policy.discretization_hints` | Preserve both authored hints. They do not claim which backend actually ran. |
 
-Python normalization preserves requested intent in `ProblemIR`. Backend, device, precision, and
-the concrete exchange realization are resolved later and must appear as resolved execution in
-provenance. Constructor and lowering validation errors are raised before planning; capability
-validation then rejects unsupported combinations instead of rewriting the authored model.
-There is no silent CPU fallback promised by `Exchange()`: an unsupported requested combination is
-an error. Likewise, adding `A` without `Exchange()` stores a material property but does not enable
-or output exchange physics.
+Python conversion preserves requested intent in `ProblemIR`. Planning records the resolved execution, including the backend, device, precision and exchange implementation. Validation errors in constructors or conversion are reported before planning. Unsupported combinations fail during capability validation. Setting `A` alone stores a material property. The exchange term is active when the study also declares `Exchange()`.
 
 (physics-interactions-exchange-index-discrete-realization)=
 ## Discrete realization by solver and device
@@ -390,6 +382,8 @@ uniform-material stencil:
 \sum_{d\in\{x,y,z\}}
 \frac{\mathbf m_{i+d}-2\mathbf m_i+\mathbf m_{i-d}}{\Delta d^2}.
 ```
+
+The stencil compares the central cell with its two neighbours along each Cartesian axis. Each second difference is divided by the squared cell spacing along that axis.
 
 Open or inactive neighbors are replaced by the center magnetization, which yields zero normal
 exchange flux. Enabled periodic axes wrap the neighbor index. The hot runtime stencil uses `f64`.
@@ -414,6 +408,8 @@ A_{ij}=\begin{cases}
 \end{cases}
 ```
 
+The reference accessor weights each neighbour difference by the link stiffness $A_{ij}$. For positive stiffness on both sides, the harmonic mean represents the two materials along the link. A link with zero stiffness on either side contributes zero.
+
 That accessor does **not** establish heterogeneous production stepping: the persistent SoA path
 uses the scalar material values and does not consume explicit inter-region pair overrides. This is
 a documented implementation limitation, not a promised fallback.
@@ -432,6 +428,8 @@ A_{r_ir_j}\frac{m_j^q-m_i^q}{\Delta_{ij}^{2}},
 \qquad q\in\{x,y,z\}.
 ```
 
+The CUDA stencil evaluates this difference for each component $q$. The coefficient $A_{r_ir_j}$ comes from the region-pair lookup table used by the kernel.
+
 The realized pair coefficient comes from the native exchange lookup table. A caller-supplied table
 is copied as supplied; FullMag does not infer a heterogeneous harmonic mean from per-region values
 inside the CUDA kernel. Open boundaries clamp to the center; periodic axes wrap for the standard
@@ -449,6 +447,8 @@ A_{r_ir_j}\,\varphi_iV_i
 \frac{\lVert\mathbf m_j-\mathbf m_i\rVert^2}{\Delta d^2}.
 ```
 
+The sum counts each positive-direction link once. The cell volume $V_i$ and magnetic fraction $\varphi_i$ weight the squared change in magnetization.
+
 #### FDM GPU T0 sub-cell correction — FP64 only
 
 ```{math}
@@ -459,6 +459,8 @@ A_{r_ir_j}\,\varphi_iV_i
 \sum_j A_{ij}f_{i\to j}
 \frac{\mathbf m_j-\mathbf m_i}{\Delta_{ij}^{2}}.
 ```
+
+The T0 correction weights each neighbour contribution by the magnetic face fraction $f_{i\to j}$. The volume fraction in the denominator scales the result to the magnetic part of the cell and is bounded below by $\varphi_{\mathrm{floor}}$.
 
 #### FDM GPU T1 sub-cell correction — FP64 only
 
@@ -472,6 +474,8 @@ For the positive-side link on axis $d$, the exact implemented contribution is
 \frac{2(\mathbf m_j-\mathbf m_i)}
 {\Delta d\,[\Delta d+\max(\delta_{i,-d},\delta_{\min})]}.
 ```
+
+The T1 expression adjusts the distance used for the positive-side link. The lower bound $\delta_{\min}$ prevents the boundary-distance correction from falling below its configured value.
 
 T0/T1 do not consume periodic flags. FP32 rejects sub-cell correction rather than silently using a
 different model. The staged multilayer CUDA path is layer-local, supports FP64 and FP32 entry
@@ -495,6 +499,8 @@ positive-semidefinite diffusion operator
 \int_{\Omega_m}A\nabla\phi_i\cdot\nabla\phi_j\,\mathrm dV.
 ```
 
+The matrix entry couples two basis functions through their gradients. Its assembly integrates the exchange stiffness over magnetic elements.
+
 Current production assembly is MFEM `AssemblyLevel::LEGACY`: a fully assembled sparse matrix, not
 partial assembly and not a libCEED exchange operator. The default lumped projection is
 
@@ -506,6 +512,8 @@ H_{\mathrm{ex},i}^{q}
 {\mu_0M_{s,i}(M_V\mathbf 1)_i}.
 ```
 
+The matrix-vector product gives the discrete energy gradient for component $q$. The lumped nodal volume $(M_V\mathbf 1)_i$ and local saturation magnetization convert it to field strength.
+
 The CPU-only consistent-mass option solves
 
 ```{math}
@@ -516,6 +524,8 @@ M_{M_s}\mathbf q_q=K_A\mathbf m_q,
 \qquad
 (M_{M_s})_{ij}=\int_{\Omega_m}M_s\phi_i\phi_j\,\mathrm dV.
 ```
+
+The consistent projection uses a mass matrix weighted by $M_s$. Solving the matrix equation spreads the residual across the finite-element basis before converting it to the exchange field.
 
 The consistent solve uses MFEM conjugate gradients with relative tolerance $10^{-10}$, zero
 absolute tolerance, and at most 200 iterations. Forms are restricted to magnetic elements;
@@ -541,6 +551,8 @@ H_{\mathrm{ex},i}^{q}
 \sum_{j\neq i}(K_A)_{ij}\left(m_j^q - m_i^q\right).
 ```
 
+The GPU evaluates differences between neighbouring nodal values using the assembled stiffness matrix. The lumped volume and local $M_s$ set the field scale.
+
 The device energy is equivalent to the assembled quadratic form
 
 ```{math}
@@ -549,6 +561,8 @@ E_{\mathrm{ex},h}
 =
 \sum_{q\in\{x,y,z\}}\mathbf m_q^{\mathsf T}K_A\mathbf m_q.
 ```
+
+The energy is the sum of the three componentwise quadratic forms. This is the finite-element version of the gradient energy above.
 
 To combine throughput on consumer/workstation GPUs with strict variational precision during
 relaxation, the sparse CSR kernels (`legacy_sparse_exchange_kernel<Compensated>`,

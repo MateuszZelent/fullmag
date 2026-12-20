@@ -28,8 +28,9 @@ magnet. FDM uses a regular grid and only shows the domain geometry.
 | Narrow-region resolution | `airbox_narrow_region_resolution` (alias `narrow_region_resolution`) | 1 |
 | Advanced JSON | complete universe policy | mixed |
 
-Curvature factor and narrow-region resolution refine only the air (next to curved magnet
-surfaces and across narrow air gaps) and require the maximum element size. They are
+Curvature factor refines the air near curved magnet surfaces.
+Narrow-region resolution refines the air across small gaps. Both settings
+require a maximum element size. They are
 exported to Python as `study.universe.mesh(curvature_factor=..., narrow_region_resolution=...)`.
 Exact-layer, swept and mixed air routes reject them.
 

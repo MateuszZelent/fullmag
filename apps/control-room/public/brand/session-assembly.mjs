@@ -3,6 +3,11 @@
 // Orthographic projection of an illustrative three-layer sample. Time controls
 // the illustration alone. Connection milestones are driven by the session API.
 
+const PLAYER_PROTOCOL_VERSION = 4;
+const DEFAULT_APPEARANCE_KEY = "fullmag.home.appearance.v1";
+const WORKER_HANDSHAKE_TIMEOUT_MS = 2500;
+const TRANSFERRED_CANVASES = new WeakSet();
+
 const PI = Math.PI,
   TAU = PI * 2,
   C = Math.cos,
@@ -17,11 +22,13 @@ const piecesPerLayer = 20,
   spacing = 0.073;
 const assembleAt = (j) => 3.84 + j * 1.14;
 const settleAt = (j) => assembleAt(j) + (piecesPerLayer - 1) * spacing + flight;
+
 /** @param {number} t @param {number} layer @param {number} piece */
 export function pieceProgress(t, layer, piece) {
   const start = assembleAt(layer) + spacing * piece;
   return ramp(t, start, start + flight);
 }
+
 /** @param {number} t */
 export function assemblyPhase(t) {
   return t < 1.1
@@ -32,6 +39,44 @@ export function assemblyPhase(t) {
         ? "Layer assembly"
         : "Shaded model";
 }
+
+/** Normalize persisted or caller-supplied motion policy.
+ * @param {unknown} raw
+ * @param {boolean} [fallbackMotion]
+ * @returns {"system" | "always" | "off"}
+ */
+export function resolveMotionMode(raw, fallbackMotion = true) {
+  if (raw === "system" || raw === "always" || raw === "off") return raw;
+  return fallbackMotion === false ? "off" : "system";
+}
+
+/** Diagnose why automatic playback is active or paused/blocked. */
+export function computeAutoplayStopReason({
+  disposed = false,
+  unavailable = false,
+  failed = false,
+  forcedMatches = false,
+  motion = true,
+  motionMode = "system",
+  reducedMatches = false,
+  paused = false,
+  hidden = false,
+  startup = true,
+  clockArmed = true,
+}) {
+  if (disposed) return "disposed";
+  if (unavailable) return "unavailable";
+  if (failed) return "failed";
+  if (forcedMatches) return "forced-colors";
+  const resolved = resolveMotionMode(motionMode, motion);
+  if (resolved === "off" || !motion) return "app-motion-off";
+  if (resolved === "system" && reducedMatches) return "os-reduced-motion";
+  if (paused) return "paused";
+  if (hidden) return "document-hidden";
+  if (startup && !clockArmed) return "waiting-first-paint";
+  return "running";
+}
+
 /** @param {CanvasRenderingContext2D} ctx */
 export function createAssemblyRenderer(ctx) {
   const canvas = ctx.canvas;
@@ -518,25 +563,18 @@ export function createAssemblyRenderer(ctx) {
   };
 }
 
-const startupIntro = 1.15;
+const startupIntro = 0;
 const startupEnd = 10;
+const startupSpeed = 1.35;
 
-/** Draw the wireframe immediately, then keep orbiting until the player can
- * present the assembly. Download time must never consume the layer sequence.
- * @param {number} elapsed
- */
-export function startupPrelude(elapsed) {
-  const seconds = Math.min(0.8, Math.max(0, elapsed));
-  return { seconds, azimuth: Math.max(0, elapsed - seconds) * 0.17 };
-}
-
-/** Start on the wireframe and settle into the normal orbit speed after assembly. */
+/** Start from reference axes (t=0), build through wireframe and all three layers,
+ * then settle into continuous 3D orbit at normal speed while waiting for readiness. */
 export function startupFrame(seconds) {
-  const end = startupEnd;
-  const intro = startupIntro;
-  const speed = 1.85;
+  const elapsed = Math.max(0, seconds);
+  const buildDuration = (startupEnd - startupIntro) / startupSpeed;
   return (
-    Math.min(end, intro + Math.max(0, seconds) * speed) + Math.max(0, seconds - (end - intro) / speed)
+    Math.min(startupEnd, startupIntro + elapsed * startupSpeed) +
+    Math.max(0, elapsed - buildDuration)
   );
 }
 
@@ -552,9 +590,12 @@ export function startupProgress(frame, ready) {
 
 /** @param {HTMLProgressElement | null} bar @param {number} value */
 export function paintStartupProgress(bar, value) {
-  if (!bar || bar.value === value) return;
-  bar.value = value;
-  bar.parentElement.dataset.percent = String(value);
+  if (!bar) return;
+  if (bar.value !== value) bar.value = value;
+  const meter = bar.parentElement;
+  if (meter && meter.dataset.percent !== String(value)) {
+    meter.dataset.percent = String(value);
+  }
 }
 
 // Use only time between presented frames. A delayed JS task, a background tab or
@@ -564,109 +605,697 @@ export function assemblyStep(previous, now) {
 }
 
 export function completionProgress(seconds) {
-  return Math.floor(90 + 10 * ease(seconds, 0, 0.52));
+  return Math.floor(90 + 10 * ease(seconds, 0, 1.1));
 }
 
-/**
- * The standalone module and the bundled client share the player on the actual
- * canvas. Hydration connects the controls without replacing the renderer,
- * resetting the camera or calculating a new clock from navigation time.
- */
-export function assemblyPlayer(canvas, initialMotion = true) {
-  if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
-  if (typeof ResizeObserver === "undefined" || typeof matchMedia !== "function") return null;
-  const context = canvas.getContext?.("2d");
-  if (!context) return null;
+// The same clock drives both the worker and the main-thread fallback. For startup
+// canvases it renders frame 0 immediately and waits for clockArmed=true (after the
+// main thread confirms compositor presentation) before advancing elapsed seconds.
+export function runAssembly(canvas, report) {
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Missing assembly canvas context");
   const draw = createAssemblyRenderer(context);
-  const root = document.documentElement;
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-  const forced = matchMedia("(forced-colors: active)");
-  const startup = canvas.hasAttribute("data-startup-model");
-  const phase = canvas.parentElement.querySelector("[data-assembly-phase]");
-  let progress = null;
-  let interactive = false;
-  let motion = initialMotion;
-  let failed = false;
-  let paused = false;
-  let assembled = false;
-  let onAssemblyChange, onMotionChange;
-  let seconds = 0, azimuth = 0, previous = null, frame = 0;
-  let width = 0, height = 0;
-  let stopped = false;
-  const canAnimate = () => motion && !failed && !reduced.matches && !forced.matches;
+  let state = null,
+    frame = 0,
+    previous = null,
+    seconds = 0,
+    lastResetToken = 0;
+  let lastPhase,
+    lastValue,
+    lastT = 0,
+    renderedFrames = 0,
+    rafCallbacks = 0,
+    lastRenderAt = 0,
+    lastReportAt = -Infinity;
 
-  function setAssembled(value) {
-    if (assembled === value || !interactive || !startup) return;
-    assembled = value;
-    onAssemblyChange?.(value);
+  function isMoving(current) {
+    return Boolean(
+      current &&
+        current.motion &&
+        !current.paused &&
+        !current.hidden &&
+        current.clockArmed !== false,
+    );
   }
 
   function render(now) {
     frame = 0;
-    if (stopped) return;
-    if (!canvas.isConnected) {
-      dispose();
+    rafCallbacks += 1;
+    if (!state || state.hidden || !state.width || !state.height) return;
+    const {
+      width,
+      height,
+      scale,
+      light,
+      startup,
+      motion,
+      paused,
+      azimuth,
+      failed,
+      clockArmed = true,
+      resetToken = 0,
+    } = state;
+    const moving = motion && !paused && clockArmed !== false;
+    if (moving) frame = requestAnimationFrame(render);
+    if (
+      moving &&
+      previous !== null &&
+      (!startup || startupFrame(seconds) >= startupEnd) &&
+      now - previous < 32
+    ) {
       return;
     }
-    if (document.hidden || forced.matches || !width || !height) return;
-    const animated = canAnimate();
-    const moving = animated && !paused;
-    if (moving) frame = requestAnimationFrame(render);
-    // Reserve display-rate drawing for the build. A long wait only needs a slow orbit.
-    const orbit = !startup || assembled || (!interactive && seconds >= 0.8);
-    if (moving && orbit && previous !== null && now - previous < 32) return;
-    const dt = moving ? assemblyStep(previous, now) : 0;
+    if (moving) seconds += assemblyStep(previous, now);
     previous = moving ? now : null;
-
-    // Keep an orbiting wireframe while the application downloads. Once the
-    // controls connect, all 60 sectors are still ahead of the visible clock.
-    if (!interactive) {
-      const prelude = startupPrelude(seconds + dt);
-      seconds = prelude.seconds;
-      azimuth += prelude.azimuth;
-    } else {
-      seconds += dt;
+    const t = failed ? 3.9 : !motion ? 11 : startup ? startupFrame(seconds) : seconds;
+    const w = Math.max(1, Math.round(width * scale));
+    const h = Math.max(1, Math.round(height * scale));
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    draw(t, width, height, light, azimuth + Math.max(0, t - startupEnd) * 0.17, failed);
+    renderedFrames += 1;
+    lastT = t;
+    lastRenderAt = now;
+    const phase = assemblyPhase(t);
+    const value = startup && motion ? startupProgress(t, false) : 0;
+    const heartbeatDue = now - lastReportAt >= 200;
+    if (renderedFrames === 1 || lastValue !== value || lastPhase !== phase || heartbeatDue) {
+      lastValue = value;
+      lastPhase = phase;
+      lastReportAt = now;
+      report({
+        type: "frame",
+        phase,
+        value,
+        renderedFrames,
+        rafCallbacks,
+        seconds,
+        t,
+        clockArmed: clockArmed !== false,
+        moving,
+        resetToken,
+      });
     }
-    const t = failed ? 3.9 : !animated ? 11 : startup ? startupFrame(seconds) : seconds;
-    draw(t, width, height, root.dataset.theme === "light", azimuth + Math.max(0, t - 10) * 0.17, failed);
-    if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
-    const label = failed
+  }
+
+  return {
+    update(next) {
+      const wasMoving = isMoving(state);
+      const nextReset = next.resetToken ?? 0;
+      if (nextReset !== lastResetToken) {
+        lastResetToken = nextReset;
+        seconds = 0;
+        previous = null;
+        lastPhase = undefined;
+        lastValue = undefined;
+        lastReportAt = -Infinity;
+      }
+      state = next;
+      if (state.hidden || !state.width || !state.height) {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        previous = null;
+        return;
+      }
+      const nextMoving = isMoving(state);
+      if (!wasMoving || !nextMoving) previous = null;
+      if (!frame) frame = requestAnimationFrame(render);
+    },
+    getDiag() {
+      return {
+        renderedFrames,
+        rafCallbacks,
+        seconds,
+        t: lastT,
+        phase: lastPhase ?? null,
+        value: lastValue ?? 0,
+        moving: isMoving(state),
+        clockArmed: state ? state.clockArmed !== false : false,
+        paused: Boolean(state?.paused),
+        motion: Boolean(state?.motion),
+        hidden: Boolean(state?.hidden),
+        width: state?.width ?? 0,
+        height: state?.height ?? 0,
+        lastRenderAt,
+      };
+    },
+    dispose() {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      previous = null;
+    },
+  };
+}
+
+// The worker must acknowledge support before the canvas is transferred. If
+// loading is blocked (for example by CSP), the same canvas is still usable here.
+function assemblySurface(canvas, report, unavailable, onBackendChange) {
+  let worker = null,
+    local = null,
+    timer = null,
+    transferred = false,
+    state = null,
+    disposed = false,
+    backend = "initializing",
+    fallbackReason = null,
+    diagSeq = 0;
+  const pendingDiag = new Map();
+
+  function setBackend(nextBackend, reason = null) {
+    backend = nextBackend;
+    if (reason) fallbackReason = reason;
+    onBackendChange?.(backend, fallbackReason);
+  }
+
+  function clearPendingDiag(value = null) {
+    for (const entry of pendingDiag.values()) {
+      clearTimeout(entry.timeout);
+      entry.resolve(value);
+    }
+    pendingDiag.clear();
+  }
+
+  function stopWorker() {
+    clearTimeout(timer);
+    timer = null;
+    worker?.terminate();
+    worker = null;
+    clearPendingDiag(null);
+  }
+
+  function fallback(reason = "worker-fallback") {
+    if (disposed || local) return;
+    stopWorker();
+    if (!transferred && !TRANSFERRED_CANVASES.has(canvas)) {
+      try {
+        local = runAssembly(canvas, report);
+        setBackend("main-thread", reason);
+        if (state) local.update(state);
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error ?? "context-error");
+        setBackend("unavailable", `${reason}; main-thread-failed: ${message}`);
+        unavailable();
+        return;
+      }
+    }
+    setBackend("unavailable", `${reason}; canvas-already-transferred`);
+    unavailable();
+  }
+
+  const canUseWorker =
+    canvas.hasAttribute("data-startup-model") &&
+    !TRANSFERRED_CANVASES.has(canvas) &&
+    typeof canvas.transferControlToOffscreen === "function" &&
+    typeof Worker !== "undefined" &&
+    typeof OffscreenCanvas !== "undefined";
+
+  if (canUseWorker) {
+    try {
+      worker = new Worker(`/brand/session-assembly.worker.mjs?player=${PLAYER_PROTOCOL_VERSION}`, {
+        type: "module",
+        name: "Fullmag assembly",
+      });
+      worker.onerror = (event) => {
+        fallback(event?.message ? `worker-error: ${event.message}` : "worker-error");
+      };
+      worker.onmessageerror = () => fallback("worker-messageerror");
+      worker.onmessage = ({ data }) => {
+        if (disposed || !worker) return;
+        if (data === "unsupported") return fallback("worker-unsupported");
+        if (data === "ready") {
+          clearTimeout(timer);
+          timer = null;
+          try {
+            const surface = canvas.transferControlToOffscreen();
+            TRANSFERRED_CANVASES.add(canvas);
+            transferred = true;
+            setBackend("worker-offscreen", null);
+            worker.postMessage({ type: "init", surface, state }, [surface]);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error ?? "transfer-failed");
+            fallback(`transfer-failed: ${message}`);
+          }
+          return;
+        }
+        if (data && typeof data === "object") {
+          if (data.type === "error") {
+            fallback(`worker-runtime-error: ${data.message ?? "unknown"}`);
+            return;
+          }
+          if (data.type === "diag") {
+            const entry = pendingDiag.get(data.id);
+            if (entry) {
+              clearTimeout(entry.timeout);
+              pendingDiag.delete(data.id);
+              entry.resolve(data.diag ?? null);
+            }
+            return;
+          }
+          report(data);
+        }
+      };
+      // Allow enough headroom under HTTP/1.1 connection contention so a slow
+      // dev load does not prematurely kill the dedicated OffscreenCanvas thread.
+      timer = setTimeout(() => fallback("worker-handshake-timeout"), WORKER_HANDSHAKE_TIMEOUT_MS);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? "worker-construct-failed");
+      fallback(`worker-construct-failed: ${message}`);
+    }
+  } else {
+    fallback(
+      !canvas.hasAttribute("data-startup-model")
+        ? "non-startup-preview"
+        : TRANSFERRED_CANVASES.has(canvas)
+          ? "canvas-already-transferred"
+          : "offscreen-unavailable",
+    );
+  }
+
+  return {
+    acceptInput() {
+      // Never kill an initializing Worker on early interaction: input state
+      // (azimuth/paused) is buffered in `state` and sent immediately on "ready".
+    },
+    update(next) {
+      state = next;
+      if (transferred && worker) worker.postMessage({ type: "state", state });
+      else local?.update(next);
+    },
+    getBackend() {
+      return backend;
+    },
+    getFallbackReason() {
+      return fallbackReason;
+    },
+    requestDiag() {
+      if (local) return Promise.resolve(local.getDiag());
+      if (transferred && worker) {
+        const id = ++diagSeq;
+        return new Promise((resolve) => {
+          const timeout = setTimeout(() => {
+            pendingDiag.delete(id);
+            resolve(null);
+          }, 1500);
+          pendingDiag.set(id, { resolve, timeout });
+          try {
+            worker.postMessage({ type: "diag", id });
+          } catch {
+            clearTimeout(timeout);
+            pendingDiag.delete(id);
+            resolve(null);
+          }
+        });
+      }
+      return Promise.resolve(null);
+    },
+    dispose() {
+      disposed = true;
+      stopWorker();
+      local?.dispose();
+    },
+  };
+}
+
+// Bind once to the server-rendered elements. React must not replay a drag,
+// replace the camera, or install a second set of handlers during hydration.
+function bindAssemblyInput(canvas, { acceptInput, rotate, pause, playAnyway, dragging }) {
+  const events = new AbortController();
+  const options = { signal: events.signal };
+  let pointer = null,
+    x = 0;
+  canvas.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!event.isPrimary || event.button !== 0 || pointer !== null) return;
+      acceptInput();
+      canvas.setPointerCapture(event.pointerId);
+      pointer = event.pointerId;
+      x = event.clientX;
+      canvas.setAttribute("data-dragging", "");
+      dragging(true);
+    },
+    options,
+  );
+  canvas.addEventListener(
+    "pointermove",
+    (event) => {
+      if (event.pointerId !== pointer) return;
+      rotate((event.clientX - x) * 0.012);
+      x = event.clientX;
+    },
+    options,
+  );
+  const release = (event) => {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    canvas.removeAttribute("data-dragging");
+    dragging(false);
+  };
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(name, release, options);
+  }
+  const controls = canvas.parentElement?.querySelector(".fm-assembly__controls");
+  controls?.addEventListener(
+    "click",
+    (event) => {
+      acceptInput();
+      const button = event.target.closest("button");
+      switch (button?.dataset.assemblyAction) {
+        case "left":
+          rotate(-0.33);
+          break;
+        case "right":
+          rotate(0.33);
+          break;
+        case "pause":
+          pause();
+          break;
+        case "play-anyway":
+          playAnyway();
+          break;
+      }
+    },
+    options,
+  );
+  return () => events.abort();
+}
+
+function persistMotionOverride(appearanceKey, motionMode) {
+  if (!appearanceKey || typeof localStorage === "undefined") return;
+  try {
+    const existing = JSON.parse(localStorage.getItem(appearanceKey) || "null");
+    const base = existing && typeof existing === "object" ? existing : {};
+    localStorage.setItem(
+      appearanceKey,
+      JSON.stringify({
+        ...base,
+        motion: motionMode !== "off",
+        motionMode,
+      }),
+    );
+  } catch {
+    /* Storage is optional. */
+  }
+}
+
+export function assemblyPlayer(
+  canvas,
+  initialMotion = true,
+  initialMotionMode = undefined,
+  appearanceKey = DEFAULT_APPEARANCE_KEY,
+) {
+  if (canvas.assemblyPlayer) return canvas.assemblyPlayer;
+  if (typeof ResizeObserver === "undefined" || typeof matchMedia !== "function") return null;
+  const root = document.documentElement;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const forced = matchMedia("(forced-colors: active)");
+  const startup = canvas.hasAttribute("data-startup-model");
+  const stage = canvas.parentElement;
+  const phase = stage?.querySelector("[data-assembly-phase]") ?? null;
+  const pauseButton = stage?.querySelector('[data-assembly-action="pause"]') ?? null;
+  const bar = startup ? canvas.closest("dialog")?.querySelector("progress") ?? null : null;
+
+  let motionMode = resolveMotionMode(initialMotionMode, initialMotion);
+  let motion = motionMode !== "off";
+  let preConnectPlayAnyway = false;
+  let failed = false,
+    paused = false,
+    dragging = false;
+  let disposed = false,
+    unavailable = false,
+    connected = false;
+  let azimuth = 0,
+    width = 0,
+    height = 0;
+  let target = 0,
+    displayed = 0,
+    frame = 0;
+  let clockArmed = !startup;
+  let armingPending = false;
+  let firstFramePresentedAt = null;
+  let resetToken = 0;
+  let lastWorkerFrames = 0,
+    lastWorkerSeconds = 0,
+    lastWorkerT = 0,
+    workerReports = 0;
+  let onAssemblyChange, onMotionOverride, lastComplete;
+  let label = startup ? "Reference axes" : "Wireframe";
+  let disposeTimer = null;
+
+  let firstFrameResolve = null;
+  let firstFrameResolved = false;
+  const firstFramePromise = new Promise((resolve) => {
+    firstFrameResolve = resolve;
+  });
+
+  function resolveFirstFrame() {
+    if (firstFrameResolved) return;
+    firstFrameResolved = true;
+    firstFrameResolve?.();
+  }
+
+  const isReducedByOs = () =>
+    motionMode === "system" && motion && reduced.matches && !failed && !unavailable && !forced.matches;
+
+  const canAnimate = () => {
+    const allowed =
+      motionMode === "always"
+        ? true
+        : motionMode === "off"
+          ? false
+          : motion && !reduced.matches;
+    return allowed && !failed && !forced.matches && !unavailable;
+  };
+
+  function getDiagSnapshot() {
+    const animated = canAnimate();
+    const hidden = document.hidden || forced.matches;
+    const stopReason = computeAutoplayStopReason({
+      disposed,
+      unavailable,
+      failed,
+      forcedMatches: forced.matches,
+      motion,
+      motionMode,
+      reducedMatches: reduced.matches,
+      paused,
+      hidden,
+      startup,
+      clockArmed,
+    });
+    return {
+      protocolVersion: PLAYER_PROTOCOL_VERSION,
+      backend: surface.getBackend(),
+      fallbackReason: surface.getFallbackReason(),
+      autoplayStopReason: stopReason,
+      motion,
+      motionMode,
+      reducedMatches: reduced.matches,
+      forcedMatches: forced.matches,
+      paused,
+      animated,
+      moving: stopReason === "running",
+      failed,
+      unavailable,
+      hidden,
+      assembled: Boolean(lastComplete),
+      connected,
+      dragging,
+      clockArmed,
+      firstFramePresentedAt,
+      seconds: lastWorkerSeconds,
+      t: lastWorkerT,
+      phase: label,
+      displayed,
+      target,
+      renderedFrames: lastWorkerFrames,
+      workerReports,
+      width,
+      height,
+      azimuth,
+      canvasDrawn: canvas.hasAttribute("data-drawn"),
+      dialogConnected: Boolean(canvas.closest("dialog")?.isConnected),
+    };
+  }
+
+  function publish() {
+    if (!startup || !connected) return;
+    const complete = !dragging && (!canAnimate() || (!paused && displayed === 90));
+    if (lastComplete === complete) return;
+    lastComplete = complete;
+    onAssemblyChange?.(complete);
+  }
+
+  // A busy main thread can receive multiple worker messages in the same task.
+  // Show intermediate values instead of snapping, while catching up smoothly
+  // (<= 2 percentage points per frame) so the meter stays aligned with the model.
+  function advance() {
+    frame = 0;
+    if (document.hidden || paused || !canAnimate() || disposed) return;
+    const gap = target - displayed;
+    const step = gap >= 6 ? 2 : 1;
+    displayed = Math.min(target, displayed + step);
+    paintStartupProgress(bar, displayed);
+    if (displayed < target) frame = requestAnimationFrame(advance);
+    publish();
+  }
+
+  function updateLabel() {
+    if (!phase) return;
+    const value = failed
       ? "Paused"
-      : !motion
+      : motionMode === "off" || !motion
         ? "Motion off"
-        : reduced.matches
-          ? "Reduced motion"
-          : assemblyPhase(t);
-    if (phase && phase.dataset.assemblyPhase !== label) phase.dataset.assemblyPhase = label;
-    if (startup && !failed && !assembled) {
-      progress ??= canvas.closest("dialog")?.querySelector("progress");
-      // A static illustration is not evidence that the assembly has played.
-      if (animated) paintStartupProgress(progress, startupProgress(t, false));
-      setAssembled(!animated || t >= startupEnd);
+        : isReducedByOs()
+          ? "Reduced motion (OS)"
+          : label;
+    if (phase.dataset.assemblyPhase !== value) phase.dataset.assemblyPhase = value;
+  }
+
+  function armClockAfterPresentation() {
+    if (disposed || clockArmed || armingPending) return;
+    if (document.hidden) return;
+    armingPending = true;
+    requestAnimationFrame(() => {
+      if (disposed || document.hidden) {
+        armingPending = false;
+        return;
+      }
+      requestAnimationFrame(() => {
+        armingPending = false;
+        if (disposed || document.hidden || clockArmed) return;
+        clockArmed = true;
+        firstFramePresentedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        resolveFirstFrame();
+        updateScene();
+      });
+    });
+  }
+
+  const surface = assemblySurface(
+    canvas,
+    (message) => {
+      if (disposed || unavailable) return;
+      if (typeof message.resetToken === "number" && message.resetToken !== resetToken) return;
+      workerReports += 1;
+      if (typeof message.renderedFrames === "number") lastWorkerFrames = message.renderedFrames;
+      if (typeof message.seconds === "number") lastWorkerSeconds = message.seconds;
+      if (typeof message.t === "number") lastWorkerT = message.t;
+      if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
+      if (startup && !clockArmed) {
+        if (canAnimate()) armClockAfterPresentation();
+        else {
+          firstFramePresentedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          resolveFirstFrame();
+        }
+      }
+      if (message.phase && label !== message.phase) {
+        label = message.phase;
+        updateLabel();
+      }
+      if (!startup || !canAnimate() || !clockArmed) return;
+      if (typeof message.value === "number") {
+        target = Math.max(target, message.value);
+      }
+      if (target > displayed && !frame) frame = requestAnimationFrame(advance);
+    },
+    () => {
+      unavailable = true;
+      canvas.removeAttribute("data-drawn");
+      canvas.removeAttribute("data-interactive");
+      resolveFirstFrame();
+      publish();
+    },
+  );
+
+  function updateScene() {
+    surface.update({
+      startup,
+      width,
+      height,
+      scale: Math.min(devicePixelRatio || 1, 2),
+      light: root.dataset.theme === "light",
+      motion: canAnimate(),
+      failed,
+      paused,
+      azimuth,
+      hidden: document.hidden || forced.matches,
+      clockArmed,
+      resetToken,
+    });
+  }
+
+  function playAnyway({ persist = true } = {}) {
+    if (disposed) return;
+    if (!connected) preConnectPlayAnyway = true;
+    motionMode = "always";
+    motion = true;
+    paused = false;
+    resetToken += 1;
+    target = 0;
+    displayed = 0;
+    lastComplete = undefined;
+    label = startup ? "Reference axes" : "Wireframe";
+    if (startup) {
+      clockArmed = true;
+      if (firstFramePresentedAt === null) {
+        firstFramePresentedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+      }
+      resolveFirstFrame();
+      paintStartupProgress(bar, 0);
     }
-  }
-
-  function refresh() {
-    if (frame) cancelAnimationFrame(frame);
-    previous = null;
-    render(performance.now());
-  }
-
-  function updateMotion() {
-    onMotionChange?.(canAnimate());
-    if (!failed && !canAnimate()) setAssembled(true);
-    else if (startupFrame(seconds) < startupEnd) setAssembled(false);
+    if (persist) persistMotionOverride(appearanceKey, "always");
+    onMotionOverride?.("always");
     refresh();
   }
 
+  function refresh() {
+    if (disposed) return;
+    if (!canvas.isConnected) return dispose();
+    const animated = canAnimate();
+    if (!animated) paused = false;
+    canvas.toggleAttribute("data-interactive", !unavailable);
+    canvas.toggleAttribute("data-animated", animated);
+    canvas.toggleAttribute("data-paused", paused);
+    canvas.toggleAttribute("data-reduced-motion", isReducedByOs());
+    pauseButton?.setAttribute("aria-label", paused ? "Play animation" : "Pause animation");
+    updateLabel();
+    if (startup && !clockArmed && canvas.hasAttribute("data-drawn")) {
+      if (animated) armClockAfterPresentation();
+      else resolveFirstFrame();
+    }
+    if (startup && bar && displayed > 0 && bar.value < displayed) {
+      paintStartupProgress(bar, displayed);
+    }
+    updateScene();
+    if (target > displayed && !frame && !paused && animated && clockArmed) {
+      frame = requestAnimationFrame(advance);
+    }
+    publish();
+  }
+
+  const unbind = bindAssemblyInput(canvas, {
+    acceptInput: surface.acceptInput,
+    rotate(delta) {
+      azimuth += delta;
+      updateScene();
+    },
+    pause() {
+      paused = !paused;
+      refresh();
+    },
+    playAnyway() {
+      playAnyway({ persist: true });
+    },
+    dragging(active) {
+      dragging = active;
+      publish();
+    },
+  });
   const size = new ResizeObserver(([entry]) => {
     width = entry.contentRect.width;
     height = entry.contentRect.height;
-    const scale = Math.min(devicePixelRatio || 1, 2);
-    const w = Math.round(width * scale);
-    const h = Math.round(height * scale);
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
     refresh();
   });
   const theme = new MutationObserver(refresh);
@@ -675,118 +1304,257 @@ export function assemblyPlayer(canvas, initialMotion = true) {
   });
 
   function dispose() {
-    stopped = true;
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(disposeTimer);
+    disposeTimer = null;
     if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    resolveFirstFrame();
+    surface.dispose();
+    unbind();
     size.disconnect();
     theme.disconnect();
     removed.disconnect();
-    reduced.removeEventListener("change", updateMotion);
-    forced.removeEventListener("change", updateMotion);
+    reduced.removeEventListener("change", refresh);
+    forced.removeEventListener("change", refresh);
     document.removeEventListener("visibilitychange", refresh);
+    if (startup && typeof window !== "undefined") {
+      if (window.__FULLMAG_ASSEMBLY_DIAG__?.player === canvas.assemblyPlayer) {
+        const finalState = getDiagSnapshot();
+        window.__FULLMAG_ASSEMBLY_DIAG__ = {
+          player: null,
+          getState: () => finalState,
+          requestWorkerDiag: () => Promise.resolve(null),
+          playAnyway: () => undefined,
+        };
+      }
+    }
     delete canvas.assemblyPlayer;
   }
 
-  canvas.assemblyPlayer = {
+  const player = {
     connect(options) {
-      interactive = true;
-      // React now owns unmount. No need to observe further shell mutations.
-      removed.disconnect();
-      canvas.setAttribute("data-interactive", "");
-      motion = options.motion;
+      clearTimeout(disposeTimer);
+      disposeTimer = null;
+      connected = true;
+      const incomingMode = resolveMotionMode(options.motionMode, options.motion);
+      if (preConnectPlayAnyway && incomingMode !== "off") {
+        preConnectPlayAnyway = false;
+        motionMode = "always";
+        motion = true;
+        options.onMotionOverride?.("always");
+      } else {
+        preConnectPlayAnyway = false;
+        motionMode = incomingMode;
+        motion = motionMode !== "off";
+      }
       failed = options.failed;
       onAssemblyChange = options.onAssemblyChange;
-      onMotionChange = options.onMotionChange;
-      updateMotion();
-    },
-    pause(value) {
-      paused = value;
+      onMotionOverride = options.onMotionOverride;
+      lastComplete = undefined;
       refresh();
+      // React may disconnect and reconnect effects on the same DOM node in
+      // development (Fast Refresh / remounts). Defer disposal while the canvas
+      // remains connected so a transferred OffscreenCanvas stays alive.
+      return () => {
+        connected = false;
+        onAssemblyChange = undefined;
+        onMotionOverride = undefined;
+        if (!canvas.isConnected) {
+          dispose();
+        } else {
+          disposeTimer = setTimeout(() => {
+            if (!connected) dispose();
+          }, 50);
+        }
+      };
     },
-    rotate(delta) {
-      azimuth += delta;
-      refresh();
+    getDisplayed() {
+      return displayed;
     },
-    dispose,
+    getMotionMode() {
+      return motionMode;
+    },
+    getState: getDiagSnapshot,
+    requestWorkerDiag: surface.requestDiag,
+    playAnyway,
+    whenFirstFramePresented(timeoutMs = 350) {
+      if (firstFrameResolved) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        void firstFramePromise.then(finish);
+      });
+    },
   };
-  if (startup) removed.observe(document.body, { childList: true, subtree: true });
+
+  canvas.assemblyPlayer = player;
+
+  if (startup && typeof window !== "undefined") {
+    window.__FULLMAG_ASSEMBLY_DIAG__ = {
+      player,
+      getState: getDiagSnapshot,
+      requestWorkerDiag: surface.requestDiag,
+      playAnyway: () => playAnyway({ persist: true }),
+    };
+    window.__FULLMAG_SPLASH__ = {
+      protocolVersion: PLAYER_PROTOCOL_VERSION,
+      whenFirstFramePresented: (timeoutMs) => player.whenFirstFramePresented(timeoutMs),
+      getState: getDiagSnapshot,
+      playAnyway: () => playAnyway({ persist: true }),
+    };
+    window.dispatchEvent(new CustomEvent("fullmag:splash-ready"));
+  }
+
+  if (startup && document.body) {
+    removed.observe(document.body, { childList: true, subtree: true });
+  }
   size.observe(canvas);
   theme.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-  reduced.addEventListener("change", updateMotion);
-  forced.addEventListener("change", updateMotion);
+  reduced.addEventListener("change", refresh);
+  forced.addEventListener("change", refresh);
   document.addEventListener("visibilitychange", refresh);
-  return canvas.assemblyPlayer;
+  refresh();
+  return player;
 }
 
-export function startBeforeHydration(appearanceKey) {
-  const selector = "canvas[data-startup-model]";
+export function startBeforeHydration(appearanceKey = DEFAULT_APPEARANCE_KEY) {
+  // Wait for the controls and meter when the HTML arrives in multiple chunks.
+  const selector = "dialog.fm-assembly:has(progress) canvas[data-startup-model]";
   function mount(canvas) {
-    if (canvas.hasAttribute("data-interactive")) return;
+    if (canvas.assemblyPlayer) return;
     let motion = true;
+    let motionMode = "system";
     try {
-      motion = JSON.parse(localStorage.getItem(appearanceKey) || "null")?.motion !== false;
+      const saved = JSON.parse(localStorage.getItem(appearanceKey) || "null");
+      motion = saved?.motion !== false;
+      motionMode = resolveMotionMode(saved?.motionMode, motion);
     } catch {
       /* Storage is optional. */
     }
-    assemblyPlayer(canvas, motion);
+    assemblyPlayer(canvas, motion, motionMode, appearanceKey);
   }
   const canvas = document.querySelector(selector);
-  if (canvas) mount(canvas);
-  else if (document.readyState === "loading") {
-    const observer = new MutationObserver(() => {
-      const current = document.querySelector(selector);
-      if (current) {
-        observer.disconnect();
-        mount(current);
-      }
-    });
-    observer.observe(document.documentElement, { subtree: true, childList: true });
-    document.addEventListener("DOMContentLoaded", () => observer.disconnect(), { once: true });
+  if (canvas) {
+    mount(canvas);
+    return;
   }
+  const observer = new MutationObserver(() => {
+    const current = document.querySelector(selector);
+    if (current) {
+      observer.disconnect();
+      clearTimeout(stopTimer);
+      mount(current);
+    }
+  });
+  observer.observe(document.documentElement, { subtree: true, childList: true });
+  const stopTimer = setTimeout(() => observer.disconnect(), 10_000);
+  window.addEventListener(
+    "load",
+    () => {
+      const current = document.querySelector(selector);
+      observer.disconnect();
+      clearTimeout(stopTimer);
+      if (current) mount(current);
+    },
+    { once: true },
+  );
 }
 
 /** Keep the same cover through lazy module loading, the final tenth and the fade.
  * The caller disconnects this observer whenever readiness or the target changes.
  */
-export function presentAssembly(dialog, motion, onPresented) {
+export function presentAssembly(dialog, motion, onPresented, motionMode = "system") {
   const shell = dialog?.parentElement;
   if (!shell || typeof MutationObserver === "undefined" || typeof requestAnimationFrame === "undefined") {
     onPresented();
     return;
   }
   const bar = dialog.querySelector("progress");
-  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce), (forced-colors: active)");
+  const canvas = dialog.querySelector("canvas[data-startup-model]");
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const forced = window.matchMedia?.("(forced-colors: active)");
   const pending = () => shell.querySelector("[data-fm-slot-loading]");
-  let frame = 0, previous = null, elapsed = 0;
-  let cancelled = false, fade = null;
+  const resolvedMode = resolveMotionMode(motionMode, motion);
+  let frame = 0,
+    previous = null,
+    elapsed = 0,
+    fadeFallbackTimer = null;
+  let cancelled = false,
+    fade = null;
+
+  function setPresentationState(value) {
+    if (dialog.dataset.presentationState !== value) {
+      dialog.dataset.presentationState = value;
+    }
+  }
+
+  function canAnimatePresentation() {
+    const activeMode = canvas?.assemblyPlayer?.getMotionMode?.() ?? resolvedMode;
+    const allowed =
+      activeMode === "always" ? true : activeMode === "off" ? false : motion && !reduced?.matches;
+    return Boolean(allowed && !forced?.matches);
+  }
 
   function reset() {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
+    clearTimeout(fadeFallbackTimer);
+    fadeFallbackTimer = null;
     previous = null;
     elapsed = 0;
     fade?.cancel();
     fade = null;
     dialog.removeAttribute("data-complete");
-    if (bar && bar.value > 90) paintStartupProgress(bar, 90);
+    setPresentationState("waiting-slots");
+    // A real readiness change invalidates the last tenth. A gesture only
+    // suspends presentation, so leave the current value in place for resume.
+    const holding = dialog.querySelector("canvas[data-paused], canvas[data-dragging]");
+    if (bar?.value > 90 && (pending() || !holding)) paintStartupProgress(bar, 90);
+  }
+
+  function finishPresentation() {
+    if (cancelled || document.hidden || pending()) return;
+    clearTimeout(fadeFallbackTimer);
+    fadeFallbackTimer = null;
+    setPresentationState("presented");
+    onPresented();
   }
 
   function reveal(now) {
     frame = 0;
     if (cancelled || document.hidden || pending()) return;
-    if (!motion || !dialog.animate || !reduced || reduced.matches || !bar || bar.value < 90) {
+    const shouldAnimate = canAnimatePresentation();
+    const playerDisplayed = canvas?.assemblyPlayer?.getDisplayed?.() ?? 0;
+    if (shouldAnimate && bar && bar.value < 90 && playerDisplayed >= 90) {
+      paintStartupProgress(bar, 90);
+    }
+    if (!shouldAnimate || !dialog.animate || !bar || bar.value < 90) {
       paintStartupProgress(bar, 100);
-      onPresented();
+      finishPresentation();
       return;
     }
-    elapsed += assemblyStep(previous, now);
+    setPresentationState("advancing");
+    // Allow up to 100ms per step during the final completion tenth so low-FPS
+    // or software-rendered browsers still complete the 90->100% ramp smoothly in ~1.1s.
+    elapsed += previous === null ? 0 : Math.max(0, Math.min(100, now - previous)) / 1000;
     previous = now;
-    const percent = completionProgress(elapsed);
+    // Resuming after a late drag or pause must never rewind a visible percentage.
+    const percent = Math.max(bar.value, completionProgress(elapsed));
     paintStartupProgress(bar, percent);
     if (percent < 100) {
       frame = requestAnimationFrame(reveal);
       return;
     }
 
+    setPresentationState("fading");
     dialog.setAttribute("data-complete", "");
     const effect = dialog.animate([{ opacity: 1 }, { opacity: 0 }], {
       delay: 180,
@@ -795,9 +1563,12 @@ export function presentAssembly(dialog, motion, onPresented) {
       fill: "forwards",
     });
     fade = effect;
+    fadeFallbackTimer = setTimeout(() => {
+      if (fade === effect) finishPresentation();
+    }, 1500);
     void effect.finished.then(
       () => {
-        if (!cancelled && fade === effect && !document.hidden && !pending()) onPresented();
+        if (fade === effect) finishPresentation();
       },
       () => {}, // The target or a pending slot changed during the transition.
     );
@@ -819,10 +1590,17 @@ export function presentAssembly(dialog, motion, onPresented) {
     if (document.hidden) {
       if (frame) cancelAnimationFrame(frame);
       frame = 0;
+      clearTimeout(fadeFallbackTimer);
+      fadeFallbackTimer = null;
       fade?.pause();
     } else if (!pending() && fade) {
-      if (fade.playState === "finished") onPresented();
-      else fade.play();
+      if (fade.playState === "finished") finishPresentation();
+      else {
+        fade.play();
+        fadeFallbackTimer = setTimeout(() => {
+          finishPresentation();
+        }, 1500);
+      }
     } else {
       check();
     }

@@ -17,15 +17,19 @@ source_of_truth: "StudyUniverseHandle.mesh and StudyUniverseConfig"
 (airbox-grading-problem-statement)=
 ## Physical problem
 
-`study.universe.mesh(...)` is the requested resolution of the FEM auxiliary airbox. It is not the magnetic-body mesh and it does not establish an observable error bound.
+`study.universe.mesh(...)` sets the requested resolution of the FEM airbox. Magnetic bodies have their own mesh controls. The requested sizes do not give an error bound for the computed field.
 
 (airbox-grading-governing-equations)=
 ## Governing equations
+
+The requested minimum size $h_{\min}$ must be positive and no larger than the maximum $h_{\max}$.
 
 ```{math}
 :label: eq-airbox-grading-bounds
 0<h_{\min}\leq h_{\max}.
 ```
+
+The growth control $g$ is restricted to
 
 ```{math}
 :label: eq-airbox-grading-growth

@@ -1,25 +1,19 @@
-const menu = document.querySelector(".menu-toggle");
-const navigation = document.querySelector("#navigation");
-function closeMenu() {
-  navigation.removeAttribute("data-open");
-  menu.setAttribute("aria-expanded", "false");
+const themeToggle = document.querySelector(".theme-toggle");
+let currentColorScheme;
+function syncColorScheme() {
+  currentColorScheme = siteTheme.scheme;
+  const target = currentColorScheme === "dark" ? "light" : "dark";
+  themeToggle.querySelector(".sr-only").textContent =
+    "Switch to " + target + " theme";
+  themeToggle.title = "Switch to " + target + " theme";
+  themeToggle.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+    icon.toggleAttribute("hidden", icon.dataset.themeIcon !== target);
+  });
 }
-menu.addEventListener("click", () => {
-  if (navigation.hasAttribute("data-open")) closeMenu();
-  else {
-    navigation.setAttribute("data-open", "");
-    menu.setAttribute("aria-expanded", "true");
-  }
-});
-navigation
-  .querySelectorAll("a")
-  .forEach((link) => link.addEventListener("click", closeMenu));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && navigation.hasAttribute("data-open")) {
-    closeMenu();
-    menu.focus();
-  }
-});
+themeToggle.addEventListener("click", () => siteTheme.toggle());
+document.addEventListener("fullmag-themechange", syncColorScheme);
+syncColorScheme();
+themeToggle.hidden = false;
 
 for (const button of document.querySelectorAll("[data-copy]")) {
   const original = button.textContent;
