@@ -2633,6 +2633,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_mode_field"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_tensor_bin"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/postprocessing/definitions": {
         parameters: {
             query?: never;
@@ -7692,6 +7740,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_iv_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}/mode-field": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_mode_field"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}/tensor.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_tensor_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -20346,6 +20442,20 @@ export interface components {
         };
         /** @enum {string} */
         MicroLabRunnerPartition: "proxima" | "proxima-cpu" | "standard";
+        /**
+         * @description Retention selector for 3D eigenmode eigenvector chunks (ADR 0093 §4).
+         * @enum {string}
+         */
+        ModalFieldRetentionKind: "all" | "top_modes" | "stride" | "spectrum_only";
+        /** @description Complete modal and equilibrium 3D field retention policy (spec §2.2). */
+        ModalFieldRetentionPolicy: {
+            policy?: components["schemas"]["ModalFieldRetentionKind"];
+            store_equilibrium_m?: boolean;
+            /** Format: int32 */
+            stride?: number | null;
+            /** Format: int32 */
+            top_k?: number | null;
+        };
         ModeCompositionDatasetPatch: {
             artifact_revision: string;
             run_id: string;
@@ -20420,8 +20530,26 @@ export interface components {
         ModeFieldComponent: "vector" | "magnitude" | "x" | "y" | "z";
         /** @enum {string} */
         ModeFieldNormalization: "mode_global_max" | "object_max" | "manual";
+        /**
+         * @description Exact §5.3 `409 Conflict` payload when a requested 3D eigenmode or
+         *     equilibrium field chunk was omitted by `ModalFieldRetentionPolicy`.
+         */
+        ModeFieldOmittedByRetentionError: {
+            /** Format: int32 */
+            case_index: number;
+            dataset_id: string;
+            error_code: string;
+            /** Format: int32 */
+            k_index?: number | null;
+            message: string;
+            /** Format: int32 */
+            mode_index?: number | null;
+            retention_policy: components["schemas"]["ModalFieldRetentionPolicy"];
+        };
         /** @enum {string} */
         ModeFieldRepresentation: "phase_rotated_real" | "real" | "imag" | "abs" | "phase";
+        /** @enum {string} */
+        ModeFieldView: "real" | "imag" | "abs" | "phase";
         ModeLayerAnimation: {
             enabled: boolean;
             /** Format: double */
@@ -21078,6 +21206,80 @@ export interface components {
             unit?: string | null;
             validation?: string | null;
         };
+        ParametricCubeAxisSummary: {
+            components_per_entry: number;
+            display_unit: string;
+            index: number;
+            name: string;
+            ordering: string;
+            shape: number[];
+            si_unit: string;
+        };
+        ParametricCubeCaseExecutionSummary: {
+            case_id?: string | null;
+            /** Format: int32 */
+            case_index: number;
+            /** Format: int64 */
+            committed_at_revision?: number | null;
+            equilibrium_m_retained: boolean;
+            failure_code?: string | null;
+            failure_message?: string | null;
+            requested_execution?: unknown;
+            resolved_execution?: unknown;
+            /** Format: int32 */
+            retained_mode_chunks: number;
+            shard_receipt_sha256?: string | null;
+            status: string;
+        };
+        /**
+         * @description Thin JSON control-plane manifest for a `<stem>.zarr/parametric_cube`
+         *     dataset (spec §5.2). Never embeds dense spectral arrays or 3D fields.
+         */
+        ParametricCubeManifestResponse: {
+            axes: components["schemas"]["ParametricCubeAxisSummary"][];
+            /** Format: int32 */
+            case_count: number;
+            cases: components["schemas"]["ParametricCubeCaseExecutionSummary"][];
+            /** Format: int32 */
+            completed_cases: number;
+            dataset_id: string;
+            etag: string;
+            failed_case_indices: number[];
+            /** Format: int32 */
+            failed_cases: number;
+            field_retention: components["schemas"]["ModalFieldRetentionPolicy"];
+            has_tracking: boolean;
+            invalidation_scope: string;
+            /** Format: int32 */
+            k_count: number;
+            /** Format: int32 */
+            mode_count: number;
+            mode_field_url: string;
+            nominal_mesh?: null | components["schemas"]["ParametricCubeNominalMeshSummary"];
+            /** Format: int32 */
+            pending_cases: number;
+            plaquette_holonomy: components["schemas"]["PlaquetteHolonomyWarningIR"][];
+            /** Format: int32 */
+            retained_mode_field_chunks: number;
+            /** Format: int64 */
+            revision: number;
+            schema: string;
+            state_policy: string;
+            status: string;
+            sweep_node_id: string;
+            switching_boundaries: components["schemas"]["SwitchingBoundaryMarkerIR"][];
+            tensor_url: string;
+            topology_fingerprint?: string | null;
+        };
+        ParametricCubeModeFieldConflictError: components["schemas"]["ModeFieldOmittedByRetentionError"] | components["schemas"]["StaleEigenModeMeshError"];
+        ParametricCubeNominalMeshSummary: {
+            cell_count: number;
+            discretization: string;
+            node_count: number;
+            topology_fingerprint: string;
+        };
+        /** @enum {string} */
+        ParametricModeFieldKind: "eigenmode_dm" | "equilibrium_m";
         /** @description One parsed positional, keyword, or `**kwargs` argument inside a DSL call. */
         ParsedCallArg: {
             editability: components["schemas"]["EditabilityClass"];
@@ -21813,6 +22015,17 @@ export interface components {
             color: string;
             /** Format: double */
             opacity: number;
+        };
+        /**
+         * @description Diagnostic warning for a $2 \times 2$ elementary plaquette on a 2D
+         *     $(B, \mathbf{k})$ parameter sheet (non-trivial permutation holonomy or
+         *     incomplete plaquette boundary).
+         */
+        PlaquetteHolonomyWarningIR: {
+            axis0_index: number;
+            detail: string;
+            k_index: number;
+            kind: string;
         };
         PlatformGpuDeviceResource: {
             arch_compatibility_reason?: string | null;
@@ -27448,6 +27661,17 @@ export interface components {
             /** @description Opaque one-time token referencing `<state_root>/tmp/staged-imports/<token>.fms`. */
             staged_import_token: string;
         };
+        /**
+         * @description Exact §5.3 `409 Conflict` payload when a persisted parametric cube mesh
+         *     topology fingerprint disagrees with the active session viewport mesh.
+         */
+        StaleEigenModeMeshError: {
+            active_viewport_topology_fingerprint: string;
+            dataset_id: string;
+            error_code: string;
+            expected_topology_fingerprint: string;
+            message: string;
+        };
         /** @description Strain-dependent Kuz'min/power-law thermodynamic scaling parameters (`StrainThermodynamicLaw`). */
         StrainThermodynamicLawResource: {
             /** @description Permit Ms(r, T) = 0 in paramagnetic subdomains where T >= Tc(r). */
@@ -27861,6 +28085,20 @@ export interface components {
         SweepInvalidationScope: "spectral_only" | "equilibrium_fixed_mesh" | "geometry_and_mesh";
         /** @enum {string} */
         SweepStatePolicyKind: "independent" | "continuation" | "pipelined_continuation";
+        /**
+         * @description Discontinuous magnetic switching boundary marker emitted between adjacent
+         *     parameter steps (Note 0835 Eq. `eq-switching-boundary-trigger`).
+         */
+        SwitchingBoundaryMarkerIR: {
+            antiparallel_triggered: boolean;
+            axis_index: number;
+            between_samples: [
+                number,
+                number
+            ];
+            /** Format: double */
+            max_delta_m: number;
+        };
         TableColumnMeta: {
             column_id: string;
             component?: string | null;
@@ -38851,6 +39089,223 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong ETag from a previous parametric cube manifest response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thin JSON control-plane manifest for a parametric study cube */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeManifestResponse"];
+                };
+            };
+            /** @description Not Modified — manifest matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_mode_field: {
+        parameters: {
+            query: {
+                case_index: number;
+                field_kind?: null | components["schemas"]["ParametricModeFieldKind"];
+                k_index?: number | null;
+                mode_index?: number | null;
+                view?: null | components["schemas"]["ModeFieldView"];
+                phase_rad?: number | null;
+                expected_topology_fingerprint?: string | null;
+            };
+            header?: {
+                /** @description Strong ETag from a previous FMVP mode-field response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) */
+            200: {
+                headers: {
+                    /** @description Strong ETag for this field slice */
+                    ETag?: string;
+                    /** @description Nominal mesh topology fingerprint when present */
+                    "x-fullmag-mesh-topology-hash"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — field slice matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing required eigenmode_dm indices or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Dataset or requested (case, k, mode) index not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeModeFieldConflictError"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_tensor_bin: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong ETag from a previous FMPC01 tensor response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Complete little-endian FMPC01 columnar parametric hypercube binary tensor */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — tensor matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -59927,6 +60382,229 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong ETag from a previous parametric cube manifest response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thin JSON control-plane manifest for a parametric study cube */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeManifestResponse"];
+                };
+            };
+            /** @description Not Modified — manifest matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_mode_field: {
+        parameters: {
+            query: {
+                case_index: number;
+                field_kind?: null | components["schemas"]["ParametricModeFieldKind"];
+                k_index?: number | null;
+                mode_index?: number | null;
+                view?: null | components["schemas"]["ModeFieldView"];
+                phase_rad?: number | null;
+                expected_topology_fingerprint?: string | null;
+            };
+            header?: {
+                /** @description Strong ETag from a previous FMVP mode-field response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) */
+            200: {
+                headers: {
+                    /** @description Strong ETag for this field slice */
+                    ETag?: string;
+                    /** @description Nominal mesh topology fingerprint when present */
+                    "x-fullmag-mesh-topology-hash"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — field slice matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing required eigenmode_dm indices or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Dataset or requested (case, k, mode) index not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeModeFieldConflictError"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_tensor_bin: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong ETag from a previous FMPC01 tensor response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Complete little-endian FMPC01 columnar parametric hypercube binary tensor */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — tensor matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };

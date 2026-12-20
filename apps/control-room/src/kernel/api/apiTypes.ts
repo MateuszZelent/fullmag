@@ -2476,3 +2476,37 @@ export interface CreateHybridRunRequest {
 }
 
 export type HybridRunControlAction = "cancel" | "resume_from_failed_stage";
+
+export type ParametricCubeManifestResource =
+  components["schemas"]["ParametricCubeManifestResponse"];
+export type ParametricCubeAxisSummary =
+  components["schemas"]["ParametricCubeAxisSummary"];
+export type ParametricCubeNominalMeshSummary =
+  components["schemas"]["ParametricCubeNominalMeshSummary"];
+export type ParametricCubeCaseExecutionSummary =
+  components["schemas"]["ParametricCubeCaseExecutionSummary"];
+export type ParametricModeFieldKind =
+  components["schemas"]["ParametricModeFieldKind"];
+export type ParametricModeFieldView = components["schemas"]["ModeFieldView"];
+export type ModeFieldOmittedByRetentionErrorPayload =
+  components["schemas"]["ModeFieldOmittedByRetentionError"];
+export type StaleEigenModeMeshErrorPayload =
+  components["schemas"]["StaleEigenModeMeshError"];
+export type ParametricCubeModeFieldConflictErrorPayload =
+  components["schemas"]["ParametricCubeModeFieldConflictError"];
+
+export interface ParametricModeFieldQuery {
+  readonly case_index: number;
+  readonly field_kind?: ParametricModeFieldKind;
+  readonly k_index?: number;
+  readonly mode_index?: number;
+  readonly view?: ParametricModeFieldView;
+  readonly phase_rad?: number;
+  readonly expected_topology_fingerprint?: string;
+}
+
+export interface ParametricCubeModeFieldMetadata {
+  readonly topologyHash: string | null;
+}
+
+export type { DecodedParametricCube } from "../../shared/codecs/parametricCubeCodec";

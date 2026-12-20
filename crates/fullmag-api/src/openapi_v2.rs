@@ -22,6 +22,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart11::openapi());
         doc.merge(ApiDocPart12::openapi());
         doc.merge(ApiDocStudySweeps::openapi());
+        doc.merge(ApiDocParametricCube::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -1727,6 +1728,31 @@ struct ApiDocPart12;
 )))]
 struct ApiDocStudySweeps;
 
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_manifest,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_tensor,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_mode_field,
+    ),
+    components(schemas(
+        fullmag_ir::ModalFieldRetentionKind,
+        fullmag_ir::ModalFieldRetentionPolicy,
+        fullmag_ir::SwitchingBoundaryMarkerIR,
+        fullmag_ir::PlaquetteHolonomyWarningIR,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeAxisSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeNominalMeshSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeCaseExecutionSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeManifestResponse,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricModeFieldKind,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldView,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldOmittedByRetentionError,
+        crate::router_v2::handlers::analysis::parametric_cube::StaleEigenModeMeshError,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeModeFieldConflictError,
+    ))
+)]
+struct ApiDocParametricCube;
+
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
         .name("fullmag-openapi-schema".to_string())
@@ -3044,6 +3070,69 @@ mod tests {
             for secret in ["cli_token", "access_token", "session_handle"] {
                 assert!(!text.contains(secret), "{schema_name} must not expose {secret}");
             }
+        }
+    }
+
+    #[test]
+    fn openapi_exposes_thin_parametric_cube_v2_routes_and_409_schemas() {
+        let doc = openapi_json();
+        let manifest_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}";
+        let tensor_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin";
+        let field_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field";
+
+        let manifest_op = &doc["paths"][manifest_path]["get"];
+        assert_eq!(
+            manifest_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeManifestResponse"
+        );
+        assert!(manifest_op["responses"]["304"].is_object());
+        assert!(manifest_op["responses"]["200"]["headers"]["ETag"].is_object());
+
+        let tensor_op = &doc["paths"][tensor_path]["get"];
+        assert!(tensor_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert!(tensor_op["responses"]["304"].is_object());
+
+        let field_op = &doc["paths"][field_path]["get"];
+        assert!(field_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert_eq!(
+            field_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeModeFieldConflictError"
+        );
+
+        for path in [manifest_path, tensor_path, field_path] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["$ref"] == "#/components/parameters/FullmagSessionScope"),
+                "{path} must declare FullmagSessionScope"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{path} must declare If-None-Match"
+            );
+            let explicit_path = path.replace("/sessions/current/", "/sessions/{session_id}/");
+            assert!(
+                doc["paths"][&explicit_path]["get"].is_object(),
+                "explicit session path {explicit_path} must be projected"
+            );
+        }
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "ParametricCubeManifestResponse",
+            "ModeFieldOmittedByRetentionError",
+            "StaleEigenModeMeshError",
+            "ParametricCubeModeFieldConflictError",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
         }
     }
 }

@@ -1538,6 +1538,33 @@ impl ParametricCubeWriter {
         Ok(self.manifest.to_revision_summary())
     }
 
+    /// Read and validate `fullmag-study-manifest.v1.json` read-only without
+    /// loading dense scalar/spectral arrays or mutating disk.
+    pub fn load_manifest(zarr_root: &Path) -> Result<ParametricCubeManifest, CubeWriteError> {
+        read_and_validate_manifest(zarr_root)
+    }
+
+    /// Read and validate the thin control-plane manifest together with compact
+    /// `switching_boundaries.v1.json` and `plaquette_holonomy.v1.json` markers
+    /// read-only without loading dense spectral arrays.
+    pub fn load_manifest_and_markers(
+        zarr_root: &Path,
+    ) -> Result<
+        (
+            ParametricCubeManifest,
+            Vec<SwitchingBoundaryMarkerIR>,
+            Vec<PlaquetteHolonomyWarningIR>,
+        ),
+        CubeWriteError,
+    > {
+        let manifest = read_and_validate_manifest(zarr_root)?;
+        let switching_boundaries: Vec<SwitchingBoundaryMarkerIR> =
+            read_json_file(&zarr_root.join(SWITCHING_BOUNDARIES_REL))?;
+        let plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR> =
+            read_json_file(&zarr_root.join(PLAQUETTE_HOLONOMY_REL))?;
+        Ok((manifest, switching_boundaries, plaquette_holonomy))
+    }
+
     /// Load the complete columnar scalar, spectral, and tracking snapshot from
     /// `<stem>.zarr` for API manifest / `FMPC01` binary serving (Task 9).
     ///

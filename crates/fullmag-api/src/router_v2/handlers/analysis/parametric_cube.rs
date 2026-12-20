@@ -1,0 +1,2174 @@
+//! Thin v2 `ParametricCube` HTTP endpoints, `FMPC01` binary tensor codec, and
+//! on-demand `FMVP` 3D mode-field streaming (`docs/specs/parametric-study-loops-v1.md`
+//! §4 and §5.2–§5.3).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use fullmag_application::{
+    should_retain_mode_field, CaseSlotStatus, CubeCompleteness, CubeWriteError,
+    NominalMeshIdentity, ParametricCubeManifest, ParametricCubeSnapshot, ParametricCubeWriter,
+};
+use fullmag_ir::{
+    ModalFieldRetentionKind, ModalFieldRetentionPolicy, PlaquetteHolonomyWarningIR,
+    SwitchingBoundaryMarkerIR,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::{IntoParams, ToSchema};
+
+use crate::error::ApiError;
+use crate::field_store::serialize_field_vector_binary_v2_f32;
+use crate::router_v2::handlers::fs::active_session_dir_for_state;
+use crate::router_v2::handlers::shared::{
+    conditional_binary_response, conditional_json_response, insert_mesh_topology_hash_header,
+    stable_strong_etag,
+};
+use crate::types::AppState;
+
+// ============================================================================
+// FMPC01 binary protocol constants & types (spec §4.1–§4.5)
+// ============================================================================
+
+pub const FMPC01_MAGIC: &[u8; 6] = b"FMPC01";
+pub const FMPC01_VERSION: u16 = 1;
+pub const FMPC01_HEADER_BYTES: usize = 64;
+pub const FMPC01_COLUMN_DESCRIPTOR_BYTES: usize = 32;
+
+pub const FMPC01_FLAG_HAS_K_AXIS: u16 = 1 << 0;
+pub const FMPC01_FLAG_HAS_TRACKING: u16 = 1 << 1;
+pub const FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES: u16 = 1 << 2;
+pub const FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY: u16 = 1 << 3;
+pub const FMPC01_FLAG_IS_PARTIAL: u16 = 1 << 4;
+pub const FMPC01_KNOWN_FLAGS_MASK: u16 = FMPC01_FLAG_HAS_K_AXIS
+    | FMPC01_FLAG_HAS_TRACKING
+    | FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES
+    | FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY
+    | FMPC01_FLAG_IS_PARTIAL;
+
+pub const FMPC01_SEMANTIC_AXIS_VALUES: u16 = 1;
+pub const FMPC01_SEMANTIC_K_VEC: u16 = 2;
+pub const FMPC01_SEMANTIC_K_PATH_S: u16 = 3;
+pub const FMPC01_SEMANTIC_M_AVG: u16 = 10;
+pub const FMPC01_SEMANTIC_E_TOTAL_J: u16 = 11;
+pub const FMPC01_SEMANTIC_MAX_TORQUE_A_PER_M: u16 = 12;
+pub const FMPC01_SEMANTIC_FREQ_HZ: u16 = 20;
+pub const FMPC01_SEMANTIC_LINEWIDTH_HZ: u16 = 21;
+pub const FMPC01_SEMANTIC_ETA_FMR: u16 = 22;
+pub const FMPC01_SEMANTIC_BLS_INTENSITY: u16 = 23;
+pub const FMPC01_SEMANTIC_IPR: u16 = 24;
+pub const FMPC01_SEMANTIC_V_GROUP_M_PER_S: u16 = 25;
+pub const FMPC01_SEMANTIC_ELLIPTICITY: u16 = 26;
+pub const FMPC01_SEMANTIC_BRANCH_ID: u16 = 30;
+pub const FMPC01_SEMANTIC_OVERLAP_PREV_AXIS0: u16 = 31;
+pub const FMPC01_SEMANTIC_OVERLAP_PREV_K: u16 = 32;
+pub const FMPC01_SEMANTIC_FIELD_RETAINED_MASK: u16 = 33;
+
+pub const PARAMETRIC_CUBE_MANIFEST_SCHEMA_V1: &str = "fullmag.parametric_cube_manifest.v1";
+const MAX_FMPC01_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DATASET_ID_LEN: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Fmpc01Dtype {
+    F64 = 1,
+    F32 = 2,
+    I32 = 3,
+    U32 = 4,
+    U8 = 5,
+}
+
+impl Fmpc01Dtype {
+    pub fn from_code(code: u8) -> Result<Self, String> {
+        match code {
+            1 => Ok(Self::F64),
+            2 => Ok(Self::F32),
+            3 => Ok(Self::I32),
+            4 => Ok(Self::U32),
+            5 => Ok(Self::U8),
+            other => Err(format!("FMPC01 unknown dtype code {other}")),
+        }
+    }
+
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::F64 => 8,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::U8 => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Fmpc01RankScope {
+    Axis = 0,
+    Case = 1,
+    CaseK = 2,
+    CaseKMode = 3,
+    EdgeAxis0 = 4,
+    EdgeK = 5,
+    KOnly = 6,
+}
+
+impl Fmpc01RankScope {
+    pub fn from_code(code: u8) -> Result<Self, String> {
+        match code {
+            0 => Ok(Self::Axis),
+            1 => Ok(Self::Case),
+            2 => Ok(Self::CaseK),
+            3 => Ok(Self::CaseKMode),
+            4 => Ok(Self::EdgeAxis0),
+            5 => Ok(Self::EdgeK),
+            6 => Ok(Self::KOnly),
+            other => Err(format!(
+                "FMPC01 unknown rank_scope {other} (max supported is 6)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fmpc01Header {
+    pub version: u16,
+    pub flags: u16,
+    pub axis_count: u16,
+    pub column_count: u32,
+    pub case_count: u32,
+    pub k_count: u32,
+    pub mode_count: u32,
+    pub metadata_json_len: u32,
+    pub metadata_padded_len: u32,
+    pub column_table_offset: u32,
+    pub data_offset: u64,
+    pub total_payload_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fmpc01AxisMetadata {
+    pub name: String,
+    pub si_unit: String,
+    pub display_unit: String,
+    pub shape: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fmpc01ColumnMetadata {
+    pub index: usize,
+    pub name: String,
+    pub semantic_id: u16,
+    pub si_unit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Fmpc01Metadata {
+    pub dataset_id: String,
+    pub revision: u64,
+    pub status: String,
+    pub topology_fingerprint: Option<String>,
+    pub invalidation_scope: String,
+    pub field_retention: ModalFieldRetentionPolicy,
+    pub axes: Vec<Fmpc01AxisMetadata>,
+    pub columns: Vec<Fmpc01ColumnMetadata>,
+    pub switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
+    pub plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fmpc01ColumnDescriptor {
+    pub semantic_id: u16,
+    pub dtype: Fmpc01Dtype,
+    pub rank_scope: Fmpc01RankScope,
+    pub components_per_entry: u32,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub element_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fmpc01ColumnData {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    U8(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedFmpc01Column {
+    pub index: usize,
+    pub name: String,
+    pub si_unit: String,
+    pub descriptor: Fmpc01ColumnDescriptor,
+    pub data: Fmpc01ColumnData,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedFmpc01Cube {
+    pub header: Fmpc01Header,
+    pub metadata: Fmpc01Metadata,
+    pub columns: Vec<DecodedFmpc01Column>,
+}
+
+impl DecodedFmpc01Cube {
+    pub fn column_by_semantic_id(&self, semantic_id: u16) -> Option<&DecodedFmpc01Column> {
+        self.columns
+            .iter()
+            .find(|column| column.descriptor.semantic_id == semantic_id)
+    }
+
+    pub fn axis_columns(&self) -> Vec<&DecodedFmpc01Column> {
+        self.columns
+            .iter()
+            .filter(|column| column.descriptor.semantic_id == FMPC01_SEMANTIC_AXIS_VALUES)
+            .collect()
+    }
+}
+
+struct EncodedColumnInput {
+    semantic_id: u16,
+    name: String,
+    si_unit: String,
+    dtype: Fmpc01Dtype,
+    rank_scope: Fmpc01RankScope,
+    components_per_entry: u32,
+    element_count: u64,
+    bytes: Vec<u8>,
+}
+
+fn cube_completeness_str(status: CubeCompleteness) -> &'static str {
+    match status {
+        CubeCompleteness::InProgress => "in_progress",
+        CubeCompleteness::Partial => "partial",
+        CubeCompleteness::Complete => "complete",
+        CubeCompleteness::Failed => "failed",
+    }
+}
+
+fn case_slot_status_str(status: CaseSlotStatus) -> &'static str {
+    match status {
+        CaseSlotStatus::Pending => "pending",
+        CaseSlotStatus::Completed => "completed",
+        CaseSlotStatus::Failed => "failed",
+    }
+}
+
+fn expected_element_count_for_rank_scope(
+    rank_scope: Fmpc01RankScope,
+    case_count: u64,
+    k_count: u64,
+    mode_count: u64,
+    axis0_len: u64,
+) -> Result<u64, String> {
+    match rank_scope {
+        Fmpc01RankScope::Axis | Fmpc01RankScope::Case => Ok(case_count),
+        Fmpc01RankScope::CaseK => case_count
+            .checked_mul(k_count)
+            .ok_or_else(|| "FMPC01 case_k element_count overflow".to_string()),
+        Fmpc01RankScope::CaseKMode => case_count
+            .checked_mul(k_count)
+            .and_then(|v| v.checked_mul(mode_count))
+            .ok_or_else(|| "FMPC01 case_k_mode element_count overflow".to_string()),
+        Fmpc01RankScope::EdgeAxis0 => {
+            if axis0_len <= 1 {
+                return Ok(0);
+            }
+            if case_count % axis0_len != 0 {
+                return Err(format!(
+                    "FMPC01 axis0_len ({axis0_len}) does not divide case_count ({case_count})"
+                ));
+            }
+            let inner_len = case_count / axis0_len;
+            inner_len
+                .checked_mul(axis0_len - 1)
+                .and_then(|v| v.checked_mul(k_count))
+                .and_then(|v| v.checked_mul(mode_count))
+                .ok_or_else(|| "FMPC01 edge_axis0 element_count overflow".to_string())
+        }
+        Fmpc01RankScope::EdgeK => {
+            if k_count <= 1 {
+                return Ok(0);
+            }
+            case_count
+                .checked_mul(k_count - 1)
+                .and_then(|v| v.checked_mul(mode_count))
+                .ok_or_else(|| "FMPC01 edge_k element_count overflow".to_string())
+        }
+        Fmpc01RankScope::KOnly => Ok(k_count),
+    }
+}
+
+fn validate_canonical_semantic_column(
+    semantic_id: u16,
+    dtype: Fmpc01Dtype,
+    rank_scope: Fmpc01RankScope,
+    components_per_entry: u32,
+) -> Result<(), String> {
+    let ok = match semantic_id {
+        FMPC01_SEMANTIC_AXIS_VALUES => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::Axis
+                && components_per_entry >= 1
+        }
+        FMPC01_SEMANTIC_K_VEC => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::KOnly
+                && components_per_entry == 3
+        }
+        FMPC01_SEMANTIC_K_PATH_S => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::KOnly
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_M_AVG => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::Case
+                && components_per_entry == 3
+        }
+        FMPC01_SEMANTIC_E_TOTAL_J | FMPC01_SEMANTIC_MAX_TORQUE_A_PER_M => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::Case
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_FREQ_HZ | FMPC01_SEMANTIC_LINEWIDTH_HZ => {
+            dtype == Fmpc01Dtype::F64
+                && rank_scope == Fmpc01RankScope::CaseKMode
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_ETA_FMR
+        | FMPC01_SEMANTIC_BLS_INTENSITY
+        | FMPC01_SEMANTIC_IPR
+        | FMPC01_SEMANTIC_V_GROUP_M_PER_S
+        | FMPC01_SEMANTIC_ELLIPTICITY => {
+            dtype == Fmpc01Dtype::F32
+                && rank_scope == Fmpc01RankScope::CaseKMode
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_BRANCH_ID => {
+            dtype == Fmpc01Dtype::I32
+                && rank_scope == Fmpc01RankScope::CaseKMode
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_OVERLAP_PREV_AXIS0 => {
+            dtype == Fmpc01Dtype::F32
+                && rank_scope == Fmpc01RankScope::EdgeAxis0
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_OVERLAP_PREV_K => {
+            dtype == Fmpc01Dtype::F32
+                && rank_scope == Fmpc01RankScope::EdgeK
+                && components_per_entry == 1
+        }
+        FMPC01_SEMANTIC_FIELD_RETAINED_MASK => {
+            dtype == Fmpc01Dtype::U8
+                && rank_scope == Fmpc01RankScope::CaseKMode
+                && components_per_entry == 1
+        }
+        _ => true,
+    };
+    if !ok {
+        return Err(format!(
+            "FMPC01 column semantic_id={semantic_id} violates canonical (dtype={dtype:?}, rank_scope={rank_scope:?}, components={components_per_entry})"
+        ));
+    }
+    Ok(())
+}
+
+fn encode_f64_slice(values: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn encode_f64_narrowed_f32_slice(values: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &value in values {
+        out.extend_from_slice(&(value as f32).to_le_bytes());
+    }
+    out
+}
+
+fn encode_i32_slice(values: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Encode a complete `ParametricCubeSnapshot` into the normative little-endian
+/// `FMPC01` binary tensor format (spec §4.1–§4.4).
+pub fn encode_parametric_cube_fmpc01(
+    snapshot: &ParametricCubeSnapshot,
+) -> Result<Vec<u8>, String> {
+    let manifest = &snapshot.manifest;
+    if snapshot.axes.is_empty() {
+        return Err("FMPC01 requires at least 1 parametric axis".to_string());
+    }
+    if manifest.case_count == 0 {
+        return Err("FMPC01 requires case_count >= 1".to_string());
+    }
+    if manifest.k_count == 0 {
+        return Err("FMPC01 requires k_count >= 1".to_string());
+    }
+    if snapshot.axes.len() != manifest.axes.len() {
+        return Err("FMPC01 snapshot.axes length mismatches manifest.axes".to_string());
+    }
+    if snapshot.k_vectors_rad_per_m.len() != manifest.k_count
+        || snapshot.k_path_s_rad_per_m.len() != manifest.k_count
+    {
+        return Err("FMPC01 k_vec / k_path_s length mismatch with k_count".to_string());
+    }
+
+    let axis_count = u16::try_from(snapshot.axes.len())
+        .map_err(|_| "FMPC01 axis_count exceeds u16 capacity".to_string())?;
+    let case_count_u32 = u32::try_from(manifest.case_count)
+        .map_err(|_| "FMPC01 case_count exceeds u32 capacity".to_string())?;
+    let k_count_u32 = u32::try_from(manifest.k_count)
+        .map_err(|_| "FMPC01 k_count exceeds u32 capacity".to_string())?;
+    let mode_count_u32 = u32::try_from(manifest.mode_count)
+        .map_err(|_| "FMPC01 mode_count exceeds u32 capacity".to_string())?;
+
+    let axis0_len = manifest.axis0_len() as u64;
+    let case_count_u64 = manifest.case_count as u64;
+    let k_count_u64 = manifest.k_count as u64;
+    let mode_count_u64 = manifest.mode_count as u64;
+    let modal_count = expected_element_count_for_rank_scope(
+        Fmpc01RankScope::CaseKMode,
+        case_count_u64,
+        k_count_u64,
+        mode_count_u64,
+        axis0_len,
+    )?;
+    let edge_axis0_count = expected_element_count_for_rank_scope(
+        Fmpc01RankScope::EdgeAxis0,
+        case_count_u64,
+        k_count_u64,
+        mode_count_u64,
+        axis0_len,
+    )?;
+    let edge_k_count = expected_element_count_for_rank_scope(
+        Fmpc01RankScope::EdgeK,
+        case_count_u64,
+        k_count_u64,
+        mode_count_u64,
+        axis0_len,
+    )?;
+
+    let mut columns: Vec<EncodedColumnInput> = Vec::with_capacity(snapshot.axes.len() + 16);
+
+    // 1. Axis columns (semantic_id = 1, rank_scope = 0)
+    for axis in &snapshot.axes {
+        let comp = u32::try_from(axis.spec.components_per_entry)
+            .map_err(|_| "FMPC01 axis components_per_entry exceeds u32".to_string())?;
+        if comp == 0 {
+            return Err("FMPC01 axis components_per_entry must be >= 1".to_string());
+        }
+        let expected_scalars = (case_count_u64 as usize)
+            .checked_mul(axis.spec.components_per_entry)
+            .ok_or_else(|| "FMPC01 axis scalar count overflow".to_string())?;
+        if axis.values_si.len() != expected_scalars {
+            return Err(format!(
+                "FMPC01 axis '{}' value length {} != expected {}",
+                axis.spec.name,
+                axis.values_si.len(),
+                expected_scalars
+            ));
+        }
+        columns.push(EncodedColumnInput {
+            semantic_id: FMPC01_SEMANTIC_AXIS_VALUES,
+            name: axis.spec.name.clone(),
+            si_unit: axis.spec.si_unit.clone(),
+            dtype: Fmpc01Dtype::F64,
+            rank_scope: Fmpc01RankScope::Axis,
+            components_per_entry: comp,
+            element_count: case_count_u64,
+            bytes: encode_f64_slice(&axis.values_si),
+        });
+    }
+
+    // 2. Shared reciprocal path columns (rank_scope = 6: k_only)
+    let mut k_vec_flat = Vec::with_capacity(manifest.k_count * 3);
+    for kv in &snapshot.k_vectors_rad_per_m {
+        k_vec_flat.extend_from_slice(kv);
+    }
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_K_VEC,
+        name: "k_vec".to_string(),
+        si_unit: "rad/m".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::KOnly,
+        components_per_entry: 3,
+        element_count: k_count_u64,
+        bytes: encode_f64_slice(&k_vec_flat),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_K_PATH_S,
+        name: "k_path_s".to_string(),
+        si_unit: "rad/m".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::KOnly,
+        components_per_entry: 1,
+        element_count: k_count_u64,
+        bytes: encode_f64_slice(&snapshot.k_path_s_rad_per_m),
+    });
+
+    // 3. Per-case equilibrium scalar / vector columns (rank_scope = 1: case)
+    if snapshot.m_avg.len() != manifest.case_count * 3 {
+        return Err("FMPC01 m_avg length mismatch".to_string());
+    }
+    if snapshot.e_total_j.len() != manifest.case_count
+        || snapshot.max_torque_a_per_m.len() != manifest.case_count
+    {
+        return Err("FMPC01 equilibrium scalar length mismatch".to_string());
+    }
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_M_AVG,
+        name: "m_avg".to_string(),
+        si_unit: "1".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::Case,
+        components_per_entry: 3,
+        element_count: case_count_u64,
+        bytes: encode_f64_slice(&snapshot.m_avg),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_E_TOTAL_J,
+        name: "e_total_j".to_string(),
+        si_unit: "J".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::Case,
+        components_per_entry: 1,
+        element_count: case_count_u64,
+        bytes: encode_f64_slice(&snapshot.e_total_j),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_MAX_TORQUE_A_PER_M,
+        name: "max_torque_a_per_m".to_string(),
+        si_unit: "A/m".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::Case,
+        components_per_entry: 1,
+        element_count: case_count_u64,
+        bytes: encode_f64_slice(&snapshot.max_torque_a_per_m),
+    });
+
+    // 4. Dense modal spectrum & tracking columns (rank_scope = 3: case_k_mode)
+    let modal_len = modal_count as usize;
+    let check_modal_len = |actual: usize, name: &str| -> Result<(), String> {
+        if actual != modal_len {
+            Err(format!(
+                "FMPC01 {name} length ({actual}) != expected modal count ({modal_len})"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_modal_len(snapshot.freq_hz.len(), "freq_hz")?;
+    check_modal_len(snapshot.linewidth_hz.len(), "linewidth_hz")?;
+    check_modal_len(snapshot.eta_fmr.len(), "eta_fmr")?;
+    check_modal_len(snapshot.bls_intensity.len(), "bls_intensity")?;
+    check_modal_len(snapshot.ipr.len(), "ipr")?;
+    check_modal_len(snapshot.v_group_m_per_s.len(), "v_group_m_per_s")?;
+    check_modal_len(snapshot.ellipticity.len(), "ellipticity")?;
+    check_modal_len(snapshot.branch_id.len(), "branch_id")?;
+    check_modal_len(snapshot.field_retained_mask.len(), "field_retained_mask")?;
+
+    if snapshot.overlap_prev_axis0.len() != edge_axis0_count as usize {
+        return Err(format!(
+            "FMPC01 overlap_prev_axis0 length ({}) != expected ({edge_axis0_count})",
+            snapshot.overlap_prev_axis0.len()
+        ));
+    }
+    if snapshot.overlap_prev_k.len() != edge_k_count as usize {
+        return Err(format!(
+            "FMPC01 overlap_prev_k length ({}) != expected ({edge_k_count})",
+            snapshot.overlap_prev_k.len()
+        ));
+    }
+
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_FREQ_HZ,
+        name: "freq_hz".to_string(),
+        si_unit: "Hz".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::CaseKMode,
+        components_per_entry: 1,
+        element_count: modal_count,
+        bytes: encode_f64_slice(&snapshot.freq_hz),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_LINEWIDTH_HZ,
+        name: "linewidth_hz".to_string(),
+        si_unit: "Hz".to_string(),
+        dtype: Fmpc01Dtype::F64,
+        rank_scope: Fmpc01RankScope::CaseKMode,
+        components_per_entry: 1,
+        element_count: modal_count,
+        bytes: encode_f64_slice(&snapshot.linewidth_hz),
+    });
+    for (semantic_id, name, si_unit, values) in [
+        (FMPC01_SEMANTIC_ETA_FMR, "eta_fmr", "1", &snapshot.eta_fmr),
+        (
+            FMPC01_SEMANTIC_BLS_INTENSITY,
+            "bls_intensity",
+            "1",
+            &snapshot.bls_intensity,
+        ),
+        (FMPC01_SEMANTIC_IPR, "ipr", "1", &snapshot.ipr),
+        (
+            FMPC01_SEMANTIC_V_GROUP_M_PER_S,
+            "v_group_m_per_s",
+            "m/s",
+            &snapshot.v_group_m_per_s,
+        ),
+        (
+            FMPC01_SEMANTIC_ELLIPTICITY,
+            "ellipticity",
+            "1",
+            &snapshot.ellipticity,
+        ),
+    ] {
+        columns.push(EncodedColumnInput {
+            semantic_id,
+            name: name.to_string(),
+            si_unit: si_unit.to_string(),
+            dtype: Fmpc01Dtype::F32,
+            rank_scope: Fmpc01RankScope::CaseKMode,
+            components_per_entry: 1,
+            element_count: modal_count,
+            bytes: encode_f64_narrowed_f32_slice(values),
+        });
+    }
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_BRANCH_ID,
+        name: "branch_id".to_string(),
+        si_unit: "1".to_string(),
+        dtype: Fmpc01Dtype::I32,
+        rank_scope: Fmpc01RankScope::CaseKMode,
+        components_per_entry: 1,
+        element_count: modal_count,
+        bytes: encode_i32_slice(&snapshot.branch_id),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_OVERLAP_PREV_AXIS0,
+        name: "overlap_prev_axis0".to_string(),
+        si_unit: "1".to_string(),
+        dtype: Fmpc01Dtype::F32,
+        rank_scope: Fmpc01RankScope::EdgeAxis0,
+        components_per_entry: 1,
+        element_count: edge_axis0_count,
+        bytes: encode_f64_narrowed_f32_slice(&snapshot.overlap_prev_axis0),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_OVERLAP_PREV_K,
+        name: "overlap_prev_k".to_string(),
+        si_unit: "1".to_string(),
+        dtype: Fmpc01Dtype::F32,
+        rank_scope: Fmpc01RankScope::EdgeK,
+        components_per_entry: 1,
+        element_count: edge_k_count,
+        bytes: encode_f64_narrowed_f32_slice(&snapshot.overlap_prev_k),
+    });
+    columns.push(EncodedColumnInput {
+        semantic_id: FMPC01_SEMANTIC_FIELD_RETAINED_MASK,
+        name: "field_retained_mask".to_string(),
+        si_unit: "1".to_string(),
+        dtype: Fmpc01Dtype::U8,
+        rank_scope: Fmpc01RankScope::CaseKMode,
+        components_per_entry: 1,
+        element_count: modal_count,
+        bytes: snapshot.field_retained_mask.clone(),
+    });
+
+    let column_count_u32 = u32::try_from(columns.len())
+        .map_err(|_| "FMPC01 column_count exceeds u32 capacity".to_string())?;
+
+    let metadata = Fmpc01Metadata {
+        dataset_id: manifest.dataset_id.clone(),
+        revision: manifest.revision,
+        status: cube_completeness_str(manifest.status).to_string(),
+        topology_fingerprint: manifest
+            .nominal_mesh
+            .as_ref()
+            .map(|mesh| mesh.topology_fingerprint.clone()),
+        invalidation_scope: manifest.invalidation_scope.clone(),
+        field_retention: manifest.field_retention.clone(),
+        axes: snapshot
+            .axes
+            .iter()
+            .map(|axis| Fmpc01AxisMetadata {
+                name: axis.spec.name.clone(),
+                si_unit: axis.spec.si_unit.clone(),
+                display_unit: axis.spec.display_unit.clone(),
+                shape: axis.spec.shape.clone(),
+            })
+            .collect(),
+        columns: columns
+            .iter()
+            .enumerate()
+            .map(|(index, col)| Fmpc01ColumnMetadata {
+                index,
+                name: col.name.clone(),
+                semantic_id: col.semantic_id,
+                si_unit: col.si_unit.clone(),
+            })
+            .collect(),
+        switching_boundaries: snapshot.switching_boundaries.clone(),
+        plaquette_holonomy: snapshot.plaquette_holonomy.clone(),
+    };
+
+    let metadata_json_bytes = serde_json::to_vec(&metadata)
+        .map_err(|err| format!("FMPC01 metadata serialization failed: {err}"))?;
+    let metadata_json_len = u32::try_from(metadata_json_bytes.len())
+        .map_err(|_| "FMPC01 metadata JSON exceeds u32 capacity".to_string())?;
+    let metadata_padded_len_usize = metadata_json_bytes.len().next_multiple_of(8);
+    let metadata_padded_len = u32::try_from(metadata_padded_len_usize)
+        .map_err(|_| "FMPC01 metadata_padded_len exceeds u32 capacity".to_string())?;
+
+    let column_table_offset_usize = FMPC01_HEADER_BYTES
+        .checked_add(metadata_padded_len_usize)
+        .ok_or_else(|| "FMPC01 column_table_offset overflow".to_string())?;
+    let column_table_offset = u32::try_from(column_table_offset_usize)
+        .map_err(|_| "FMPC01 column_table_offset exceeds u32 capacity".to_string())?;
+
+    let column_table_bytes = columns
+        .len()
+        .checked_mul(FMPC01_COLUMN_DESCRIPTOR_BYTES)
+        .ok_or_else(|| "FMPC01 column table size overflow".to_string())?;
+    let data_offset_usize = column_table_offset_usize
+        .checked_add(column_table_bytes)
+        .ok_or_else(|| "FMPC01 data_offset overflow".to_string())?;
+    let data_offset = data_offset_usize as u64;
+
+    // Plan 8-byte aligned relative offsets for every column.
+    let mut descriptors = Vec::with_capacity(columns.len());
+    let mut rel_cursor: usize = 0;
+    for col in &columns {
+        rel_cursor = rel_cursor
+            .checked_add(7)
+            .map(|v| v & !7)
+            .ok_or_else(|| "FMPC01 column alignment overflow".to_string())?;
+        let byte_offset = rel_cursor as u64;
+        let byte_length = col.bytes.len() as u64;
+        descriptors.push(Fmpc01ColumnDescriptor {
+            semantic_id: col.semantic_id,
+            dtype: col.dtype,
+            rank_scope: col.rank_scope,
+            components_per_entry: col.components_per_entry,
+            byte_offset,
+            byte_length,
+            element_count: col.element_count,
+        });
+        rel_cursor = rel_cursor
+            .checked_add(col.bytes.len())
+            .ok_or_else(|| "FMPC01 column data size overflow".to_string())?;
+    }
+
+    let total_payload_usize = data_offset_usize
+        .checked_add(rel_cursor)
+        .ok_or_else(|| "FMPC01 total payload length overflow".to_string())?;
+    if total_payload_usize > MAX_FMPC01_PAYLOAD_BYTES {
+        return Err(format!(
+            "FMPC01 payload ({total_payload_usize} bytes) exceeds safety bound {MAX_FMPC01_PAYLOAD_BYTES}"
+        ));
+    }
+
+    let mut flags: u16 = 0;
+    let has_k_axis = manifest.k_count > 1
+        || snapshot
+            .k_vectors_rad_per_m
+            .iter()
+            .any(|k| k[0] != 0.0 || k[1] != 0.0 || k[2] != 0.0)
+        || snapshot.k_path_s_rad_per_m.iter().any(|&s| s != 0.0);
+    if has_k_axis {
+        flags |= FMPC01_FLAG_HAS_K_AXIS;
+    }
+    if manifest.has_tracking {
+        flags |= FMPC01_FLAG_HAS_TRACKING;
+    }
+    if !snapshot.switching_boundaries.is_empty() {
+        flags |= FMPC01_FLAG_HAS_SWITCHING_BOUNDARIES;
+    }
+    if !snapshot.plaquette_holonomy.is_empty() {
+        flags |= FMPC01_FLAG_HAS_PLAQUETTE_HOLONOMY;
+    }
+    if matches!(
+        manifest.status,
+        CubeCompleteness::Partial | CubeCompleteness::InProgress
+    ) {
+        flags |= FMPC01_FLAG_IS_PARTIAL;
+    }
+
+    let mut out = Vec::with_capacity(total_payload_usize);
+    // 64-byte header
+    out.extend_from_slice(FMPC01_MAGIC);
+    out.extend_from_slice(&FMPC01_VERSION.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&axis_count.to_le_bytes());
+    out.extend_from_slice(&column_count_u32.to_le_bytes());
+    out.extend_from_slice(&case_count_u32.to_le_bytes());
+    out.extend_from_slice(&k_count_u32.to_le_bytes());
+    out.extend_from_slice(&mode_count_u32.to_le_bytes());
+    out.extend_from_slice(&metadata_json_len.to_le_bytes());
+    out.extend_from_slice(&metadata_padded_len.to_le_bytes());
+    out.extend_from_slice(&column_table_offset.to_le_bytes());
+    out.extend_from_slice(&data_offset.to_le_bytes());
+    out.extend_from_slice(&(total_payload_usize as u64).to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    debug_assert_eq!(out.len(), FMPC01_HEADER_BYTES);
+
+    // Metadata JSON + 0x00 padding to 8 bytes
+    out.extend_from_slice(&metadata_json_bytes);
+    out.resize(column_table_offset_usize, 0u8);
+    debug_assert_eq!(out.len(), column_table_offset_usize);
+
+    // Column descriptor table (32 B each)
+    for desc in &descriptors {
+        out.extend_from_slice(&desc.semantic_id.to_le_bytes());
+        out.push(desc.dtype as u8);
+        out.push(desc.rank_scope as u8);
+        out.extend_from_slice(&desc.components_per_entry.to_le_bytes());
+        out.extend_from_slice(&desc.byte_offset.to_le_bytes());
+        out.extend_from_slice(&desc.byte_length.to_le_bytes());
+        out.extend_from_slice(&desc.element_count.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), data_offset_usize);
+
+    // Aligned column payload bytes with 0x00 inter-column alignment padding
+    for (desc, col) in descriptors.iter().zip(columns.iter()) {
+        let target_abs = data_offset_usize + (desc.byte_offset as usize);
+        debug_assert!(target_abs >= out.len());
+        out.resize(target_abs, 0u8);
+        out.extend_from_slice(&col.bytes);
+    }
+    debug_assert_eq!(out.len(), total_payload_usize);
+
+    Ok(out)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+/// Fail-closed `FMPC01` binary tensor decoder implementing all normative rules
+/// in spec §4.1–§4.5.
+pub fn decode_parametric_cube_fmpc01(bytes: &[u8]) -> Result<DecodedFmpc01Cube, String> {
+    if bytes.len() < FMPC01_HEADER_BYTES {
+        return Err(format!(
+            "FMPC01 buffer too short: {} bytes (minimum header is {FMPC01_HEADER_BYTES})",
+            bytes.len()
+        ));
+    }
+    if bytes.len() > MAX_FMPC01_PAYLOAD_BYTES {
+        return Err(format!(
+            "FMPC01 buffer ({} bytes) exceeds safety bound {MAX_FMPC01_PAYLOAD_BYTES}",
+            bytes.len()
+        ));
+    }
+
+    if &bytes[0..6] != FMPC01_MAGIC {
+        return Err(format!(
+            "FMPC01 invalid magic: expected {:?}, got {:?}",
+            FMPC01_MAGIC,
+            &bytes[0..6]
+        ));
+    }
+
+    let version = read_u16_le(bytes, 6);
+    if version != FMPC01_VERSION {
+        return Err(format!(
+            "FMPC01 unsupported version: expected {FMPC01_VERSION}, got {version}"
+        ));
+    }
+
+    let flags = read_u16_le(bytes, 8);
+    if (flags & !FMPC01_KNOWN_FLAGS_MASK) != 0 {
+        return Err(format!(
+            "FMPC01 header contains unknown flag bits: 0x{flags:04x}"
+        ));
+    }
+
+    if bytes[56..64].iter().any(|&b| b != 0) {
+        return Err("FMPC01 header reserved bytes [56..64] must be all zero".to_string());
+    }
+
+    let axis_count = read_u16_le(bytes, 10);
+    let column_count = read_u32_le(bytes, 12);
+    let case_count = read_u32_le(bytes, 16);
+    let k_count = read_u32_le(bytes, 20);
+    let mode_count = read_u32_le(bytes, 24);
+    let metadata_json_len = read_u32_le(bytes, 28);
+    let metadata_padded_len = read_u32_le(bytes, 32);
+    let column_table_offset = read_u32_le(bytes, 36);
+    let data_offset = read_u64_le(bytes, 40);
+    let total_payload_bytes = read_u64_le(bytes, 48);
+
+    if axis_count < 1 {
+        return Err("FMPC01 axis_count must be >= 1".to_string());
+    }
+    if column_count < 1 {
+        return Err("FMPC01 column_count must be >= 1".to_string());
+    }
+    if case_count < 1 {
+        return Err("FMPC01 case_count must be >= 1".to_string());
+    }
+    if k_count < 1 {
+        return Err("FMPC01 k_count must be >= 1".to_string());
+    }
+    if total_payload_bytes != bytes.len() as u64 {
+        return Err(format!(
+            "FMPC01 total_payload_bytes mismatch: header declares {total_payload_bytes}, buffer length is {}",
+            bytes.len()
+        ));
+    }
+    if metadata_json_len == 0 {
+        return Err("FMPC01 metadata_json_len must be > 0".to_string());
+    }
+    if metadata_padded_len < metadata_json_len {
+        return Err(format!(
+            "FMPC01 metadata_padded_len ({metadata_padded_len}) < metadata_json_len ({metadata_json_len})"
+        ));
+    }
+    if metadata_padded_len % 8 != 0 {
+        return Err(format!(
+            "FMPC01 metadata_padded_len ({metadata_padded_len}) is not 8-byte aligned"
+        ));
+    }
+
+    let expected_col_table_offset = (FMPC01_HEADER_BYTES as u64)
+        .checked_add(u64::from(metadata_padded_len))
+        .ok_or_else(|| "FMPC01 column_table_offset overflow".to_string())?;
+    if u64::from(column_table_offset) != expected_col_table_offset {
+        return Err(format!(
+            "FMPC01 column_table_offset mismatch: expected {expected_col_table_offset}, got {column_table_offset}"
+        ));
+    }
+
+    let expected_data_offset = expected_col_table_offset
+        .checked_add(
+            u64::from(column_count)
+                .checked_mul(FMPC01_COLUMN_DESCRIPTOR_BYTES as u64)
+                .ok_or_else(|| "FMPC01 column table size overflow".to_string())?,
+        )
+        .ok_or_else(|| "FMPC01 data_offset overflow".to_string())?;
+    if data_offset != expected_data_offset {
+        return Err(format!(
+            "FMPC01 data_offset mismatch: expected {expected_data_offset}, got {data_offset}"
+        ));
+    }
+    if data_offset % 8 != 0 {
+        return Err(format!(
+            "FMPC01 data_offset ({data_offset}) is not 8-byte aligned"
+        ));
+    }
+    if data_offset > total_payload_bytes {
+        return Err(format!(
+            "FMPC01 data_offset ({data_offset}) exceeds total_payload_bytes ({total_payload_bytes})"
+        ));
+    }
+
+    let meta_start = FMPC01_HEADER_BYTES;
+    let meta_end = meta_start + (metadata_json_len as usize);
+    let meta_padded_end = meta_start + (metadata_padded_len as usize);
+    if meta_padded_end > bytes.len() {
+        return Err("FMPC01 metadata block exceeds buffer length".to_string());
+    }
+    if bytes[meta_end..meta_padded_end].iter().any(|&b| b != 0) {
+        return Err("FMPC01 metadata padding bytes must be 0x00".to_string());
+    }
+
+    let metadata: Fmpc01Metadata = serde_json::from_slice(&bytes[meta_start..meta_end])
+        .map_err(|err| format!("FMPC01 invalid metadata JSON: {err}"))?;
+    if metadata.dataset_id.trim().is_empty() {
+        return Err("FMPC01 metadata dataset_id must not be empty".to_string());
+    }
+    if !matches!(
+        metadata.status.as_str(),
+        "complete" | "partial" | "failed" | "in_progress"
+    ) {
+        return Err(format!(
+            "FMPC01 metadata status '{}' is invalid",
+            metadata.status
+        ));
+    }
+    if metadata.axes.len() != axis_count as usize {
+        return Err(format!(
+            "FMPC01 metadata axes length ({}) != header axis_count ({axis_count})",
+            metadata.axes.len()
+        ));
+    }
+    if metadata.columns.len() != column_count as usize {
+        return Err(format!(
+            "FMPC01 metadata columns length ({}) != header column_count ({column_count})",
+            metadata.columns.len()
+        ));
+    }
+    for (idx, axis) in metadata.axes.iter().enumerate() {
+        if axis.shape.is_empty() || axis.shape.contains(&0) {
+            return Err(format!(
+                "FMPC01 metadata axes[{idx}].shape must be non-empty with dims >= 1"
+            ));
+        }
+        if (case_count as usize) % axis.shape[0] != 0 {
+            return Err(format!(
+                "FMPC01 metadata axes[{idx}].shape[0] ({}) must divide case_count ({case_count})",
+                axis.shape[0]
+            ));
+        }
+    }
+    let axis0_len = metadata.axes[0].shape[0] as u64;
+
+    let col_table_start = column_table_offset as usize;
+    let data_start = data_offset as usize;
+    let payload_data_len = bytes.len() - data_start;
+
+    let mut descriptors = Vec::with_capacity(column_count as usize);
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(column_count as usize);
+    let mut axis_col_count = 0usize;
+
+    for col_idx in 0..(column_count as usize) {
+        let off = col_table_start + col_idx * FMPC01_COLUMN_DESCRIPTOR_BYTES;
+        let semantic_id = read_u16_le(bytes, off);
+        let dtype = Fmpc01Dtype::from_code(bytes[off + 2])?;
+        let rank_scope = Fmpc01RankScope::from_code(bytes[off + 3])?;
+        let components_per_entry = read_u32_le(bytes, off + 4);
+        let byte_offset = read_u64_le(bytes, off + 8);
+        let byte_length = read_u64_le(bytes, off + 16);
+        let element_count = read_u64_le(bytes, off + 24);
+
+        let col_meta = &metadata.columns[col_idx];
+        if col_meta.index != col_idx || col_meta.semantic_id != semantic_id {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] metadata mismatch with descriptor"
+            ));
+        }
+        if components_per_entry < 1 {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] components_per_entry must be >= 1"
+            ));
+        }
+        validate_canonical_semantic_column(semantic_id, dtype, rank_scope, components_per_entry)?;
+        if semantic_id == FMPC01_SEMANTIC_AXIS_VALUES {
+            axis_col_count += 1;
+        }
+
+        let expected_elements = expected_element_count_for_rank_scope(
+            rank_scope,
+            u64::from(case_count),
+            u64::from(k_count),
+            u64::from(mode_count),
+            axis0_len,
+        )?;
+        if element_count != expected_elements {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] ({}) element_count mismatch for {:?}: expected {expected_elements}, got {element_count}",
+                col_meta.name, rank_scope
+            ));
+        }
+
+        let expected_bytes = element_count
+            .checked_mul(u64::from(components_per_entry))
+            .and_then(|v| v.checked_mul(dtype.byte_size() as u64))
+            .ok_or_else(|| format!("FMPC01 column[{col_idx}] byte_length overflow"))?;
+        if byte_length != expected_bytes {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] ({}) byte_length mismatch: expected {expected_bytes}, got {byte_length}",
+                col_meta.name
+            ));
+        }
+        if byte_offset % 8 != 0 {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] ({}) byte_offset ({byte_offset}) is not 8-byte aligned",
+                col_meta.name
+            ));
+        }
+        let end_rel = byte_offset
+            .checked_add(byte_length)
+            .ok_or_else(|| format!("FMPC01 column[{col_idx}] offset+length overflow"))?;
+        if end_rel > payload_data_len as u64 {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] ({}) range [{byte_offset}, {end_rel}) exceeds data section ({payload_data_len} bytes)",
+                col_meta.name
+            ));
+        }
+
+        descriptors.push(Fmpc01ColumnDescriptor {
+            semantic_id,
+            dtype,
+            rank_scope,
+            components_per_entry,
+            byte_offset,
+            byte_length,
+            element_count,
+        });
+        ranges.push((col_idx, byte_offset as usize, end_rel as usize));
+    }
+
+    if axis_col_count != axis_count as usize {
+        return Err(format!(
+            "FMPC01 axis column count ({axis_col_count}) != header axis_count ({axis_count})"
+        ));
+    }
+
+    // Sort ranges to verify non-overlap, 0x00 inter-column padding, and zero trailing bytes.
+    ranges.sort_by_key(|&(_, start, end)| (start, end));
+    let mut covered_end = 0usize;
+    for &(col_idx, start, end) in &ranges {
+        if start < covered_end {
+            return Err(format!(
+                "FMPC01 column[{col_idx}] byte range [{start}, {end}) overlaps previous column ending at {covered_end}"
+            ));
+        }
+        if start > covered_end
+            && bytes[data_start + covered_end..data_start + start]
+                .iter()
+                .any(|&b| b != 0)
+        {
+            return Err(format!(
+                "FMPC01 non-zero inter-column padding bytes before column[{col_idx}]"
+            ));
+        }
+        covered_end = end;
+    }
+    if covered_end != payload_data_len {
+        return Err(format!(
+            "FMPC01 payload contains {} trailing bytes after final column",
+            payload_data_len - covered_end
+        ));
+    }
+
+    let mut columns = Vec::with_capacity(descriptors.len());
+    for (idx, desc) in descriptors.into_iter().enumerate() {
+        let abs_start = data_start + (desc.byte_offset as usize);
+        let abs_end = abs_start + (desc.byte_length as usize);
+        let slice = &bytes[abs_start..abs_end];
+        let data = match desc.dtype {
+            Fmpc01Dtype::F64 => Fmpc01ColumnData::F64(
+                slice
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            ),
+            Fmpc01Dtype::F32 => Fmpc01ColumnData::F32(
+                slice
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            ),
+            Fmpc01Dtype::I32 => Fmpc01ColumnData::I32(
+                slice
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            ),
+            Fmpc01Dtype::U32 => Fmpc01ColumnData::U32(
+                slice
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            ),
+            Fmpc01Dtype::U8 => Fmpc01ColumnData::U8(slice.to_vec()),
+        };
+        columns.push(DecodedFmpc01Column {
+            index: idx,
+            name: metadata.columns[idx].name.clone(),
+            si_unit: metadata.columns[idx].si_unit.clone(),
+            descriptor: desc,
+            data,
+        });
+    }
+
+    Ok(DecodedFmpc01Cube {
+        header: Fmpc01Header {
+            version,
+            flags,
+            axis_count,
+            column_count,
+            case_count,
+            k_count,
+            mode_count,
+            metadata_json_len,
+            metadata_padded_len,
+            column_table_offset,
+            data_offset,
+            total_payload_bytes,
+        },
+        metadata,
+        columns,
+    })
+}
+
+// ============================================================================
+// OpenAPI v2 JSON response, query, and §5.3 409 Conflict error schemas
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ParametricCubeAxisSummary {
+    pub index: usize,
+    pub name: String,
+    pub si_unit: String,
+    pub display_unit: String,
+    pub components_per_entry: usize,
+    pub shape: Vec<usize>,
+    pub ordering: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ParametricCubeNominalMeshSummary {
+    pub topology_fingerprint: String,
+    pub node_count: usize,
+    pub cell_count: usize,
+    pub discretization: String,
+}
+
+impl From<&NominalMeshIdentity> for ParametricCubeNominalMeshSummary {
+    fn from(mesh: &NominalMeshIdentity) -> Self {
+        Self {
+            topology_fingerprint: mesh.topology_fingerprint.clone(),
+            node_count: mesh.node_count,
+            cell_count: mesh.cell_count,
+            discretization: mesh.discretization.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct ParametricCubeCaseExecutionSummary {
+    pub case_index: u32,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_execution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_execution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_receipt_sha256: Option<String>,
+    pub equilibrium_m_retained: bool,
+    pub retained_mode_chunks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
+}
+
+/// Thin JSON control-plane manifest for a `<stem>.zarr/parametric_cube`
+/// dataset (spec §5.2). Never embeds dense spectral arrays or 3D fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct ParametricCubeManifestResponse {
+    pub schema: String,
+    pub dataset_id: String,
+    pub sweep_node_id: String,
+    pub revision: u64,
+    pub etag: String,
+    pub status: String,
+    pub case_count: u32,
+    pub k_count: u32,
+    pub mode_count: u32,
+    pub completed_cases: u32,
+    pub failed_cases: u32,
+    pub pending_cases: u32,
+    pub failed_case_indices: Vec<u32>,
+    pub retained_mode_field_chunks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_mesh: Option<ParametricCubeNominalMeshSummary>,
+    pub invalidation_scope: String,
+    pub state_policy: String,
+    pub field_retention: ModalFieldRetentionPolicy,
+    pub axes: Vec<ParametricCubeAxisSummary>,
+    pub has_tracking: bool,
+    pub switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
+    pub plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR>,
+    pub cases: Vec<ParametricCubeCaseExecutionSummary>,
+    pub tensor_url: String,
+    pub mode_field_url: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParametricModeFieldKind {
+    #[default]
+    EigenmodeDm,
+    EquilibriumM,
+}
+
+impl ParametricModeFieldKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::EigenmodeDm => "eigenmode_dm",
+            Self::EquilibriumM => "equilibrium_m",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeFieldView {
+    #[default]
+    Real,
+    Imag,
+    Abs,
+    Phase,
+}
+
+impl ModeFieldView {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Imag => "imag",
+            Self::Abs => "abs",
+            Self::Phase => "phase",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
+pub struct ParametricModeFieldQuery {
+    pub case_index: u32,
+    #[serde(default)]
+    pub field_kind: Option<ParametricModeFieldKind>,
+    #[serde(default)]
+    pub k_index: Option<u32>,
+    #[serde(default)]
+    pub mode_index: Option<u32>,
+    #[serde(default)]
+    pub view: Option<ModeFieldView>,
+    #[serde(default)]
+    pub phase_rad: Option<f64>,
+    #[serde(default)]
+    pub expected_topology_fingerprint: Option<String>,
+}
+
+/// Exact §5.3 `409 Conflict` payload when a requested 3D eigenmode or
+/// equilibrium field chunk was omitted by `ModalFieldRetentionPolicy`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ModeFieldOmittedByRetentionError {
+    pub error_code: String,
+    pub dataset_id: String,
+    pub case_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_index: Option<u32>,
+    pub retention_policy: ModalFieldRetentionPolicy,
+    pub message: String,
+}
+
+/// Exact §5.3 `409 Conflict` payload when a persisted parametric cube mesh
+/// topology fingerprint disagrees with the active session viewport mesh.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct StaleEigenModeMeshError {
+    pub error_code: String,
+    pub dataset_id: String,
+    pub expected_topology_fingerprint: String,
+    pub active_viewport_topology_fingerprint: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(untagged)]
+pub enum ParametricCubeModeFieldConflictError {
+    ModeFieldOmittedByRetention(ModeFieldOmittedByRetentionError),
+    StaleEigenModeMesh(StaleEigenModeMeshError),
+}
+
+// ============================================================================
+// Safe dataset_id resolution & standalone testable store/router
+// ============================================================================
+
+/// Strictly validate `dataset_id` as `[a-zA-Z0-9_-]{1,128}` to eliminate any
+/// path-traversal, separator, or hidden-file attacks.
+pub fn validate_parametric_dataset_id(dataset_id: &str) -> Result<(), ApiError> {
+    if dataset_id.is_empty()
+        || dataset_id.len() > MAX_DATASET_ID_LEN
+        || !dataset_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ApiError::bad_request(
+            "invalid dataset_id: must match ^[a-zA-Z0-9_-]{1,128}$",
+        ));
+    }
+    Ok(())
+}
+
+/// Self-contained lookup root + optional active viewport topology fingerprint
+/// for serving `ParametricCube` routes in both production and isolated tests.
+#[derive(Debug, Clone)]
+pub struct ParametricCubeStore {
+    search_roots: Vec<PathBuf>,
+    active_topology_fingerprint: Option<String>,
+}
+
+impl ParametricCubeStore {
+    pub fn new(search_roots: Vec<PathBuf>, active_topology_fingerprint: Option<String>) -> Self {
+        Self {
+            search_roots,
+            active_topology_fingerprint,
+        }
+    }
+
+    pub fn for_root(root: PathBuf, active_topology_fingerprint: Option<String>) -> Self {
+        Self::new(vec![root], active_topology_fingerprint)
+    }
+
+    pub fn active_topology_fingerprint(&self) -> Option<&str> {
+        self.active_topology_fingerprint.as_deref()
+    }
+
+    pub fn resolve_dataset_zarr_dir(&self, dataset_id: &str) -> Result<PathBuf, ApiError> {
+        validate_parametric_dataset_id(dataset_id)?;
+        let zarr_dirname = format!("{dataset_id}.zarr");
+        for root in &self.search_roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            let candidates = [
+                root.join(&zarr_dirname),
+                root.join("parametric_cubes").join(&zarr_dirname),
+                root.join("results").join(&zarr_dirname),
+            ];
+            for candidate in candidates {
+                if !candidate.is_dir() {
+                    continue;
+                }
+                let Ok(canonical_candidate) = std::fs::canonicalize(&candidate) else {
+                    continue;
+                };
+                if !canonical_candidate.starts_with(&canonical_root) {
+                    continue;
+                }
+                if canonical_candidate
+                    .join("fullmag-study-manifest.v1.json")
+                    .is_file()
+                {
+                    return Ok(canonical_candidate);
+                }
+            }
+        }
+        Err(ApiError::not_found(format!(
+            "parametric cube dataset '{dataset_id}' not found"
+        )))
+    }
+}
+
+/// Build an isolated Axum router exposing the 3 canonical `/v2/sessions/current/analysis/parametric-cubes/*`
+/// routes backed directly by `root` and an optional active viewport mesh fingerprint.
+pub fn router_for_cube_root(
+    root: PathBuf,
+    active_topology_fingerprint: Option<String>,
+) -> Router {
+    router_for_cube_store(Arc::new(ParametricCubeStore::for_root(
+        root,
+        active_topology_fingerprint,
+    )))
+}
+
+/// Build an isolated Axum router backed by an explicit [`ParametricCubeStore`].
+pub fn router_for_cube_store(store: Arc<ParametricCubeStore>) -> Router {
+    Router::new()
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id",
+            get(get_parametric_cube_manifest_from_store),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/tensor.bin",
+            get(get_parametric_cube_tensor_from_store),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/mode-field",
+            get(get_parametric_cube_mode_field_from_store),
+        )
+        .with_state(store)
+}
+
+async fn store_from_app_state(state: &Arc<AppState>) -> ParametricCubeStore {
+    let mut roots = Vec::new();
+    if let Some(session_dir) = active_session_dir_for_state(state, None).await {
+        roots.push(session_dir);
+    }
+    roots.push(state.data_root_policy.primary_data_root().to_path_buf());
+    if !state.data_root_policy.is_locked() {
+        roots.push(state.current_workspace_root.clone());
+    }
+    if let Some(submit_root) = state.submit_store_root.as_ref() {
+        roots.push(submit_root.clone());
+    }
+
+    let active_fp = {
+        let guard = state.current_live_state.read().await;
+        guard
+            .as_ref()
+            .and_then(|snapshot| snapshot.fem_mesh.as_ref())
+            .map(|mesh| mesh.topology_fingerprint().to_owned())
+    };
+
+    ParametricCubeStore::new(roots, active_fp)
+}
+
+// ============================================================================
+// Core route implementations shared by AppState and ParametricCubeStore routers
+// ============================================================================
+
+fn map_cube_error(err: CubeWriteError) -> ApiError {
+    match err {
+        CubeWriteError::IndexOutOfBounds {
+            dimension,
+            index,
+            len,
+        } => ApiError::not_found(format!(
+            "parametric cube index out of bounds for {dimension}: {index} >= {len}"
+        )),
+        CubeWriteError::InvalidSpecification(msg) | CubeWriteError::InvalidPayload(msg) => {
+            ApiError::bad_request(msg)
+        }
+        other => ApiError::internal(other.to_string()),
+    }
+}
+
+fn manifest_etag_token(dataset_id: &str, revision: u64) -> String {
+    format!("parametric-cube:{dataset_id}:r{revision}")
+}
+
+fn tensor_etag_token(dataset_id: &str, revision: u64) -> String {
+    format!("parametric-cube:{dataset_id}:r{revision}:fmpc01")
+}
+
+fn header_if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .any(|candidate| candidate == "*" || candidate == etag)
+        })
+        .unwrap_or(false)
+}
+
+fn build_manifest_response(
+    dataset_id: &str,
+    manifest: &ParametricCubeManifest,
+    switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
+    plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR>,
+) -> ParametricCubeManifestResponse {
+    let etag_token = manifest_etag_token(dataset_id, manifest.revision);
+    ParametricCubeManifestResponse {
+        schema: PARAMETRIC_CUBE_MANIFEST_SCHEMA_V1.to_string(),
+        dataset_id: manifest.dataset_id.clone(),
+        sweep_node_id: manifest.sweep_node_id.clone(),
+        revision: manifest.revision,
+        etag: etag_token,
+        status: cube_completeness_str(manifest.status).to_string(),
+        case_count: manifest.case_count as u32,
+        k_count: manifest.k_count as u32,
+        mode_count: manifest.mode_count as u32,
+        completed_cases: manifest.completed_cases as u32,
+        failed_cases: manifest.failed_cases as u32,
+        pending_cases: manifest.pending_cases as u32,
+        failed_case_indices: manifest
+            .failed_case_indices
+            .iter()
+            .map(|&idx| idx as u32)
+            .collect(),
+        retained_mode_field_chunks: manifest.retained_mode_field_chunks as u32,
+        topology_fingerprint: manifest
+            .nominal_mesh
+            .as_ref()
+            .map(|mesh| mesh.topology_fingerprint.clone()),
+        nominal_mesh: manifest
+            .nominal_mesh
+            .as_ref()
+            .map(ParametricCubeNominalMeshSummary::from),
+        invalidation_scope: manifest.invalidation_scope.clone(),
+        state_policy: manifest.state_policy.clone(),
+        field_retention: manifest.field_retention.clone(),
+        axes: manifest
+            .axes
+            .iter()
+            .map(|axis| ParametricCubeAxisSummary {
+                index: axis.index,
+                name: axis.name.clone(),
+                si_unit: axis.si_unit.clone(),
+                display_unit: axis.display_unit.clone(),
+                components_per_entry: axis.components_per_entry,
+                shape: axis.shape.clone(),
+                ordering: axis.ordering.clone(),
+            })
+            .collect(),
+        has_tracking: manifest.has_tracking,
+        switching_boundaries,
+        plaquette_holonomy,
+        cases: manifest
+            .cases
+            .iter()
+            .map(|slot| ParametricCubeCaseExecutionSummary {
+                case_index: slot.case_index as u32,
+                status: case_slot_status_str(slot.status).to_string(),
+                case_id: slot.case_id.clone(),
+                requested_execution: slot.requested_execution.clone(),
+                resolved_execution: slot.resolved_execution.clone(),
+                shard_receipt_sha256: slot.shard_receipt_sha256.clone(),
+                equilibrium_m_retained: slot.equilibrium_m_retained,
+                retained_mode_chunks: slot.retained_mode_chunks as u32,
+                committed_at_revision: slot.committed_at_revision,
+                failure_code: slot.failure.as_ref().map(|f| f.code.clone()),
+                failure_message: slot.failure.as_ref().map(|f| f.message.clone()),
+            })
+            .collect(),
+        tensor_url: format!(
+            "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin"
+        ),
+        mode_field_url: format!(
+            "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field"
+        ),
+    }
+}
+
+fn format_retention_description(policy: &ModalFieldRetentionPolicy) -> String {
+    match policy.policy {
+        ModalFieldRetentionKind::All => "all".to_string(),
+        ModalFieldRetentionKind::TopModes => {
+            format!("top_modes, top_k={}", policy.top_k.unwrap_or(0))
+        }
+        ModalFieldRetentionKind::Stride => {
+            format!("stride, stride={}", policy.stride.unwrap_or(1))
+        }
+        ModalFieldRetentionKind::SpectrumOnly => "spectrum_only".to_string(),
+    }
+}
+
+fn conflict_omitted_response(
+    dataset_id: &str,
+    case_index: u32,
+    k_index: Option<u32>,
+    mode_index: Option<u32>,
+    policy: &ModalFieldRetentionPolicy,
+) -> Response {
+    let policy_desc = format_retention_description(policy);
+    let message = match (k_index, mode_index) {
+        (Some(k), Some(m)) => format!(
+            "3D eigenmode field (case={case_index}, k={k}, mode={m}) was omitted by ModalFieldRetentionPolicy ({policy_desc})."
+        ),
+        _ => format!(
+            "3D equilibrium magnetization field (case={case_index}) was omitted by ModalFieldRetentionPolicy (store_equilibrium_m={}, {policy_desc}).",
+            policy.store_equilibrium_m
+        ),
+    };
+    let payload = ModeFieldOmittedByRetentionError {
+        error_code: "mode_field_omitted_by_retention".to_string(),
+        dataset_id: dataset_id.to_string(),
+        case_index,
+        k_index,
+        mode_index,
+        retention_policy: policy.clone(),
+        message,
+    };
+    (StatusCode::CONFLICT, Json(payload)).into_response()
+}
+
+fn conflict_stale_mesh_response(
+    dataset_id: &str,
+    expected_topology_fingerprint: &str,
+    active_viewport_topology_fingerprint: &str,
+) -> Response {
+    let payload = StaleEigenModeMeshError {
+        error_code: "stale_eigen_mode_mesh".to_string(),
+        dataset_id: dataset_id.to_string(),
+        expected_topology_fingerprint: expected_topology_fingerprint.to_string(),
+        active_viewport_topology_fingerprint: active_viewport_topology_fingerprint.to_string(),
+        message: "stale_eigen_mode_mesh: persisted parametric cube mesh identity does not match the active session viewport mesh.".to_string(),
+    };
+    (StatusCode::CONFLICT, Json(payload)).into_response()
+}
+
+fn project_complex_mode_field(
+    dm_re_im: &[f32],
+    view: ModeFieldView,
+    phase_rad: f64,
+) -> Result<Vec<f32>, ApiError> {
+    if dm_re_im.is_empty() || dm_re_im.len() % 6 != 0 {
+        return Err(ApiError::internal(format!(
+            "corrupt eigenmode_dm chunk: float length {} is not a positive multiple of 6",
+            dm_re_im.len()
+        )));
+    }
+    let node_count = dm_re_im.len() / 6;
+    let cos_p = phase_rad.cos();
+    let sin_p = phase_rad.sin();
+    let mut projected = Vec::with_capacity(node_count * 3);
+
+    for pair in dm_re_im.chunks_exact(2) {
+        let re = f64::from(pair[0]);
+        let im = f64::from(pair[1]);
+        if !re.is_finite() || !im.is_finite() {
+            return Err(ApiError::internal(
+                "corrupt eigenmode_dm chunk: non-finite complex component",
+            ));
+        }
+        let rot_re = re * cos_p - im * sin_p;
+        let rot_im = re * sin_p + im * cos_p;
+        let value = match view {
+            ModeFieldView::Real => rot_re,
+            ModeFieldView::Imag => rot_im,
+            ModeFieldView::Abs => re.hypot(im),
+            ModeFieldView::Phase => {
+                if rot_re == 0.0 && rot_im == 0.0 {
+                    0.0
+                } else {
+                    rot_im.atan2(rot_re)
+                }
+            }
+        };
+        let narrowed = value as f32;
+        if !narrowed.is_finite() {
+            return Err(ApiError::internal(
+                "projected eigenmode_dm value overflowed f32",
+            ));
+        }
+        projected.push(narrowed);
+    }
+
+    Ok(projected)
+}
+
+fn serve_manifest_blocking(
+    store: &ParametricCubeStore,
+    headers: &HeaderMap,
+    dataset_id: &str,
+) -> Result<Response, ApiError> {
+    let zarr_root = store.resolve_dataset_zarr_dir(dataset_id)?;
+    let (manifest, switching_boundaries, plaquette_holonomy) =
+        ParametricCubeWriter::load_manifest_and_markers(&zarr_root).map_err(map_cube_error)?;
+    let etag = stable_strong_etag(&manifest_etag_token(dataset_id, manifest.revision));
+    let response_body =
+        build_manifest_response(dataset_id, &manifest, switching_boundaries, plaquette_holonomy);
+    Ok(conditional_json_response(headers, &etag, &response_body))
+}
+
+fn serve_tensor_blocking(
+    store: &ParametricCubeStore,
+    headers: &HeaderMap,
+    dataset_id: &str,
+) -> Result<Response, ApiError> {
+    let zarr_root = store.resolve_dataset_zarr_dir(dataset_id)?;
+    let manifest = ParametricCubeWriter::load_manifest(&zarr_root).map_err(map_cube_error)?;
+    let etag = stable_strong_etag(&tensor_etag_token(dataset_id, manifest.revision));
+    if header_if_none_match_matches(headers, &etag) {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(ETAG, etag_val);
+        }
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Ok(resp);
+    }
+    let snapshot = ParametricCubeWriter::load_snapshot(&zarr_root).map_err(map_cube_error)?;
+    let bytes = encode_parametric_cube_fmpc01(&snapshot).map_err(ApiError::internal)?;
+    Ok(conditional_binary_response(headers, &etag, bytes))
+}
+
+fn serve_mode_field_blocking(
+    store: &ParametricCubeStore,
+    headers: &HeaderMap,
+    dataset_id: &str,
+    query: &ParametricModeFieldQuery,
+) -> Result<Response, ApiError> {
+    let field_kind = query.field_kind.unwrap_or_default();
+    let view = query.view.unwrap_or_default();
+    let phase_rad = query.phase_rad.unwrap_or(0.0);
+    if !phase_rad.is_finite() {
+        return Err(ApiError::bad_request("phase_rad must be finite"));
+    }
+
+    let (k_index, mode_index) = match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => {
+            let k = query.k_index.ok_or_else(|| {
+                ApiError::bad_request(
+                    "k_index query parameter is required when field_kind is eigenmode_dm",
+                )
+            })?;
+            let m = query.mode_index.ok_or_else(|| {
+                ApiError::bad_request(
+                    "mode_index query parameter is required when field_kind is eigenmode_dm",
+                )
+            })?;
+            (Some(k), Some(m))
+        }
+        ParametricModeFieldKind::EquilibriumM => (None, None),
+    };
+
+    let zarr_root = store.resolve_dataset_zarr_dir(dataset_id)?;
+    let manifest = ParametricCubeWriter::load_manifest(&zarr_root).map_err(map_cube_error)?;
+
+    let case_idx = query.case_index as usize;
+    if case_idx >= manifest.case_count {
+        return Err(ApiError::not_found(format!(
+            "case_index {} out of range for case_count {}",
+            query.case_index, manifest.case_count
+        )));
+    }
+    if let (Some(k), Some(m)) = (k_index, mode_index) {
+        if (k as usize) >= manifest.k_count {
+            return Err(ApiError::not_found(format!(
+                "k_index {k} out of range for k_count {}",
+                manifest.k_count
+            )));
+        }
+        if (m as usize) >= manifest.mode_count {
+            return Err(ApiError::not_found(format!(
+                "mode_index {m} out of range for mode_count {}",
+                manifest.mode_count
+            )));
+        }
+    }
+
+    // 1. Fail-closed mesh topology verification (409 stale_eigen_mode_mesh) BEFORE 304/read!
+    let cube_fp = manifest
+        .nominal_mesh
+        .as_ref()
+        .map(|mesh| mesh.topology_fingerprint.as_str());
+    if let Some(expected_fp) = cube_fp {
+        if let Some(active_fp) = store.active_topology_fingerprint() {
+            if active_fp != expected_fp {
+                return Ok(conflict_stale_mesh_response(
+                    dataset_id,
+                    expected_fp,
+                    active_fp,
+                ));
+            }
+        }
+        if let Some(client_fp) = query
+            .expected_topology_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if client_fp != expected_fp {
+                return Ok(conflict_stale_mesh_response(
+                    dataset_id,
+                    expected_fp,
+                    client_fp,
+                ));
+            }
+        }
+    } else if let Some(client_fp) = query
+        .expected_topology_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(conflict_stale_mesh_response(dataset_id, "none", client_fp));
+    }
+
+    // 2. Fail-closed 3D retention check (409 mode_field_omitted_by_retention) BEFORE 304/read!
+    match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => {
+            let k = k_index.unwrap();
+            let m = mode_index.unwrap();
+            let policy_retains = should_retain_mode_field(
+                &manifest.field_retention,
+                case_idx,
+                manifest.case_count,
+                manifest.axis0_len(),
+                m as usize,
+            );
+            if !policy_retains {
+                return Ok(conflict_omitted_response(
+                    dataset_id,
+                    query.case_index,
+                    Some(k),
+                    Some(m),
+                    &manifest.field_retention,
+                ));
+            }
+        }
+        ParametricModeFieldKind::EquilibriumM => {
+            if !manifest.field_retention.store_equilibrium_m {
+                return Ok(conflict_omitted_response(
+                    dataset_id,
+                    query.case_index,
+                    None,
+                    None,
+                    &manifest.field_retention,
+                ));
+            }
+        }
+    }
+
+    let etag_token = match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => format!(
+            "parametric-cube-field:{dataset_id}:r{}:{}:c{}:k{}:m{}:{}:p{:016x}",
+            manifest.revision,
+            field_kind.as_str(),
+            query.case_index,
+            k_index.unwrap(),
+            mode_index.unwrap(),
+            view.as_str(),
+            phase_rad.to_bits()
+        ),
+        ParametricModeFieldKind::EquilibriumM => format!(
+            "parametric-cube-field:{dataset_id}:r{}:{}:c{}",
+            manifest.revision,
+            field_kind.as_str(),
+            query.case_index,
+        ),
+    };
+    let etag = stable_strong_etag(&etag_token);
+
+    let fmvp_bytes = match field_kind {
+        ParametricModeFieldKind::EigenmodeDm => {
+            let k = k_index.unwrap();
+            let m = mode_index.unwrap();
+            let chunk = ParametricCubeWriter::read_mode_field_chunk(
+                &zarr_root,
+                case_idx,
+                k as usize,
+                m as usize,
+            )
+            .map_err(map_cube_error)?;
+            let Some(dm_re_im) = chunk else {
+                if manifest.cases[case_idx].status != CaseSlotStatus::Completed {
+                    return Err(ApiError::not_found(format!(
+                        "parametric cube case {case_idx} is not completed"
+                    )));
+                }
+                return Ok(conflict_omitted_response(
+                    dataset_id,
+                    query.case_index,
+                    Some(k),
+                    Some(m),
+                    &manifest.field_retention,
+                ));
+            };
+            let values_f32 = project_complex_mode_field(&dm_re_im, view, phase_rad)?;
+            let node_count = u32::try_from(values_f32.len() / 3)
+                .map_err(|_| ApiError::internal("mode field node count exceeds u32 capacity"))?;
+            serialize_field_vector_binary_v2_f32(
+                field_kind.as_str(),
+                3,
+                [node_count, 1, 1],
+                &values_f32,
+            )
+            .map_err(ApiError::internal)?
+        }
+        ParametricModeFieldKind::EquilibriumM => {
+            let chunk = ParametricCubeWriter::read_equilibrium_m_chunk(&zarr_root, case_idx)
+                .map_err(map_cube_error)?;
+            let Some(eq_nodes) = chunk else {
+                if manifest.cases[case_idx].status != CaseSlotStatus::Completed {
+                    return Err(ApiError::not_found(format!(
+                        "parametric cube case {case_idx} is not completed"
+                    )));
+                }
+                return Ok(conflict_omitted_response(
+                    dataset_id,
+                    query.case_index,
+                    None,
+                    None,
+                    &manifest.field_retention,
+                ));
+            };
+            let node_count = u32::try_from(eq_nodes.len())
+                .map_err(|_| ApiError::internal("equilibrium_m node count exceeds u32 capacity"))?;
+            let mut values_f32 = Vec::with_capacity(eq_nodes.len() * 3);
+            for node in &eq_nodes {
+                for &component in node {
+                    let narrowed = component as f32;
+                    if !narrowed.is_finite() {
+                        return Err(ApiError::internal(
+                            "equilibrium_m contains non-finite component",
+                        ));
+                    }
+                    values_f32.push(narrowed);
+                }
+            }
+            serialize_field_vector_binary_v2_f32(
+                field_kind.as_str(),
+                3,
+                [node_count, 1, 1],
+                &values_f32,
+            )
+            .map_err(ApiError::internal)?
+        }
+    };
+
+    let mut response = conditional_binary_response(headers, &etag, fmvp_bytes);
+    if let Some(fp) = cube_fp {
+        insert_mesh_topology_hash_header(&mut response, fp);
+    }
+    Ok(response)
+}
+
+async fn get_parametric_cube_manifest_from_store(
+    State(store): State<Arc<ParametricCubeStore>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    tokio::task::spawn_blocking(move || serve_manifest_blocking(&store, &headers, &dataset_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("parametric cube manifest task failed: {err}")))?
+}
+
+async fn get_parametric_cube_tensor_from_store(
+    State(store): State<Arc<ParametricCubeStore>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    tokio::task::spawn_blocking(move || serve_tensor_blocking(&store, &headers, &dataset_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("parametric cube tensor task failed: {err}")))?
+}
+
+async fn get_parametric_cube_mode_field_from_store(
+    State(store): State<Arc<ParametricCubeStore>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Query(query): Query<ParametricModeFieldQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        serve_mode_field_blocking(&store, &headers, &dataset_id, &query)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("parametric cube mode-field task failed: {err}")))?
+}
+
+// ============================================================================
+// Live AppState OpenAPI v2 Axum handlers
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}",
+    params(
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous parametric cube manifest response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Thin JSON control-plane manifest for a parametric study cube",
+            body = ParametricCubeManifestResponse,
+            headers(
+                ("ETag" = String, description = "Strong revision-scoped ETag for conditional requests"),
+            )
+        ),
+        (status = 304, description = "Not Modified — manifest matches If-None-Match ETag"),
+        (status = 400, description = "Invalid dataset_id", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_parametric_cube_manifest(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_app_state(&state).await;
+    tokio::task::spawn_blocking(move || serve_manifest_blocking(&store, &headers, &dataset_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("parametric cube manifest task failed: {err}")))?
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin",
+    params(
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous FMPC01 tensor response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Complete little-endian FMPC01 columnar parametric hypercube binary tensor",
+            content_type = "application/octet-stream",
+            headers(
+                ("ETag" = String, description = "Strong revision-scoped ETag for conditional requests"),
+            )
+        ),
+        (status = 304, description = "Not Modified — tensor matches If-None-Match ETag"),
+        (status = 400, description = "Invalid dataset_id", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_parametric_cube_tensor(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_app_state(&state).await;
+    tokio::task::spawn_blocking(move || serve_tensor_blocking(&store, &headers, &dataset_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("parametric cube tensor task failed: {err}")))?
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field",
+    params(
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        ParametricModeFieldQuery,
+        ("If-None-Match" = Option<String>, Header, description = "Strong ETag from a previous FMVP mode-field response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m)",
+            content_type = "application/octet-stream",
+            headers(
+                ("ETag" = String, description = "Strong ETag for this field slice"),
+                ("x-fullmag-mesh-topology-hash" = String, description = "Nominal mesh topology fingerprint when present"),
+            )
+        ),
+        (status = 304, description = "Not Modified — field slice matches If-None-Match ETag"),
+        (status = 400, description = "Missing required eigenmode_dm indices or invalid query parameter", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Dataset or requested (case, k, mode) index not found", body = crate::schemas::common::ApiErrorResponse),
+        (
+            status = 409,
+            description = "Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3)",
+            body = ParametricCubeModeFieldConflictError
+        ),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_parametric_cube_mode_field(
+    State(state): State<Arc<AppState>>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Query(query): Query<ParametricModeFieldQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_app_state(&state).await;
+    tokio::task::spawn_blocking(move || {
+        serve_mode_field_blocking(&store, &headers, &dataset_id, &query)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("parametric cube mode-field task failed: {err}")))?
+}
+
+
