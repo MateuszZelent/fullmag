@@ -76,6 +76,18 @@ _DISPLAY_UNIT_CONVERSIONS: dict[str, _UnitConversion] = {
     "T": _UnitConversion("A/m", "T", lambda v: v / MU_0, lambda v: v * MU_0),
     "mT": _UnitConversion("A/m", "mT", lambda v: (v * 1e-3) / MU_0, lambda v: (v * MU_0) * 1e3),
     "uT": _UnitConversion("A/m", "uT", lambda v: (v * 1e-6) / MU_0, lambda v: (v * MU_0) * 1e6),
+    "Oe": _UnitConversion(
+        "A/m",
+        "Oe",
+        lambda v: v * (1e3 / (4.0 * math.pi)),
+        lambda v: v * (4.0 * math.pi * 1e-3),
+    ),
+    "kOe": _UnitConversion(
+        "A/m",
+        "kOe",
+        lambda v: v * (1e6 / (4.0 * math.pi)),
+        lambda v: v * (4.0 * math.pi * 1e-6),
+    ),
     "kA/m": _UnitConversion("A/m", "kA/m", lambda v: v * 1e3, lambda v: v * 1e-3),
     "MA/m": _UnitConversion("A/m", "MA/m", lambda v: v * 1e6, lambda v: v * 1e-6),
     # Angle display unit -> canonical SI rad
@@ -117,19 +129,41 @@ def display_unit_is_tesla_like(display_unit: str | None) -> bool:
     return display_unit in _TESLA_DISPLAY_UNITS
 
 
-def try_si_to_display_roundtrip(value_si: float, display_unit: str) -> float | None:
+def _validate_display_unit_for_si(display_unit: str, si_unit: str, context: str) -> str:
+    """Validate that ``display_unit`` is dimensionally compatible with canonical ``si_unit``."""
+    _require_non_empty_str(display_unit, context)
+    if display_unit == si_unit:
+        return display_unit
+    conversion = _DISPLAY_UNIT_CONVERSIONS.get(display_unit)
+    if conversion is None or conversion.si_unit != si_unit:
+        raise ValueError(
+            f"{context} {display_unit!r} is incompatible with canonical SI unit {si_unit!r}"
+        )
+    return display_unit
+
+
+def try_si_to_display_roundtrip(
+    value_si: float,
+    display_unit: str,
+    *,
+    expected_si_unit: str | None = None,
+    clean_only: bool = False,
+) -> float | None:
     """Convert an SI float to ``display_unit`` only when converting back is bit-exact."""
     conversion = _DISPLAY_UNIT_CONVERSIONS.get(display_unit)
     if conversion is None:
         return None
+    if expected_si_unit is not None and conversion.si_unit != expected_si_unit:
+        return None
     raw_disp = conversion.from_si(value_si)
     if not math.isfinite(raw_disp):
         return None
-    for fmt in ("{:.12g}", "{:.15g}", "{:.17g}"):
+    formats = ("{:.12g}",) if clean_only else ("{:.12g}", "{:.15g}", "{:.17g}")
+    for fmt in formats:
         candidate = float(fmt.format(raw_disp))
         if conversion.to_si(candidate) == value_si:
             return candidate
-    if conversion.to_si(raw_disp) == value_si:
+    if not clean_only and conversion.to_si(raw_disp) == value_si:
         return raw_disp
     return None
 
@@ -486,7 +520,11 @@ class SweepAxis:
         conversion = resolve_sweep_unit(unit)
         resolved_display_unit: str | None = conversion.display_unit
         if display_unit is not None:
-            _require_non_empty_str(display_unit, "SweepAxis.display_unit")
+            _validate_display_unit_for_si(
+                display_unit,
+                conversion.si_unit,
+                "SweepAxis.display_unit",
+            )
             if conversion.display_unit is not None and conversion.display_unit != display_unit:
                 raise ValueError(
                     f"SweepAxis display_unit {display_unit!r} conflicts with authoring unit {unit!r}"
@@ -601,7 +639,11 @@ class SweepAxis:
             )
         display_unit = data.get("display_unit")
         if display_unit is not None:
-            _require_non_empty_str(display_unit, f"SweepAxis({name}).display_unit")
+            display_unit = _validate_display_unit_for_si(
+                display_unit,  # type: ignore[arg-type]
+                si_unit,
+                f"SweepAxis({name}).display_unit",
+            )
         expression = data.get("expression")
         if expression is not None:
             _require_non_empty_str(expression, f"SweepAxis({name}).expression")
@@ -936,6 +978,26 @@ class SweepInitialStateSeed:
         raise ValueError(f"unsupported state_policy.seed.kind {kind!r}")
 
 
+_HYSTERESIS_SUPERVISOR_KEYS = frozenset(
+    {
+        "mode",
+        "adaptive_step",
+        "solver_escalation",
+        "perturbation_probe",
+        "thermal_kick",
+        "isothermal",
+        "grains_policy",
+        "grains_preset",
+        "nucleation_spot_policy",
+        "nucleation_spot",
+        "budget",
+    }
+)
+_HYSTERESIS_SUPERVISOR_MODES = frozenset(
+    {"off", "conservative", "auto", "pbc_realistic", "custom"}
+)
+
+
 def _normalize_rollback_supervisor(value: object | None) -> dict[str, object] | None:
     if value is None:
         return None
@@ -943,10 +1005,20 @@ def _normalize_rollback_supervisor(value: object | None) -> dict[str, object] | 
         ir = value.to_ir()
         if not isinstance(ir, Mapping):
             raise ValueError("rollback_supervisor.to_ir() must return an object")
-        return copy.deepcopy(dict(ir))
-    if isinstance(value, Mapping):
-        return copy.deepcopy(dict(value))
-    raise TypeError("rollback_supervisor must be a HysteresisSupervisor, mapping, or None")
+        raw = dict(ir)
+    elif isinstance(value, Mapping):
+        raw = dict(value)
+    else:
+        raise TypeError("rollback_supervisor must be a HysteresisSupervisor, mapping, or None")
+    _reject_unknown_keys(raw, _HYSTERESIS_SUPERVISOR_KEYS, "state_policy.rollback_supervisor")
+    if "mode" in raw:
+        mode = raw["mode"]
+        if not isinstance(mode, str) or mode not in _HYSTERESIS_SUPERVISOR_MODES:
+            supported = ", ".join(sorted(_HYSTERESIS_SUPERVISOR_MODES))
+            raise ValueError(
+                f"state_policy.rollback_supervisor.mode must be one of: {supported}, got {mode!r}"
+            )
+    return copy.deepcopy(raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1643,27 +1715,63 @@ class SweepLoopSpec:
         if not children:
             raise ValueError(f"sweep {self.id!r} must contain at least one child node")
 
-        nested_sweeps = [
-            child
-            for child in children
-            if child.get("node_kind") == "sweep" and child.get("enabled", True) is not False
-        ]
+        nested_sweeps: list[dict[str, object]] = []
+        direct_exec: list[dict[str, object]] = []
+        direct_node_ids: set[str] = {self.id}
+
+        def _collect_direct_children(items: Sequence[Mapping[str, object]]) -> None:
+            for child in items:
+                child_id = child.get("id")
+                if isinstance(child_id, str) and child_id:
+                    if child_id in direct_node_ids:
+                        raise ValueError(
+                            f"sweep {self.id!r} contains duplicate identifier {child_id!r}"
+                        )
+                    direct_node_ids.add(child_id)
+                if child.get("enabled", True) is False:
+                    continue
+                node_kind = child.get("node_kind")
+                if node_kind == "sweep":
+                    nested_sweeps.append(dict(child))
+                elif node_kind == "group":
+                    group_children = child.get("children")
+                    if isinstance(group_children, Sequence) and not isinstance(
+                        group_children, (str, bytes, bytearray)
+                    ):
+                        _collect_direct_children(
+                            [c for c in group_children if isinstance(c, Mapping)]
+                        )
+                elif node_kind == "primitive":
+                    if str(child.get("stage_kind") or "") not in _INPUT_CONFIG_STAGE_KINDS:
+                        direct_exec.append(dict(child))
+
+        _collect_direct_children(children)
         if len(nested_sweeps) > 1:
             raise ValueError(
                 f"sweep {self.id!r} contains {len(nested_sweeps)} enabled sibling nested sweeps; "
                 "at most 1 nested sweep per level is supported"
             )
-        direct_exec = [
-            child
-            for child in children
-            if child.get("node_kind") == "primitive"
-            and child.get("enabled", True) is not False
-            and str(child.get("stage_kind") or "") not in _INPUT_CONFIG_STAGE_KINDS
-        ]
         if nested_sweeps and direct_exec:
             raise ValueError(
                 f"sweep {self.id!r} cannot mix direct executable stages with a nested sweep child"
             )
+        if policy.kind == "continuation":
+            if nested_sweeps and policy.carry_ports:
+                raise ValueError(
+                    f"sweep {self.id!r} continuation loop wrapping a nested sweep cannot declare "
+                    "explicit carry_ports; declare carry_ports on the inner loop owning direct stages"
+                )
+            direct_stage_ids = {str(stage.get("id") or "") for stage in direct_exec}
+            for rule in policy.carry_ports:
+                if (
+                    rule.from_stage_id not in direct_stage_ids
+                    or rule.to_stage_id not in direct_stage_ids
+                ):
+                    raise ValueError(
+                        f"sweep {self.id!r} carry_port "
+                        f"'{rule.from_stage_id}::{rule.from_port} -> "
+                        f"{rule.to_stage_id}::{rule.to_port}' references unknown direct child stage"
+                    )
         if policy.kind == "pipelined_continuation":
             if nested_sweeps:
                 raise ValueError(
@@ -1696,8 +1804,38 @@ class SweepLoopSpec:
                         f"{consumer.get('id')!r} is not a stateless spectral consumer "
                         "(eigenmodes or frequency_response)"
                     )
+            prefix_stage_ids = set(exec_ids[: prefix_idx + 1])
+            for rule in policy.carry_ports:
+                if (
+                    rule.from_stage_id not in prefix_stage_ids
+                    or rule.to_stage_id not in prefix_stage_ids
+                ):
+                    raise ValueError(
+                        f"sweep {self.id!r} pipelined_continuation carry_port "
+                        f"'{rule.from_stage_id} -> {rule.to_stage_id}' must remain strictly "
+                        f"within the sequential prefix up to {prefix_id!r}"
+                    )
         if nested_sweeps:
             inner = SweepLoopSpec.from_ir(nested_sweeps[0])
+            depth = 1 + inner._nesting_depth()
+            if depth > MAX_SWEEP_NESTING_DEPTH:
+                raise ValueError(
+                    f"sweep {self.id!r} nesting depth {depth} exceeds maximum allowed "
+                    f"{MAX_SWEEP_NESTING_DEPTH}"
+                )
+            own_axis_names = {axis.name for axis in axes}
+            dup_axes = sorted(own_axis_names & inner._all_axis_names())
+            if dup_axes:
+                raise ValueError(
+                    f"sweep {self.id!r} declares duplicate axis name(s) across nested levels: "
+                    f"{', '.join(dup_axes)}"
+                )
+            dup_ids = sorted((direct_node_ids - {inner.id}) & inner._all_node_ids())
+            if dup_ids:
+                raise ValueError(
+                    f"sweep {self.id!r} contains duplicate node id(s) across nested levels: "
+                    f"{', '.join(dup_ids)}"
+                )
             total = local_cases * inner.total_case_count()
             if total > MAX_SWEEP_TOTAL_CASES:
                 raise ValueError(
@@ -1711,19 +1849,61 @@ class SweepLoopSpec:
         object.__setattr__(self, "compute_routing", routing)
         object.__setattr__(self, "children", children)
 
+    def _enabled_nested_sweep(self) -> "SweepLoopSpec | None":
+        def _find(items: Sequence[Mapping[str, object]]) -> dict[str, object] | None:
+            for child in items:
+                if child.get("enabled", True) is False:
+                    continue
+                if child.get("node_kind") == "sweep":
+                    return dict(child)
+                if child.get("node_kind") == "group":
+                    nested_items = child.get("children")
+                    if isinstance(nested_items, Sequence) and not isinstance(
+                        nested_items, (str, bytes, bytearray)
+                    ):
+                        found = _find([c for c in nested_items if isinstance(c, Mapping)])
+                        if found is not None:
+                            return found
+            return None
+
+        found = _find(self.children)
+        return SweepLoopSpec.from_ir(found) if found is not None else None
+
+    def _nesting_depth(self) -> int:
+        inner = self._enabled_nested_sweep()
+        return 1 if inner is None else 1 + inner._nesting_depth()
+
+    def _all_axis_names(self) -> set[str]:
+        names = {axis.name for axis in self.axes}
+        inner = self._enabled_nested_sweep()
+        if inner is not None:
+            names |= inner._all_axis_names()
+        return names
+
+    def _all_node_ids(self) -> set[str]:
+        ids: set[str] = {self.id}
+
+        def _walk(items: Sequence[Mapping[str, object]]) -> None:
+            for child in items:
+                cid = child.get("id")
+                if isinstance(cid, str) and cid:
+                    ids.add(cid)
+                sub = child.get("children")
+                if isinstance(sub, Sequence) and not isinstance(sub, (str, bytes, bytearray)):
+                    _walk([c for c in sub if isinstance(c, Mapping)])
+
+        _walk(self.children)
+        return ids
+
     def axis_case_count(self) -> int:
         return _validate_sweep_axis_combination(self.id, self.axes, self.combinator)
 
     def total_case_count(self) -> int:
         local = self.axis_case_count()
-        nested = [
-            child
-            for child in self.children
-            if child.get("node_kind") == "sweep" and child.get("enabled", True) is not False
-        ]
-        if not nested:
+        inner = self._enabled_nested_sweep()
+        if inner is None:
             return local
-        return local * SweepLoopSpec.from_ir(nested[0]).total_case_count()
+        return local * inner.total_case_count()
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {

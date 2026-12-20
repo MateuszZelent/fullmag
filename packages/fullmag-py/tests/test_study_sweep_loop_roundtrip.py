@@ -661,6 +661,520 @@ with study.sweep(
             },
         )
 
+    def test_action_stages_inside_and_beside_sweep_roundtrip(self) -> None:
+        loaded = _load(
+            _PREAMBLE
+            + """
+study.stages.tableautosave(5e-14, quantities=["t", "mx"], stage_id="top_table")
+with study.sweep(
+    "sweep_with_actions",
+    axes=[fm.SweepAxis("B_ext_x", fm.linspace(0.05, 0.10, 2), unit="T")],
+    state_policy="independent",
+) as sw:
+    study.b_ext(sw.B_ext_x, 0.0, 0.0)
+    study.stages.add_field_drive(
+        fm.RegionalFieldDrive(
+            id="rf_drive",
+            name="RF Drive",
+            target=fm.FieldTarget.global_domain(),
+            amplitude_B_T=1e-3,
+            direction=(0.0, 1.0, 0.0),
+            spatial_profile=fm.UniformFieldProfile(),
+            waveform=fm.Constant(),
+        ),
+        stage_id="add_rf",
+    )
+    study.stages.tableautosave(1e-13, quantities=["t", "my"], stage_id="inner_table")
+    study.stages.autosave("m", every=2e-12, stage_id="inner_field_autosave")
+    study.stages.add_relax(stage_id="eq", tolA=1e-4, dt=1e-13)
+    study.stages.autosave(
+        fm.StageAutosave(table=fm.TableAutosave(every_steps=10, quantities=["step", "mx"]))
+    )
+    study.stages.add_run(1e-11, stage_id="dyn")
+    study.stages.remove_field_drive("rf_drive", stage_id="rm_rf")
+study.stages.add_relax(stage_id="after_sweep_eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+        self.assertEqual(pipeline["version"], "study_pipeline.v3")
+        self.assertEqual(
+            [node["id"] for node in pipeline["nodes"]],
+            ["top_table", "sweep_with_actions", "after_sweep_eq"],
+        )
+        sweep_node = pipeline["nodes"][1]
+        self.assertEqual(
+            [child["id"] for child in sweep_node["children"]],
+            [
+                "set_field",
+                "add_rf",
+                "inner_table",
+                "inner_field_autosave",
+                "eq",
+                "dyn",
+                "rm_rf",
+            ],
+        )
+        eq_child = sweep_node["children"][4]
+        self.assertIsNotNone(eq_child["payload"].get("autosave"))
+        # Actions inside sweep must not leak onto workspace_problem
+        self.assertFalse(loaded.workspace_problem.field_drives)
+
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        materialized = materialize_loaded_problem(scene)
+        self.assertEqual(materialized.study_pipeline_document(), pipeline)
+
+        rendered = render_scene_document_as_script(scene)
+        ast.parse(rendered)
+        self.assertNotIn("fm.runtime_metadata('study_pipeline'", rendered)
+        reloaded = _load(rendered)
+        self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+
+        rewritten = rewrite_loaded_problem_script(loaded)["rendered_source"]
+        ast.parse(str(rewritten))
+        reloaded_rw = _load(str(rewritten))
+        self.assertEqual(reloaded_rw.study_pipeline_document(), pipeline)
+
+    def test_sweep_stage_overrides_damping_magnetization_field_and_frozen_spins_roundtrip(
+        self,
+    ) -> None:
+        loaded = _load(
+            _PREAMBLE
+            + """
+study.b_ext(0.05, 0.0, 0.0)
+study.stages.add_relax(stage_id="pre_eq", tolA=1e-4, dt=1e-13)
+with study.sweep(
+    "sweep_overrides",
+    axes=[fm.SweepAxis("B_ext_x", fm.linspace(0.05, 0.10, 2), unit="T")],
+    state_policy="independent",
+) as sw:
+    study.b_ext(sw.B_ext_x, 0.0, 0.0)
+    study.stages.add_relax(
+        stage_id="eq",
+        tolA=1e-4,
+        dt=1e-13,
+        constraints=[
+            fm.FrozenSpins(
+                id="pin_edge",
+                selector=fm.select.coordinate("x") < 10e-9,
+            )
+        ],
+    )
+    film.m = fm.texture.uniform(0, 1, 0)
+    film.alpha = 0.05
+    study.stages.add_run(1e-11, stage_id="dyn")
+    film.alpha = 1e-4
+study.b_ext(0.02, 0.0, 0.0)
+study.stages.add_relax(stage_id="post_eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+        self.assertEqual(
+            [node["id"] for node in pipeline["nodes"]],
+            ["pre_eq", "sweep_overrides", "post_eq"],
+        )
+        self.assertEqual(pipeline["nodes"][0]["payload"]["external_field"], [0.05, 0.0, 0.0])
+        self.assertNotIn("external_field", pipeline["nodes"][2]["payload"])
+        dyn_payload = pipeline["nodes"][1]["children"][2]["payload"]
+        self.assertEqual(dyn_payload["gilbert_damping_by_object"], {"film": 0.05})
+        self.assertIn("magnetization_assignments", dyn_payload)
+        self.assertEqual(
+            dyn_payload["magnetization_assignments"]["assignments"][0]["initializer"]["preset_params"][
+                "direction"
+            ],
+            [0.0, 1.0, 0.0],
+        )
+        self.assertEqual(len(loaded.workspace_problem.magnetization_constraints), 1)
+        expected_activation = {"kind": "stage_ids", "stage_ids": ["eq"]}
+        self.assertEqual(
+            loaded.workspace_problem.magnetization_constraints[0].to_ir()["activation"],
+            expected_activation,
+        )
+
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        materialized = materialize_loaded_problem(scene)
+        self.assertEqual(materialized.study_pipeline_document(), pipeline)
+        self.assertEqual(len(materialized.workspace_problem.magnetization_constraints), 1)
+        self.assertEqual(
+            materialized.workspace_problem.magnetization_constraints[0].to_ir()["activation"],
+            expected_activation,
+        )
+
+        rendered = render_scene_document_as_script(scene)
+        ast.parse(rendered)
+        self.assertIn("FrozenSpins", rendered)
+        self.assertNotIn("study.add(fm.FrozenSpins", rendered)
+        reloaded = _load(rendered)
+        self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+        self.assertEqual(len(reloaded.workspace_problem.magnetization_constraints), 1)
+        self.assertEqual(
+            reloaded.workspace_problem.magnetization_constraints[0].to_ir()["activation"],
+            expected_activation,
+        )
+
+        rewritten = rewrite_loaded_problem_script(loaded)["rendered_source"]
+        ast.parse(str(rewritten))
+        self.assertNotIn("study.add(fm.FrozenSpins", str(rewritten))
+        reloaded_rw = _load(str(rewritten))
+        self.assertEqual(reloaded_rw.study_pipeline_document(), pipeline)
+        self.assertEqual(
+            reloaded_rw.workspace_problem.magnetization_constraints[0].to_ir()["activation"],
+            expected_activation,
+        )
+
+    def test_spherical_set_field_bit_exact_roundtrip_zero_ulp_drift(self) -> None:
+        loaded = _load(
+            _PREAMBLE
+            + """
+with study.sweep(
+    "spherical_scan",
+    axes=[
+        fm.SweepAxis("B_mag", fm.linspace(0.05, 0.15, 3), unit="T"),
+        fm.SweepAxis("phi", [0.0, 45.0, 90.0], unit="deg"),
+    ],
+    combinator="zip",
+    state_policy="independent",
+) as sw:
+    study.b_ext(0.1, theta=30.0, phi=45.0, stage_id="lit_sph")
+    study.b_ext(sw.B_mag, theta=30.0, phi=sw.phi, stage_id="sym_sph")
+    study.h_ext(123456.789, theta_rad=0.7, phi_rad=sw.phi, stage_id="raw_si_sph")
+    study.stages.add_relax(stage_id="eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+        children = pipeline["nodes"][0]["children"]
+        lit_sph = children[0]["payload"]["h_ext_spherical_si_expr"]
+        sym_sph = children[1]["payload"]["h_ext_spherical_si_expr"]
+        raw_si_sph = children[2]["payload"]["h_ext_spherical_si_expr"]
+
+        self.assertEqual(lit_sph["magnitude_a_per_m"], 0.1 / MU_0)
+        self.assertEqual(lit_sph["theta_rad"], math.radians(30.0))
+        self.assertEqual(lit_sph["phi_rad"], math.radians(45.0))
+        self.assertEqual(sym_sph["magnitude_a_per_m"], "$sw.B_mag")
+        self.assertEqual(sym_sph["theta_rad"], math.radians(30.0))
+        self.assertEqual(sym_sph["phi_rad"], "$sw.phi")
+        self.assertEqual(raw_si_sph["magnitude_a_per_m"], 123456.789)
+        self.assertEqual(raw_si_sph["theta_rad"], 0.7)
+        self.assertEqual(raw_si_sph["phi_rad"], "$sw.phi")
+
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        materialized = materialize_loaded_problem(scene)
+        self.assertEqual(materialized.study_pipeline_document(), pipeline)
+
+        rendered = render_scene_document_as_script(scene)
+        ast.parse(rendered)
+        self.assertIn("study.b_ext(0.1, theta=30.0, phi=45.0", rendered)
+        self.assertIn("study.b_ext(sw.B_mag, theta=30.0, phi=sw.phi", rendered)
+        self.assertIn("study.h_ext(123456.789, theta_rad=0.7, phi_rad=sw.phi", rendered)
+        reloaded = _load(rendered)
+        self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+
+        rewritten = rewrite_loaded_problem_script(loaded)["rendered_source"]
+        reloaded_rw = _load(str(rewritten))
+        self.assertEqual(reloaded_rw.study_pipeline_document(), pipeline)
+
+    def test_display_unit_dimensional_compatibility_and_oersted_units(self) -> None:
+        from fullmag.model.sweep import try_si_to_display_roundtrip
+
+        with self.assertRaises(ValueError):
+            fm.SweepAxis("B_x", [1000.0], unit="A/m", display_unit="GHz")
+        with self.assertRaises(ValueError):
+            fm.SweepAxis.from_ir(
+                {
+                    "name": "B_x",
+                    "target_path": "interactions.zeeman.field_a_per_m[0]",
+                    "generator": {"kind": "explicit_list", "values_si": [1000.0]},
+                    "si_unit": "A/m",
+                    "display_unit": "GHz",
+                    "values_si": [1000.0],
+                }
+            )
+        self.assertIsNone(try_si_to_display_roundtrip(1e9, "GHz", expected_si_unit="A/m"))
+        self.assertEqual(try_si_to_display_roundtrip(1e9, "GHz", expected_si_unit="Hz"), 1.0)
+
+        oe_axis = fm.SweepAxis("H_oe", [1000.0, -1000.0], unit="Oe")
+        self.assertEqual(oe_axis.si_unit, "A/m")
+        self.assertEqual(oe_axis.display_unit, "Oe")
+        self.assertEqual(oe_axis.values_si[0], 1000.0 * (1000.0 / (4.0 * math.pi)))
+        self.assertEqual(oe_axis.values_si[1], -1000.0 * (1000.0 / (4.0 * math.pi)))
+
+        koe_axis = fm.SweepAxis("H_koe", fm.linspace(1.0, -1.0, 3), unit="kOe")
+        self.assertEqual(koe_axis.si_unit, "A/m")
+        self.assertEqual(koe_axis.display_unit, "kOe")
+        self.assertEqual(koe_axis.values_si[0], 1e6 / (4.0 * math.pi))
+
+    def test_set_field_stage_id_omission_handles_custom_then_set_field_2(self) -> None:
+        loaded = _load(
+            _PREAMBLE
+            + """
+with study.sweep(
+    "set_field_id_case",
+    axes=[fm.SweepAxis("B_ext_x", [0.05, 0.10], unit="T")],
+    state_policy="independent",
+) as sw:
+    study.b_ext(sw.B_ext_x, 0.0, 0.0, stage_id="custom")
+    study.b_ext(sw.B_ext_x, 0.001, 0.0, stage_id="set_field_2")
+    study.stages.add_relax(stage_id="eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+        self.assertEqual(
+            [child["id"] for child in pipeline["nodes"][0]["children"]],
+            ["custom", "set_field_2", "eq"],
+        )
+
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        rendered = render_scene_document_as_script(scene)
+        ast.parse(rendered)
+        self.assertIn('stage_id="custom"', rendered)
+        self.assertIn('stage_id="set_field_2"', rendered)
+        reloaded = _load(rendered)
+        self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+
+    def test_study_solver_adaptive_max_err_preserved_without_spurious_overrides_in_sweep(
+        self,
+    ) -> None:
+        loaded = _load(
+            _PREAMBLE
+            + """
+study.solver(integrator="rk45", max_err=1e-5)
+with study.sweep(
+    "solver_sweep",
+    axes=[fm.SweepAxis("B_ext_x", [0.05, 0.10], unit="T")],
+    state_policy="independent",
+) as sw:
+    study.b_ext(sw.B_ext_x, 0.0, 0.0)
+    study.stages.add_run(1e-11, stage_id="dyn")
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        for script in (
+            render_scene_document_as_script(scene),
+            str(rewrite_loaded_problem_script(loaded)["rendered_source"]),
+        ):
+            ast.parse(script)
+            # Only the single top-level study.solver call should appear; none inside `with study.sweep`
+            self.assertEqual(script.count("study.solver("), 1, msg=script)
+            reloaded = _load(script)
+            self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+            self.assertAlmostEqual(
+                reloaded.workspace_problem.study.dynamics.adaptive_timestep.atol,
+                1e-5,
+            )
+
+    def test_rust_parity_validation_supervisor_carry_ports_depth_and_b_ext_literals(
+        self,
+    ) -> None:
+        # 1. Unknown key and bad mode in rollback_supervisor
+        with self.assertRaises(ValueError):
+            fm.SweepStatePolicy.continuation(
+                rollback_supervisor={"mode": "auto", "unknown_key": True}
+            )
+        with self.assertRaises(ValueError):
+            fm.SweepStatePolicy.continuation(rollback_supervisor={"mode": "bogus_mode"})
+        # Valid supervisor passes
+        valid_pol = fm.SweepStatePolicy.continuation(rollback_supervisor={"mode": "conservative"})
+        self.assertEqual(valid_pol.to_ir()["rollback_supervisor"], {"mode": "conservative"})
+
+        # 2. carry_ports referencing unknown stage or downstream spectral stage
+        relax_child = {
+            "node_kind": "primitive",
+            "id": "eq",
+            "label": "Relax",
+            "enabled": True,
+            "stage_kind": "relax",
+            "payload": {"kind": "relax"},
+        }
+        eigen_child = {
+            "node_kind": "primitive",
+            "id": "eigen",
+            "label": "Eigenmodes",
+            "enabled": True,
+            "stage_kind": "eigenmodes",
+            "payload": {"kind": "eigenmodes"},
+        }
+        base_axis = fm.SweepAxis(
+            "B_x", [0.1, 0.2], unit="T", target_path="interactions.zeeman.field_a_per_m[0]"
+        )
+        with self.assertRaises(ValueError):
+            fm.SweepLoopSpec(
+                id="bad_cont",
+                label="Bad Cont",
+                axes=(base_axis,),
+                state_policy=fm.SweepStatePolicy.continuation(
+                    carry_ports=(fm.PortCarryRule(from_stage_id="missing", to_stage_id="eq"),)
+                ),
+                children=(relax_child,),
+            )
+        with self.assertRaises(ValueError):
+            fm.SweepLoopSpec(
+                id="bad_pipe",
+                label="Bad Pipe",
+                axes=(base_axis,),
+                state_policy=fm.SweepStatePolicy.pipelined_continuation(
+                    sequential_prefix_until_stage_id="eq",
+                    carry_ports=(fm.PortCarryRule(from_stage_id="eigen", to_stage_id="eq"),),
+                ),
+                children=(relax_child, eigen_child),
+            )
+        inner_sweep = fm.SweepLoopSpec(
+            id="inner",
+            label="Inner",
+            axes=(
+                fm.SweepAxis(
+                    "B_y", [0.0, 0.1], unit="T", target_path="interactions.zeeman.field_a_per_m[1]"
+                ),
+            ),
+            state_policy=fm.SweepStatePolicy.independent(),
+            children=(relax_child,),
+        ).to_ir()
+        with self.assertRaises(ValueError):
+            fm.SweepLoopSpec(
+                id="outer_bad_cont",
+                label="Outer",
+                axes=(base_axis,),
+                state_policy=fm.SweepStatePolicy.continuation(
+                    carry_ports=(fm.PortCarryRule(from_stage_id="eq", to_stage_id="eq"),)
+                ),
+                children=(inner_sweep,),
+            )
+
+        # 3. Duplicate axis name and nesting depth > 4 in SweepLoopSpec.from_ir
+        dup_inner = fm.SweepLoopSpec(
+            id="inner_dup",
+            label="Inner Dup",
+            axes=(base_axis,),
+            state_policy=fm.SweepStatePolicy.independent(),
+            children=(relax_child,),
+        ).to_ir()
+        with self.assertRaises(ValueError):
+            fm.SweepLoopSpec.from_ir(
+                {
+                    "node_kind": "sweep",
+                    "id": "outer_dup",
+                    "label": "Outer Dup",
+                    "enabled": True,
+                    "axes": [base_axis.to_ir()],
+                    "combinator": "product",
+                    "state_policy": {"kind": "independent", "seed": {"kind": "authored_initial_state"}},
+                    "field_retention": {"policy": "all", "store_equilibrium_m": True},
+                    "children": [dup_inner],
+                }
+            )
+        node: dict[str, object] = relax_child
+        for depth_idx in range(5):
+            ax = fm.SweepAxis(
+                f"ax_{depth_idx}",
+                [1.0, 2.0],
+                unit="1",
+                target_path=f"material.p{depth_idx}",
+            )
+            node = {
+                "node_kind": "sweep",
+                "id": f"lvl_{depth_idx}",
+                "label": f"Level {depth_idx}",
+                "enabled": True,
+                "axes": [ax.to_ir()],
+                "combinator": "product",
+                "state_policy": {"kind": "independent", "seed": {"kind": "authored_initial_state"}},
+                "field_retention": {"policy": "all", "store_equilibrium_m": True},
+                "children": [node],
+            }
+        with self.assertRaises(ValueError):
+            fm.SweepLoopSpec.from_ir(node)
+
+        # 4. Non-finite / bool literals in b_ext and h_ext inside sweep
+        for bad_call in (
+            "study.b_ext(float('nan'), theta=30.0, phi=0.0)",
+            "study.b_ext(0.1, theta=float('inf'), phi=0.0)",
+            "study.b_ext(True, 0.0, 0.0)",
+            "study.h_ext(False, 0.0, 0.0)",
+        ):
+            with self.subTest(bad_call=bad_call):
+                with self.assertRaises((ValueError, TypeError)):
+                    _load(
+                        _PREAMBLE
+                        + f"""
+with study.sweep("bad_lit", axes=[fm.SweepAxis("B_x", [0.1], unit="T")]) as sw:
+    {bad_call}
+    study.stages.add_relax(stage_id="eq", tolA=1e-4, dt=1e-13)
+"""
+                    )
+
+        # 5. Rollback hygiene on exception inside sweep: constraints must not leak
+        loaded_after_err = _load(
+            _PREAMBLE
+            + """
+try:
+    with study.sweep("aborted", axes=[fm.SweepAxis("B_x", [0.1], unit="T")]) as sw:
+        study.b_ext(sw.B_x, 0.0, 0.0)
+        study.stages.add_relax(
+            stage_id="aborted_eq",
+            tolA=1e-4,
+            dt=1e-13,
+            constraints=[
+                fm.FrozenSpins(
+                    id="should_rollback",
+                    selector=fm.select.coordinate("x") < 10e-9,
+                )
+            ],
+        )
+        raise RuntimeError("boom")
+except RuntimeError:
+    pass
+study.stages.add_relax(stage_id="ok_eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        self.assertEqual(loaded_after_err.workspace_problem.magnetization_constraints, ())
+
+    def test_sweep_scope_variable_avoids_collision_with_magnet_named_sw(self) -> None:
+        loaded = _load(
+            """
+import fullmag as fm
+study = fm.study("sw-collision-study")
+study.engine("fem")
+film = study.geometry(fm.Box(100e-9, 100e-9, 10e-9), name="film")
+film.Ms = 140e3
+film.Aex = 3.5e-12
+film.alpha = 1e-4
+film.m = fm.texture.uniform(1, 0, 0)
+sw = study.geometry(fm.Box(50e-9, 50e-9, 10e-9).translate((200e-9, 0, 0)), name="sw")
+sw.Ms = 140e3
+sw.Aex = 3.5e-12
+sw.alpha = 1e-4
+sw.m = fm.texture.uniform(1, 0, 0)
+with study.sweep(
+    "bias_scan",
+    axes=[fm.SweepAxis("B_ext_x", [0.05, 0.10], unit="T")],
+    state_policy="independent",
+) as sw_loop:
+    study.b_ext(sw_loop.B_ext_x, 0.0, 0.0)
+    sw.m = fm.texture.uniform(0, 1, 0)
+    study.stages.add_relax(stage_id="eq", tolA=1e-4, dt=1e-13)
+"""
+        )
+        pipeline = loaded.study_pipeline_document()
+        assert pipeline is not None
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        plan_script = render_script_plan(build_script_plan(authoring_doc_from_scene_document(scene)))
+        ast.parse(plan_script)
+        self.assertIn('sw = study.geometry(', plan_script)
+        self.assertNotIn(") as sw:", plan_script)
+        self.assertIn(") as sw_loop:", plan_script)
+        reloaded_plan = _load(plan_script)
+        self.assertEqual(reloaded_plan.study_pipeline_document(), pipeline)
+
+        rendered = render_scene_document_as_script(scene)
+        ast.parse(rendered)
+        reloaded = _load(rendered)
+        self.assertEqual(reloaded.study_pipeline_document(), pipeline)
+
 
 if __name__ == "__main__":
     unittest.main()

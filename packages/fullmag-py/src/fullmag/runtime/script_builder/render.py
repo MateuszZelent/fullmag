@@ -1313,6 +1313,10 @@ def render_loaded_problem_as_script(
             and stage_override_list[idx].get("enabled") is False
         )
     }
+    if has_sweep_pipeline:
+        emitted_constraint_stage_ids |= outputs_monitors._pipeline_constraint_capable_stage_ids(
+            active_sweep_pipeline
+        )
     region_constraints: list[dict[str, object]] = []
     study_constraints: list[dict[str, object]] = []
     stage_level_constraints: list[dict[str, object]] = []
@@ -1363,11 +1367,35 @@ def render_loaded_problem_as_script(
             and (obj.get("role") or "magnet") == "magnet"
         }
     if has_sweep_pipeline and isinstance(active_sweep_pipeline, Mapping):
+        from fullmag.model.dynamics import DEFAULT_GAMMA
+
         base_solver_dict: dict[str, object] = {}
         if base_dynamics is not None:
             base_solver_dict["integrator"] = base_dynamics.integrator
             if base_dynamics.fixed_timestep is not None:
                 base_solver_dict["fixed_timestep"] = base_dynamics.fixed_timestep
+            elif base_dynamics.adaptive_timestep is not None:
+                base_solver_dict["adaptive_timestep"] = base_dynamics.adaptive_timestep.to_ir()
+            if (
+                base_dynamics.field_refresh is not None
+                and base_dynamics.field_refresh.demag_interval_s is not None
+            ):
+                base_solver_dict["demag_interval_s"] = (
+                    base_dynamics.field_refresh.demag_interval_s
+                )
+            if (
+                base_dynamics.gamma is not None
+                and abs(base_dynamics.gamma - DEFAULT_GAMMA) > 1e-12
+            ):
+                base_solver_dict["gamma"] = base_dynamics.gamma
+        if isinstance(overrides.get("solver"), Mapping):
+            base_solver_dict.update(
+                {
+                    k: v
+                    for k, v in overrides["solver"].items()
+                    if v is not None
+                }
+            )
         magnet_vars_by_id = {
             object_id: magnet_vars[name]
             for object_id, name in magnet_names.items()
@@ -1384,6 +1412,8 @@ def render_loaded_problem_as_script(
             base_alpha_by_id=_object_damping(base_problem),
             source_root=source_root,
             source_preparation_assets=source_preparation_assets,
+            stage_level_constraints=stage_level_constraints,
+            selections_by_id=selections_by_id,
         )
         stage_lines = []
         for stmt in pipeline_stmts:

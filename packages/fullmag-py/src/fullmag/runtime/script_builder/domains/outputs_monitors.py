@@ -1182,6 +1182,38 @@ def _constraint_capable_stage_ids(stages: Sequence[object]) -> set[str]:
     return result
 
 
+def _pipeline_constraint_capable_stage_ids(pipeline: object) -> set[str]:
+    """Collect constraint-capable stage IDs across a ``study_pipeline`` tree (including sweeps)."""
+    if not isinstance(pipeline, Mapping):
+        return set()
+    result: set[str] = set()
+
+    def _walk(nodes: object) -> None:
+        if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes, bytearray)):
+            return
+        for node in nodes:
+            if not isinstance(node, Mapping) or node.get("enabled", True) is False:
+                continue
+            node_kind = node.get("node_kind")
+            if node_kind in {"group", "sweep"}:
+                _walk(node.get("children"))
+            elif node_kind == "primitive":
+                kind = str(node.get("stage_kind") or "").strip().lower()
+                if kind not in _CONSTRAINT_CAPABLE_STAGE_KINDS:
+                    continue
+                payload = node.get("payload")
+                sid = str(
+                    (payload.get("stage_id") if isinstance(payload, Mapping) else None)
+                    or node.get("id")
+                    or ""
+                ).strip()
+                if sid:
+                    result.add(sid)
+
+    _walk(pipeline.get("nodes"))
+    return result
+
+
 def emit_outputs_monitors(
     doc_or_payload: AuthoringDoc | Mapping[str, object],
     surface: SurfaceKind = "study",
@@ -1193,6 +1225,10 @@ def emit_outputs_monitors(
     if isinstance(doc_or_payload, AuthoringDoc):
         out = _normalize_mapping(doc_or_payload.outputs)
         constraint_stage_ids = _constraint_capable_stage_ids(doc_or_payload.stages)
+        if isinstance(doc_or_payload.metadata, Mapping):
+            constraint_stage_ids |= _pipeline_constraint_capable_stage_ids(
+                doc_or_payload.metadata.get("study_pipeline")
+            )
         used_vars: set[str] = set()
         for obj in doc_or_payload.objects:
             obj_name = str(obj.get("name") or obj.get("id") or "body")

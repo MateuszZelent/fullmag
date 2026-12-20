@@ -3464,7 +3464,22 @@ def _normalize_solver_dict(solver: object) -> dict[str, object]:
             if isinstance(mode, str) and mode.strip():
                 norm_adapt["tolerance_mode"] = mode.strip()
             if norm_adapt:
-                normalized["adaptive_timestep"] = norm_adapt
+                if (
+                    mode == "max_error"
+                    and "atol" in norm_adapt
+                    and norm_adapt.get("rtol", 0.0) == 0.0
+                    and norm_adapt.get("safety", 0.9) == 0.9
+                    and norm_adapt.get("growth_limit", 2.0) == 2.0
+                    and norm_adapt.get("shrink_limit", 0.2) == 0.2
+                    and "max_spin_rotation" not in norm_adapt
+                    and "norm_tolerance" not in norm_adapt
+                ):
+                    normalized["max_err"] = norm_adapt["atol"]
+                    for key in ("dt_initial", "dt_min", "dt_max"):
+                        if key in norm_adapt:
+                            normalized[key] = norm_adapt[key]
+                else:
+                    normalized["adaptive_timestep"] = norm_adapt
     else:
         max_err = _number_or_none(solver.get("max_err", solver.get("max_error")))
         if max_err is not None:
@@ -3706,26 +3721,39 @@ def _render_sweep_axis_call(
 
     if display_unit is not None:
         if isinstance(gen, LinspaceGenerator):
-            d_start = try_si_to_display_roundtrip(gen.start, display_unit)
-            d_stop = try_si_to_display_roundtrip(gen.stop, display_unit)
+            d_start = try_si_to_display_roundtrip(
+                gen.start, display_unit, expected_si_unit=axis.si_unit
+            )
+            d_stop = try_si_to_display_roundtrip(
+                gen.stop, display_unit, expected_si_unit=axis.si_unit
+            )
             if d_start is not None and d_stop is not None:
                 use_display = True
                 gen_expr = CallStmt("fm.linspace", args=(d_start, d_stop, gen.count), meta=meta)
         elif isinstance(gen, LogspaceGenerator):
-            d_start = try_si_to_display_roundtrip(gen.start, display_unit)
-            d_stop = try_si_to_display_roundtrip(gen.stop, display_unit)
+            d_start = try_si_to_display_roundtrip(
+                gen.start, display_unit, expected_si_unit=axis.si_unit
+            )
+            d_stop = try_si_to_display_roundtrip(
+                gen.stop, display_unit, expected_si_unit=axis.si_unit
+            )
             if d_start is not None and d_stop is not None:
                 use_display = True
                 gen_expr = CallStmt("fm.logspace", args=(d_start, d_stop, gen.count), meta=meta)
         elif isinstance(gen, SymmetricLoopGenerator):
-            d_peak = try_si_to_display_roundtrip(gen.peak, display_unit)
+            d_peak = try_si_to_display_roundtrip(
+                gen.peak, display_unit, expected_si_unit=axis.si_unit
+            )
             if d_peak is not None:
                 use_display = True
                 gen_expr = CallStmt(
                     "fm.symmetric_loop", args=(d_peak, gen.points_per_branch), meta=meta
                 )
         elif isinstance(gen, ExplicitListGenerator):
-            converted = [try_si_to_display_roundtrip(v, display_unit) for v in gen.values]
+            converted = [
+                try_si_to_display_roundtrip(v, display_unit, expected_si_unit=axis.si_unit)
+                for v in gen.values
+            ]
             if all(item is not None for item in converted):
                 use_display = True
                 gen_expr = [float(item) for item in converted if item is not None]
@@ -3917,23 +3945,26 @@ def _render_set_field_call(
     node: Mapping[str, object],
     *,
     axis_scopes: Mapping[str, tuple[str, str | None]],
-    set_field_counter: list[int],
+    used_node_ids: set[str],
     meta: StatementMeta,
 ) -> CallStmt:
     from fullmag.model.sweep import (
         display_unit_is_tesla_like,
         try_si_to_display_roundtrip,
     )
-    from fullmag.runtime.static_field_probe import MU_0 as _SWEEP_MU_0
 
-    set_field_counter[0] += 1
-    expected_default_id = (
-        "set_field" if set_field_counter[0] == 1 else f"set_field_{set_field_counter[0]}"
-    )
+    if "set_field" not in used_node_ids:
+        expected_default_id = "set_field"
+    else:
+        seq_idx = 2
+        while f"set_field_{seq_idx}" in used_node_ids:
+            seq_idx += 1
+        expected_default_id = f"set_field_{seq_idx}"
     node_id = str(node.get("id") or "")
     stage_id_kw: tuple[tuple[str, object], ...] = (
         () if not node_id or node_id == expected_default_id else (("stage_id", node_id),)
     )
+    used_node_ids.add(node_id or expected_default_id)
     payload = node.get("payload")
     if not isinstance(payload, Mapping):
         raise ValueError("set_field pipeline node requires payload")
@@ -3952,28 +3983,64 @@ def _render_set_field_call(
         raw_mag = sph["magnitude_a_per_m"]
         raw_theta = sph["theta_rad"]
         raw_phi = sph["phi_rad"]
+
+        exact_b_ext = True
         if isinstance(raw_mag, str) and raw_mag.startswith("$sw."):
-            mag_arg: object = _ref_expr(raw_mag)
+            mag_b_arg: object = _ref_expr(raw_mag)
+            mag_h_arg: object = mag_b_arg
         else:
             mag_si = float(raw_mag)  # type: ignore[arg-type]
-            mag_disp = try_si_to_display_roundtrip(mag_si, "T")
-            mag_arg = mag_disp if mag_disp is not None else mag_si * _SWEEP_MU_0
+            mag_h_arg = mag_si
+            mag_disp = try_si_to_display_roundtrip(
+                mag_si, "T", expected_si_unit="A/m", clean_only=True
+            )
+            if mag_disp is None:
+                exact_b_ext = False
+                mag_b_arg = mag_si
+            else:
+                mag_b_arg = mag_disp
+
         if isinstance(raw_theta, str) and raw_theta.startswith("$sw."):
-            theta_arg: object = _ref_expr(raw_theta)
+            theta_b_arg: object = _ref_expr(raw_theta)
+            theta_h_arg: object = theta_b_arg
         else:
             t_si = float(raw_theta)  # type: ignore[arg-type]
-            t_disp = try_si_to_display_roundtrip(t_si, "deg")
-            theta_arg = t_disp if t_disp is not None else math.degrees(t_si)
+            theta_h_arg = t_si
+            t_disp = try_si_to_display_roundtrip(
+                t_si, "deg", expected_si_unit="rad", clean_only=True
+            )
+            if t_disp is None:
+                exact_b_ext = False
+                theta_b_arg = t_si
+            else:
+                theta_b_arg = t_disp
+
         if isinstance(raw_phi, str) and raw_phi.startswith("$sw."):
-            phi_arg: object = _ref_expr(raw_phi)
+            phi_b_arg: object = _ref_expr(raw_phi)
+            phi_h_arg: object = phi_b_arg
         else:
             p_si = float(raw_phi)  # type: ignore[arg-type]
-            p_disp = try_si_to_display_roundtrip(p_si, "deg")
-            phi_arg = p_disp if p_disp is not None else math.degrees(p_si)
+            phi_h_arg = p_si
+            p_disp = try_si_to_display_roundtrip(
+                p_si, "deg", expected_si_unit="rad", clean_only=True
+            )
+            if p_disp is None:
+                exact_b_ext = False
+                phi_b_arg = p_si
+            else:
+                phi_b_arg = p_disp
+
+        if exact_b_ext:
+            return CallStmt(
+                callee="study.b_ext",
+                args=(mag_b_arg,),
+                kwargs=(("theta", theta_b_arg), ("phi", phi_b_arg), *stage_id_kw),
+                meta=meta,
+            )
         return CallStmt(
-            callee="study.b_ext",
-            args=(mag_arg,),
-            kwargs=(("theta", theta_arg), ("phi", phi_arg), *stage_id_kw),
+            callee="study.h_ext",
+            args=(mag_h_arg,),
+            kwargs=(("theta_rad", theta_h_arg), ("phi_rad", phi_h_arg), *stage_id_kw),
             meta=meta,
         )
 
@@ -3996,7 +4063,7 @@ def _render_set_field_call(
                 tesla_args.append(_ref_expr(item))
             else:
                 val_si = float(item)  # type: ignore[arg-type]
-                val_t = try_si_to_display_roundtrip(val_si, "T")
+                val_t = try_si_to_display_roundtrip(val_si, "T", expected_si_unit="A/m")
                 if val_t is None:
                     exact_all = False
                     break
@@ -4023,6 +4090,19 @@ def _render_set_field_call(
     )
 
 
+def _choose_sweep_scope_var(depth: int, reserved: set[str]) -> str:
+    candidate = "sw" if depth == 0 else f"sw_{depth}"
+    if candidate not in reserved:
+        return candidate
+    fallback = "sw_loop" if depth == 0 else f"sw_loop_{depth}"
+    if fallback not in reserved:
+        return fallback
+    idx = 1
+    while f"sw_loop_{idx}" in reserved:
+        idx += 1
+    return f"sw_loop_{idx}"
+
+
 def _emit_study_pipeline_tree(
     pipeline: Mapping[str, object],
     *,
@@ -4035,21 +4115,36 @@ def _emit_study_pipeline_tree(
     base_alpha_by_id: Mapping[str, float] | None = None,
     source_root: Path | None = None,
     source_preparation_assets=None,
+    stage_level_constraints: Sequence[Mapping[str, object]] = (),
+    selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
 ) -> list[StatementNode]:
     """Emit typed StatementIR nodes (including ``WithStmt``) for a ``study_pipeline.v3`` tree."""
     nodes = pipeline.get("nodes")
     if not isinstance(nodes, list):
         raise ValueError("study_pipeline.nodes must be a list")
 
-    effective_solver = dict(base_solver or {})
-    effective_solver.setdefault("integrator", "rk45")
-    set_field_counter = [0]
+    effective_solver = _normalize_solver_dict(base_solver)
+    used_node_ids: set[str] = set()
+    base_reserved_vars: set[str] = (
+        set((magnet_vars or {}).values())
+        | set((magnet_vars_by_id or {}).values())
+        | set((region_vars or {}).values())
+        | {"fm", "study"}
+    )
+    serialized_selections = [
+        {"id": str(sid), "expression": dict(expr)}
+        for sid, expr in (selections_by_id or {}).items()
+    ]
+    serialized_stage_constraints = [
+        dict(entry) for entry in stage_level_constraints if isinstance(entry, Mapping)
+    ]
 
     def _emit_children(
         raw_nodes: Sequence[object],
         *,
         depth: int,
         axis_scopes: dict[str, tuple[str, str | None]],
+        reserved_vars: set[str],
         inside_sweep: bool,
     ) -> list[StatementNode]:
         out: list[StatementNode] = []
@@ -4071,19 +4166,21 @@ def _emit_study_pipeline_tree(
                             node.get("children") or [],  # type: ignore[arg-type]
                             depth=depth,
                             axis_scopes=axis_scopes,
+                            reserved_vars=reserved_vars,
                             inside_sweep=inside_sweep,
                         )
                     )
                 continue
             if node_kind == "sweep":
                 sweep_id = str(node["id"])
+                used_node_ids.add(sweep_id)
                 sweep_meta = StatementMeta(
                     domain="stages",
                     stage_id=sweep_id,
                     field_path="study_pipeline",
                     surface="study",
                 )
-                as_name = "sw" if depth == 0 else f"sw_{depth}"
+                as_name = _choose_sweep_scope_var(depth, reserved_vars)
                 axes_raw = node.get("axes") or []
                 axis_calls = [
                     _render_sweep_axis_call(ax, meta=sweep_meta)
@@ -4162,6 +4259,7 @@ def _emit_study_pipeline_tree(
                     children_raw,
                     depth=depth + 1,
                     axis_scopes=child_scopes,
+                    reserved_vars=reserved_vars | {as_name},
                     inside_sweep=True,
                 )
                 out.append(
@@ -4189,14 +4287,16 @@ def _emit_study_pipeline_tree(
                         _render_set_field_call(
                             node,
                             axis_scopes=axis_scopes,
-                            set_field_counter=set_field_counter,
+                            used_node_ids=used_node_ids,
                             meta=stage_meta,
                         )
                     )
                     continue
+                if stage_id:
+                    used_node_ids.add(stage_id)
                 payload = dict(node.get("payload") or {})  # type: ignore[arg-type]
                 payload["kind"] = stage_kind
-                if stage_id:
+                if stage_id and stage_kind != "change_device":
                     payload.setdefault("stage_id", stage_id)
                 child_payload: dict[str, object] = {
                     "stages": [payload],
@@ -4208,6 +4308,8 @@ def _emit_study_pipeline_tree(
                     "base_alpha_by_id": dict(base_alpha_by_id or {}),
                     "source_root": str(source_root) if source_root is not None else ".",
                     "source_preparation_assets": source_preparation_assets,
+                    "selections": serialized_selections,
+                    "magnetization_constraints": serialized_stage_constraints,
                 }
                 emitted = emit_stages(child_payload, surface="study")
                 for stmt in emitted:
@@ -4218,7 +4320,13 @@ def _emit_study_pipeline_tree(
             raise ValueError(f"unsupported study_pipeline node_kind {node_kind!r}")
         return out
 
-    body = _emit_children(nodes, depth=0, axis_scopes={}, inside_sweep=False)
+    body = _emit_children(
+        nodes,
+        depth=0,
+        axis_scopes={},
+        reserved_vars=base_reserved_vars,
+        inside_sweep=False,
+    )
     if not body:
         return []
     header_meta = StatementMeta(domain="stages", field_path="stages", surface="study")
@@ -4290,9 +4398,17 @@ def emit_stages(
                         region_vars[(obj_id, rid)] = rvar
         raw_constraints = doc_or_payload.outputs.get("magnetization_constraints")
         if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, (str, bytes)):
-            from .outputs_monitors import _constraint_capable_stage_ids, _unwrap_frozen_spins_stage_ids
+            from .outputs_monitors import (
+                _constraint_capable_stage_ids,
+                _pipeline_constraint_capable_stage_ids,
+                _unwrap_frozen_spins_stage_ids,
+            )
 
             emitted_stage_ids = _constraint_capable_stage_ids(stages)
+            if isinstance(doc_or_payload.metadata, Mapping):
+                emitted_stage_ids |= _pipeline_constraint_capable_stage_ids(
+                    doc_or_payload.metadata.get("study_pipeline")
+                )
             for entry in raw_constraints:
                 if not isinstance(entry, Mapping):
                     continue
@@ -4385,6 +4501,8 @@ def emit_stages(
             base_alpha_by_id=base_alpha_by_id,
             source_root=source_root,
             source_preparation_assets=source_preparation_assets,
+            stage_level_constraints=stage_level_constraints,
+            selections_by_id=selections_by_id,
         )
 
     if not stages:

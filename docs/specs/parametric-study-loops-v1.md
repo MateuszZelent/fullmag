@@ -155,6 +155,13 @@ This specification defines the canonical v1 wire, storage, binary-codec, HTTP/Op
 | `compute_routing` | `Option<SweepComputeRoutingSpec>` | Non-secret target/routing policy (`default`, `stage_kind_routes`, `max_workers` in `[1, 32]`); secrets/tokens are forbidden |
 | `children` | `Vec<StudyPipelineNode>` | Non-empty ordered child pipeline nodes; MAY contain nested `SweepLoopNode` containers (max nesting depth 4) |
 
+#### Symbolic `set_field` Child Payload Contract
+
+Inside a `SweepLoopNode`, a `primitive` child with `stage_kind == "set_field"` specifies the per-case uniform external magnetic field strictly in canonical SI units via one of two mutually exclusive payload keys:
+
+- **Cartesian SI (`h_ext_a_per_m_expr`)**: 3-element JSON array `[hx, hy, hz]` where each entry is either a finite `f64` in `A/m` or a symbolic reference `"$sw.<axis>"` targeting an enclosing axis with `si_unit == "A/m"`. Authored via `study.b_ext(bx, by, bz)` (converting literal Tesla values via $H = B / \mu_0$) or `study.h_ext(hx, hy, hz)` (pure SI).
+- **Spherical SI (`h_ext_spherical_si_expr`, optional)**: JSON object `{"magnitude_a_per_m": ..., "theta_rad": ..., "phi_rad": ...}` where `magnitude_a_per_m` is a finite `f64` in `A/m` or `"$sw.<axis>"` (`si_unit == "A/m"`), and `theta_rad` (polar angle from $+z$) and `phi_rad` (azimuthal angle from $+x$ in the $xy$-plane) are finite `f64` values in `rad` or `"$sw.<axis>"` (`si_unit == "rad"`). Lowered at case evaluation via $(H_x, H_y, H_z) = H(\sin\theta\cos\phi, \sin\theta\sin\phi, \cos\theta)$. Authored via `study.b_ext(magnitude, theta=..., phi=...)` (converting literal Tesla/degree arguments at IR lowering time) or SI-native `study.h_ext(magnitude, theta_rad=..., phi_rad=...)` (bit-exact lossless fallback with zero conversion drift).
+
 (sweep-invalidation-and-state-policy)=
 ### 2.3 `SweepStatePolicy` and `SweepInvalidationScope` Rules
 

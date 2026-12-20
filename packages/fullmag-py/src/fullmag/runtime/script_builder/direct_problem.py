@@ -5263,9 +5263,16 @@ def materialize_loaded_problem(
                 raise ValueError("SceneDocument stages must be a list")
             authored_stages = _scene_antenna_stage_sequence(builder)
         enabled_stages = cast(list[dict[str, object]], _enabled_scene_stages(authored_stages))
-        from .domains.outputs_monitors import _constraint_capable_stage_ids
+        raw_pipeline = builder.get("study_pipeline")
+        has_sweep_pipeline = include_authored_stages and _scene_pipeline_contains_sweep(raw_pipeline)
+        from .domains.outputs_monitors import (
+            _constraint_capable_stage_ids,
+            _pipeline_constraint_capable_stage_ids,
+        )
 
         emitted_constraint_stage_ids = _constraint_capable_stage_ids(enabled_stages)
+        if has_sweep_pipeline:
+            emitted_constraint_stage_ids |= _pipeline_constraint_capable_stage_ids(raw_pipeline)
 
         raw_constraints = builder.get("magnetization_constraints")
         if raw_constraints is not None and not isinstance(raw_constraints, list):
@@ -5300,6 +5307,18 @@ def materialize_loaded_problem(
             "external_field" in stage and stage["external_field"] is None
             for stage in enabled_stages
         )
+        if not defer_base_field and has_sweep_pipeline and isinstance(raw_pipeline, Mapping):
+            for top_node in raw_pipeline.get("nodes") or []:
+                if (
+                    isinstance(top_node, Mapping)
+                    and top_node.get("enabled", True) is not False
+                    and top_node.get("node_kind") == "primitive"
+                    and isinstance(top_node.get("payload"), Mapping)
+                    and "external_field" in top_node["payload"]
+                    and top_node["payload"]["external_field"] is None
+                ):
+                    defer_base_field = True
+                    break
         active_field = None if defer_base_field else base_field
         if active_field is not None:
             study.b_ext(active_field[0], active_field[1], active_field[2])
@@ -5310,8 +5329,172 @@ def materialize_loaded_problem(
                 study.field_drives.add(_build_mask_antenna(m_drv, source_root=resolved_root))
 
         active_intent = dict(initial_intent)
-        raw_pipeline = builder.get("study_pipeline")
-        has_sweep_pipeline = include_authored_stages and _scene_pipeline_contains_sweep(raw_pipeline)
+
+        def _materialize_single_stage(
+            stage: Mapping[str, object],
+            *,
+            index: int,
+            inside_sweep: bool,
+        ) -> None:
+            nonlocal active_field
+            active_intent.update(
+                validate_execution_intent_fields(stage, context="SceneDocument stage")
+            )
+            _apply_execution_intent(study, active_intent)
+            payload = dict(stage)
+            kind = payload.get("kind")
+            if "external_field" in payload and kind not in {"relax", "run"}:
+                raise ValueError("stage external_field requires Run or Relax")
+            cur_state = world._state.current()
+            restore_sweep_b_ext: tuple[bool, Any] = (False, None)
+            if inside_sweep:
+                if "external_field" in payload:
+                    desired_sweep_field = _parse_stage_external_field(payload.pop("external_field"))
+                    if desired_sweep_field is not None:
+                        restore_sweep_b_ext = (True, cur_state._b_ext)
+                        cur_state._b_ext = (
+                            desired_sweep_field[0],
+                            desired_sweep_field[1],
+                            desired_sweep_field[2],
+                        )
+            elif kind in {
+                "relax", "run", "minimize", "eigenmodes", "frequency_response",
+                "hysteresis", "iv_sweep", "bias_current_sweep", "rf_frequency_sweep",
+            }:
+                desired_field = _parse_stage_external_field(
+                    payload.pop("external_field", base_field)
+                )
+                if desired_field != active_field:
+                    if desired_field is None:
+                        raise ValueError(
+                            "canonical Python DSL cannot clear the external field after it has been set"
+                        )
+                    study.b_ext(desired_field[0], desired_field[1], desired_field[2])
+                    active_field = desired_field
+            batch = payload.pop("magnetization_assignments", None)
+            payload.pop("stage_magnetization_assignments", None)
+            if isinstance(batch, Mapping) and isinstance(batch.get("assignments"), list):
+                for assignment in batch["assignments"]:
+                    if not isinstance(assignment, Mapping):
+                        continue
+                    oid = str(assignment["object_id"])
+                    rid = assignment.get("region_id")
+                    init_val = assignment.get("initializer")
+                    mag_obj = (
+                        _build_magnetization(
+                            init_val, source_root=resolved_root, as_texture=False
+                        )
+                        if isinstance(init_val, Mapping)
+                        else None
+                    )
+                    if rid is not None:
+                        reg_h = region_handles.get((oid, str(rid)))
+                        if reg_h is None:
+                            raise ValueError(
+                                f"unknown magnetization assignment object {oid!r} region {rid!r}"
+                            )
+                        reg_h.texture = mag_obj
+                    else:
+                        mag_h = handles_by_id.get(oid)
+                        if mag_h is None:
+                            raise ValueError(
+                                f"unknown magnetization assignment object {oid!r}"
+                            )
+                        mag_h.m = mag_obj
+            damping = payload.pop("gilbert_damping_by_object", None) or {}
+            if damping and payload.get("kind") != "run":
+                raise ValueError("gilbert_damping_by_object requires a run stage")
+            restore_alpha: list[tuple[Any, float]] = []
+            if isinstance(damping, Mapping):
+                for oid, alpha_val in damping.items():
+                    h = handles_by_id.get(str(oid))
+                    if h is None:
+                        raise ValueError(
+                            f"gilbert_damping_by_object references unknown magnetic object {oid!r}"
+                        )
+                    if _finite_number(alpha_val) is not None:
+                        prev_alpha = base_alpha_by_id.get(str(oid), getattr(h, "_alpha_value", None))
+                        h.alpha = float(alpha_val)  # type: ignore[arg-type]
+                        if prev_alpha is not None:
+                            restore_alpha.append((h, float(prev_alpha)))
+            matched_stage_constraints: list[object] = []
+            if kind in {"relax", "run", "minimize"}:
+                raw_sid = payload.get("stage_id")
+                if isinstance(raw_sid, str) and raw_sid.strip():
+                    resolved_stage_id = raw_sid.strip()
+                else:
+                    existing_sids = {
+                        st.stage_id for st in cur_state._declared_stages if st.stage_id
+                    } | set(cur_state._used_pipeline_node_ids)
+                    prefix = "run" if kind == "run" else "relax"
+                    seq_n = 1
+                    while f"{prefix}-{seq_n}" in existing_sids:
+                        seq_n += 1
+                    resolved_stage_id = f"{prefix}-{seq_n}"
+                seen_stage_cids: set[str] = set()
+                raw_local_constraints = payload.get("constraints")
+                if isinstance(raw_local_constraints, Sequence) and not isinstance(
+                    raw_local_constraints, (str, bytes)
+                ):
+                    for entry in raw_local_constraints:
+                        if isinstance(entry, Mapping):
+                            c_obj = cast(
+                                FrozenSpins,
+                                _build_stage_frozen_spins(
+                                    entry,
+                                    selections_by_id=selections_by_id,
+                                    strip_stage_ids=True,
+                                ),
+                            )
+                            matched_stage_constraints.append(c_obj)
+                            seen_stage_cids.add(c_obj.id)
+                            materialized_constraint_ids.add(c_obj.id)
+                for entry, target_sids in stage_scoped_constraints:
+                    cid = str(entry.get("id") or "")
+                    if resolved_stage_id in target_sids and cid not in seen_stage_cids:
+                        c_obj = cast(
+                            FrozenSpins,
+                            _build_stage_frozen_spins(
+                                entry,
+                                selections_by_id=selections_by_id,
+                                strip_stage_ids=True,
+                            ),
+                        )
+                        matched_stage_constraints.append(c_obj)
+                        seen_stage_cids.add(c_obj.id)
+                        materialized_constraint_ids.add(c_obj.id)
+            saved_solver_attrs = (
+                cur_state._integrator,
+                cur_state._fixed_timestep,
+                cur_state._adaptive_timestep_policy,
+                cur_state._gamma,
+                cur_state._demag_interval_s,
+            )
+            try:
+                _apply_stage(
+                    study,
+                    payload,
+                    index=index,
+                    solver=solver,
+                    handles_by_name=handles_by_name,
+                    handles_by_id=handles_by_id,
+                    source_root=resolved_root,
+                    source_preparation_assets=source_preparation_assets,
+                    stage_constraints=matched_stage_constraints,
+                )
+            finally:
+                for h, prev_a in restore_alpha:
+                    h.alpha = prev_a
+                if restore_sweep_b_ext[0]:
+                    cur_state._b_ext = restore_sweep_b_ext[1]
+                (
+                    cur_state._integrator,
+                    cur_state._fixed_timestep,
+                    cur_state._adaptive_timestep_policy,
+                    cur_state._gamma,
+                    cur_state._demag_interval_s,
+                ) = saved_solver_attrs
+
         if has_sweep_pipeline and isinstance(raw_pipeline, Mapping):
             from fullmag.model.sweep import (
                 AdaptiveBisectionPolicy,
@@ -5320,7 +5503,6 @@ def materialize_loaded_problem(
                 SweepComputeRouting,
                 SweepStatePolicy,
             )
-            from fullmag.runtime.static_field_probe import MU_0 as _SWEEP_MU_0
 
             def _resolve_sweep_expr_value(
                 val: object, scopes_by_axis: Mapping[str, Any]
@@ -5409,28 +5591,19 @@ def materialize_loaded_problem(
                                 sph = payload["h_ext_spherical_si_expr"]
                                 if not isinstance(sph, Mapping):
                                     raise ValueError("set_field.h_ext_spherical_si_expr must be an object")
-                                raw_mag = sph["magnitude_a_per_m"]
-                                raw_theta = sph["theta_rad"]
-                                raw_phi = sph["phi_rad"]
-                                mag_arg = (
-                                    _resolve_sweep_expr_value(raw_mag, scopes_by_axis)
-                                    if isinstance(raw_mag, str)
-                                    else float(raw_mag) * _SWEEP_MU_0
+                                mag_arg = _resolve_sweep_expr_value(
+                                    sph["magnitude_a_per_m"], scopes_by_axis
                                 )
-                                theta_arg = (
-                                    _resolve_sweep_expr_value(raw_theta, scopes_by_axis)
-                                    if isinstance(raw_theta, str)
-                                    else math.degrees(float(raw_theta))
+                                theta_arg = _resolve_sweep_expr_value(
+                                    sph["theta_rad"], scopes_by_axis
                                 )
-                                phi_arg = (
-                                    _resolve_sweep_expr_value(raw_phi, scopes_by_axis)
-                                    if isinstance(raw_phi, str)
-                                    else math.degrees(float(raw_phi))
+                                phi_arg = _resolve_sweep_expr_value(
+                                    sph["phi_rad"], scopes_by_axis
                                 )
-                                study.b_ext(
+                                study.h_ext(
                                     mag_arg,  # type: ignore[arg-type]
-                                    theta=theta_arg,  # type: ignore[arg-type]
-                                    phi=phi_arg,  # type: ignore[arg-type]
+                                    theta_rad=theta_arg,  # type: ignore[arg-type]
+                                    phi_rad=phi_arg,  # type: ignore[arg-type]
                                     stage_id=node_id or None,
                                 )
                             elif "h_ext_a_per_m_expr" in payload:
@@ -5453,38 +5626,15 @@ def materialize_loaded_problem(
                                 )
                             continue
                         payload["kind"] = stage_kind
-                        if node_id:
+                        if node_id and stage_kind != "change_device":
                             payload.setdefault("stage_id", node_id)
                         idx = stage_counter[0]
                         stage_counter[0] += 1
-                        cur_state = world._state.current()
-                        saved_solver_attrs = (
-                            cur_state._integrator,
-                            cur_state._fixed_timestep,
-                            cur_state._adaptive_timestep_policy,
-                            cur_state._gamma,
-                            cur_state._demag_interval_s,
+                        _materialize_single_stage(
+                            payload,
+                            index=idx,
+                            inside_sweep=inside_sweep,
                         )
-                        try:
-                            _apply_stage(
-                                study,
-                                payload,
-                                index=idx,
-                                solver=solver,
-                                handles_by_name=handles_by_name,
-                                handles_by_id=handles_by_id,
-                                source_root=resolved_root,
-                                source_preparation_assets=source_preparation_assets,
-                                stage_constraints=[],
-                            )
-                        finally:
-                            (
-                                cur_state._integrator,
-                                cur_state._fixed_timestep,
-                                cur_state._adaptive_timestep_policy,
-                                cur_state._gamma,
-                                cur_state._demag_interval_s,
-                            ) = saved_solver_attrs
                     elif node_kind == "macro":
                         if node.get("enabled", True) is not False:
                             raise ValueError(
@@ -5498,152 +5648,11 @@ def materialize_loaded_problem(
                 inside_sweep=False,
                 stage_counter=[0],
             )
+            if active_field != base_field and base_field is not None:
+                study.b_ext(base_field[0], base_field[1], base_field[2])
         elif include_authored_stages:
             for index, stage in enumerate(enabled_stages):
-                active_intent.update(
-                    validate_execution_intent_fields(stage, context="SceneDocument stage")
-                )
-                _apply_execution_intent(study, active_intent)
-                payload = dict(stage)
-                kind = payload.get("kind")
-                if "external_field" in payload and kind not in {"relax", "run"}:
-                    raise ValueError("stage external_field requires Run or Relax")
-                if kind in {
-                    "relax", "run", "minimize", "eigenmodes", "frequency_response",
-                    "hysteresis", "iv_sweep", "bias_current_sweep", "rf_frequency_sweep",
-                }:
-                    desired_field = _parse_stage_external_field(
-                        payload.pop("external_field", base_field)
-                    )
-                    if desired_field != active_field:
-                        if desired_field is None:
-                            raise ValueError(
-                                "canonical Python DSL cannot clear the external field after it has been set"
-                            )
-                        study.b_ext(desired_field[0], desired_field[1], desired_field[2])
-                        active_field = desired_field
-                batch = payload.pop("magnetization_assignments", None)
-                payload.pop("stage_magnetization_assignments", None)
-                if isinstance(batch, Mapping) and isinstance(batch.get("assignments"), list):
-                    for assignment in batch["assignments"]:
-                        if not isinstance(assignment, Mapping):
-                            continue
-                        oid = str(assignment["object_id"])
-                        rid = assignment.get("region_id")
-                        init_val = assignment.get("initializer")
-                        mag_obj = (
-                            _build_magnetization(
-                                init_val, source_root=resolved_root, as_texture=False
-                            )
-                            if isinstance(init_val, Mapping)
-                            else None
-                        )
-                        if rid is not None:
-                            reg_h = region_handles.get((oid, str(rid)))
-                            if reg_h is None:
-                                raise ValueError(
-                                    f"unknown magnetization assignment object {oid!r} region {rid!r}"
-                                )
-                            reg_h.texture = mag_obj
-                        else:
-                            mag_h = handles_by_id.get(oid)
-                            if mag_h is None:
-                                raise ValueError(
-                                    f"unknown magnetization assignment object {oid!r}"
-                                )
-                            mag_h.m = mag_obj
-                damping = payload.pop("gilbert_damping_by_object", None) or {}
-                if damping and payload.get("kind") != "run":
-                    raise ValueError("gilbert_damping_by_object requires a run stage")
-                restore_alpha: list[tuple[Any, float]] = []
-                if isinstance(damping, Mapping):
-                    for oid, alpha_val in damping.items():
-                        h = handles_by_id.get(str(oid))
-                        if h is None:
-                            raise ValueError(
-                                f"gilbert_damping_by_object references unknown magnetic object {oid!r}"
-                            )
-                        if _finite_number(alpha_val) is not None:
-                            prev_alpha = base_alpha_by_id.get(str(oid), getattr(h, "_alpha_value", None))
-                            h.alpha = float(alpha_val)  # type: ignore[arg-type]
-                            if prev_alpha is not None:
-                                restore_alpha.append((h, float(prev_alpha)))
-                cur_state = world._state.current()
-                matched_stage_constraints: list[object] = []
-                if kind in {"relax", "run", "minimize"}:
-                    raw_sid = payload.get("stage_id")
-                    if isinstance(raw_sid, str) and raw_sid.strip():
-                        resolved_stage_id = raw_sid.strip()
-                    else:
-                        existing_sids = {
-                            st.stage_id for st in cur_state._declared_stages if st.stage_id
-                        }
-                        prefix = "run" if kind == "run" else "relax"
-                        seq_n = 1
-                        while f"{prefix}-{seq_n}" in existing_sids:
-                            seq_n += 1
-                        resolved_stage_id = f"{prefix}-{seq_n}"
-                    seen_stage_cids: set[str] = set()
-                    raw_local_constraints = payload.get("constraints")
-                    if isinstance(raw_local_constraints, Sequence) and not isinstance(
-                        raw_local_constraints, (str, bytes)
-                    ):
-                        for entry in raw_local_constraints:
-                            if isinstance(entry, Mapping):
-                                c_obj = cast(
-                                    FrozenSpins,
-                                    _build_stage_frozen_spins(
-                                        entry,
-                                        selections_by_id=selections_by_id,
-                                        strip_stage_ids=True,
-                                    ),
-                                )
-                                matched_stage_constraints.append(c_obj)
-                                seen_stage_cids.add(c_obj.id)
-                                materialized_constraint_ids.add(c_obj.id)
-                    for entry, target_sids in stage_scoped_constraints:
-                        cid = str(entry.get("id") or "")
-                        if resolved_stage_id in target_sids and cid not in seen_stage_cids:
-                            c_obj = cast(
-                                FrozenSpins,
-                                _build_stage_frozen_spins(
-                                    entry,
-                                    selections_by_id=selections_by_id,
-                                    strip_stage_ids=True,
-                                ),
-                            )
-                            matched_stage_constraints.append(c_obj)
-                            seen_stage_cids.add(c_obj.id)
-                            materialized_constraint_ids.add(c_obj.id)
-                saved_solver_attrs = (
-                    cur_state._integrator,
-                    cur_state._fixed_timestep,
-                    cur_state._adaptive_timestep_policy,
-                    cur_state._gamma,
-                    cur_state._demag_interval_s,
-                )
-                try:
-                    _apply_stage(
-                        study,
-                        payload,
-                        index=index,
-                        solver=solver,
-                        handles_by_name=handles_by_name,
-                        handles_by_id=handles_by_id,
-                        source_root=resolved_root,
-                        source_preparation_assets=source_preparation_assets,
-                        stage_constraints=matched_stage_constraints,
-                    )
-                finally:
-                    for h, prev_a in restore_alpha:
-                        h.alpha = prev_a
-                    (
-                        cur_state._integrator,
-                        cur_state._fixed_timestep,
-                        cur_state._adaptive_timestep_policy,
-                        cur_state._gamma,
-                        cur_state._demag_interval_s,
-                    ) = saved_solver_attrs
+                _materialize_single_stage(stage, index=index, inside_sweep=False)
             if active_field != base_field and base_field is not None:
                 study.b_ext(base_field[0], base_field[1], base_field[2])
         elif include_legacy_relax_stages:
