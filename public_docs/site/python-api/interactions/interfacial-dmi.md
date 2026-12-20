@@ -14,14 +14,14 @@ reviewed_revision: 19446343fca8be8ed3a5144fbb5f24b2c0e4df53
 (python-api-interactions-interfacial-dmi-problem-statement)=
 ## Problem statement
 
-`fm.InterfacialDMI` authors standard interfacial Dzyaloshinskii–Moriya interaction with an optional explicit interface normal, and `fm.RotatedInterfacialDMI` authors rotated-frame interfacial DMI (attached via `study.terms.add(...)` with optional `object_ids` scoping and dedicated `E_rotated_dmi` / `H_rotated_dmi` observables).
+Interfacial Dzyaloshinskii–Moriya interaction (DMI) favors a twist relative to the interface normal. Set `film.Dind` and, when needed, `film.dmi_interface_normal` on a magnet. `fm.InterfacialDMI` also accepts a uniform or spatially varying normal. Use `fm.RotatedInterfacialDMI` for the rotated formulation and register it with `study.terms.add(...)`. Its optional `object_ids` limits the term to selected objects.
 
 In stage-first study scripts, per-magnet interfacial DMI is also authored directly via `MagnetHandle` properties `film.Dind` (alias `film.dind`) and `film.dmi_interface_normal`, or on `fm.Material`.
 
 (python-api-interactions-interfacial-dmi-governing-equations)=
 ## Governing equations
 
-Interfacial Dzyaloshinskii–Moriya interaction with symmetry-breaking unit normal $\hat{\mathbf{n}}(\mathbf{r})$ (defaulting to $\hat{\mathbf{z}}$ when `interface_normal=None`) uses canonical Lifshitz Form A $w_{\mathrm{Dind}} = \mathbf{d}(\mathbf{r})\cdot[\mathbf{m}(\nabla\cdot\mathbf{m}) - (\mathbf{m}\cdot\nabla)\mathbf{m}]$ with $\mathbf{d}(\mathbf{r}) = D(\mathbf{r})\hat{\mathbf{n}}(\mathbf{r})$, which reduces to the standard planar formula when $\nabla\hat{\mathbf{n}} = \mathbf{0}$ and avoids spurious Weingarten anisotropy on curved 3D shells. Rotated interfacial DMI applies the rotated chiral energy density (`E_rotated_dmi`, effective field `H_rotated_dmi`) over the selected `object_ids` or global magnetic domain. Full continuum equations, curvilinear derivations, and rotated-normal forms are documented in {doc}`../../physics/interactions/dmi/interfacial`, {doc}`../../physics/curvilinear-geometries`, and {doc}`../../physics/interactions/dmi/index`.
+The interfacial energy density is $w_{\mathrm{Dind}}=\mathbf{d}(\mathbf{r})\cdot[\mathbf{m}(\nabla\cdot\mathbf{m})-(\mathbf{m}\cdot\nabla)\mathbf{m}]$, with $\mathbf{d}(\mathbf{r})=D(\mathbf{r})\hat{\mathbf{n}}(\mathbf{r})$. The divergence and directional derivative describe how the magnetization varies in space. The interface normal sets the direction against which the twist is measured. For a constant normal the expression reduces to the planar form. The rotated and curved formulations are described in {doc}`../../physics/interactions/dmi/interfacial` and {doc}`../../physics/curvilinear-geometries`.
 
 (python-api-interactions-interfacial-dmi-symbols-and-si-units)=
 ## Symbols and SI units
@@ -93,7 +93,7 @@ rdmi_ir = rotated_dmi.to_ir()
 (python-api-interactions-interfacial-dmi-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves signed `D`, authored `interface_normal`, and `object_ids` independently of `resolved execution`. `Validation errors` reject non-finite `D`, non-length-3 `interface_normal` sequences, invalid/duplicate `object_ids`, or duplicate `RotatedInterfacialDMI` registrations in Python, while non-finite or zero-norm `interface_normal` vectors fail closed at planner/backend lowering. `Unsupported combinations` (such as arbitrary off-axis normals on backends lacking rotated-DMI support) fail closed at planning.
+ProblemIR records the requested intent, including signed `D`, authored `interface_normal`, and `object_ids`. The resolved execution is recorded separately. Validation errors identify non-finite `D`, non-length-3 `interface_normal` sequences, invalid/duplicate `object_ids`, or duplicate `RotatedInterfacialDMI` registrations in Python, while non-finite or zero-norm `interface_normal` vectors fail closed at planner/backend lowering. `Unsupported combinations` (such as arbitrary off-axis normals on backends lacking rotated-DMI support) fail closed at planning.
 
 (python-api-interactions-interfacial-dmi-discrete-realization)=
 ## Discrete realization

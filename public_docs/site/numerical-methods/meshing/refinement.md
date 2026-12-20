@@ -25,12 +25,12 @@ Named calibrations, presets, explicit size bounds, interface/edge/corner control
 (refinement-problem-statement)=
 ## Problem statement
 
-Refinement is not synonymous with globally decreasing `maximum_element_size`: it targets regions responsible for dominant discretization error (exchange/DMI texture cores, curved surfaces, interfaces, edges, and corners) while preserving element quality and solver conditioning. In Fullmag's FEM pipeline, `_build_field_stack` composes object bulk, interface, transition, perimeter, manual-hotspot, and region-owned fields into one realized Gmsh field stack.
+Local refinement places smaller elements where discretization error is likely to be largest, such as a domain-wall core, curved surface or material interface. Keep transitions gradual enough to maintain element quality and solver conditioning. In Fullmag's FEM pipeline, `_build_field_stack` composes object bulk, interface, transition, perimeter, manual-hotspot, and region-owned fields into one realized Gmsh field stack.
 
 (refinement-governing-equations)=
 ## Governing equations
 
-The realized Gmsh size-field stack is the ordered composition of active field families:
+The mesher combines active size fields for the bulk, interfaces, transitions, perimeter, manual hotspots and regions. The notation below lists those field families:
 
 ```{math}
 :label: eq-refinement-stack-contract
@@ -38,7 +38,7 @@ The realized Gmsh size-field stack is the ordered composition of active field fa
 \mathcal F=\mathcal F_{\mathrm{bulk}}\cup\mathcal F_{\mathrm{interface}}\cup\mathcal F_{\mathrm{transition}}\cup\mathcal F_{\mathrm{perimeter}}\cup\mathcal F_{\mathrm{hotspot}}\cup\mathcal F_{\mathrm{region}}.
 ```
 
-When multiple upper-bound fields $h_j(\mathbf{r})$ are active, the mesher receives their pointwise minimum before global lower/upper clamps and growth controls:
+When several fields request sizes at the same position, the smallest request wins. The mesher then applies the global size limits and growth controls:
 
 ```{math}
 :label: eq-refinement-size-field-min-refinement
@@ -46,7 +46,7 @@ When multiple upper-bound fields $h_j(\mathbf{r})$ are active, the mesher receiv
 h_{\mathrm{target}}(\mathbf{r})=\min_j h_j(\mathbf{r}).
 ```
 
-A useful starting scale for exchange-dominated micromagnetic textures is the magnetostatic exchange length
+The magnetostatic exchange length compares exchange stiffness $A$ with the magnetostatic energy scale set by $M_s$ and $\mu_0$:
 
 ```{math}
 :label: eq-meshing-exchange-length-refinement
@@ -54,7 +54,7 @@ A useful starting scale for exchange-dominated micromagnetic textures is the mag
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0 M_s^2}}.
 ```
 
-Mesh convergence is assessed across a controlled refinement sequence of characteristic sizes $h$ and $h/\rho$ on a physical observable $Q$:
+To compare an observable $Q$ on meshes of characteristic sizes $h$ and $h/\rho$, divide their absolute difference by the larger of the fine-mesh value and a positive scale $Q_{\mathrm{scale}}$:
 
 ```{math}
 :label: eq-meshing-relative-change-refinement
@@ -89,7 +89,7 @@ Mesh convergence is assessed across a controlled refinement sequence of characte
 (refinement-assumptions-and-validity)=
 ## Assumptions and validity
 
-- The set union in {eq}`eq-refinement-stack-contract` denotes ordered composition in `_build_field_stack`, not linear superposition; overlapping fields take the pointwise minimum {eq}`eq-refinement-size-field-min-refinement` so the finest request dominates.
+- The union in {eq}`eq-refinement-stack-contract` lists the field families composed by `_build_field_stack`. Where fields overlap, {eq}`eq-refinement-size-field-min-refinement` selects the smallest target size.
 - `ObjectCoreRelaxation` keeps a fine surface/edge shell while permitting a coarser interior; distance-threshold fields interpolate from `SizeMin` to `SizeMax` over a specified transition distance.
 - Presets (`calibrate_for`, `size_preset`) populate baseline defaults before explicit overrides are applied. The backend-returned effective configuration resource—not the form or preset name alone—is the authoritative record of resolved values.
 - Region polynomial order other than `1` is explicitly rejected in the region-refinement path.

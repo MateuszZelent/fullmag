@@ -66,6 +66,8 @@ A_{\phi q}^{\mathrm{R}} & P_{g}^{\mathrm{R}}
 c = \sigma m_s.
 ```
 
+The upper block contains the magnetic tangent unknowns and the lower block enforces the gauge-fixed potential equation. Eliminating the potential gives the shifted magnetic Schur complement. The superscript $\mathrm R$ denotes the real-split representation.
+
 Here $K_{\sigma}$ is a mixed-unit $2\times 2$ sparse block operator whose magnetic rows are
 scaled by $s$ and whose lower rows enforce the gauge-fixed magnetostatic potential equation
 ($P_g^{\mathrm{R}}$); its $\mathbf q$-block Schur complement equals the shifted real-split
@@ -102,6 +104,8 @@ D_c
 r_q = \frac{\|\mathbf b_q - A_{qq}\mathbf q - \mathrm{i}\omega_k G(\alpha)\mathbf q - A_{q\phi}\delta\phi\|_2}{\|\mathbf b_q\|_2}.
 ```
 
+$D_r$ and $D_c$ scale rows and columns to improve numerical balance. The displayed $r_q$ uses the original magnetic equation, so its value is independent of the scaling used for the solve.
+
 In {eq}`eq-perf-fem-driven-ruiz`, $G(\alpha)$ carries the $\gamma_0^{-1}$ LLG prefactor (unit
 $\mathrm{A\,m^{-1}\,s}$ in field-normalized rows) so $\omega_k G(\alpha)$ and $A_{qq}$ share
 identical magnetic-field units ($\mathrm{A\,m^{-1}}$). Unscaled residuals $(r_q, r_\phi)$ are
@@ -132,6 +136,8 @@ A & \beta_{\mathrm{eq}} B^{\mathsf T} \\
 \qquad
 \beta_{\mathrm{eq}} = \operatorname{clamp}\!\left(\frac{a_{\mathrm{scale}}}{b_{\mathrm{rms}}},\; 10^{-100},\; 10^{100}\right),
 ```
+
+The scaling multiplies the constraint rows and columns by $\beta_{\mathrm{eq}}$ and rescales the multiplier by its inverse. This preserves the original solution after undoing the scaling.
 
 enabling $h$-independent `HYPRE` AMS+BoomerAMG, `MUMPS`/METIS, and opt-in `cuDSS` LU solves across
 tens of thousands of Nedelec/H1 DOFs. For direct Biot--Savart tetrahedral quadrature (`OE-F1`),

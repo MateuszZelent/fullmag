@@ -16,14 +16,11 @@ stray field in the exterior domain. Use `study.universe(...)` to set
 its extent and `study.universe.mesh(...)` to size the elements in air.
 Choose the boundary condition separately with `study.demag(...)`.
 
-Start with small elements near the magnets and let them grow with
-distance. Enlarge the airbox and compare the field or energy to check
-how much the outer boundary affects the result.
+Use small elements near the magnets and allow them to grow with distance. To measure the effect of the outer boundary, enlarge the airbox while keeping the near-field mesh fixed, then compare the field or energy.
 
 ## 2. Physical and mathematical explanation
 
-The airbox is the solution domain of the magnetostatic equation for the scalar
-potential outside magnetic bodies:
+Outside magnetic bodies, the scalar potential satisfies the source-free magnetostatic equation in the airbox:
 
 $$
 \nabla \cdot \left( \mu \nabla \phi \right) = 0

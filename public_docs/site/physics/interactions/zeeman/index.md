@@ -16,10 +16,7 @@ converts it once to $\mathbf H_{\mathrm{ext}}$ in amperes per metre.
 (physics-zeeman-problem-statement)=
 ## Physical problem
 
-The prescribed field is external input and is not solved self-consistently. This page separates
-authored semantics, planner resolution, executable backend lanes, and canonical observable
-boundaries across uniform `Zeeman`, spatially varying `StaticFieldMap`, and localized time-varying
-`RegionalFieldDrive` / `MaskAntenna` excitations.
+The user prescribes the field. A uniform `Zeeman` field, a spatial `StaticFieldMap` and a localized time-varying drive have separate input and output contracts. Localized drives use `RegionalFieldDrive` or `MaskAntenna`.
 
 ```{figure} /_static/diagrams/zeeman-energy-and-precession.svg
 :alt: Two-panel diagram showing Zeeman field conversion B_ext / mu_0, Larmor precession and Gilbert relaxation on the unit sphere, the Zeeman energy density -M_s B_ext cos(theta), and the Fullmag separation between uniform Zeeman, StaticFieldMap, and RF antenna drives.
@@ -45,6 +42,8 @@ FDM/FEM CPU/GPU lanes from `StaticFieldMap` (FDM-only) and dynamic `RegionalFiel
 \mathbf H_{\mathrm{ext}}=\frac{\mathbf B_{\mathrm{ext}}}{\mu_0}.
 ```
 
+Fullmag accepts flux density in tesla and converts it to the field strength used in the LLG equation. The conversion uses the vacuum permeability $\mu_0$.
+
 ```{math}
 :label: eq-public-zeeman-zeeman-energy
 E_{\mathrm Z}
@@ -54,12 +53,16 @@ E_{\mathrm Z}
 -\int_{\Omega_m}\mathbf M\cdot\mathbf B_{\mathrm{ext}}\,\mathrm dV .
 ```
 
+The dot product makes the energy lowest when magnetization aligns with the applied field. The integral sums this contribution over the magnetic material.
+
 The corresponding effective field is exactly the prescribed field:
 
 ```{math}
 :label: eq-public-zeeman-zeeman-field
 \mathbf H_{\mathrm Z}=\mathbf H_{\mathrm{ext}}.
 ```
+
+The effective field contribution equals the prescribed field strength. No self-consistent field solve is needed for this term.
 
 A positive field lowers the energy of magnetization aligned with it. Reversing
 $\mathbf B_{\mathrm{ext}}$ reverses the field and the signed energy. For localized time-varying

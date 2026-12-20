@@ -9,7 +9,7 @@ owner: fullmag-public-docs
 (public-docs-physics-interactions-root)=
 # Physical Interactions
 
-FullMag documents each interaction once as a canonical physical contract, with solver/device realization and qualification boundaries stated on the interaction page.
+Each interaction has one page for its physical model. The same page explains how each solver and device represents it and what has been verified.
 
 ```{figure} /_static/diagrams/interactions-taxonomy-energy-vs-torque.svg
 :alt: Taxonomy of all 12 Fullmag physical interactions grouped into local energy densities, differential operators with natural boundary conditions, nonlocal magnetostatic and Oersted operators, stochastic thermal Brown field, and direct non-conservative spin torques entering the explicit LLG right-hand side.

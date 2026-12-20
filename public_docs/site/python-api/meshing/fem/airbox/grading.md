@@ -17,7 +17,7 @@ Element sizes are in metres. The growth rate is dimensionless.
 (python-api-meshing-fem-airbox-grading-assumptions-and-validity)=
 ## Assumptions and validity
 
-Grade the air mesh when you need small elements near magnets and larger ones far away.
+Grade the air mesh to use smaller elements near the magnets and larger elements farther away.
 
 (python-api-meshing-fem-airbox-grading-problem-statement)=
 ## 1. When to use it
@@ -25,38 +25,40 @@ Grade the air mesh when you need small elements near magnets and larger ones far
 `study.universe.mesh(...)` controls air sizing: element size bounds and how the
 size grows with distance from magnetic bodies (grading).
 
-When to use it: always with a FEM airbox. Geometric grading gives fine elements
-near objects (accurate near field) and coarse ones far away (low cost).
-Impact on the simulation: an overly aggressive growth rate degrades transition
-element quality; an overly gentle one inflates the element count.
+Geometric grading concentrates resolution near the magnets. A steep change in size can produce poor transition elements. A gradual change can increase the element count.
 
 (python-api-meshing-fem-airbox-grading-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-Grading controls discretization of the stray field, whose strength decays with
-distance (dipolar $\sim r^{-3}$):
+Far from a localized magnet, the dipole contribution to the stray field decays as $r^{-3}$. Its magnitude also depends on the angle to the magnetic moment:
 
 $$
 \|\mathbf{H}\| \;\propto\; \frac{m}{4\pi}\, r^{-3},
 $$
 
-where $m$ — magnetic moment ($\mathrm{A\,m^{2}}$), $r$ — distance ($\mathrm{m}$).
-The element size should therefore grow with $r$; for geometric grading the local
-size satisfies
+Here $m$ is the magnetic dipole moment and $r$ is distance from the dipole. The proportionality omits the angular factor.
+The far-field decay motivates a coarser air mesh away from the magnet. For the geometric size profile, Fullmag first maps a normalized distance $t$ in $[0,1]$ to a target size:
 
-$$
-h(\mathbf{x}) \;\le\; h_{\min} \, g^{\,d(\mathbf{x})/h_{\min}},
-$$
+```{math}
+:label: eq-python-airbox-geometric-profile
+h(t)=h_{\min}\exp\left[
+\log\left(\frac{h_{\max}}{h_{\min}}\right)
+\frac{\log(1+(g-1)t)}{\log g}
+\right].
+```
 
-where $h_{\min}$ — minimum size ($\mathrm{m}$), $g$ — growth rate ($1$),
-$d(\mathbf{x})$ — distance to the nearest body ($\mathrm{m}$).
+Here $h_{\min}$ and $h_{\max}>h_{\min}$ are the inner and outer target sizes. The parameter $g>1$ shapes the profile. For a distance-based field, $t$ is the distance from the selected surfaces divided by the grading span, clipped to $[0,1]$. The builder can also combine this field with an airbox-envelope field. The generated element sizes depend on the other meshing constraints.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|
 | $\mathbf{H}$ | magnetic field strength | $\mathrm{A\,m^{-1}}$ |
+| $r$ | distance from the dipole | $\mathrm{m}$ |
 | $m$ | magnetic moment | $\mathrm{A\,m^{2}}$ |
-| $h(\mathbf{x})$ | local element size | $\mathrm{m}$ |
-| $g$ | maximum size growth rate | $1$ |
+| $h(t)$ | target element size at normalized coordinate $t$ | $\mathrm{m}$ |
+| $g$ | geometric profile growth parameter | $1$ |
+| $h_{\min}$ | inner target element size | $\mathrm{m}$ |
+| $h_{\max}$ | outer target element size | $\mathrm{m}$ |
+| $t$ | normalized clipped grading coordinate | $1$ |
 
 ## 3. Python example
 
@@ -183,3 +185,5 @@ Reduce the growth rate with the same airbox and magnetic mesh. Compare field acc
 | Gmsh mesh sizing and grading options | [`packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L544) | [`class MeshOptions`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L544) | meshing and API tests |
 | air sizing and grading | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5730) | `StudyUniverseHandle.mesh` | validation and `_configure_study_universe` |
 | FDM/FEM mutual exclusion | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L5751) | `StudyUniverseHandle.mesh` | `cell_size` vs FEM controls branch |
+| Geometric size profile | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/9241f9970c1d3e0cb0ab0fd76c322c714107ff09/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L20) | `_geometric_size_profile_expression` | Airbox size-field construction |
+| Airbox grading field | [`packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py`](https://github.com/MateuszZelent/fullmag/blob/9241f9970c1d3e0cb0ab0fd76c322c714107ff09/packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py#L261) | `_add_airbox_grading_field` | Airbox size-field construction |

@@ -42,6 +42,8 @@ the analytical reference $f_j^{\mathrm{ref}}$ must satisfy:
 \le \varepsilon_{\max}.
 ```
 
+The numerator is the absolute frequency difference. Division by the nonzero reference frequency makes the error dimensionless. A zero reference requires an absolute-error criterion.
+
 ### 2.2 Uniform-mode ($\mathbf k = \mathbf 0$) Kittel bias-field sweep models
 
 Across a static external field sweep $\{\mathbf H_j\}$, the signed frequency residual and maximum
@@ -53,6 +55,8 @@ relative Kittel error are:
 \qquad
 \max_j \frac{\lvert\Delta f_j\rvert}{f_{\mathrm{Kittel}}(\mathbf H_j)} \le \varepsilon_{\max}.
 ```
+
+The signed difference shows whether the numerical frequency lies above or below the reference. The maximum absolute relative error tests the entire field sweep.
 
 Depending on `K0KittelFieldSweepValidation.model` and `demag_kind`, the analytical oracle evaluates
 one of three closed-form expressions for a magnet saturated along $x$ by an internal collinear field
@@ -67,6 +71,8 @@ f_{\mathrm{film}}(H_0) = \frac{\gamma_0}{2\pi}\sqrt{H_0\bigl(H_0 + M_{\mathrm{ef
 \qquad
 f_{\mathrm{demag}}(H_0) = \frac{\gamma_0}{2\pi}\sqrt{\bigl(H_0 + (N_y - N_x)M_s\bigr)\bigl(H_0 + (N_z - N_x)M_s\bigr)}.
 ```
+
+The three expressions describe Larmor precession, a uniformly magnetized film, and a body with specified demagnetizing factors. $M_{\mathrm{eff}}$ is the effective magnetization entering the film model. The field convention must match the selected reference model.
 
 ### 2.3 Kalinikos–Slavin dipole-exchange thin-film dispersion ($n = 0$)
 
@@ -83,6 +89,8 @@ f_{\mathrm{KS}}(k, \varphi_{\mathbf k})
 \qquad
 P_{00}(kd) = 1 - \frac{1 - \mathrm e^{-kd}}{kd}.
 ```
+
+$P_{00}$ is the thickness-averaged dipolar factor for the lowest thickness mode. It tends to zero as $kd$ tends to zero. The two factors under the square root combine the field, exchange and directional dipolar contributions.
 
 ### 2.4 Coupled $(q,\phi)$ descriptor residual and mass-weighted mode overlap
 
@@ -102,6 +110,8 @@ r_{\phi,n} = \bigl\lVert A_{\phi q}\mathbf q_n + P\boldsymbol\phi_n \bigr\rVert_
 \qquad
 \mathcal O_{ab} = \frac{\bigl\lvert \mathbf q_a^H (M \otimes I_2) \mathbf q_b \bigr\rvert}{\sqrt{\mathbf q_a^H (M \otimes I_2) \mathbf q_a}\,\sqrt{\mathbf q_b^H (M \otimes I_2) \mathbf q_b}}.
 ```
+
+The coupled residual checks both magnetic and potential equations. Mode overlap is used separately to compare spatial profiles after phase alignment.
 
 (modal-validation-symbols-and-si-units)=
 ## 3. Symbols and SI units

@@ -199,7 +199,7 @@
     header.innerHTML = `
       <div class="fm-doc-fig__title-group">
         <span class="fm-doc-fig__title">${meta.title || "Cross-Solver Magnonic Crystal FMR Benchmark"}</span>
-        <span class="fm-doc-fig__badge">Live FDM vs FEM-TD vs FEM k=0 Data</span>
+        <span class="fm-doc-fig__badge">Recorded FDM and FEM results</span>
       </div>
       <div class="fm-doc-fig__tabs" role="tablist" aria-label="Benchmark comparison views">
         <button type="button" class="fm-doc-fig__btn is-active" role="tab" aria-selected="true" data-tab="spectra">FMR Spectra &amp; Eigenmodes</button>
@@ -234,7 +234,7 @@
     caption.className = "fm-doc-fig__caption";
     caption.textContent =
       meta.caption ||
-      "Interactive cross-solver comparison powered directly by the FDM Time-Domain, FEM Time-Domain, and FEM k = 0 Eigensolve runs documented in this tutorial. Hover to inspect frequencies and shifts, scroll to zoom, or switch tabs to compare spatial localization and runtime.";
+      "Compare the recorded time-domain spectra and zero-wave-vector finite-element eigenmodes. Use the tabs to inspect frequency differences, spatial mode profiles and measured runtimes.";
 
     root.appendChild(header);
     root.appendChild(controls);

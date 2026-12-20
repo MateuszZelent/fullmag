@@ -14,9 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-universe-and-domain-problem-statement)=
 ## Problem statement
 
-The universe carries domain bounds, airbox padding/grading (`StudyUniverseConfig`,
-`StudyUniverseHandle.mesh`), and periodic boundary policy (`fm.pbc`, `FdmPbc`); mesh generation and
-backend realization happen after authoring.
+The universe defines the computational bounds around the objects. Set its size, padding and exterior mesh policy through `study.universe`. Use `fm.pbc(...)` or `fm.FdmPbc` to specify periodic axes and the demagnetizing-field closure. These settings are serialized before the mesh or grid is generated.
 
 This page covers the Python authoring contract: domain periodicity, demagnetization closure modes,
 and exterior mesh policy validate in Python and lower to `ProblemIR` before shared-domain or
@@ -25,12 +23,7 @@ structured grid generation.
 (python-api-geometry-universe-and-domain-governing-equations)=
 ## Governing equations
 
-The computational domain $\Omega \subset \mathbb{R}^3$ specifies open or periodic boundary axes
-$\hat{\mathbf{e}}_i$ ($i \in \{x,y,z\}$), periodic magnetostatic kernel summation or airbox closure
-(`open`, `truncated_images` with per-axis `image_counts`, or `periodic_airbox_k0`), and exterior
-airbox / grid sizing bounds $h_{\min} \le h_{\max}$ with grading and curvature controls. Physical
-domain and exterior closure semantics are documented in {doc}`../../physics/geometry-and-materials`,
-{doc}`../meshing/fem/airbox/index`, and {doc}`../boundary-conditions/periodic-boundary-conditions`.
+The computational domain $\Omega\subset\mathbb R^3$ can be open or periodic along each axis $\hat{\mathbf e}_i$, for $i\in\{x,y,z\}$. The demagnetization policy determines how periodic images or the exterior field are treated. Exterior mesh sizes satisfy $h_{\min}\le h_{\max}$, where the two bounds are the smallest and largest requested element sizes. Grading and curvature controls guide the size between them. See {doc}`../../physics/geometry-and-materials`, {doc}`../meshing/fem/airbox/index` and {doc}`../boundary-conditions/periodic-boundary-conditions`.
 
 (python-api-geometry-universe-and-domain-symbols-and-si-units)=
 ## Symbols and SI units
@@ -135,11 +128,11 @@ and FEM airbox mesh workflow fields in `ProblemIR`.
 (python-api-geometry-universe-and-domain-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves periodic axes, demag mode, image counts, universe bounds, and exterior
-mesh sizing/grading in `ProblemIR` independently of `resolved execution`. `Validation errors` reject
+ProblemIR records the requested intent, including periodic axes, demag mode, image counts, universe bounds, and exterior
+mesh sizing/grading in `ProblemIR`. The resolved execution is recorded separately. `Validation errors` reject
 non-positive mesh bounds (`hmin > hmax`), invalid `FdmPbc.demag` values, `image_counts` without
 `truncated_images`, or `periodic_airbox_k0` without `(True, True, False)` axes, while
-`unsupported combinations` fail closed at backend resolution.
+unsupported combinations are rejected at backend resolution.
 
 (python-api-geometry-universe-and-domain-discrete-realization)=
 ## Discrete realization

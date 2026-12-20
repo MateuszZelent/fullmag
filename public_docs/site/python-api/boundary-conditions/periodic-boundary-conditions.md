@@ -21,7 +21,7 @@ Unlike `fm.FloquetBC`, `fm.PeriodicBC` enforces direct equality of boundary degr
 (python-api-boundary-conditions-periodic-boundary-conditions-governing-equations)=
 ## 2. Governing equations
 
-Across each paired master/slave boundary $(\partial\Omega_-, \partial\Omega_+)$ separated by lattice translation vector $\Delta\mathbf{r} = \mathbf{r}_+ - \mathbf{r}_-$, zero-phase translational periodicity enforces:
+For paired faces $(\partial\Omega_-,\partial\Omega_+)$, the translation is $\Delta\mathbf r=\mathbf r_+-\mathbf r_-$. Zero-phase periodicity equates the magnetization and scalar potential at corresponding points:
 
 ```{math}
 :label: eq-periodic-continuity
@@ -29,7 +29,7 @@ Across each paired master/slave boundary $(\partial\Omega_-, \partial\Omega_+)$ 
 \mathbf{m}(\mathbf{r}_- + \Delta\mathbf{r}, t) = \mathbf{m}(\mathbf{r}_-, t), \qquad \phi(\mathbf{r}_- + \Delta\mathbf{r}, t) = \phi(\mathbf{r}_-, t)
 ```
 
-For linearized tangent-plane perturbations $\delta\mathbf{m}(\mathbf{r})$ and dynamic magnetostatic scalar potential $\delta\phi(\mathbf{r})$, the real and imaginary parts remain uncoupled across the periodic seam:
+The same equality applies to the linearized magnetic perturbation $\delta\mathbf m$ and dynamic potential $\delta\phi$. The real and imaginary parts can be constrained separately:
 
 ```{math}
 :label: eq-periodic-linearized

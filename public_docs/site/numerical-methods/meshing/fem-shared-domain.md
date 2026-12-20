@@ -25,7 +25,7 @@ Conforming tetrahedral OCC shared-domain builds (`conformal_occ`), strict mixed 
 (shared-domain-problem-statement)=
 ## Problem statement
 
-Use a shared-domain build whenever an operator spans more than one geometry or requires an exterior nonmagnetic air domain. Fullmag assembles continuous geometry, per-object mesh policies, universe airbox policy, and semantic selections before generating one unified topology. Per-object preview meshes are not substitutes for the final shared domain because boolean fragmentation changes nodes, facets, and entity tags.
+Use a shared-domain build whenever an operator spans more than one geometry or requires an exterior nonmagnetic air domain. Fullmag combines the geometry, object mesh policies, airbox policy and semantic selections before generating a unified topology. Per-object preview meshes are not substitutes for the final shared domain because boolean fragmentation changes nodes, facets, and entity tags.
 
 `SharedMeshAssemblyPolicy` is accepted by the public API as a compatibility record (`interface_hmax_factor=0.5`, `enforce_conforming=True`, `airbox_hmax_factor=3.0`). At realization time, `_validate_shared_mesh_assembly_policy` enforces fail-closed semantics: the generator currently has only one canonical realization—the default conforming policy—and rejects any non-default `SharedMeshAssemblyPolicy` with `ValueError("shared_mesh_assembly_policy_unsupported: ...")` before invoking Gmsh. Effective interface, body, and exterior sizing must be authored through explicit object (`body.mesh(...)` / `body.mesh.thin_film(...)`) and universe (`study.universe.mesh(...)`) mesh controls.
 
@@ -41,6 +41,8 @@ Let the shared computational domain be partitioned into disjoint material region
 \qquad \Omega_r\cap\Omega_s=\varnothing\;(r\ne s),
 ```
 
+The regions cover the computational domain and have disjoint interiors. Their closures can meet along interfaces. A conforming mesh uses the same nodes on both sides of each shared facet.
+
 where region $r=0$ is the canonical air role and $r\in\{1,\ldots,R\}$ labels magnetic or material regions. On every conforming internal interface $\Gamma_{rs}=\partial\Omega_r\cap\partial\Omega_s$, adjacent cells share the exact same facet node set, permitting continuous $H^1$ finite-element assembly across material jumps.
 
 The compatibility policy record carries three scalar metadata fields:
@@ -51,6 +53,8 @@ The compatibility policy record carries three scalar metadata fields:
 P=(f_{\Gamma},c,f_a).
 ```
 
+The entries denote the interface size factor, conformity request and airbox size factor. The record preserves these requested values for validation.
+
 For exchange-dominated textures, the starting mesh scale is the magnetostatic exchange length
 
 ```{math}
@@ -58,6 +62,8 @@ For exchange-dominated textures, the starting mesh scale is the magnetostatic ex
 
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0 M_s^2}}.
 ```
+
+The exchange length gives a characteristic scale for magnetization variation. It can guide the initial mesh size. Observable convergence determines whether the mesh is sufficiently fine.
 
 Across a controlled refinement sequence of characteristic sizes $h$ and $h/\rho$, observable convergence is reported via
 
@@ -67,6 +73,8 @@ Across a controlled refinement sequence of characteristic sizes $h$ and $h/\rho$
 \varepsilon_h=\frac{|Q_h-Q_{h/\rho}|}{\max(|Q_{h/\rho}|,Q_{\mathrm{scale}})},
 \qquad \rho>1.
 ```
+
+The numerator compares the same observable on two successive meshes. The denominator uses a scale floor $Q_{\mathrm{scale}}$ to keep the measure meaningful near a zero crossing.
 
 (shared-domain-symbols-and-si-units)=
 ## Symbols and SI units

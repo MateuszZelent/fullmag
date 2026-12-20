@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-prescribed-current-problem-statement)=
 ## Problem statement
 
-A prescribed-density `fm.CurrentTransport` module records a spatially uniform current density directly via `model="prescribed_density"`; it is not a silent replacement for a solved Ohmic Poisson problem (see {doc}`current-transport` for full Poisson, structured closure, and external-lead contracts).
+Use `fm.CurrentTransport(model="prescribed_density", ...)` when the current density is known. The module records a spatially uniform vector and an optional time envelope. To calculate current from electrode potentials or transport boundaries, use {doc}`current-transport`.
 
 Construction validates typed current parameters and optional temporal modulation (`time_envelope`) in Python; calling `to_ir()` lowers the object into its canonical `ProblemIR` record for study capture and planner validation.
 
 (python-api-current-and-excitations-prescribed-current-governing-equations)=
 ## Governing equations
 
-With `model="prescribed_density"`, `fm.CurrentTransport` defines a spatially uniform charge current density $\mathbf{J}_c(t) = w(t)\,(J_x, J_y, J_z)$ directly without solving the charge conservation PDE $\nabla\cdot(\sigma\nabla V)=0$, where $w(t) = 1$ unless an explicit `time_envelope` is supplied. Downstream modules consume $\mathbf{J}_c(t)$ for spin-transfer torque, spin-orbit torque, spin drift-diffusion, or Oersted field evaluation as documented in {doc}`../../physics/interactions/spin-transfer-torque/index`, {doc}`../../physics/interactions/spin-orbit-torque/index`, and {doc}`../../physics/interactions/oersted-field/index`.
+The prescribed current density is $\mathbf J_c(t)=w(t)(J_x,J_y,J_z)$. The three components set the direction and magnitude, and the dimensionless envelope $w(t)$ modulates them. Without a time envelope, $w(t)=1$. No charge-potential equation is solved for this model. The resulting current can drive spin-transfer torque, spin–orbit torque, spin drift-diffusion or an Oersted field. See {doc}`../../physics/interactions/spin-transfer-torque/index`, {doc}`../../physics/interactions/spin-orbit-torque/index` and {doc}`../../physics/interactions/oersted-field/index`.
 
 (python-api-current-and-excitations-prescribed-current-symbols-and-si-units)=
 ## Symbols and SI units
@@ -95,7 +95,7 @@ canonical_ir = drive_current.to_ir()
 (python-api-current-and-excitations-prescribed-current-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` is preserved in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid types, missing current-density vectors, malformed envelope types, and incompatible `coupling="bidirectional"` settings, while `unsupported combinations` fail closed at the planner or backend boundary.
+ProblemIR records the requested intent. The resolved execution is recorded separately. Validation errors identify invalid types, missing current-density vectors, malformed envelope types, and incompatible `coupling="bidirectional"` settings, while unsupported combinations are rejected at the planner or backend boundary.
 
 (python-api-current-and-excitations-prescribed-current-discrete-realization)=
 ## Discrete realization

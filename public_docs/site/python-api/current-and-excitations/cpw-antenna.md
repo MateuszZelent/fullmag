@@ -14,7 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-current-and-excitations-cpw-antenna-problem-statement)=
 ## Problem statement
 
-Fullmag supports two complementary coplanar-waveguide (CPW) authoring paths:
+Fullmag supports two ways to describe a coplanar waveguide (CPW). Choose the analytical cross-section for a simple source or the 3D layout when the conductor shape and current paths matter:
 
 1. **2.5D analytical/quasi-static CPW source (`fm.CPWAntenna`)**: validates ground–gap–signal–gap–ground cross-section dimensions and pairs with `fm.RfDrive` inside `fm.AntennaFieldSource` / `study.antenna_field_source(...)`.
 2. **3D conductor-backed CPW layout and solve pipeline (`fm.CPWAntennaLayout`, `fm.CPWWidthStation`)**: authors tapered or uniform 3D ground–signal–ground conductors via `study.antenna_object(...)`, composes balanced port modes (`fm.AntennaPortMode`, `fm.AntennaPortBranch`, `fm.AntennaSourceCutRt0`), solves 3D quasi-static conduction + Biot–Savart field bases (`fm.AntennaFieldSolveStage`, `study.stages.add_antenna_field_solve(...)`), projects fields onto magnetic targets (`fm.AntennaTargetProjection`, `fm.SolvedAntennaDrive`), and requests $k$-space excitation spectra (`fm.AntennaSpectrumRequest`).
@@ -24,7 +24,7 @@ Construction validates typed geometry, port conservation, and stage contracts in
 (python-api-current-and-excitations-cpw-antenna-governing-equations)=
 ## Governing equations
 
-A CPW antenna defines a three-conductor coplanar waveguide (ground–gap–signal–gap–ground) placed above the magnetic film at elevation $h$ (`height_above_magnet` in 2.5D, or positioned via `RigidTransform` in 3D). Driven by an RF current $I(t)$ with opposing return currents on the ground planes, the conductor current density $\mathbf{J}(\mathbf{x})$ generates a spatially inhomogeneous Oersted/Zeeman induction field $\mathbf{B}(\mathbf{x}, t) = I(t)\,\mu_0\,\mathbf{h}_{\mathrm{basis}}(\mathbf{x})$ governed by steady charge conservation $\nabla\cdot(\sigma\nabla V) = 0$ and 2.5D $A_z$ or 3D Biot–Savart / vector-potential magnetostatics as documented in {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
+A coplanar waveguide (CPW) has a signal conductor between two ground conductors. The signal current returns through the grounds. In the quasistatic model, $\nabla\cdot(\sigma\nabla V)=0$ expresses steady charge conservation, with conductivity $\sigma$ and electric potential $V$. The resulting current produces a field that varies over the film. For a fixed unit-current basis $\mathbf h_{\mathrm{basis}}$, the induction is $\mathbf B(\mathbf x,t)=I(t)\mu_0\mathbf h_{\mathrm{basis}}(\mathbf x)$. The current waveform $I(t)$ scales the spatial field pattern. The 2.5D model uses $A_z$; the 3D model uses Biot–Savart or a vector-potential solve. See {doc}`../../physics/interactions/oersted-field/index` and {doc}`../../physics/interactions/zeeman/index`.
 
 > [!NOTE]
 > Full-wave finite-integration-technique (FIT) gap-port excitation is currently a Rust CPU research reference implementation with no public Python authoring API yet. Public Python antenna excitation uses the 2.5D `mqs_2p5d_az` and 3D `quasistatic_conduction_biot_savart3d` contracts documented below.
@@ -161,7 +161,7 @@ canonical_ir = cpw_2p5d.to_ir()
 (python-api-current-and-excitations-cpw-antenna-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` is preserved in `ProblemIR` independently of `resolved execution`. `Validation errors` reject invalid types, missing required fields, non-finite values, non-positive geometric dimensions, unsupported `current_distribution` values, unbalanced `fm.AntennaPortMode` branch weights, or malformed `fm.AntennaFieldSolveStage` outputs. `Unsupported combinations` (such as requesting full-wave FIT gap ports or unimplemented GPU Biot–Savart realizations) fail closed at the planner or backend boundary.
+ProblemIR records the requested intent. The resolved execution is recorded separately. Validation errors identify invalid types, missing required fields, non-finite values, non-positive geometric dimensions, unsupported `current_distribution` values, unbalanced `fm.AntennaPortMode` branch weights, or malformed `fm.AntennaFieldSolveStage` outputs. `Unsupported combinations` (such as requesting full-wave FIT gap ports or unimplemented GPU Biot–Savart realizations) fail closed at the planner or backend boundary.
 
 (python-api-current-and-excitations-cpw-antenna-discrete-realization)=
 ## Discrete realization

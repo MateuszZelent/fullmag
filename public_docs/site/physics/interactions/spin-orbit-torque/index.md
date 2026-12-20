@@ -64,9 +64,7 @@ unless the two sources intentionally represent different physics.
 (physics-spin-orbit-torque-prescribed-comparison)=
 ## Prescribed SOT comparison: local SOT, M1, and M2
 
-`PrescribedSpinOrbitTorque`, M1, and M2 can all add a spin torque to the same
-magnetization equation, but they do **not** represent the same physical problem.
-The distinction is the location at which the model starts:
+`Prescribed SOT, M1 and M2 can each supply a torque to the magnetization equation. They differ in which parts of charge and spin transport are calculated:
 
 ```text
 Prescribed SOT: authored J, sigma, xi_DL, xi_FL, t_F -> local LLG source
@@ -315,10 +313,7 @@ density. A thin-film reduction converts an effective spin angular-momentum flux
 $(\hbar/2e)\,\xi J_{\mathrm{signed}}$ into a volume source by dividing by the
 free-layer thickness $t_F$.
 
-The reduction is written below as separate equations. This is intentional: the
-base current-to-frequency conversion, the two efficiencies, and the two torque
-directions are different modelling choices and should not be read as one fitted
-constant.
+The equations separate the current-to-rate conversion, the two efficiencies and the torque directions. Each has a different physical meaning.
 
 ### Base current-to-frequency conversion
 
@@ -328,6 +323,8 @@ constant.
 \frac{\gamma_e\hbar J_{\mathrm{signed}}}
      {2eM_s t_F}.
 ```
+
+The signed current density sets the sign of the base rate. Dividing by $M_s t_F$ distributes the injected angular momentum over the magnetic layer.
 
 This equation answers only: "how large is the torque frequency before DL/FL
 efficiencies are applied?" Its sign comes from $J_{\mathrm{signed}}$. Increasing
@@ -344,6 +341,8 @@ not Python inputs.
 \xi_{\mathrm{DL}}\Omega_0.
 ```
 
+The dimensionless coefficient $\xi_{\mathrm{DL}}$ scales the base rate for the damping-like contribution.
+
 `xi_dl` is an effective dimensionless damping-like efficiency. In a reduced
 model it absorbs bulk conversion, interface transmission, spin backflow, and
 other stack-specific losses. It is usually inferred from harmonic Hall,
@@ -358,6 +357,8 @@ measurement. It is not automatically equal to the bulk spin Hall angle.
 =
 \xi_{\mathrm{FL}}\Omega_0.
 ```
+
+The independent coefficient $\xi_{\mathrm{FL}}$ sets the field-like rate, including its sign.
 
 `xi_fl` is the signed effective field-like efficiency. Its sign and magnitude
 can depend strongly on interfaces, stack order, annealing, and the convention
@@ -375,6 +376,8 @@ chosen physical model or measurement explicitly supplies that relation.
 (\hat{\boldsymbol\sigma}\times\mathbf m).
 ```
 
+The double cross product is the component of the polarization perpendicular to the magnetization. The sign of $\Omega_{\mathrm{DL}}$ determines the direction of this rate.
+
 The vector $\mathbf m\times(\hat{\boldsymbol\sigma}\times\mathbf m)$ is the
 component of $\hat{\boldsymbol\sigma}$ transverse to $\mathbf m$. The DL term
 therefore pushes $\mathbf m$ toward or away from that transverse polarization,
@@ -389,6 +392,8 @@ depending on the total sign of $J_{\mathrm{signed}}\xi_{\mathrm{DL}}$.
 \Omega_{\mathrm{FL}}
 \mathbf m\times\hat{\boldsymbol\sigma}.
 ```
+
+The cross product gives a rate of precession about the polarization axis.
 
 The vector $\mathbf m\times\hat{\boldsymbol\sigma}$ has the same geometry as
 precession about a field parallel to $\hat{\boldsymbol\sigma}$. This explains
@@ -405,6 +410,8 @@ input in tesla.
 +
 \mathbf T_{\mathrm{FL}}^{G}.
 ```
+
+The two rates add to form the Gilbert source. Both have units of inverse time.
 
 The source has units $\mathrm{s^{-1}}$ and is added to the magnetization time
 derivative. Reversing the signed current, reversing `sigma`, or reversing one
@@ -425,6 +432,8 @@ C_{\mathrm{DL}}
      {1+\alpha^2}.
 ```
 
+Solving the Gilbert equation mixes the original rates. The explicit damping-like coefficient contains the field-like contribution multiplied by $-\alpha$.
+
 Define the explicit field-like coefficient independently:
 
 ```{math}
@@ -435,6 +444,8 @@ C_{\mathrm{FL}}
 \frac{\xi_{\mathrm{FL}}+\alpha\xi_{\mathrm{DL}}}
      {1+\alpha^2}.
 ```
+
+The explicit field-like coefficient includes the damping-like contribution multiplied by $\alpha$. The denominator comes from the same conversion.
 
 The actual explicit source is then
 
@@ -449,6 +460,8 @@ C_{\mathrm{DL}}
 C_{\mathrm{FL}}
 \mathbf m\times\hat{\boldsymbol\sigma}.
 ```
+
+These coefficients multiply the two torque directions in the explicit LLG rate.
 
 The cross-coupling by $\alpha$ is an algebraic consequence of converting the
 Gilbert equation to an explicit time derivative. It is why MuMax-style code may
@@ -469,6 +482,8 @@ J_{\mathrm{signed}}(t)
 J_0 f(t).
 ```
 
+The dimensionless envelope $f(t)$ scales the signed current-density amplitude $J_0$ at the stage time.
+
 `J_0` is the signed current-density amplitude controlled by the script or
 experiment. $f(t)$ is the dimensionless envelope evaluated at stage time.
 
@@ -477,6 +492,8 @@ experiment. $f(t)$ is the dimensionless envelope evaluated at stage time.
 \hat{\boldsymbol\sigma}=
 \frac{\boldsymbol\sigma}{\lVert\boldsymbol\sigma\rVert}.
 ```
+
+Normalization retains the direction of the authored polarization vector and removes its length.
 
 The authored vector $\boldsymbol\sigma$ states the spin-polarization direction;
 only its direction is retained. `J_0` may be positive, negative, or zero. `sigma` is normalized during
@@ -496,6 +513,8 @@ J_{\mathrm{signed}}
 \mathbf J_c\cdot\hat{\mathbf t}.
 ```
 
+The signed current is the projection of the source current density onto the authored drive direction.
+
 Only the component of the named current source along `drive_direction`
 contributes to this reduced torque.
 
@@ -505,6 +524,8 @@ contributes to this reduced torque.
 \frac{\hat{\mathbf n}_{NF}\times\hat{\mathbf t}}
      {\lVert\hat{\mathbf n}_{NF}\times\hat{\mathbf t}\rVert}.
 ```
+
+The cross product of the interface normal and drive direction sets the polarization. Normalization gives a unit vector when the axes are not parallel.
 
 `drive_direction` defines $\hat{\mathbf t}$ and `interface_normal` defines the
 oriented normal $\hat{\mathbf n}_{NF}$ from the nonmagnetic layer toward the

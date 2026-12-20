@@ -12,16 +12,12 @@ owner: fullmag-public-docs
 (python-api-meshing-fem-problem-statement)=
 ## Problem statement
 
-Use `FEM(...)` for study defaults, then adjust the mesh for individual
-magnets, regions and the surrounding air. The backend builds one
-conforming mesh from these settings.
+Use `FEM(...)` for study defaults. Refine individual magnets, regions or the surrounding air as needed. The builder combines the policies into one conforming mesh.
 
 (python-api-meshing-fem-governing-equations)=
 ## Governing equations
 
-Element shape, size and order set the finite-element space used to
-approximate magnetization and the scalar potential. Refine the mesh
-and check how much the result changes, especially near interfaces.
+Element shape, size and order define how the mesh approximates magnetization and scalar potential. Refine the mesh and compare the result, especially near interfaces.
 
 (python-api-meshing-fem-symbols-and-si-units)=
 ## Symbols and SI units

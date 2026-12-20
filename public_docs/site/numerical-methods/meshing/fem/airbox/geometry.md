@@ -22,15 +22,14 @@ The FEM airbox is the finite auxiliary domain around magnetic bodies. `study.uni
 (airbox-geometry-governing-equations)=
 ## Governing equations
 
-For manual rectangular input, the authored bounds are:
+For a rectangular box centred at $c_i$ with side length $L_i$, the authored enclosure has the following bounds along each axis $i$. The exterior air occupies the part outside the magnetic bodies.
 
 ```{math}
 :label: eq-airbox-geometry-bounds
 \Omega_a=\{\mathbf{x}:|x_i-c_i|\leq L_i/2,\ i\in\{x,y,z\}\}.
 ```
 
-For `mode="auto"` with positive per-axis padding, `asset_pipeline._study_universe_airbox_options`
-resolves the aggregate object bounds exactly as
+For `mode="auto"`, adding padding $p_i$ on both sides expands the span of the aggregate object bounds. The asset pipeline `_study_universe_airbox_options` computes the box size and centre as
 
 ```{math}
 :label: eq-airbox-auto-size

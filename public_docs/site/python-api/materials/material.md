@@ -14,8 +14,7 @@ reviewed_revision: 19446343fca8be8ed3a5144fbb5f24b2c0e4df53
 (python-api-materials-material-problem-statement)=
 ## Problem statement
 
-`Material` is the typed source of pure ferromagnetic (`material_class == "ferromagnet"`)
-constitutive coefficients.
+`fm.Material` holds the magnetic properties of a ferromagnet. Supply the saturation magnetization, exchange stiffness and Gilbert damping, then add anisotropy, DMI or other properties as needed. Assign the material to `film.material` or set the corresponding `MagnetHandle` properties directly. For coupled elasticity see {doc}`magnetostriction-laws`. The {doc}`index` lists the built-in materials.
 
 This page covers the Python authoring contract: construction validates required positive magnetic
 constants, optional uniaxial/cubic anisotropy and DMI coefficients, and mesh-aligned spatial
@@ -32,14 +31,7 @@ magnetoelastic materials see {doc}`magnetostriction-laws`; for non-magnetic elas
 (python-api-materials-material-governing-equations)=
 ## Governing equations
 
-`Material` supplies the constitutive coefficients entering the continuum micromagnetic free energy
-and Landau–Lifshitz–Gilbert equation: saturation magnetization $M_s$, isotropic or layered van der Waals exchange stiffness
-($A, A_\perp$), Gilbert damping $\alpha$, uniaxial anisotropy ($K_{u1}, K_{u2}, \mathbf{u}$), cubic anisotropy
-($K_{c1}, K_{c2}, K_{c3}, \mathbf{c}_1, \mathbf{c}_2$), interfacial/bulk Dzyaloshinskii–Moriya
-constants ($D_{\mathrm{ind}}, D_{\mathrm{bulk}}$), and optional Curie temperature $T_c$ for thermodynamic
-scaling and Landau–Lifshitz–Bloch dynamics, either as uniform scalars or spatial fields.
-Continuum conventions and unit rules are documented in {doc}`../../physics/geometry-and-materials`,
-{doc}`../../physics/foundations/conventions-and-units`, and {doc}`spatial-parameter-fields`.
+The material parameters enter the magnetic energy and the Landau–Lifshitz–Gilbert equation. Saturation magnetization $M_s$ sets the magnetization magnitude. Exchange stiffnesses $A$ and $A_`perp$ control the cost of spatial variation, including the perpendicular direction in layered models. The damping $`alpha$ controls relaxation. Anisotropy constants $K_{u1},K_{u2},K_{c1},K_{c2},K_{c3}$ and crystal axes set directional energy costs. The signed DMI constants $D_{`mathrm{ind}}$ and $D_{`mathrm{bulk}}$ set chiral contributions. An optional Curie temperature $T_c$ is used in thermodynamic scaling and Landau–Lifshitz–Bloch dynamics. Uniform values and spatial fields use the same SI conventions. See {doc}`../../physics/geometry-and-materials`, {doc}`../../physics/foundations/conventions-and-units` and {doc}`spatial-parameter-fields`.
 
 (python-api-materials-material-symbols-and-si-units)=
 ## Symbols and SI units
@@ -172,8 +164,8 @@ assert "ms_field" in canonical_ir and "dind_field" in canonical_ir
 ## Round-trip and failure semantics
 
 `requested intent` preserves scalar constants, crystal axes, and spatial field records in `ProblemIR`
-independently of `resolved execution`. `Validation errors` reject non-positive `Ms`/`A`, negative
-`alpha`, or invalid field overrides, while `unsupported combinations` fail closed when a backend
+independently of `resolved execution`. Validation errors identify non-positive `Ms`/`A`, negative
+`alpha`, or invalid field overrides, while unsupported combinations are rejected when a backend
 path lacks support for spatial fields or specific DMI/anisotropy combinations.
 
 (python-api-materials-material-discrete-realization)=

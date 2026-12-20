@@ -27,6 +27,8 @@ boundary conditions, mesh, precision and outputs to the reported test.
 An executable solver can still need a convergence study for your sample.
 A **qualified** result means the named test met its tolerances on the
 recorded configuration. A **partial** result covers only the cases listed.
+CPU/GPU agreement alone does not establish agreement with a physical
+reference.
 Use {doc}`qualification-status` to check which combinations were tested.
 See {ref}`numerical-methods-performance` for timings and memory use.
 

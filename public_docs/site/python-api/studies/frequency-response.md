@@ -32,13 +32,15 @@ for CPU and GPU solver choices.
 (python-api-studies-frequency-response-governing-equations)=
 ## 2. Governing equations
 
-For a small harmonic excitation field $\delta\mathbf{h}_{\mathrm{ext}}(\mathbf{r}, t) = \Re\{\widehat{\mathbf{h}}_{\mathrm{ext}}(\mathbf{r})\,\mathrm{e}^{\mathrm{i}\omega t}\}$ at angular frequency $\omega = 2\pi f$, the linearized tangent-plane response $\widehat{\mathbf{q}}(\omega)$ satisfies the forced linear system:
+For a small harmonic field $\delta\mathbf h_{\mathrm{ext}}(\mathbf r,t)=\Re\{\widehat{\mathbf h}_{\mathrm{ext}}(\mathbf r)\mathrm e^{\mathrm i\omega t}\}$, the tangent-plane response $\widehat{\mathbf q}$ satisfies the forced linear system at $\omega=2\pi f$
 
 ```{math}
 :label: eq-studies-frequency-response-system
 
 \mathsf{A}(\omega)\,\widehat{\mathbf{q}}(\omega) = \widehat{\mathbf{b}}(\omega), \qquad \mathsf{A}(\omega) = \mathsf{K} + \mathrm{i}\omega\mathsf{G}, \qquad \widehat{\mathbf{b}}(\omega) = \mathsf{C}\,\widehat{\mathbf{h}}_{\mathrm{ext}}\,\mathrm{e}^{\mathrm{i}\phi_{\mathrm{drive}}}
 ```
+
+The stiffness matrix $\mathsf K$ and the gyrotropic and damping matrix $\mathsf G$ describe the linearized dynamics. The projection $\mathsf C$ maps the applied field into the tangent-plane forcing. Solving the system at each frequency gives the complex response and hence its amplitude and phase.
 
 (python-api-studies-frequency-response-symbols-and-si-units)=
 ## 3. Symbols and SI units

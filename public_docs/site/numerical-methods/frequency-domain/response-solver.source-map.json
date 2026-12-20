@@ -37,7 +37,7 @@
     {
       "id": "eq-numerical-frequency-response-system",
       "symbols": ["Aomega", "K", "omega", "G", "qhat", "bhat", "C", "hext"],
-      "sources": ["native_impl", "gpu_cudss", "gpu_cudss_update", "poisson_export", "block_solve"]
+      "sources": ["canonical_pencil", "native_impl", "gpu_cudss", "gpu_cudss_update", "poisson_export", "block_solve"]
     },
     {
       "id": "eq-numerical-frequency-response-reconstruction",
@@ -47,7 +47,7 @@
     {
       "id": "eq-numerical-frequency-response-physical-susceptibility",
       "symbols": ["chiM", "Mhat", "hext", "Ms", "mhat"],
-      "sources": ["artifact_point", "artifact_units", "accepted_artifacts"]
+      "sources": ["native_observables", "artifact_point", "artifact_units", "accepted_artifacts"]
     },
     {
       "id": "eq-numerical-frequency-response-reduced-susceptibility",
@@ -83,13 +83,13 @@
     {"id": "Ms", "latex": "$M_s$", "meaning": "saturation magnetization", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
     {"id": "hext", "latex": "$\\widehat{\\mathbf h}_{\\mathrm{ext}}$", "meaning": "complex harmonic excitation-field amplitude", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
     {"id": "Aomega", "latex": "$\\mathsf A(\\omega)$", "meaning": "shifted complex tangent response operator $\\mathsf K - \\mathrm i\\omega\\mathsf G$ (rate normalization)", "si_unit": "$\\mathrm{s^{-1}}$"},
-    {"id": "K", "latex": "$\\mathsf K$", "meaning": "tangent rate-stiffness dynamic matrix (or $\\mathrm{J}$ in energy-Hessian form)", "si_unit": "$\\mathrm{s^{-1}}$"},
+    {"id": "K", "latex": "$\\mathsf K$", "meaning": "negative of the canonical rate operator $L$ for the stated time convention (or $\\mathrm{J}$ in energy-Hessian form)", "si_unit": "$\\mathrm{s^{-1}}$"},
     {"id": "G", "latex": "$\\mathsf G$", "meaning": "damping-modified tangent metric $I - \\alpha_{\\mathrm{eff}}J$ (or $\\mathrm{J\\,s}$ in energy-Hessian form)", "si_unit": "$1$"},
     {"id": "omega", "latex": "$\\omega$", "meaning": "angular drive frequency $2\\pi f$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
     {"id": "t", "latex": "$t$", "meaning": "time", "si_unit": "$\\mathrm{s}$"},
     {"id": "qhat", "latex": "$\\widehat{\\mathbf q}$", "meaning": "complex tangent-coordinate response vector", "si_unit": "$1$"},
     {"id": "bhat", "latex": "$\\widehat{\\mathbf b}$", "meaning": "assembled harmonic drive right-hand side vector (rate normalization)", "si_unit": "$\\mathrm{s^{-1}}$"},
-    {"id": "C", "latex": "$\\mathsf C$", "meaning": "gyromagnetic tangent drive-coupling operator $\\gamma_0 J T^\\top$", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "C", "latex": "$\\mathsf C$", "meaning": "assembled tangent drive-coupling operator", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
     {"id": "e1", "latex": "$\\mathbf e_1$", "meaning": "first local orthonormal tangent basis vector", "si_unit": "$1$"},
     {"id": "e2", "latex": "$\\mathbf e_2$", "meaning": "second local orthonormal tangent basis vector", "si_unit": "$1$"},
     {"id": "chiM", "latex": "$\\widehat{\\boldsymbol\\chi}_M$", "meaning": "physical Polder susceptibility tensor ($\\widehat{\\mathbf M}$ per $\\widehat{\\mathbf h}_{\\mathrm{ext}}$)", "si_unit": "$1$"},
@@ -113,6 +113,8 @@
     {"id": "k_path", "path": "packages/fullmag-py/src/fullmag/model/eigen.py", "symbol": "class KPath", "responsibility": "Exact ordered K-path points, segment counts, and closed-flag lowering."},
     {"id": "native_validate", "path": "backends/fem/src/frequency_domain/operator_contract.cpp", "symbol": "validate_driven_frequency_response_request", "responsibility": "Native operator and boundary legality checks."},
     {"id": "native_decl", "path": "backends/fem/include/frequency_domain/driven_response_solver.hpp", "symbol": "solve_driven_frequency_response", "responsibility": "Production driven-response ABI declaration."},
+    {"id": "canonical_pencil", "path": "backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp", "symbol": "LinearizedDynamicPencil::apply_Aomega", "responsibility": "Defines the phase-dependent canonical rate operator."},
+    {"id": "native_observables", "path": "crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs", "symbol": "validate_absorption_proxy_provenance", "responsibility": "Validates the native drive-projected absorption proxy and its units."},
     {"id": "native_impl", "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp", "symbol": "solve_driven_frequency_response", "responsibility": "Production validation, lane dispatch, solve, residual, and artifact entry point."},
     {"id": "gpu_cudss", "path": "backends/fem/gpu/frequency_domain/driven_response_cudss.cpp", "symbol": "solve_driven_response_gpu_cudss", "responsibility": "GPU cuDSS coupled CSR assembly, 2x2 pre-scaling + 6x Ruiz equilibration, 1x analysis, VRAM preflight, and LU sweep."},
     {"id": "gpu_cudss_update", "path": "backends/fem/gpu/frequency_domain/driven_response_cudss_kernels.cu", "symbol": "launch_driven_response_update_omega_entries", "responsibility": "In-place GPU update of 4*N_m_eff frequency-dependent diagonal entries."},

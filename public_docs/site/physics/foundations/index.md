@@ -10,9 +10,7 @@ source_of_truth: docs/physics/units.md
 (public-docs-physics-foundations-root)=
 # Physics foundations
 
-These pages define the shared physical contract that every FullMag interaction, solver
-backend, and observable must satisfy. They are not interaction-specific; instead they
-establish the conventions, equations, and quantities that the interaction pages build upon.
+These pages introduce the quantities and equations shared by the interaction pages. They also explain how magnetization evolves and how boundary conditions and outputs enter a calculation.
 
 Start with {doc}`conventions-and-units` for the SI unit table and solver-field naming, then
 read {doc}`micromagnetic-energy` for the total energy and variational principle, and
@@ -31,8 +29,8 @@ output, legality, and volume-reduction system ({numref}`fig-observables-material
 | {doc}`micromagnetic-energy` | Total energy $E[\mathbf{m}] = \sum_{k\in\mathcal{K}} E_k[\mathbf{m}]$ and variational law | {numref}`fig-effective-field-and-direct-torque-composition` — Energy-to-field variation |
 | {doc}`effective-field` | Conservative $\mathbf{H}_{\mathrm{eff}}=\sum\mathbf{H}_k$ vs. direct $\boldsymbol{\tau}_{\mathrm{direct}}$ | {numref}`fig-effective-field-and-direct-torque-composition` — Field vs. direct torque |
 | {doc}`llg-equation` | Explicit LLG dynamics, $s_{\mathrm{prec}}\in\{0,1\}$, dissipation & RK sphere projection | {numref}`fig-llg-precession-damping-sphere` — Precession & damping on $\mathbb{S}^2$ |
-| {doc}`boundary-conditions` | Free Neumann, chiral DMI, FDM/FEM periodic ($P^T A P$), Floquet, frozen spins, absorbing layers, airbox & mechanical BCs | {numref}`fig-micromagnetic-boundary-conditions-overview` — Boundary-condition regimes |
-| {doc}`observables` | Accepted-step sampling, 83-entry quantity catalog, planar monitors, legality checks, and airbox-excluding reductions | {numref}`fig-observables-materialization-pipeline` — Sampling & legality gate |
+| {doc}`boundary-conditions` | Free Neumann, chiral DMI, periodic ($P^T A P$), Floquet, frozen-spin, absorbing, airbox and mechanical conditions | {numref}`fig-micromagnetic-boundary-conditions-overview` — Boundary-condition regimes |
+| {doc}`observables` | Sampling accepted steps, quantity catalog, planar monitors, availability checks and reductions over the magnetic region | {numref}`fig-observables-materialization-pipeline` — Sampling & legality gate |
 
 For solver- and device-level acceleration architecture across CPU and CUDA lanes (including cuFFT, `cuDSS`, FSAL, preconditioning, and fused kernels), see {ref}`numerical-methods-performance`.
 

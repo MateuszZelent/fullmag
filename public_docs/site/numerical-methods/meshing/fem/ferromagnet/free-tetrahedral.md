@@ -17,10 +17,12 @@ source_of_truth: "current public authoring, ProblemIR lowering, mesh realization
 (free-tetrahedral-problem-statement)=
 ## Problem statement
 
-The public `object.mesh(...)` route for general unstructured FEM volume meshing.
+`object.mesh(...)` requests an unstructured tetrahedral volume mesh for a general magnetic body.
 
 (free-tetrahedral-governing-equations)=
 ## Governing equations
+
+For tetrahedron $K$, the determinant of three edges from vertex $0$ gives six times its signed volume. The sign records the vertex orientation.
 
 ```{math}
 :label: eq-free-tetrahedral-contract

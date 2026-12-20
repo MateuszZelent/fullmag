@@ -58,4 +58,8 @@ Reducing the maximum element size increases the element count for the unchanged 
 | Global max element size | 12 nm | 6 nm |
 | Elements in this run | 37,343 | 62,667 |
 
-The element counts include the shared domain with its airbox. Counts can vary between builds. Use the same element type and record the element count before rebuilding. This comparison measures the change in discretization. To check convergence, also compare a physical observable across the meshes, such as the relaxed exchange energy for a fixed study. See {doc}`/numerical-methods/meshing/refinement`.
+The counts include the pyramid and the surrounding airbox. They can vary
+between builds. Record the element type and count for each mesh. To check
+convergence, run the same study on both meshes and compare a physical
+quantity such as the relaxed exchange energy. See
+{doc}`/numerical-methods/meshing/refinement`.

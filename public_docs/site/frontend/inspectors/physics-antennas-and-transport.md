@@ -15,14 +15,15 @@ with an explanation.
 
 ## Magnetic interactions and constraints
 
-Object and global Physics inspectors cover exchange, anisotropy, demagnetization, Zeeman fields,
-DMI, RKKY and other supported coupling terms. For **Uniaxial Anisotropy** and **Interfacial DMI**
-modules on curved 3D shells, the Physics Inspector exposes the canonical curvilinear normal-field
-selector (**Uniform**, **Surface normal** with `polarity` and `source` tier, **Vector fn** with
-`(fx, fy, fz)` expressions and frame, and **Sampled**), displays an explicit FDM FP64 precision
-requirement when curvilinear fields are active, and exports identical canonical Python
-(`fm.fields.surface_normal(...)` / `fm.fields.vector_function(...)`); see
-{doc}`/physics/curvilinear-geometries`. Use **Field Drives** for time-dependent external fields.
+Object and global Physics inspectors cover exchange, anisotropy,
+demagnetization, Zeeman fields, the Dzyaloshinskii–Moriya interaction (DMI),
+and other coupling terms. Use **Field Drives** for time-dependent external fields.
+
+For **Uniaxial Anisotropy** and **Interfacial DMI** on a curved shell, select
+a uniform direction, a surface normal, a vector function or sampled vectors.
+The inspector shows the FDM FP64 requirement for curvilinear fields. The
+exported Python uses `fm.fields.surface_normal(...)` or
+`fm.fields.vector_function(...)`. See {doc}`/physics/curvilinear-geometries`.
 **Frozen Spins** lets you constrain selected objects, regions, or cells and inspect the selected
 area in the viewport.
 

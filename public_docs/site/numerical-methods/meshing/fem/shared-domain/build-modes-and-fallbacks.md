@@ -30,7 +30,7 @@ Fullmag separates single-object preview/asset target resolution (`realize_fem_me
 (build-modes-governing-equations)=
 ## Governing equations
 
-For single-object preview/source realization in `realize_fem_mesh_asset`, the effective target size follows the precedence relation:
+For a single-object preview, `realize_fem_mesh_asset` chooses the first available size in the following precedence order. The symbol $\succ$ means “takes precedence over”:
 
 ```{math}
 :label: eq-build-target-contract
@@ -38,7 +38,7 @@ For single-object preview/source realization in `realize_fem_mesh_asset`, the ef
 h_{\max}=h_{\mathrm{recipe}}\succ h_{\mathrm{per\text{-}geometry}}\succ h_{\mathrm{default}}\succ h_{\mathrm{FEM}}.
 ```
 
-Exchange-length scaling follows
+The magnetostatic exchange length provides an initial physical scale for choosing the size:
 
 ```{math}
 :label: eq-meshing-exchange-length-fem-shared-domain-build-modes-and-fallbacks

@@ -65,8 +65,9 @@ These previews list compatible data and link to the tools that prepare it.
 ## Read a spectrum
 
 For a time trace, check the sampling interval and duration. They set the
-Nyquist frequency and frequency spacing. Compare $S(k,f)$ with the source
-spectrum $H(k,f)$ to see which wave vectors the excitation reached.
+Nyquist frequency and frequency spacing. In $S(k,f)$, $k$ is wavevector
+and $f$ is frequency. Compare the response with the source spectrum
+$H(k,f)$ to see which wavevectors the drive reached.
 
 For a linear eigensolve, start with the frequencies and residuals. You need
 a saved mode vector to see the spatial profile. An external trajectory

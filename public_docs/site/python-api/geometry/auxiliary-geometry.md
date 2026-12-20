@@ -14,11 +14,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-auxiliary-geometry-problem-statement)=
 ## Problem statement
 
-Auxiliary and parametric specialized geometries cover both curved magnonic waveguide domains
-(`SinWaveguide`, `ArchWaveguide`) and nonmagnetic 3D conductor/antenna layouts
-(`MicrostripAntennaLayout`, `CPWAntennaLayout`, `MeanderAntennaLayout`, `InductiveLoopLayout`,
-`PiecewisePath3DLayout`) registered onto a study via `study.conductor(...)`,
-`study.antenna_object(...)`, or `study.geometry_object(...)`.
+Fullmag includes curved waveguides and three-dimensional conductor layouts. Use `fm.SinWaveguide` or `fm.ArchWaveguide` for a curved magnetic domain. The microstrip, coplanar waveguide, meander, loop and piecewise-path layouts describe nonmagnetic conductors. Register them with `study.conductor(...)`, `study.antenna_object(...)` or `study.geometry_object(...)`. Registration declares geometry and its role. A separate transport or field solve is needed to calculate the current or Oersted field.
 
 Construction validates typed geometric dimensions, width stations, waypoints, and electrical
 conductivity in Python; calling `to_ir()` lowers each geometry into its canonical `ProblemIR`
@@ -27,12 +23,9 @@ descriptor before meshing or antenna field-solve planning.
 (python-api-geometry-auxiliary-geometry-governing-equations)=
 ## Governing equations
 
-- `SinWaveguide` and `ArchWaveguide` define curved three-dimensional solid domains
-  $\Omega_m \subset \mathbb{R}^3$ (with sinusoidal modulation $z(x) = z_0 + A\sin(2\pi x/\lambda + \varphi)$
-  or smooth arch modulation).
-- The five 3D conductor layouts define multi-part metallic domains (signal, ground, return, and
-  optional closed-loop inlet/outlet connections) oriented by an optional `RigidTransform` for
-  magnetostatic/quasistatic/FIT antenna field solves.
+`SinWaveguide` and `ArchWaveguide` define curved three-dimensional domains $\Omega_m\subset\mathbb R^3$. For the sinusoidal guide, $z(x)=z_0+A\sin(2\pi x/\lambda+\varphi)$ gives the height along the guide. The offset is $z_0$, the amplitude is $A$, the period is $\lambda$, and $\varphi$ sets the phase.
+
+The conductor layouts describe metallic parts such as signal, ground and return conductors. A `RigidTransform` can orient the assembled layout for a magnetostatic, quasistatic or FIT antenna solve.
 
 Geometry lowering and 3D antenna field-solve physics are documented in
 {doc}`../../physics/geometry-and-materials`, {doc}`../../numerical-methods/meshing/index`,
@@ -156,8 +149,8 @@ assert cpw.to_ir()["kind"] == "cpw"
 
 `requested intent` preserves waveguide parameters, 3D conductor layout stations/waypoints,
 conductivities, rigid frames, and auxiliary-object roles in `ProblemIR` independently of
-`resolved execution`. `Validation errors` reject non-positive dimensions/conductivities or
-malformed station/waypoint sequences, while `unsupported combinations` fail closed at the mesher or
+`resolved execution`. Validation errors identify non-positive dimensions/conductivities or
+malformed station/waypoint sequences, while unsupported combinations are rejected at the mesher or
 antenna field-solve planner boundary.
 
 (python-api-geometry-auxiliary-geometry-discrete-realization)=

@@ -15,8 +15,8 @@ orphan: true
 
 Choose **Documentation** for the last 80 changes to the site and its checks.
 Choose **GitHub / all changes** for the last 40 repository changes. Each tab
-shows the date of its newest entry. **Last changes** at the top of this page
-refers only to the changelog file.
+shows the date of its newest entry. **Last changes** refers to the changelog
+file itself.
 
 ```{documentation-changelog-tabs}
 :documentation-limit: 80

@@ -41,9 +41,9 @@ are unavailable in the current study or solver lane.
 | **Results** | Choose displayed quantities and export fields or state. |
 | **Analysis** | Appears for selected analysis results and links plots with spatial fields. |
 
-The **Rotate** and **Scale** Geometry ribbon commands are disabled. Set rotation, pivot, and scale
-in the Geometry Inspector's **Placement** tab. The **Definitions** and **Automation** tabs are
-hidden while their commands remain in preview.
+Set rotation, pivot and scale in the Geometry Inspector's **Placement** tab.
+The **Rotate** and **Scale** ribbon commands are disabled. The **Definitions**
+and **Automation** tabs are hidden while their commands remain in preview.
 
 ```{image} /_static/images/ui/ribbon-tabs-geometry.png
 :alt: Geometry ribbon with shape creation, Boolean operations, Move, build, and focus commands

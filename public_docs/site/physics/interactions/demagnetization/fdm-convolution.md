@@ -10,11 +10,7 @@ source_of_truth: docs/physics/0420-fdm-dipolar-demag-foundations.md
 (public-docs-physics-interactions-demagnetization-fdm-convolution)=
 # FDM tensor convolution and FFT demagnetization
 
-The FDM realization represents the non-local demagnetizing operator by a cell-averaged
-demagnetization tensor and evaluates its convolution with FFTs. It does not solve a scalar
-potential on an airbox and it does not use FEM boundary matrices. Open-boundary behavior comes
-from the finite convolution embedding and the precomputed Newell tensor; periodic behavior uses a
-separate truncated-image policy documented in {doc}`periodic-demag`.
+FDM averages the demagnetization tensor over source and destination cells, then evaluates the resulting convolution with FFTs. For an open boundary, padding prevents the grid from wrapping around. Periodic calculations use the separate image policy in {doc}`periodic-demag`.
 
 For multiple separated magnetic layers with native grids, use the dedicated
 {doc}`multilayer-convolution` physics page and the complete
@@ -46,6 +42,8 @@ E_{\mathrm d}=-\frac{\mu_0}{2}\int_{\Omega_m}
 \mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
 
+The energy is obtained from the field produced by the sample itself. The factor $1/2$ accounts for the pair interaction being counted twice.
+
 The cell-averaged tensor $N^{\mathrm{cell}}_{pq,ij}$ is obtained by integrating the continuum
 demagnetization kernel over both the source and destination cells. The real-space discrete field
 is
@@ -56,6 +54,8 @@ H_{\mathrm d,p,i}
 =-\sum_q\sum_{j\in\{x,y,z\}}
 N^{\mathrm{cell}}_{pq,ij}M_{q,j}.
 ```
+
+For destination cell $p$, the sum includes the magnetization components in every source cell $q$. The tensor maps each source component to a field component, with the overall minus sign shown.
 
 The tensor is symmetric in its Cartesian cross-components and is stored as six components:
 $N_{xx}$, $N_{yy}$, $N_{zz}$, $N_{xy}$, $N_{xz}$, and $N_{yz}$. The convolution kernel computes
@@ -71,6 +71,8 @@ E_{\mathrm d}
 \sum_{i\in\{x,y,z\}}M_{p,i}H_{\mathrm d,p,i}.
 ```
 
+The cell energy weights the local product of magnetization and field by cell volume. The sum uses the same active cells as the field calculation.
+
 For a uniform grid $V_p=V$. The factor $1/2$ removes double counting of the self-interaction.
 The energy reduction must use the same field, magnetization mask, volume fraction, and precision
 policy as the field path.
@@ -83,6 +85,8 @@ representative diagonal stencil is
 N_{xx}(i,j,k)=\frac{1}{4\pi h_xh_yh_z}
 \left(8f_0-4\sum_{\mathrm{faces}}f+2\sum_{\mathrm{edges}}f-\sum_{\mathrm{corners}}f\right).
 ```
+
+The Newell stencil combines values of a primitive function at the centre, faces, edges and corners. The weighted differences produce the cell-averaged tensor component $N_{xx}$.
 
 The implementation uses compensated Kahan–Neumaier summation for the stencil cancellation and
 stable `log1p` forms in the base functions. These are numerical-stability measures of the exact
@@ -99,6 +103,8 @@ The FFT realization embeds the finite grid in a padded grid and uses the convolu
 \mathbf H_{\mathrm d}=\mathcal F^{-1}
 \left[\widehat{\mathbf H}_{\mathrm d}\right].
 ```
+
+The Fourier transform turns the convolution into a tensor-vector product at each wavevector $\mathbf k$. The inverse transform returns the field on the grid.
 
 Because $\mathbf M(\mathbf r)$ and the real-space Newell tensor are real-valued, the discrete
 Fourier transform obeys Hermitian conjugate symmetry along the leading transform axis. On single-layer
@@ -325,6 +331,8 @@ On active magnetic support, `H_eff` is the full sum of every resolved active con
 \qquad \mathbf x\in\Omega_m.
 ```
 
+Inside magnetic material, the effective field is the sum of all active field contributions at that location.
+
 The airbox is an observable domain, not magnetic solver support. When all source fields below are
 defined and materialized from the same state, it exposes only:
 
@@ -339,6 +347,8 @@ defined and materialized from the same state, it exposes only:
 + \mathbf H_{\mathrm{ant}},
 \qquad \mathbf x\in\Omega_{\mathrm{air}}.
 ```
+
+The air region can contain fields produced by magnetic charges or external sources. Terms that require magnetic material do not contribute there.
 
 Prepared pre-start field evaluation (`crates/fullmag-api/src/live_prepared_fields.rs`, `evaluate`)
 now preserves published FDM airbox geometry and evaluates prepared FDM and FEM initial fields on

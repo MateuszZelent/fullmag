@@ -35,6 +35,8 @@ Its Fourier coefficients enter the truncated Hill equation.
 \rho=\exp\!\left(\frac{2\pi\mu}{\omega_p}\right).
 ```
 
+The Fourier coefficients of the periodic tangent operator couple harmonics with index difference $h-h^\prime$. The term $-\mathrm ih\omega_p$ comes from differentiating the harmonic factor. The multiplier advances a perturbation through the period $2\pi/\omega_p$.
+
 Here $\omega_p$ is the orbit's angular frequency, $\mu$ is a Floquet exponent, and $\rho$ is its multiplier over one period. A multiplier whose magnitude exceeds one by more than the numerical uncertainty signals linear growth. Fullmag compares two successive harmonic truncations. The modulation wave vector labels the spatial sector being tested.
 
 (floquet-stability-symbols-and-si-units)=

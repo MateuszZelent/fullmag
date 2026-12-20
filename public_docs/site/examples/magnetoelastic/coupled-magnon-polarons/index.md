@@ -11,8 +11,9 @@ owner: fullmag-public-docs
 
 First compare stress-free and clamped yttrium iron garnet (YIG).
 Then look at the gap where a spin wave meets a transverse acoustic mode.
-The third example follows the acoustic wave into a GGG substrate. The
-last checks how lattice rotation changes the coupling.
+The third example follows the acoustic wave into a gadolinium gallium
+garnet (GGG) substrate. The last checks how lattice rotation changes the
+coupling.
 
 Every numerical result below was executed in double precision (`Float64`) on the compiled native
 FullMag stack (RTX 4080 SUPER `sm_89`, `libgomp.so.1`-only `oneMKL`) using
@@ -24,12 +25,21 @@ see {doc}`../../../physics/interactions/magnetoelastic/index` and
 
 ## 1. YIG Turov–Shavrov gap (`G4`: `stress_free` vs. `clamped`)
 
-When a cubic ferromagnet relaxes without external clamping, its equilibrium magnetostrictive strain
-shifts the effective cubic anisotropy by
-$\Delta K_{c1}^{\mathrm{ms}} = \frac{B_2^2}{2 C_{44}} - \frac{B_1^2}{C_{11} - C_{12}}$.
-For room-temperature YIG ($M_s = 140\,\mathrm{kA\,m^{-1}}$, $C_{11} = 269\,\mathrm{GPa}$,
-$C_{12} = 107.7\,\mathrm{GPa}$, $C_{44} = 76.4\,\mathrm{GPa}$, $B_1 = 3.48\times 10^5\,\mathrm{Pa}$,
-$B_2 = 6.96\times 10^5\,\mathrm{Pa}$), $\Delta K_{c1}^{\mathrm{ms}} = +2.419462\,\mathrm{J\,m^{-3}}$.
+When a cubic ferromagnet relaxes without external clamping, its equilibrium
+magnetostrictive strain shifts the effective cubic anisotropy by
+
+$$
+\Delta K_{c1}^{\mathrm{ms}} =
+\frac{B_2^2}{2C_{44}}-\frac{B_1^2}{C_{11}-C_{12}}.
+$$
+
+For room-temperature YIG, the parameters are
+$M_s=140\,\mathrm{kA\,m^{-1}}$, $C_{11}=269\,\mathrm{GPa}$,
+$C_{12}=107.7\,\mathrm{GPa}$, $C_{44}=76.4\,\mathrm{GPa}$,
+$B_1=3.48\times10^5\,\mathrm{Pa}$ and $B_2=6.96\times10^5\,\mathrm{Pa}$.
+The shift is $+2.419462\,\mathrm{J\,m^{-3}}$. The constants $B_1$ and $B_2$ describe cubic magnetoelastic coupling,
+while $C_{11}, C_{12}, C_{44}$ are elastic stiffnesses. The result is a change in
+anisotropy energy density when the lattice can relax.
 
 At high precession frequencies the lattice cannot follow the rapid spin motion, leaving a
 frozen-lattice magnetoelastic gap field $H_{\mathrm{me}}^{\mathrm{TS}}$:
@@ -103,7 +113,9 @@ across all five runtime paths (`fdm_cpu_reference`, `fdm_cpu_native_hpc`, `fdm_g
 
 For a bulk cubic YIG wave vector $\mathbf{k} \parallel \mathbf{m}_0 \parallel [001]$ tuned so the
 bare magnon frequency crosses the transverse acoustic branch at $f^* = 5.000\,\mathrm{GHz}$
-($c_T = \sqrt{C_{44}/\rho} = 3843.2\,\mathrm{m\,s^{-1}}$, $k^* = 2\pi f^* / c_T \approx 8.174\times 10^6\,\mathrm{rad\,m^{-1}}$):
+($c_T = \sqrt{C_{44}/\rho} = 3843.2\,\mathrm{m\,s^{-1}}$, $k^* = 2\pi f^* / c_T \approx 8.174\times 10^6\,\mathrm{rad\,m^{-1}}$): The density $\rho$ and shear stiffness $C_{44}$ set the transverse sound speed.
+The crossing wavenumber $k^*$ follows from the acoustic relation $\omega=c_T k$
+and $\omega=2\pi f$.
 
 - A single linear TA polarization splits by
   $\Delta f_{\mathrm{1-TA}} = 2g_{\mathrm{1-TA}}/(2\pi) = 79.6312\,\mathrm{MHz}$.
@@ -137,12 +149,24 @@ $|\sin(2\varphi)|$ (max error `6.93e-7`) and SH coupling follows $|\cos(2\varphi
 
 ## 3. YIG/GGG interface pumping and HBAR resonator (`G6`)
 
+An HBAR is a high-overtone bulk acoustic resonator.
+
 In an epitaxial YIG film bonded onto a non-magnetic GGG substrate ($Z_{\mathrm{YIG}} = 19.874\,\mathrm{MRayl}$,
 $Z_{\mathrm{GGG}} = 25.271\,\mathrm{MRayl}$), FMR inside YIG pumps shear waves across the bonded
-interface into GGG. Because YIG is active ($\sigma_{xz}^{\mathrm{mel}} \neq 0$), directional wave
-decomposition $u_\pm(z) = \frac{1}{2}[u_x(z) \mp (i\omega Z)^{-1}\sigma_{xz}^{\mathrm{el}}(z)]$
-must use the purely elastic stress $\sigma_{xz}^{\mathrm{el}} = C_{44}\partial_z u_x$ rather than
-the total stress $\sigma_{xz}^{\mathrm{tot}}$.
+interface into GGG. YIG also generates magnetoelastic stress, so the directional wave
+decomposition uses the elastic part of the stress:
+
+$$
+u_\pm(z)=\frac{1}{2}\left[
+u_x(z)\mp\frac{\sigma_{xz}^{\mathrm{el}}(z)}{i\omega Z}
+\right], \qquad
+\sigma_{xz}^{\mathrm{el}}=C_{44}\partial_z u_x.
+$$
+
+Here $Z$ is the shear acoustic impedance, $\omega$ is angular frequency,
+and $u_\pm$ are the displacement amplitudes travelling in opposite directions.
+The elastic stress comes from the displacement gradient and excludes the
+magnetoelastic contribution to the total stress.
 
 ### Reproducing the `G6` coupled response
 

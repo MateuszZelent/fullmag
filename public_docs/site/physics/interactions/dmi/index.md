@@ -27,7 +27,7 @@ validation
 (physics-dmi-problem-statement)=
 ## Physical problem
 
-Antisymmetric exchange (Dzyaloshinskii–Moriya interaction, DMI) favors canted or chiral spin textures according to the crystal symmetry of the bulk lattice or heavy-metal interface. This overview maps the three supported DMI symmetry variants onto Fullmag's authoring constructors, `ProblemIR` schema, planner rules, and backend lanes.
+The Dzyaloshinskii–Moriya interaction (DMI) is antisymmetric exchange. It can favour a particular sense of rotation between neighbouring magnetization directions. The allowed form depends on the symmetry of the crystal or interface. The three forms below have different fields and boundary conditions.
 
 (physics-dmi-governing-equations)=
 ## Governing equations
@@ -46,6 +46,8 @@ D_{\mathrm i}
 \right].
 ```
 
+For a fixed interface normal, the density couples the magnetization component along that normal to spatial changes in magnetization. The two derivative terms select the sense of rotation.
+
 Its bulk field is
 
 ```{math}
@@ -60,6 +62,8 @@ Its bulk field is
 \right].
 ```
 
+For constant $D_{\mathrm i}$ and fixed $\hat{\mathbf n}$, varying this density gives the volume field shown. A varying coefficient or normal requires the full weak form, including its spatial dependence.
+
 For the canonical $\hat{\mathbf n}=\hat{\mathbf z}$ thin-film case this gives
 $(2D_{\mathrm i}/\mu_0M_s)(\partial_xm_z,\partial_ym_z,-\partial_xm_x-\partial_ym_y)$.
 
@@ -70,12 +74,16 @@ Bulk DMI uses
 w_{\mathrm b}=D_{\mathrm b}\,\mathbf m\cdot(\nabla\times\mathbf m),
 ```
 
+Bulk DMI couples the magnetization to its curl. The sign of $D_{\mathrm b}$ selects the preferred handedness of a helix.
+
 ```{math}
 :label: eq-public-dmi-dmi-bulk-field
 \mathbf H_{\mathrm b}
 =
 -\frac{2D_{\mathrm b}}{\mu_0M_s}\nabla\times\mathbf m .
 ```
+
+For constant $D_{\mathrm b}$, the volume field is proportional to the curl of magnetization. The factor of two follows from varying both magnetization factors in the energy.
 
 Rotated interfacial DMI (Göbel *et al.* 2019 in-plane bimeron symmetry) uses the distinct
 Lifshitz invariant
@@ -90,7 +98,9 @@ m_z\partial_x m_x - m_x\partial_x m_z
 \right),
 ```
 
-with volume effective field
+The rotated form uses different pairs of magnetization components and derivatives along $x$ and $y$. This choice supports the in-plane symmetry used for the bimeron model.
+
+The corresponding volume effective field is
 
 ```{math}
 :label: eq-public-dmi-dmi-rotated-field
@@ -99,6 +109,8 @@ with volume effective field
 \frac{2D_{\mathrm{rot}}}{\mu_0 M_s}
 \left(\partial_x m_z - \partial_y m_y,\; \partial_y m_x,\; -\partial_x m_x\right)^{\mathsf T}.
 ```
+
+The three entries are the Cartesian components of the field obtained by varying the rotated energy. The signed coefficient determines the preferred chirality.
 
 The sign of $D$, the interface-normal orientation, and the coordinate handedness jointly
 determine chirality. None may be silently changed during normalization. For spatially varying
@@ -240,9 +252,7 @@ mesh, boundary policy, solver, device, and precision.
 (physics-dmi-limitations)=
 ## Limitations and recommended extensions
 
-FDM support for arbitrary interface normals, curved local normals, interface-local DMI, and
-heterogeneous tensor DMI requires new typed operators. Do not approximate these by rotating only
-the magnetization while leaving the grid stencil unchanged.
+The FP64 interfacial paths support tilted and spatially varying normals as described above. FP32 FDM is restricted to the canonical $+\hat{\mathbf z}$ stencil. Interface-local and general tensor DMI require separate models.
 
 (physics-dmi-scientific-bibliography)=
 ## Scientific bibliography

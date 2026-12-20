@@ -50,6 +50,17 @@ myst_enable_extensions = [
 myst_fence_as_directive = ["math"]
 myst_heading_anchors = 3
 
+# MathJax 3 does not ship the stmaryrd jump delimiters. Preserve the TeX
+# notation used in the elasticity equations and render the Unicode symbols.
+mathjax3_config = {
+    "tex": {
+        "macros": {
+            "llbracket": r"\mathopen{\unicode{x27E6}}",
+            "rrbracket": r"\mathclose{\unicode{x27E7}}",
+        },
+    },
+}
+
 numfig = True
 numfig_format = {
     "figure": "Fig. %s",

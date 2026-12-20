@@ -10,7 +10,7 @@ source_of_truth: docs/physics/0420-fdm-dipolar-demag-foundations.md
 (public-docs-physics-interactions-demagnetization-mathematical-formulation)=
 # Mathematical Formulation
 
-This page fixes the common magnetostatic equations used by every demagnetization realization.
+The equations below define the magnetostatic problem shared by the demagnetization methods. The methods differ in how they represent the exterior and discretize the field.
 
 (demag-math-problem-statement)=
 ## Physical problem
@@ -31,6 +31,8 @@ numerical method eliminates it analytically.
 \mathbf B=\mu_0(\mathbf H_{\mathrm d}+\mathbf M).
 ```
 
+The demagnetizing field has zero curl in source-free magnetostatics. The flux density $\mathbf B$ includes both the field and the magnetization.
+
 ```{math}
 :label: eq-demag-formulation-potential
 \mathbf H_{\mathrm d}=-\nabla u,
@@ -40,11 +42,15 @@ numerical method eliminates it analytically.
 u(\mathbf x)\to 0\ \text{as}\ \lvert\mathbf x\rvert\to\infty.
 ```
 
+The potential $u$ gives the field through its negative gradient. For an isolated sample, the potential tends to zero far away. The divergence of $\mathbf M$ includes the contribution from its jump at the sample surface.
+
 ```{math}
 :label: eq-demag-formulation-energy
 E_{\mathrm d}=\frac{\mu_0}{2}\int_{\mathbb R^3}\lvert\mathbf H_{\mathrm d}\rvert^2\,\mathrm dV
 =-\frac{\mu_0}{2}\int_{\Omega_m}\mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
+
+The energy can be computed from the field over all space or from the magnetization in the sample. The factor $1/2$ accounts for the self-interaction.
 
 (demag-math-symbols-and-si-units)=
 ## Symbols and SI units
@@ -149,6 +155,8 @@ convolution with a translation-invariant tensor on a common grid:
 H_{\mathrm d,p}^{i}=-\sum_{q}\sum_{j=1}^{3}N_{pq}^{ij}M_q^{j}.
 ```
 
+Here $q$ indexes source cells, $i$ and $j$ select Cartesian components, and $N_{pq}^{ij}$ gives the contribution from source $q$ to destination $p$. The sum includes all source cells.
+
 The CPU reference constructs the tensor spectrum and applies the reduction in host memory.
 Single-layer CUDA evaluates the exact same tensor product on the Hermitian half-spectrum via
 `D2Z/Z2D` (FP64) or `R2C/C2R` (FP32) cuFFT with exact workspace preflight. Neither lane solves a
@@ -176,6 +184,8 @@ E_{\mathrm d}^{h}=-\frac{\mu_0}{2}\sum_i w_i\,\mathbf M_i\cdot\mathbf H_{\mathrm
 where $w_i$ is the cell volume or FEM quadrature/lumped weight selected by the backend.
 The weight, field location, masking of non-magnetic air nodes, and reduction precision
 are part of provenance. A reported energy without these facts is not reproducible.
+
+The weight $w_i$ is the volume or finite-element integration weight at location $i$. Use weights consistent with the field representation and omit nonmagnetic airbox locations.
 
 (demag-math-problem-ir)=
 ## ProblemIR

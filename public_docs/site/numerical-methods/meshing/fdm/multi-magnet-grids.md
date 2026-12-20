@@ -17,17 +17,20 @@ source_of_truth: "FDM schema, centered multilayer aligned embedding, XY-periodic
 (fdm-multi-magnet-grids-problem-statement)=
 ## Physical problem
 
-`FDMGrid` provides body-local Cartesian cells; `FDMDemag` requests a common demagnetization strategy. A request is not an implicit resampling permission.
+`FDMGrid` sets the Cartesian spacing for each body. `FDMDemag` selects how the fields from those bodies are combined. The planner must find a compatible common convolution grid.
 
 (fdm-multi-magnet-grids-governing-equations)=
 ## Governing equations
 
 ```{math}
 :label: eq-fdm-multi-demag
-\mathbf H_a=\sum_b\mathcal N_{ab}*\mathbf M_b .
+\mathbf H_a=-\sum_b\mathcal N_{ab}*\mathbf M_b .
 ```
 
+Each source layer $b$ contributes a field to target layer $a$. Here $\mathcal N_{ab}$ is the cross-layer demagnetizing tensor, and $*$ denotes spatial convolution. The sum adds the contributions from all source layers, and the minus sign gives the demagnetizing-field convention used by the runtime.
+
 (fdm-multi-magnet-grids-symbols-and-si-units)=
+
 ## Symbols and SI units
 
 | Symbol | Meaning | SI unit |
@@ -131,11 +134,8 @@ allocation without fallback.
 (fdm-multi-magnet-grids-discrete-realization)=
 ## Discrete realization
 
-`validate_multilayer_grid_budget` checks topology-bound certificates, layer grid equality, masks,
-and kernel accounting. The CPU operator owner is
-`MultilayerDemagRuntime::compute_demag_fields_checked`: it pushes each source to the convolution
-grid, performs FFTs, accumulates every destination/source tensor pair, then inverse-transforms and
-pulls fields to native grids. CUDA owns the analogous FP64/FP32 paths in
+The planner checks that the grid certificate, layer grids, masks and kernel counts agree. On CPU,
+`MultilayerDemagRuntime::compute_demag_fields_checked` maps each source to the convolution grid, transforms it, and sums the contributions for each destination. It then applies the inverse transform and maps the field back to each native grid. CUDA owns the analogous FP64/FP32 paths in
 `launch_multilayer_demag_field_fp64` and `launch_multilayer_demag_field_fp32`, supporting centered aligned native-grid embedding with object-scoped rotated DMI, XY-periodic multilayer projected-gradient Barzilai–Borwein (`PG-BB`) relaxation on FP64 CUDA, and face-coefficient exchange decoupling bodies via region ownership rather than the retired 256×256 region-pair LUT. Interactive multilayer Z-slice sizing is exposed in Control Room through `MeshRootSpec.tsx` (`FdmMeshWorkflowCard.tsx`). See {ref}`numerical-methods-performance-fdm-core` for CUDA performance and workspace details.
 
 | Solver | Device | Status | Reason / Limit |

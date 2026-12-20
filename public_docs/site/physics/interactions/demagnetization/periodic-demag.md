@@ -10,9 +10,7 @@ source_of_truth: docs/physics/0800-fem-static-pbc-demag.md
 (public-docs-physics-interactions-demagnetization-periodic-demag)=
 # Periodic Demagnetization
 
-Periodic demagnetization changes the magnetostatic Green problem. Fullmag exposes separate FDM
-truncated-image and FEM periodic-airbox policies; neither is interchangeable with open-boundary
-demagnetization. For GPU throughput and VRAM scaling on periodic domains, see
+Periodic demagnetization includes repeated copies of the sample. FDM sums a finite set of images, while FEM identifies periodic nodes in the potential problem. Each method needs a policy for the remaining open directions and the potential gauge. For GPU throughput and VRAM scaling on periodic domains, see
 {ref}`numerical-methods-performance-fdm-core` and {ref}`numerical-methods-performance-fem-gpu-demag`.
 
 (demag-periodic-problem-statement)=
@@ -41,12 +39,16 @@ b_p=P^{\mathsf T}b,
 A_pu_p=b_p.
 ```
 
+The prolongation matrix $P$ maps each reduced periodic degree of freedom to the corresponding full-mesh nodes. The reduced system combines the matching rows and columns before solving for $u_p$.
+
 ```{math}
 :label: eq-periodic-demag-field
 \mathbf H_{\mathrm d}=-\nabla(Pu_p),
 \qquad
 E_{\mathrm d}=-\frac{\mu_0}{2}\int_{\Omega_m}\mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
+
+After the solve, $P u_p$ restores the potential on the full mesh. Its negative gradient gives the field used in the energy integral.
 
 Because $\operatorname{rank}(P) = N_{\mathrm{red}}$, strict symmetric positive definiteness of
 $A_{\mathrm{open}}$ implies strict symmetric positive definiteness of $A_p$ whenever the constant
@@ -68,6 +70,8 @@ N^{P}_{ij}(\mathbf r)
 \mathbf H_{\mathrm d} = -N^{P} * \mathbf M.
 ```
 
+The tensor sums translated copies from $-I$ through $I$ along the periodic direction. The finite count approximates an infinite series, so increase it when checking convergence.
+
 In a single magnetic layer with mixed periodicity (one in-plane axis periodic, transverse axis and
 thickness open), naive binary64 Newell finite differences suffer severe catastrophic cancellation
 at large replica distances because the Newell primitives scale as $r^3$ while the physical tensor
@@ -86,6 +90,8 @@ N_{ij}(\mathbf r)
 \qquad
 \lvert\mathbf r\rvert \ge 40\,h_{\max}.
 ```
+
+At large separation the leading term treats a source cell as a point dipole. The approximation avoids cancellation in the cell formula. Its error also depends on cell shape.
 
 The finite cell-size correction decays as $O(h_{\max}^2 / \lvert\mathbf r\rvert^2)$ relative to the
 tensor scale; all requested images still participate, Nyquist self-conjugate lags average nearest

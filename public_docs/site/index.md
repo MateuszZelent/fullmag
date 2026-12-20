@@ -12,7 +12,7 @@ source_of_truth: readme.md
 
 <div class="fm-doc-home-intro">
   <p class="fm-doc-lead">Build, run and analyze micromagnetic simulations.</p>
-  <p>Work in Python or Control Room with finite differences (FDM) or finite elements (FEM). Start with a film relaxation, then inspect the magnetization or calculate a spin-wave spectrum.</p>
+  <p>Build a model in Python or Control Room. Choose finite differences (FDM) on a regular grid or finite elements (FEM) on a mesh that follows the geometry. Start by relaxing a film, then inspect its magnetization or calculate a spin-wave spectrum.</p>
   <div class="fm-home-actions">
     <a class="fm-home-action fm-home-action--primary" href="getting-started/index.html">Get started →</a>
     <a class="fm-home-action" href="python-api/index.html">Python API ↗</a>

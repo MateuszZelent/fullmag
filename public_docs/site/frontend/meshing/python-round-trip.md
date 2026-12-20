@@ -18,8 +18,8 @@ the mesh settings in your Python script with the Inspector.
   validates the result. For `swept_prism`, check the layer count and
   the transition to tetrahedra.
 - `config` records what you asked for. `effective_config` includes
-  resolved settings. Compare the mesh report and digest to check which
-  mesh a run actually used.
+  the settings used after defaults and constraints are resolved. Compare
+  the mesh report and digest to check which mesh a run used.
 
 See {doc}`../../python-api/meshing/index` for Python calls and
 {doc}`../../numerical-methods/meshing/index` for mesh generation.

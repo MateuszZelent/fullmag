@@ -26,16 +26,40 @@ and solver details, see {doc}`../../../physics/interactions/magnetoelastic/index
 
 ## 1. Barnett gyromagnetic effect & Einstein–de Haas conservation (`G9`)
 
-In the laboratory inertial frame, local lattice angular velocity
-$\boldsymbol{\Omega} = \frac{1}{2}\nabla\times\dot{\mathbf{u}}$ ($\mathrm{rad\,s^{-1}}$) enters
-Gilbert damping through the rotationally invariant Rayleigh dissipation functional
-$\mathcal{R}_{\mathrm{Gilbert}}^{\mathrm{rot}} = \frac{1}{2}\int \frac{\alpha\,\mu_0 M_s}{\gamma_0}\lVert\partial_t\mathbf{m} - \boldsymbol{\Omega}\times\mathbf{m}\rVert^2\,dV \ge 0$
-(see {eq}`eq-mel-barnett-edh-v21`). Variation with respect to $\dot{\mathbf{m}}$ yields the
-gyromagnetic Barnett torque—which vanishes identically at $\alpha = 0$—while variation with respect
-to $\boldsymbol{\Omega}$ supplies the reciprocal antisymmetric **Einstein–de Haas stress**
-$\sigma_{ij}^{\mathrm{EdH,diss}} = +\frac{\alpha\,\mu_0 M_s}{2\gamma_0}\epsilon_{ijk}[\mathbf{m}\times(\partial_t\mathbf{m} - \boldsymbol{\Omega}\times\mathbf{m})]_k$
-that transfers spin angular momentum $\Delta \mathbf{S}_{\mathrm{spin}}$ directly into mechanical
-lattice angular momentum $\Delta \mathbf{L}_{\mathrm{lat}}$.
+In the laboratory frame, the local lattice angular velocity is
+
+$$
+\boldsymbol{\Omega}=\frac{1}{2}\nabla\times\dot{\mathbf{u}}.
+$$
+
+It enters the rotationally invariant Gilbert dissipation functional
+(see {eq}`eq-mel-barnett-edh-v21`)
+
+$$
+\mathcal{R}_{\mathrm{Gilbert}}^{\mathrm{rot}} =
+\frac{1}{2}\int\frac{\alpha\mu_0 M_s}{\gamma_0}
+\lVert\partial_t\mathbf{m}-\boldsymbol{\Omega}\times\mathbf{m}\rVert^2\,dV
+\ge 0.
+$$
+
+The quantity $\boldsymbol{\Omega}$ is measured in $\mathrm{rad\,s^{-1}}$.
+The difference inside the norm is the rate of magnetization change relative to
+the rotating lattice. Variation with respect to $\dot{\mathbf{m}}$ gives the
+Barnett torque. It vanishes when the Gilbert damping $\alpha$ is zero.
+Variation with respect to $\boldsymbol{\Omega}$ gives the reciprocal
+**Einstein–de Haas stress**
+
+$$
+\sigma_{ij}^{\mathrm{EdH,diss}} =
++\frac{\alpha\mu_0 M_s}{2\gamma_0}
+\epsilon_{ijk}[\mathbf{m}\times
+(\partial_t\mathbf{m}-\boldsymbol{\Omega}\times\mathbf{m})]_k.
+$$
+
+The Levi-Civita tensor $\epsilon_{ijk}$ makes this stress antisymmetric.
+The stress transfers spin angular momentum $\Delta\mathbf{S}_{\mathrm{spin}}$
+into lattice angular momentum $\Delta\mathbf{L}_{\mathrm{lat}}$.
+
 
 ### Python example (`G9b` free-cube Einstein–de Haas transfer & native exports)
 
@@ -99,11 +123,19 @@ study.stages.add_run(
 
 ### Python example (`G9c` frequency-domain Barnett cross-susceptibility)
 
-Driving a clamped-free slab with a circularly polarized harmonic shear traction at $\omega = \omega_0$
-and $1.3\,\omega_0$ directly measures the analytical Barnett cross-susceptibility
-$m_+(\omega) / \theta_+(\omega) = \alpha\omega / (\omega_0 - \omega + \mathrm{i}\alpha\omega)$
-(equal to $-\mathrm{i}$ at FMR $\omega = \omega_0$) with strictly passive absorbed power
-$P_{\mathrm{abs}} > 0$:
+Drive a clamped-free slab with circularly polarized harmonic shear traction
+at $\omega=\omega_0$ and $1.3\,\omega_0$. The analytical Barnett
+cross-susceptibility is
+
+$$
+\frac{m_+(\omega)}{\theta_+(\omega)} =
+\frac{\alpha\omega}{\omega_0-\omega+\mathrm{i}\alpha\omega}.
+$$
+
+Here $\omega_0$ is the resonance angular frequency, and $m_+$ and $\theta_+$
+are the circularly polarized magnetization and lattice-rotation amplitudes.
+Their ratio gives the response amplitude and phase. At resonance it equals
+$-\mathrm{i}$. The absorbed power is positive in this driven test.
 
 ```python
 import math
@@ -195,8 +227,11 @@ For a thin ferromagnetic film with reference unit surface normal $\hat{\mathbf{n
 default `(0, 0, 1)`), bending or Rayleigh-SAW surface ripples tilt the normal by the linearized
 **Nanson surface-tilt vector** $\mathbf{s} = -\mathbf{P}_\perp(\mathbf{G}^\top\hat{\mathbf{n}}_0)$
 with $\mathbf{P}_\perp = \mathbf{I} - \hat{\mathbf{n}}_0\otimes\hat{\mathbf{n}}_0$
-(see {eq}`eq-mel-shape-rotation-v21`). Retaining terms through $\mathcal{O}(\lVert\mathbf{s}\rVert^2)$
-in the thin-film demagnetizing energy density yields:
+(see {eq}`eq-mel-shape-rotation-v21`). Here $\mathbf{G}=\nabla\mathbf{u}$
+is the displacement gradient. The projector $\mathbf{P}_\perp$ removes the
+component along the reference normal, leaving its first-order change in
+direction. The thin-film demagnetizing energy is expanded through second
+order in this tilt.
 
 - **Exact variational adjoint consistency (`G10a`):** both $\mathbf{H}_{\mathrm{mel}}^{\mathrm{shape}}$
   and $\sigma_{ij}^{\mathrm{shape}} = -n_{0,i} p_{\mathrm{shape},j}$ match central finite differences
@@ -208,9 +243,10 @@ in the thin-film demagnetizing energy density yields:
   recovers the pure elastic flexural frequency to `0.00301%`—a **`23,328×`** (`FDM CPU`) / **`23,331×`**
   (`FDM GPU`) error suppression compared to the `+70.18%` spurious frequency shift when shape
   rotation is omitted.
-- **Xu *et al.* chiral SAW rectification (`G10c`):** in-plane magnetization at $\varphi = 45^\circ$
-  interferes the longitudinal strain field ($\propto B_1 \varepsilon_{xx}$) with the $\pm\mathrm{i}$
-  quadrature surface-tilt field ($\propto M_s s_x$), producing **`31.99–32.02 dB`** nonreciprocal
+- **Xu *et al.* chiral SAW rectification (`G10c`):** at in-plane magnetization angle
+  $\varphi = 45^\circ$, the longitudinal strain field ($\propto B_1 \varepsilon_{xx}$)
+  interferes with the $\pm\mathrm{i}$ quadrature surface-tilt field
+  ($\propto M_s s_x$), producing **`31.99–32.02 dB`** nonreciprocal
   power rectification $10\log_{10}(P(-k)/P(+k))$ across all four lanes.
 
 ### Python example (`G10c` chiral SAW nonreciprocal `FrequencyResponse`)

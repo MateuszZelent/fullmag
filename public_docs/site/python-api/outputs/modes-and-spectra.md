@@ -21,10 +21,7 @@ three profiles. See {doc}`../../tutorials/eigensolve` for a dispersion run.
 (python-api-outputs-modes-and-spectra-governing-equations)=
 ## 2. Governing equations
 
-Mode and spectrum mathematics belong to {doc}`../../numerical-methods/eigensolvers/index` and
-{doc}`../../numerical-methods/eigensolvers/linearized-llg`. Each returned eigenmode $(\lambda_n, \mathbf q_n)$
-is reconstructed into 3D magnetization coordinates $\delta\mathbf m_n = T\mathbf q_n$ and paired
-with its complex eigenvalue $\lambda_n = \sigma_n + \mathrm i\omega_n$ ($f_n = |\omega_n|/(2\pi)$).
+The eigensolver returns an eigenvalue $\lambda_n$ and a vector $\mathbf q_n$ in tangent-plane coordinates. The map $T$ reconstructs the spatial magnetization profile $\delta\mathbf m_n=T\mathbf q_n$ in three dimensions. In $\lambda_n=\sigma_n+\mathrm i\omega_n$, the real part sets the exponential rate and the imaginary part sets the angular frequency. The reported frequency in hertz is $f_n=|\omega_n|/(2\pi)$. See {doc}`../../numerical-methods/eigensolvers/index` and {doc}`../../numerical-methods/eigensolvers/linearized-llg`.
 
 (python-api-outputs-modes-and-spectra-symbols-and-si-units)=
 ## 3. Symbols and SI units

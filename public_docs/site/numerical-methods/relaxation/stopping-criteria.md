@@ -33,6 +33,8 @@ effective-field torque:
 =\max_i\left\lVert\mathbf m_i^{(k)}\times\mathbf H_{\mathrm{eff},i}^{(k)}\right\rVert_2.
 ```
 
+The superscript labels the accepted iteration. Taking the maximum over magnetic points makes the criterion sensitive to the largest remaining local torque.
+
 If an energy criterion is configured, the accepted energy sequence is checked over the fixed
 implementation window $W_E = 50$ accepted samples:
 
@@ -44,13 +46,15 @@ implementation window $W_E = 50$ accepted samples:
 \Delta E_{W_E}^{(k)}\leq\varepsilon_E.
 ```
 
+This range is the difference between the largest and smallest energies in the recent accepted-state window. The optional threshold checks for a plateau.
+
 The combined torque predicate (and, when configured, the 50-sample energy-window predicate) is
 observed on fresh accepted states. `torque_confirmed` becomes true only after at least three
 consecutive accepted samples satisfy the combined predicate; a failed sample resets the consecutive
 counter to zero. Confirmation is independent of output cadence so sparse saving never alters
 authoritative completion.
 
-The logical completion rule is conjunction, not disjunction:
+The completion rule requires torque convergence and, when configured, an energy plateau.
 
 ```{math}
 :label: eq-relax-stop-completion
@@ -58,6 +62,8 @@ The logical completion rule is conjunction, not disjunction:
 =\left(\tau_{\max}\leq\varepsilon_\tau\right)
 \land\left(\varepsilon_E\ \mathrm{unset}\ \lor\Delta E_{W_E}\leq\varepsilon_E\right).
 ```
+
+The formula gives the combined predicate. The implementation also requires the consecutive-sample confirmation described above before reporting convergence.
 
 `max_steps` and `max_relaxation_time_s` are ceilings: exhausting either before the residual rule
 holds records a budget-exhausted non-converged stage, never converged by budget alone.

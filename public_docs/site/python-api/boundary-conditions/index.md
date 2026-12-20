@@ -24,8 +24,7 @@ Choose the condition for the field you are modelling.
   See {doc}`../magnets-and-textures/ferromagnet` for the Python calls
   and {doc}`../../frontend/inspectors/absorbing-boundaries` for a strip example.
 
-A spatial Floquet boundary sets the phase from cell to cell. To study
-the stability of an orbit over time, see {doc}`../../tutorials/eigensolve`.
+A spatial Floquet boundary sets the phase from cell to cell. For the stability of a time-periodic orbit, see {doc}`../studies/nonlinear-orbits` and {doc}`../../tutorials/eigensolve`.
 
 ```{toctree}
 :maxdepth: 1

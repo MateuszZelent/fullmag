@@ -223,7 +223,7 @@
     header.innerHTML = `
       <div class="fm-doc-fig__title-group">
         <span class="fm-doc-fig__title">Interactive 2D Waveguide Dynamics &amp; Excitation</span>
-        <span class="fm-doc-fig__badge">Live py_sw_de.h5 Data</span>
+        <span class="fm-doc-fig__badge">Recorded py_sw_de.h5 data</span>
       </div>
       <div class="fm-doc-fig__tabs" role="tablist" aria-label="Waveguide figure views">
         <button type="button" class="fm-doc-fig__btn is-active" data-tab="wave">2D m_z(x, y, t)</button>
@@ -269,8 +269,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 1:</strong> Real simulated dynamics from <code>py_sw_de.h5</code>. " +
-      "Scrub or animate the <em>m<sub>z</sub>(x, y, t)</em> wave packet launching from the central <code>sinc</code> antenna and decaying smoothly inside the 200 nm quadratic ABL absorbers, inspect the transverse static internal field <em>B</em><sub>int</sub>(<em>y</em>) (84.1 mT center vs &minus;155 mT edge wells), or verify the 30 GHz rectangular excitation bandwidth.";
+      "<strong>Interactive Figure 1.</strong> The recorded out-of-plane magnetization component <em>m<sub>z</sub>(x, y, t)</em> comes from <code>py_sw_de.h5</code>. " +
+      "Move the time slider to see waves leave the sinc antenna at the centre and decay inside the 200 nm absorbing boundary layers. The field tab shows the static internal field <em>B</em><sub>int</sub>(<em>y</em>), from 84.1 mT at the centre to &minus;155 mT near the edges. The antenna tab shows the 30 GHz excitation band.";
 
     root.append(header, controls, stage, footer, caption);
 
@@ -811,8 +811,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 2:</strong> GPU-computed <em>S</em>(<em>k<sub>x</sub></em>, <em>f</em>) spectrum from <code>py_sw_de.h5</code> (log dB scale) overlaid with live analytical dispersion curves. " +
-      "Toggle between the <strong>1D infinite-film</strong> model and the <strong>2D finite-width waveguide</strong> model (with Guslienko dipolar pinning, strip-center demagnetizing field, and 5 nm FDM discrete exchange), or drag the width <em>w</em> and field &mu;<sub>0</sub><em>H</em><sub>0</sub> sliders to explore finite-size confinement.";
+      "<strong>Interactive Figure 2.</strong> The GPU Fourier transform of <code>py_sw_de.h5</code> gives the spectral intensity <em>S</em>(<em>k<sub>x</sub></em>, <em>f</em>) in decibels, where <em>k<sub>x</sub></em> is the wave number along the guide and <em>f</em> is frequency. " +
+      "The curves compare an infinite film with a finite-width waveguide, including dipolar pinning, the strip-centre demagnetizing field and exchange on a 5 nm finite-difference grid. Changing width <em>w</em> or bias field &mu;<sub>0</sub><em>H</em><sub>0</sub> updates the analytical curves over the same recorded simulation spectrum.";
 
     root.append(header, controls, stage, footer, caption);
 
@@ -1273,7 +1273,7 @@
     header.innerHTML = `
       <div class="fm-doc-fig__title-group">
         <span class="fm-doc-fig__title">Interactive 3D Dispersion Surface f(k_z, k_y)</span>
-        <span class="fm-doc-fig__badge">Rotatable 3D + 1D Sim Ridge</span>
+        <span class="fm-doc-fig__badge">Analytical surface + simulated ridge</span>
       </div>
       <div class="fm-doc-fig__tabs">
         <button type="button" class="fm-doc-fig__btn" data-regime="dipolar">Dipolar DE/BV</button>
@@ -1324,7 +1324,8 @@
     const caption = document.createElement("p");
     caption.className = "fm-doc-fig__caption";
     caption.innerHTML =
-      "<strong>Interactive Figure 3:</strong> Interactive 3D Kalinikos–Slavin dispersion surface <em>f</em>(<em>k<sub>z</sub></em>, <em>k<sub>y</sub></em>) for Permalloy (<em>d</em> = 5 nm, &mu;<sub>0</sub><em>H</em><sub>0</sub> = 100 mT) with full scientific 3D axes, back-wall grid, orientation triad, frequency colorbar, and the live overlaid 1D Damon–Eshbach ridge from <code>py_sw_de.h5</code> (orange markers). Switch to <strong>Dipolar DE/BV</strong> to inspect the anisotropic dipolar saddle and hyperbolic caustics.";
+      "<strong>Interactive Figure 3.</strong> The Kalinikos–Slavin surface gives the spin-wave frequency <em>f</em> as a function of the two in-plane wave-vector components <em>k<sub>z</sub></em> and <em>k<sub>y</sub></em> for a 5 nm Permalloy film. " +
+      "The in-plane presets use a 100 mT bias field. Rotate the plot or choose an iso-frequency contour to examine the dependence on direction. Orange markers indicate the Damon–Eshbach dispersion ridge extracted from the recorded <code>py_sw_de.h5</code> simulation.";
 
     root.append(header, controls, stage, footer, caption);
 

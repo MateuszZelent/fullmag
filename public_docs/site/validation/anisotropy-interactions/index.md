@@ -11,6 +11,8 @@ owner: fullmag-public-docs
 
 For each interaction, start with the expected energy, field or torque.
 Then check the measured error and the hardware used for the comparison.
+An energy-derivative test checks a different property from a CPU/GPU
+comparison, so inspect the test description alongside the error.
 
 ## Interaction tests
 

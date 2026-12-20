@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-zeeman-problem-statement)=
 ## Problem statement
 
-External static magnetic flux density is authored either as a uniform vector (`study.b_ext(...)` / `fm.Zeeman(B)`) or as an explicit cell-wise induction map (`fm.StaticFieldMap(id=..., field_B_T=...)`), both in SI tesla.
+The Zeeman interaction describes the energy of magnetization in an applied magnetic field. Set a uniform field with `study.b_ext(...)` or `fm.Zeeman(B)`. For a static field specified at each cell, use `fm.StaticFieldMap(...)`. Both inputs use tesla.
 
 This page covers the Python authoring contract for uniform and static spatially mapped external fields, including construction checks and canonical `ProblemIR` serialization before field evaluation.
 
 (python-api-interactions-zeeman-governing-equations)=
 ## Governing equations
 
-The Zeeman interaction couples magnetization $\mathbf{M} = M_s\mathbf{m}$ to an applied external magnetic flux density $\mathbf{B}(\mathbf{x})$ with volumetric energy density $w_Z = -\mathbf{M}\cdot\mathbf{B}$ and effective field $\mathbf{H}_Z = \mathbf{B}/\mu_0$. Continuum definitions and energy sign conventions are documented in {doc}`../../physics/interactions/zeeman/index`.
+The applied flux density $\mathbf{B}(\mathbf{x})$ gives the energy density $w_Z=-\mathbf{M}\cdot\mathbf{B}$, where $\mathbf{M}=M_s\mathbf{m}$ is the magnetization. The minus sign favors alignment with the applied field. In the effective-field convention used here, $\mathbf{H}_Z=\mathbf{B}/\mu_0$. The sign and unit conventions are described in {doc}`../../physics/interactions/zeeman/index`.
 
 (python-api-interactions-zeeman-symbols-and-si-units)=
 ## Symbols and SI units
@@ -99,7 +99,7 @@ For time-varying or spatially windowed magnetic fields, use `fm.RegionalFieldDri
 (python-api-interactions-zeeman-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves the exact Cartesian induction vector or static field map in `ProblemIR` independently of `resolved execution`. `Validation errors` reject malformed three-vectors in `fm.Zeeman`, empty/non-finite entries in `fm.StaticFieldMap`, and mixed Cartesian/spherical arguments in `study.b_ext`, while non-finite `Zeeman.B` components or mismatched `StaticFieldMap` cardinalities fail closed at planner validation. `Unsupported combinations` fail closed if a stage or backend path cannot consume the requested field map.
+ProblemIR records the requested intent, including the exact Cartesian induction vector or static field map in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify malformed three-vectors in `fm.Zeeman`, empty/non-finite entries in `fm.StaticFieldMap`, and mixed Cartesian/spherical arguments in `study.b_ext`, while non-finite `Zeeman.B` components or mismatched `StaticFieldMap` cardinalities fail closed at planner validation. The planner rejects unsupported combinations if a stage or backend path cannot consume the requested field map.
 
 (python-api-interactions-zeeman-discrete-realization)=
 ## Discrete realization

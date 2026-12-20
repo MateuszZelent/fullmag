@@ -50,7 +50,7 @@ geometry representations (`SpatialRepresentationIR`), and four magnetostatic bou
 
 ### 2.1 Static equilibrium prerequisite, R4 handoff gate, and diagnostic forced acceptance
 
-Linearization is mathematically well-posed only at a stationary point of the micromagnetic free
+Normal modes about a static state are obtained by linearizing at a stationary point of the micromagnetic free
 energy $E[\mathbf m]$. The baseline state $\mathbf m_0(\mathbf x)$ must satisfy the pointwise unit-length
 constraint and vanishing equilibrium torque:
 
@@ -90,6 +90,8 @@ every magnetic mesh node $i \in \{1,\dots,N_m\}$:
 \delta\mathbf m(\mathbf x, t) = q_1(\mathbf x, t)\mathbf e_1(\mathbf x) + q_2(\mathbf x, t)\mathbf e_2(\mathbf x) = T(\mathbf x)\mathbf q(\mathbf x, t),
 ```
 
+The amplitudes $q_1$ and $q_2$ describe the two independent directions perpendicular to $\mathbf m_0$. The matrix $T$ collects the local basis vectors and maps these amplitudes to Cartesian perturbations. The unit-length constraint is satisfied to first order.
+
 where $T \in \mathbb R^{3N_m \times 2N_m}$ satisfies $T^\top T = I_{2N_m}$ and
 $T T^\top = I_{3N_m} - \mathbf m_0\mathbf m_0^\top$. The cross-product operator $\mathbf m_0\times(\cdot)$
 restricted to the tangent bundle is represented by the skew-symmetric symplectic operator $J$:
@@ -106,6 +108,8 @@ J^\top = -J,
 \qquad
 J^2 = -I_{2N_m}.
 ```
+
+The cross product rotates each tangent perturbation by a quarter turn in the local frame. The block $J_2$ performs this rotation at one node, and $J$ applies it at every magnetic node.
 
 ### 2.3 First variation of the effective field and tangent magnetic stiffness
 
@@ -124,6 +128,8 @@ A_{\mathrm{loc}} = T^\top C_{\mathrm{mag}}T + H_0 I_{2N_m},
 \qquad
 A_{\mathrm{tot}} = A_{\mathrm{loc}} + A_{\mathrm{demag}}.
 ```
+
+$C_{\mathrm{mag}}$ describes the local change in effective field, while $-\nabla\delta\phi$ is the field produced by the perturbed magnetostatic potential. The $H_0$ term accounts for the change in direction relative to the equilibrium field. For a spatially varying $H_0$, the corresponding multiplication is applied locally.
 
 On shared-domain $\mathbf k = \mathbf 0$ operators (`open_airbox_k0` and `periodic_airbox_k0`),
 where the relaxation producer may have solved a P2 static potential while the dynamic modal block
@@ -153,6 +159,8 @@ f = \frac{\omega}{2\pi},
 \alpha_{\mathrm{eff}} = \begin{cases} 0, & \text{if }\texttt{damping\_policy = "ignore"}, \\ \alpha, & \text{if }\texttt{damping\_policy = "include"}. \end{cases}
 ```
 
+The eigenvalue $\lambda$ describes both growth or decay through $\operatorname{Re}\lambda$ and oscillation through $\operatorname{Im}\lambda$. The damping policy determines whether Gilbert damping enters $B_\alpha$.
+
 2. **Energy-Hessian gyrotropic descriptor pencil (`assemble_poisson_airbox_shared_domain`)**:
 
 ```{math}
@@ -162,6 +170,8 @@ A_{qq}\mathbf q = \lambda B_{qq}\mathbf q
 A_{qq}\mathbf q = -\mathrm i\omega G\mathbf q
 \quad(\text{for }\lambda = \mathrm i\omega,\; B_{qq} = -G).
 ```
+
+Here the stiffness and gyrotropic terms are expressed in energy units. The right-hand equality assumes a conservative mode with $\lambda=\mathrm i\omega$ and $B_{qq}=-G$.
 
 ### 2.5 Real-split rotated pencil for real-arithmetic SLEPc builds
 
@@ -177,6 +187,8 @@ R(L)\,y = \omega\,R(\mathrm i B_\alpha)\,y,
 \qquad
 y = \begin{bmatrix} \operatorname{Re}\mathbf q \\ \operatorname{Im}\mathbf q \end{bmatrix}.
 ```
+
+The block representation stores the real and imaginary parts separately. The displayed frequency pencil assumes $\lambda=\mathrm i\omega$. A general damped eigenvalue retains its complex $\lambda$.
 
 ### 2.6 Coupled Poisson-airbox descriptor, CPU Schur complement, and GPU Hermitian augmented `cuDSS`
 
@@ -194,6 +206,8 @@ On a shared magnetic-plus-airbox mesh ($\Omega = \Omega_m \cup \Omega_{\mathrm{a
 \qquad
 S(\tau) = A_{qq} - A_{q\phi}P^{-1}A_{\phi q} - \mathrm i\tau B_{qq},
 ```
+
+The lower block enforces the magnetostatic constraint. Solving it for $\boldsymbol\phi$ and substituting into the upper block gives the Schur complement $S(\tau)$ at the angular-frequency shift $\tau$. The inverse presumes that the potential gauge and boundary conditions make $P$ invertible.
 
 satisfying the exact reciprocity identity $A_{q\phi} = -\mu_0 A_{\phi q}^H$.
 
@@ -226,6 +240,8 @@ r_{\phi,n} = \bigl\lVert A_{\phi q}\mathbf q_n + P\boldsymbol\phi_n \bigr\rVert_
 \varepsilon_{\mathrm{eig},n} = \frac{\sqrt{r_{q,n}^2 + (\mu_0 M_{s,\mathrm{ref}}\,r_{\phi,n})^2}}{\lVert A_{qq}\mathbf q_n\rVert_2 + \lvert\lambda_n\rvert\,\lVert B_{qq}\mathbf q_n\rVert_2}.
 ```
 
+$r_{q,n}$ measures the error in the magnetic equation and $r_{\phi,n}$ measures the error in the Poisson constraint. The permeability and reference magnetization put the two contributions on a common scale before normalization.
+
 Every accepted mode on both CPU and GPU must satisfy $\varepsilon_{\mathrm{eig},n} \le \mathrm{tolerance}$.
 
 ### 2.8 Bloch–Floquet periodicity and waveguide dispersion
@@ -243,10 +259,13 @@ the same phase in the magnetic and scalar-potential fields.
 D_{\mathbf k} = \nabla_\perp - \mathrm i k\,\hat{\mathbf z}.
 ```
 
+The phase factor relates matching points in adjacent cells. In the waveguide reduction, the axial derivative becomes multiplication by $-\mathrm i k$, giving the shifted gradient $D_{\mathbf k}$.
+
 1. **3D Bloch–Floquet CPU (`FloquetReducedMagneticOperator`, `build_floquet_dynamic_demag_k_real_split`):**
    applies unitary Bloch prolongation $C(\mathbf k)$ across certified periodic seams; wave vectors
-   with $\max_d\lvert k_d\rvert \le \texttt{FEM\_EIGEN\_POLICY\_GAMMA\_K\_TOLERANCE\_RAD\_PER\_M}$
-   ($10^{-9}\,\mathrm{rad\,m^{-1}}$) classify as $\Gamma$-point ($\mathbf k = \mathbf 0$).
+   whose components are finite and satisfy $\max_d\lvert k_d\rvert\leq 10^{-12}\,\mathrm{rad\,m^{-1}}$
+   are classified as the $\Gamma$ point. The planner names this threshold
+   `FEM_EIGEN_POLICY_GAMMA_K_TOLERANCE_RAD_PER_M`.
 2. **3D Bloch–Floquet on GPU.** For dynamic demagnetization the planner
    accepts a single nonzero wave vector or a finite `KPath` that includes
    a nonzero vector. Use strict FP64 FEM with P1 elements, matched
@@ -272,6 +291,8 @@ the explicit unpreconditioned residual $r_{\mathrm{true}} = b_\tau - A_\tau x_\t
 \lVert b_\tau - A_\tau x_\tau \rVert_2 \le \max\!\bigl(\mathrm{atol}_{\mathrm{ksp}},\, \mathrm{rtol}_{\mathrm{ksp}}\,\lVert b_\tau \rVert_2\bigr).
 ```
 
+The absolute tolerance controls very small right-hand sides. Otherwise the relative tolerance scales the allowed residual with $\lVert b_\tau\rVert_2$. The gate uses the original shifted system.
+
 ### 2.10 Consistent-$P_1$ mass-weighted Hungarian and SVD Procrustes branch tracking
 
 `ConsistentP1TrackingMetric` and `track_branches` compute the gauge-invariant overlap matrix using
@@ -288,6 +309,8 @@ s_{\mathrm{sub}} = \sigma_{\min}(\Sigma_{\mathrm{sub}}),
 \qquad
 R_{\mathrm{sub}} = W_1 W_2^H.
 ```
+
+The overlap is unchanged by a mode’s arbitrary complex phase. For a nearly degenerate group, the singular values of $C$ measure alignment between the two subspaces. The unitary factor $R_{\mathrm{sub}}$ aligns their bases.
 
 Non-degenerate branches are matched via the Hungarian algorithm subject to
 $\mathcal O_{ab}^{(s\to s+1)} \ge \texttt{overlap\_floor}$; near-degenerate multiplets use

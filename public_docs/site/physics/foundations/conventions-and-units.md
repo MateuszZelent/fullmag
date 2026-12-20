@@ -13,8 +13,7 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/dynamics.py and crates/fu
 (foundation-conventions-problem-statement)=
 # Conventions and units
 
-Fullmag's public authoring layer uses SI-valued quantities and lowers them into one typed
-`ProblemIR` (see {numref}`fig-fullmag-object-interaction-architecture` and
+Fullmag takes public inputs in SI units and converts them into one typed `ProblemIR` (see {numref}`fig-fullmag-object-interaction-architecture` and
 {doc}`../conventions`). This page defines shared symbols and units; interaction-specific
 parameters and equations remain on their canonical interaction pages.
 
@@ -27,16 +26,22 @@ parameters and equations remain on their canonical interaction pages.
 \qquad |\mathbf{m}(\mathbf{x},t)|=1.
 ```
 
+The reduced magnetization gives the direction of the local magnetization. Its length is one wherever $M_s>0$. The dimensional magnetization $\mathbf{M}$ retains the material-dependent magnitude $M_s$.
+
 ```{math}
 :label: eq-foundation-energy-field
 \delta E_k[\mathbf{m};\boldsymbol{\eta}]
 =-\mu_0\int_{\Omega_m}M_s\,\mathbf{H}_k\cdot\boldsymbol{\eta}\,\mathrm{d}V.
 ```
 
+Here $\boldsymbol{\eta}$ is a small change of magnetization perpendicular to $\mathbf{m}$. The equation defines the field contribution $\mathbf{H}_k$ through the change in energy $E_k$ integrated over the magnetic region $\Omega_m$.
+
 ```{math}
 :label: eq-foundation-gamma
 \gamma_{\mu_0}=\mu_0|\gamma_e|\approx2.211\times10^5\;\mathrm{m\,(A\,s)^{-1}}.
 ```
+
+The factor $\mu_0$ converts the gyromagnetic ratio used with flux density to the convention used with magnetic field strength $\mathbf{H}$. Fullmag uses this value as the default in the LLG equation.
 
 (foundation-conventions-symbols-and-si-units)=
 ## Symbols and SI units
@@ -56,10 +61,7 @@ parameters and equations remain on their canonical interaction pages.
 (foundation-conventions-assumptions-and-validity)=
 ## Assumptions and validity
 
-Coordinates and mesh lengths are metres. Fields at the solver boundary are A/m; a
-user-facing induction in tesla is converted by its owning API. Dimensionless quantities use
-unit 1. Magnetic normalization applies only to magnetic degrees of freedom. FDM weighting,
-FEM quadrature, mass projection, precision, and memory placement are realization-specific.
+Coordinates and mesh lengths are in metres. The solver uses magnetic field strength in A/m. An API that accepts magnetic flux density in tesla converts it to field strength. The unit 1 marks a dimensionless quantity. The unit-length constraint applies only in magnetic regions. Cell weights, finite-element quadrature and mass projection depend on the solver. Precision and memory placement depend on the execution lane.
 
 (foundation-conventions-python-api)=
 ## Python API

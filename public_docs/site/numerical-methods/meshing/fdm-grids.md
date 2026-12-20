@@ -42,7 +42,7 @@ model and cannot resolve a nonuniform thickness mode.
 (fdm-grids-governing-equations)=
 ## Governing grid equations
 
-For cell-boundary origin $\mathbf x_0$, native spacings $(h_x,h_y,h_z)$, and zero-based indices,
+Let $\mathbf x_0$ be the lower cell-boundary corner of the grid and $(h_x,h_y,h_z)$ its spacings. The centre lies half a cell beyond the boundary in each direction. For zero-based indices $(i,j,k)$,
 
 ```{math}
 :label: eq-numerical-fdm-grid-centre
@@ -52,7 +52,7 @@ For cell-boundary origin $\mathbf x_0$, native spacings $(h_x,h_y,h_z)$, and zer
       \left(k+\tfrac12\right)h_z\right).
 ```
 
-The rectangular allocation has cell volume and count
+Multiplying the spacings gives the cell volume. Multiplying the axis counts gives the number of allocated cells, including inactive cells
 
 ```{math}
 :label: eq-numerical-fdm-grid-volume
@@ -60,8 +60,7 @@ V_{\mathrm{cell}}=h_xh_yh_z,
 \qquad N=N_xN_yN_z.
 ```
 
-With a binary active/material mask, the following is the documentary volume identity derived from
-the resolved mask and spacing:
+The binary mask $\chi_{ijk}$ is one in an active magnetic cell and zero elsewhere. Summing the active cell volumes gives the discrete magnetic volume
 
 ```{math}
 :label: eq-numerical-fdm-grid-binary-volume
@@ -69,8 +68,7 @@ V_{m,h}=V_{\mathrm{cell}}
 \sum_{i=0}^{N_x-1}\sum_{j=0}^{N_y-1}\sum_{k=0}^{N_z-1}\chi_{ijk}.
 ```
 
-If a supported boundary-correction route supplies cell fractions, the corresponding documentary
-volume identity is
+When a supported boundary correction provides the magnetic fraction $\phi_{ijk}$ of each cell, summing the occupied fractions gives
 
 ```{math}
 :label: eq-numerical-fdm-grid-fractional-volume
@@ -78,7 +76,7 @@ V_{m,h}=V_{\mathrm{cell}}
 \sum_{i=0}^{N_x-1}\sum_{j=0}^{N_y-1}\sum_{k=0}^{N_z-1}\phi_{ijk}.
 ```
 
-The native grid of magnetic body $r$ is the implementation tuple
+The native grid of magnetic body $r$ is described by its origin, axis counts, spacings and mask
 
 ```{math}
 :label: eq-numerical-fdm-grid-per-magnet
@@ -104,13 +102,15 @@ transformed, cropped, and pulled to its native grid:
   =\mathcal R_r\mathcal F_c^{-1}\!\left[\widehat{\mathbf H}_{c,r}\right].
 ```
 
-Local interaction pages own exact field stencils and boundary equations. On an interior uniform axis,
+The local interaction pages give the full stencils and boundary conditions. On a uniform interior grid, the first derivative of a smooth scalar component $u$ is approximated by a centred difference. Its leading truncation error is of order $h_x^2$
 
 ```{math}
 :label: eq-numerical-fdm-grid-central-first
 \left.\frac{\partial u}{\partial x}\right|_i
 =\frac{u_{i+1}-u_{i-1}}{2h_x}+\mathcal O(h_x^2),
 ```
+
+The corresponding centred second derivative is
 
 ```{math}
 :label: eq-numerical-fdm-grid-central-second
@@ -257,7 +257,7 @@ or boundary floor/distance fields that have no canonical mesh call.
 | `study.objects.mesh.defaults(cell_size=...)` | `Sequence[float] \| None` | `None` | $\mathrm{m}$ | exactly three finite positive values; exclusive with FEM mesh controls | canonical default native spacing | FDM CPU/GPU | both `.fdm.default_cell` and compatibility `.fdm.cell` |
 | `study.universe.mesh(cell_size=...)` | `Sequence[float] \| None` | `None` | $\mathrm{m}$ | exactly three finite positive values; exclusive with FEM universe controls | canonical common convolution spacing | FDM multilayer | creates `.fdm.demag` with auto strategy/mode/fft_backend and `.common_cell_size` |
 
-The canonical paths do not merely alias one another. `body.mesh` records a named override;
+These calls set different parts of the grid policy. `body.mesh` records a named override.
 `study.objects.mesh.defaults` records the inherited default; and `study.universe.mesh` constructs an
 `FDMDemag(common_cell_size=...)` request. During Problem construction, every magnetic body must have
 an override or default, and unequal effective native spacings require the universe common spacing.

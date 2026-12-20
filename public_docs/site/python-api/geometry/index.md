@@ -9,14 +9,9 @@ owner: fullmag-public-docs
 (public-docs-python-api-geometry-root)=
 # Geometry
 
-Start with a {doc}`primitive <primitives>` or {doc}`import a surface <imported-geometry>`.
-Position it with a {doc}`transform <transforms>`. To cut a hole, subtract
-one shape from another using {doc}`boolean-operations`.
+Create a shape with a {doc}`primitive <primitives>` or {doc}`import a CAD or mesh file <imported-geometry>`. Use a {doc}`transform <transforms>` to position it. To cut a hole, subtract one shape from another with {doc}`boolean-operations`.
 
-Use {doc}`regions` to give part of an object a different material, mesh
-or initial magnetization. Set the surrounding domain separately in
-{doc}`universe-and-domain`. The same geometry can be sampled on an FDM
-grid or meshed for FEM.
+Use {doc}`regions` to assign a different material, mesh or initial magnetization to part of an object. Set the surrounding domain in {doc}`universe-and-domain`. The same geometry can be sampled on an FDM grid or meshed for FEM.
 
 ```{toctree}
 :maxdepth: 1

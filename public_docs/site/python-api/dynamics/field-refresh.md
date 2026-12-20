@@ -12,7 +12,7 @@ owner: fullmag-public-docs
 (python-api-dynamics-field-refresh-problem-statement)=
 ## 1. Physical problem and overview
 
-`fm.FieldRefreshPolicy` specifies an optional cadence $\Delta t_{\mathrm{demag}}$ (`demag_interval_s`) for refreshing the non-local demagnetization field $\mathbf{H}_{\mathrm{d}}$ during time-domain LLG integration. When `demag_interval_s=None` (the default), the demagnetization operator is evaluated at every Runge–Kutta stage. When a positive `demag_interval_s` is configured on a lane that supports split-cadence refresh, the demagnetization field is recomputed whenever the elapsed physical time since the last refresh satisfies $t - t_{\mathrm{last}} \ge \Delta t_{\mathrm{demag}}$.
+`fm.FieldRefreshPolicy` controls how often the nonlocal demagnetizing field $\mathbf H_{\mathrm d}$ is recalculated. By default, `demag_interval_s=None` evaluates it at every Runge–Kutta stage. On a backend that supports interval-based refresh, a positive $\Delta t_{\mathrm{demag}}$ holds the last field until $t-t_{\mathrm{last}}\ge\Delta t_{\mathrm{demag}}$.
 
 In stage-first scripts, attach this cadence via `study.solver(demag_interval_s=...)` or pass `field_refresh=fm.FieldRefreshPolicy(...)` to `study.stages.add_relax(...)`.
 
@@ -31,6 +31,8 @@ Splitting the total effective field into fast local/exchange contributions $\mat
 \qquad
 t - t_{\mathrm{last}} < \Delta t_{\mathrm{demag}}.
 ```
+
+The fast field uses the current magnetization. The demagnetizing contribution uses the magnetization at the last refresh time $t_{\mathrm{last}}$. The approximation saves field solves between refreshes and introduces an error that depends on how quickly the magnetization changes.
 
 (python-api-dynamics-field-refresh-symbols-and-si-units)=
 ## 3. Symbols and SI units

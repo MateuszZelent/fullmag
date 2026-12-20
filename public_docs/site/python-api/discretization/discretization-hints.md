@@ -11,7 +11,7 @@ owner: fullmag-public-docs
 
 (python-api-discretization-discretization-hints-problem-statement)=
 ## Contract
-This page records the current public Python authoring contract and canonical lowering; it does not redefine solver physics.
+`DiscretizationHints` collects the FDM, FEM and hybrid mesh requests for a study. The planner checks which combinations the selected solver can execute.
 
 (python-api-discretization-discretization-hints-governing-equations)=
 ## Governing equations
@@ -23,7 +23,7 @@ Every owned input has its SI unit below; $1$ denotes dimensionless data.
 
 (python-api-discretization-discretization-hints-assumptions-and-validity)=
 ## Assumptions and validity
-Constructor checks run immediately. Lowering and planning additionally check mesh cardinality, capability, and backend legality.
+Constructors validate individual values. Lowering and planning also check mesh cardinality, supported combinations and backend capabilities.
 
 (python-api-discretization-discretization-hints-python-api)=
 ## Python API

@@ -10,12 +10,9 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/geometry.py, structure.py
 
 # Geometry, regions, materials and meshes
 
-Geometry and material declarations are the physical input to FullMag. They are authored once and
-then lowered to the selected FDM or FEM realization. The lowerer may choose different cells,
-elements, markers, quadrature locations, and boundary machinery, but it must preserve the authored
-object identity, region membership, material assignment, and mesh intent or reject the request.
+Geometry and materials describe the physical sample. Fullmag converts these declarations to an FDM grid or FEM mesh while preserving object identity, region membership, material assignments and the requested mesh policy. If the selected realization cannot preserve them, it rejects the request.
 
-This page is the physics-level map of the complete path:
+The following sequence shows how a geometry declaration reaches the solver.
 
 ```text
 geometry object -> magnetic object -> object-owned region -> material assignment -> mesh policy
@@ -39,6 +36,8 @@ the intended membership relation:
 \qquad
 \Omega_i \cap \Omega_j = \varnothing \quad (i \ne j)
 ```
+
+The regions together cover the resolved magnetic domain. Distinct resolved regions do not overlap. The original shapes can overlap during authoring, so their priorities must be resolved before the partition is used.
 
 ```{figure} /_static/diagrams/geometry-regions-materials-realization.svg
 :alt: Three-panel diagram showing (a) CSG Box minus Cylinder with an ObjectRegion core override, object vs world coordinate frames, and spatial MaterialParameterField profile; (b) FDM Cartesian grid discretization with active masks and region indices; and (c) FEM single shared conforming domain with outer airbox Omega_a, hole boundary markers, and local core mesh grading.

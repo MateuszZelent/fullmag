@@ -86,6 +86,7 @@ a command is running.
 
 For a full FDM grid, the array axes are $z$, $y$, $x$, then the vector
 component. In this example the first plane contains the whole film.
+`grid[0, :, :, 0]` selects its $x$ component.
 
 ```pycon
 >>> field_vec = fm.field("m")

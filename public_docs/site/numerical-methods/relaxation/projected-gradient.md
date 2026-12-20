@@ -40,6 +40,8 @@ The effective-field tangent gradient and torque residual at active cell or node 
 \boldsymbol\tau_i=\mathbf m_i\times\mathbf H_{\mathrm{eff},i}.
 ```
 
+The projected field removes the component parallel to $\mathbf m_i$. Its negative gives the field-scaled energy gradient, and the torque gives the equilibrium residual.
+
 The normalized sphere retraction along a tangent search direction $\mathbf p_i$ (unpreconditioned
 $\mathbf p_i = -\mathbf g_i$, or exchange-mass preconditioned on FEM GPU) is
 
@@ -49,6 +51,8 @@ $\mathbf p_i = -\mathbf g_i$, or exchange-mass preconditioned on FEM GPU) is
 =\frac{\mathbf m_i+\lambda\mathbf p_i}
 {\lVert\mathbf m_i+\lambda\mathbf p_i\rVert_2}.
 ```
+
+Normalization returns each trial vector to the unit sphere. The search direction is tangent to the sphere at the accepted state.
 
 After an accepted step from $\mathbf m_{k-1}$ to $\mathbf m_k$, the raw magnetization and gradient
 differences are transported into the accepted tangent plane $T_{\mathbf m_k}\mathbb{S}^2$ via the
@@ -68,6 +72,8 @@ BB2 step selection using the energy metric $\langle\cdot,\cdot\rangle_E$:
 {\langle\mathbf y_k,\mathbf y_k\rangle_E}.
 ```
 
+$\mathbf s_k$ is the projected state change and $\mathbf y_k$ is the transported gradient change. The two ratios estimate a step size from their secant curvature. The policy checks the denominators and bounds the result.
+
 The Armijo sufficient-decrease acceptance condition is
 
 ```{math}
@@ -77,6 +83,8 @@ E(\mathbf m_{k+1})
 \qquad D_k<0,
 \qquad c_1=10^{-4}.
 ```
+
+$D_k$ is the directional derivative used by the line search. Its negative sign indicates descent, and the inequality requires a sufficient decrease in energy.
 
 The energy metric used by the FDM/shared policy is
 
@@ -88,6 +96,8 @@ The energy metric used by the FDM/shared policy is
 [\langle a,b\rangle_E]
 =\mathrm{J\,A^{-1}}[a][b].
 ```
+
+The metric weights each point by its saturation magnetization and integration volume. This weighting is important when magnetic cells have different volumes or materials.
 
 The weight $\mu_0M_{s,i}V_i$ has units $\mathrm{J\,A^{-1}}$. Therefore $\langle g,p\rangle_E$ has
 units $\mathrm{J\,A\,m^{-1}}$ when both operands are fields in $\mathrm{A\,m^{-1}}$, while

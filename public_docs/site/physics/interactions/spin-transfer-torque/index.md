@@ -11,10 +11,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (public-docs-physics-interactions-stt)=
 # Spin-transfer torque
 
-Spin-transfer torque (STT) is a non-conservative LLG source. Fullmag exposes local
-Slonczewski CPP/MTJ and Zhang–Li CIP models, plus canonical source-binding variants and
-stage-level runtime toggles (`set_spin_torque_enabled`). Legacy formula versions remain
-distinguishable in `ProblemIR`; they must not be relabelled as the canonical SI models.
+Spin-transfer torque (STT) describes angular momentum transferred from a spin-polarized current to magnetization. Fullmag adds it directly to the LLG rate. The Slonczewski and Zhang–Li models use different current geometries and torque laws. Their formula versions remain explicit in `ProblemIR`.
 
 (physics-spin-transfer-torque-problem-statement)=
 ## Physical problem
@@ -38,6 +35,8 @@ explicit LLG RHS exactly once:
 \frac{\mathbf T_G+\alpha\,\mathbf m\times\mathbf T_G}{1+\alpha^2}.
 ```
 
+The Gilbert source $\mathbf T_G$ enters the implicit equation. Solving for the time derivative mixes it with $\mathbf m\times\mathbf T_G$ and introduces the denominator $1+\alpha^2$. Apply this conversion once.
+
 A backend must not pre-convert the same source and then let the LLG layer convert it again.
 
 ## Slonczewski CPP/MTJ torque
@@ -55,7 +54,9 @@ For unit spin-polarization direction $\hat{\mathbf p}$ and oriented stack normal
 \mathbf m\times\hat{\mathbf p},
 ```
 
-where the canonical `slonczewski.fullmag.v2` prefactor and Slonczewski angular asymmetry factor are
+The damping-like term points along the part of the polarization perpendicular to $\mathbf m$. The field-like term points along $\mathbf m\times\hat{\mathbf p}$. Their coefficients set the signed rates.
+
+The canonical `slonczewski.fullmag.v2` prefactor and angular asymmetry factor are
 
 ```{math}
 :label: eq-public-spin-transfer-torque-stt-slonczewski-rates
@@ -70,6 +71,8 @@ J_\perp = \mathbf J_c\cdot\hat{\mathbf n}_{\mathrm{stack}},
 
 with $\Omega_{\mathrm{DL}} = -\Omega_J\,\epsilon_{\mathrm{DL}}(\mathbf m)$ (so that $\Omega_{\mathrm{DL}}\,\mathbf m\times(\hat{\mathbf p}\times\mathbf m) = +\Omega_J\,\epsilon_{\mathrm{DL}}\,\mathbf m\times(\mathbf m\times\hat{\mathbf p})$ in backend kernels) and $\Omega_{\mathrm{FL}} = \Omega_J\,\epsilon'$.
 Legacy `slonczewski.legacy_fullmag.v0` uses a factor of $2$ in the denominator of $\Omega_J$ and applies $\epsilon_{\mathrm{DL}}$ to both the damping-like and $\epsilon'$ field-like terms.
+
+The current component normal to the stack sets $\Omega_J$. The factor $\epsilon_{\mathrm{DL}}$ depends on the angle between the magnetization and the fixed-layer polarization.
 
 The canonical model uses a signed normal current density, an oriented stack normal, target
 $M_s$, and either a free-layer thickness or an explicitly resolved interface realization.
@@ -87,7 +90,9 @@ For conventional current density $\mathbf J_c$,
 \frac{g\mu_{\mathrm B}P}{2eM_s}\mathbf J_c ,
 ```
 
-and
+The vector $\mathbf u$ converts the conventional current density to the velocity scale used in the Zhang–Li term.
+
+The resulting Gilbert torque is
 
 ```{math}
 :label: eq-public-spin-transfer-torque-stt-zhang-li
@@ -98,6 +103,8 @@ and
 \beta\,\mathbf m\times
 [(\mathbf u\cdot\nabla)\mathbf m].
 ```
+
+The directional derivative measures how magnetization changes along $\mathbf u$. The first term transports the texture. The second, weighted by $\beta$, gives the non-adiabatic torque.
 
 The exact sign is tied to conventional charge current ($e > 0$) and the
 Fullmag LLG convention rather than electron-flow sign.

@@ -17,9 +17,12 @@ Model a 300 nm magnetic tunnel junction (MTJ) based on the INL Braga
 First relax the magnetization. Then measure how the junction responds to
 a field, a current and a radio-frequency drive.
 
-See {doc}`../python-api/interactions/mtj-interfaces` for the circuit and
-barrier parameters and {doc}`../python-api/interactions/inter-region-couplings`
-for exchange across the spacers.
+The stack uses exchange across the metallic spacers, a tunnel barrier and
+voltage-dependent magnetic anisotropy. The barrier model includes tunnelling
+magnetoresistance and spin-transfer torque. See
+{doc}`../python-api/interactions/mtj-interfaces` for the circuit and barrier
+parameters and {doc}`../python-api/interactions/inter-region-couplings` for
+exchange across the spacers.
 
 ## 1. Nominal Device Stack and Geometry ($d = 300\;\mathrm{nm}$)
 
@@ -33,7 +36,9 @@ for exchange across the spacers.
 | `Ta` spacer | $0.21$ | Strong ferromagnetic RKKY coupling ($J_1 > 0$) | `study.couplings.rkky` ($J_1 > 0$) |
 | `free_cofesib` (`CoFeSiB`) | $80.0$ | Thick amorphous vortex oscillator / pinning disk | `fm.texture.vortex` + `fm.fields.voronoi` |
 
-The composite free layer combines a high-TMR `2.0 nm` CoFeB interface layer with an `80 nm` CoFeSiB disk ($\beta = L / R \approx 0.55$) supporting a sub-GHz gyrotropic vortex mode.
+The composite free layer combines a `2.0 nm` CoFeB interface layer with an
+`80 nm` CoFeSiB disk. Its total thickness $L$ is about 0.55 times the disk
+radius $R$, supporting a sub-GHz gyrotropic vortex mode.
 
 ## 2. Build the stack and set up the sweeps
 

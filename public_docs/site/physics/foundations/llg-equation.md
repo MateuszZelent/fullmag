@@ -11,13 +11,13 @@ source_of_truth: packages/fullmag-py/src/fullmag/model/dynamics.py and backends/
 
 (public-docs-physics-foundations-llg-equation)=
 (foundation-llg-problem-statement)=
-# Landau–Lifshitz–Gilbert (LLG) Equation
+# Landau–Lifshitz–Gilbert equation
 
 (physics-foundations-llg-equation-problem-statement)=
 <!-- (problem-statement)= -->
 ## 1. Physical problem and overview
 
-The Landau–Lifshitz–Gilbert (LLG) equation is the foundational equation of motion for continuum micromagnetics in Fullmag. It governs the precessional and dissipative evolution of the reduced magnetization field $\mathbf{m}(\mathbf{x}, t)$ on the unit sphere $\|\mathbf{m}(\mathbf{x}, t)\|_2 = 1$ under the total effective magnetic field $\mathbf{H}_{\mathrm{eff}}(\mathbf{x}, t)$ and optional spin-torque contributions.
+The Landau–Lifshitz–Gilbert (LLG) equation describes how the magnetization direction changes in a magnetic field. The field causes precession, and damping turns the magnetization toward the field. Optional spin torques also change the direction. At each magnetic point the reduced magnetization $\mathbf{m}(\mathbf{x},t)$ has unit length.
 
 This document specifies:
 
@@ -39,6 +39,8 @@ Let $\Omega_m \subset \mathbb{R}^3$ denote the ferromagnetic support where $M_s(
 \|\mathbf{m}(\mathbf{x}, t)\|_2 = 1.
 ```
 
+The equation separates the fixed local magnitude $M_s$ from the direction $\mathbf{m}$. It applies in magnetic material, where $M_s>0$.
+
 In implicit Gilbert form with H-field gyromagnetic constant $\gamma_0 > 0$ and dimensionless Gilbert damping $\alpha \ge 0$, the local magnetization evolves according to
 
 ```{math}
@@ -49,6 +51,8 @@ In implicit Gilbert form with H-field gyromagnetic constant $\gamma_0 > 0$ and d
 +
 \alpha\,\mathbf{m} \times \frac{\partial \mathbf{m}}{\partial t}.
 ```
+
+The first cross product turns the magnetization around the effective field. The second term is Gilbert damping, which depends on the magnetization rate itself. This dependence makes the equation implicit.
 
 Taking the cross product of {eq}`eq-gilbert-implicit` with $\mathbf{m}$, using the vector triple product $\mathbf{m} \times (\mathbf{m} \times \mathbf{v}) = (\mathbf{m}\cdot\mathbf{v})\mathbf{m} - \|\mathbf{m}\|_2^2\mathbf{v}$, and enforcing $\mathbf{m}\cdot \partial_t \mathbf{m} = 0$ on the unit sphere yields the explicit Landau–Lifshitz–Gilbert right-hand side evaluated by Fullmag's time integrators:
 
@@ -66,6 +70,8 @@ s_{\mathrm{prec}}\,\mathbf{m} \times \mathbf{H}_{\mathrm{eff}}
 \boldsymbol{\tau}_{\mathrm{direct}}(\mathbf{m}, \mathbf{x}, t).
 ```
 
+Solving for the rate separates precession from damping. The factor $s_{\mathrm{prec}}$ enables precession during physical time evolution. The final term adds any direct torque rates in the explicit form.
+
 Here $s_{\mathrm{prec}} = 1$ for physical time-domain integration and $s_{\mathrm{prec}} = 0$ when pure-damping overdamped relaxation is selected (`llg_overdamped` with precession disabled), and $\boldsymbol{\tau}_{\mathrm{direct}}$ collects active spin-transfer, spin–orbit, and drift–diffusion transport torques after a single Gilbert-to-explicit conversion $(\mathbf{T}_G + \alpha\,\mathbf{m}\times\mathbf{T}_G)/(1+\alpha^2)$. When `fm.FrozenSpins` is active on a stage, the right-hand side is projected to zero ($\partial_t\mathbf{m}_i = \mathbf{0}$) on every frozen magnetic degree of freedom after torque assembly so frozen spins remain fixed while still participating in exchange, DMI, and demagnetizing interactions.
 
 For any conservative micromagnetic free energy $E[\mathbf{m}]$, the deterministic effective field is the negative variational derivative with respect to $\mu_0 \mathbf{M}$:
@@ -78,6 +84,8 @@ For any conservative micromagnetic free energy $E[\mathbf{m}]$, the deterministi
 \frac{\delta E[\mathbf{m}]}{\delta \mathbf{m}(\mathbf{x}, t)}.
 ```
 
+The derivative measures how the energy changes when the local magnetization direction changes. The factor $\mu_0 M_s$ converts this energy derivative per unit volume to a magnetic field strength.
+
 Because every term on the right-hand side of {eq}`eq-llg-explicit` is constructed as $\mathbf{m} \times (\cdots)$, the continuous dynamics strictly preserves the sphere constraint:
 
 ```{math}
@@ -88,6 +96,8 @@ Because every term on the right-hand side of {eq}`eq-llg-explicit` is constructe
 =
 0.
 ```
+
+The rate is perpendicular to $\mathbf{m}$, so the continuous equation preserves its length. A numerical time step can introduce small deviations, which the steppers control by normalization.
 
 Under a stationary external field and zero direct current torque ($\boldsymbol{\tau}_{\mathrm{direct}} = \mathbf{0}$), the micromagnetic free energy decreases monotonically along solutions of {eq}`eq-llg-explicit`:
 
@@ -101,6 +111,8 @@ Under a stationary external field and zero direct current torque ($\boldsymbol{\
 \,\mathrm{d}V
 \le 0.
 ```
+
+For nonnegative damping and a positive gyromagnetic ratio, the integrand is nonnegative. The minus sign therefore makes the energy decrease or remain constant. This conclusion requires a time-independent energy and no direct drive.
 
 ```{figure} /_static/diagrams/llg-precession-damping-sphere.svg
 :alt: Three-panel numerically computed diagram of LLG dynamics on the unit sphere S^2: (a) 3D helical precession trajectory (s_prec = 1) vs geodesic overdamped trajectory (s_prec = 0) and tangent precession/damping torque vectors; (b) monotonic free-energy decay and Larmor oscillation curves; and (c) discrete Runge-Kutta radial drift and renormalization back onto S^2.

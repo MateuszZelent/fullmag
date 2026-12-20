@@ -17,17 +17,12 @@ source_of_truth: "current public authoring, ProblemIR lowering, mesh realization
 (airbox-problem-statement)=
 ## Problem statement
 
-An airbox is the finite nonmagnetic exterior domain around magnetic geometry in an
-unstructured FEM shared-domain mesh. It is authored at study scope, not as an
-independent magnetic body. The outer geometry, region markers, conforming interfaces and
-outer-boundary marker are mesh data; a physical outer-boundary closure remains a separate
-solver decision.
+The airbox is the finite nonmagnetic region around the magnetic bodies in a shared FEM mesh. The study defines it at universe scope. Its geometry, region markers, interfaces and outer marker describe the mesh. The solver separately applies the outer-boundary condition.
 
 (airbox-governing-equations)=
 ## Governing equations
 
-For the scalar-potential demagnetization formulation on the shared magnetic-plus-air domain,
-the current-free exterior uses
+In the current-free magnetic and air regions, the scalar potential $u$ gives $\mathbf H_d=-\nabla u$. The field and magnetization $\mathbf M$ satisfy
 
 ```{math}
 :label: eq-airbox-poisson
@@ -36,7 +31,7 @@ the current-free exterior uses
 \qquad \mathbf{H}_d=-\nabla u.
 ```
 
-Exterior sizing can use geometric grading from a near-interface target $h_0$:
+The equation expresses zero divergence of the magnetic flux density after division by $\mu_0$. Set $\mathbf M=0$ in air. For a graded exterior mesh, the target size in layer $j$ grows from $h_0$ by a factor $r$ per layer and is capped at $h_{\mathrm{far}}$:
 
 ```{math}
 :label: eq-airbox-geometric-grading
