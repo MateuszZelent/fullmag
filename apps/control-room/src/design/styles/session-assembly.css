@@ -1,12 +1,19 @@
-/* Keep the server-rendered cover visible before showModal() promotes it to the top layer. */
-.fm-instance-stage:has(dialog.fm-assembly:not([open])) {
-  /* The adjacent tab strip uses z-index 2 before the dialog is in the top layer. */
+/* Independent two-stage startup host layout. No stacking context is created here
+   so dialog.fm-assembly stays above every shell layer without showModal(). */
+.fm-startup-root,
+.fm-startup-app {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+/* Keep standalone inline SessionAssembly (e.g. session reconnect / tests) above tab strips. */
+.fm-instance-stage:has(dialog.fm-assembly) {
   z-index: 3;
 }
 dialog.fm-assembly {
   position: fixed;
   inset: 0;
-  z-index: var(--fm-z-dialog);
+  z-index: calc(var(--fm-z-toast) + 20);
   box-sizing: border-box;
   width: 100%;
   height: 100dvh;
@@ -46,6 +53,7 @@ dialog.fm-assembly::backdrop {
 .fm-assembly__brand span {
   width: 26px;
   height: 26px;
+  border-radius: 6px;
   background: url("/brand/fullmag-logo-vector.svg") center / contain no-repeat;
 }
 .fm-assembly__hud [data-assembly-phase]:empty::before {
@@ -109,7 +117,7 @@ dialog.fm-assembly::backdrop {
   opacity: 0;
 }
 .fm-assembly__stage canvas:not([data-interactive]) ~ .fm-assembly__controls,
-.fm-assembly:not([open]) .fm-assembly__actions {
+.fm-assembly:not([data-hydrated]) .fm-assembly__actions {
   visibility: hidden;
 }
 @keyframes fm-assembly-trace {
@@ -124,6 +132,9 @@ dialog.fm-assembly::backdrop {
   .fm-assembly__guide {
     transition: opacity 240ms ease-out;
   }
+}
+.fm-assembly__stage canvas[data-animated] + .fm-assembly__guide {
+  transition: opacity 240ms ease-out;
 }
 .fm-assembly__stage canvas:active {
   cursor: grabbing;
@@ -147,15 +158,23 @@ dialog.fm-assembly::backdrop {
   position: absolute;
   inset: auto auto 8px 8px;
   display: flex;
+  align-items: center;
   gap: 4px;
 }
 .fm-assembly__controls button {
   min-width: 34px;
   min-height: 34px;
 }
+.fm-assembly__controls .fm-assembly__play-anyway {
+  padding-inline: 10px;
+  gap: 6px;
+  margin-left: 4px;
+  font-size: 12px;
+}
+.fm-assembly__stage canvas:not([data-reduced-motion]) ~ .fm-assembly__controls [data-assembly-action="play-anyway"],
 .fm-assembly__stage canvas:not([data-animated]) ~ .fm-assembly__controls [data-assembly-action="pause"],
-.fm-assembly__stage canvas:not([data-paused]) ~ .fm-assembly__controls .lucide-play,
-.fm-assembly__stage canvas[data-paused] ~ .fm-assembly__controls .lucide-pause {
+.fm-assembly__stage canvas:not([data-paused]) ~ .fm-assembly__controls [data-assembly-action="pause"] .lucide-play,
+.fm-assembly__stage canvas[data-paused] ~ .fm-assembly__controls [data-assembly-action="pause"] .lucide-pause {
   display: none;
 }
 .fm-assembly__copy {
