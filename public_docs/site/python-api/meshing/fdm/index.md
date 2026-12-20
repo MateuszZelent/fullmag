@@ -12,15 +12,12 @@ owner: fullmag-public-docs
 (python-api-meshing-fdm-problem-statement)=
 ## Problem statement
 
-Use `FDM(...)` to define cell sizes and optional grid settings for
-individual magnets. The planner determines the grid shape, origin,
-active cells and how the layers share a grid for convolution.
+Use `FDM(...)` to set cell sizes and optional grid policies. The planner derives each magnet's grid shape, origin and active cells, then resolves the layout used for convolution.
 
 (python-api-meshing-fdm-governing-equations)=
 ## Governing equations
 
-The FDM solver samples magnetization at cell centres. The spacing
-sets the distances between samples in the discrete field operators.
+FDM samples magnetization at cell centres. The spacing determines the distances between samples in the discrete field operators.
 
 (python-api-meshing-fdm-symbols-and-si-units)=
 ## Symbols and SI units

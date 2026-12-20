@@ -14,16 +14,12 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-geometry-boolean-operations-problem-statement)=
 ## Problem statement
 
-Boolean CSG operations (`Union`, `Difference`, `Intersection`, `Xor`) and solid modifiers
-(`SlicePlane`, `Array3D`) preserve operand structure in `ProblemIR` without performing hidden
-meshing at construction time. Every geometry primitive and composite node also supports Python CSG
-operators (`\|`, `+`, `-`, `&`, `^`) and fluent composition methods (`.union`, `.subtract`,
-`.intersect`, `.xor`, `.slice_plane`, `.array_3d`).
+Build a solid from existing shapes with `Union`, `Difference`, `Intersection` or `Xor`. Python operators `|`, `+`, `-`, `&` and `^` provide the same operations. A `SlicePlane` clips a shape and `Array3D` repeats it. These operations preserve the operand tree in `ProblemIR` until meshing.
 
 (python-api-geometry-boolean-operations-governing-equations)=
 ## Governing equations
 
-Boolean operators define set-theoretic solid domains in $\mathbb{R}^3$:
+The operators combine sets of points in three-dimensional space. A union keeps points in either solid, an intersection keeps points in both, and a difference removes the tool from the base. Exclusive union keeps points in exactly one solid. In the slice equation, $\mathbf{p}_0$ is a point on the plane and $\hat{\mathbf{n}}$ is its unit normal. The selected side determines the sign of the inequality. The operators give the following domains in $\mathbb{R}^3$:
 
 - `Union` (`a \| b` or `a + b`): $\Omega_{\mathrm{union}} = \Omega_a \cup \Omega_b$
 - `Difference` (`a - b`): $\Omega_{\mathrm{diff}} = \Omega_{\mathrm{base}} \setminus \Omega_{\mathrm{tool}}$
@@ -139,7 +135,7 @@ or `"child"`/`"axes"`/`"merge_overlapping"`).
 ## Round-trip and failure semantics
 
 `requested intent` preserves the full recursive CSG and modifier tree in `ProblemIR` independently of
-`resolved execution`. `Validation errors` reject non-geometry operands, zero slice normals, invalid
+`resolved execution`. Validation errors identify non-geometry operands, zero slice normals, invalid
 `keep_side`, or non-positive array counts, while `unsupported combinations` (such as degenerate
 empty cuts during meshing) fail closed at the mesher or backend boundary.
 

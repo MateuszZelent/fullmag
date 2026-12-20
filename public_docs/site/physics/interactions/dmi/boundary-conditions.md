@@ -36,10 +36,9 @@ where $\mathbf{n}_s$ is the outward surface normal and $\hat{\mathbf{n}}$ is the
 interface-symmetry normal. For $\hat{\mathbf{n}}=\hat{\mathbf{z}}$ this reduces to the
 Rohart–Thiaville condition.
 
-This boundary condition is physically significant: it modifies the equilibrium magnetization
-at the sample edges and determines the boundary twist of chiral domain walls and skyrmions.
-For strong DMI ($\lvert D\rvert/(2A)$ comparable to the inverse sample width), the boundary condition
-lifts the edge magnetization toward the interface normal.
+The exchange derivative normal to the surface balances the chiral term. The two normals describe the interface symmetry and the sample surface, respectively.
+
+This condition can tilt the magnetization at a sample edge. The direction and size of the tilt depend on the DMI sign, exchange stiffness and edge orientation. The tilt affects the shape of nearby domain walls and skyrmions.
 
 (dmi-boundary-problem-statement)=
 ## Physical domain and scope
@@ -77,6 +76,8 @@ The combined exchange-plus-bulk-DMI natural boundary term is
 \qquad\text{on }\partial\Omega_m.
 ```
 
+For isotropic bulk DMI, the surface correction is proportional to $\mathbf m\times\mathbf n_s$. It balances the exchange derivative at a free boundary.
+
 This is the isotropic analogue: the DMI surface correction is a tangential rotation
 proportional to the DMI constant and the surface normal.
 
@@ -97,6 +98,8 @@ $\mathbf{n}_s = (n_{s,x}, n_{s,y}, n_{s,z})^{\mathsf T}$ yields the third natura
 \qquad\text{on }\partial\Omega_m.
 ```
 
+The rotated term depends on the $x$ and $y$ components of the surface normal. It vanishes on faces normal to $z$.
+
 Because $w_{\mathrm{rot}}$ differentiates only in $x$ and $y$, top and bottom faces with
 $\mathbf{n}_s = \pm\hat{\mathbf{z}}$ reduce to homogeneous Neumann ($\partial_z\mathbf{m}=\mathbf{0}$),
 while lateral open faces with $n_{s,x}\neq 0$ or $n_{s,y}\neq 0$ carry the chiral bimeron
@@ -111,6 +114,8 @@ The DMI boundary condition introduces a characteristic length
 :label: eq-dmi-bc-length
 \ell_{\mathrm{DMI}} = \frac{2A}{\lvert D\rvert}
 ```
+
+The ratio $2A/|D|$ gives a characteristic length for the boundary rotation when $D\ne0$. The actual tilt also depends on the surface orientation and the magnetic state.
 
 that sets the inverse boundary rotation slope ($\lvert\partial_\nu\theta\rvert^{-1}$), while the inward edge-canting
 tail in an exchange–anisotropy film decays over the exchange recovery length

@@ -10,11 +10,7 @@ source_of_truth: docs/physics/0430-fem-dipolar-demag-mfem-gpu-foundations.md
 (public-docs-physics-interactions-demagnetization-fem-poisson-airbox)=
 # FEM Poisson airbox demagnetization
 
-This chapter describes the shared-domain FEM realization of demagnetization. It is not a
-generic statement that an airbox is present: the magnetic region, the air region, the outer
-boundary marker, the boundary operator, the scalar-potential polynomial order (`P1` vs `P2`),
-the linear-solver strategy (`auto`, `cg_amg`, or `cudss`), the field recovery, and the energy
-reduction are all part of the numerical problem. A run is only reproducible when these choices and
+This chapter describes FEM demagnetization on a mesh containing the magnetic body and surrounding air. The outer boundary, potential order, linear solver and field recovery determine the numerical problem. Record their resolved values to reproduce a run. A run is only reproducible when these choices and
 their resolved values are recorded. For GPU solver throughput, VRAM scaling, and A/B benchmarks,
 see {ref}`numerical-methods-performance-fem-gpu-demag`.
 
@@ -41,6 +37,8 @@ demagnetizing field
 \mathbf H_{\mathrm d}=-\nabla u.
 ```
 
+The scalar potential $u$ has units of amperes. Its negative spatial gradient gives the demagnetizing field in A/m.
+
 The airbox is a bounded approximation to the unbounded magnetostatic exterior. Its position,
 shape, boundary marker, and mesh resolution therefore influence the computed field. The airbox
 must be part of the shared conforming mesh for the Poisson realization; a body-only mesh is not a
@@ -66,6 +64,8 @@ The magnetostatic equations in a source-free, quasistatic region are
 \nabla\cdot\left(\mathbf H_{\mathrm d}+\mathbf M\right)=0.
 ```
 
+These equations express zero curl of the field and zero divergence of the magnetic flux density in the source-free quasistatic problem.
+
 With $\mathbf H_{\mathrm d}=-\nabla u$, the potential equation used by the FEM right-hand-side
 assembly is
 
@@ -75,6 +75,8 @@ assembly is
 \qquad
 \mathbf M=\mathbf 0\quad\text{in }\Omega_a\setminus\Omega_m.
 ```
+
+Substituting the potential into the flux condition gives the Poisson equation. Magnetization is zero in the air elements.
 
 The weak problem is obtained by multiplying the strong equation by a test function $v$ and
 integrating by parts. For a Robin airbox closure it is
@@ -87,6 +89,8 @@ integrating by parts. For a Robin airbox closure it is
 \qquad\forall v\in V.
 ```
 
+The test function $v$ weights the potential equation. Integration by parts gives a volume stiffness term and a Robin surface term. The magnetic source appears only over $\Omega_m$.
+
 The Robin condition is
 
 ```{math}
@@ -95,6 +99,8 @@ The Robin condition is
 \qquad
 \partial_n u=\mathbf n\cdot\nabla u.
 ```
+
+The coefficient $\beta$ relates the outward derivative to the potential at the outer boundary. The condition approximates the unbounded exterior.
 
 For a Dirichlet airbox closure, the trial and test spaces satisfy $u=0$ and $v=0$ on the
 essential boundary $\Gamma_a$, and the weak form has no Robin surface term:
@@ -106,6 +112,8 @@ essential boundary $\Gamma_a$, and the weak form has no Robin surface term:
 \qquad\forall v\in V_0.
 ```
 
+For Dirichlet closure, both the trial and test functions vanish on the selected boundary. The surface term therefore vanishes.
+
 The implementation derives the effective Robin coefficient from a dimensionless coefficient $c$
 and a mesh reference radius $R_\star$:
 
@@ -116,6 +124,8 @@ and a mesh reference radius $R_\star$:
 R_\star=\frac12\max_{d\in\mathcal A_{\mathrm{open}}}
 \left(x_{d,\max}-x_{d,\min}\right).
 ```
+
+The solver computes $\beta$ from a dimensionless factor and a reference length. The reference length uses the largest extent among the open axes.
 
 The open-axis set excludes periodic axes. If no open axis is available, the implementation falls
 back to the largest mesh extent for the reference scale. This is a solver-internal boundary
@@ -130,6 +140,8 @@ E_{\mathrm d}
 \mathbf M\cdot\mathbf H_{\mathrm d}\,\mathrm dV.
 ```
 
+The energy is recovered from the field inside the magnetic material. The factor $1/2$ accounts for the self-interaction.
+
 For the converged Robin weak solution, testing the weak form with $v=u$ gives the equivalent
 potential identity
 
@@ -141,6 +153,8 @@ E_{\mathrm d}
 +\beta\int_{\Gamma_a}u^2\,\mathrm dS
 \right).
 ```
+
+Taking the test function equal to the converged potential gives the same energy in terms of its gradient and the Robin boundary contribution.
 
 Fullmag reports the first expression from the magnetization and recovered field (and cross-checks
 the variational form $\frac{\mu_0}{2} b^{\mathsf T}\widehat u$ in mixed P1/P2 telemetry). It does
@@ -163,6 +177,8 @@ B = \min\!\left(M_{\mathrm{free}} - M_{\mathrm{margin}},\; B_{\mathrm{cap}}\righ
 \hat{M}_{\mathrm{peak}} \le B.
 ```
 
+The allowed budget leaves a margin in free device memory and respects the configured cap. Direct factorization starts only if the estimated peak fits.
+
 When executing via `hypre_krylov` (under `gpu_strategy="cg_amg"` or after an `"auto"` VRAM
 fallback) on strictly advancing explicit RK stages ($t_{\mathrm{eval}} > t_{\mathrm{last}}$ and
 $\Delta t_n / \Delta t_{n-1} \le 2$), Fullmag constructs a two-step linear initial iterate before
@@ -176,12 +192,16 @@ PCG/GMRES:
 \alpha = \frac{t_{\mathrm{eval}} - t_n}{t_n - t_{n-1}}.
 ```
 
+The initial iterate extrapolates from two earlier potentials. The factor $\alpha$ scales their difference by the ratio of the time intervals.
+
 Every direct and Krylov solve is independently certified in the Euclidean norm:
 
 ```{math}
 :label: eq-fem-poisson-residual-cert
 \rho = \frac{\lVert A_{\mathrm R}\widehat u - b \rVert_2}{\lVert b \rVert_2} \le \tau_{\mathrm{rel}}.
 ```
+
+The residual compares the computed solution with the right-hand side. Meeting $\tau_{\mathrm{rel}}$ checks the linear solve for this matrix and source.
 
 ```{figure} /_static/diagrams/demag-fem-poisson-airbox-closures.svg
 :alt: Two-panel diagram of FEM Poisson airbox demagnetization: (a) conforming shared-domain tetrahedral topology Omega_m subset Omega_a with geometrically graded airbox layers, outer boundary marker Gamma_a, and Robin versus Dirichlet weak-form closures; (b) numerically computed normalized potential u(r)/(M_s a) for a uniformly magnetized sphere in a finite airbox R_box = 2.4 a comparing exact 1/r^2 open decay with Dirichlet u=0 and first-order Robin closures.
@@ -484,6 +504,8 @@ A_{\mathrm R}\widehat u=b,
 \qquad
 A_{\mathrm R}=K+\beta B_{\Gamma}.
 ```
+
+The Robin system adds a boundary matrix to the volume stiffness matrix. The coefficient $\beta$ sets the strength of the boundary contribution.
 
 For Dirichlet, essential true degrees of freedom are eliminated from $K\widehat u=b$ according
 to the marked outer boundary.

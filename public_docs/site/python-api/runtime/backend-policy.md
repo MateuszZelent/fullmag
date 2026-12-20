@@ -12,10 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-backend-policy-problem-statement)=
 ## Contract
 
-Set the solver family, device, precision and execution mode for a run.
-Use `ExecutionProfile` to reuse settings and `ComputeResources` to request
-CPU, GPU and memory resources. See {ref}`numerical-methods-performance`
-for measurements on specific hardware.
+Set the solver family, device, precision and execution mode for a run. Reuse a set of settings with `fm.ExecutionProfile` and request CPU, GPU and memory resources with `fm.ComputeResources`. For measurements on specific hardware, see {ref}`numerical-methods-performance`.
 
 (python-api-runtime-backend-policy-governing-equations)=
 ## Governing equations

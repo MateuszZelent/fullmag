@@ -10,7 +10,7 @@ source_of_truth: explicit-runge-kutta, adaptive-stepping, tangent-plane-methods
 (public-docs-numerical-methods-time-integration-root)=
 # Time Integration
 
-Time integration advances the semi-discrete Landau–Lifshitz–Gilbert (LLG) equation {doc}`../../physics/foundations/llg-equation` across ordered time-evolution and relaxation stages while preserving the unit-sphere magnetization constraint $\|\mathbf{m}_i\|_2 = 1$ on active magnetic degrees of freedom.
+Time integration advances the semi-discrete Landau–Lifshitz–Gilbert (LLG) equation {doc}`../../physics/foundations/llg-equation` across ordered time-evolution and relaxation stages. The methods preserve the unit-sphere magnetization constraint $\|\mathbf{m}_i\|_2 = 1$ on active magnetic degrees of freedom.
 
 ```{toctree}
 :maxdepth: 1

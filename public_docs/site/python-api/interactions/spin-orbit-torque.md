@@ -13,14 +13,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (sot-api-problem-statement)=
 ## Problem statement
 
-Prescribed spin–orbit torque (SOT) is authored canonically through `fm.PrescribedSpinOrbitTorque` (`prescribed_sot.v1`) paired with a typed target (`fm.RegionRef`), a typed drive (`fm.SignedScalarDrive` with optional `TimeEnvelope`, or `fm.VectorCurrentDrive` bound to a `CurrentTransport` module), and registered via `study.spin_torque(module)`. A deprecated compatibility alias `fm.SpinOrbitTorque(...)` remains available and lowers unconditionally to `PrescribedSpinOrbitTorque`.
+Prescribed spin–orbit torque (SOT) adds a local torque from a specified current and polarization. Create `fm.PrescribedSpinOrbitTorque` with a target and either `fm.SignedScalarDrive` or `fm.VectorCurrentDrive`, then register it with `study.spin_torque(module)`. The latter drive can project a named current-transport solution. The older `fm.SpinOrbitTorque` alias lowers to the same module.
 
 This page covers the complete Python authoring contract for prescribed SOT, both drive types, and all canonical `TimeEnvelope` classes.
 
 (python-api-interactions-spin-orbit-torque-governing-equations)=
 ## Governing equations
 
-Prescribed spin–orbit torque applies damping-like ($\xi_{\mathrm{DL}}$) and field-like ($\xi_{\mathrm{FL}}$) torques proportional to an injected charge current density $\mathbf{J}_c$ over a free layer of thickness $t_F$: $\mathbf{T}_{\mathrm{SOT}} \propto \frac{\hbar}{2 e M_s t_F}\big[\xi_{\mathrm{DL}}\,\mathbf{m}\times(\mathbf{m}\times\hat{\boldsymbol{\sigma}}) + \xi_{\mathrm{FL}}\,\mathbf{m}\times\hat{\boldsymbol{\sigma}}\big]$. Full continuum definitions, sign conventions, and formula versioning are documented in {doc}`../../physics/interactions/spin-orbit-torque/index`.
+The damping-like term is proportional to $\frac{\hbar}{2eM_st_F}\xi_{\mathrm{DL}}\,\mathbf{m}\times(\mathbf{m}\times\hat{\boldsymbol{\sigma}})$ and the field-like term to $\frac{\hbar}{2eM_st_F}\xi_{\mathrm{FL}}\,\mathbf{m}\times\hat{\boldsymbol{\sigma}}$. Both are driven by the signed charge-current density. The unit vector $\hat{\boldsymbol{\sigma}}$ gives the spin polarization, and the cross products set the torque directions. The thickness $t_F$ converts the injected angular momentum to a contribution per magnetic volume. See {doc}`../../physics/interactions/spin-orbit-torque/index` for sign conventions and formula versions.
 
 (python-api-interactions-spin-orbit-torque-symbols-and-si-units)=
 ## Symbols and SI units
@@ -145,7 +145,7 @@ vector_ir = sot_vec.to_ir_module()
 (python-api-interactions-spin-orbit-torque-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves target references, drive records, `TimeEnvelope` definitions, efficiencies, and thickness in `ProblemIR` independently of `resolved execution`. `Validation errors` reject untyped targets/drives, zero or parallel drive axes, non-positive `free_layer_thickness_m`, invalid envelope bounds, or deprecated alias misuse. `Unsupported combinations` (such as tabulated envelopes or vector-current bindings on unimplemented lanes) fail closed at planning.
+ProblemIR records the requested intent, including target references, drive records, `TimeEnvelope` definitions, efficiencies, and thickness in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify untyped targets/drives, zero or parallel drive axes, non-positive `free_layer_thickness_m`, invalid envelope bounds, or deprecated alias misuse. `Unsupported combinations` (such as tabulated envelopes or vector-current bindings on unimplemented lanes) fail closed at planning.
 
 (python-api-interactions-spin-orbit-torque-discrete-realization)=
 ## Discrete realization

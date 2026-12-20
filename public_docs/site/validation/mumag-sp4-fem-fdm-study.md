@@ -79,6 +79,11 @@ damped Landau–Lifshitz–Gilbert equation in explicit Landau–Lifshitz form:
 \qquad \mathbf{r} \in \Omega_{\mathrm{m}},
 ```
 
+Here $\gamma_0$ is the gyromagnetic coefficient for fields in $\mathrm{A/m}$ and
+$\alpha$ is the dimensionless Gilbert damping. The first cross product describes
+precession around $\mathbf{H}_{\mathrm{eff}}$. The second term damps the motion.
+
+
 subject to the homogeneous natural exchange boundary condition
 $\partial_n \mathbf{m} = \mathbf{0}$ on $\partial\Omega_{\mathrm{m}}$. The total micromagnetic
 Gibbs free energy combines symmetric Heisenberg exchange, magnetostatic self-energy, and external
@@ -103,6 +108,12 @@ whose variational derivative yields the effective magnetic field:
   + \frac{\mathbf{B}_{\mathrm{ext}}}{\mu_0}.
 ```
 
+The exchange term depends on spatial variations of $\mathbf{m}$, while
+$\mathbf{H}_{\mathrm{d}}$ is the field produced by the magnetization itself. The
+applied field $\mathbf{B}_{\mathrm{ext}}$ is given in tesla. Dividing by $\mu_0$ puts
+it in the same units as the other fields.
+
+
 The stray/demagnetizing field $\mathbf{H}_{\mathrm{d}} = -\nabla\phi$ derives from the
 magnetostatic scalar potential $\phi$ satisfying the open-boundary transmission problem on
 $\mathbb{R}^3$:
@@ -118,6 +129,12 @@ $\mathbb{R}^3$:
 [\![ \partial_n \phi ]\!] = M_s \mathbf{m}\cdot\mathbf{n} \;\text{on } \partial\Omega_{\mathrm{m}},
 ```
 
+The potential is continuous at the magnetic boundary. In the jump condition,
+$\mathbf{n}$ points out of the magnetic region and the jump is the interior normal
+derivative minus the exterior one. The potential produces the demagnetizing field
+through $-\nabla\phi$.
+
+
 with decay $\phi(\mathbf{r}) = \mathcal{O}(\lVert\mathbf{r}\rVert^{-2})$ as
 $\lVert\mathbf{r}\rVert \to \infty$. The characteristic magnetostatic exchange length that governs
 domain-wall widths and spatial resolution requirements is:
@@ -128,6 +145,11 @@ domain-wall widths and spatial resolution requirements is:
 = \sqrt{\frac{2 \times 13 \times 10^{-12}}{4\pi \times 10^{-7} \times (8.0 \times 10^5)^2}}
 \approx 5.6858\;\mathrm{nm}.
 ```
+
+The exchange length compares the exchange cost of spatial variation with the
+magnetostatic energy scale. Resolving variations on this scale is an important
+mesh check.
+
 
 ### 1.2 Two-stage protocol and observables
 
@@ -163,6 +185,12 @@ at $t = t_0$:
 = \sqrt{\frac{1}{N_t}\sum_{k=1}^{N_t}
   \left(\frac{\langle m_i \rangle(t_k) - \mu_{\mathrm{ref}, i}(t_k)}{\sigma_{\mathrm{ref}, i}(t_k)}\right)^2}.
 ```
+
+The first expression averages each magnetization component over the magnetic volume $V$.
+The normalized root-mean-square error $\mathrm{nRMS}_i$ compares component $i$ at the
+$N_t$ sampled times with the reference mean $\mu_{\mathrm{ref},i}$, using the reference
+spread $\sigma_{\mathrm{ref},i}$ at each time as the scale.
+
 
 In FullMag FEM, $\langle \mathbf{m} \rangle(t)$ is computed using native lumped-volume
 $M_s \times V_a$ quadrature weights (never unweighted nodal averages), matching the continuum

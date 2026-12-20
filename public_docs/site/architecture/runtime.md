@@ -24,10 +24,10 @@ Build files stay in Docker volumes and BuildKit.
 3. WebSocket events tell clients which resources changed. Clients request
    the data they need over HTTP.
 
-Small requests and status records use JSON. Large arrays use binary formats.
-For example, `FMVP` carries field samples, `FMMT` carries mesh topology and
-`FMTB` carries table rows. The browser can reuse the mesh while the
-magnetization changes at each time step.
+Small requests and status records use JSON. Large arrays use binary formats
+to carry field samples (`FMVP`), mesh connectivity (`FMMT`) and table rows
+(`FMTB`). The browser can reuse the mesh while the magnetization changes
+at each time step.
 
 ## Before and after a run
 

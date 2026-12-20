@@ -32,16 +32,13 @@ Before choosing a mesh generator, check four separate things:
 - **solver support**: the element/cell families and boundary semantics accepted by the selected
   backend, device and physical interaction set.
 
-A setting is production-safe only when all four agree. Authoring a prism request does not prove
-that prisms were generated; generating a valid CPU mesh does not prove that every GPU operator
-supports its cell families.
+Check all four before production. A prism request needs a realized topology report, and each GPU operator needs support for the resulting cell families.
 
 ## Scientific and numerical model
 
 ### FDM scientific invariants
 
-An FDM grid stores the magnetization on a Cartesian lattice with cell dimensions
-$\Delta x$, $\Delta y$ and $\Delta z$. Cell centers are
+An FDM grid stores magnetization at the centres of Cartesian cells. The centre of cell $(i,j,k)$ is offset from the grid origin $\mathbf r_0$ by half a cell in each direction:
 
 ```{math}
 :label: eq-meshing-fdm-cell-centres-index
@@ -59,8 +56,7 @@ the smallest geometric feature and the desired boundary accuracy. The exchange-l
 \ell_{\mathrm{ex}}=\sqrt{\frac{2A}{\mu_0M_s^2}}
 ```
 
-is a useful initial guide, but final values require a grid-refinement study. A one-cell film thickness
-is a thickness-averaged discretization; it cannot represent a nonuniform mode across the thickness.
+compares exchange stiffness $A$ with the magnetostatic energy scale set by $M_s$ and $\mu_0$. Use it to choose an initial spacing, then check convergence. A film represented by one cell through its thickness cannot resolve variation across that thickness.
 
 
 ### FEM scientific invariants
@@ -94,9 +90,7 @@ interfaces and through-thickness modes can demand a smaller local size.
 
 ## Cost models
 
-For an FDM grid with $N_xN_yN_z=N$ active lattice sites, local interactions scale approximately
-as $O(N)$ and FFT demagnetization as $O(N\log N)$, with padding and periodic-image choices
-contributing to memory. For FEM, assembly is approximately linear in the number of cells, while
+For a rectangular FDM allocation of $N=N_xN_yN_z$ cells, local stencils scale approximately as $O(N)$ and FFT demagnetization as $O(N\log N)$ for a fixed padding ratio. Padding and periodic images also affect memory and kernel construction. For FEM, assembly is approximately linear in the number of cells, while
 magnetostatic and linear-solver cost depend strongly on the airbox, polynomial order, conditioning
 and preconditioner.
 
@@ -241,8 +235,7 @@ sampling fixed. Let $Q_h$ denote the observable for characteristic size $h$. Rep
 \qquad \rho>1,
 ```
 
-with a documented scale for observables that can cross zero. For dynamics, compare resonance
-frequency, linewidth and mode profile; for relaxation, compare total energy and texture; for demag,
+Here $\rho$ is the refinement ratio, and $Q_{\mathrm{scale}}$ is a positive reference scale that prevents division by a value near zero. For dynamics, compare resonance frequency, linewidth and mode profile; for relaxation, compare total energy and texture; for demag,
 compare field/energy and verify that moving the outer boundary does not change the result beyond the
 chosen tolerance.
 

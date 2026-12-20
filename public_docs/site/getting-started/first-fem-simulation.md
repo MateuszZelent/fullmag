@@ -12,7 +12,8 @@ owner: fullmag-public-docs
 Relax the {doc}`same film as in the FDM example <first-fdm-simulation>`
 on a tetrahedral mesh. The magnet is $80 \times 120 \times 8\ \mathrm{nm}$.
 The surrounding air lets the solver calculate the demagnetizing field
-with a scalar potential.
+with a scalar potential. The field extends outside the magnet, so the
+outer boundary of the air mesh also affects the approximation.
 
 ## Author the study
 

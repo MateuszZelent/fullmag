@@ -10,8 +10,8 @@ owner: fullmag-public-docs
 # Mesh Build Lifecycle
 
 **Apply** saves mesh settings. **Build** creates a grid or mesh from
-the saved settings. After changing geometry or mesh settings, check
-whether the previous mesh is still current.
+the saved settings. After changing geometry or mesh settings, compare the
+mesh revision with the current model before running a study.
 
 | Action | What happens |
 |---|---|

@@ -36,10 +36,9 @@ If you see a revision conflict (`409`), review the new values and
 reapply the changes you still want. When the domain, solver or scene
 changes between **Apply** and **Compute**, check the inputs again.
 
-A command can be accepted while a job is still running. Check **Jobs**
-for completion and **Problems** or **Logs** for errors. If a mesh build
-failed, the last successful mesh can still be visible. Check its revision
-before using it.
+An accepted command can still be running. Check **Jobs** for completion
+and **Problems** or **Logs** for errors. If a mesh build failed, the viewport
+can still show the last successful mesh. Check its revision before using it.
 
 ## Work with a Python session
 

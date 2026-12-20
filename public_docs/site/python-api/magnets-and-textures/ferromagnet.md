@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-magnets-and-textures-ferromagnet-problem-statement)=
 ## Contract
 
-`Ferromagnet` binds one geometry, one magnetic material, an initial state, optional object-local
-mesh/region data, and object-scoped constraints. The stage-first `study.geometry(...)` facade is
-the normal user workflow; the constructor remains the canonical class API and serialization owner.
+`Ferromagnet` owns one magnetic geometry, its material and its initial state. It can also carry a mesh policy, regions and constraints. In a stage-first study, create it through `study.geometry(...)`.
 
 (python-api-magnets-and-textures-ferromagnet-governing-equations)=
 ## Governing equations

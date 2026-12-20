@@ -21,7 +21,7 @@ for the end-to-end authoring-to-execution pipeline.
 | $M_s$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
 | $\mathbf{H}$ | magnetic field | $\mathrm{A\,m^{-1}}$ |
 | $\mathbf{B}$ | magnetic flux density | $\mathrm{T}$ |
-| $\mu_0$ | vacuum permeability ($4\pi\times 10^{-7}$) | $\mathrm{N\,A^{-2}}$ |
+| $\mu_0$ | vacuum permeability (approximately $4\pi\times 10^{-7}$) | $\mathrm{N\,A^{-2}}$ |
 | $\gamma_{\mu_0}$ | reduced gyromagnetic constant ($\mu_0\lvert\gamma_e\rvert \approx 2.211\times 10^5$) | $\mathrm{m\,(A\,s)^{-1}}$ |
 | $A$ | exchange stiffness | $\mathrm{J\,m^{-1}}$ |
 | $t$ | simulation time | $\mathrm{s}$ |

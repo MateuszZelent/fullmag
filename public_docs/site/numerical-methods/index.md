@@ -9,7 +9,7 @@ owner: fullmag-public-docs
 (public-docs-numerical-methods-root)=
 # Numerical methods
 
-Choose the method that matches your question. These pages explain what each method computes, how to configure it in Python, and which execution lanes are supported.
+Choose a method by the quantity you want to compute. Each page describes the calculation, its Python settings and the supported solver and device combinations. FDM uses a Cartesian grid. FEM represents the domain with finite elements.
 
 | Method | Use it to |
 | --- | --- |

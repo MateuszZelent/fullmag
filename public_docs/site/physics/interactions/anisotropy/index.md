@@ -22,7 +22,7 @@ cubic
 (physics-anisotropy-problem-statement)=
 ## Physical problem
 
-Magnetocrystalline anisotropy adds an orientation-dependent energy density whose minimum aligns the magnetization with preferred crystal axes (`uniaxial` or `cubic` symmetry). This overview connects the continuum anisotropy energy and effective field to Fullmag's material-owned authoring, `ProblemIR` serialization, planner resolution, and executable backend lanes.
+Magnetocrystalline anisotropy makes the energy depend on the direction of magnetization relative to the crystal. The lowest energy may occur along an axis, in a plane or on a cone. The following equations describe the uniaxial and cubic models used by Fullmag.
 
 (physics-anisotropy-governing-equations)=
 ## Governing equations
@@ -34,12 +34,16 @@ Let $q=\mathbf m\cdot\hat{\mathbf u}$. The **implemented Fullmag convention** is
 w_{\mathrm u}=-K_{u1}q^2-K_{u2}q^4 .
 ```
 
+Here $q$ is the projection of the magnetization onto the unit easy axis. The coefficients $K_{u1}$ and $K_{u2}$ set the quadratic and quartic contributions to the energy density.
+
 ```{math}
 :label: eq-public-anisotropy-anisotropy-uniaxial-field
 \mathbf H_{\mathrm u}
 =
 \frac{2K_{u1}q+4K_{u2}q^3}{\mu_0M_s}\hat{\mathbf u}.
 ```
+
+Differentiating the energy with respect to the magnetization gives a field along the easy axis. Its magnitude depends on the local projection $q$.
 
 This is not parameter-identical to writing
 $\tilde K_{u1}\sin^2\theta+\tilde K_{u2}\sin^4\theta$: converting from the $\sin^2/\sin^4$
@@ -56,6 +60,8 @@ $\alpha_i=\mathbf m\cdot\hat{\mathbf c}_i$ and
 P=\alpha_1^2\alpha_2^2+\alpha_2^2\alpha_3^2+\alpha_3^2\alpha_1^2 .
 ```
 
+The direction cosines $\alpha_i$ give the magnetization components in the crystal frame. The combination $P$ is unchanged when the cubic axes are permuted or reversed.
+
 The implemented cubic polynomial is
 
 ```{math}
@@ -66,6 +72,8 @@ K_{c1}P
 +K_{c2}\alpha_1^2\alpha_2^2\alpha_3^2
 +K_{c3}P^2 .
 ```
+
+The three coefficients weight the cubic terms shown. Higher-order coefficients depend on the chosen polynomial, so compare this expression when using values from a publication.
 
 Because higher-order cubic conventions differ between codes and publications, $K_{c2}$ and
 $K_{c3}$ must always be interpreted together with this equation.

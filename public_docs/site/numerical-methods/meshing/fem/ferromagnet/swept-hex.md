@@ -26,7 +26,7 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 a(\mathrm{hex8})=8,\qquad K_c=\mathrm{cell\_nodes}[o_c:o_{c+1}].
 ```
 
-The arity identity is owned by `_MESHIO_SUPPORTED_ELEMENTS["hexahedron"]`; the variable-arity CSR slice is owned by `MeshData`.
+A linear hexahedron has eight nodes. In the typed connectivity array, consecutive offsets $o_c$ and $o_{c+1}$ select the node indices for cell $c$. The imported-cell mapping is `_MESHIO_SUPPORTED_ELEMENTS["hexahedron"]`. `MeshData` stores the connectivity.
 
 (swept-hex-symbols-and-si-units)=
 ## Symbols and SI units

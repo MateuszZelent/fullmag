@@ -14,14 +14,14 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (python-api-interactions-uniaxial-anisotropy-problem-statement)=
 ## Problem statement
 
-`fm.UniaxialAnisotropy` records signed first- and second-order uniaxial anisotropy constants (`ku1`, `ku2`) together with a three-component easy-axis direction (`axis`) for canonical `ProblemIR` lowering.
+Uniaxial anisotropy makes magnetic energy depend on the angle to one material axis. Set `film.Ku1`, `film.Ku2` and `film.anisU` on the magnet or set the corresponding material properties. `fm.UniaxialAnisotropy(...)` exposes the standalone energy-term record.
 
 In stage-first study scripts, per-magnet uniaxial anisotropy is commonly authored directly on a `MagnetHandle` (`film.Ku1`, `film.Ku2`, `film.anisU`) or on `fm.Material`, while `fm.UniaxialAnisotropy(...)` exposes the typed energy-term contract directly.
 
 (python-api-interactions-uniaxial-anisotropy-governing-equations)=
 ## Governing equations
 
-Uniaxial magnetocrystalline anisotropy along the normalized easy axis $\hat{\mathbf{u}}$ uses projection $q = \mathbf{m}\cdot\hat{\mathbf{u}}$ with Fullmag's energy density convention $w_u = -K_{u1} q^2 - K_{u2} q^4$ (yielding the same effective field as $K_{u1}(1 - q^2) + K_{u2}(1 - q^4)$ while shifting absolute energy by a constant). Full continuum definitions are documented in {doc}`../../physics/interactions/anisotropy/uniaxial` and {doc}`../../physics/interactions/anisotropy/index`.
+Let $q=\mathbf{m}\cdot\hat{\mathbf{u}}$, where $\mathbf{m}$ is the unit magnetization and $\hat{\mathbf{u}}$ is the normalized easy-axis direction. The implemented density is $w_u=-K_{u1}q^2-K_{u2}q^4$. The even powers give the same energy for opposite magnetization directions along the axis. Adding the constant $K_{u1}+K_{u2}$ changes the energy zero and leaves the effective field unchanged. See {doc}`../../physics/interactions/anisotropy/uniaxial`.
 
 (python-api-interactions-uniaxial-anisotropy-symbols-and-si-units)=
 ## Symbols and SI units
@@ -31,7 +31,7 @@ Anisotropy energy-density constants (`ku1`, `ku2`, and `MagnetHandle` aliases `K
 (python-api-interactions-uniaxial-anisotropy-assumptions-and-validity)=
 ## Assumptions and validity
 
-At Python construction, `fm.UniaxialAnisotropy` converts `ku1` and `ku2` via `float(...)` and checks only that `axis` has length 3 via `fullmag._validation.as_vector3` (converting each component with `float(...)`). Python construction does **not** reject non-finite numbers or zero-norm vectors and does **not** normalize `axis`. Finiteness, non-zero norm, and unit-vector normalization of `axis` are enforced during planner and backend lowering, where invalid inputs fail closed.
+At construction, `fm.UniaxialAnisotropy` converts the constants and axis components to floats and checks that the axis has three components. It leaves the vector unchanged. The planner and backend check finiteness and nonzero length and normalize the axis before use.
 
 (python-api-interactions-uniaxial-anisotropy-python-api)=
 ## Python API
@@ -86,7 +86,7 @@ canonical_ir = term.to_ir()
 (python-api-interactions-uniaxial-anisotropy-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-`requested intent` preserves signed `ku1`/`ku2` constants and authored `axis` components in `ProblemIR` independently of `resolved execution`. `Validation errors` reject sequences whose length is not 3 at Python construction (`ValueError` from `as_vector3`), while non-finite constants or zero-norm axes fail closed at planner/backend validation. `Unsupported combinations` fail closed if a requested spatially varying or backend-specific material mode conflicts with the resolved lane.
+ProblemIR records the requested intent, including signed `ku1`/`ku2` constants and authored `axis` components in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify sequences whose length is not 3 at Python construction (`ValueError` from `as_vector3`), while non-finite constants or zero-norm axes fail closed at planner/backend validation. The planner rejects unsupported combinations if a requested spatially varying or backend-specific material mode conflicts with the resolved lane.
 
 (python-api-interactions-uniaxial-anisotropy-discrete-realization)=
 ## Discrete realization

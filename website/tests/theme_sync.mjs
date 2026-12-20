@@ -151,6 +151,62 @@ async function productChrome(page) {
   });
 }
 
+async function assertScientificContent(page) {
+  await page.goto(docs + "/physics/interactions/exchange/index.html");
+  await assertDocs(page, "dark");
+  const supportTable = page.locator(".table-wrapper").first();
+  assert.ok(await supportTable.evaluate((table) =>
+    table.scrollWidth <= table.clientWidth + 1
+  ), "prose cells wrap to fit the desktop article");
+
+  await page.setViewportSize({ width: 390, height: 900 });
+  const overflowingTable = page.locator(".table-wrapper[data-fm-scrollable]").first();
+  await overflowingTable.waitFor({ state: "visible" });
+  assert.equal(await overflowingTable.getAttribute("tabindex"), "0");
+  assert.ok(await overflowingTable.evaluate((table) => {
+    table.scrollLeft = 100;
+    return table.scrollLeft > 0;
+  }), "wide scientific tables retain local scrolling");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+
+  await page.goto(docs + "/tutorials/control-room-magnonic-crystal-fmr.html");
+  const chart = page.locator(".fm-doc-fig");
+  const canvas = chart.locator("canvas");
+  await canvas.waitFor({ state: "visible" });
+  const readBackground = () => canvas.evaluate((element) =>
+    [...element.getContext("2d").getImageData(0, 0, 1, 1).data]
+  );
+  assert.deepEqual(await readBackground(), [13, 21, 35, 255]);
+  const active = chart.getByRole("tab", { name: "FMR Spectra & Eigenmodes" });
+  assert.equal(await active.evaluate((element) => getComputedStyle(element).backgroundColor),
+    "rgb(40, 98, 212)", "active chart controls use the dark product action color");
+
+  await chart.getByRole("tab", { name: "Frequency Shifts Δf" }).click();
+  const stage = chart.locator(".fm-doc-fig__stage");
+  await page.waitForFunction(() => {
+    const element = document.querySelector(".fm-doc-fig__stage");
+    return element?.scrollWidth > element?.clientWidth + 1 &&
+      element.hasAttribute("data-fm-scrollable");
+  });
+  assert.equal(await stage.getAttribute("tabindex"), "0");
+  assert.ok(await stage.evaluate((element) => {
+    element.scrollLeft = 100;
+    return element.scrollLeft > 0;
+  }), "multi-panel comparisons scroll without clipping labels");
+
+  await page.getByRole("button", { name: "Switch to light theme" }).click();
+  await assertDocs(page, "light");
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector(".fm-doc-fig canvas");
+    if (!canvas) return false;
+    const pixel = canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
+    return pixel[0] === 255 && pixel[1] === 255 && pixel[2] === 255;
+  });
+  await page.getByRole("button", { name: "Switch to dark theme" }).click();
+  await assertDocs(page, "dark");
+  await page.setViewportSize({ width: 1440, height: 980 });
+}
+
 const browser = await chromium.launch({ headless: true });
 try {
   const context = await makeContext(browser);
@@ -234,6 +290,7 @@ try {
     await page.goto(docs + "/version-changes/index.html");
     await assertDocs(page, "dark");
     assert.ok(await page.locator(".fm-product-header").isVisible());
+    await assertScientificContent(page);
     await page.goto(docs);
     await assertDocs(page, "dark");
   }

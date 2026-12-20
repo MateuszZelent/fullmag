@@ -17,7 +17,7 @@ Lengths are in metres. The scaled inverse condition number (SICN) is dimensionle
 (python-api-meshing-fem-airbox-build-assumptions-and-validity)=
 ## Assumptions and validity
 
-Build after defining the objects, airbox and regions. Changes to any of them can invalidate a saved mesh.
+Define the objects, airbox and regions before building. Changes to geometry or policy can invalidate a previously built mesh.
 
 (python-api-meshing-fem-airbox-build-problem-statement)=
 ## 1. When to use it
@@ -29,9 +29,7 @@ will use the same geometry and mesh settings.
 (python-api-meshing-fem-airbox-build-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-At each magnet–air interface the adjacent elements must agree on the
-boundary. Region markers tell the solver which elements contain magnetic
-material. The report includes element quality measures such as SICN.
+Elements on both sides of a magnet–air interface share the same boundary. Region markers identify magnetic material. The report also gives shape-quality measures, including the scaled inverse condition number (SICN).
 
 | Concept | Meaning | SI unit |
 |---|---|---|

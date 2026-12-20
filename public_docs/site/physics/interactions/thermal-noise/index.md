@@ -16,9 +16,7 @@ rather than by trajectory equality alone.
 (physics-thermal-noise-problem-statement)=
 ## Physical problem
 
-Thermal Brown fluctuations enter as an uncorrelated Gaussian effective field calibrated by the
-fluctuation–dissipation theorem so that equilibrium spin ensembles converge to the Boltzmann
-distribution at temperature $T$.
+Thermal fluctuations are represented by a Gaussian magnetic field. Its amplitude follows the fluctuation–dissipation relation. Equilibrium ensembles can then be checked against the Boltzmann distribution at temperature $T$.
 
 ```{figure} /_static/diagrams/thermal-brown-stochastic-llg.svg
 :alt: Two-panel diagram of Brown thermal noise in Fullmag: Panel (a) shows the discrete stochastic field formula with bare gamma_{mu0}, accepted-interval raw-draw reuse across rejected adaptive RK retries, FSAL invalidation, and lane constraints; Panel (b) plots the exact Boltzmann equilibrium density P(theta) proportional to sin(theta) exp(xi cos(theta)) against ensemble 95% confidence intervals and contrasts statistical validation against invalid bitwise CPU/GPU comparison.
@@ -51,7 +49,9 @@ For magnetic degree of freedom $i$ and accepted stochastic interval $n$,
 \boldsymbol\xi_i^n\sim\mathcal N(\mathbf 0,\mathbf I_3),
 ```
 
-with the implemented one-step amplitude
+Each magnetic degree of freedom receives a Gaussian field sample for the stochastic interval. The three components of $\boldsymbol\xi_i^n$ have zero mean and unit variance.
+
+The amplitude for one step is
 
 ```{math}
 :label: eq-public-thermal-noise-thermal-amplitude
@@ -62,6 +62,8 @@ with the implemented one-step amplitude
 {\gamma_{\mu0}\mu_0M_{s,i}V_i\Delta t_n}
 }.
 ```
+
+The amplitude grows with temperature and damping. It decreases with magnetic moment and with the square root of the interval length. The resulting field variance scales as $1/\Delta t_n$.
 
 The bare gyromagnetic input $\gamma_{\mu0}$ belongs in this denominator. The surrounding LLG
 implementation applies its Gilbert convention once; the thermal module must not apply an
@@ -75,6 +77,8 @@ H_{\mathrm{th},i,a}^{\,n}H_{\mathrm{th},j,b}^{\,m}
 =
 (\sigma_i^n)^2\delta_{ij}\delta_{ab}\delta_{nm}.
 ```
+
+The Kronecker deltas express independence between different cells or nodes, components and intervals. For the same sample and component, the covariance equals its variance $\sigma_i^2$.
 
 For single-grid FDM and variable-$\Delta z_l$ multilayer FDM stacks,
 $V_i=\Delta x\Delta y\Delta z_l$ with per-cell $M_{s,i}$ and $\alpha_i$. For FEM P1, $V_i$ is the

@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-runtime-live-session-problem-statement)=
 ## Contract
 
-Use `fm.connect()` in a Python shell, script or notebook to edit a
-study while you watch it in Control Room. Call `fm.relax()` or `fm.run()`
-to compute, then read the result with `fm.field()` or `fm.table()`.
+Use `fm.connect()` in a shell, script or notebook to edit a study while viewing it in Control Room. Call `fm.relax()` or `fm.run()` to compute. Read fields and tables with `fm.field()` and `fm.table()`.
 
 By default, the client attaches to the current session or creates one
 if needed. **`new_session=True` replaces the current session.** Save any
@@ -207,9 +205,7 @@ run. Choose **File → Save canonical copy as…** to export the current model.
 
 ### Interactive stage re-execution with Control Room
 
-Because `fm.relax()` and `fm.run()` append stages cleanly into `scene.study.stages` and target them
-by `stage_index`, any authored stage remains inspectable—and re-executable—from the **Study** and
-**Stage** Inspector panels:
+`fm.relax()` and `fm.run()` append stages to `scene.study.stages` and target them by `stage_index`. The **Study** and **Stage** inspectors can therefore display and rerun an authored stage:
 
 ```{image} /_static/images/ui/inspector-study-stages-and-rerun.png
 :alt: Control Room Study and Stage Inspectors showing authored stage cards, initial-state selector, and Compute / re-run controls

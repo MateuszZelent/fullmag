@@ -30,6 +30,8 @@ Z_m(\omega)\psi+K_{qu}u=0,
 K_{uq}\psi+Z_u(\omega)u=0.
 ```
 
+$Z_m$ and $Z_u$ describe the magnetic and elastic responses. The off-diagonal blocks transfer displacement into the magnetic equation and magnetization into the elastic equation.
+
 Where $Z_u(\omega)$ is invertible, eliminate $u$ to obtain the frequency-dependent magnetic operator
 
 ```{math}
@@ -38,6 +40,8 @@ T(\omega)\psi=0,
 \qquad
 T(\omega)=Z_m(\omega)-K_{qu}Z_u(\omega)^{-1}K_{uq}.
 ```
+
+Solving the second equation gives $u=-Z_u(\omega)^{-1}K_{uq}\psi$. Substitution into the first gives $T(\omega)$. At a singular elastic operator this elimination is undefined, so the original coupled system remains the reference.
 
 The solver finds roots in a requested positive-frequency window, then checks the original coupled equations and the reduced operator. The elastic term retains its frequency dependence, so it captures hybridization near mechanical resonances.
 

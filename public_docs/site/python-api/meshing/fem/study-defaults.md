@@ -16,8 +16,7 @@ fm.FEM(order=1, maximum_element_size=20e-9)
 ```
 
 `hmax=` is an alias for `maximum_element_size=`. The stage-first facade usually captures equivalent
-intent through study and object mesh methods. Study defaults have the lowest precedence below
-explicit object recipes and mesh-workflow overrides.
+intent through study and object mesh methods. Explicit object recipes and mesh-workflow overrides take precedence over study defaults.
 
 `demag_solver_policy` configures the algebraic Poisson solve (including `gpu_strategy`); `gpu_bb_preconditioner` configures FEM GPU `projected_gradient_bb` search-direction preconditioning (qualified `auto` -> `exchange_mass` default). Neither changes element geometry. See {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-gpu-kernels`.
 
@@ -41,9 +40,7 @@ overrides take precedence where defined.
 (python-api-meshing-fem-study-defaults-governing-equations)=
 ## 2. Physical and mathematical explanation
 
-`order` sets the polynomial degree and `maximum_element_size` sets
-the global size target. Use `demag_solver_policy` to choose how to
-solve the magnetostatic linear system.
+`order` sets the polynomial degree. `maximum_element_size` sets the global size target. The separate `demag_solver_policy` controls the magnetostatic linear solve.
 
 ## 3. Python example
 

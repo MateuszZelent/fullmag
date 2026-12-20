@@ -9,8 +9,8 @@ owner: fullmag-public-docs
 (public-docs-frontend-meshing-root)=
 # Meshing UI
 
-Select **Mesh** for model-wide settings. For FEM, you can then refine
-an object, a region or the air around it.
+Select **Mesh** for model-wide settings. For FEM, you can refine an object,
+a region or the surrounding air. For FDM, set the regular grid spacing.
 
 | Selection | What you can do |
 |---|---|

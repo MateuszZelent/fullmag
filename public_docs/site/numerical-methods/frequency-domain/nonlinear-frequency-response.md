@@ -33,6 +33,8 @@ The applied RF field has cosine and sine quadratures. The solver seeks a periodi
 \mathbf H_{\mathrm{eff}}=\mathbf H_{\mathrm{static}}+\mathbf h_c\cos(2\pi f t+\varphi)+\mathbf h_s\sin(2\pi f t+\varphi).
 ```
 
+The first cross product describes precession and the second describes Gilbert damping. The cosine and sine amplitudes specify the applied RF field at frequency $f$ and phase $\varphi$.
+
 The harmonic representation is corrected with pseudo-arclength continuation so the branch can pass a turning point where a direct frequency sweep would fail. Fullmag checks the reconstructed orbit against the full LLG residual on a separate phase grid.
 
 (nonlinear-frequency-response-symbols-and-si-units)=

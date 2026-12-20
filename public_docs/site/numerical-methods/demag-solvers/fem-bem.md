@@ -23,7 +23,7 @@ or `JACOBI`, and atomic `(u1, u2)` `cuDSS` direct Cholesky solves) are implement
 (numerical-methods-demag-bem-governing-equations)=
 ## Scientific and numerical model
 
-The total potential is decomposed into an interior source potential and a harmonic correction:
+The total potential is the sum of an interior source potential $u_1$ and a harmonic correction $u_2$. The weak equation for $u_1$ uses a test function $v$:
 
 ```{math}
 :label: eq-numerical-demag-bem-decomposition
@@ -33,7 +33,7 @@ u=u_1+u_2,
 =\int_{\Omega_m}\mathbf M\cdot\nabla v\,\mathrm dV.
 ```
 
-The boundary trace of $u_2$ is supplied by the Fredkin–Koehler double-layer boundary operator:
+The trace operator $\gamma$ restricts $u_1$ to the magnetic surface. The Fredkin–Koehler double-layer operator $\mathcal B$ maps that trace to the boundary value $g_2$ for the harmonic correction. The demagnetizing field follows from the gradient of the total potential:
 
 ```{math}
 :label: eq-numerical-demag-bem-boundary-map
@@ -45,9 +45,7 @@ g_2=\mathcal B\left(\gamma u_1\right),
 The interior Neumann problem for $u_1$ has one constant nullspace per connected component of
 $\Omega_m$; symmetric `EliminateRowCol` (`DIAG_ONE`) pins the smallest global node per connected
 component, producing a strictly SPD matrix $K_{\mathrm{neumann}}$. Eliminating all boundary nodes
-on $\Gamma_m$ yields a strictly SPD Dirichlet matrix $K_{\mathrm{dirichlet}}$ for $u_2$. Boundary
-triangles contribute exact Lindholm near-field weights and deterministic ACA low-rank $UV^{\mathsf T}$
-far-field blocks, including the oriented solid-angle self term:
+on $\Gamma_m$ yields a strictly SPD Dirichlet matrix $K_{\mathrm{dirichlet}}$ for $u_2$. Boundary triangles contribute exact Lindholm weights for nearby interactions. For distant blocks, adaptive cross approximation (ACA) forms the low-rank product $UV^{\mathsf T}$. The diagonal boundary term depends on the oriented solid angle $\omega_{T_i}$. The recovered field gives the energy:
 
 ```{math}
 :label: eq-numerical-demag-bem-solid-angle

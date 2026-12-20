@@ -12,9 +12,7 @@ owner: fullmag-public-docs
 (python-api-problem-round-trip-problem-statement)=
 ## Contract
 
-To check an exported study, compare its `Problem.to_ir(...)` output with
-the original. Check the stage order, initial state and output requests as
-well as the material and mesh settings.
+To check an exported study, compare its `Problem.to_ir(...)` output with the original. Check stage order, initial state and output requests along with material and mesh settings.
 
 (python-api-problem-round-trip-governing-equations)=
 ## Governing equations

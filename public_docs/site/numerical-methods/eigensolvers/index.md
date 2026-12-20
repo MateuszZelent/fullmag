@@ -32,7 +32,7 @@ See {doc}`linearized-llg` for the equations, solver details, and execution evide
 
 ## Finite-amplitude methods
 
-The nonlinear orbit stage solves the full LLG equation over one period. The driven stage adds RF excitation and follows a response branch. A Floquet stage can analyze an earlier accepted orbit. These stages currently use FEM CPU in FP64. Their individual pages describe restrictions and evidence.
+The nonlinear orbit stage solves the full LLG equation over one period. The driven stage adds RF excitation and follows a response branch. A Floquet stage can analyze an earlier accepted orbit. FEM CPU supports these stages in FP64. Selected finite-orbit, driven-response and Floquet cases also have FEM GPU implementations. Their individual pages describe the restrictions and evidence.
 
 ## Related pages
 

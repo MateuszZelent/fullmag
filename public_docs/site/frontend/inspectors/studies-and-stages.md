@@ -49,10 +49,10 @@ A prescribed strain affects the magnetic system without solving for displacement
 Quasistatic elasticity solves force balance. To propagate waves, use a Run
 stage with elastodynamics and check the mechanical time step in seconds.
 
-For FEM generalized alpha, the high-frequency spectral radius controls numerical
-damping. The default is 0.8. A value of 1 removes high-frequency numerical
-damping. Use 0 for the strongest damping. This setting is independent of
-viscous material losses. For FDM, keep automatic grid selection unless the
+For FEM generalized alpha, the high-frequency spectral radius controls
+damping introduced by the time integrator. The default is 0.8. A value of 1
+removes high-frequency numerical damping, and 0 gives the strongest damping.
+Viscous material losses have separate settings. For FDM, keep automatic grid selection unless the
 model needs the four-grid Lebedev discretization on the reference CPU.
 
 For coupled eigenmodes or frequency response, turn on mechanics, choose the

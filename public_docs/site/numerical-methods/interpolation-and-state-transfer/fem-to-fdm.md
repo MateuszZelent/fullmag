@@ -14,15 +14,12 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 (numerical-methods-fem-to-fdm-problem-statement)=
 ## Scope and purpose
 
-This transfer resamples magnetization from FEM nodes to cell centres on a Cartesian FDM grid. It
-locates each target point in the source tetrahedral mesh, applies P1 interpolation, renormalizes the
-vector and records provenance. It transfers a field, not FEM operators or solver state.
+This transfer resamples magnetization from FEM nodes to cell centres on a Cartesian FDM grid. For each target cell centre, it finds a source tetrahedron, interpolates the nodal values, and normalizes nonzero vectors. It records coverage counts. FEM operators and solver history are not transferred.
 
 (numerical-methods-fem-to-fdm-governing-equations)=
 ## Scientific and numerical model
 
-For a target FDM cell centre $\mathbf x_i$, the BVH locator finds the containing source tetrahedron
-$T_i$ and evaluates the P1 nodal field using barycentric weights $\lambda_a$:
+For a target FDM cell centre $\mathbf x_i$, a bounding-volume hierarchy (BVH) helps find the containing source tetrahedron $T_i$. The linear, or P1, field is the weighted sum of its four nodal values. The barycentric weights $\lambda_a$ describe the point’s position within the tetrahedron:
 
 ```{math}
 :label: eq-numerical-fem-to-fdm-p1
@@ -116,9 +113,7 @@ study.stages.add_relax(stage_id="continue", algorithm="projected_gradient_bb", t
 
 ### Provenance and `ProblemIR` boundary
 
-The transfer is represented in runtime continuation metadata, not as a new energy term. Provenance
-records source mesh digest, target grid geometry, located/outside counts, normalization statistics,
-fallback counts, and source/target backend identities.
+The transfer is a runtime operation and adds no energy term. The transfer result includes the number of located and outside cells and the total cell count. The CLI normalizes the interpolated vectors above a norm threshold of $10^{-12}$. Outside cells remain zero.
 
 ## Control Room workflow
 
@@ -128,11 +123,10 @@ and transfer counters before execution.
 (numerical-methods-fem-to-fdm-round-trip-and-failure-semantics)=
 ## Diagnostics and failure semantics
 
-- **Requested intent vs resolved execution**: Requested intent (stage backend transitions) is
-  tracked separately from resolved execution (transfer counters and artifact digests).
-- **Validation errors and unsupported combinations**: Validation errors include missing source
-  topology, incompatible field length, and invalid target grid metadata; unsupported combinations
-  such as non-tetrahedral source cells fail explicitly without silent extrapolation.
+- **Requested intent** records the target backend and grid. The transition requests a state transfer.
+- **Resolved execution** reports the located and outside cell counts after the transfer.
+- **Validation errors** include failure to construct the source mesh topology. The CLI reports this before interpolation.
+- **Unsupported combinations** include FEM-to-multilayer-FDM continuation. Cell centres outside the source mesh receive zero vectors and need separate attention when assessing coverage.
 
 (numerical-methods-fem-to-fdm-validation)=
 ## Validation

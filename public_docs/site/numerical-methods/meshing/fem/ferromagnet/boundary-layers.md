@@ -25,7 +25,7 @@ film into an exact number of layers, use a {doc}`swept-prism` mesh.
 (boundary-layers-governing-equations)=
 ## Governing equations
 
-For a geometric sequence of requested spacings, the layer with index $j$ has thickness $d_j$.
+For a geometric sequence, each requested layer thickness is multiplied by the ratio $q$. Starting at $d_0$, layer $j$ has thickness
 
 ```{math}
 :label: eq-boundary-layers-contract

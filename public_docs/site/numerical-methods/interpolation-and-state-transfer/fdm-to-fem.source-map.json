@@ -1,10 +1,10 @@
 {
   "document": {"path": "public_docs/site/numerical-methods/interpolation-and-state-transfer/fdm-to-fem.md", "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"},
   "backend_matrix": [
-    {"solver": "FDM", "device": "CPU", "status": "source-backed"},
-    {"solver": "FDM", "device": "GPU", "status": "partial", "reason": "Source artifact must pass continuation validation."},
-    {"solver": "FEM", "device": "CPU", "status": "source-backed"},
-    {"solver": "FEM", "device": "GPU", "status": "partial", "reason": "Target execution is qualified independently from transfer."}
+    {"solver": "FDM", "device": "CPU", "status": "unsupported", "reason": "CLI rejects FDM-to-FEM continuation."},
+    {"solver": "FDM", "device": "GPU", "status": "unsupported", "reason": "CLI rejects FDM-to-FEM continuation."},
+    {"solver": "FEM", "device": "CPU", "status": "unsupported", "reason": "CLI has no FDM-to-FEM transfer route."},
+    {"solver": "FEM", "device": "GPU", "status": "unsupported", "reason": "CLI has no FDM-to-FEM transfer route."}
   ],
   "equations": [{"id": "eq-numerical-fdm-to-fem-trilinear", "symbols": ["x", "mcorner", "w", "mfem"], "sources": ["transfer"]}],
   "symbols": [
@@ -14,8 +14,8 @@
     {"id": "mfem", "latex": "$\\mathbf m_{\\mathrm{FEM}}$", "meaning": "transferred FEM magnetization", "si_unit": "$1$"}
   ],
   "sources": [
-    {"id": "runtime", "path": "crates/fullmag-cli/src/step_utils.rs", "symbol": "resample_continuation_if_cross_backend", "responsibility": "Select and report cross-backend continuation."},
-    {"id": "transfer", "path": "crates/fullmag-engine/src/fem_solution_transfer.rs", "symbol": "transfer_vector_field", "responsibility": "Vector field interpolation primitive."}
+    {"id": "fem_transfer", "path": "crates/fullmag-engine/src/fem_solution_transfer.rs", "symbol": "transfer_vector_field", "responsibility": "Interpolate between FEM meshes only."},
+    {"id": "transfer", "path": "crates/fullmag-cli/src/step_utils.rs", "symbol": "resample_continuation_if_cross_backend", "responsibility": "Reject FDM-to-FEM continuation; the equation describes the conceptual interpolation only.", "evidence_status": "unsupported"}
   ],
-  "public_api": {"parameters": [{"python": "FDM → FEM continuation", "type": "automatic runtime operation", "default": "automatic", "si_unit": "$1$", "validation": "source grid and target FEM topology required", "meaning": "evaluates FDM state on FEM target", "backend_support": "FDM source → FEM target", "problem_ir": "runtime continuation metadata"}]}
+  "public_api": {"parameters": [{"python": "FDM → FEM continuation", "type": "unsupported runtime operation", "default": "unavailable", "si_unit": "$1$", "validation": "CLI rejects this direction", "meaning": "would evaluate FDM state on FEM target", "backend_support": "unsupported", "problem_ir": "no transfer result"}]}
 }

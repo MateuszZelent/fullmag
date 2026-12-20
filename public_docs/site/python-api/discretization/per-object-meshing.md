@@ -14,10 +14,7 @@ source_of_truth: PerObjectMeshRecipe, MeshOperation, object mesh facades, Contro
 :::{admonition} Object policy is an override, not an independent mesh
 :class: important
 
-Each magnetic object may own a mesh recipe, but FEM execution still consumes one conforming
-shared-domain mesh. Object policies are combined with the universe/airbox policy, interfaces,
-periodicity, and topology constraints before Gmsh generation. An object recipe cannot be qualified
-without the final shared-domain report.
+Each magnetic object may own a mesh recipe. Before generating the shared mesh, Fullmag combines those recipes with the airbox, interface, periodicity and topology constraints. Check the final shared-domain report to see how each request was realized.
 :::
 
 (python-api-discretization-per-object-meshing-problem-statement)=
@@ -39,16 +36,12 @@ The effective policy is assembled in this order:
 6. shared-domain conformity and airbox constraints;
 7. capability and strict-mode gates.
 
-The final item is decisive: a representable Python object does not prove that a topology can be
-realized for the selected geometry and device lane.
+The planner checks whether the selected geometry and device support the requested topology. Constructing the Python object alone does not establish that the mesh can be built.
 
 (python-api-discretization-per-object-meshing-governing-equations)=
 ## Numerical meaning
 
-Per-object policy changes the local approximation space, geometry resolution, element anisotropy,
-and conditioning of every FEM operator. It does not define a new physical energy. Local refinement
-must be assessed by an observable and by the realized element-size distribution, not only by the
-requested input value.
+An object policy changes local element size, shape and approximation space. These choices affect the conditioning and accuracy of the FEM operators. Assess refinement using the realized size distribution and convergence of the observable.
 
 (python-api-discretization-per-object-meshing-symbols-and-si-units)=
 ## SI units
