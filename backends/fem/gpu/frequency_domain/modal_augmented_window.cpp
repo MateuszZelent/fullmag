@@ -27,9 +27,31 @@ struct SearchInterval {
     int mode_count() const noexcept { return negative_upper - negative_lower; }
 };
 
-double interior_guard(double edge, double residual_tol)
+double interior_guard(double edge, double backward_error)
 {
-    return std::max(residual_tol, 64.0 * std::numeric_limits<double>::epsilon()) * edge;
+    return std::max(backward_error, 64.0 * std::numeric_limits<double>::epsilon()) * edge;
+}
+
+bool vectors_are_collinear(
+    const std::vector<std::complex<double>> &lhs,
+    const std::vector<std::complex<double>> &rhs) noexcept
+{
+    if (lhs.size() != rhs.size() || lhs.empty()) {
+        return false;
+    }
+    std::complex<double> dot{0.0, 0.0};
+    double norm_l = 0.0;
+    double norm_r = 0.0;
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        dot += std::conj(lhs[i]) * rhs[i];
+        norm_l += std::norm(lhs[i]);
+        norm_r += std::norm(rhs[i]);
+    }
+    if (!(norm_l > 0.0 && norm_r > 0.0) || !std::isfinite(norm_l) || !std::isfinite(norm_r)) {
+        return false;
+    }
+    const double cosine = std::abs(dot) / std::sqrt(norm_l * norm_r);
+    return std::isfinite(cosine) && cosine > 0.999;
 }
 
 std::vector<PoissonAirboxModalEigenResult::AcceptedMode> accept_block(
@@ -42,8 +64,7 @@ std::vector<PoissonAirboxModalEigenResult::AcceptedMode> accept_block(
         block.vectors.size() / dimension != block.candidates.size()) {
         return modes;
     }
-    const double lower_guard = interior_guard(interval.lower, residual_tol);
-    const double upper_guard = interior_guard(interval.upper, residual_tol);
+    const double width = std::max(0.0, interval.upper - interval.lower);
     for (std::size_t index = 0; index < block.candidates.size(); ++index) {
         const auto &candidate = block.candidates[index];
         if (!std::isfinite(candidate.inverse_scaled_eigenvalue) || candidate.inverse_scaled_eigenvalue <= 0.0 ||
@@ -55,6 +76,11 @@ std::vector<PoissonAirboxModalEigenResult::AcceptedMode> accept_block(
         const double omega = angular_scale / candidate.inverse_scaled_eigenvalue;
         const double frequency = omega / two_pi;
         const double residual = std::max(candidate.magnetic_relative_residual, candidate.poisson_relative_residual);
+        // Scale edge guard by the candidate's actual certified backward residual
+        // (and cap at 5% of subinterval width) so tight high-frequency intervals
+        // do not collapse into empty dead zones when residual << residual_tol.
+        const double lower_guard = std::min(0.05 * width, interior_guard(interval.lower, residual));
+        const double upper_guard = std::min(0.05 * width, interior_guard(interval.upper, residual));
         if (!std::isfinite(frequency) || frequency <= interval.lower + lower_guard ||
             frequency >= interval.upper - upper_guard || residual > residual_tol) {
             continue;
@@ -77,7 +103,21 @@ std::vector<PoissonAirboxModalEigenResult::AcceptedMode> accept_block(
         mode.gauge_mean_abs = candidate.gauge_mean_abs;
         mode.gauge_constraint_backward_error = candidate.gauge_mean_abs;
         mode.full_vector.assign(begin, begin + dimension);
-        modes.push_back(std::move(mode));
+        bool duplicate = false;
+        for (auto &existing : modes) {
+            const double freq_tol = 1.0e-6 * std::max(1.0, std::max(existing.frequency_hz, mode.frequency_hz));
+            if (std::abs(existing.frequency_hz - mode.frequency_hz) <= freq_tol &&
+                vectors_are_collinear(existing.full_vector, mode.full_vector)) {
+                if (mode.relative_residual < existing.relative_residual) {
+                    existing = std::move(mode);
+                }
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            modes.push_back(std::move(mode));
+        }
     }
     std::stable_sort(modes.begin(), modes.end(), [](const Mode &lhs, const Mode &rhs) {
         return lhs.frequency_hz < rhs.frequency_hz;
@@ -303,8 +343,12 @@ std::optional<CertifiedOpenAirboxWindow> solve_airbox_augmented_window(
                 ? std::clamp(2 * expected + 6, 16, shift_cap)
                 : std::clamp(2 * expected + 4, 8, 20);
             const int columns = std::min(capacity, width_columns);
-            const double lower_guard = interior_guard(interval.lower, problem.residual_tolerance);
-            const double upper_guard = interior_guard(interval.upper, problem.residual_tolerance);
+            const double lower_guard = std::min(
+                0.05 * width,
+                interior_guard(interval.lower, problem.residual_tolerance));
+            const double upper_guard = std::min(
+                0.05 * width,
+                interior_guard(interval.upper, problem.residual_tolerance));
             const AugmentedRitzEarlyStop early_stop{
                 /*enabled=*/problem.max_outer_iterations >= 4,
                 /*expected_in_window_count=*/expected,

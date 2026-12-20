@@ -229,7 +229,13 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         />
       )}
 
-      {nativeBlochDispersion && <BlochDispersionBandCard payload={nativeBlochDispersion} />}
+      {nativeBlochDispersion && (
+        <BlochDispersionBandCard
+          payload={nativeBlochDispersion}
+          material={material}
+          physicsRegime={bundle.physicsRegime}
+        />
+      )}
 
       {frequencySlice && (
         <div className="fm-analysis-plots__physical-context">

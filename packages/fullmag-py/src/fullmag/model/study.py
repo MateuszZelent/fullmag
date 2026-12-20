@@ -1601,9 +1601,13 @@ class Eigenmodes:
                     "BDMM requires full_2x2, bc='floquet', open or floquet_airbox magnetostatics, unit_l2, "
                     "ignored damping and a certified provided or relaxed equilibrium"
                 )
+            is_truncated_fdm_basis = self.basis is not None and (
+                self.basis.harmonics is not None or self.basis.thickness_modes is not None
+            )
             if (self.include_mechanics or self.equilibrium_mechanics is not None
                     or self.mechanical_damping_policy is not None or self.solver_policy is not None
-                    or self.bias_field_sweep is not None or self.mode_tracking is not None):
+                    or self.bias_field_sweep is not None
+                    or (self.mode_tracking is not None and is_truncated_fdm_basis)):
                 raise ValueError("BDMM does not accept mechanics, solver overrides or bias sweeps")
         elif self.basis is not None:
             raise ValueError("basis requires method='bdmm'")

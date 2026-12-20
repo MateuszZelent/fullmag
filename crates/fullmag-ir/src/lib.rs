@@ -4838,7 +4838,7 @@ match &study {
                 }
                 if matches!(equilibrium, EquilibriumSourceIR::Artifact { .. })
                     || bias_field_sweep.is_some()
-                    || mode_tracking.is_some()
+                    || (mode_tracking.is_some() && !operator.kind.is_fem_full_tangent())
                     || *include_mechanics
                     || equilibrium_mechanics.is_some()
                     || mechanical_damping_policy.is_some()

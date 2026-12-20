@@ -55016,7 +55016,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3715",
+      "description": "Promoted choices from fullmag/model/study.py:3719",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -55028,7 +55028,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3714",
+      "description": "Promoted choices from fullmag/model/study.py:3718",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -55268,7 +55268,7 @@
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3827",
+      "description": "Promoted choices from fullmag/model/study.py:3831",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -55366,7 +55366,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3813",
+      "description": "Promoted choices from fullmag/model/study.py:3817",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55524,7 +55524,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3834",
+      "description": "Promoted choices from fullmag/model/study.py:3838",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55718,7 +55718,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3821",
+      "description": "Promoted choices from fullmag/model/study.py:3825",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -55734,7 +55734,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3820",
+      "description": "Promoted choices from fullmag/model/study.py:3824",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56215,6 +56215,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "35ff18945eebe7f251d4721b3ddd6cb9afe50a7c5520cd0a7dff813d1fa2b740",
+  "schema_sha256": "14f5302f92893352518a602d644b6af4a648cdfa8811d915c158d62f16c47b2e",
   "schema_version": "dsl_schema.v1"
 }

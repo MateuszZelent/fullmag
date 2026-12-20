@@ -1178,11 +1178,11 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             <Input
               type="number"
               min={2}
-              max={6}
+              max={16}
               step={1}
               value={material.matrixModeCount}
               onChange={(e) => {
-                const v = Math.max(2, Math.min(6, Math.round(Number(e.target.value))));
+                const v = Math.max(2, Math.min(16, Math.round(Number(e.target.value))));
                 if (Number.isFinite(v)) dispersionModuleStore.patchMaterial({ matrixModeCount: v });
               }}
             />

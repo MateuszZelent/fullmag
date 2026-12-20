@@ -88,10 +88,10 @@ study.stages.add_relax(
 
 study.stages.add_eigenmodes(
     stage_id="eigenmodes",
-    count=160,
+    count=288,
     target="frequency_window",
     frequency_min=0.25e9,
-    frequency_max=3.25e9,
+    frequency_max=3.80e9,
     operator="full_2x2",
     include_demag=True,
     equilibrium_source="relax",
