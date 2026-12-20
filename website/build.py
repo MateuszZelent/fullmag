@@ -20,6 +20,7 @@ FONTS = ROOT / "apps/control-room/public/fonts"
 TUTORIALS = DOCS / "_static/images/tutorials"
 CRYSTAL = TUTORIALS / "control-room-magnonic-crystal-fmr"
 ASSETS = {
+    "fullmag-theme-preference.js": DOCS / "_static/fullmag-theme-preference.js",
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
@@ -48,6 +49,8 @@ def build(output: Path, docs_base: str) -> None:
         html = page.read_text(encoding="utf-8")
         html = html.replace("@@THEME_HEAD@@", theme_head)
         html = html.replace("@@THEME_CSS@@", "/theme.css" if page.name == "404.html" else "theme.css")
+        theme_script = "assets/fullmag-theme-preference.js"
+        html = html.replace("@@THEME_SCRIPT@@", "/" + theme_script if page.name == "404.html" else theme_script)
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")

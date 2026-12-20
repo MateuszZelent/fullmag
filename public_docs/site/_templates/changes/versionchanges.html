@@ -15,6 +15,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Changes in {{ version|e }} · {{ docstitle|e }}</title>
+  <meta name="color-scheme" content="light dark">
+  <script src="../_static/fullmag-theme-preference.js"></script>
+  <script src="../_static/fullmag-docs-theme.js"></script>
   <style>
     :root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
     body { max-width: 70ch; margin: 2rem auto; padding: 0 1.25rem 3rem; overflow-wrap: anywhere; }
@@ -23,7 +26,8 @@
     li { margin-block: 1em; }
     a { color: #044ee0; text-underline-offset: .15em; }
     li a { font-size: .875em; }
-    @media (prefers-color-scheme: dark) { a { color: #89b4fa; } }
+    html[data-theme="dark"] a { color: #89b4fa; }
+    @media (prefers-color-scheme: dark) { html:not([data-theme]) a { color: #89b4fa; } }
   </style>
 </head>
 <body>

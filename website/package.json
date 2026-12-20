@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:browser": "node tests/browser.mjs"
+    "test:browser": "node tests/browser.mjs && node tests/theme_sync.mjs"
   },
   "devDependencies": {
     "playwright": "1.65.1"
