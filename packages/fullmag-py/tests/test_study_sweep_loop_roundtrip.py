@@ -1175,6 +1175,21 @@ with study.sweep(
         reloaded = _load(rendered)
         self.assertEqual(reloaded.study_pipeline_document(), pipeline)
 
+    def test_sweep_dataclasses_have_no_unhashable_defaults_for_python_311_plus(self) -> None:
+        import dataclasses
+        import inspect
+        import fullmag.model.sweep as sweep_mod
+
+        for name, obj in inspect.getmembers(sweep_mod, inspect.isclass):
+            if obj.__module__ != sweep_mod.__name__ or not dataclasses.is_dataclass(obj):
+                continue
+            for f in dataclasses.fields(obj):
+                if f.default is not dataclasses.MISSING:
+                    self.assertIsNotNone(
+                        f.default.__class__.__hash__,
+                        f"{name}.{f.name} uses unhashable default {type(f.default)!r}; use field(default_factory=...)",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from numbers import Integral, Real
 import re
@@ -1652,8 +1652,8 @@ class SweepLoopSpec:
     label: str
     axes: tuple[SweepAxis, ...]
     combinator: str = "product"
-    state_policy: SweepStatePolicy = SweepStatePolicy()
-    field_retention: FieldRetention = FieldRetention()
+    state_policy: SweepStatePolicy = field(default_factory=SweepStatePolicy)
+    field_retention: FieldRetention = field(default_factory=FieldRetention)
     adaptive_bisection: AdaptiveBisectionPolicy | None = None
     compute_routing: SweepComputeRouting | None = None
     invalidation_scope: str | None = None
