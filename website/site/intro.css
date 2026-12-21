@@ -637,20 +637,6 @@ html[data-intro="active"] #fm-intro[data-closing] {
   text-wrap: balance;
 }
 
-.footer-intro-button {
-  display: block;
-  color: var(--text);
-  font-size: 0.82rem;
-  margin-block: 9px;
-  text-align: left;
-}
-
-.footer-intro-button:hover {
-  color: var(--blue);
-  text-decoration: underline;
-  text-underline-offset: 0.23em;
-}
-
 @media (max-width: 640px) {
   html[data-intro="active"] #fm-intro {
     grid-template-rows: minmax(13rem, min(42dvh, 24rem)) auto auto;

@@ -290,6 +290,10 @@ try {
   );
 
   // Explicit footer replay works on demand and can be dismissed with Escape.
+  assert.equal(
+    (await autoplay.locator("#fm-intro-replay").innerText()).trim(),
+    "Intro animation",
+  );
   await autoplay.locator("#fm-intro-replay").scrollIntoViewIfNeeded();
   await autoplay.locator("#fm-intro-replay").click();
   await autoplay.locator("#fm-intro").waitFor({ state: "visible" });
