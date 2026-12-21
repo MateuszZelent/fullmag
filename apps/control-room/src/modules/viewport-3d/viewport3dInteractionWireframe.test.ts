@@ -4,14 +4,9 @@ import { describe, expect, it } from "vitest";
 import { buildLineIndexGeometry } from "./viewport3dSurfaceEdges";
 import {
   sampleViewport3DWireframeEdges,
+  sampleViewport3DWireframeMatrices,
   updateViewport3DInteractionWireframe,
 } from "./viewport3dInteractionWireframe";
-import {
-  beginViewport3DCameraGesture,
-  cancelViewport3DCameraGesture,
-  createViewport3DCameraGestureRef,
-  settleViewport3DCameraGesture,
-} from "./layers/viewport3DCameraGesture";
 
 describe("interaction wireframe", () => {
   it("retains complete edge pairs distributed over the entire surface", () => {
@@ -28,32 +23,30 @@ describe("interaction wireframe", () => {
     expect(sampleViewport3DWireframeEdges(null, 10)).toBeNull();
   });
 
-  it("restores the exact full geometry after settling or cancelling navigation", () => {
+  it("restores the exact full geometry when the preview ends", () => {
     const full = new BufferGeometry();
     const light = new BufferGeometry();
     const line = new LineSegments(full);
-    const gesture = createViewport3DCameraGestureRef();
-    const first = beginViewport3DCameraGesture(gesture, "orbit");
-    updateViewport3DInteractionWireframe(line, full, light, gesture);
+    updateViewport3DInteractionWireframe(line, full, light, true);
     expect(line.geometry).toBe(light);
-    settleViewport3DCameraGesture(gesture, first);
-    updateViewport3DInteractionWireframe(line, full, light, gesture);
-    expect(line.geometry).toBe(full);
-    const second = beginViewport3DCameraGesture(gesture, "wheel");
-    updateViewport3DInteractionWireframe(line, full, light, gesture);
-    cancelViewport3DCameraGesture(gesture, second);
-    updateViewport3DInteractionWireframe(line, full, light, gesture);
+    updateViewport3DInteractionWireframe(line, full, light, false);
     expect(line.geometry).toBe(full);
   });
 
   it("keeps the full mesh available while the lightweight buffer is pending", () => {
     const full = new BufferGeometry();
     const line = new LineSegments(full);
-    const gesture = createViewport3DCameraGestureRef();
-    const epoch = beginViewport3DCameraGesture(gesture);
-    updateViewport3DInteractionWireframe(line, full, null, gesture);
+    updateViewport3DInteractionWireframe(line, full, null, true);
     expect(line.geometry).toBe(full);
-    cancelViewport3DCameraGesture(gesture, epoch);
+  });
+
+  it("samples complete FDM cell transforms across the wireframe", () => {
+    const source = Float32Array.from({ length: 5 * 16 }, (_, index) => index);
+    const target = new Float32Array(3 * 16);
+    sampleViewport3DWireframeMatrices(source, target);
+    expect(Array.from(target)).toEqual([
+      ...source.slice(0, 16), ...source.slice(32, 48), ...source.slice(64, 80),
+    ]);
   });
 
   it("shares positions with the full mesh without releasing its live position buffer", () => {

@@ -129,6 +129,22 @@ describe("Viewport3DSettingsContent", () => {
     expect(html).not.toContain('role="dialog"');
   });
 
+  it("exposes the FPS monitor and motion mesh preferences in Quality", async () => {
+    const settings = await mountContent("quality");
+    try {
+      const monitor = elementById(settings.container, "fm-viewport-3d-fps");
+      const mode = elementById(settings.container, "fm-viewport-3d-interaction-mesh");
+      expect(monitor.getAttribute("aria-checked")).toBe("false");
+      expect(mode.textContent).toContain("Auto");
+
+      await act(async () => viewport3dStore.setAppearance({ showFps: true, interactionMeshMode: "off" }));
+      expect(monitor.getAttribute("aria-checked")).toBe("true");
+      expect(mode.textContent).toContain("Off");
+    } finally {
+      await settings.cleanup();
+    }
+  });
+
   it("exposes the FDM cell limit in Quality and reflects the local preference", async () => {
     const settings = await mountContent("quality");
     try {

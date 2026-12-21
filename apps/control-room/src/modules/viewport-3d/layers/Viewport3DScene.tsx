@@ -1,7 +1,9 @@
 "use client";
 
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
-import { Viewport3DWireframeGestureContext } from "./Viewport3DInteractionWireframe.model";
+import { Viewport3DMeshPreviewContext } from "./Viewport3DInteractionWireframe.model";
+import { Viewport3DFramePerformance } from "./Viewport3DFramePerformance";
+import type { Viewport3DFrameRateChannel } from "../viewport3dFrameRate";
 import { Viewport3DComplexPhaseInvalidator } from "./Viewport3DComplexPhaseInvalidator";
 
 import type { RequestDiagnosticsController } from "@/kernel/api/RequestDiagnosticsController";
@@ -250,6 +252,7 @@ interface Viewport3DSceneProps {
   dimensionFrameDensity: Viewport3DDimensionFrameDensity;
   dimensionFrameMode: Viewport3DDimensionFrameMode;
   fdmLaneActive: boolean;
+  frameRateChannel?: Viewport3DFrameRateChannel;
   airboxSettings: VisualizationTargetSettings;
   fdmDomain: FdmGridRenderDomain | null;
   fdmAirboxInstanceModel: FdmCuboidInstanceModel | null | undefined;
@@ -2494,6 +2497,7 @@ export function Viewport3DScene({
   onCameraInteractionEnd,
   onCameraInteractionStart,
   orbitDebugStore,
+  frameRateChannel,
   onCaptureFrameReady,
   onSelectObject,
   onSelectDomain,
@@ -2576,6 +2580,12 @@ export function Viewport3DScene({
     }
   }, [cameraGestureRef, onCameraInteractionEnd]);
   const [moveGestureActive, setMoveGestureActive] = useState(false);
+  const simplifiedMesh = useRef(false);
+  const meshPreviewEnabled = appearance.interactionMeshMode !== "off";
+  const meshPreview = useMemo(() => ({
+    enabled: meshPreviewEnabled,
+    simplified: simplifiedMesh,
+  }), [meshPreviewEnabled]);
   const [renderableMeshPartKeys, setRenderableMeshPartKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -2906,7 +2916,15 @@ export function Viewport3DScene({
   );
 
   return (
-    <Viewport3DWireframeGestureContext.Provider value={cameraGestureRef}>
+    <Viewport3DMeshPreviewContext.Provider value={meshPreview}>
+      <Viewport3DFramePerformance
+        cameraGesture={cameraGestureRef}
+        channel={frameRateChannel}
+        mode={appearance.interactionMeshMode}
+        moveGestureActive={moveGestureActive}
+        showFps={appearance.showFps}
+        simplified={simplifiedMesh}
+      />
     <VectorGlyphDerivedBufferCacheProvider tracker={tracker}>
       <ArtifactFieldLayer adoptionRegistry={adoptionRegistry} model={artifactFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />
       <AntennaFieldLayer model={antennaFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />
@@ -3114,6 +3132,6 @@ export function Viewport3DScene({
         moveGestureActive={moveGestureActive}
       />
     </VectorGlyphDerivedBufferCacheProvider>
-    </Viewport3DWireframeGestureContext.Provider>
+    </Viewport3DMeshPreviewContext.Provider>
   );
 }

@@ -1,4 +1,6 @@
-import { createContext } from "react";
-import type { Viewport3DCameraGestureRef } from "./viewport3DCameraGesture";
+import { createContext, type RefObject } from "react";
 
-export const Viewport3DWireframeGestureContext = createContext<Viewport3DCameraGestureRef | null>(null);
+export const Viewport3DMeshPreviewContext = createContext<{
+  enabled: boolean;
+  simplified: RefObject<boolean>;
+} | null>(null);

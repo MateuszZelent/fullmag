@@ -8,12 +8,13 @@ import { memoryBudgetRegistry } from "@/kernel/performance/MemoryBudgetRegistry"
 
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
-import { type ThreeEvent, useThree } from "@react-three/fiber";
+import { type ThreeEvent, useFrame, useThree } from "@react-three/fiber";
 import {
-  useEffect,
-  useId,
   useCallback,
+  useContext,
+  useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -23,6 +24,11 @@ import {
 } from "react";
 import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, type Material, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import {
+  sampleViewport3DWireframeMatrices,
+  VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS,
+} from "../viewport3dInteractionWireframe";
+import { Viewport3DMeshPreviewContext } from "./Viewport3DInteractionWireframe.model";
 import { useViewport3DCommandState } from "../viewport3dStore";
 import {
   applyViewport3DTrimShaderPatch,
@@ -348,6 +354,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   carrierId,
   colors,
   cutOpen = false,
+  interactionPreviewAllowed,
   materialProfile,
   peelAlphaActive = false,
   peelApply = true,
@@ -369,6 +376,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   carrierId: string;
   colors: Viewport3DColors;
   cutOpen?: boolean;
+  interactionPreviewAllowed: boolean;
   materialProfile: Viewport3DMaterialProfile;
   peelAlphaActive?: boolean;
   peelApply?: boolean;
@@ -412,6 +420,25 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     ? surfaceMaterialPolicyPropsFront(effectivePolicyOpacity)
     : surfaceMaterialPolicyPropsFront(surfaceOpacity);
   const renderCount = preparedInstances.count;
+  const preview = useContext(Viewport3DMeshPreviewContext);
+  const previewRef = useRef<InstancedMesh>(null);
+  const hasPreview = interactionPreviewAllowed && preview?.enabled === true &&
+    renderPlan.wireframe.visible && renderCount > VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS;
+  useLayoutEffect(() => {
+    const mesh = previewRef.current;
+    if (!mesh || !hasPreview) return;
+    sampleViewport3DWireframeMatrices(preparedInstances.matrices, mesh.instanceMatrix.array as Float32Array);
+    mesh.instanceMatrix.needsUpdate = true;
+    invalidate();
+  }, [hasPreview, invalidate, preparedInstances.matrices]);
+
+  useFrame(() => {
+    const full = wireframeRef.current;
+    const sampled = previewRef.current;
+    const simplified = sampled !== null && preview?.simplified.current === true;
+    if (full) full.visible = renderPlan.wireframe.visible && !simplified;
+    if (sampled) sampled.visible = simplified;
+  });
   const usesInstanceColors = fdmCuboidUsesInstanceColors(
     renderSettings,
     surfaceColors,
@@ -933,6 +960,18 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
           object={wireframeMaterial}
         />
       </instancedMesh>
+      {hasPreview ? (
+        <instancedMesh
+          args={[undefined, undefined, VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS]}
+          frustumCulled={false}
+          geometry={geometry}
+          material={wireframeMaterial}
+          raycast={() => undefined}
+          ref={previewRef}
+          renderOrder={wireframePolicy.renderOrder}
+          visible={false}
+        />
+      ) : null}
     </>
   );
 });
@@ -1465,6 +1504,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           carrierId={carrierId}
           colors={colors}
           cutOpen={cutOpen}
+          interactionPreviewAllowed={!isAirboxCarrier}
           materialProfile={materialProfile}
           peelAlphaActive={peelAlphaActive}
           peelApply={peelApply}
