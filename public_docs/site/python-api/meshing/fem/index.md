@@ -17,7 +17,11 @@ Use `FEM(...)` for study defaults. Refine individual magnets, regions or the sur
 (python-api-meshing-fem-governing-equations)=
 ## Governing equations
 
-Element shape, size and order define how the mesh approximates magnetization and scalar potential. Refine the mesh and compare the result, especially near interfaces.
+Use `study.fem_magnetization_order(1)` or `study.fem_magnetization_order(2)`
+to select the magnetic field space for all objects. Keep linear mesh
+`order=1` in both cases. This choice leaves the scalar potential order
+unchanged. See {doc}`../../discretization/fem` for the two interpolants,
+the nickel example and the support limits.
 
 (python-api-meshing-fem-symbols-and-si-units)=
 ## Symbols and SI units
@@ -37,7 +41,9 @@ subject to native validation. Element-family/device support is capability-gated.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---:|---:|---|---|---|---|
-| `FEM.order` | `int` | required | $1$ | Integer greater than or equal to one. | Study-level finite-element field order (`order=1` for magnetization; certified `pure_prism` thin films automatically elevate scalar potential $\phi$ to P2 `H1_WedgeElement(2)`). | FEM CPU/GPU (`tet4`/mixed P1 and `pure_prism_p2`) | `backend_policy.discretization_hints.fem.order` |
+| `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
+| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` on linear geometry. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `StudyBuilder.fem_magnetization_order.order` | `Literal[1, 2]` | required when called | $1$ | Integer `1` or `2`. Boolean, float and string values fail. | Global magnetization order across the study. Omission retains P1 on linear meshes. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
 | `FEM.maximum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | Finite and positive; required unless `hmax` is supplied. | Canonical study-level maximum-size target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | Finite positive alias; equal to `maximum_element_size` when both are supplied. | Compatibility spelling of the same target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.mesh` | `str \| None` | `None` | $1$ | Nonempty when present; asset is revalidated during extraction. | Imported or prebuilt FEM mesh reference. | FEM import/extraction path | `backend_policy.discretization_hints.fem.mesh` |
@@ -64,6 +70,7 @@ study = fm.study("fem_meshing_api")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
+study.fem_magnetization_order(1)
 
 study.universe(mode="manual", size=(800 * nm, 400 * nm, 300 * nm))
 study.universe.mesh(
@@ -112,9 +119,10 @@ semantics.
 
 | Solver | Device | Contract |
 |---|---|---|
-| FEM | CPU | Gmsh/imported mesh extracted into native/MFEM host structures |
-| FEM | GPU | identical content-addressed mesh; element/order/operator coverage is capability-gated |
-| FDM | CPU/GPU | not applicable; use the FDM meshing API |
+| FEM | CPU | P1 by default. Experimental P2 uses linear Tet4, one uniform magnet, double precision, PG-BB relaxation and driven FMR. |
+| FEM | GPU | P1 magnetization. Quadratic scalar potential on certified pure prisms remains a separate choice. |
+| FDM | CPU | Cartesian cells have no magnetic FE order. |
+| FDM | GPU | Cartesian cells have no magnetic FE order. |
 
 Meshing itself is normally a host/Gmsh operation even when the simulation executes on GPU.
 
@@ -153,6 +161,7 @@ settings. Use Python for Gmsh options without a corresponding control.
 
 | Python/API surface | Control Room path | Status | Interaction |
 |---|---|---|---|
+| `study.fem_magnetization_order(...)` | Study → Execution → Magnetization order | Supported authoring | Choose P1 or P2 and press Apply. The object and air sizes stay unchanged. |
 | `study.universe.mesh(...)` / Airbox sizing and grading | `Model Explorer -> Universe / Airbox -> Mesh` | `supported` | Apply airbox mesh draft and trigger mesh build in Airbox Mesh Parameters ({doc}`/frontend/meshing/airbox-mesh`) |
 | `Object.mesh(...)` / `ObjectRegion.mesh(...)` | `Model Explorer -> Mesh` / `Objects -> <object> -> Mesh` / `Regions` | `supported` | Apply `MeshRootInspectorSpecPanel`, `ObjectMeshInspectorSpecPanel`, or `ObjectRegionMeshInspectorPanel` draft and mark dependent mesh stale ({doc}`/frontend/meshing/object-mesh`, {doc}`/frontend/meshing/region-mesh`) |
 | Unlisted Gmsh / sizing-field options | — | `Python-only` | Configured directly in Python |
@@ -174,6 +183,10 @@ See {doc}`/frontend/meshing/index`, {doc}`/frontend/meshing/quality-and-reports`
 
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
+| Magnetic order | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice and keep linear mesh geometry independent. | Source inspection |
+| Study Inspector | `apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts` | `buildStudyGlobalMergePatch` | Write the global order to the scene when the user applies the draft. | Source inspection |
+| P2 restrictions | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Restrict quadratic magnetization to the supported CPU double problem. | Source inspection |
+| Round trip | `packages/fullmag-py/tests/test_fem_magnetization_order.py` | `class FemMagnetizationOrderTest` | Exercise script, scene, stage and mesh identity round trips. | Authoring tests |
 | study defaults | [`packages/fullmag-py/src/fullmag/model/discretization.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L484) | [`class FEM`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L484) | order, hmax alias, imported mesh, demag solver policy, optional GPU BB policy | signature, IR, and policy validation tests |
 | Poisson linear-solver policy | [`packages/fullmag-py/src/fullmag/model/discretization.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L161) | [`class FemLinearSolverPolicy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L161) | Krylov/direct GPU strategy (`auto`, `cg_amg`, `cudss`, `cudss_fp32`), tolerances, and verbosity | API and GPU Poisson contract tests |
 | explicit GPU BB policy scope | [`packages/fullmag-py/src/fullmag/model/problem.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/problem.py#L2733) | [`class Problem`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/problem.py#L2733) | Rejects explicit FEM GPU BB policies outside FEM GPU `projected_gradient_bb` relaxation | [`test_explicit_policy_rejects_unsupported_execution`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/tests/test_fem_gpu_bb_preconditioner.py#L52) |

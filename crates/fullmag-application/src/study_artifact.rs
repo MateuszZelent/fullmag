@@ -548,7 +548,14 @@ fn decode_magnetization_state(bytes: &[u8]) -> Result<MagnetizationStateArtifact
             "magnetization state identity does not match its layout and samples",
         ));
     }
-    validate_magnetization_layout(layout_backend, &payload.layout, payload.values.len())?;
+    if layout_backend == "fem" && payload.layout.get("fe_order").and_then(Value::as_u64) == Some(2) {
+        validate_bernstein_state(&payload.layout, &payload.values)?;
+    } else {
+        if payload.layout.get("p2_magnetization").is_some() {
+            return Err(invalid("unexpected P2 coefficient layout for a non-P2 state"));
+        }
+        validate_magnetization_layout(layout_backend, &payload.layout, payload.values.len())?;
+    }
 
     let state = MagnetizationStateArtifact {
         step: payload.step,
@@ -561,9 +568,12 @@ fn decode_magnetization_state(bytes: &[u8]) -> Result<MagnetizationStateArtifact
         native_state_snapshot: payload.native_state_snapshot,
         native_node_map: payload.native_node_map,
     };
-    if state.native_node_map.is_some()
-        && bytes.len() > fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES
-    {
+    let mapped_state_limit = if state.layout.get("p2_magnetization").is_some() {
+        fullmag_quantities::fem_local_node_map::MAX_FEM_P2_MAPPED_STATE_JSON_BYTES
+    } else {
+        fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES
+    };
+    if state.native_node_map.is_some() && bytes.len() > mapped_state_limit {
         return Err(invalid(
             "mapped native FEM state exceeds the shared source JSON budget",
         ));
@@ -601,6 +611,54 @@ fn validate_native_magnetization_snapshot(
     receipt
         .validate_node_map(state.native_node_map.as_ref())
         .map_err(invalid)
+}
+
+/// The outer state codec carries either the original P1 nodal field or
+/// a separately identified Bernstein coefficient layout. Never infer the
+/// latter from the number of samples alone.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BernsteinLayout {
+    schema_version: String,
+    basis: String,
+    order: u32,
+    vertex_count: usize,
+    edge_count: usize,
+    ordering: String,
+    map_sha256: String,
+    active_node_mask: Vec<bool>,
+}
+
+fn validate_bernstein_state(layout: &Value, values: &[[f64; 3]]) -> Result<(), ExecutionError> {
+    let descriptor = layout.get("p2_magnetization")
+        .ok_or_else(|| invalid("FEM order two requires a Bernstein coefficient layout"))?;
+    let p2 = BernsteinLayout::deserialize(descriptor)
+        .map_err(|e| invalid(format!("invalid P2 magnetization layout: {e}")))?;
+    let count = values.len();
+    if p2.schema_version != "fullmag.fem.bernstein-magnetization.v1"
+        || p2.order != 2 || p2.basis != "bernstein" || p2.ordering != "vertices_then_mfem_edges"
+        || p2.vertex_count < 4 || p2.edge_count < 6
+        || p2.vertex_count.checked_add(p2.edge_count) != Some(count)
+        || p2.active_node_mask.len() != count
+        || layout.get("geometry_node_count").and_then(Value::as_u64) != Some(p2.vertex_count as u64)
+        || layout.get("n_nodes").and_then(Value::as_u64) != Some(count as u64)
+        || layout.get("field_semantics").is_some_and(|v| !v.is_null())
+        || !valid_digest_identity(layout.get("topology_fingerprint"))
+        || !fullmag_quantities::is_canonical_sha256(&p2.map_sha256)
+    {
+        return Err(invalid("FEM P2 coefficient count, map or basis is invalid"));
+    }
+    let (vertices, edges) = p2.active_node_mask.split_at(p2.vertex_count);
+    if vertices.iter().filter(|&&b| b).count() < 4 || edges.iter().filter(|&&b| b).count() < 6 {
+        return Err(invalid("P2 magnetic support omits the vertices or edges of a Tet4"));
+    }
+    for (m, &active) in values.iter().zip(&p2.active_node_mask) {
+        let norm2 = m.iter().map(|x| x*x).sum::<f64>();
+        if (active && (norm2 - 1.).abs() > 2.0e-8) || (!active && *m != [0.;3]) {
+            return Err(invalid("P2 coefficient differs from declared magnetic support"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_magnetization_layout(
@@ -1001,6 +1059,51 @@ mod tests {
     }
 
     #[test]
+    fn p2_state_requires_edge_layout_positive_mask_and_its_own_basis() {
+        let mut layout = fem_layout();
+        layout["fe_order"] = json!(2);
+        layout["geometry_node_count"] = json!(4);
+        layout["n_nodes"] = json!(10);
+        layout["p2_magnetization"] = json!({
+            "schema_version": "fullmag.fem.bernstein-magnetization.v1",
+            "basis": "bernstein", "order": 2, "vertex_count": 4, "edge_count": 6,
+            "ordering": "vertices_then_mfem_edges",
+            "map_sha256": format!("sha256:{}", "a".repeat(64)),
+            "active_node_mask": vec![true; 10],
+        });
+        let mut state: Value = serde_json::from_slice(&state_bytes(layout.clone())).unwrap();
+        state["values"] = json!(vec![[1.,0.,0.];10]);
+        state["state_identity"]["sample_count"] = json!(10);
+        let decode = |mut value: Value| {
+            value["state_identity"]["layout_sha256"] =
+                json!(study_state_layout_sha256(&value["layout"]).unwrap());
+            decode_magnetization_state(&serde_json::to_vec(&value).unwrap())
+        };
+        let decoded = decode(state.clone()).unwrap();
+        assert_eq!(decoded.values.len(), 10);
+        assert!(decode_magnetization_field_semantics(&decoded).unwrap().is_none());
+        for (key, wrong) in [
+            ("basis", json!("lagrange")), ("vertex_count", json!(5)),
+            ("edge_count", json!(5)), ("order", json!(1)),
+            ("map_sha256", json!("unknown")), ("ordering", json!("lexicographic")),
+            ("active_node_mask", json!(vec![true; 4])),
+            ("schema_version", json!("v0")),
+        ] {
+            let mut bad = state.clone();
+            bad["layout"]["p2_magnetization"][key] = wrong;
+            assert!(decode(bad).is_err(), "{key}");
+        }
+        let mut bad = state.clone();
+        bad["values"][6] = json!([0.,0.,0.]);
+        assert!(decode(bad).is_err());
+        let mut mislabeled = state.clone();
+        mislabeled["layout"]["fe_order"] = json!(1);
+        assert!(decode(mislabeled).is_err());
+        state["layout"]["field_semantics"] = json!({});
+        assert!(decode(state).is_err());
+    }
+
+    #[test]
     fn decodes_only_identified_fem_h1_p1_nodal_state() {
         let layout = fem_layout();
         let decoded = decode_bytes(
@@ -1029,7 +1132,7 @@ mod tests {
             &state_bytes(p2_layout),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("only supports identified H1 P1"));
+        assert!(error.to_string().contains("requires a Bernstein coefficient layout"));
     }
 
     #[test]

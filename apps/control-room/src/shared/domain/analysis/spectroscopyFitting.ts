@@ -766,21 +766,29 @@ function extractFromResponsePoints(
     const amp = toFiniteNumber(
       item.amplitude ?? item.response_amplitude ?? item.max_response_amplitude,
     );
-    const ph = toFiniteNumber(item.phaseRad ?? item.phase_rad ?? item.response_phase);
+    let polarPhase: number | null = null;
     if (cr == null || ci == null) {
+      polarPhase = toFiniteNumber(item.phaseRad ?? item.phase_rad ?? item.response_phase);
       const a = amp ?? 0;
-      const p = ph ?? 0;
+      const p = polarPhase ?? 0;
       cr = a * Math.cos(p);
       ci = a * Math.sin(p);
     }
 
     const absVal = Math.hypot(cr, ci);
-    const resolvedPhase = ph ?? Math.atan2(ci, cr);
+    // response_phase can refer to a peak Cartesian component elsewhere in
+    // the sample. A complex susceptibility has its own detector phase.
+    const resolvedPhase = polarPhase ?? Math.atan2(ci, cr);
     const publishedPower = toFiniteNumber(
       item.absorbedPowerDensity ?? item.absorbed_power_density,
     );
     if (publishedPower != null) sawPublishedPower = true;
-    const pAbs = publishedPower ?? Math.max(0, 2 * Math.PI * (f * 1e-9) * ci);
+    // The applied-field projection uses exp(+i omega t). Preserve the
+    // signed loss when only a relative spectrum can be recovered.
+    const relativeLoss = 2 * Math.PI * (f * 1e-9) * ci;
+    const pAbs = publishedPower ?? (tensorProv?.basis === "applied_field_a_per_m"
+      ? -relativeLoss
+      : Math.max(0, relativeLoss));
 
     freqsHz.push(f);
     freqsGHz.push(f * 1e-9);

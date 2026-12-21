@@ -6702,8 +6702,24 @@ ResponsePointObservableJson build_response_point_observable_json(
     double angular_frequency_rad_per_s,
     const double *observable_ms_field,
     std::uint64_t observable_ms_field_len,
-    double observable_uniform_ms) noexcept
+    double observable_uniform_ms,
+    const double *row_scale = nullptr,
+    double gamma0 = 0.0,
+    const AppliedFieldProjection *projection = nullptr) noexcept
 {
+    constexpr double mu0_t_m_per_a = 1.2566370614359172954e-6;
+    const bool open_rows = row_scale != nullptr;
+    if (open_rows && (!drive_real || tangent_dof_count % 2 != 0 ||
+            !std::isfinite(gamma0) || gamma0 <= 0.0)) {
+        return {};
+    }
+    // Older open-row requests supply only the LLG RHS. Report a reduced,
+    // unweighted transverse response (m/A), never calibrated SI chi or power.
+    if (open_rows && !projection) {
+        observable_ms_field = nullptr;
+        observable_uniform_ms = 0.0;
+    }
+    double magnetic_volume = 0.0;
     double drive_norm_squared = 0.0;
     double projected_real = 0.0;
     double projected_imag = 0.0;
@@ -6719,13 +6735,25 @@ ResponsePointObservableJson build_response_point_observable_json(
         observable_uniform_ms > 0.0;
     bool ms_values_finite = true;
     for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
-        const double drive_re = drive_real == nullptr ? 0.0 : drive_real[dof];
-        const double drive_im = drive_imag == nullptr ? 0.0 : drive_imag[dof];
+        // b = -gamma0 J h: invert the rotation on the tangent plane.
+        // q is tangent, so q dot conj(h) uses no longitudinal component.
+        const auto drive_index = open_rows ? (dof ^ 1u) : dof;
+        const double factor = open_rows ? ((dof % 2 == 0 ? -1.0 : 1.0) / gamma0) : 1.0;
+        const double drive_re = drive_real == nullptr ? 0.0 : factor * drive_real[drive_index];
+        const double drive_im = drive_imag == nullptr ? 0.0 : factor * drive_imag[drive_index];
+        double w = 1.0;
+        if (projection) {
+            if (!open_rows || (!has_ms_field && !has_uniform_ms)) return {};
+            const double ms = has_ms_field ? observable_ms_field[dof / 2] : observable_uniform_ms;
+            w = 2.0 / (mu0_t_m_per_a * ms * row_scale[dof / 2]);
+            if (!std::isfinite(w) || w <= 0.0) return {};
+            if (dof % 2 == 0) magnetic_volume += w;
+        }
         const double response_re = response_real == nullptr ? 0.0 : response_real[dof];
         const double response_im = response_imag == nullptr ? 0.0 : response_imag[dof];
-        drive_norm_squared += drive_re * drive_re + drive_im * drive_im;
-        const double dof_projected_real = response_re * drive_re + response_im * drive_im;
-        const double dof_projected_imag = response_im * drive_re - response_re * drive_im;
+        drive_norm_squared += w * (drive_re * drive_re + drive_im * drive_im);
+        const double dof_projected_real = w * (response_re * drive_re + response_im * drive_im);
+        const double dof_projected_imag = w * (response_im * drive_re - response_re * drive_im);
         projected_real += dof_projected_real;
         projected_imag += dof_projected_imag;
         if (has_ms_field || has_uniform_ms) {
@@ -6741,6 +6769,14 @@ ResponsePointObservableJson build_response_point_observable_json(
         }
     }
 
+    if (projection) {
+        // The transverse norm is a lower bound for the full source norm.
+        const double norm = projection->field_norm_sq_a2_m;
+        if (!std::isfinite(norm) || norm <= 0.0 || !std::isfinite(drive_norm_squared) ||
+            drive_norm_squared > norm * (1.0 + 1.e-8) || !ms_values_finite ||
+            !std::isfinite(magnetic_volume) || magnetic_volume <= 0.0) return {};
+        drive_norm_squared = norm;
+    }
     const bool has_drive = drive_norm_squared > 0.0 && std::isfinite(drive_norm_squared);
     const bool has_ms = has_drive && ms_values_finite && (has_ms_field || has_uniform_ms);
     const double susceptibility_real = has_drive
@@ -6750,8 +6786,10 @@ ResponsePointObservableJson build_response_point_observable_json(
         ? (has_ms ? projected_ms_imag : projected_imag) / drive_norm_squared
         : 0.0;
     const double dof_scale = tangent_dof_count == 0 ? 1.0 : static_cast<double>(tangent_dof_count);
-    constexpr double mu0_t_m_per_a = 1.2566370614359172954e-6;
-    const double absorption_proxy = has_drive
+    // For exp(+i omega t), mu0 <h dot dM/dt> = -mu0 omega Im(M dot h*)/2.
+    const double absorption = projection
+        ? -0.5 * mu0_t_m_per_a * angular_frequency_rad_per_s * projected_ms_imag / magnetic_volume
+        : has_drive
         ? 0.5 *
             (has_ms ? mu0_t_m_per_a * projected_ms_imag : projected_imag) *
             angular_frequency_rad_per_s / dof_scale
@@ -6760,7 +6798,8 @@ ResponsePointObservableJson build_response_point_observable_json(
     ResponsePointObservableJson out{};
     if (!std::isfinite(susceptibility_real) ||
         !std::isfinite(susceptibility_imag) ||
-        !std::isfinite(absorption_proxy)) {
+        !std::isfinite(absorption)) {
+        if (open_rows) return {};
         out.susceptibility_tensor = "[[0.0,0.0]]";
         out.absorbed_power_density = 0.0;
     } else {
@@ -6772,9 +6811,26 @@ ResponsePointObservableJson build_response_point_observable_json(
             susceptibility_real,
             susceptibility_imag);
         out.susceptibility_tensor = susceptibility_json;
-        out.absorbed_power_density = absorption_proxy;
+        out.absorbed_power_density = absorption;
     }
-    if (has_ms) {
+    if (projection) {
+        const std::string source = has_ms_field ? "per_node_field" : "uniform";
+        out.susceptibility_provenance =
+            std::string("{\"kind\":\"drive_projected_si_susceptibility\","
+            "\"basis\":\"applied_field_a_per_m\",\"component_pair_count\":1,\"full_tensor\":false,"
+            "\"response_quantity\":\"delta_M_over_h_drive\",\"response_units\":\"dimensionless\","
+            "\"dimensionless_si_susceptibility\":true,\"requires_ms_for_chi_si\":false,"
+            "\"ms_factor_applied\":true,\"volume_weighted\":true,"
+            "\"spatial_reduction\":\"magnetic_lumped_mass\",\"ms_source\":\"") + source +
+            "\",\"normalization\":\"sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))\"}";
+        out.absorbed_power_density_provenance =
+            std::string("{\"kind\":\"volume_averaged_absorbed_power_density\","
+            "\"basis\":\"applied_field_a_per_m\",\"physical_power_density\":true,"
+            "\"units\":\"W/m^3\",\"requires_mu0_ms_factor\":false,\"mu0_ms_factor_applied\":true,"
+            "\"volume_weighted\":true,\"spatial_reduction\":\"magnetic_lumped_mass\","
+            "\"absolute_value_applied\":false,\"full_power_density\":true,\"ms_source\":\"") +
+            source + "\",\"normalization\":\"-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)\"}";
+    } else if (has_ms) {
         out.susceptibility_provenance =
             std::string("{\"kind\":\"drive_projected_si_susceptibility\","
             "\"basis\":\"local_tangent_drive\","
@@ -7096,7 +7152,8 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     char error_message[128],
     bool gpu_direct_cudss = false,
     const char *extra_diagnostics_json = nullptr,
-    const char *demag_tangent_operator_source_override = nullptr) noexcept
+    const char *demag_tangent_operator_source_override = nullptr,
+    const AppliedFieldProjection *projection = nullptr) noexcept
 {
     if (!has_output_directory(request.output_directory)) {
         manifest_path[0] = '\0';
@@ -7264,7 +7321,9 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             : "null";
     const char *production_native_available = production_lane ? "true" : "false";
     const char *validation_artifact = production_lane ? "false" : "true";
-    const double excitation_phase_rad = drive_global_phase_rad(
+    const double excitation_phase_rad = projection != nullptr
+        ? projection->excitation_phase_rad
+        : drive_global_phase_rad(
         request.mfem_validation_problem.drive_real,
         request.mfem_validation_problem.drive_imag,
         request.solve_request.operator_request.tangent_dof_count);
@@ -7773,7 +7832,14 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             angular_frequency_rad_per_s,
             request.mfem_validation_problem.observable_ms_field,
             request.mfem_validation_problem.observable_ms_field_len,
-            request.mfem_validation_problem.observable_uniform_ms);
+            request.mfem_validation_problem.observable_uniform_ms,
+            request.mfem_validation_problem.exchange_row_scale,
+            request.solve_request.operator_request.gamma0,
+            projection);
+        if (observables.susceptibility_tensor.empty()) {
+            std::snprintf(error_message, 128, "invalid open FEM RF field, weight or normalization");
+            return FrequencyDomainStatus::artifact_error;
+        }
 
         if (!append_format(
             points_json,
@@ -8601,7 +8667,14 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
             angular_frequency_rad_per_s,
             request.mfem_validation_problem.observable_ms_field,
             request.mfem_validation_problem.observable_ms_field_len,
-            request.mfem_validation_problem.observable_uniform_ms);
+            request.mfem_validation_problem.observable_uniform_ms,
+            request.mfem_validation_problem.exchange_row_scale,
+            request.solve_request.operator_request.gamma0,
+            projection);
+        if (observables.susceptibility_tensor.empty()) {
+            std::snprintf(error_message, 128, "invalid open FEM RF field, weight or normalization");
+            return FrequencyDomainStatus::artifact_error;
+        }
         std::string periodic_airbox_point_json;
         if (periodic_airbox_demag_tangent_artifact) {
             std::vector<double> demag_real(
@@ -11198,7 +11271,8 @@ FrequencyDomainStatus solve_unavailable_production_lane(
 
 FrequencyDomainStatus solve_mfem_production_cpu_problem(
     const DrivenFrequencyResponseSolveRequest &request,
-    DrivenFrequencyResponseSolveResult &result) noexcept
+    DrivenFrequencyResponseSolveResult &result,
+    const AppliedFieldProjection *projection) noexcept
 {
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
@@ -11537,7 +11611,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "interrupted",
             false,
             manifest_path,
-            artifact_error);
+            artifact_error, false, nullptr, nullptr, projection);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -11726,7 +11800,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             status_to_string(solve_status),
             false,
             manifest_path,
-            artifact_error);
+            artifact_error, false, nullptr, nullptr, projection);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -11955,7 +12029,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "ok",
         true,
         manifest_path,
-        artifact_error);
+        artifact_error, false, nullptr, nullptr, projection);
     if (artifact_status != FrequencyDomainStatus::ok) {
         result.status = artifact_status;
         assign_result_strings(
@@ -18059,8 +18133,16 @@ FrequencyDomainStatus solve_floquet_nonzero_k_unavailable(
 } // namespace
 
 FrequencyDomainStatus solve_driven_frequency_response(
-    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult *out_result) noexcept
+{
+    return solve_driven_frequency_response_with_projection(request, out_result, nullptr);
+}
+
+FrequencyDomainStatus solve_driven_frequency_response_with_projection(
+    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -18415,7 +18497,7 @@ FrequencyDomainStatus solve_driven_frequency_response(
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_cpu) {
-        return solve_mfem_production_cpu_problem(execution_request, *out_result);
+        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection);
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {

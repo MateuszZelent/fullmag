@@ -266,6 +266,7 @@ from fullmag.model.parameters import (
     ParameterLibrary,
 )
 from fullmag.model.discretization import (
+    validate_fem_magnetization_order,
     FDM,
     FDMGrid,
     FEM,
@@ -3243,8 +3244,8 @@ class GeometryMeshHandle:
             Minimum element size (SI metres). ``hmin`` remains accepted as a
             compatibility alias.
         order : int, optional
-            FEM basis order used by the solver (1 = linear, 2 = quadratic).
-            The stored mesh topology remains first-order.
+            Mesh geometry order. Use 1 for linear geometry and set the
+            magnetic space separately with ``study.fem_magnetization_order()``.
         source : str, optional
             Path to external mesh file.
         calibrate_for : str, optional
@@ -4158,6 +4159,7 @@ class _WorldState:
     _common_fdm_cell_size: tuple[float, float, float] | None = None
     _hmax: float | str | None = None
     _fem_order: int = 1
+    _fem_magnetization_order: Literal[1, 2] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
     _fem_bb_preconditioner: str | None = None
@@ -10049,6 +10051,15 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
+    def fem_magnetization_order(self, order: Literal[1, 2]) -> "StudyBuilder":
+        """Select P1 linear or P2 quadratic magnetization on the entire FEM study.
+
+        Args:
+            order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+        """
+        fem_magnetization_order(order)
+        return self
+
     def fem_bb_preconditioner(self, policy: str) -> "StudyBuilder":
         """Select the GPU projected-gradient BB direction for this study."""
         fem_bb_preconditioner(policy)
@@ -11377,6 +11388,24 @@ def parallel_execution(
     return resolved
 
 
+def fem_magnetization_order(order: Literal[1, 2]) -> None:
+    """Choose the global FEM magnetization basis, independently of mesh and potential.
+
+    The default is linear P1. Quadratic P2 requires FEM CPU double precision,
+    linear Tet4 geometry, one uniform magnet, exchange, Zeeman and Poisson
+    demagnetization for PG-BB relaxation and driven frequency response.
+
+    Args:
+        order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+    """
+    selected = validate_fem_magnetization_order(order)
+    if selected != _state._fem_magnetization_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_magnetization_order before adding stages to the study")
+    _state._fem_magnetization_order = selected
+
+
 def fem_bb_preconditioner(policy: str) -> str:
     """Set an explicit per-run GPU BB policy: auto, none, or exchange_mass."""
     if not isinstance(policy, str) or policy not in ("auto", "none", "exchange_mass"):
@@ -12147,6 +12176,15 @@ def _collect_flat_geometries() -> list[object]:
 
 def _resolve_flat_fem_hint() -> FEM | None:
     s = _state
+    if s._fem_magnetization_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_magnetization_order requires an explicit FEM backend")
+        if any(
+            owner._mesh_spec.order not in (None, 1)
+            for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]
+        ):
+            raise ValueError("fem_magnetization_order requires linear geometry (order=1) on every object")
 
     def _mesh_api_explicitly_declared() -> bool:
         if s._domain_mesh_source is not None:
@@ -12167,7 +12205,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
                 return True
         return False
 
-    fem_backend_requested = s._backend in {"fem", "hybrid"}
+    fem_backend_requested = s._backend in {"fem", "hybrid"} or s._fem_magnetization_order is not None
     explicit_mesh_api = _mesh_api_explicitly_declared()
     if s._backend == "fdm" and (
         s._domain_mesh_source is None
@@ -12361,7 +12399,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
             resolved_fem_hint_hmax = _estimate_auto_hmax()
 
     return FEM(
-        order=shared_order or 1,
+        order=shared_order if shared_order is not None else 1,
+        magnetization_order=s._fem_magnetization_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
         demag_solver_policy=s._fem_demag_solver_policy,
@@ -12668,7 +12707,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             if (_state._study_universe is not None or explicit_domain_mesh or frozen_magnetic_submesh)
             else "mesh"
         ),
-        "fem": fem_hint.to_ir() if fem_hint is not None else None,
+        "fem": fem_hint.to_mesh_ir() if fem_hint is not None else None,
         "operations": operations,
         "mesh_options": mesh_options if mesh_options else None,
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
@@ -12735,7 +12774,7 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         and not any(handle._mesh_spec.is_configured() for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()])
     ):
         fem_hint = None
-    fem_payload = fem_hint.to_ir() if fem_hint is not None else None
+    fem_payload = fem_hint.to_mesh_ir() if fem_hint is not None else None
     if isinstance(fem_payload, dict):
         fem_payload.pop("mesh", None)
         # The relaxation direction changes neither mesh authoring nor topology.
@@ -15963,6 +16002,7 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("mode", mode),
     ("threads", threads),
     ("parallel_execution", parallel_execution),
+    ("fem_magnetization_order", fem_magnetization_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),
     ("fdm", fdm),

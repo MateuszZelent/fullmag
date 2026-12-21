@@ -184,7 +184,8 @@ def _woodpile_commands():
     tests = tuple(
         (*discover, 'packages/fullmag-py/tests', '-p', module)
         for module in ('test_cad_entities.py', 'test_cad_measurements.py',
-                       'test_woodpile_geometry.py', 'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
+                       'test_woodpile_geometry.py', 'test_fem_magnetization_order.py',
+                       'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
                        'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
@@ -222,10 +223,21 @@ def _woodpile_commands():
              'patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound'),
             (*cargo, 'fullmag-runner', '--features', 'fem-gpu', '--lib', '--', '--test-threads=1',
              'production_rf_p1_rows_scale_exchange_and_project_the_static_internal_field',
-             'production_rf_payload_matches_macrospin_gyromagnetic_susceptibility'),
+             'production_rf_payload_matches_macrospin_gyromagnetic_susceptibility',
+             'p2_rf_exchange', 'p2_rejects_vertex_only_equilibrium', 'p2_magnetization',
+             'rf_observables_tests', 'native_rf_metadata_accepts_legacy_and_weighted_pairs',
+             'native_uncalibrated_power_keeps_its_original_factor_key',
+             'runner_preparation_exercises_native_mesh_space_abi'),
+            (*cargo, 'fullmag-application', '--lib', '--', '--test-threads=1',
+             'p2_state_requires_edge_layout'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-cli', '--features', 'fem-gpu', '--bin', 'fullmag', '--',
+             '--test-threads=1', 'p2_scripted_frequency_response', 'p2_continuation', 'initial_p2_live_'),
             (*cargo, 'fullmag-ir', '--test', 'woodpile_geometry', '--', '--test-threads=1', 'woodpile'),
-            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
-            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule'),
+            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule',
+             'p2_magnetization', 'fem_materialization_binds_p2'),
+            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule',
+             'magnetic_order_'),
             (*cargo, 'fullmag-script-cst', '--test', 'surgical_patch_and_corpus', '--', '--test-threads=1', 'local_rule'),
             (*cargo, 'fullmag-script-cst', '--test', 'analyze_and_classify', '--', '--test-threads=1', 'woodpile'),
             # The API unit tests own a private runner queue and temporary SessionStore.
@@ -233,6 +245,8 @@ def _woodpile_commands():
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
              'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
+             'p2_display_trace', 'response_map_p2', 'p2_large_active_support', 'p2_relax_to_provided_rf',
+             'large_p2_terminal_fields_round_trip',
              'accepted_worker_claim_retry_tests',
              'bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
@@ -325,10 +339,12 @@ def _relaxation_architecture(receipt):
     return target
 
 
-def _both_relaxation_contracts_passed(output):
+def _relaxation_contracts_passed(output):
     lines = output.splitlines()
     return all(lines.count(marker) == 1 for marker in (
         "PASS: FEM relaxation source contract", "PASS: FEM relaxation energy derivative matrix",
+        "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
+        "PASS: fem_contract_validation",
     ))
 
 
@@ -745,8 +761,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
-            if scope == 'woodpile-relaxation-contracts' and not _both_relaxation_contracts_passed(output):
-                harness_error = 'Both native relaxation contracts must complete'
+            if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
+                harness_error = 'All native relaxation and magnetic space contracts must complete'
                 break
             if scope == 'woodpile-rust-contracts':
                 filters = command[command.index('--test-threads=1') + 1:]

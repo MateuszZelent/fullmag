@@ -118,6 +118,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
             pbc: Some(builder.pbc.clone()),
             fem_demag_solver_policy: builder.fem_demag_solver_policy.clone(),
             fem_bb_preconditioner: builder.fem_bb_preconditioner,
+            fem_magnetization_order: builder.fem_magnetization_order,
             fem_demag_accuracy_contract: builder.fem_demag_accuracy_contract.clone(),
             exchange_enabled: builder.exchange_enabled,
             demag_enabled: builder.demag_enabled,
@@ -278,6 +279,7 @@ pub fn scene_document_to_script_builder(
         pbc: normalized_scene.study.pbc.clone().flatten(),
         fem_demag_solver_policy: normalized_scene.study.fem_demag_solver_policy.clone(),
         fem_bb_preconditioner: normalized_scene.study.fem_bb_preconditioner,
+        fem_magnetization_order: normalized_scene.study.fem_magnetization_order,
         fem_demag_accuracy_contract: normalized_scene.study.fem_demag_accuracy_contract.clone(),
         exchange_enabled: normalized_scene.study.exchange_enabled,
         demag_enabled: normalized_scene.study.demag_enabled,
@@ -855,6 +857,7 @@ pub fn scene_document_to_script_builder_overrides(
             "parallel_execution": scene.study.parallel_execution,
             "fem_demag_solver_policy": scene.study.fem_demag_solver_policy,
             "fem_bb_preconditioner": scene.study.fem_bb_preconditioner,
+            "fem_magnetization_order": scene.study.fem_magnetization_order,
             "fem_demag_accuracy_contract": scene.study.fem_demag_accuracy_contract,
             "explicit_selection": scene.study.requested_backend != "auto"
                 || scene.study.requested_device != "auto"
@@ -3586,6 +3589,7 @@ mod tests {
             pbc: None,
             fem_demag_solver_policy: Some(fullmag_ir::FemLinearSolverPolicy::default()),
             fem_bb_preconditioner: None,
+            fem_magnetization_order: None,
             fem_demag_accuracy_contract: None,
             fem_domain_mesh: None,
             exchange_enabled: true,
@@ -4673,6 +4677,35 @@ mod tests {
                 .message
                 .contains("study.study_pipeline.nodes[0].children[0]")
         );
+    }
+
+    #[test]
+    fn magnetic_order_round_trips_independently_of_tet4_and_potential() {
+        let mut builder = sample_builder();
+        builder.requested_backend = Some("fem".into());
+        builder.requested_device = Some("cpu".into());
+        builder.requested_precision = Some("double".into());
+        builder.mesh.order = Some(1);
+        for order in [None, Some(1), Some(2)] {
+            builder.fem_magnetization_order = order;
+            let scene = scene_document_from_script_builder(&builder);
+            let serialized = serde_json::to_value(&scene).unwrap();
+            assert_eq!(serialized["study"].get("fem_magnetization_order").is_some(), order.is_some());
+            let restored: SceneDocument = serde_json::from_value(serialized).unwrap();
+            assert_eq!(restored.study.fem_magnetization_order, order);
+            let draft = scene_document_to_script_builder(&restored).unwrap();
+            assert_eq!(draft.fem_magnetization_order, order);
+            assert_eq!(draft.mesh.order, Some(1));
+            let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
+            assert_eq!(overrides["runtime_selection"]["fem_magnetization_order"], serde_json::json!(order));
+            assert_eq!(overrides["mesh"]["order"], 1);
+        }
+        let mut invalid = scene_document_from_script_builder(&builder);
+        invalid.study.fem_magnetization_order = Some(3);
+        assert!(scene_document_to_script_builder(&invalid).unwrap_err().message.contains("fem_magnetization_order"));
+        invalid.study.fem_magnetization_order = Some(2);
+        invalid.study.requested_backend = "fdm".into();
+        assert!(scene_document_to_script_builder(&invalid).unwrap_err().message.contains("fem_magnetization_order"));
     }
 
     #[test]

@@ -764,6 +764,16 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         api = next(cmd for cmd in rust if 'mesh_realized_size_fields' in cmd)
         self.assertIn("cad_entities", api)
         self.assertIn("accepted_worker_claim_retry_tests", api)
+        self.assertIn("p2_display_trace", api)
+        self.assertIn("response_map_p2", api)
+        self.assertIn("src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx",
+                      commands["vitest"])
+        for package, test in (("fullmag-runner", "p2_rf_exchange"),
+                              ("fullmag-cli", "p2_scripted_frequency_response"),
+                              ("fullmag-plan", "p2_magnetization"),
+                              ("fullmag-application", "p2_state_requires_edge_layout"),
+                              ("fullmag-authoring", "magnetic_order_")):
+            self.assertTrue(any(package in cmd and test in cmd for cmd in rust))
         self.assertIn("bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint", api)
         self.assertTrue(any("fullmag-runner" in cmd and "patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound" in cmd for cmd in rust))
         self.assertTrue(any("fullmag-runner" in cmd and "fem-gpu" in cmd and
@@ -819,9 +829,13 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         with self.assertRaises(authoring.BuildControlError):
             authoring._relaxation_architecture({})
         for output in ("", "PASS: FEM relaxation energy derivative matrix"):
-            self.assertFalse(authoring._both_relaxation_contracts_passed(output))
-        self.assertTrue(authoring._both_relaxation_contracts_passed(
-            "PASS: FEM relaxation source contract\nPASS: FEM relaxation energy derivative matrix\n"))
+            self.assertFalse(authoring._relaxation_contracts_passed(output))
+        pair = "PASS: FEM relaxation source contract\nPASS: FEM relaxation energy derivative matrix\n"
+        self.assertFalse(authoring._relaxation_contracts_passed(pair))
+        suite = pair + ("PASS: fem_mesh_space_preparation_contract\n"
+                        "PASS: fem_plan_fields_contract\nPASS: fem_contract_validation\n")
+        self.assertTrue(authoring._relaxation_contracts_passed(suite))
+        self.assertFalse(authoring._relaxation_contracts_passed(suite + pair))
 
     def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
         import docker_authoring_contract_checks as authoring

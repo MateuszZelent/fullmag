@@ -1,4 +1,4 @@
-//! Bounded internal codec for large live FDM cell and FEM P1 node support masks.
+//! Bounded internal codec for large live FDM cell and FEM magnetic support masks.
 
 use super::{read_explicit_runner_artifact, AcceptedLiveMagnetizationRef};
 use anyhow::{bail, Context, Result};
@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub(super) const SUPPORT_MASK_ENCODING: &str = "fem_p1_active_node_mask_lsb0.v1";
 pub(super) const SUPPORT_MASK_PREFIX: &str = "live_observation_support_";
+const P2_MASK_ENCODING: &str = "fem_p2_active_coefficient_mask_lsb0.v1";
 const FDM_SUPPORT_MASK_ENCODING: &str = "fdm_active_cell_mask_lsb0.v1";
 const SUPPORT_MASK_SUFFIX: &str = ".lsb0";
 const INLINE_SUPPORT_MASK_MAX_SAMPLES: u64 = 32_768;
@@ -59,6 +60,22 @@ pub(super) fn compact_reference_for_header(
             bail!("FDM support layout fingerprint differs from its live reference");
         }
         return compact_mask(compacted, &mask, FDM_SUPPORT_MASK_ENCODING);
+    }
+    if compacted.layout.get("p2_magnetization").is_some()
+        && reference.sample_count > INLINE_SUPPORT_MASK_MAX_SAMPLES
+    {
+        validate_p2_layout(&compacted.layout, reference.sample_count)?;
+        if fullmag_application::study_state_layout_sha256(&reference.layout)? != reference.space_fingerprint {
+            bail!("P2 support layout fingerprint differs from its live reference");
+        }
+        let value = compacted.layout["p2_magnetization"].as_object_mut()
+            .and_then(|fields| fields.remove("active_node_mask"))
+            .context("P2 support layout lacks a coefficient mask")?;
+        let mask: Vec<bool> = serde_json::from_value(value)?;
+        if mask.len() as u64 != reference.sample_count {
+            bail!("P2 mask size differs from the coefficient count");
+        }
+        return compact_mask(compacted, &mask, P2_MASK_ENCODING);
     }
     if compacted.layout.get("backend").and_then(Value::as_str) != Some("fem")
         || compacted.layout.get("fe_order").and_then(Value::as_u64) != Some(1)
@@ -167,6 +184,16 @@ pub(super) fn hydrate_reference_layout(
         layout["active_mask"] = json!(mask);
         return adopt_hydrated_layout(reference, layout);
     }
+    if mask_reference.encoding == P2_MASK_ENCODING {
+        validate_p2_layout(&reference.layout, reference.sample_count)?;
+        if reference.layout["p2_magnetization"].get("active_node_mask").is_some() {
+            bail!("ambiguous inline and external P2 coefficient mask");
+        }
+        let mask = read_mask(attempt_dir, mask_reference, reference.sample_count)?;
+        let mut layout = reference.layout.clone();
+        layout["p2_magnetization"]["active_node_mask"] = json!(mask);
+        return adopt_hydrated_layout(reference, layout);
+    }
     if mask_reference.encoding != SUPPORT_MASK_ENCODING {
         bail!("unexpected external support-mask encoding for FEM");
     }
@@ -216,6 +243,26 @@ pub(super) fn hydrate_reference_layout(
     let mut hydrated_layout = layout.clone();
     hydrated_layout["field_semantics"] = Value::Object(semantics_object);
     adopt_hydrated_layout(reference, hydrated_layout)
+}
+
+fn validate_p2_layout(layout: &Value, count: u64) -> Result<()> {
+    support_mask_byte_count(count)?;
+    let space = &layout["p2_magnetization"];
+    let vertices = space["vertex_count"].as_u64().context("missing P2 vertex count")?;
+    let edges = space["edge_count"].as_u64().context("missing P2 edge count")?;
+    if vertices == 0 || edges == 0 || vertices.checked_add(edges) != Some(count)
+        || layout["geometry_node_count"].as_u64() != Some(vertices)
+        || layout["n_nodes"].as_u64() != Some(count) || layout["backend"] != "fem"
+        || layout["fe_order"].as_u64() != Some(2) || layout.get("field_semantics").is_some()
+        || space["schema_version"] != "fullmag.fem.bernstein-magnetization.v1"
+        || space["basis"] != "bernstein" || space["order"].as_u64() != Some(2)
+        || space["ordering"] != "vertices_then_mfem_edges"
+        || !space["map_sha256"].as_str().and_then(|s| s.strip_prefix("sha256:"))
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    {
+        bail!("invalid P2 support layout");
+    }
+    Ok(())
 }
 
 fn validate_fdm_support_layout(layout: &Value, cells: u64) -> Result<()> {
@@ -396,7 +443,7 @@ fn support_mask_file_name(content_sha256: &str) -> Result<String> {
 }
 
 fn validate_mask_reference(reference: &LiveSupportMaskRef) -> Result<()> {
-    if !matches!(reference.encoding.as_str(), SUPPORT_MASK_ENCODING | FDM_SUPPORT_MASK_ENCODING) {
+    if !matches!(reference.encoding.as_str(), SUPPORT_MASK_ENCODING | P2_MASK_ENCODING | FDM_SUPPORT_MASK_ENCODING) {
         bail!("live support-mask encoding is unsupported");
     }
     let expected_byte_count = support_mask_byte_count(reference.node_count)?;

@@ -1333,7 +1333,7 @@
           "control": "integer",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "int, optional FEM basis order used by the solver (1 = linear, 2 = quadratic). The stored mesh topology remains first-order.",
+          "meaning": "int, optional Mesh geometry order. Use 1 for linear geometry and set the magnetic space separately with ``study.fem_magnetization_order()``.",
           "min": 1.0,
           "name": "order",
           "required": false,
@@ -12784,12 +12784,12 @@
           "annotation": "int",
           "control": "number",
           "kind": "positional_or_keyword",
-          "meaning": "finite-element order",
+          "meaning": "Mesh order, also used as the legacy field order if no separate order is set.",
           "name": "order",
-          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "problem_ir": "`problem_meta.runtime_metadata.mesh_workflow.fem.order`",
           "required": true,
           "unit": "1",
-          "validation": "integer `>= 1`"
+          "validation": "Positive integer. Use `1` with an explicit magnetization order."
         },
         {
           "annotation": "float | None",
@@ -12848,9 +12848,24 @@
           "problem_ir": "`backend_policy.discretization_hints.fem.gpu_bb_preconditioner`",
           "required": false,
           "validation": "`\"auto\"`, `\"none\"`, or `\"exchange_mass\"`; explicit values require FEM GPU `projected_gradient_bb`"
+        },
+        {
+          "annotation": "Literal[1, 2] | None",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Polynomial order of reduced magnetization.",
+          "name": "magnetization_order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": false,
+          "validation": "`1` or `2` on linear geometry. Omit for legacy settings."
         }
       ],
-      "summary": "Construct a Fullmag FEM model object.",
+      "summary": "FEM mesh controls and an optional study-wide magnetization space.",
       "surface": [
         "study",
         "flat",
@@ -35977,6 +35992,35 @@
         "flat"
       ]
     },
+    "fm.fem_magnetization_order": {
+      "aliases": [
+        "fem_magnetization_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.fem_magnetization_order",
+      "name": "fem_magnetization_order",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Literal[1, 2]",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": true,
+          "validation": "Integer `1` or `2`. Boolean, float and string values fail."
+        }
+      ],
+      "summary": "Choose the global FEM magnetization basis, independently of mesh and potential.",
+      "surface": [
+        "flat"
+      ]
+    },
     "fm.fem_order": {
       "aliases": [
         "fem_order"
@@ -48293,6 +48337,36 @@
         "build_fn"
       ]
     },
+    "study.fem_magnetization_order": {
+      "aliases": [
+        "StudyBuilder.fem_magnetization_order"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.fem_magnetization_order",
+      "name": "fem_magnetization_order",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "Literal[1, 2]",
+          "choices": [
+            1,
+            2
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+          "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.order`",
+          "required": true,
+          "validation": "Integer `1` or `2`. Boolean, float and string values fail."
+        }
+      ],
+      "summary": "Select P1 linear or P2 quadratic magnetization on the entire FEM study.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.fem_order": {
       "aliases": [
         "StudyBuilder.fem_order"
@@ -55396,7 +55470,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2030",
+      "description": "Enum choices from fullmag/model/problem.py:2034",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55452,7 +55526,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2224",
+      "description": "Enum choices from fullmag/model/problem.py:2228",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55482,7 +55556,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:2024",
+      "description": "Enum choices from fullmag/model/problem.py:2028",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -55496,7 +55570,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:2037",
+      "description": "Enum choices from fullmag/model/problem.py:2041",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -55508,7 +55582,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:306",
+      "description": "Promoted choices from fullmag/world.py:307",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -55524,7 +55598,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2042",
+      "description": "Enum choices from fullmag/model/problem.py:2046",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -55552,7 +55626,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:303",
+      "description": "Promoted choices from fullmag/world.py:304",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -56492,7 +56566,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:294",
+      "description": "Promoted choices from fullmag/world.py:295",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -56514,7 +56588,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:305",
+      "description": "Promoted choices from fullmag/world.py:306",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -56534,7 +56608,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:304",
+      "description": "Promoted choices from fullmag/world.py:305",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -56550,7 +56624,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:293",
+      "description": "Promoted choices from fullmag/world.py:294",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -56855,6 +56929,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "c8cd7c17dfd142e76a4fc782e449a9cb0f6f0b49c6eb12f06bebe3dd5312d99e",
+  "schema_sha256": "ab735839794811734d2ada6c939402a45f67d88d0c07b43b95342981865a9135",
   "schema_version": "dsl_schema.v1"
 }

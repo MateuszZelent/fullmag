@@ -1479,17 +1479,20 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: (d) =>
                     automaticBodyActive ? "Automatic sizing uses linear tetrahedra." : d.policyMode !== "custom"
-                      ? "Switch to Custom object policy to edit FEM order."
+                      ? "Switch to Custom object policy to edit geometry order."
                       : d.meshStrategy === "swept_prism"
                         ? "Exact layered prism fixes polynomial order to P1."
                         : null,
                   key: "order",
-                  label: "FEM polynomial order",
+                  label: "Geometry order",
+                  hint: "Choose the magnetization order for all objects in Study → Execution.",
                   options: [
                     { label: "Inherited", value: "" },
-                    { label: "P1 Linear (1)", value: "1" },
-                    { label: "P2 Quadratic (2)", value: "2" },
+                    { label: "Linear (1)", value: "1" },
                   ],
+                  validate: (value) => value === "" || value === "1"
+                    ? null
+                    : "Use linear geometry. Choose P2 magnetization in Study → Execution.",
                   type: "select",
                 },
               ],

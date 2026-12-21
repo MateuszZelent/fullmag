@@ -16,6 +16,7 @@ import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
 import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
+  isOnlyMagnetizationOrderChange,
   normalizeDemagRealizationForLane,
   type StudyGlobalDraft,
 } from "../../panels/StudyGlobalAuthoringModel";
@@ -237,6 +238,7 @@ export function buildHydratedStudyExecutionBaseline({
         Number(fdm?.boundaryDeltaMin ?? rawStudyFdm?.boundary_delta_min) || 1e-10,
       femDemagSolver,
       femDemagPolicyJson: globalDraft.femDemagSolverPolicy || "",
+      femMagnetizationOrder: globalDraft.femMagnetizationOrder ?? "1",
       externalFieldTesla: parseVector3Text(globalDraft.externalField),
       defaultIntegrator:
         globalDraft.solver.integrator === "heun" ||
@@ -291,8 +293,15 @@ export function applyStudyExecutionDraftToGlobal(
   draft: StudyExecutionDraft,
   sessionDiscretization: string | null,
   commitGlobalDraft: (updater: (base: StudyGlobalDraft) => StudyGlobalDraft) => Promise<boolean>,
+  baseline: StudyExecutionDraft,
 ): Promise<boolean> {
         const explicitFdm = isExplicitFdmDraft(draft);
+        if (!explicitFdm && isOnlyMagnetizationOrderChange(draft, baseline)) {
+          // Keep inferred solver defaults out of the authored study.
+          return commitGlobalDraft((base) => ({
+            ...base, femMagnetizationOrder: draft.femMagnetizationOrder,
+          }));
+        }
         return commitGlobalDraft((base) => {
           const baseBackend = base.requestedBackend.trim().toLowerCase();
           const preservedBackend =
@@ -319,6 +328,9 @@ export function applyStudyExecutionDraftToGlobal(
           femDemagSolverPolicy: !explicitFdm
             ? draft.femDemagPolicyJson
             : base.femDemagSolverPolicy,
+          ...(!explicitFdm && draft.femMagnetizationOrder !== (base.femMagnetizationOrder ?? "1")
+            ? { femMagnetizationOrder: draft.femMagnetizationOrder }
+            : {}),
           ...(explicitFdm
             ? {
                 fdm: {
@@ -450,6 +462,7 @@ export function createFallbackStudyExecutionBaseline(
       boundaryDeltaMinM: 1e-10,
       femDemagSolver: "auto",
       femDemagPolicyJson: "",
+      femMagnetizationOrder: "1",
       externalFieldTesla: [0, 0, 0],
       defaultIntegrator: "auto",
       defaultTimestepMode: "auto",

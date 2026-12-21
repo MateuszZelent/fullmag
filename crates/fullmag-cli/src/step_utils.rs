@@ -1125,6 +1125,12 @@ pub(crate) fn validate_imported_magnetization(
             .iter()
             .map(|layer| layer.initial_magnetization.len())
             .sum(),
+        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
+            bail!("P2 state import requires a mapped Bernstein coefficient layout; a bare vector array has no edge identity")
+        }
+        BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && fem.mechanical_plan.is_none() => {
+            bail!("P2 equilibrium import requires a mapped Bernstein coefficient layout")
+        }
         BackendPlanIR::Fem(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemEigen(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.mesh.nodes.len(),
@@ -1145,6 +1151,9 @@ pub(crate) fn apply_continuation_initial_state(
     problem: &mut ProblemIR,
     final_magnetization: &[[f64; 3]],
 ) -> Result<()> {
+    if problem.requests_p2_magnetization() {
+        bail!("P2 continuation requires a mapped Bernstein coefficient layout; bare vectors cannot identify MFEM edges");
+    }
     if matches!(
         &problem.study,
         fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } if orbit.waveguide.is_some()
@@ -1319,6 +1328,8 @@ pub(crate) enum ContinuationSource {
     /// Magnetization came from a FEM stage — node-based on a tet mesh.
     /// Carries the mesh IR needed for resampling to a different backend.
     Fem(fullmag_ir::MeshIR),
+    /// Bernstein coefficients are transferable only on the identical MFEM map.
+    FemP2 { layout: std::sync::Arc<serde_json::Value> },
     /// The producing backend has no qualified continuation contract.
     Unsupported(String),
 }
@@ -1377,6 +1388,14 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::FdmMultilayer(_) => ContinuationSource::Unsupported(
             "FDM-multilayer continuation is not supported".to_string(),
         ),
+        BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => {
+            match fullmag_runner::p2_magnetization_layout(&plan.mesh, &plan.mesh_source, plan.hmax) {
+                Ok(layout) => ContinuationSource::FemP2 { layout: std::sync::Arc::new(layout) },
+                Err(error) => ContinuationSource::Unsupported(error.message),
+            }
+        }
+        BackendPlanIR::FemFrequencyResponse(plan) if plan.fe_order == 2 && plan.mechanical_plan.is_none() =>
+            ContinuationSource::Unsupported("a P2 complex response is not a real magnetization state".into()),
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemEigen(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemFrequencyResponse(plan) => ContinuationSource::Fem(plan.mesh.clone()),
@@ -1456,7 +1475,12 @@ pub(crate) fn resample_continuation_if_cross_backend(
     let next_plan = fullmag_plan::plan(next_stage_ir)
         .map_err(|e| anyhow::anyhow!("pre-plan for cross-backend transfer failed: {}", e))?;
 
+    if next_stage_ir.requests_p2_magnetization() {
+        bail!("P2 continuation must be bound to the planned target using the producer's layout");
+    }
+
     match (source, &next_plan.backend_plan) {
+        (ContinuationSource::FemP2 { .. }, _) => bail!("P2 coefficients cannot be resampled or treated as untyped vectors"),
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
         (_, BackendPlanIR::FemWaveguideOrbit(_)) => {
@@ -6682,6 +6706,21 @@ mod tests {
         mesh.nodes[6] = [0.9 * s, 0.9 * s, 0.9 * s];
         mesh.mesh_name = "test_cube_shifted".to_string();
         mesh
+    }
+
+    #[test]
+    fn p2_continuation_rejects_vertex_only_target_even_on_identical_geometry() {
+        let mesh = small_fem_cube_mesh();
+        let source = ContinuationSource::FemP2 {
+            layout: std::sync::Arc::new(serde_json::json!({
+                "p2_magnetization":{"map_sha256":"different space"},
+                "topology_fingerprint":mesh.topology_fingerprint_v6(),
+            })),
+        };
+        let state = vec![[1., 0., 0.]; mesh.p2_tet4_dof_count().unwrap()];
+        let error = resample_continuation_if_cross_backend(&state, &source, &fem_target_problem_ir(mesh))
+            .expect_err("P2 coefficients cannot be interpreted as vertex values");
+        assert!(error.to_string().contains("P2"));
     }
 
     #[test]

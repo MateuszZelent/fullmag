@@ -2962,6 +2962,11 @@ impl FdmFrequencyResponsePlanIR {
 }
 
 impl FemPlanIR {
+    /// Mechanical order two uses its own displacement space.
+    pub fn is_p2_magnetization(&self) -> bool {
+        self.fe_order == 2 && self.mechanics.is_none()
+    }
+
     pub fn is_elastic_only(&self) -> bool {
         self.mechanics.as_ref().is_some_and(|mech| {
             !mech.materials_voigt_lab.is_empty()

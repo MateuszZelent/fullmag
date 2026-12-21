@@ -15980,6 +15980,90 @@ fn auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air() {
 }
 
 #[test]
+fn p2_magnetization_rejects_unmapped_samples_even_with_matching_counts_or_metadata() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&ir).unwrap().backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.fe_order, 2);
+    // Planning creates only a template. A mapped predecessor must supply M0.
+    assert_eq!(response.equilibrium_magnetization.len(), 4);
+    let mut values = vec![[1., 0., 0.]; 10];
+    values[9] = [0., 1., 0.];
+    let mut p1 = ir.clone();
+    p1.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 1;
+    p1.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::SampledField { values: values[..4].to_vec() });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&p1).unwrap().backend_plan else {
+        panic!("expected P1 FEM frequency response");
+    };
+    assert_eq!(response.equilibrium_magnetization, values[..4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "p2_magnetization".into(),
+        serde_json::json!({"order":2, "vertex_count":4, "edge_count":6, "map_sha256":"sha256:fake"}),
+    );
+    for study in [
+        ir.study.clone(),
+        fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study,
+    ] {
+        ir.study = study;
+        for count in [4, 10] {
+            ir.magnets[0].initial_magnetization =
+                Some(InitialMagnetizationIR::SampledField { values: values[..count].to_vec() });
+            let validation = ir.validate().unwrap_err().join(" ");
+            assert!(validation.contains("P2") && validation.contains("sampled_field"), "{validation}");
+            let error = plan(&ir).unwrap_err().to_string();
+            assert!(error.contains("P2") && error.contains("sampled_field"), "{error}");
+        }
+    }
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
+fn p2_magnetization_accepts_one_uniform_tet4_cpu_relaxation_only_in_scope() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+    let BackendPlanIR::Fem(fem) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(fem.fe_order, 2);
+    assert_eq!(fem.mesh.nodes.len(), 4);
+    assert_eq!(fem.mesh.p2_tet4_dof_count().unwrap(), 10);
+    assert_eq!(fem.use_consistent_mass, Some(false));
+    ir.magnets[0].initial_magnetization = Some(InitialMagnetizationIR::PresetTexture {
+        preset_kind: "uniform".into(),
+        preset_version: 1,
+        preset_params: BTreeMap::from([("direction".into(), serde_json::json!([0., 1., 0.]))]),
+        mapping: Default::default(),
+        texture_transform: Default::default(),
+    });
+    let BackendPlanIR::Fem(exported) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(exported.initial_magnetization, vec![[0., 1., 0.]; 4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "mesh_workflow".into(), serde_json::json!({"fem":{"order":2}}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("mesh_workflow.fem.order"));
+    ir.problem_meta.runtime_metadata.remove("mesh_workflow");
+    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 1e-3 });
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
 fn fem_frequency_response_with_mesh_asset_plans_successfully() {
     let ir = fem_frequency_response_mesh_asset_problem();
 

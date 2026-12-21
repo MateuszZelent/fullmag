@@ -8,13 +8,13 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "source-backed",
-      "reason": "Shared-domain Gmsh generation, native extraction, and CPU FEM consumers (including pure_prism_p2) are source-backed."
+      "reason": "Shared-domain Gmsh generation, native extraction, and CPU FEM consumers (including pure_prism_p2) are source-backed. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "partial",
-      "reason": "The mesh asset is shared with the GPU lane (with qualified exchange_mass BB preconditioning, cg_amg/cudss Poisson, and pure_prism_p2), while element-family, order, and auxiliary-operator coverage remain capability-gated."
+      "reason": "The mesh asset is shared with the GPU lane (with qualified exchange_mass BB preconditioning, cg_amg/cudss Poisson, and pure_prism_p2), while element-family, order, and auxiliary-operator coverage remain capability-gated. This lane accepts P1 magnetization only."
     },
     {
       "solver": "FDM",
@@ -29,9 +29,67 @@
       "reason": "FDM uses Cartesian object grids rather than the FEM mesh contract."
     }
   ],
-  "equations": [],
-  "symbols": [],
+  "equations": [
+    {
+      "id": "eq-python-fem-bernstein-magnetization",
+      "symbols": [
+        "m",
+        "lambda",
+        "ci",
+        "cij",
+        "indices"
+      ],
+      "sources": [
+        "positive_space",
+        "positive_ordering"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "\\mathbf m_h",
+      "meaning": "Reduced magnetization interpolated on one tetrahedron",
+      "si_unit": "1"
+    },
+    {
+      "id": "lambda",
+      "latex": "\\lambda_i",
+      "meaning": "Barycentric coordinate of vertex $i$",
+      "si_unit": "1"
+    },
+    {
+      "id": "ci",
+      "latex": "\\mathbf c_i",
+      "meaning": "Magnetization coefficient at vertex $i$",
+      "si_unit": "1"
+    },
+    {
+      "id": "cij",
+      "latex": "\\mathbf c_{ij}",
+      "meaning": "Bernstein control vector shared by the cells incident on edge $(i,j)$",
+      "si_unit": "1"
+    },
+    {
+      "id": "indices",
+      "latex": "i,j",
+      "meaning": "Local vertex indices from 1 to 4",
+      "si_unit": "1"
+    }
+  ],
   "sources": [
+    {
+      "id": "accepted_response_input",
+      "path": "crates/fullmag-api/src/accepted_fem_frequency_response_worker.rs",
+      "symbol": "validate_plan_scope",
+      "responsibility": "Accepted P1 and P2 responses require a provided equilibrium."
+    },
+    {
+      "id": "scripted_response_input",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "qualify_scripted_frequency_response_input",
+      "responsibility": "Validate the previous relaxation and require the P2 coefficient map for scripted continuation."
+    },
     {
       "id": "fem_schema",
       "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
@@ -91,6 +149,42 @@
       "path": "apps/control-room/src/modules/inspector/panels/airbox/airboxMeshPolicyDraft.ts",
       "symbol": "buildAirboxMeshPolicyReplaceRequest",
       "responsibility": "Control Room universe/airbox mesh policy canonicalization."
+    },
+    {
+      "id": "magnetic_order",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "_resolve_flat_fem_hint",
+      "responsibility": "Validate the study-wide choice and keep linear mesh geometry independent."
+    },
+    {
+      "id": "magnetic_order_ui",
+      "path": "apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts",
+      "symbol": "buildStudyGlobalMergePatch",
+      "responsibility": "Write the global order to the scene when the user applies the draft."
+    },
+    {
+      "id": "magnetic_order_plan",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_request",
+      "responsibility": "Restrict quadratic magnetization to the supported CPU double problem."
+    },
+    {
+      "id": "magnetic_order_test",
+      "path": "packages/fullmag-py/tests/test_fem_magnetization_order.py",
+      "symbol": "class FemMagnetizationOrderTest",
+      "responsibility": "Exercise script, scene, stage and mesh identity round trips."
+    },
+    {
+      "id": "positive_space",
+      "path": "backends/fem/cpu/mfem/runtime/mfem_context.cpp",
+      "symbol": "prepare_quadratic_magnetization",
+      "responsibility": "Construct the positive quadratic MFEM basis and its magnetic support on Tet4."
+    },
+    {
+      "id": "positive_ordering",
+      "path": "backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp",
+      "symbol": "verify_mfem_magnetization_ordering",
+      "responsibility": "Check the vertex and edge layout and the Bernstein shape values at the tetrahedron centroid."
     }
   ],
   "public_api": {
@@ -100,9 +194,29 @@
         "type": "`int`",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "integer >= 1; production planners require 1 (`pure_prism_p2` automatically uses P2 `H1_WedgeElement(2)` scalar potential on certified pure-prism meshes)",
-        "meaning": "study-level finite-element field order",
-        "backend_support": "FEM CPU/GPU production: P1 magnetization (`pure_prism_p2` potential on pure-prism meshes); higher user-authored order planned",
+        "validation": "Positive integer. Use `1` with an explicit magnetization order.",
+        "meaning": "Mesh order, also used as the legacy field order if no separate order is set.",
+        "backend_support": "FEM CPU and GPU",
+        "problem_ir": "`problem_meta.runtime_metadata.mesh_workflow.fem.order`"
+      },
+      {
+        "python": "FEM.magnetization_order",
+        "type": "`Literal[1, 2] | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "`1` or `2` on linear geometry. Omit for legacy settings.",
+        "meaning": "Polynomial order of reduced magnetization.",
+        "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "StudyBuilder.fem_magnetization_order.order",
+        "type": "`Literal[1, 2]`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Integer `1` or `2`. Boolean, float and string values fail.",
+        "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+        "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
       },
       {

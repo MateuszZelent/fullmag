@@ -24,22 +24,26 @@ pub(super) fn assemble(
     compact: &[Option<u64>],
     magnetic: &[usize],
 ) -> Option<(Vec<Edge>, Rows)> {
-    if !plan.enable_exchange {
+    if plan.fe_order != 1 {
+        return None;
+    }
+    if !plan.enable_exchange && plan.mesh.cells.is_empty() {
         return Some((Vec::new(), Rows { exchange_row_scale: vec![1.; magnetic.len()] }));
     }
     let elements = plan.mesh.require_tet4_elements().ok()?;
     let markers = &plan.mesh.element_markers;
     let material = &plan.material;
-    if material.a_field.as_ref().is_some_and(|a| a.len() != compact.len())
-        || material.exchange_stiffness_perp.is_some() || material.a_perp_field.is_some()
-        || plan.exchange_bc != fullmag_ir::ExchangeBoundaryCondition::Neumann
+    if (!markers.is_empty() && markers.len() != elements.len())
+        || (plan.enable_exchange && (material.a_field.as_ref().is_some_and(|a| a.len() != compact.len())
+            || material.exchange_stiffness_perp.is_some() || material.a_perp_field.is_some()
+            || plan.exchange_bc != fullmag_ir::ExchangeBoundaryCondition::Neumann))
     {
         return None;
     }
     let mut volume = vec![0.; magnetic.len()];
     let mut stiffness = BTreeMap::<(u64, u64), f64>::new();
     for (t, &tet) in elements.iter().enumerate() {
-        if markers[t] == 0 {
+        if markers.get(t) == Some(&0) {
             continue;
         }
         let geometry = tetra_p1_geometry(&plan.mesh.nodes, tet)?;
@@ -48,6 +52,10 @@ pub(super) fn assemble(
         for (local, &full) in tet.iter().enumerate() {
             let full = full as usize;
             ids[local] = (*compact.get(full)?)?;
+            volume[ids[local] as usize] += geometry.volume * 0.25;
+            if !plan.enable_exchange {
+                continue;
+            }
             let value = material.a_field.as_ref()
                 .map_or(material.exchange_stiffness, |field| field[full]);
             if !value.is_finite() || value < 0. {
@@ -55,7 +63,9 @@ pub(super) fn assemble(
             }
             // P1 A times two constant gradients integrates exactly at the centroid.
             a += value * 0.25;
-            volume[ids[local] as usize] += geometry.volume * 0.25;
+        }
+        if !plan.enable_exchange {
+            continue;
         }
         let g = geometry.grad_shape;
         for i in 0..4 {
@@ -76,7 +86,7 @@ pub(super) fn assemble(
         }
         exchange_row_scale.push(scale);
     }
-    if stiffness.is_empty() || stiffness.values().any(|k| !k.is_finite()) {
+    if (plan.enable_exchange && stiffness.is_empty()) || stiffness.values().any(|k| !k.is_finite()) {
         return None;
     }
     let edges = stiffness.into_iter().map(|((node_i, node_j), stiffness)| {

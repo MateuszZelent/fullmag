@@ -771,6 +771,9 @@ fn accepted_live_magnetization_domain(
         fullmag_ir::BackendPlanIR::Fem(fem) if fem.fe_order == 1 => {
             ("fem", fem.mesh.nodes.len())
         }
+        fullmag_ir::BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
+            ("fem", fem.mesh.p2_tet4_dof_count().ok()?)
+        }
         _ => return None,
     };
     let layout = fullmag_runner::study_magnetization_layout_for_plan(execution_plan).ok()?;

@@ -212,6 +212,13 @@ pub fn pack_geometry_only_shared_domain_mesh(
 /// - executable multilayer FDM for stacked multi-body cases,
 /// - executable FEM / FEM eigen with precomputed mesh assets.
 pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        && fem::p2::requested(problem)
+    {
+        return Err(PlanError {
+            reasons: vec!["P2 magnetization requires an explicit FEM backend".into()],
+        });
+    }
     execution_profile_guard::validate_bound_intent(problem).map_err(|reason| PlanError {
         reasons: vec![reason],
     })?;

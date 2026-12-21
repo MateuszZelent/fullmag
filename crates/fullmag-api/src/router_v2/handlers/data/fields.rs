@@ -6427,7 +6427,6 @@ fn analysis_frequency_response_vector_response(
     )?;
     let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
     let point_count = raw_values.len() / n_comp;
-    let out_grid = [point_count as u32, 1, 1];
     let exact_scope = super::response_source_map::resolve_source_map(
         snapshot, &artifact_dir, &frequency_point_path, generation.as_ref(), point_count,
     )?.map(|indices| ResolvedFieldScope {
@@ -6436,13 +6435,21 @@ fn analysis_frequency_response_vector_response(
         node_indices: indices.into_iter().map(|index| index as usize).collect(),
         value_indices: Vec::new(), grid: None, carrier_hash: None,
     });
+    // The verified compact P2 map orders every magnetic vertex before every
+    // edge. Only the exact vertex trace belongs to this linear display mesh.
+    let point_count = exact_scope.as_ref().map_or(point_count, |scope| scope.node_indices.len());
+    let out_grid = [u32::try_from(point_count)
+        .map_err(|_| ApiError::conflict("response_field_source_grid_overflow"))?, 1, 1];
+    let projected = projected.get(..point_count.checked_mul(out_n_comp)
+        .ok_or_else(|| ApiError::conflict("response_field_source_extent_overflow"))?)
+        .ok_or_else(|| ApiError::conflict("response_field_source_extent_mismatch"))?;
     let AnalysisFieldVectorBinary {
         bytes: binary,
         topology_hash,
         indexing,
         node_index_count,
     } = serialize_analysis_field_vector_binary(
-        snapshot, field_id, out_n_comp, out_grid, &projected, exact_scope.as_ref(),
+        snapshot, field_id, out_n_comp, out_grid, projected, exact_scope.as_ref(),
     )?;
     let content_digest = crate::router_v2::handlers::analysis::frequency_domain::response_field_content_digest_from_bytes(
         &artifact_dir,

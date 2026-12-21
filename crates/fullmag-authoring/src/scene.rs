@@ -1540,6 +1540,9 @@ pub struct SceneStudyState {
     pub fem_demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    /// Omission retains legacy P1. Explicit values round-trip through the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]

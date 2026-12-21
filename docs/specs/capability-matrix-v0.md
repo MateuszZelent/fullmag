@@ -38,6 +38,22 @@ Every product-facing feature should be described with one of these statuses:
 | **`production_executable`** | Executable on the intended production lane. For `Relaxation(*)`, this label additionally requires an exact source-bound managed receipt. |
 | **`validated`** | Executable and benchmarked with explicit regression coverage for the documented workload. For `Relaxation(*)`, this additionally requires an exact source-bound managed receipt. |
 
+### Rząd magnetyzacji FEM na liniowej geometrii Tet4
+
+P1 jest wyborem domyślnym. Opcjonalne `study.fem_magnetization_order(2)`
+zapisuje rząd pola. [ADR 0094](../adr/0094-fem-magnetization-order.md)
+określa tożsamość współczynników i niezależność od siatki geometrycznej.
+Status `implemented` oznacza tu obecność implementacji w źródłach.
+Kwalifikacja wykonania konkretnego obciążenia wymaga osobnego dowodu.
+
+| Żądanie | Zakres P2 |
+|---|---|
+| FEM CPU, double, strict | Jeden jednorodny materiał, dodatnia baza H1 na Tet4, masa skupiona. Relaksacja PG-BB, stałe pole, wymiana ze swobodną granicą oraz opcjonalne rozmagnesowanie Poissona z warunkiem Robina lub Dirichleta. |
+| FEM CPU, odpowiedź liniowa | Wymuszona LLG w Γ, jednorodne wzbudzenie, nieperiodyczna domena, zgodny stan początkowy i pełne współczynniki. Częstotliwości użytkownika oraz rzeczywista i urojona część pola. Brak kwalifikacji eigensolve P2. |
+| FEM GPU, FDM CPU, FDM GPU, wybór automatyczny lub pojedyncza precyzja | Brak ścieżki P2 magnetyzacji. Wymagany jawny wybór FEM CPU double. Nie ma niejawnej zmiany rzędu ani urządzenia. |
+| Extended lub przyszły hybrid | Brak dodatkowej realizacji P2. Tryb nie rozszerza listy interakcji i urządzeń. Zarządzana odpowiedź RF wymaga strict. |
+| PBC, nierównomierne materiały, anizotropia, DMI, transport, dodatkowe siły i mechanika sprzężona | Poza zakresem nowej przestrzeni magnetyzacji. Obowiązują osobne kontrakty historycznej mechaniki. |
+
 ### Docker accepted Workspace GPU
 
 [ADR 0060](../adr/0060-accepted-fem-gpu-docker-workspace.md) opisuje

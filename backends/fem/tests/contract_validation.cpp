@@ -2,7 +2,7 @@
  * contract_validation.cpp — native FEM ABI contract smoke tests.
  *
  * Covers the early validation gates that must fire before the MFEM runtime
- * starts: availability lane separation, P1-only FEM order, and adaptive-RK
+ * starts: availability lane separation, FEM magnetization order, and adaptive-RK
  * parameter sanity.
  */
 
@@ -129,8 +129,17 @@ int main() {
     };
 
     fullmag_fem_plan_desc plan = make_plan(m0);
+    plan.fe_order = 3;
+    expect_create_error(plan, "fe_order = 1 or 2");
     plan.fe_order = 2;
-    expect_create_error(plan, "fe_order = 1");
+    plan.mfem_device_string = "cuda";
+    expect_create_error(plan, "P2 magnetization requires explicit CPU");
+    plan.mfem_device_string = "cpu";
+    plan.use_consistent_mass = 1;
+    expect_create_error(plan, "P2 magnetization requires lumped mass");
+    plan.use_consistent_mass = 0;
+    plan.has_interfacial_dmi = 1;
+    expect_create_error(plan, "P2 magnetization supports only");
 
     fullmag_fem_adaptive_config adaptive = {};
     adaptive.atol = 1e-6;
@@ -219,19 +228,19 @@ int main() {
 
     // A zero coefficient retains the requested term but contributes no natural
     // boundary or periodic residual. Both signs of zero must reach the later
-    // P1 validation without requiring Exchange or a periodic DMI operator.
+    // order validation without requiring Exchange or a periodic DMI operator.
     for (double d : {0.0, -0.0}) {
         fullmag_fem_plan_desc_v2 rotated_zero = {};
         rotated_zero.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
         rotated_zero.struct_size = sizeof(rotated_zero);
         rotated_zero.base = make_plan(m0);
-        rotated_zero.base.fe_order = 2;
+        rotated_zero.base.fe_order = 3;
         rotated_zero.base.enable_exchange = 0;
         rotated_zero.has_rotated_interfacial_dmi = 1;
         rotated_zero.rotated_interfacial_dmi_constant = d;
-        expect_create_v3_error(rotated_zero, "fe_order = 1");
+        expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
         rotated_zero.base.mesh.periodic_node_pairs_len = 1;
-        expect_create_v3_error(rotated_zero, "fe_order = 1");
+        expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
     }
 
     return 0;

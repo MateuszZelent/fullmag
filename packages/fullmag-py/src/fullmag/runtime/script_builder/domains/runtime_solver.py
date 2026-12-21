@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
+from fullmag.model.discretization import validate_fem_magnetization_order
+
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
 from fullmag.runtime.script_builder.render import register_domain_emitter
 from fullmag.runtime.script_builder.statement_ir import (
@@ -668,6 +670,15 @@ def _render_runtime(
     )
     if demag_policy is not None:
         lines.append(_render_fem_demag_solver_call(demag_policy, surface=surface))
+
+    fem = problem.discretization.fem if problem.discretization is not None else None
+    magnetic_order = runtime_override.get(
+        "fem_magnetization_order",
+        overrides.get("fem_magnetization_order", fem.magnetization_order if fem is not None else None),
+    )
+    if magnetic_order is not None:
+        order = validate_fem_magnetization_order(magnetic_order)
+        lines.append(f"{_surface_call(surface, 'fem_magnetization_order')}({order})")
 
     bb_policy = _validate_fem_bb_preconditioner(
         runtime_override.get("fem_bb_preconditioner", overrides.get("fem_bb_preconditioner", _export_fem_bb_preconditioner(problem))))
@@ -1668,6 +1679,16 @@ def emit_runtime_solver(
                     meta=StatementMeta(domain="runtime_solver", field_path="study.fem_demag_solver_policy", surface=surface),
                 )
             )
+
+    magnetic_order = runtime.get("fem_magnetization_order")
+    if magnetic_order is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_magnetization_order",
+                args=(validate_fem_magnetization_order(magnetic_order),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_magnetization_order", surface=surface),
+            )
+        )
 
     bb_policy = runtime.get("fem_bb_preconditioner")
     if isinstance(bb_policy, str) and bb_policy.strip():

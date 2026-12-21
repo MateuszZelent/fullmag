@@ -393,7 +393,9 @@ fn publish_prepared_observation(
     else {
         return Ok(());
     };
-    let values = &fem.initial_magnetization;
+    let coefficients = crate::prepared_observation_bundle::prepared_fem_coefficients(fem)
+        .map_err(anyhow::Error::msg)?;
+    let values = coefficients.as_ref();
     let flattened = values.iter().flatten().copied().collect::<Vec<_>>();
     let identity = fullmag_runner::PreparedStateIdentity {
         run_id: target.run_id.to_owned(),
@@ -492,10 +494,29 @@ fn store_prepared_bundle(
     };
     let mut object_refs = Vec::new();
     let mut fields = Vec::new();
-    for field in batch.fields {
+    for mut field in batch.fields {
         // The prepared magnetization is already published by the API.
         if field.quantity_id == "m" || field.role == "airbox" {
             continue;
+        }
+        // This bundle feeds the linear viewport. Its identity still binds
+        // all coefficients and the evaluator used the complete state.
+        if let Some(space) = field.layout.get("p2_magnetization") {
+            let count = field.layout["n_nodes"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .context("missing P2 field size")?;
+            let vertices = space["vertex_count"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .context("missing P2 vertex count")?;
+            if field.n_comp == 0 || count.checked_mul(field.n_comp) != Some(field.values.len())
+                || vertices == 0 || vertices >= count || space["ordering"] != "vertices_then_mfem_edges"
+            {
+                bail!("prepared P2 field does not cover the coefficient domain");
+            }
+            field.values.truncate(vertices * field.n_comp);
+            field.layout = serde_json::json!({
+                "backend": "fem", "location": "node", "node_count": vertices,
+                "sampling": "tet4_vertex_trace", "source_fe_order": 2,
+                "source_coefficient_count": count, "source_map_sha256": space["map_sha256"],
+            });
         }
         let max_read_bytes = (field.values.len() as u64).saturating_mul(8);
         let mut chunks = Vec::new();

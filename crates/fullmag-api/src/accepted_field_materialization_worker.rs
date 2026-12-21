@@ -18,6 +18,7 @@ use fullmag_runner::{
     AcceptedMaterializationRequest, materialize_accepted_observables,
 };
 use crate::accepted_field_binary::{BinaryFieldRef, BinaryFieldChunk};
+use crate::accepted_observation_spool::TerminalLayout;
 
 pub(crate) const SCHEMA: &str = "accepted_quantity_bundle.v1";
 const ARTIFACT_TYPE: &str = "accepted_quantity_bundle";
@@ -356,7 +357,7 @@ pub(crate) fn prepare_and_publish(
     // Receipt recovery never repeats the evaluator after its artifact committed.
     if let Some(catalog) = store.read_artifact_catalog(step.claim.run_id.as_str())? {
         if let Some(entry) = catalog.entries.iter().find(|entry| entry.artifact_id == artifact_id) {
-            let record = read_record(store, entry)?;
+            let record = read_record(store, entry, &state.layout)?;
             if record.source != *source || record.state_object_ref != state_object_ref {
                 bail!("accepted materialization replay identity differs");
             }
@@ -523,9 +524,10 @@ fn materialize_spool(
     }
     let mut merged: Option<AcceptedMaterializationBatch> = None;
     let mut stored_bytes = 0_u64;
+    let layout = TerminalLayout::new(&request.magnetization.layout)?;
     for field in &spool.fields {
-        let values = crate::accepted_observation_spool::read_field(root, field, field_budget)?;
-        let id = fullmag_quantities::normalize_quantity_id(&values.quantity_id)?;
+        let capture = layout.read_capture(root, &spool, field, field_budget)?;
+        let id = fullmag_quantities::normalize_quantity_id(&field.metadata.quantity_id)?;
         let selected = [id];
         let selected_request = AcceptedMaterializationRequest {
             plan: request.plan, problem: request.problem, source: request.source,
@@ -533,8 +535,6 @@ fn materialize_spool(
             clock: request.clock, magnetization: request.magnetization,
             requested_quantity_ids: &selected,
         };
-        let mut capture = spool.capture.clone();
-        capture.fields = vec![values];
         // Reuse the exact-state/map/clock/provenance guards. This evaluates no
         // integrator and holds only one captured quantity at a time.
         let mut batch = fullmag_runner::materialize_captured_observables(&selected_request, capture)
@@ -544,6 +544,7 @@ fn materialize_spool(
             // M was validated against the accepted state above and already
             // has its own durable state output; do not store a second copy.
             if materialized.quantity_id == "m" && materialized.role != "airbox" { continue; }
+            layout.compact_field(&mut materialized)?;
             let value_count = materialized.values.len();
             let value_bytes = (value_count as u64).checked_mul(8).context("binary field size overflow")?;
             if value_bytes > field_budget { bail!("materialized quantity exceeds its per-field budget"); }
@@ -658,7 +659,9 @@ fn is_store_writer_busy(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<fullmag_session::StoreWriterBusy>())
 }
 
-pub(crate) fn read_record(store: &SessionStore, entry: &FmsArtifactCatalogEntry) -> Result<MaterializationRecord> {
+fn read_record(
+    store: &SessionStore, entry: &FmsArtifactCatalogEntry, state_layout: &Value,
+) -> Result<MaterializationRecord> {
     if entry.artifact_type != ARTIFACT_TYPE || entry.status != FmsArtifactStatus::Published
         || entry.object_ref.as_deref() != Some(entry.content_sha256.as_str())
         || entry.study_output.is_some() {
@@ -683,6 +686,10 @@ pub(crate) fn read_record(store: &SessionStore, entry: &FmsArtifactCatalogEntry)
             || batch.magnetization_content_sha256 != record.state_object_ref
             || batch.plan_sha256.trim_start_matches("sha256:") != record.source.id.plan_digest.trim_start_matches("sha256:") {
             bail!("accepted quantity batch does not match its source and pinned plan");
+        }
+        let layout = TerminalLayout::new(state_layout)?;
+        for field in &batch.fields {
+            layout.verify_field(field)?;
         }
         if !record.binary_fields.is_empty() {
             if record.binary_fields.len() != batch.fields.len() {
@@ -1216,7 +1223,7 @@ pub(crate) fn load_latest_bundle(store_root: &std::path::Path, run_id: &str) -> 
         let record = match bundles.next() {
             Some(entry) => {
                 if bundles.next().is_some() { bail!("accepted quantity bundle is ambiguous"); }
-                let record = read_record(&store, entry)?;
+                let record = read_record(&store, entry, &state.layout)?;
                 if Some(&record.source) != manifest.accepted_state_ref.as_ref()
                     || record.state_object_ref != state_output.object_ref
                     || record.source.id.accepted_step != state.step {

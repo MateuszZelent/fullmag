@@ -97,7 +97,10 @@ pub(crate) fn prepare_accepted_fem_execution(
     if preparation_binding != accepted_step.resolved_input.preparation {
         bail!("accepted FEM CPU preparation differs from the durable worker input");
     }
-    validate_fem_preparation(&preparation)?;
+    let BackendPlanIR::Fem(fem) = &accepted_step.execution_plan.backend_plan else {
+        bail!("missing FEM preparation plan");
+    };
+    validate_fem_preparation(&preparation, fem)?;
 
     let execution_plan =
         crate::accepted_study_worker::materialize_resolved_study_inputs(store, accepted_step)
@@ -390,6 +393,18 @@ pub(crate) fn cpu_endpoint_snapshot(
     backend: &BackendPlanIR,
     completion: Option<&fullmag_ir::StageCompletionIR>,
 ) -> Result<FemCpuAcceptedStateSnapshotV1> {
+    if let BackendPlanIR::Fem(plan) = backend {
+        if state.layout.get("fe_order").and_then(serde_json::Value::as_u64) != Some(u64::from(plan.fe_order)) {
+            bail!("accepted FEM endpoint differs from the planned magnetization order");
+        }
+        if plan.is_p2_magnetization() {
+            let space = fullmag_runner::p2_magnetization_space(&plan.mesh)?;
+            space.validate_state(&state.values)?;
+            if state.layout.get("p2_magnetization") != Some(&space.layout_metadata()) {
+                bail!("accepted Bernstein field has a different MFEM edge map or magnetic support");
+            }
+        }
+    }
     // A native direct minimizer can confirm the unchanged initial state.
     // The presence of an optional modal output does not determine the clock.
     if state.step == 0 && probe.is_none() && matches!(study, StudyIR::Relaxation { .. }) {
@@ -587,8 +602,8 @@ fn validate_fem_request(
     let BackendPlanIR::Fem(fem_plan) = &accepted_step.execution_plan.backend_plan else {
         bail!("accepted FEM producer requires a time-domain FEM plan");
     };
-    if fem_plan.fe_order != 1 {
-        bail!("accepted FEM producer currently requires FEM H1/P1");
+    if fem_plan.fe_order != 1 && !(fem_plan.is_p2_magnetization() && runtime.resolved_device == "cpu") {
+        bail!("accepted FEM magnetization requires P1 or a supported CPU H1/P2 request");
     }
     if accepted_step.problem.static_field_probe().map_err(anyhow::Error::msg)?
         != fem_plan.time_stage.static_field_probe
@@ -770,24 +785,29 @@ fn validate_native_fem_preflight(
     Ok(())
 }
 
-fn validate_fem_preparation(preparation: &fullmag_application::PreparationReceipt) -> Result<()> {
+fn validate_fem_preparation(
+    preparation: &fullmag_application::PreparationReceipt,
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<()> {
     if preparation.plan.requested_backend != BackendTarget::Fem
         || preparation.plan.resolved_backend != BackendTarget::Fem
     {
         bail!("accepted FEM CPU receipt has a non-FEM preparation plan");
     }
-    let mut space_certificates = preparation
-        .certificates
-        .iter()
-        .filter_map(|certificate| certificate.space.as_ref())
-        .filter(|space| {
-            space.fe_family.as_deref() == Some("H1")
-                && space.fe_order == Some(1)
-                && space.local_dof_count.is_some_and(|count| count > 0)
-                && space.true_dof_count.is_some_and(|count| count > 0)
-        });
-    if space_certificates.next().is_none() || space_certificates.next().is_some() {
-        bail!("accepted FEM CPU receipt must contain exactly one H1/P1 space certificate");
+    let mut spaces = preparation.certificates.iter().filter_map(|c| c.space.as_ref());
+    let space = spaces.next().context("missing FEM space preparation")?;
+    if spaces.next().is_some() || space.fe_family.as_deref() != Some("H1")
+        || space.fe_order != Some(plan.fe_order)
+        || !space.local_dof_count.is_some_and(|n| n > 0)
+        || !space.true_dof_count.is_some_and(|n| n > 0)
+    {
+        bail!("accepted FEM receipt must identify exactly one matching H1 space");
+    }
+    if plan.is_p2_magnetization() {
+        let n = u64::try_from(plan.mesh.p2_tet4_dof_count().map_err(anyhow::Error::msg)?)?;
+        if space.local_dof_count != Some(n) || space.true_dof_count != Some(n) {
+            bail!("P2 preparation is missing vertex or edge coefficients");
+        }
     }
     Ok(())
 }

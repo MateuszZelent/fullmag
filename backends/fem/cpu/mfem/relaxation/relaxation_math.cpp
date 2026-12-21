@@ -1008,7 +1008,7 @@ bool validate_relaxation_state_fields(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const size_t expected_len = nodes * 3u;
     const std::string prefix = std::string(algorithm_name) + " relaxation";
     if (nodes == 0u) {

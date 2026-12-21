@@ -5210,20 +5210,25 @@ fn validate_live_magnetization_domain(
             ("fdm_multilayer", expected_offset)
         }
         fullmag_ir::BackendPlanIR::Fem(plan)
-            if plan.fe_order == 1
-                && matches!(observation.header.realization.as_str(), "fem_cpu" | "fem_gpu") =>
+            if (plan.fe_order == 1
+                && matches!(observation.header.realization.as_str(), "fem_cpu" | "fem_gpu"))
+                || (plan.is_p2_magnetization() && observation.header.realization == "fem_cpu") =>
         {
             let map = reference
                 .fem_local_node_map
                 .as_ref()
                 .ok_or_else(|| domain_mismatch("accepted live FEM field has no native node-map identity"))?;
-            let node_count = plan.mesh.nodes.len();
+            let node_count = if plan.is_p2_magnetization() {
+                plan.mesh.p2_tet4_dof_count().map_err(domain_mismatch)?
+            } else {
+                plan.mesh.nodes.len()
+            };
             if map.mesh_generation_id.is_empty()
                 || map.node_count != node_count
                 || !fullmag_quantities::is_canonical_sha256(&map.local_node_index_map_sha256)
             {
                 return Err(domain_mismatch(
-                    "accepted live FEM node-map identity does not match the pinned P1 node domain",
+                    "accepted live FEM node-map identity does not match the pinned coefficient domain",
                 ));
             }
             ("fem", node_count)
@@ -5290,6 +5295,11 @@ pub(crate) fn validate_accepted_state_domain(
     match (&execution_plan.backend_plan, backend) {
         (fullmag_ir::BackendPlanIR::Fdm(_), "fdm")
         | (fullmag_ir::BackendPlanIR::FdmMultilayer(_), "fdm_multilayer") => {
+            validate_exact_study_layout(&state.layout, execution_plan)?;
+        }
+        (fullmag_ir::BackendPlanIR::Fem(plan), "fem") if plan.is_p2_magnetization() => {
+            // Validate the complete edge order, topology and material mask
+            // against the pinned plan before taking a display trace.
             validate_exact_study_layout(&state.layout, execution_plan)?;
         }
         (fullmag_ir::BackendPlanIR::Fem(plan), "fem") => {
@@ -5585,6 +5595,31 @@ async fn validate_observation_publication_candidate(
     Ok(())
 }
 
+/// A quadratic Bernstein coefficient is a nodal sample only at a vertex.
+/// Keep the original N-coefficient source and its fingerprint in the artifact.
+pub(crate) fn display_trace(layout: &Value, count: usize) -> Result<(usize, std::borrow::Cow<'_, Value>), ApiError> {
+    let Some(space) = layout.get("p2_magnetization") else {
+        return Ok((count, std::borrow::Cow::Borrowed(layout)));
+    };
+    let v = layout["geometry_node_count"].as_u64().and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| domain_mismatch("P2 display trace has no geometric domain"))?;
+    if v == 0 || v >= count || space["vertex_count"].as_u64() != Some(v as u64)
+        || space["edge_count"].as_u64() != Some((count - v) as u64)
+        || space["ordering"] != "vertices_then_mfem_edges" || space["basis"] != "bernstein"
+        || layout["n_nodes"].as_u64() != Some(count as u64)
+        || layout["fe_order"].as_u64() != Some(2)
+    {
+        return Err(domain_mismatch("P2 display trace differs from its verified source"));
+    }
+    let trace = json!({
+        "backend": "fem", "n_nodes": v,
+        "topology_fingerprint": layout["topology_fingerprint"],
+        "sampling": "tet4_vertex_trace", "source_fe_order": 2,
+        "source_coefficient_count": count, "source_map_sha256": space["map_sha256"],
+    });
+    Ok((v, std::borrow::Cow::Owned(trace)))
+}
+
 fn publish_accepted_live_observation_fields(
     next: &mut crate::types::SessionStateResponse,
     context: &ProjectionContext,
@@ -5601,6 +5636,7 @@ fn publish_accepted_live_observation_fields(
         .as_ref()
         .ok_or_else(|| domain_mismatch("accepted live field payload was not read"))?;
     let frame = accepted_output_frame(next, reference.source_step, reference.source_time_s)?;
+    let (display_count, display_layout) = display_trace(&reference.layout, values.len())?;
     let provenance = json!({
         "source": "accepted_live_observation",
         "run_id": observation.header.run_id,
@@ -5629,8 +5665,8 @@ fn publish_accepted_live_observation_fields(
                 "solver_dt": reference.solver_dt_s,
                 "source_revision": reference.sequence,
                 "carrier_fingerprint": reference.space_fingerprint,
-                "values": values,
-                "layout": reference.layout,
+                "values": &values[..display_count],
+                "layout": display_layout,
                 "provenance": provenance,
                 "observation_frame": frame,
             }),
@@ -5640,9 +5676,17 @@ fn publish_accepted_live_observation_fields(
         if field.quantity_id == "m" || field.layout != reference.layout {
             return Err(domain_mismatch("accepted live quantity carrier differs from magnetization"));
         }
+        let field_values = if display_count < values.len() {
+            if field.n_comp == 0 || values.len().checked_mul(field.n_comp) != Some(field.values.len()) {
+                return Err(domain_mismatch("P2 quantity differs from its coefficient domain"));
+            }
+            &field.values[..display_count * field.n_comp]
+        } else {
+            &field.values[..]
+        };
         fields.insert(field.quantity_id.clone(), json!({
-            "values": field.values, "n_comp": field.n_comp,
-            "layout": field.layout, "carrier_id": field.carrier_id,
+            "values": field_values, "n_comp": field.n_comp,
+            "layout": display_layout, "carrier_id": field.carrier_id,
             "spatial_kind": field.spatial_kind,
             "carrier_fingerprint": reference.space_fingerprint,
             "source_step": reference.source_step, "source_time_seconds": reference.source_time_s,
@@ -6307,6 +6351,7 @@ fn install_verified_output_m(
     artifact_revision: u64,
 ) -> Result<(), ApiError> {
     let frame = accepted_output_frame(snapshot, state_output.step, state_output.time_s)?;
+    let (display_count, display_layout) = display_trace(&state_output.layout, state_output.values.len())?;
     let mut fields = crate::types::LatestFields::default();
     fields.insert(
         "m".to_string(),
@@ -6318,8 +6363,8 @@ fn install_verified_output_m(
             "carrier_fingerprint": state_output.space_fingerprint.clone(),
             "accepted_state_ref": output.accepted_state_ref,
             "state_object_ref": output.object_ref,
-            "values": &state_output.values,
-            "layout": state_output.layout.clone(),
+            "values": &state_output.values[..display_count],
+            "layout": display_layout,
             "provenance": state_output.provenance.clone(),
             "observation_frame": frame,
         }),
@@ -6470,6 +6515,24 @@ fn unix_time_millis_now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p2_display_trace_preserves_source_and_never_treats_edge_controls_as_samples() {
+        let mut layout = serde_json::json!({
+            "backend": "fem", "geometry_node_count": 4, "n_nodes": 10, "fe_order": 2,
+            "p2_magnetization": {"vertex_count": 4, "edge_count": 6,
+                "ordering": "vertices_then_mfem_edges", "basis": "bernstein"},
+        });
+        let (count, trace) = super::display_trace(&layout, 10).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(trace["source_coefficient_count"], 10);
+        assert_eq!(layout["n_nodes"], 10);
+        assert!(super::display_trace(&layout, 9).is_err());
+        layout["p2_magnetization"]["ordering"] = serde_json::json!("unknown");
+        assert!(super::display_trace(&layout, 10).is_err());
+        let p1 = serde_json::json!({"backend": "fem", "fe_order": 1, "n_nodes": 4});
+        assert_eq!(super::display_trace(&p1, 4).unwrap().1.as_ref(), &p1);
+    }
 
     #[test]
     fn retryable_store_contention_keeps_the_normal_live_poll_period() {

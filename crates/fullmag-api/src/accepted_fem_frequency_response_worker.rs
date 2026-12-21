@@ -175,11 +175,11 @@ pub(crate) fn prepare(
         .collect::<Vec<_>>();
     if spaces.len() != 1
         || spaces[0].fe_family.as_deref() != Some("H1")
-        || spaces[0].fe_order != Some(1)
+        || !matches!(spaces[0].fe_order, Some(1 | 2))
         || !spaces[0].local_dof_count.is_some_and(|n| n > 0)
         || !spaces[0].true_dof_count.is_some_and(|n| n > 0)
     {
-        bail!("driven response requires exactly one native H1/P1 preparation certificate");
+        bail!("driven response requires exactly one native H1 preparation certificate");
     }
     let execution_plan =
         crate::accepted_study_worker::materialize_resolved_study_inputs(store, step)?;
@@ -187,6 +187,17 @@ pub(crate) fn prepare(
         bail!("accepted driven response requires its dedicated FEM frequency-response plan");
     };
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;
+    if spaces[0].fe_order != Some(plan.fe_order) {
+        bail!("driven-response preparation differs from the requested magnetization order");
+    }
+    if plan.fe_order == 2 {
+        let n = u64::try_from(plan.mesh.p2_tet4_dof_count().map_err(anyhow::Error::msg)?)?;
+        if spaces[0].local_dof_count != Some(n) || spaces[0].true_dof_count != Some(n)
+            || u64::try_from(plan.equilibrium_magnetization.len())? != n
+        {
+            bail!("P2 RF preparation and equilibrium require the same full vertex and edge space");
+        }
+    }
     validate_declared_outputs(&study_step.outputs, plan.frequencies_hz.values_hz.len())?;
     let descriptor = fullmag_runner::frequency_response_input_descriptor(plan)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -294,7 +305,7 @@ pub(crate) fn validate_plan_scope(
         || execution_plan.common.resolved_backend != BackendTarget::Fem
         || execution_plan.common.execution_mode != ExecutionMode::Strict
         || plan.precision != ExecutionPrecision::Double
-        || plan.fe_order != 1
+        || !matches!(plan.fe_order, 1 | 2)
         || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided
         || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
         || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open
@@ -309,7 +320,7 @@ pub(crate) fn validate_plan_scope(
             _ => false,
         }
     {
-        bail!("accepted driven response supports only provided H1/P1 double/strict free Gamma k=0");
+        bail!("accepted driven response requires provided H1 P1 or P2, double/strict free Gamma k=0");
     }
     if requested_device != "cpu" || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu {
         bail!("accepted driven response requires an explicit CPU request and CPU plan");
@@ -564,7 +575,7 @@ pub(crate) fn validate_outputs(
     if total > max_output_bytes || total.checked_mul(4).is_none_or(|n| n > memory_budget) {
         bail!("driven-response recovery exceeds aggregate output or peak RAM budget");
     }
-    let map_working_bytes = u64::try_from(plan.mesh.nodes.len())?
+    let map_working_bytes = u64::try_from(plan.equilibrium_magnetization.len())?
         .checked_mul(16)
         .context("driven-response input-map bound overflow")?;
     if map_working_bytes > memory_budget / 4 {

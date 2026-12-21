@@ -229,6 +229,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/modal/floquet_modal_solver.cpp
     cpu/frequency_domain/operators/floquet_magnetic_operator.cpp
     cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp
+    cpu/frequency_domain/operators/bernstein_exchange_rows.cpp
     cpu/frequency_domain/poisson_airbox_modal_eigen.cpp
     cpu/frequency_domain/poisson_airbox_schur_matshell.cpp
     cpu/frequency_domain/dense_driven_response.cpp

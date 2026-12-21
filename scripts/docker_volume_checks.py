@@ -337,6 +337,12 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/shared/domain/analysis/spectroscopyFitting.test.ts',
+    'src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts',
+    'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts',
+    'src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx',
+    'src/modules/inspector/panels/stages/StudyAndStagesSpecs.dom.test.tsx',
+    'src/modules/inspector/panels/region/RegionInspectorSpecs.dom.test.tsx',
     'src/modules/footer/runProgressModel.test.ts',
     'src/kernel/layout/stageRecoveryPresentation.test.ts',
     'src/kernel/layout/StageRecoveryDialog.test.tsx',
@@ -372,6 +378,11 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/modules/inspector/panels/StudyGlobalAuthoringModel.ts',
+    'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx',
+    'src/modules/inspector/inspectors/study/StudyExecutionSpec.tsx',
+    'src/modules/inspector/inspectors/study/studyShared.ts',
+    'src/modules/inspector/inspectors/objects/regions/RegionMeshSpec.tsx',
     'src/modules/footer/runProgressModel.ts',
     'src/kernel/layout/stageRecoveryPresentation.ts',
     'src/kernel/api/apiPaths.ts',

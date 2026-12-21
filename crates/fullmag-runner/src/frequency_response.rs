@@ -1,5 +1,10 @@
 #[cfg(feature = "fem-gpu")]
 mod open_p1;
+mod open_p2;
+#[cfg(test)]
+mod p2_tests;
+#[cfg(all(test, feature = "fem-gpu"))]
+mod rf_observables_tests;
 mod accepted_input;
 pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_input_descriptor};
 mod accepted_artifacts;
@@ -483,6 +488,14 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
 ) -> Result<ExecutedRun, RunError> {
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
+    if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
+        if resolved_use_gpu == Some(true) {
+            return Err(RunError { message: "P2 RF cannot execute on the selected GPU".into() });
+        }
+        if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+            return Err(RunError { message: reason.into() });
+        }
+    }
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         crate::fem::magnon_polaron::validate_harmonic_element_topology(plan, outputs)?;
@@ -534,6 +547,11 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         &fem_mesh_generation_id,
     )? {
         return Ok(executed);
+    }
+    if plan.fe_order == 2 {
+        return Err(RunError {
+            message: "No native P2 RF solution was produced. Dense or P1 substitution is disabled.".into(),
+        });
     }
     if artifact_identity.is_some()
         && plan.solver_policy.as_ref().and_then(|policy| policy.method)
@@ -2156,6 +2174,11 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 ),
             });
         }
+        if plan.fe_order == 2 {
+            return Err(RunError {
+                message: "P2 RF assembly failed. Check the full MFEM vertex and edge equilibrium, magnetic incidence and positive Tet4 volumes.".into(),
+            });
+        }
         if !requested_gpu && open_p1::applies(plan) {
             return Err(RunError {
                 message: "FEM CPU response could not assemble open P1 rows. Check magnetic Tet4 volumes, active-node mapping, scalar exchange, Ms and equilibrium vectors. Dense fallback is disabled.".into(),
@@ -2455,7 +2478,12 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 drive_imag: Some(&payload.drive_tangent_imag),
                 exchange_edges: &payload.exchange_edges,
                 p1_cpu_rows: payload.p1_cpu_rows.as_ref().zip(internal_longitudinal.as_deref())
-                    .map(|(rows, field)| (rows.exchange_row_scale.as_slice(), field)),
+                    .map(|(rows, field)| OpenCpuResponseRows {
+                        scales: &rows.exchange_row_scale,
+                        longitudinal: field,
+                        field_norm_sq_a2_m: payload.field_norm_sq_a2_m,
+                        excitation_phase_rad: plan.excitation.phase_rad,
+                    }),
                 dmi_elements: &payload.dmi_elements,
                 dmi_lumped_mass: payload.dmi_lumped_mass.as_deref(),
                 dmi_ms_field: payload.dmi_ms_field.as_deref(),
@@ -2741,9 +2769,18 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
         .and_then(|value| value.get(key).and_then(|number| number.as_f64()))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpenCpuResponseRows<'a> {
+    pub scales: &'a [f64],
+    pub longitudinal: &'a [f64],
+    pub field_norm_sq_a2_m: Option<f64>,
+    pub excitation_phase_rad: f64,
+}
+
 #[cfg(feature = "fem-gpu")]
 struct NativeProductionCpuPayload {
     p1_cpu_rows: Option<open_p1::Rows>,
+    field_norm_sq_a2_m: Option<f64>,
     equilibrium_magnetization: Vec<[f64; 3]>,
     magnetic_node_indices: Vec<usize>,
     h_ext_a_per_m: [f64; 3],
@@ -3139,10 +3176,14 @@ fn frequency_response_demag_backend_plan(
         ),
         thermal_seed_config: None,
         oersted_realization: None,
-        gpu_device_index: crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
-            .and_then(|index| i32::try_from(index).ok()),
+        gpu_device_index: if plan.fe_order == 2 {
+            None
+        } else {
+            crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
+                .and_then(|index| i32::try_from(index).ok())
+        },
         mfem_device_string: Some(mfem_device_string),
-        use_consistent_mass: None,
+        use_consistent_mass: (plan.fe_order == 2).then_some(false),
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
         exchange_normal_field: None,
@@ -3540,7 +3581,15 @@ fn build_native_production_payload_for_rows(
         );
     }
     let exchange_start = Instant::now();
-    let (exchange_edges, p1_cpu_rows) = if open_cpu {
+    // The existing row ABI consumes signed pair coefficients, row scales
+    // and longitudinal fields. Only their assembly depends on FE order.
+    let (exchange_edges, p1_cpu_rows) = if plan.fe_order == 2 {
+        if !open_cpu {
+            return None;
+        }
+        let (edges, rows) = open_p2::assemble(plan, &magnetic_node_indices)?;
+        (edges, Some(rows))
+    } else if open_cpu {
         let (edges, rows) = open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?;
         (edges, Some(rows))
     } else if plan.enable_exchange {
@@ -3692,6 +3741,10 @@ fn build_native_production_payload_for_rows(
         }
         _ => None,
     };
+    // A vertex-only macrospin test has no volume measure. Retain the
+    // uncalibrated ABI for that case and for no other open FEM mesh.
+    let mut field_norm_sq_a2_m =
+        (p1_cpu_rows.is_some() && !plan.mesh.cells.is_empty()).then_some(0.0_f64);
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     for (node_index, m) in equilibrium_magnetization.iter().enumerate() {
@@ -3711,6 +3764,17 @@ fn build_native_production_payload_for_rows(
                 None => (1.0, 0.0),
             }
         };
+        if let Some(integral) = field_norm_sq_a2_m.as_mut() {
+            // Recover the magnetic mass row sum from s_i = 2/(mu0 Ms_i w_i).
+            // b contains only transverse h. Normalize by the entire applied
+            // field including its longitudinal component and spatial mask.
+            let scale = p1_cpu_rows.as_ref()?.exchange_row_scale[node_index];
+            let ms = observable_ms_field.as_ref().map_or(
+                plan.material.saturation_magnetisation, |field| field[node_index],
+            );
+            let w = 2. / (4.0e-7 * std::f64::consts::PI * ms * scale);
+            *integral += w * (drive_norm * spatial_env).powi(2);
+        }
         let h1 = dot3(excitation, e1) * spatial_env;
         let h2 = dot3(excitation, e2) * spatial_env;
         // Audit C2: Canonical local-LLG gyromagnetic RHS b = -gamma0 * T^T (m0 x h_omega).
@@ -3740,8 +3804,12 @@ fn build_native_production_payload_for_rows(
         );
     }
     let periodic_airbox_delta_m_tangent_dof_count = drive_tangent_real.len() as u64;
+    if field_norm_sq_a2_m.is_some_and(|d| !d.is_finite() || d <= 0.) {
+        return None;
+    }
     Some(NativeProductionCpuPayload {
         p1_cpu_rows,
+        field_norm_sq_a2_m,
         equilibrium_magnetization,
         magnetic_node_indices,
         h_ext_a_per_m,
@@ -3913,7 +3981,14 @@ fn periodic_tangent_frame_transfer_blocks_sha256(
 fn frequency_response_input_preflight_diagnostics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<serde_json::Value> {
-    let full_node_count = plan.mesh.nodes.len();
+    let p2 = if plan.fe_order == 2 {
+        let space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
+        space.validate_state(&plan.equilibrium_magnetization).ok()?;
+        Some(space)
+    } else {
+        None
+    };
+    let full_node_count = p2.as_ref().map_or(plan.mesh.nodes.len(), |s| s.active.len());
     let equilibrium_vector_count = plan.equilibrium_magnetization.len();
     let equilibrium_count_matches_mesh = full_node_count == equilibrium_vector_count;
     let equilibrium_vectors_are_finite = plan
@@ -3929,7 +4004,12 @@ fn frequency_response_input_preflight_diagnostics(
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
-    let expected_magnetic_node_set = expected_frequency_response_magnetic_node_indices(plan);
+    let expected_magnetic_node_set = if let Some(space) = &p2 {
+        Some(space.active.iter().enumerate()
+            .filter_map(|(i, &enabled)| enabled.then_some(i)).collect::<BTreeSet<_>>())
+    } else {
+        expected_frequency_response_magnetic_node_indices(plan)
+    };
     let expected_magnetic_node_count = expected_magnetic_node_set.as_ref().map(BTreeSet::len);
     let expected_magnetic_nodes_missing_from_dynamic_slice_count =
         expected_magnetic_node_set.as_ref().map(|expected| {
@@ -4202,6 +4282,10 @@ fn frequency_response_input_preflight_diagnostics(
 
     Some(serde_json::json!({
         "schema_version": "frequency_response_input_preflight.v1",
+        "magnetization_order": plan.fe_order,
+        "magnetization_basis": if p2.is_some() { "bernstein" } else { "lagrange" },
+        "geometry_node_count": plan.mesh.nodes.len(),
+        "coefficient_map_sha256": p2.as_ref().map(|s| s.map_sha256.as_str()),
         "status": status,
         "domain_mesh_mode": format!("{:?}", plan.domain_mesh_mode),
         "magnetostatic_bc": format!("{:?}", plan.magnetostatic_bc),
@@ -4320,10 +4404,12 @@ fn collect_mesh_part_node_indices(
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
-    if plan.fe_order != 1 {
-        return Some(
-            "production CPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",
-        );
+    if plan.fe_order == 2 {
+        if let Some(reason) = open_p2::rejection(plan) {
+            return Some(reason);
+        }
+    } else if plan.fe_order != 1 {
+        return Some("CPU frequency response supports P1 or quadratic Bernstein P2 magnetization");
     }
     let has_nonzero_k = plan
         .k_sampling
@@ -4697,7 +4783,10 @@ fn frequency_response_effective_spin_wave_bc_kind(
 fn frequency_response_magnetic_node_indices(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<Vec<usize>> {
-    if plan.mesh.nodes.len() != plan.equilibrium_magnetization.len() {
+    if plan.fe_order == 2 {
+        return open_p2::active(plan);
+    }
+    if plan.fe_order != 1 || plan.mesh.nodes.len() != plan.equilibrium_magnetization.len() {
         return None;
     }
     let indices = plan.magnetic_response_nodes().collect::<Vec<_>>();
@@ -7139,8 +7228,8 @@ mod tests {
         high_order.fe_order = 2;
         assert!(
             super::production_cpu_frequency_response_rejection_reason(&high_order)
-                .expect("higher-order FEM should reject")
-                .contains("first-order P1")
+                .expect("P2 requires an edge-complete equilibrium")
+                .contains("vertex + edge")
         );
 
         let mut shared_domain = minimal_frequency_response_plan();

@@ -6402,6 +6402,23 @@ fn write_field_file_with_native_snapshot(
     node_map: Option<&fullmag_quantities::fem_local_node_map::FemLocalNodeIndexMap>,
 ) -> std::io::Result<()> {
     let mut layout = context.layout.clone();
+    if let Some(error) = layout.get("layout_error") {
+        return Err(Error::new(ErrorKind::InvalidData, format!("invalid field layout: {error}")));
+    }
+    if observable == "m" && layout.get("p2_magnetization").is_some() {
+        let mask = layout["p2_magnetization"]["active_node_mask"].as_array()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "P2 support mask missing"))?;
+        if mask.len() != values.len() || values.iter().zip(mask).any(|(m, active)| {
+            let norm = m.iter().map(|x| x * x).sum::<f64>().sqrt();
+            !norm.is_finite() || match active.as_bool() {
+                Some(true) => (norm - 1.0).abs() > 1e-8,
+                Some(false) => *m != [0.0; 3],
+                None => true,
+            }
+        }) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid P2 magnetization coefficients or support"));
+        }
+    }
     if observable == "m" {
         let semantics = context
             .magnetization_field_semantics
@@ -6530,13 +6547,20 @@ fn write_field_file_with_native_snapshot(
                 }),
             );
     }
+    let magnetic_p2 = field_json["layout"].get("p2_magnetization").is_some();
     if node_map.is_some() {
-        validate_mapped_state_byte_budget(
-            &field_json,
-            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES,
-        )?;
+        let max_bytes = if magnetic_p2 {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_P2_MAPPED_STATE_JSON_BYTES
+        } else {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES
+        };
+        validate_mapped_state_byte_budget(&field_json, max_bytes)?;
     }
-    fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    if magnetic_p2 {
+        fs::write(path, serde_json::to_vec(&field_json)?)
+    } else {
+        fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    }
 }
 
 fn validate_mapped_state_byte_budget(
@@ -6562,8 +6586,12 @@ fn validate_mapped_state_byte_budget(
             Ok(())
         }
     }
-    serde_json::to_writer_pretty(Budget { used: 0, max_bytes }, value)
-        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
+    let budget = Budget { used: 0, max_bytes };
+    if value["layout"].get("p2_magnetization").is_some() {
+        serde_json::to_writer(budget, value)
+    } else {
+        serde_json::to_writer_pretty(budget, value)
+    }.map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 #[derive(Debug, Clone)]
@@ -7040,6 +7068,27 @@ fn retained_field_layout(
     })
 }
 
+/// Canonical static or equilibrium layout constructed from the producer's native MFEM map.
+pub fn p2_magnetization_layout(
+    mesh: &fullmag_ir::MeshIR,
+    mesh_source: &Option<String>,
+    hmax: f64,
+) -> Result<serde_json::Value, crate::types::RunError> {
+    let space = crate::p2_magnetization_space(mesh)?;
+    Ok(serde_json::json!({
+        "backend": "fem",
+        "mesh_name": mesh.mesh_name,
+        "mesh_source": mesh_source,
+        "fe_order": 2,
+        "hmax": hmax,
+        "topology_fingerprint": mesh.topology_fingerprint_v6(),
+        "geometry_node_count": space.vertex_count,
+        "n_nodes": space.active.len(),
+        "n_elements": mesh.cell_count(),
+        "p2_magnetization": space.layout_metadata(),
+    }))
+}
+
 pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Value {
     match &plan.backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(inspection) => {
@@ -7195,6 +7244,12 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             }
             layout
         }
+        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
+            p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                .unwrap_or_else(|error| serde_json::json!({
+                    "backend": "fem", "fe_order": 2, "layout_error": error.message
+                }))
+        }
         BackendPlanIR::Fem(fem) => serde_json::json!({
             "backend": "fem",
             "mesh_name": fem.mesh.mesh_name,
@@ -7230,6 +7285,20 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "signed_wave_number_rad_per_m": plan.wave_number_rad_per_m,
             "coordinate": "orbital_phase",
         }),
+        BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && !fem.include_mechanics => {
+            let mut layout = p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                .unwrap_or_else(|error| serde_json::json!({
+                    "fe_order": 2, "layout_error": error.message
+                }));
+            layout["backend"] = serde_json::json!("fem_frequency_response");
+            layout["frequency_count"] = serde_json::json!(fem.frequencies_hz.values_hz.len());
+            layout["operator"] = serde_json::json!(fem.operator);
+            if let Some(mask) = layout["p2_magnetization"]["active_node_mask"].as_array() {
+                let active = mask.iter().filter(|value| value.as_bool() == Some(true)).count();
+                layout["n_magnetic_nodes"] = serde_json::json!(active);
+            }
+            layout
+        }
         BackendPlanIR::FemFrequencyResponse(fem) => serde_json::json!({
             "backend": "fem_frequency_response",
             "mesh_name": fem.mesh.mesh_name,

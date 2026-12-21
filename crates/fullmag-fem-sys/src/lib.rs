@@ -4020,6 +4020,19 @@ extern "C" {
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
 
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        row_count: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
+
     pub fn fullmag_fem_frequency_domain_validate_artifact_identity_v1(
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
     ) -> i32;
@@ -4071,6 +4084,19 @@ extern "C" {
     pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
     pub fn fullmag_fem_process_runtime_finalize_v1() -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        exchange_j_per_m: f64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void, u64, *const f64, *const i32, *const i32, *const f64, u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
         mesh: *const fullmag_fem_mesh_desc,
         out_edge_dofs: *mut u32,

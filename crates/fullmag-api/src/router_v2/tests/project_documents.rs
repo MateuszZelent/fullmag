@@ -4620,6 +4620,7 @@ async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules()
     );
     assert_eq!(scene["objects"][0]["id"], "woodpile-coupon");
     assert_eq!(scene["objects"][0]["geometry"]["geometry_kind"], "Woodpile");
+    scene["study"]["fem_magnetization_order"] = json!(2);
     let rule = |id: &str, hmax: f64| json!({
         "kind": "LocalRule", "params": {
             "id": id, "name": id, "frame": "object", "enabled": true,
@@ -4726,6 +4727,7 @@ async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules()
             .read_to_string(&mut source)
             .unwrap();
         assert!(source.contains("fm.Woodpile("));
+        assert!(source.contains("study.fem_magnetization_order(2)"));
         assert_eq!(source.matches(".mesh.local_rule(").count(), 3);
 
         project = post(
@@ -4742,7 +4744,9 @@ async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules()
         assert_eq!(project["authoring_scene_document"], scene);
         let recovered = export_scene(root, source.as_bytes());
         for actual in [&project["authoring_scene_document"], &recovered] {
+            assert_eq!(actual["study"]["fem_magnetization_order"], 2);
             let body = &actual["objects"][0];
+            assert_eq!(body["object_mesh"]["order"], 1);
             assert_eq!(body["id"], "woodpile-coupon");
             assert_eq!(body["geometry"]["geometry_kind"], "Woodpile");
             assert_eq!(body["geometry"]["geometry_params"]["pitch"], json!(pitch));

@@ -46,6 +46,8 @@ import type {
 } from "../../panels/StudyExecutionProfileModel";
 import {
   type StudyGlobalDraft,
+  femMagnetizationOrderIssue,
+  hasNonlinearFemMeshOrder,
   validateAdaptiveWorkflow,
 } from "../../panels/StudyGlobalAuthoringModel";
 import { rawStudyStages } from "../../panels/studyInspectorShared";
@@ -251,6 +253,7 @@ function ConnectedStudyExecutionInspectorPanel({
           draft,
           sessionDiscretization,
           commitGlobalDraft,
+          hydratedBaseline,
         )
       }
       onReleaseSessionGpu={handleReleaseSessionGpu}
@@ -311,6 +314,7 @@ function StudyExecutionInspectorPanelView({
 
   const requestedBackendHint =
     globalDraftForPreview?.requestedBackend?.trim().toLowerCase() ?? null;
+  const incompatibleMeshOrder = useMemo(() => hasNonlinearFemMeshOrder(sceneData), [sceneData]);
 
   const formatDiscretizationFact = useCallback(
     (draft: StudyExecutionDraft): string => {
@@ -346,6 +350,9 @@ function StudyExecutionInspectorPanelView({
           const resolved = resolveEffectiveDeviceDisplay(draft);
           if (resolved.blockedGpu) {
             return { tone: "err", label: "GPU unavailable" };
+          }
+          if (draft.femMagnetizationOrder === "2") {
+            return { tone: "info", label: "P2 requested" };
           }
           if (draft.requestedDevice === "auto") {
             return { tone: "info", label: "Auto-resolved" };
@@ -387,6 +394,14 @@ function StudyExecutionInspectorPanelView({
       ],
       notices: (draft): readonly InspectorNotice<StudyExecutionDraft>[] => {
         const list: InspectorNotice<StudyExecutionDraft>[] = [];
+        if (incompatibleMeshOrder && resolveLockedSessionDiscretization(draft) === "fem") {
+          list.push({
+            id: "fem-legacy-mesh-order",
+            tone: "warn",
+            text: "This project has a higher mesh order. Set order=1 in mesh defaults and object policies before choosing the magnetization order.",
+            focusFieldKey: "femMagnetizationOrder",
+          });
+        }
         if (lastAuthoringError) {
           list.push({
             id: "exec-authoring-err",
@@ -515,6 +530,29 @@ function StudyExecutionInspectorPanelView({
               type: "readonly",
               hint: "Assigned by the session simulation mode",
               format: (d) => `${formatDiscretizationFact(d)} (Session)`,
+            },
+            {
+              key: "femMagnetizationOrder",
+              label: "Magnetization order",
+              type: "segmented",
+              wide: true,
+              showWhen: (d) => resolveLockedSessionDiscretization(d) === "fem",
+              disabledReason: () => incompatibleMeshOrder ? "Choose linear mesh geometry first." : null,
+              options: [
+                { value: "1", label: "P1 linear" },
+                { value: "2", label: "P2 quadratic" },
+              ],
+              hint: "P2 supports PG-BB relaxation and driven FMR on CPU in double precision. Use one uniform magnet, Tet4, exchange, Zeeman and Poisson demag without periodic boundaries. Mesh and potential orders stay unchanged.",
+              validate: (value, d) => {
+                // The global validator checks the active profile request on Apply.
+                if (d.executionProfileBound) return null;
+                if (value === "1" && globalDraftForPreview?.femMagnetizationOrder === undefined) return null;
+                return femMagnetizationOrderIssue(
+                  value, requestedBackendHint ?? d.discretization,
+                  d.requestedDevice, d.precision, d.magneticObjectCount,
+                );
+              },
+              toPythonSnippet: (value) => `study.fem_magnetization_order(${value})`,
             },
             {
               key: "requestedDevice",
@@ -923,12 +961,14 @@ function StudyExecutionInspectorPanelView({
       gpuInventoryLoading,
       gpuReservationBusy,
       gpuReservationError,
+      incompatibleMeshOrder,
       lastAuthoringError,
       onApplyFdmGrid,
       onApplyProfile,
       onCommitExecution,
       onReleaseSessionGpu,
       onReserveSessionGpu,
+      requestedBackendHint,
       sceneData,
       stageDrafts,
       testSnapshot,

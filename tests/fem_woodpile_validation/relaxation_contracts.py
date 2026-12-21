@@ -1,4 +1,4 @@
-"""Run the two native relaxation contracts under the managed verification lock."""
+"""Verify native relaxation and magnetic spaces under the managed verification lock."""
 import hashlib
 import os
 from pathlib import Path
@@ -16,7 +16,9 @@ def main(snapshot, arch):
             or not re.fullmatch(r"[1-9][0-9]{1,2}-real", arch)
             or arch != os.environ["FULLMAG_DEV_CUDA_ARCHITECTURES"]):
         raise SystemExit("Native contracts require the selected backend, source and CUDA target")
-    targets = ("fem_relaxation_source_contract", "fem_relaxation_energy_derivative_contract")
+    targets = ("fem_relaxation_source_contract", "fem_relaxation_energy_derivative_contract",
+               "fem_mesh_space_preparation_contract", "fem_plan_fields_contract",
+               "fem_contract_validation")
     with tempfile.TemporaryDirectory(dir=temporary, prefix="relaxation-") as name:
         build = Path(name)
         directory = build / "backends/fem"
@@ -43,6 +45,9 @@ def main(snapshot, arch):
         subprocess.run([directory / targets[0]], env=environment, check=True)
         print("PASS: FEM relaxation source contract", flush=True)
         subprocess.run([directory / targets[1]], env=environment, check=True)
+        for target in targets[2:]:
+            subprocess.run([directory / target], env=environment, check=True)
+            print("PASS:", target, flush=True)
 
 
 if __name__ == "__main__":

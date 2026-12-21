@@ -3599,7 +3599,27 @@ fn prepare_live_accepted_with_session_dir(
                     "accepted driven response requires Any acceptance and its captured provided M0, without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
-            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(plan, Default::default())
+            // A linked static predecessor has not run yet. Estimate its full
+            // coefficient footprint on a private copy. Never insert estimates
+            // into the accepted plan or relax the worker's M0 validation.
+            let mut sizing_plan;
+            let plan_for_budget = if plan.fe_order == 2
+                && plan.equilibrium_magnetization.len() == plan.mesh.nodes.len()
+                && step.inputs.iter().any(|input| input.required && matches!(
+                    &input.source, fullmag_authoring::StudyInputSource::StepOutput { port, .. }
+                        if port == "final_state"
+                ))
+            {
+                let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+                    .map_err(|e| unsupported(e.message))?;
+                sizing_plan = plan.clone();
+                sizing_plan.equilibrium_magnetization = space.expand_initial(&plan.equilibrium_magnetization)
+                    .map_err(|e| unsupported(e.message))?;
+                &sizing_plan
+            } else {
+                plan
+            };
+            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(plan_for_budget, Default::default())
                 .map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
             spectral_outputs_derived |= step.outputs.is_empty();
@@ -4833,6 +4853,64 @@ mod tests {
         }).collect();
         let catalog = fullmag_plan::StudyProblemCatalog::from_entries(&study, entries).unwrap();
         (scene, study, catalog, problem)
+    }
+
+    #[test]
+    fn p2_relax_to_provided_rf_binds_only_the_preceding_equilibrium() {
+        use fullmag_authoring::{StudyInputSource, StudyPrimitiveStageKind as Kind, StudyStepKind};
+        let (_, mut study, _, mut problem) = selected_b_scene_plan();
+        study.steps.truncate(2);
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        let mut inputs = Vec::new();
+        for (step, stage_kind) in study.steps.iter_mut().zip([Kind::Relax, Kind::FrequencyResponse]) {
+            step.inputs.clear();
+            step.outputs.clear();
+            step.completion_dependencies.clear();
+            step.legacy_payload = None;
+            step.kind = StudyStepKind::Primitive { stage_kind };
+            problem.study = serde_json::from_value(if inputs.is_empty() {
+                serde_json::json!({"kind":"relaxation","algorithm":"projected_gradient_bb",
+                    "stop":{"torque_tolerance_apm":0.003,"max_steps":500},"sampling":{"outputs":[]}})
+            } else {
+                serde_json::json!({"kind":"frequency_response",
+                    "dynamics":{"kind":"llg","gyromagnetic_ratio":243284.93509399358,"integrator":"auto","fixed_timestep":1e-13},
+                    "operator":{"kind":"linearized_llg","include_demag":true},
+                    "equilibrium":{"kind":"provided"},"normalization":"unit_l2","damping_policy":"include",
+                    "spin_wave_bc":"free","magnetostatic_bc":"open",
+                    "excitation":{"field_au_per_m":[0.,0.,795.7747154594767],"phase_rad":0.},
+                    "frequencies_hz":{"values_hz":[14.26e9]},"sampling":{"outputs":[
+                        {"kind":"frequency_response_output","observable":"m_complex"}]}})
+            }).unwrap();
+            inputs.push(fullmag_application::StudyStepExecutionInput {
+                step_id: step.step_id.clone(), problem: problem.clone(), layers: Vec::new(),
+            });
+        }
+        let mut standalone = study.clone();
+        standalone.steps.remove(0);
+        fullmag_application::bind_scene_study_physical_state_flow(
+            &mut standalone, None, &inputs[1..],
+        ).unwrap();
+        assert!(standalone.steps[0].inputs.is_empty());
+        let mut incompatible = inputs[1].problem.clone();
+        incompatible.magnets[0].region = "different-body".into();
+        std::mem::swap(&mut inputs[1].problem, &mut incompatible);
+        assert!(fullmag_application::bind_scene_study_physical_state_flow(
+            &mut study.clone(), None, &inputs,
+        ).is_err());
+        inputs[1].problem = incompatible;
+        fullmag_application::bind_scene_study_physical_state_flow(
+            &mut study, None, &inputs,
+        ).unwrap();
+        let initial = &study.steps[0];
+        let rf = &study.steps[1];
+        assert_eq!(initial.outputs[0].port_id, "final_state");
+        assert!(rf.outputs.is_empty());
+        assert_eq!(rf.completion_dependencies, vec![initial.step_id.clone()]);
+        assert_eq!(rf.inputs.len(), 1);
+        assert!(rf.inputs[0].required && matches!(
+            &rf.inputs[0].source, StudyInputSource::StepOutput { step_id, port, .. }
+                if step_id == &initial.step_id && port == "final_state"
+        ));
     }
 
     #[test]

@@ -331,6 +331,7 @@ std::string digest_space(
     digest.add_string("topology_fingerprint", topology_fingerprint);
     digest.add_string("family", "H1");
     digest.add_u64("order", order);
+    if (order == 2u) digest.add_string("basis", "bernstein");
     digest.add_u64("local_dof_count", local_dofs);
     digest.add_u64("true_dof_count", true_dofs);
     digest.add_bytes("element_dof_maps_be", element_dof_bytes.data(), element_dof_bytes.size());
@@ -346,13 +347,22 @@ bool produce_evidence(
         error = "FEM mesh-space preparation requires a canonical mesh descriptor";
         return false;
     }
-    if (request.fe_order != 1u) {
-        error = "native FEM mesh-space preparation currently supports H1 order 1 only";
+    if (request.fe_order != 1u && request.fe_order != 2u) {
+        error = "native FEM mesh-space preparation requires H1 order 1 or 2";
         return false;
     }
 
     fullmag::fem::FemMeshRuntimeState source;
     if (!fullmag::fem::import_mesh_descriptor(*request.mesh, source, error)) {
+        return false;
+    }
+    if (request.fe_order == 2u &&
+        (!std::all_of(source.cell_types.begin(), source.cell_types.end(),
+                      [](uint32_t t) { return t == FULLMAG_FEM_CELL_TET4; }) ||
+         !source.periodic_node_pairs.empty() || !source.periodic_boundary_pair_markers.empty() ||
+         std::find(source.facet_roles.begin(), source.facet_roles.end(),
+                   FULLMAG_FEM_FACET_ROLE_PERIODIC_SEAM) != source.facet_roles.end())) {
+        error = "P2 mesh-space preparation requires a nonperiodic Tet4 mesh";
         return false;
     }
     const std::string topology_fingerprint = digest_topology(source);
@@ -385,10 +395,15 @@ bool produce_evidence(
         topology_fingerprint, quality_sample_count, minimum_jacobian,
         maximum_jacobian, quality_samples);
 
+    if (request.fe_order == 2u && mesh->GetNV() > std::numeric_limits<int>::max() - mesh->GetNEdges()) {
+        error = "P2 mesh-space preparation exceeds the MFEM scalar index range";
+        return false;
+    }
     auto fec = std::make_unique<mfem::H1_FECollection>(
-        static_cast<int>(request.fe_order), mesh->Dimension());
+        static_cast<int>(request.fe_order), mesh->Dimension(),
+        request.fe_order == 2u ? mfem::BasisType::Positive : mfem::BasisType::GaussLobatto);
     auto fes = std::make_unique<mfem::FiniteElementSpace>(mesh.get(), fec.get());
-    if (!fullmag::fem::verify_mfem_local_node_ordering(source, *fes, error)) {
+    if (!fullmag::fem::verify_mfem_magnetization_ordering(source, *fes, request.fe_order, error)) {
         return false;
     }
     const int local_dofs = fes->GetNDofs();

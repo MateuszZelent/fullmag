@@ -48,9 +48,14 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
     allocate_gpu_state = ctx.mfem_device.device_info_cache.is_gpu_enabled != 0;
 #endif
     gpu_performance_reset(ctx.gpu_state.performance_counters);
+    if (allocate_gpu_state && ctx.base_plan.fe_order == 2u) {
+        error = "P2 magnetization is only available on the CPU";
+        return gpu_bootstrap_failed(ctx, error);
+    }
+    // The host lane also publishes residency metadata through this entry point.
     if (!gpu_state_initialize(
             ctx.gpu_state.device,
-            ctx.mesh.n_nodes,
+            ctx.mesh.magnetization_dof_count(),
             ctx.base_plan.integrator,
             allocate_gpu_state,
             ctx.demag.enabled,

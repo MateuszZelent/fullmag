@@ -2027,6 +2027,9 @@ pub struct ScriptBuilderState {
     pub fem_demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    /// Global magnetic field space. Mesh controls keep their geometric order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]

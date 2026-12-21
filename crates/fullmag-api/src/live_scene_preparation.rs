@@ -1664,7 +1664,8 @@ pub(crate) fn prepare_initial_magnetization(
                 (values, 0.0, layout)
             }
             fullmag_ir::BackendPlanIR::Fem(plan) => (
-                plan.initial_magnetization.clone(),
+                crate::prepared_observation_bundle::prepared_fem_coefficients(plan)
+                    .map_err(ApiError::conflict)?.into_owned(),
                 plan.time_stage.start_time_s,
                 crate::prepared_observation_bundle::prepared_fem_magnetization_layout(
                     plan.mesh.nodes.len(),
@@ -1679,7 +1680,12 @@ pub(crate) fn prepare_initial_magnetization(
                     fullmag_ir::EquilibriumSourceIR::Provided
                 ) =>
             {
-                if plan.equilibrium_magnetization.len() != plan.mesh.nodes.len() {
+                if plan.fe_order == 2 {
+                    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+                        .map_err(|e| ApiError::conflict(e.message))?;
+                    space.validate_state(&plan.equilibrium_magnetization)
+                        .map_err(|e| ApiError::conflict(e.message))?;
+                } else if plan.equilibrium_magnetization.len() != plan.mesh.nodes.len() {
                     return Err(ApiError::conflict_with_code(
                         "accepted_preparation_initial_state_invalid",
                         "provided FEM frequency-response M0 does not match its solver mesh node count",
@@ -1710,10 +1716,23 @@ pub(crate) fn prepare_initial_magnetization(
     for value in values.iter().flatten() {
         digest.update(value.to_le_bytes());
     }
+    // Source identity above is the full M0 used by the next stage. The
+    // prepared display samples the linear geometry only at its vertices.
+    let mut layout = layout;
+    let n_display = match &execution_plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fem(p) if p.is_p2_magnetization() => p.mesh.nodes.len(),
+        fullmag_ir::BackendPlanIR::FemFrequencyResponse(p) if p.fe_order == 2 => p.mesh.nodes.len(),
+        _ => values.len(),
+    };
+    if n_display < values.len() {
+        layout["sampling"] = serde_json::json!("tet4_vertex_trace");
+        layout["source_fe_order"] = serde_json::json!(2);
+        layout["source_coefficient_count"] = serde_json::json!(values.len());
+    }
     Ok(Some(PreparedInitialMagnetization {
         start_time_s,
         values_sha256: format!("{:x}", digest.finalize()),
-        field: serde_json::json!({"values": values, "layout": layout}),
+        field: serde_json::json!({"values": &values[..n_display], "layout": layout}),
     }))
 }
 

@@ -1022,6 +1022,17 @@ impl ProblemIR {
         }
     }
 
+    /// Legacy coupled-mechanics studies use the FEM order for displacement.
+    /// Their magnetic state remains P1 and keeps the existing sample contract.
+    pub fn requests_p2_magnetization(&self) -> bool {
+        self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref())
+            .is_some_and(|fem| fem.order == 2)
+            && self.elasticity_modules.is_empty()
+            && self.magnetoelastic_modules.is_empty()
+            && self.piezoelectric_modules.is_empty()
+    }
+
     /// Returns `true` for first-class pure-phonon / elastic-only studies with zero magnets
     /// and at least one `ObjectElasticityModuleIR` attached to non-magnetic solid geometry.
     pub fn is_elastic_only(&self) -> bool {
@@ -1549,6 +1560,12 @@ impl ProblemIR {
                         }
                     }
                     InitialMagnetizationIR::SampledField { values } => {
+                        if self.requests_p2_magnetization() {
+                            errors.push(format!(
+                                "magnet '{}': sampled_field has no Bernstein coefficient map for P2 magnetization; use a uniform initializer and a mapped study handoff",
+                                magnet.name
+                            ));
+                        }
                         if values.is_empty() {
                             errors.push(format!(
                                 "magnet '{}': sampled_field values must not be empty",
@@ -1791,6 +1808,8 @@ impl ProblemIR {
                 }
                 if fem.order == 0 {
                     errors.push("fem.order must be >= 1".to_string());
+                } else if fem.order > 2 {
+                    errors.push("fem.order must be 1 or 2".to_string());
                 }
                 if fem.hmax <= 0.0 {
                     errors.push("fem.hmax must be positive".to_string());

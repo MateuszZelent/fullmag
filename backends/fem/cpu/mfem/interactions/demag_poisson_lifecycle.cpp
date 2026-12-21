@@ -140,7 +140,7 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
             return false;
         }
 
-        // The micromagnetic state remains nodal P1.  On meshes made only from
+        // The potential order is independent of magnetization. On meshes made only from
         // MFEM elements with quadratic H1 support, both open-boundary and
         // periodic Poisson demag use an independent quadratic scalar-potential
         // space (with periodic vertex/edge/face DOF equivalence classes) so

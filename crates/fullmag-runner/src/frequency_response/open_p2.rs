@@ -1,0 +1,181 @@
+//! Quadratic magnetic coefficients on a linear Tet4 domain. Geometry and
+//! potential DOFs must not determine the size of the magnetic state.
+use fullmag_ir::{FemFrequencyResponsePlanIR as Plan, ResolvedFemDemagIR};
+
+pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
+    use fullmag_ir::{ExecutionDevice, ExecutionPrecision, FrequencyResponseSolverMethodIR};
+    if plan.precision != ExecutionPrecision::Double || plan.requested_device == ExecutionDevice::Gpu {
+        return Some("P2 magnetization requires double-precision FEM CPU");
+    }
+    if plan.mesh.nodes.len() >= plan.equilibrium_magnetization.len()
+        || plan.mesh.cells.is_empty()
+        || plan.mesh.require_tet4_elements().is_err()
+        || plan.mesh.element_markers.len() != plan.mesh.cell_count()
+    {
+        return Some("P2 magnetization requires Tet4 and a full vertex + edge equilibrium");
+    }
+    if !plan.magnetostatic_bc.is_open()
+        || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
+        || plan.exchange_bc != fullmag_ir::ExchangeBoundaryCondition::Neumann
+        || !plan.mesh.periodic_node_pairs.is_empty()
+        || !plan.mesh.periodic_boundary_pairs.is_empty()
+        || !plan.periodic_constraint_sets.is_empty()
+        || plan.k_sampling.as_ref().is_some_and(|k| !k.is_single_gamma())
+        || !matches!(plan.demag_realization, None | Some(ResolvedFemDemagIR::PoissonRobin | ResolvedFemDemagIR::PoissonDirichlet))
+    {
+        return Some("P2 magnetization requires free exchange and open nonperiodic Poisson magnetostatics");
+    }
+    let m = &plan.material;
+    if plan.excitation.spatial_profile.is_some() || plan.include_mechanics || plan.mechanical_plan.is_some()
+        || super::has_requested_dmi(plan) || m.interfacial_dmi.is_some() || m.bulk_dmi.is_some()
+        || m.ms_field.is_some() || m.a_field.is_some() || m.alpha_field.is_some()
+        || m.exchange_stiffness_perp.is_some() || m.a_perp_field.is_some()
+        || m.dind_field.is_some() || m.dbulk_field.is_some()
+        || m.uniaxial_anisotropy.is_some() || m.uniaxial_anisotropy_k2.is_some()
+        || m.cubic_anisotropy_kc1.is_some() || m.cubic_anisotropy_kc2.is_some()
+        || m.cubic_anisotropy_kc3.is_some() || m.ku_field.is_some() || m.ku2_field.is_some()
+        || m.kc1_field.is_some() || m.kc2_field.is_some() || m.kc3_field.is_some()
+    {
+        return Some("P2 RF requires a uniform material and drive, exchange, Zeeman and optional Poisson demagnetization");
+    }
+    if !cfg!(feature = "fem-gpu")
+        || plan.solver_policy.as_ref().and_then(|p| p.method) == Some(FrequencyResponseSolverMethodIR::DenseReference)
+    {
+        return Some("P2 magnetization requires the native CPU driven operator; dense reference is unavailable");
+    }
+    None
+}
+
+pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
+    let space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
+    space.validate_state(&plan.equilibrium_magnetization).ok()?;
+    let ids: Vec<_> = space.active.iter().enumerate()
+        .filter_map(|(i, &enabled)| enabled.then_some(i)).collect();
+    if ids.is_empty() || !plan.magnetic_response_nodes().eq(ids.iter().copied()) {
+        return None;
+    }
+    Some(ids)
+}
+
+#[cfg(feature = "fem-gpu")]
+mod native {
+    use super::Plan;
+    use crate::frequency_response::{
+        NativeDrivenFrequencyResponseExchangeEdge as Edge, open_p1::Rows,
+    };
+    use crate::native_fem::PackedNativeMesh;
+    use std::ffi::c_void;
+
+    struct Output {
+        count: usize,
+        ms: f64,
+        scales: Vec<f64>,
+        edges: Vec<Edge>,
+    }
+
+    impl Output {
+        fn from_csr(
+            &mut self,
+            volume: &[f64],
+            offsets: &[i32],
+            columns: &[i32],
+            entries: &[f64],
+        ) -> Option<()> {
+            let n = self.count;
+            if offsets[0] != 0 || offsets[n] as usize != entries.len() || !self.scales.is_empty() {
+                return None;
+            }
+            self.edges.try_reserve(entries.len()/2).ok()?;
+            for i in 0..n {
+                let w = volume[i];
+                let scale = 2. / (4.0e-7 * std::f64::consts::PI * self.ms * w);
+                if !w.is_finite() || w <= 0. || !scale.is_finite() || scale <= 0. {
+                    return None;
+                }
+                self.scales.push(scale);
+                let range = offsets[i] as usize..offsets[i+1] as usize;
+                if range.is_empty() || range.end > entries.len() {
+                    return None;
+                }
+                for k in range {
+                    let j = columns[k] as usize;
+                    let stiffness = entries[k];
+                    if j >= n || !stiffness.is_finite() {
+                        return None;
+                    }
+                    if i < j && stiffness != 0. {
+                        self.edges.push(Edge { node_i: i as u64, node_j: j as u64, stiffness });
+                    }
+                }
+            }
+            Some(())
+        }
+    }
+
+    // SAFETY: MFEM invokes the callback once, synchronously, with immutable
+    // arrays owned by its live CSR and linear form. No slices escape the call.
+    unsafe extern "C" fn receive(
+        data: *mut c_void, n: u64, volumes: *const f64, offsets: *const i32,
+        columns: *const i32, entries: *const f64, nnz: u64,
+    ) -> i32 {
+        if data.is_null() || volumes.is_null() || offsets.is_null()
+            || columns.is_null() || entries.is_null() || n == 0 || nnz == 0
+            || n > i32::MAX as u64 || nnz > i32::MAX as u64
+        {
+            return -1;
+        }
+        let output = unsafe { &mut *data.cast::<Output>() };
+        if n != output.count as u64 {
+            return -1;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            output.from_csr(
+                std::slice::from_raw_parts(volumes, n as usize),
+                std::slice::from_raw_parts(offsets, n as usize + 1),
+                std::slice::from_raw_parts(columns, nnz as usize),
+                std::slice::from_raw_parts(entries, nnz as usize),
+            )
+        }));
+        if matches!(outcome, Ok(Some(()))) { 0 } else { -1 }
+    }
+
+    pub(in crate::frequency_response) fn assemble(
+        plan: &Plan,
+        magnetic: &[usize],
+    ) -> Option<(Vec<Edge>, Rows)> {
+        if super::rejection(plan).is_some() {
+            return None;
+        }
+        let mut packed = PackedNativeMesh::new(&plan.mesh);
+        packed.normalize_v3_one_owner_material_interfaces(&plan.mesh);
+        let desc = packed.descriptor(&plan.mesh);
+        let compact: Vec<u64> = magnetic.iter().map(|&i| i as u64).collect();
+        let a = if plan.enable_exchange { plan.material.exchange_stiffness } else { 0. };
+        let mut out = Output {
+            count: compact.len(), ms: plan.material.saturation_magnetisation,
+            scales: Vec::with_capacity(compact.len()), edges: Vec::new(),
+        };
+        let mut error = [0 as std::ffi::c_char; 512];
+        // All borrows live past the synchronous callback. The native
+        // assembler never stores the output pointer or compact map.
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_bernstein_rf_rows_v1(
+                &desc, a, compact.as_ptr(), compact.len() as u64,
+                plan.equilibrium_magnetization.len() as u64, receive,
+                std::ptr::from_mut(&mut out).cast(), error.as_mut_ptr(), error.len(),
+            )
+        };
+        if rc != 0 {
+            let reason = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+            eprintln!("P2 RF assembly failed: {}", reason.to_string_lossy());
+            return None;
+        }
+        if out.scales.len() != magnetic.len() || (a > 0. && out.edges.is_empty()) {
+            return None;
+        }
+        Some((out.edges, Rows { exchange_row_scale: out.scales }))
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+pub(super) use native::assemble;

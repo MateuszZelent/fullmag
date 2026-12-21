@@ -55,6 +55,7 @@ from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
 from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
+from fullmag.model.execution_profile import _profile_execution_selectors
 from fullmag.model.energy import AirBoxPolicy, BulkDMI, CubicAnisotropy, Demag, DipolarTipField, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
     LegacySpinTorque,
@@ -205,7 +206,7 @@ def _fem_resolved_mesh_policy_sha256(
     policy = {
         "schema": "fullmag.fem.mixed-resolved-policy.v1",
         "cache_version": _FEM_MESH_CACHE_VERSION,
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "per_object_recipes": {
@@ -806,7 +807,7 @@ def _fem_mesh_cache_key(
         "version": _FEM_MESH_CACHE_VERSION,
         "geometry": _geometry_cache_fingerprint(geometry),
         "object_id": object_id,
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "owner_geometry_names": resolved_owner_geometry_names,
@@ -946,7 +947,7 @@ def _fem_shared_domain_cache_document(
         "geometries": [
             _geometry_cache_fingerprint(geometry) for geometry in geometries
         ],
-        "fem": hints.to_ir(),
+        "fem": hints.to_mesh_ir(),
         "study_universe": study_universe,
         "mesh_workflow": mesh_workflow,
         "per_object_recipes": {
@@ -1989,10 +1990,13 @@ def _geometry_asset_cache_key(
     bounds.  Region coefficients, textures and FEM mesh policy are separate
     realization products and must not evict an identical grid asset.
     """
+    geometry_hints = discretization.to_ir()
+    if discretization.fem is not None:
+        geometry_hints["fem"] = discretization.fem.to_mesh_ir()
     payload: dict[str, object] = {
         "requested_backend": requested_backend.value,
         "geometries": [_geometry_cache_fingerprint(geometry) for geometry in geometries],
-        "discretization": discretization.to_ir(),
+        "discretization": geometry_hints,
         "study_universe": study_universe,
     }
     if not fdm_only:
@@ -4166,6 +4170,24 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        if (discretization is not None and discretization.fem is not None
+                and discretization.fem.magnetization_order is not None):
+            magnetic_order = discretization.fem.magnetization_order
+            profile = (
+                _profile_execution_selectors(self.runtime_metadata, include_precision=True)
+                if "execution_profile" in self.runtime_metadata else {}
+            )
+            backend = profile.get("backend", runtime.backend_target.value)
+            device = profile.get("device", runtime.device_target.value)
+            precision = profile.get("precision", runtime.execution_precision.value)
+            if backend != "fem" or requested_backend not in (None, BackendTarget.FEM, BackendTarget.AUTO):
+                raise ValueError("fem_magnetization_order requires an explicit FEM backend")
+            if magnetic_order == 2 and (
+                device != "cpu" or precision != "double"
+                or runtime_device_override not in (None, "cpu")
+                or execution_precision not in (None, ExecutionPrecision.DOUBLE)
+            ):
+                raise ValueError("fem_magnetization_order(2) requires explicit FEM CPU double precision")
         if runtime.backend_target in {BackendTarget.FDM, BackendTarget.HYBRID} or (
             runtime.backend_target == BackendTarget.AUTO
             and discretization is not None and discretization.fdm is not None and discretization.fem is None
