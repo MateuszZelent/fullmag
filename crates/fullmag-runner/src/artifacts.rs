@@ -6444,9 +6444,11 @@ fn write_field_file_with_native_snapshot(
             layout_object.insert("field_semantics".to_string(), field_semantics);
         }
     }
+    let unit = try_field_unit(observable)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error.message))?;
     let mut field_json = serde_json::json!({
         "observable": observable,
-        "unit": field_unit(observable),
+        "unit": unit,
         "step": step,
         "time": time,
         "solver_dt": solver_dt,
@@ -6756,9 +6758,11 @@ fn write_canonical_field_snapshot_file(
         }
         mag_layout
     };
+    let unit = try_field_unit(&snapshot.name)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error.message))?;
     let field_json = serde_json::json!({
         "observable": snapshot.name,
-        "unit": field_unit(&snapshot.name),
+        "unit": unit,
         "step": snapshot.step,
         "time": snapshot.time,
         "solver_dt": snapshot.solver_dt,
@@ -6875,10 +6879,12 @@ fn write_multilayer_field_manifest(
     } else {
         serde_json::json!(["x", "y", "z"])
     };
+    let unit = try_field_unit(observable)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error.message))?;
     let manifest = serde_json::json!({
         "schema_version": "fdm_multilayer_field_manifest.v1",
         "observable": observable,
-        "unit": field_unit(observable),
+        "unit": unit,
         "build_identity": build_identity_json(),
         "storage_layout": "per_layer_json",
         "component_count": component_count,
@@ -6936,9 +6942,11 @@ fn write_layer_field_file(
     if !provenance.transport_modules.is_empty() {
         field_provenance["transport_modules"] = serde_json::json!(provenance.transport_modules);
     }
+    let unit = try_field_unit(observable)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error.message))?;
     let field_json = serde_json::json!({
         "observable": observable,
-        "unit": field_unit(observable),
+        "unit": unit,
         "step": step,
         "time": time,
         "solver_dt": solver_dt,
@@ -7261,25 +7269,42 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
     }
 }
 
-pub(crate) fn field_unit(observable: &str) -> &'static str {
+pub(crate) fn try_field_unit(observable: &str) -> Result<&'static str, crate::RunError> {
     let base_observable = observable
         .split_once('.')
         .map_or(observable, |(base, _)| base);
     if observable == "m" {
-        return "1";
+        return Ok("1");
     }
     if let Some(spec) = fullmag_quantities::quantity_spec(base_observable) {
-        return spec.unit;
+        return Ok(spec.unit);
     }
     match base_observable {
-        "H_OE" => "A/m",
-        other => panic!("unsupported observable '{}'", other),
+        "H_OE" => Ok("A/m"),
+        other => Err(crate::RunError {
+            message: format!("unsupported observable '{other}'"),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field_unit(observable: &str) -> &'static str {
+        try_field_unit(observable).expect("known observable in unit test")
+    }
+
+    #[test]
+    fn try_field_unit_rejects_unknown_observable_without_panicking() {
+        let err = try_field_unit("nonexistent_observable_xyz")
+            .expect_err("unknown observable must return an error instead of panicking");
+        assert!(
+            err.message.contains("unsupported observable 'nonexistent_observable_xyz'"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
 
     fn stage_completion_fixture(
         root: &Path,
