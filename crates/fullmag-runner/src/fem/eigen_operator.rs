@@ -1488,6 +1488,7 @@ pub fn solve_fem_frequency_response_reference_operator(
         target: fullmag_ir::EigenTargetIR::Lowest,
         equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
         k_sampling: plan.k_sampling.clone(),
+        bias_field_samples: Vec::new(),
         normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
         damping_policy: plan.damping_policy,
         enable_exchange: plan.enable_exchange,
@@ -1503,8 +1504,15 @@ pub fn solve_fem_frequency_response_reference_operator(
         air_box_config: plan.air_box_config.clone(),
         dmi_interface_normal: plan.dmi_interface_normal,
         mode_tracking: None,
+        dispersion_validation: None,
+        k0_kittel_validation: None,
+        solver_policy: None,
         magnetostatic_bc: plan.magnetostatic_bc,
         mtj_interfaces: None,
+        include_mechanics: false,
+        mechanical_plan: None,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let materialized = super::eigen_equilibrium::materialize_equilibrium_shared(

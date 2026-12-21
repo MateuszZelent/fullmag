@@ -392,6 +392,7 @@ fn fd18_exchange_standing_spin_wave_resonance_and_spatial_drive_selectivity() {
         target: EigenTargetIR::Lowest,
         equilibrium: EquilibriumSourceIR::Provided,
         k_sampling: None,
+        bias_field_samples: Vec::new(),
         normalization: EigenNormalizationIR::UnitL2,
         damping_policy: EigenDampingPolicyIR::Ignore,
         enable_exchange: true,
@@ -407,8 +408,15 @@ fn fd18_exchange_standing_spin_wave_resonance_and_spatial_drive_selectivity() {
         air_box_config: None,
         dmi_interface_normal: None,
         mode_tracking: None,
+        dispersion_validation: None,
+        k0_kittel_validation: None,
+        solver_policy: None,
         magnetostatic_bc: Default::default(),
         mtj_interfaces: None,
+        include_mechanics: false,
+        mechanical_plan: None,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
     let eigen_out = vec![OutputIR::EigenSpectrum {
         quantity: "eigenfrequency".to_string(),
