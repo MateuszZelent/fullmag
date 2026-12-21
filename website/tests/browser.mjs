@@ -257,6 +257,14 @@ try {
       document.querySelector("#fm-intro")?.hasAttribute("data-credits-visible"),
     { timeout: 6000 },
   );
+  assert.ok(
+    await autoplay.evaluate(() => {
+      const logo = document.querySelector(".fm-intro__premiere-logo").getBoundingClientRect();
+      const eyebrow = document.querySelector(".fm-intro__premiere-eyebrow").getBoundingClientRect();
+      return logo.bottom <= eyebrow.top + 1;
+    }),
+    "premiere logo container must not overlap the premiere eyebrow",
+  );
   assert.equal(
     await autoplay.locator(".fm-intro__authors li").count(),
     4,
