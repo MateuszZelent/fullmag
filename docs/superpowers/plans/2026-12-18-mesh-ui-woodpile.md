@@ -193,6 +193,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `fb4f9c7c3cf7a4eb2808cd1749a97f003a394be5` — zapisano niezależny pomiar pochodnej momentu na całej siatce Ni i zależności wyniku od dokładności rozwiązania Poissona. CI tej rewizji zakończyło się 36 sukcesami i 14 pominięciami.
 - `36db6bf8c2892f70cce73bda397d95cf647561db` — wspólny odczyt limitów rozmiaru brył przez plan i raport. Przed poprawką trzy warianty pustego aliasu traciły pola i dwa warianty jawnego zera błędnie raportowały 2 nm. Po poprawce 87 testów przeszło, 13 pominięto, a 28 kontroli workflow i mapa 0102 przeszły. Testy z Gmsh włączono do CI. Na działającym pakiecie `6353198bc603c2895f8bfaf8b87b42f7a6925842` potwierdzono ponowny import reguł i dokładną zgodność FMMT z planem oraz próbkami Zarr po jednym kroku. [Pomiary i granice wniosku](../../validation/2026-12-19-woodpile-mesh-qualification.md#czy-compute-zachował-skrzyżowanie-i-wybraną-krawędź).
 
+- `f1e867136040e6c4b08141e2d213c879bd78f06c` — opisano trzy zgodne bufory FMMT, kontrolę 25 524 węzłów i 152 517 Tet4 w planie, pomiary i pola w Zarr. Przeszły mapy, kontrola struktury, przykładów oraz granic dokumentacji publicznej, lokalne linki i tabele.
+- `f5326400a309214b43cff47839e5492d0b78c2d2` — włączono `2b76e6f99222bd62b0e3c75829cb46192dfecd66` z obsługą sweepów. Generator odtworzył wspólny schemat DSL, w tym `fm.Woodpile`, `GeometryMeshHandle.local_rule`, `study.sweep` i `study.h_ext`. Sprawdzono dokładną sumę rozszerzeń dokumentu OpenAPI obu gałęzi (769 ścieżek, 1573 schematy). W zestawie integracyjnym przeszły 42 testy, jeden pominięto z powodu braku lokalnego Gmsh. Wspólne były 23 ścieżki, pozostałe 116 plików z upstreamu zachowało oryginalną treść.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.
