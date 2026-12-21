@@ -1,5 +1,5 @@
 // Mirrored Dual-Discretization Magnetic Vortex Renderer & Infinity Logo Morph
-// for fullmag.mzelent.pl.
+// Shared by the FullMag application startup and public website.
 //
 // Act 1A (t: 0.0 -> 10.2) — Scientifically faithful mirrored comparison:
 //   FullMag does NOT merge FDM and FEM into one simulation mesh. Instead, one
@@ -14,7 +14,7 @@
 //   Once the side-by-side comparison completes, the stage dims into cinema
 //   obsidian and every cyan FDM brick (96 -> 32x3 curved grid quads) and every
 //   magenta FEM triangle (120 -> 30x4 Delaunay facets) evolves vertex-for-vertex
-//   onto the exact FullMag infinity (∞) lemniscate matching `assets/logo-mark.svg`,
+//   onto the exact FullMag infinity (∞) lemniscate matching `fullmag-logo-vector.svg`,
 //   gliding pixel-locked into the premiere logo slot for an optical crossfade.
 
 const PI = Math.PI;
@@ -471,7 +471,7 @@ function buildFemDiskMesh() {
   const innerShell = byRadius.slice(0, split).sort((a, b) => rightLoopSortKey(a) - rightLoopSortKey(b));
   const outerShell = byRadius.slice(split).sort((a, b) => rightLoopSortKey(a) - rightLoopSortKey(b));
 
-  const bindShell = (shell, targets, bandIdx) => {
+  const bindShell = (shell, targets) => {
     for (let i = 0; i < shell.length; i += 1) {
       const tri = shell[i];
       const tgt = targets[Math.min(targets.length - 1, i)];
@@ -482,8 +482,8 @@ function buildFemDiskMesh() {
       tri.morphDelay = (1 - Math.min(1, tri.normR)) * 0.16;
     }
   };
-  bindShell(innerShell, innerTargets, 0);
-  bindShell(outerShell, outerTargets, 1);
+  bindShell(innerShell, innerTargets);
+  bindShell(outerShell, outerTargets);
 
   triangles.sort((a, b) => a.order - b.order);
   return { rings, triangles };

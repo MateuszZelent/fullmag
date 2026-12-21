@@ -45,6 +45,10 @@ def build(output: Path, docs_base: str) -> None:
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    shutil.copyfile(
+        ROOT / "apps/control-room/public/brand/hybrid-assembly-renderer.mjs",
+        output / "intro-renderer.mjs",
+    )
     theme_head = (WEBSITE / "theme-head.html").read_text(encoding="utf-8")
     header = (WEBSITE / "header.html").read_text(encoding="utf-8")
     footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
