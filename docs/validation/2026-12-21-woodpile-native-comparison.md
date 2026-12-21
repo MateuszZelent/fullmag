@@ -36,6 +36,47 @@ Brak `--output` kieruje JSON na standardowe wyjście. Błąd kończy kontrolę
 kodem niezerowym. Moduł nie zastępuje istniejącego raportu i odmawia
 wyboru między kilkoma próbami wykonania tego samego etapu.
 
+## Diagnostyka ostatniego stanu bez potwierdzenia zbieżności
+
+Samo `status=completed` opisuje zakończenie wykonania. Aby odczytać spójne
+dane końcowe bez potwierdzenia zbieżności PG-BB, osobno uruchom polecenie
+z `--diagnostic`. Wskaż jedną próbę albo obie próby na tym samym FMMT.
+
+```bash
+python3 -B tests/fem_woodpile_validation/native_comparison.py --diagnostic \
+  --storage "$STORAGE" "$CASES/eqh80p1" "$CASES/eqh80p2" \
+  --output "$CASES/eqh80-diagnostyka.json"
+```
+
+| Kod | Znaczenie |
+|---|---|
+| 0 | Wszystkie wskazane stany przeszły kontrolę statyczną. |
+| 2 | Brak kwalifikacji w trybie domyślnym, niepełne lub niespójne dane, błąd wejścia albo zapisu. Nie powstaje nowy raport diagnostyczny. |
+| 3 | Zapisano diagnostykę przy `qualified=false`. Co najmniej jeden stan nie osiągnął potwierdzonej zbieżności. |
+
+Kod 3 wymaga potwierdzonego zakończenia etapu oraz `converged=false`.
+Dopuszczamy tylko następujące przypadki zgłoszone przez natywny FEM.
+
+- Przy `reason=max_steps` metryka `steps` zawiera liczbę kroków. Wartość,
+  limit i numer ostatniego zapisanego kroku muszą wynieść 500.
+- Przy `reason=gradient` wymagamy metryki `numerical_stagnation` o nazwie
+  `representability_stationary` oraz wartości i progu równych 1. Wszystkie
+  dopuszczalne próby aktualizacji pozostawiły ten sam reprezentowalny stan.
+
+Obie metryki mają jednostkę `1`. Zasady określają
+[typy ProblemIR](../../crates/fullmag-ir/src/study.rs) i
+[mapowanie stopu w FEM](../../crates/fullmag-runner/src/native_fem/runtime_info.rs).
+W tych przypadkach `torque_stop_apm` i `torque_difference_apm` mają wartość
+`null`. Ostatni pomiar `torque_table_apm` otrzymujemy z `max_torque_T / μ₀`.
+Nawet wynik poniżej 0,003 A/m nie zastępuje potwierdzenia zbieżności.
+Wymagania dotyczące siatki, pochodzenia, pól i energii obowiązują w obu trybach.
+
+Przy kodzie 3 różnice opisują ostatnie iteraty (`diagnostic_final_iterates`).
+Mogą zawierać błąd niedokończonej relaksacji. Nie wolno używać takiego stanu
+jako równowagi dla FMR. Ten raport nigdy nie wydaje certyfikatu równowagi
+dla FMR (`fmr_equilibrium_certified=false`). Statyczne pole rzeczywiste
+przy 0,8 T nie wyznacza fazy zespolonej odpowiedzi wymuszonej.
+
 ## Metoda i kryteria
 
 - Wymagamy zgodnego SHA-256 FMMT przed i po Compute, jednakowych danych w parze
@@ -50,7 +91,9 @@ wyboru między kilkoma próbami wykonania tego samego etapu.
   tolerancji relaksacji 30 000 razy i uwzględnia zaobserwowaną rozbieżność
   6,07 × 10⁻⁹ A/m w archiwalnym P1 dla 0,794 T, h80, krok zerowy.
   Sprawdzamy kompletność tabeli etapu i spójność z końcowym zapisanym polem.
-  Nie jest to ponowne rozwiązanie problemu Poissona.
+  PG-BB może potwierdzić moment na tym samym stanie bez nowego kroku
+  i bez nowego wiersza tabeli. Dlatego porównanie odczytów służy kontroli
+  zapisu. Nie wykonujemy ponownego rozwiązania problemu Poissona.
 - Średnia pola w elemencie jest średnią czterech lub dziesięciu współczynników.
   Całkę energii wymiany obliczamy z gradientu wielomianu. Energii całkowitej
   wymagamy równej sumie wymiany, zapisanej energii rozmagnesowania i całki

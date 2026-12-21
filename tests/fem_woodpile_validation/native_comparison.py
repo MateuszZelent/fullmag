@@ -23,6 +23,8 @@ MU0 = 4e-7 * np.pi
 DIRECTION = np.array([1., 1., 0.]) / np.sqrt(2)
 I, J = np.array(list(combinations(range(4), 2))).T
 BATCH = 8192
+MAX_STEPS = 500
+TORQUE_TOLERANCE_APM = .003
 
 
 def require(condition, reason):
@@ -181,12 +183,41 @@ def integrals(mesh, dofs, m, *, p1=None):
                 gradient_m=float(gradient) if p1 is None else None)
 
 
-def read_table(attempt):
+def validate_completion(c, step, torque, *, diagnostic):
+    """Keep the stage metric separate from the last table torque in A/m."""
+    reason, metric = c["reason"], c["metric"]
+    name = c.get("metric_name", metric)
+    value, threshold = c["metric_value"], c["threshold"]
+    require(c["status"] == "completed" and np.isfinite(torque) and torque >= 0
+            and all(type(x) in (float, int) and np.isfinite(x) for x in (value, threshold)),
+            "incomplete stage or invalid stop metric")
+    if reason == "torque":
+        require(c["converged"] is True and metric == name == "max_torque_apm"
+                and threshold == TORQUE_TOLERANCE_APM and 0 <= value <= threshold and torque <= threshold
+                and isclose(torque, value, abs_tol=1e-7, rel_tol=0),
+                "missing or inconsistent torque convergence at 0.003 A/m")
+        unit = "A/m"
+    else:
+        # StageMetricKind::Steps and ::NumericalStagnation are dimensionless.
+        limited = (reason == "max_steps" and metric == name == "steps"
+                   and value == threshold == step == MAX_STEPS)
+        stationary = (reason == "gradient" and metric == "numerical_stagnation"
+                      and name == "representability_stationary" and value == threshold == 1.)
+        require(c["converged"] is False and (limited or stationary),
+                "unsupported or inconsistent nonconverged completion")
+        require(diagnostic, f"unqualified relaxation ({reason}, step {int(step)}, {torque:g} A/m). "
+                "Use --diagnostic to inspect the final iterate.")
+        unit = "1"
+    require(c.get("metric_unit", unit) == unit, "incorrect unit for the stop metric")
+    return dict(c, metric_unit=unit)
+
+
+def read_table(attempt, *, diagnostic=False):
     table = attempt / "main.zarr/stages/stage_0000_relax/table"
     meta, attrs = read(table / ".zarray"), read(table / ".zattrs")
     columns = attrs["quantities"]
     rows, width = meta["shape"]
-    require(rows in range(1, 502) and width == len(set(columns)) == len(columns)
+    require(rows in range(1, MAX_STEPS+2) and width == len(set(columns)) == len(columns)
             and set(columns) == {"step", "mx", "my", "mz", "e_ex", "e_demag", "e_total", "max_torque_T"}
             and meta["chunks"] == [1, width] and meta["dtype"] == "<f8" and meta["order"] == "C"
             and meta["zarr_format"] == 2 and meta["compressor"] is None and meta["filters"] is None
@@ -197,15 +228,11 @@ def read_table(attempt):
         chunk = (table / f"{i}.0").read_bytes()
         require(len(chunk) == width*8, f"truncated table row {i}")
         row = dict(zip(columns, np.frombuffer(chunk, "<f8").tolist()))
-        require(all(np.isfinite(list(row.values()))) and row["step"] == i, f"invalid table row {i}")
-    c = attrs["completion"]
+        require(all(np.isfinite(list(row.values()))) and row["step"] == i and row["max_torque_T"] >= 0,
+                f"invalid table row {i}")
     torque = row["max_torque_T"]/MU0
-    require(c["status"] == "completed" and c["reason"] == "torque" and c["converged"] is True
-            and c["metric"] == "max_torque_apm" and c["threshold"] == .003
-            and 0 <= c["metric_value"] <= .003 and 0 <= torque <= .003
-            and isclose(torque, c["metric_value"], abs_tol=1e-7, rel_tol=0),
-            "missing or inconsistent torque convergence at 0.003 A/m")
-    return row, attrs["provenance"], float(torque), c["metric_value"]
+    completion = validate_completion(attrs["completion"], row["step"], torque, diagnostic=diagnostic)
+    return row, attrs["provenance"], float(torque), completion
 
 
 def cpu(request):
@@ -307,10 +334,11 @@ class State:
     summary: dict
 
 
-def read_endpoint(attempt, mesh, order, field_t):
+def read_endpoint(attempt, mesh, order, field_t, *, diagnostic=False):
     require(order in (1, 2), "unsupported magnetization order")
     run_id, elapsed = run_receipt(attempt)
-    row, provenance, torque, stop_torque = read_table(attempt)
+    row, provenance, torque, completion = read_table(attempt, diagnostic=diagnostic)
+    stop_torque = completion["metric_value"] if completion["metric"] == "max_torque_apm" else None
     snapshot = source_snapshot(provenance)
     dofs, active, signature = space(mesh, order)
     m, topology, m_sha = read_field(attempt, mesh, order, active, signature, row["step"], snapshot)
@@ -326,8 +354,10 @@ def read_endpoint(attempt, mesh, order, field_t):
     return State(mesh, dofs, m, dict(
         **moments, parallel=float(mean @ DIRECTION), order=order, coefficients=len(m),
         active_coefficients=int(active.sum()), vertices=len(mesh.nodes), magnetic_tets=len(mesh.magnetic),
-        step=int(row["step"]), torque_table_apm=torque, torque_stop_apm=stop_torque,
-        torque_difference_apm=torque-stop_torque, energy_j=row["e_total"], demag_j=row["e_demag"],
+        step=int(row["step"]), qualified=completion["converged"], completion=completion,
+        torque_tolerance_apm=TORQUE_TOLERANCE_APM, torque_table_apm=torque, torque_stop_apm=stop_torque,
+        torque_difference_apm=None if stop_torque is None else torque-stop_torque,
+        energy_j=row["e_total"], demag_j=row["e_demag"],
         exchange_j=exchange, zeeman_j=zeeman, static_field_T=list(field_t), duration_s=elapsed,
         run_id=run_id, mesh_sha256=mesh.sha, topology_fingerprint=topology, values_sha256=m_sha,
         indexed_geometry_sha256=mesh.native_sha, map_sha256=signature, source_snapshot_sha256=snapshot))
@@ -465,7 +495,7 @@ def configuration(case, storage):
     policy = ir["backend_policy"]
     fem = policy["discretization_hints"]["fem"]
     require(study["kind"] == "relaxation" and study["algorithm"] == "projected_gradient_bb"
-            and study["stop"] == dict(torque_tolerance_apm=.003, max_steps=500)
+            and study["stop"] == dict(torque_tolerance_apm=TORQUE_TOLERANCE_APM, max_steps=MAX_STEPS)
             and policy["requested_backend"] == "fem" and policy["execution_precision"] == "double"
             and fem.pop("order") == order and isclose(fem["hmax"], job["target_h_nm"]*1e-9, rel_tol=1e-13),
             "unsupported IR study, order or size")
@@ -492,7 +522,7 @@ def configuration(case, storage):
                                         solver=config["solver"], magnetization=asset, material=material)
 
 
-def load_case(case, storage):
+def load_case(case, storage, *, diagnostic=False):
     job, revision, config = configuration(case, storage)
     ack = read(case / "compute-ack.json")
     done = read(case / "compute-terminal.json")
@@ -511,19 +541,19 @@ def load_case(case, storage):
     require(mesh.revision == revision == pre["scene_revision"] and mesh.build_id == pre["domain_generation_id"]
             and job["mesh_sha256"] in (None, mesh.sha), "unrelated Build and Compute")
     field_t = config["control"]["energy_terms"][2]["B"]
-    state = read_endpoint(attempts[0], mesh, job["order"], field_t)
+    state = read_endpoint(attempts[0], mesh, job["order"], field_t, diagnostic=diagnostic)
     state.summary.update(source_sha256=job["source_sha256"], paired_source_sha256=job["paired_source_sha256"],
                          target_h_nm=job["target_h_nm"], command_id=done["command_id"])
     return state, config
 
 
-def compare_cases(first, second, storage):
-    a, config = load_case(first, storage)
+def compare_cases(first, second, storage, *, diagnostic=False):
+    a, config = load_case(first, storage, diagnostic=diagnostic)
     order = a.summary["order"]
     report = {f"p{order}": a.summary, "publication_reproduction": "NOT VERIFIED", "caps": None}
     states = [a]
     if second is not None:
-        b, other = load_case(second, storage)
+        b, other = load_case(second, storage, diagnostic=diagnostic)
         require((order, b.summary["order"]) == (1, 2) and a.summary["run_id"] != b.summary["run_id"]
                 and config == other and all(a.summary[k] == b.summary[k] for k in (
                     "mesh_sha256", "topology_fingerprint", "source_snapshot_sha256", "static_field_T")),
@@ -534,6 +564,9 @@ def compare_cases(first, second, storage):
                       delta_mean=diff["mean"], delta_energy_j=b.summary["energy_j"]-a.summary["energy_j"])
     if config["geometry"]["geometry_kind"] == "Difference":
         report["caps"] = compare_caps(states)
+    qualified = all(state.summary["qualified"] for state in states)
+    report.update(qualified=qualified, fmr_equilibrium_certified=False,
+                  comparison_kind="qualified_static" if qualified else "diagnostic_final_iterates")
     return report
 
 
@@ -566,9 +599,11 @@ def main():
     parser.add_argument("first", type=Path)
     parser.add_argument("second", type=Path, nargs="?")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="report intact, nonconverged final iterates and exit with code 3")
     args = parser.parse_args()
     try:
-        report = compare_cases(args.first, args.second, args.storage)
+        report = compare_cases(args.first, args.second, args.storage, diagnostic=args.diagnostic)
         data = json.dumps(report, indent=2, allow_nan=False)
         if args.output:
             with args.output.open("x", encoding="utf-8") as file:
@@ -577,6 +612,8 @@ def main():
             print(data)
     except (OSError, KeyError, TypeError, ValueError, IndexError, np.linalg.LinAlgError) as err:
         parser.error(f"native comparison unavailable: {err}")
+    if not report["qualified"]:
+        parser.exit(3, "Diagnostic only. Nonconverged final iterates cannot be used as FMR equilibria.\n")
 
 
 if __name__ == "__main__":

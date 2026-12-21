@@ -1,10 +1,13 @@
 """Small, deterministic FMMT and native endpoint fixtures. No solver or API."""
+from contextlib import redirect_stderr
 from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -138,6 +141,9 @@ class NativeComparisonTests(unittest.TestCase):
 
     def test_exact_common_polynomial_and_air_support(self):
         report = self.compare()
+        self.assertTrue(report["qualified"])
+        self.assertFalse(report["fmr_equilibrium_certified"])
+        self.assertEqual(report["p2"]["completion"]["metric_unit"], "A/m")
         self.assertAlmostEqual(report["rms_delta_m"], 0.)
         self.assertEqual(report["p2"]["active_coefficients"], 10)
         self.assertEqual(report["p2"]["coefficients"], 14)
@@ -232,6 +238,89 @@ class NativeComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(check.integrals(mesh, dofs, p2, p1=p1)["rms_m"], 0.)
         p2[5, 2] += 1
         self.assertAlmostEqual(check.integrals(mesh, dofs, p2, p1=p1)["rms_mz"]**2, 2/105)
+
+    def set_stop(self, **overrides):
+        attrs = json.loads((self.table / ".zattrs").read_bytes())
+        c = dict(status="completed", reason="gradient", converged=False, metric="numerical_stagnation",
+                 metric_name="representability_stationary", metric_value=1., threshold=1.)
+        attrs["completion"] = {**c, **overrides}
+        save(self.table / ".zattrs", attrs)
+
+    def test_max_steps_keeps_count_separate_from_last_torque_and_disqualifies_pair(self):
+        self.set_stop(reason="max_steps", metric="steps", metric_name="steps", metric_value=500., threshold=500.)
+        shape = json.loads((self.table / ".zarray").read_bytes())
+        shape["shape"][0] = 501
+        save(self.table / ".zarray", shape)
+        row = np.fromfile(self.table / "0.0", "<f8")
+        for step in range(1, 501):
+            row[0], row[-1] = step, (501-step)*.012*4e-7*np.pi
+            row.tofile(self.table / f"{step}.0")
+        final = self.attempt / "solver/m_final.json"
+        state = json.loads(final.read_bytes())
+        state["step"] = state["native_state_snapshot"]["snapshot_step"] = 500
+        save(final, state)
+        with self.assertRaises(ValueError):
+            self.compare()
+        report = check.compare_cases(self.a, self.b, self.root, diagnostic=True)
+        self.assertFalse(report["qualified"])
+        self.assertFalse(report["fmr_equilibrium_certified"])
+        self.assertEqual(report["comparison_kind"], "diagnostic_final_iterates")
+        self.assertTrue(report["p1"]["qualified"])
+        self.assertFalse(report["p2"]["qualified"])
+        self.assertEqual(report["p2"]["completion"]["metric_unit"], "1")
+        self.assertEqual(report["p2"]["completion"]["metric_value"], 500)
+        self.assertEqual(report["p2"]["step"], 500)
+        self.assertAlmostEqual(report["p2"]["torque_table_apm"], .012)
+        self.assertIsNone(report["p2"]["torque_stop_apm"])
+        self.assertIsNone(report["p2"]["torque_difference_apm"])
+        self.assertAlmostEqual(report["rms_delta_m"], 0.)
+        (self.table / "253.0").unlink()
+        with self.assertRaises(FileNotFoundError):
+            check.compare_cases(self.a, self.b, self.root, diagnostic=True)
+
+    def test_stationary_below_tolerance_is_diagnostic_only_and_cli_returns_three(self):
+        self.set_stop()
+        with self.assertRaises(ValueError):
+            self.compare()
+        dest = self.root / "diagnostic.json"
+        argv = ["check", "--storage", str(self.root), str(self.b), "--diagnostic", "--output", str(dest)]
+        with patch("sys.argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            check.main()
+        self.assertEqual(exc.exception.code, 3)
+        report = json.loads(dest.read_bytes())
+        self.assertFalse(report["qualified"])
+        self.assertFalse(report["fmr_equilibrium_certified"])
+        self.assertEqual(report["p2"]["completion"]["metric_name"], "representability_stationary")
+        self.assertEqual(report["p2"]["completion"]["metric_unit"], "1")
+        self.assertAlmostEqual(report["p2"]["torque_table_apm"], .001)
+        self.assertIsNone(report["p2"]["torque_stop_apm"])
+
+    def test_diagnostics_still_reject_inconsistent_completion_and_bad_data(self):
+        for invalid in (
+            dict(status="failed"), dict(converged=True), dict(metric_name="numerical_stagnation"),
+            dict(metric="max_torque_apm"), dict(metric_unit="A/m"), dict(threshold=0.), dict(metric_value=True),
+            dict(reason="max_steps", metric="steps", metric_name="steps", metric_value=500., threshold=500.),
+            dict(reason="torque", metric="max_torque_apm", metric_name="max_torque_apm",
+                 metric_value=.001, threshold=.003),
+        ):
+            self.set_stop(**invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check.compare_cases(self.a, self.b, self.root, diagnostic=True)
+        self.set_stop()
+        original = np.fromfile(self.table / "0.0", "<f8")
+        for i, bad in ((-1, -1.), (1, np.nan), (4, 1e-14), (6, 0.)):
+            changed = original.copy()
+            changed[i] = bad
+            changed.tofile(self.table / "0.0")
+            with self.subTest(index=i), self.assertRaises(ValueError):
+                check.compare_cases(self.a, self.b, self.root, diagnostic=True)
+        original.tofile(self.table / "0.0")
+        final = self.attempt / "solver/m_final.json"
+        state = json.loads(final.read_bytes())
+        state["layout"]["p2_magnetization"]["map_sha256"] = "sha256:"+"f"*64
+        save(final, state)
+        with self.assertRaises(ValueError):
+            check.compare_cases(self.a, self.b, self.root, diagnostic=True)
 
     def test_bad_torque_energy_mean_or_missing_convergence_fails(self):
         path = self.table / "0.0"
