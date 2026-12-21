@@ -1043,7 +1043,7 @@ mod tests {
                 material_field_plans: Vec::new(),
             },
             backend_plan: BackendPlanIR::FemFrequencyResponse(fr),
-            output_plan: fullmag_ir::OutputPlanIR::default(),
+            output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
             provenance: fullmag_ir::ProvenancePlanIR::default(),
         };
 
