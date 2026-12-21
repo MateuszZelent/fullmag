@@ -1847,6 +1847,7 @@ export interface DeclarativeCatalogEntry {
   readonly watch_paths?: readonly string[];
   readonly command?: readonly string[];
   readonly docker_image?: string;
+  readonly env?: Readonly<Record<string, string>>;
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly entrypoint_source?: string;

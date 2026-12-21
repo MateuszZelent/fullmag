@@ -14,7 +14,6 @@ import {
   buildFaviconSvg,
   buildLogoScene,
   buildStandaloneLogoSvg,
-  buildWordmarkLockupSvg,
 } from "../src/shared/brand/fullmagLogoGeometry.ts";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -23,13 +22,10 @@ const repoRoot = path.resolve(appRoot, "../..");
 const publicBrandDir = path.join(appRoot, "public/brand");
 const docsDir = path.join(repoRoot, "docs");
 const publicDocsStaticDir = path.join(repoRoot, "public_docs/site/_static");
-const wikiDir = path.join(repoRoot, "wiki");
-const wikiLogoDir = path.join(wikiDir, "logo");
 
 mkdirSync(publicBrandDir, { recursive: true });
 mkdirSync(docsDir, { recursive: true });
 mkdirSync(publicDocsStaticDir, { recursive: true });
-mkdirSync(wikiLogoDir, { recursive: true });
 
 const darkScene = buildLogoScene("liquid-morph", "dark");
 const lightScene = buildLogoScene("liquid-morph", "light");
@@ -80,7 +76,7 @@ const outputs = [
     path.join(publicBrandDir, "fullmag-mark-compact-light.svg"),
     buildCompactMarkSvg("light"),
   ],
-  // Tight-cropped squircle SVG favicon (94% optical fill for browser tabs, docs, wiki, website)
+  // Tight-cropped squircle SVG favicon (94% optical fill for browser tabs, docs, website)
   [
     path.join(publicBrandDir, "fullmag-favicon.svg"),
     buildFaviconSvg(darkScene, "favicon"),
@@ -88,19 +84,6 @@ const outputs = [
   [
     path.join(publicDocsStaticDir, "favicon.svg"),
     buildFaviconSvg(darkScene, "docs-favicon"),
-  ],
-  [
-    path.join(wikiDir, "favicon.svg"),
-    buildFaviconSvg(darkScene, "wiki-favicon"),
-  ],
-  // Wiki horizontal Dark/Light wordmark lockups
-  [
-    path.join(wikiLogoDir, "dark.svg"),
-    buildWordmarkLockupSvg(darkScene, "wiki-dark"),
-  ],
-  [
-    path.join(wikiLogoDir, "light.svg"),
-    buildWordmarkLockupSvg(lightScene, "wiki-light"),
   ],
   // Repository docs & GitHub README Dark/Light icons (replaces 1.4 MB trace)
   [

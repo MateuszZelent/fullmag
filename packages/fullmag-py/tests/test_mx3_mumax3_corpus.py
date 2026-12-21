@@ -74,7 +74,7 @@ FULLMAG_REPO_MX3_FILES = [
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/spin_torque_sweep.mx3",
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/standardproblem4.mx3",
     MAIN_REPO_ROOT / "apps/control-room/src/modules/start/model/__fixtures__/mx3/uniform_relax.mx3",
-    MAIN_REPO_ROOT / "docs/diagnostics/viewport-2d-mumax3-parity-2026-10-28/mumax3-vortex-initial.mx3",
+    MAIN_REPO_ROOT / "tests/fixtures/mx3/mumax3-vortex-initial.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_case.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_demag_static_probe.mx3",
     MAIN_REPO_ROOT / "tests/fem_fdm_mumax3_sinc_layer/mumax3_relax_case.mx3",

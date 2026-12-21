@@ -3984,8 +3984,8 @@ pub fn terminal_output_field_component_count(quantity: &str) -> Result<u8, RunEr
     }
 }
 
-pub fn terminal_output_quantity_unit(quantity: &str) -> &'static str {
-    artifacts::field_unit(quantity)
+pub fn terminal_output_quantity_unit(quantity: &str) -> Result<&'static str, RunError> {
+    artifacts::try_field_unit(quantity)
 }
 
 /// Preserve the existing output coalescing predicate without rewriting clocks.

@@ -58,7 +58,8 @@ pub use fdm::{
 pub use fdm::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
     compute_periodic_newell_kernel_spectra, run_reference_exchange_demo,
-    try_compute_periodic_newell_kernel_spectra, Abm3CheckpointHistoryV1,
+    try_compute_newell_kernel_spectra, try_compute_periodic_newell_kernel_spectra,
+    Abm3CheckpointHistoryV1,
     Abm3StepTelemetry, AbmHistory, AbmHistorySoA, AdaptiveAttemptDecision, AdaptiveAttemptReason,
     AdaptiveAttemptRecord, AdaptiveStepConfig, AdaptiveStepController, AdaptiveStepDecision,
     AxisBoundary, CellSize, CoupledImexArk2Stage, CoupledImexArk2Tableau, CubicAnisotropyConfig,

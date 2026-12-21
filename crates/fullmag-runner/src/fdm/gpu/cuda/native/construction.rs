@@ -389,19 +389,24 @@ impl NativeFdmBackend {
             if let fullmag_engine::FdmDemagBoundary::PeriodicTruncatedImages { image_counts } =
                 resolved_demag_boundary
             {
-                Some(fullmag_engine::compute_periodic_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                    plan.periodicity
-                        .as_ref()
-                        .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
-                        .unwrap_or([false, false, false]),
-                    image_counts,
-                ))
+                Some(
+                    fullmag_engine::try_compute_periodic_newell_kernel_spectra(
+                        plan.grid.cells[0] as usize,
+                        plan.grid.cells[1] as usize,
+                        plan.grid.cells[2] as usize,
+                        plan.cell_size[0],
+                        plan.cell_size[1],
+                        plan.cell_size[2],
+                        plan.periodicity
+                            .as_ref()
+                            .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
+                            .unwrap_or([false, false, false]),
+                        image_counts,
+                    )
+                    .map_err(|reason| RunError {
+                        message: format!("FDM periodic FFT workspace rejected: {reason}"),
+                    })?,
+                )
             } else if plan.grid.cells[2] == 1 {
                 Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
                     plan.grid.cells[0] as usize,
@@ -411,14 +416,19 @@ impl NativeFdmBackend {
                     plan.cell_size[2],
                 ))
             } else {
-                Some(fullmag_engine::compute_newell_kernel_spectra(
-                    plan.grid.cells[0] as usize,
-                    plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
-                    plan.cell_size[0],
-                    plan.cell_size[1],
-                    plan.cell_size[2],
-                ))
+                Some(
+                    fullmag_engine::try_compute_newell_kernel_spectra(
+                        plan.grid.cells[0] as usize,
+                        plan.grid.cells[1] as usize,
+                        plan.grid.cells[2] as usize,
+                        plan.cell_size[0],
+                        plan.cell_size[1],
+                        plan.cell_size[2],
+                    )
+                    .map_err(|reason| RunError {
+                        message: format!("FDM FFT workspace rejected: {reason}"),
+                    })?,
+                )
             }
         } else {
             None

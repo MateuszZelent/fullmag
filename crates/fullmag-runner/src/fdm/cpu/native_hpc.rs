@@ -2945,7 +2945,9 @@ mod native_impl {
             &setup_engine.grid,
             elasto_plan.mag_subgrid_offset,
         );
-        let mut ws = problem.create_workspace();
+        let mut ws = problem.try_create_workspace().map_err(|error| RunError {
+            message: error.to_string(),
+        })?;
         let initial_magnetization = state.magnetization().to_vec();
         let mut m = initial_magnetization.clone();
         let start_time = state.time_seconds;
@@ -4179,7 +4181,9 @@ mod native_impl {
                     z: map_axis(&pbc.axes[2]),
                 };
             }
-            let ws_l = prob.create_workspace();
+            let ws_l = prob.try_create_workspace().map_err(|error| RunError {
+                message: error.to_string(),
+            })?;
             let mut m_l = layer.initial_magnetization.clone();
             normalize_active_spins(&prob, &mut m_l);
             layer_problems.push(prob);
