@@ -286,6 +286,15 @@ match the saved rule ID and the resolved hit ID after **Compute**.
 The background size, the segment lengths on a CAD curve and the longest
 edges of tetrahedra around the curve measure different things.
 
+When two Python processes try to publish the same cached mesh, one
+waits for the writer. `FULLMAG_FEM_CACHE_LOCK_TIMEOUT_S` sets the wait
+in seconds and defaults to 120. It must be finite and positive.
+A cache lock timeout concerns that file. A resource ledger timeout
+during Compute concerns admission to the solver. Check the path and
+the stage in the diagnostic before retrying. Leave the small hidden
+guard file in place, even after a successful build. Its presence does
+not indicate an active writer.
+
 (python-api-local-rules-discrete-realization)=
 ## How a selection reaches the mesh
 
@@ -507,6 +516,7 @@ which hides a reversal of phase.
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_quality` | Propose a quality refinement |
 | `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_magnetization_angle` | Scan a nodal field |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `cad_catalog` | Inspect stable CAD identities |
+| `packages/fullmag-py/src/fullmag/model/problem.py` | `_fem_cache_publication` | Publish an object or shared-domain cache under a verified writer lock |
 | `packages/fullmag-py/src/fullmag/meshing/_cad_fields.py` | `apply_cad_fields` | Install scoped CAD size fields |
 | `packages/fullmag-py/src/fullmag/meshing/_cad_fields.py` | `measure_cad_hits` | Sample cells in incident volumes |
 | `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Measure the realized selections |

@@ -82,6 +82,12 @@
   ],
   "sources": [
     {
+      "id": "cache_publication",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "_fem_cache_publication",
+      "responsibility": "Publish a complete mesh archive while the writer still owns the cache entry."
+    },
+    {
       "id": "geometry",
       "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
       "symbol": "class Woodpile",
