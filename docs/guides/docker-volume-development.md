@@ -1141,6 +1141,32 @@ pomocnik w stanie `Created`, przekaż również `--pending-namespace-read <pełn
 Launcher sprawdza jego źródło, obraz, komendę i montowanie, dokańcza pierwotny
 odczyt i zapisuje kod wyjścia w receipcie archiwizacji.
 
+### Odmowa po bezpośrednim odtworzeniu usług ze zmianą CPU i RAM
+
+Gdy po udanym `stop-volume` i zachowującym dane `recreate-volume` sama próba
+`development` kończy się odmową polityki zasobów, zastosuj
+`cold-recreate-restore-stored-budget`. Użyj poniższego polecenia podglądu
+z identyfikatorami bieżącej próby, historycznego zatrzymania oraz odtworzenia.
+
+```bash
+python3 -B scripts/docker_dev.py --repo-root <source> stop-preowner-policy-volume \
+  --variant cold-recreate-restore-stored-budget \
+  --source-root <source> --attempt <failed-development-uuid> \
+  --config-sha256 <compose-sha256> --backend-container-id <full-container-id> \
+  --image-id <sha256:image-id> --drain-attempt <successful-idle-drain-uuid> \
+  --recreate-attempt <completed-historical-recreate-uuid>
+```
+
+W tym wariancie bieżący dokument `development`, jego terminal i receipt muszą
+być identyczne. Identyfikator kontenera musi zgadzać się z dowodem cgroup tej
+próby. Parametr `--resume-attempt` jest zabroniony. Obowiązuje opisana niżej
+weryfikacja projekcji limitów CPU i RAM z historycznego stanu CAS, ciągłości
+sesji oraz braku aktywnych zadań. Przed zastosowaniem sprawdź wynik podglądu.
+Powtórz wyłącznie potwierdzony plan z `--apply --expected-plan-sha256 <sha256>`,
+następnie użyj `recreate-volume` z zachowaniem stanu. Przywracany jest
+poprzedni budżet tej grupy. Zwiększenie limitów nadal wymaga osobnego
+uzgodnienia z polityką rejestru.
+
 ### Odmowa po wznowieniu nieudanego buildu
 
 Wariant `cold-resume-restore-stored-budget` obejmuje odmowę polityki podczas

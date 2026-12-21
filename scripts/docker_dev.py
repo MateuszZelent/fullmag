@@ -2935,7 +2935,7 @@ def _parser() -> argparse.ArgumentParser:
     preowner_policy.add_argument("--expected-plan-sha256")
     preowner_policy.add_argument(
         "--variant", choices=("legacy", "cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget",
-                              "post-drain-foreign-writer"), default="legacy")
+                              "cold-recreate-restore-stored-budget", "post-drain-foreign-writer"), default="legacy")
     preowner_policy.add_argument("--writer-owner-sha256", help="Exact bytes of the retired supervisor's private ledger writer")
     preowner_policy.add_argument("--resume-attempt", help="exact failed resume for the resumed stored-budget variant")
     preowner_policy.add_argument("--recreate-attempt", help="completed recreate bridging the historical drain")
@@ -3363,7 +3363,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from docker_volume_stop_preowner_policy import stop
             elif args.writer_owner_sha256:
                 raise _fail("Writer SHA-256 is only valid for a post-drain writer stop")
-            elif args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget"}:
+            elif args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget",
+                                  "cold-recreate-restore-stored-budget"}:
                 if args.proof_path or not args.drain_attempt:
                     raise _fail("Cold stored-budget restore requires drain attempt without terminal observation proof")
                 from docker_volume_cold_budget_restore import stop
