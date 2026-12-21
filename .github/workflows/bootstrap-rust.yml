@@ -167,6 +167,10 @@ jobs:
         run: |
           # Exercise every recovery boundary even if an earlier scenario fails.
           failed=0
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::settlement_accepts_only_heartbeat_renewal_and_exact_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::settlement_reuses_locked_store_and_replays_proof_after_local_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::settlement_requires_four_exact_files_and_a_plain_nonzero_wait -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::observed_exit_settlement::tests::settlement_has_no_unpinned_or_launch_capable_cli_mode -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::signaled_solver_exit_stays_failed_until_an_explicit_retry -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor owned_worker_process::linux_cpu_affinity_tests::early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact || failed=1

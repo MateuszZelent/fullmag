@@ -23,6 +23,10 @@ use crate::{compute_operator_env, owned_worker_process};
 #[path = "accepted_worker_exit_observation.rs"]
 mod accepted_worker_exit_observation;
 
+#[cfg(target_os = "linux")]
+#[path = "observed_exit_settlement.rs"]
+pub(crate) mod observed_exit_settlement;
+
 use owned_worker_process::OwnedWorkerProcess;
 
 /// How long the read-only Stop poll, or a heartbeat failing on transient store
@@ -2613,13 +2617,12 @@ fn reconcile_worker_exit(
         bail!("supervised worker claim requires exactly one durable Start");
     }
     let start = starts[0];
-    let mut inbox = retry_after_worker_exit(|| {
-        let inbox_store = SessionStore::open_existing(store.root().to_path_buf())
-            .context("open worker inbox store after process exit")?;
-        fullmag_runtime_control::DurableWorkerInbox::recover(inbox_store, claim.clone())
+    // Recovery may already own this exact handle's writer under the host fence.
+    // Opening a second writer here would wait on the caller's own transaction.
+    let mut inbox_checkpoint = retry_after_worker_exit(|| {
+        fullmag_runtime_control::recover_worker_inbox(store, claim)
             .context("recover worker inbox after process exit")
-    })?;
-    let mut inbox_checkpoint = inbox.checkpoint();
+    })?.checkpoint();
 
     let durable_success = phase == CoordinatorPhase::Terminal
         && checkpoint.task.lifecycle == TaskLifecycle::Succeeded;
@@ -2628,6 +2631,12 @@ fn reconcile_worker_exit(
             fullmag_runtime_control::validate_study_task_completion(store, claim)
         })
         .context("validate completion before reconciling pending Start")?;
+        let mut inbox = retry_after_worker_exit(|| {
+            let inbox_store = SessionStore::open_existing(store.root().to_path_buf())
+                .context("open worker inbox store after process exit")?;
+            fullmag_runtime_control::DurableWorkerInbox::recover(inbox_store, claim.clone())
+                .context("recover pending Start after process exit")
+        })?;
         inbox
             .confirm_applied(start)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -5332,6 +5341,81 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
         fs::write(attempt.join("partial-solver-output.bin"), b"preserve this partial output")
             .unwrap();
         (fixture, attempt)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settlement_accepts_only_heartbeat_renewal_and_exact_release() {
+        use observed_exit_settlement::active_snapshot;
+        let fixture = host_launch_test_fixture();
+        let initial = &fixture.lease;
+        let mut current = initial.clone();
+        current.heartbeat_sequence += 3;
+        current.heartbeat_at = chrono::Utc::now();
+        assert_eq!(active_snapshot(initial, &current).unwrap(), current);
+        let mut released = current.clone();
+        released.state = fullmag_session::FmsResourceLeaseState::Released;
+        released.released_at = Some(chrono::Utc::now());
+        assert_eq!(active_snapshot(initial, &released).unwrap(), current);
+        assert!(active_snapshot(&current, initial).is_err());
+        for mutation in ["attempt", "token", "epoch", "resource", "budget", "host"] {
+            let mut changed = current.clone();
+            match mutation {
+                "attempt" => changed.attempt_id.push('x'),
+                "token" => changed.lease_token.push('x'),
+                "epoch" => changed.ownership_epoch += 1,
+                "resource" => changed.resource_id.push('x'),
+                "budget" => changed.budget.memory_bytes += 1,
+                "host" => changed.host_launch_binding = None,
+                _ => unreachable!(),
+            }
+            assert!(active_snapshot(initial, &changed).is_err(), "{mutation}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settlement_reuses_locked_store_and_replays_proof_after_local_release() {
+        use std::os::unix::process::ExitStatusExt;
+        use fullmag_session::host_resource_ledger::HostResourceReservationState;
+        let (fixture, attempt) = running_solver_attempt_fixture();
+        let store = &fixture.store;
+        let id = fixture.ledger.read().unwrap().reservations[0].identity.clone();
+        let outcome = ObservedWorkerProcess {
+            output: Output {
+                status: ExitStatus::from_raw(1 << 8), stdout: vec![], stderr: vec![],
+            },
+            timed_out: false,
+            stop_requested: false,
+            process_id: 321,
+            process_start_token: Some("linux-starttime-321".into()),
+            control_failure_reason: None,
+        };
+        let receipt = fixture.ledger.with_worker_release_recovery_fence(&id, |_| {
+            let _writer = store.write_transaction()?;
+            let receipt = persist_worker_process_exit_receipt(
+                store, &fixture.claim, &fixture.lease, &outcome,
+            )?;
+            let result = reconcile_worker_exit(
+                store, &fixture.claim, &fixture.lease, &receipt, None, 0,
+            )?;
+            assert!(!result.retry_scheduled);
+            assert_eq!(result.worker_summary["status"], "failed");
+            Ok(receipt)
+        }).unwrap();
+        let before = store.read_coordinator_journal(&id.run_id).unwrap().len();
+        for _ in 0..2 {
+            let row = fixture.ledger.release_worker_after_exit(
+                store, &id.run_id, &receipt.receipt_id,
+            ).unwrap();
+            assert_eq!(row.state, HostResourceReservationState::Released);
+            assert!(row.release_proof_sha256.is_some());
+            assert_eq!(row.identity, id);
+        }
+        assert_eq!(before, store.read_coordinator_journal(&id.run_id).unwrap().len());
+        assert!(store.list_retry_decisions(&id.run_id).unwrap().is_empty());
+        assert_eq!(fs::read(attempt.join("partial-solver-output.bin")).unwrap(),
+            b"preserve this partial output");
     }
 
     #[cfg(target_os = "linux")]
