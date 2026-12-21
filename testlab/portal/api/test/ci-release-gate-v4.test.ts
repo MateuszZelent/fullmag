@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 
 import {
   TestLabStore,
+  evaluateReleaseQualification,
   signReleaseQualificationReceipt,
   verifyReleaseQualificationReceiptSignature,
 } from "@testlab/orchestration";
@@ -505,6 +506,300 @@ describe("CI least-privilege ci:ingest, GET /api/ci/runs/:suite_run_id, tickSche
       assert.equal(existsSync(pyDossierOut), true);
     } finally {
       server.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces every enabled same-lane solver variant individually and blocks missing/escalated UI visual_hygiene", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-rel-multivariant-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "hub.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const sha = "a".repeat(40);
+    const db = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+
+    try {
+      store.createScenarioDraft({
+        scenario_id: "gate-multivariant-same-lane",
+        title: "Multi-Variant Same-Lane Physics Gate",
+        goal: "Ensure FP64/FP32 on fdm_gpu and Robin/FK on fem_cpu cannot mask each other.",
+        mode: "solver_headless",
+        target: "fullmag-solver",
+        profile: "fullmag-solver-gpu",
+        requested_lane: "auto",
+        source_kind: "mx3",
+        catalog_tier: "release_gate",
+        default_variants: [
+          {
+            variant_id: "fdm-gpu-fp64",
+            label: "FDM GPU FP64",
+            enabled: true,
+            spec: {
+              engine: "fullmag",
+              variant_id: "fdm-gpu-fp64",
+              discretization: "fdm",
+              device: "gpu",
+              precision: "double",
+              execution_mode: "strict",
+            },
+          },
+          {
+            variant_id: "fdm-gpu-fp32",
+            label: "FDM GPU FP32",
+            enabled: true,
+            spec: {
+              engine: "fullmag",
+              variant_id: "fdm-gpu-fp32",
+              discretization: "fdm",
+              device: "gpu",
+              precision: "single",
+              execution_mode: "strict",
+            },
+          },
+          {
+            variant_id: "fem-cpu-robin",
+            label: "FEM CPU Robin",
+            enabled: true,
+            spec: {
+              engine: "fullmag",
+              variant_id: "fem-cpu-robin",
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+              execution_mode: "strict",
+              fem_demag: "poisson_robin",
+            },
+          },
+          {
+            variant_id: "fem-cpu-fk",
+            label: "FEM CPU FK",
+            enabled: true,
+            spec: {
+              engine: "fullmag",
+              variant_id: "fem-cpu-fk",
+              discretization: "fem",
+              device: "cpu",
+              precision: "double",
+              execution_mode: "strict",
+              fem_demag: "fredkin_koehler",
+            },
+          },
+        ],
+        steps: [{ step_id: "solve", action: "solve" }],
+        assertions: [
+          { assertion_id: "ok", step_id: "solve", kind: "solver.completed" },
+          {
+            assertion_id: "val",
+            step_id: "solve",
+            kind: "numeric.close",
+            actual: { artifact: "observables.json", field: "mz_final" },
+            reference: { field: "mz_final" },
+            expected_value: 1,
+            unit: "1",
+            atol: 1e-3,
+            rtol: 0,
+          },
+        ],
+      });
+
+      store.createScenarioDraft({
+        scenario_id: "gate-ui-guardian-strict",
+        title: "UI Guardian Strict Gate",
+        goal: "Block missing or escalated Guardian visual hygiene on release_gate.",
+        mode: "ui",
+        ui_scope: "interface_only",
+        target: "fullmag-control-room",
+        profile: "fullmag-chromium",
+        catalog_tier: "release_gate",
+        ui_guardian_policy: {
+          quick_on_every_stage: true,
+          fail_on_warning: true,
+        },
+        steps: [{ step_id: "s1", action: "open" }],
+        assertions: [
+          {
+            assertion_id: "a1",
+            step_id: "s1",
+            kind: "ui.visible",
+            locator: { role: "main" },
+            expected: true,
+          },
+        ],
+      });
+
+      const stampRun = (params: {
+        scenarioId: string;
+        lane: "fdm_gpu" | "fem_cpu" | null;
+        variantSpec?: Record<string, unknown> | null;
+        verdict: "passed" | "failed";
+        fidelityStatus: "verified" | null;
+        visualHygiene: "clean" | "warning" | "failed" | "not_applicable" | null;
+        createdAt: string;
+      }) => {
+        const { run } = store.enqueueRun({
+          scenario_id: params.scenarioId,
+          target_commit: sha,
+          requested_lane: params.lane,
+          requested_solver_spec: (params.variantSpec as never) ?? null,
+          force_rerun: true,
+        });
+        db.prepare(
+          `UPDATE lab_runs
+              SET status = 'completed',
+                  verdict = ?,
+                  executed_commit_sha = ?,
+                  commit_mismatch = 0,
+                  target_dirty = 0,
+                  resolved_lane = ?,
+                  resolved_solver_spec_json = ?,
+                  fidelity_status = ?,
+                  visual_hygiene = ?,
+                  created_at = ?
+            WHERE lab_run_id = ?`,
+        ).run(
+          params.verdict,
+          sha,
+          params.lane,
+          params.variantSpec ? JSON.stringify(params.variantSpec) : null,
+          params.fidelityStatus,
+          params.visualHygiene,
+          params.createdAt,
+          run.lab_run_id,
+        );
+      };
+
+      // fdm-gpu-fp64 FAILS, then fdm-gpu-fp32 PASSES more recently (must NOT mask fp64 failure!)
+      // fem-cpu-robin PASSES, fem-cpu-fk is NOT run yet (must NOT mask missing fem-cpu-fk!)
+      // UI run has verdict=passed but visual_hygiene=null despite ui_guardian_policy (must BLOCK!)
+      stampRun({
+        scenarioId: "gate-multivariant-same-lane",
+        lane: "fdm_gpu",
+        variantSpec: {
+          engine: "fullmag",
+          variant_id: "fdm-gpu-fp64",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+        },
+        verdict: "failed",
+        fidelityStatus: "verified",
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:00:00.000Z",
+      });
+      stampRun({
+        scenarioId: "gate-multivariant-same-lane",
+        lane: "fdm_gpu",
+        variantSpec: {
+          engine: "fullmag",
+          variant_id: "fdm-gpu-fp32",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "single",
+        },
+        verdict: "passed",
+        fidelityStatus: "verified",
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:01:00.000Z",
+      });
+      stampRun({
+        scenarioId: "gate-multivariant-same-lane",
+        lane: "fem_cpu",
+        variantSpec: {
+          engine: "fullmag",
+          variant_id: "fem-cpu-robin",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+          fem_demag: "poisson_robin",
+        },
+        verdict: "passed",
+        fidelityStatus: "verified",
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:02:00.000Z",
+      });
+      stampRun({
+        scenarioId: "gate-ui-guardian-strict",
+        lane: null,
+        verdict: "passed",
+        fidelityStatus: null,
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:02:00.000Z",
+      });
+
+      const blocked1 = evaluateReleaseQualification(store, { gitCommit: sha });
+      assert.equal(blocked1.ok, false);
+      const solverBlock = blocked1.blocked_gates.find((g) => g.scenario_id === "gate-multivariant-same-lane");
+      assert.ok(solverBlock);
+      assert.equal(solverBlock.reason, "SOLVER_LANE_VERDICT_OR_FIDELITY_FAILED");
+      assert.deepEqual(solverBlock.missing_variants, ["fdm-gpu-fp64", "fem-cpu-fk"]);
+      assert.deepEqual(solverBlock.missing_lanes, ["fdm_gpu", "fem_cpu"]);
+
+      const uiBlock1 = blocked1.blocked_gates.find((g) => g.scenario_id === "gate-ui-guardian-strict");
+      assert.ok(uiBlock1);
+      assert.equal(uiBlock1.reason, "VISUAL_HYGIENE_MISSING");
+
+      // UI warning under fail_on_warning: true MUST ALSO block even if worker wrote verdict=passed
+      stampRun({
+        scenarioId: "gate-ui-guardian-strict",
+        lane: null,
+        verdict: "passed",
+        fidelityStatus: null,
+        visualHygiene: "warning",
+        createdAt: "2026-12-21T10:03:00.000Z",
+      });
+      const blocked2 = evaluateReleaseQualification(store, { gitCommit: sha });
+      const uiBlock2 = blocked2.blocked_gates.find((g) => g.scenario_id === "gate-ui-guardian-strict");
+      assert.ok(uiBlock2);
+      assert.equal(uiBlock2.reason, "VISUAL_HYGIENE_WARNING_ESCALATED");
+
+      // Now pass the remaining two solver variants AND clean Guardian UI -> gate opens cleanly!
+      stampRun({
+        scenarioId: "gate-multivariant-same-lane",
+        lane: "fdm_gpu",
+        variantSpec: {
+          engine: "fullmag",
+          variant_id: "fdm-gpu-fp64",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+        },
+        verdict: "passed",
+        fidelityStatus: "verified",
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:04:00.000Z",
+      });
+      stampRun({
+        scenarioId: "gate-multivariant-same-lane",
+        lane: "fem_cpu",
+        variantSpec: {
+          engine: "fullmag",
+          variant_id: "fem-cpu-fk",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+          fem_demag: "fredkin_koehler",
+        },
+        verdict: "passed",
+        fidelityStatus: "verified",
+        visualHygiene: null,
+        createdAt: "2026-12-21T10:05:00.000Z",
+      });
+      stampRun({
+        scenarioId: "gate-ui-guardian-strict",
+        lane: null,
+        verdict: "passed",
+        fidelityStatus: null,
+        visualHygiene: "clean",
+        createdAt: "2026-12-21T10:06:00.000Z",
+      });
+
+      const passed = evaluateReleaseQualification(store, { gitCommit: sha });
+      assert.equal(passed.ok, true);
+      assert.deepEqual(passed.blocked_gates, []);
+      assert.deepEqual(passed.covered_lanes, ["fdm_gpu", "fem_cpu"]);
+    } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }

@@ -26,6 +26,7 @@ import {
   DEFAULT_KEEP_BUILDKIT,
   DEFAULT_KEEP_DEV_IMAGES,
   defaultBuildExecCommand,
+  findLocalDevBackendImage,
   resolveMaxBuiltBytes,
   resolveMaxBuiltVersions,
   resolveSharedStorageContext,
@@ -56,6 +57,8 @@ const NODE_ID = (process.env.FULLMAGVALID_NODE_ID || os.hostname()).trim();
 const NODE_DISPLAY_NAME = (process.env.FULLMAGVALID_NODE_DISPLAY_NAME || NODE_ID).trim();
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]+$/;
+const AUTO_DEV_BACKEND_IMAGE_ALIAS = "auto:fullmag-dev-backend";
+const REPO_SUITE_SAFE_ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 const RUNNER_UI_CONTAINER =
   process.env.FULLMAGVALID_RUNNER_UI_CONTAINER ||
   process.env.TESTLAB_RUNNER_UI_CONTAINER ||
@@ -86,6 +89,71 @@ const POLL_MS = Math.max(
 export const MODULE_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 let mainRepo;
+
+export async function resolveRepoSuiteDockerSpec({
+  image,
+  cmd,
+  env = null,
+  workspacePath,
+  containerLabel,
+  execCommand = defaultBuildExecCommand,
+}) {
+  const normalizedImage = String(image ?? "python:3.12-slim").trim();
+  const normalizedCmd = Array.isArray(cmd) ? cmd.map(String) : [];
+  if (normalizedCmd.length === 0 || !SAFE_DOCKER_IMAGE_RE.test(normalizedImage)) {
+    throw new Error(
+      `Nieprawidłowa konfiguracja repo_suite (image='${normalizedImage}', cmd_len=${normalizedCmd.length}).`,
+    );
+  }
+
+  const envArgs = [];
+  if (env && typeof env === "object" && !Array.isArray(env)) {
+    for (const [key, value] of Object.entries(env)) {
+      if (!REPO_SUITE_SAFE_ENV_RE.test(key)) {
+        throw new Error(`Nieprawidłowa nazwa zmiennej środowiskowej repo_suite: '${key}'.`);
+      }
+      if (typeof value !== "string" || value.length > 4096 || value.includes("\0")) {
+        throw new Error(`Nieprawidłowa wartość zmiennej środowiskowej repo_suite '${key}'.`);
+      }
+      envArgs.push("-e", `${key}=${value}`);
+    }
+  }
+
+  let resolvedImage = normalizedImage;
+  let clearEntrypoint = false;
+  if (normalizedImage === AUTO_DEV_BACKEND_IMAGE_ALIAS) {
+    const devImage = await findLocalDevBackendImage({ execCommand });
+    if (!devImage) {
+      throw new Error(
+        "Brak lokalnego obrazu fullmag/development-backend:inputs-* wymaganego przez repo_suite (zbuduj środowisko przez just docker-dev).",
+      );
+    }
+    resolvedImage = devImage;
+    clearEntrypoint = true;
+  }
+
+  const dockerArgs = [
+    "run",
+    "--rm",
+    "--name",
+    containerLabel,
+    "--network",
+    "none",
+    "--memory",
+    "2g",
+    "--pids-limit",
+    "256",
+    ...envArgs,
+    "-v",
+    `${workspacePath}:/workspace:ro`,
+    "-w",
+    "/workspace",
+    ...(clearEntrypoint ? ["--entrypoint", ""] : []),
+    resolvedImage,
+    ...normalizedCmd,
+  ];
+  return { resolvedImage, dockerArgs };
+}
 
 function resolveRunnerContainerForWorker(
   workerId,
@@ -1986,6 +2054,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
       const rawCmd = job.repo_suite_command ?? payload.repo_suite_command;
       const cmd = Array.isArray(rawCmd) ? rawCmd.map(String) : [];
       const image = String(job.repo_suite_image ?? payload.repo_suite_image ?? "python:3.12-slim").trim();
+      const rawEnv = job.repo_suite_env ?? payload.repo_suite_env ?? null;
       const suiteKey = job.repo_suite_key ?? payload.repo_suite_key ?? "repo_suite";
       const checkoutId = String(job.checkout_id ?? payload.checkout_id ?? "master").trim();
       const targetCommit = String(job.target_commit ?? job.requested_commit_sha ?? payload.target_commit ?? "")
@@ -2030,32 +2099,23 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Checkout '${checkoutId}' nie jest zarejestrowanym checkoutem Git.`);
       }
 
+      const containerLabel = `fmv-suite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const { resolvedImage, dockerArgs } = await resolveRepoSuiteDockerSpec({
+        image,
+        cmd,
+        env: rawEnv,
+        workspacePath: target.path,
+        containerLabel,
+        execCommand: ctx.execCmd,
+      });
+
       pushLog(
-        `[REPO-SUITE] Uruchamianie '${suiteKey}' w kontenerze izolowanym (${image}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
+        `[REPO-SUITE] Uruchamianie '${suiteKey}' w kontenerze izolowanym (${resolvedImage}, --network none, RO ${target.path}) @ ${target.commit_sha.slice(0, 10)}`,
         "system",
         "execution",
       );
       await flushLogs();
       const t0 = Date.now();
-      const containerLabel = `fmv-suite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const dockerArgs = [
-        "run",
-        "--rm",
-        "--name",
-        containerLabel,
-        "--network",
-        "none",
-        "--memory",
-        "2g",
-        "--pids-limit",
-        "256",
-        "-v",
-        `${target.path}:/workspace:ro`,
-        "-w",
-        "/workspace",
-        image,
-        ...cmd,
-      ];
       const rawSuiteTimeoutS = Number(job.repo_suite_timeout_s ?? payload.repo_suite_timeout_s);
       const repoSuiteTimeoutMs =
         Number.isFinite(rawSuiteTimeoutS) && rawSuiteTimeoutS > 0

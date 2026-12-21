@@ -203,6 +203,7 @@ const LEGACY_PROVISION_PAYLOAD_KEYS = [
   "repo_suite_key",
   "repo_suite_command",
   "repo_suite_image",
+  "repo_suite_env",
   "repo_suite_timeout_s",
   "exec_payload",
   "ephemeral_dir",
@@ -1032,6 +1033,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   }
   const EXEC_SOLVER_SAFE_ENV_RE =
     /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+  const REPO_SUITE_SAFE_ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
   const isSafeExecRelPath = (rel: string): boolean => {
     if (!rel || rel.length > 260 || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) {
       return false;
@@ -4869,6 +4871,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             let repoSuiteKey: string | null = null;
             let repoSuiteCommand: readonly string[] | null = null;
             let repoSuiteImage: string | null = null;
+            let repoSuiteEnv: Record<string, string> | null = null;
             let repoSuiteTimeoutS: number | null = null;
             if (provMode === "repo_suite") {
               repoSuiteKey = body.repo_suite_key?.trim() || null;
@@ -4880,6 +4883,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               }
               repoSuiteCommand = catalogEntry.command;
               repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
+              if (catalogEntry.env && typeof catalogEntry.env === "object" && !Array.isArray(catalogEntry.env)) {
+                const validatedEnv: Record<string, string> = {};
+                for (const [k, v] of Object.entries(catalogEntry.env)) {
+                  if (!REPO_SUITE_SAFE_ENV_RE.test(k)) {
+                    throw new ValidationError(`Nieprawidłowa nazwa zmiennej środowiskowej repo_suite: '${k}'.`);
+                  }
+                  if (typeof v !== "string" || v.length > 4096 || v.includes("\0")) {
+                    throw new ValidationError(`Nieprawidłowa wartość zmiennej środowiskowej repo_suite '${k}'.`);
+                  }
+                  validatedEnv[k] = v;
+                }
+                if (Object.keys(validatedEnv).length > 0) {
+                  repoSuiteEnv = validatedEnv;
+                }
+              }
               const explicitSuiteTimeout =
                 typeof body.timeout_s === "number" && Number.isFinite(body.timeout_s) && body.timeout_s > 0
                   ? body.timeout_s
@@ -4971,6 +4989,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                   repo_suite_key: null,
                   repo_suite_command: null,
                   repo_suite_image: null,
+                  repo_suite_env: null,
                   repo_suite_timeout_s: null,
                   exec_payload: null,
                   ephemeral_dir: null,
@@ -5014,6 +5033,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 repo_suite_key: repoSuiteKey,
                 repo_suite_command: repoSuiteCommand,
                 repo_suite_image: repoSuiteImage,
+                repo_suite_env: repoSuiteEnv,
                 repo_suite_timeout_s: repoSuiteTimeoutS,
                 exec_payload: execPayload,
                 ephemeral_dir: usesRecordedTarget ? (recordedProvision?.ephemeral_dir ?? null) : null,
