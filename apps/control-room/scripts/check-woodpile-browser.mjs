@@ -133,6 +133,53 @@ async function capture(stage) {
   result.images_jpeg[stage] = jpg.toString("base64");
 }
 
+// Both authored rules have exactly one requested hit. Manual exclusion
+// removes the other ID from include, so it must not produce a second hit.
+function measuredHit(report, ruleId, hitId, basis) {
+  const fields = report.realized_size_fields;
+  assert.notEqual(fields.source, "unavailable");
+  const rows = fields.fields.filter(row => row.rule_id === ruleId);
+  assert.deepEqual(rows.map(row => row.hit_id), [hitId]);
+  const [row] = rows;
+  assert.equal(row.owner_object_id, objectId);
+  assert.equal(row.status, "applied");
+  assert.notEqual(row.applied, false);
+  const m = row.measurement;
+  assert.equal(m?.status, "measured", hitId + " · " + (m?.reason ?? "missing measurement"));
+  assert.equal(m.metric, "tet4_longest_edge");
+  assert.equal(m.basis, basis);
+  assert([m.median_m, m.p95_m, m.max_m].every(v => Number.isFinite(v) && v > 0));
+  assert(m.median_m <= m.p95_m && m.p95_m <= m.max_m);
+  assert([m.count, m.magnetic_count, m.air_count].every(v => Number.isSafeInteger(v) && v >= 0));
+  assert(m.count > 0 && m.count === m.magnetic_count + m.air_count);
+  assert.equal(row.expected_hits, 1);
+  assert.equal(row.excluded_hits, 0);
+  assert.deepEqual(row.coverage, {
+    expected: 1, found: 1, excluded: 0, applied: 1, measured: 1, unmeasured: 0, complete: true,
+  });
+  if (basis === "cad_edge") {
+    const target = row.resolved_target;
+    assert.equal(row.kind, "CadSelection");
+    assert.equal(target.kind, "cad");
+    assert.equal(target.level, "edge");
+    assert.equal(target.entity_id, hitId);
+    assert.deepEqual(target.object_ids, [objectId]);
+    assert.equal(target.intersection, true);
+    assert.equal(target.seam, false);
+    assert.equal(target.material, false);
+    assert(target.angle_deg >= 160 && target.angle_deg < 179);
+    assert.equal(target.scope, "both");
+    assert(m.magnetic_count > 0 && m.air_count > 0, "Both sides of the CAD arc need Tet4 samples");
+    const { material, air } = target.transition_by_side;
+    // At growth 1.6 the 30 nm air background needs a longer transition
+    // than the requested 12 nm on the 5 nm magnetic background.
+    assert(Math.abs(material - 12e-9) < 1e-18);
+    assert(Math.abs(air - (30e-9 - 1.5e-9) / (1.6 - 1)) < 1e-18);
+    assert.equal(target.effective_transition, Math.max(material, air));
+  }
+  return row;
+}
+
 async function openMesh(ownerId = objectId) {
   const node = id => page.locator('.fm-explorer [role=treeitem][data-node-id="' + id + '"]');
   const owner = node("model:object:" + ownerId);
@@ -547,12 +594,9 @@ async function run() {
   if (await dialog.isVisible()) await button(dialog, "Close").click();
   const report = await get(domain + "/realized-size-fields");
   assert.equal(report.mesh_generation_id, current.generation_id);
-  const rows = report.realized_size_fields.fields.filter(r => r.rule_id === saved[0].id
-    && r.hit_id === hit && r.status === "applied");
-  assert.equal(rows.length, 1);
-  assert(rows[0].measurement?.count > 0 && rows[0].measurement.median_m > 0);
-  result.build = { generation: current.generation_id, applied_hits: rows.length,
-    count: rows[0].measurement.count, median_m: rows[0].measurement.median_m };
+  const central = measuredHit(report, saved[0].id, hit, "centroid");
+  result.build = { generation: current.generation_id, applied_hits: central.coverage.applied,
+    count: central.measurement.count, median_m: central.measurement.median_m };
   phase = "compare same plane";
   await tab("Refinement & Fields");
   await button(panel, "Compare B").click({ timeout: Math.min(budget(),60_000) });
@@ -576,28 +620,52 @@ async function run() {
   result.canvas_after = await canvas();
   await capture("reopened");
   phase = "Mesh Edge catalog";
+  let edgeWrites = 0;
+  page.on("request", request => {
+    if (request.method() === "PUT" && fixturePath(new URL(request.url())) === policy) edgeWrites++;
+  });
   await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
   const edgeCommand = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
   await edgeCommand.click();
   const cad = fields.locator('[data-slot="cad-selection"]');
+  const legend = page.locator('[data-slot="cad-preview"]');
   const readCad = () => page.evaluate(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.());
-  const ready = async count => {
-    await page.waitForFunction(count => {
+  const ready = async (count, mode = "manual") => {
+    await page.waitForFunction(({ count, mode }) => {
       const current = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
-      return current?.level === "edge" && current.points.length >= 2 &&
-        current.selected.length === count && (count === 0 || current.zones > 0);
-    }, count, { timeout: Math.min(60_000, budget()) });
+      return current?.level === "edge" && current.mode === mode && current.points.length >= 2 &&
+        current.selected.length === count && (count === 0 ? current.zones === 0 : current.zones > 0);
+    }, { count, mode }, { polling: 100, timeout: Math.min(60_000, budget()) });
+    await cad.getByText(count + " selected · 90 available", { exact: true }).waitFor();
     return readCad();
   };
-  const pick = async (item, expected) => {
-    const beforeHover = (await readCad()).selected;
+  // Compare only the small visible canvas patch under the pointer. A text
+  // update elsewhere in the Inspector cannot satisfy this rendering check.
+  const patchDigest = async ({ x, y }) => {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    return sha(await page.screenshot({ type: "png", clip: { x: x - 6, y: y - 6, width: 13, height: 13 },
+      timeout: budget() }));
+  };
+  const pick = async (item, expected, samples) => {
+    const beforeHover = await readCad();
+    if (samples) samples.available = await patchDigest(item);
     await page.mouse.move(item.x, item.y);
     await page.waitForFunction(id => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.().hovered === id,
       item.id, { timeout: Math.min(20_000, budget()) });
-    assert.deepEqual((await readCad()).selected, beforeHover);
+    const hovered = await readCad();
+    assert.deepEqual(hovered.selected, beforeHover.selected);
+    assert.equal(hovered.zones, beforeHover.zones);
+    if (samples) samples.hovered = await patchDigest(item);
     await page.mouse.click(item.x, item.y);
     const state = await ready(expected.length);
     assert.deepEqual([...state.selected].sort(), [...expected].sort());
+    if (samples) {
+      await page.mouse.move(1, 1);
+      await page.waitForFunction(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.().hovered === null);
+      samples.selected = await patchDigest(item);
+      assert.equal(new Set(Object.values(samples)).size, 3, "Available, hovered and selected arc look identical");
+      assert.deepEqual((await readCad()).selected, expected);
+    }
   };
   const choose = async (label, name) => {
     await cad.getByRole("combobox", { name: label, exact: true }).click();
@@ -606,29 +674,67 @@ async function run() {
   await cad.getByText(/^0 selected · [1-9]\d* available$/).waitFor({ timeout: Math.min(90_000, budget()) });
   const start = await ready(0);
   assert.equal(start.revision, (await get(root + "/model/scene")).revision);
-  phase = "Mesh Edge intersection preview";
+  // The six rods form nine crossings of four arcs each. The 54 remaining
+  // CAD edges are periodic seams, available only for explicit manual picks.
+  phase = "Mesh Edge object and angle filters";
   await choose("Selection mode", "All Edges");
-  await cad.getByText(/^[1-9]\d* selected · /).waitFor();
-  await page.waitForFunction(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.().mode === "all");
-  const all = (await readCad()).selected.length;
+  const automatic = (await ready(36, "all")).selected.sort();
+  const all = automatic.length;
+  assert.equal(new Set(automatic).size, all);
+  assert(automatic.every(id => /^cad-edge-[0-9a-f]{32}$/.test(id)));
+  await choose("Selection mode", "Object Edges");
+  const owned = await ready(all, "object");
+  assert.deepEqual(owned.selected.sort(), automatic);
+  await choose("Selection mode", "Sharp Edges");
+  const angle = cad.getByLabel("Minimum angle (°)", { exact: true });
+  const defaultAngle = Number(await angle.inputValue());
+  const sharp = async (degrees, expected) => {
+    phase = "Mesh Edge sharp threshold " + degrees;
+    await angle.fill(String(degrees));
+    await angle.press("Tab");
+    assert.equal(Number(await angle.inputValue()), degrees);
+    return ready(expected, "sharp");
+  };
+  const high = await sharp(179, 0);
+  const low = await sharp(160, all);
+  assert.deepEqual(low.selected.sort(), automatic);
+  await sharp(defaultAngle, all);
+  // One uniform material has no internal interface with another material.
+  phase = "Mesh Edge single material";
+  await choose("Selection mode", "Material Boundary Edges");
+  const interfaces = await ready(0, "material");
+  phase = "Mesh Edge intersection preview";
   await choose("Selection mode", "Intersection Edges");
-  await page.waitForFunction(n => {
-    const state = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
-    return state?.mode === "intersection" && state.selected.length >= 9 && state.selected.length <= n && state.zones > 0;
-  }, all);
-  const intersections = await readCad();
+  const intersections = await ready(all, "intersection");
+  assert.deepEqual(intersections.selected.sort(), automatic);
   await button(cad, "Clear selection").click();
   phase = "Mesh Edge canvas multiselect";
   const { points } = await ready(0);
   const first = points.find(p => intersections.selected.includes(p.id));
   assert(first, "no pickable intersection on the canvas");
-  const second = points.find(p => p.id !== first.id);
+  const second = points.find(p => p.id !== first.id && automatic.includes(p.id));
   assert(first && second);
-  await pick(first, [first.id]);
+  const pointer = {};
+  await pick(first, [first.id], pointer);
   await pick(second, [first.id, second.id]);
   await button(cad, "Exclude from selection").click();
   await pick(second, [first.id]);
   await cad.getByText(/^1 added · 1 excluded/).waitFor();
+  phase = "Mesh Edge empty after exclusion";
+  await pick(first, []);
+  await cad.getByText(/^0 added · 2 excluded/).waitFor();
+  await cad.getByText("Select at least one CAD entity.", { exact: true }).waitFor();
+  await legend.getByText("Edge · Exclude · 0 selected", { exact: true }).waitFor();
+  assert.equal(await legend.getByText(/^Zone before/).count(), 0);
+  const empty = await readCad();
+  assert.deepEqual(empty.selected, []);
+  assert.equal(empty.zones, 0);
+  assert.equal(empty.revision, start.revision);
+  phase = "Mesh Edge restore one explicit arc";
+  await button(cad, "Add to selection").click();
+  await pick(first, [first.id]);
+  await cad.getByText(/^1 added · 1 excluded/).waitFor();
+  await legend.getByText("Edge · Add · 1 selected", { exact: true }).waitFor();
   for (const [label, value] of [["Min size", ".25"], ["Max size", "1.5"], ["Thickness", "4"],
                                 ["Transition", "12"], ["Growth", "1.6"]]) {
     const input = fields.getByLabel(label + (label === "Growth" ? "" : " (nm)"), { exact: true });
@@ -636,14 +742,22 @@ async function run() {
     await input.press("Tab");
     assert.equal(Number(await input.inputValue()), Number(value));
   }
+  await legend.getByText("Zone before material and air clipping · 4 nm", { exact: true }).waitFor();
   const preview = await ready(1);
-  assert(preview.zones > 0 && Math.abs(preview.thickness - 4e-9) < 1e-18);
+  assert.deepEqual(preview.selected, [first.id]);
+  assert(Math.abs(preview.thickness - 4e-9) < 1e-18);
+  assert(Math.abs(preview.ramp - 12e-9) < 1e-18 && preview.zones === 2);
+  assert.equal(edgeWrites, 0);
+  assert.equal(buildRequests, 2);
   assert.deepEqual(await local(), saved);
+  assert.equal((await get(domain + "/manifest")).generation_id, current.generation_id);
   await cad.scrollIntoViewIfNeeded();
   await capture("edges");
   phase = "Mesh Edge apply";
   const [accepted] = await Promise.all([page.waitForResponse(put, { timeout: Math.min(90_000, budget()) }), apply.click()]);
   assert(accepted.ok(), "Edge policy HTTP " + accepted.status());
+  assert.equal(edgeWrites, 1);
+  assert.equal(accepted.request().postDataJSON().expected_scene_revision, start.revision);
   const both = await local();
   assert.equal(both.length, 2);
   assert.deepEqual(both.find(rule => rule.id === saved[0].id), saved[0]);
@@ -653,6 +767,7 @@ async function run() {
   assert.deepEqual(edge.target.exclude, [second.id]);
   assert.equal(edge.target.growth, 1.6);
   assert.equal(edge.target.scope, "both");
+  assert(Math.abs(edge.target.hmin - .25e-9) < 1e-18 && Math.abs(edge.transition - 12e-9) < 1e-18);
   assert(Math.abs(edge.hmax - 1.5e-9) < 1e-18 && Math.abs(edge.target.thickness - 4e-9) < 1e-18);
   phase = "Mesh Edge build";
   await tab("Policy & Strategy");
@@ -670,9 +785,12 @@ async function run() {
   assert(next && digest(next) !== digest(current));
   const edgeReport = await get(domain + "/realized-size-fields");
   assert.equal(edgeReport.mesh_generation_id, next.generation_id);
-  const applied = edgeReport.realized_size_fields.fields.filter(r => r.rule_id === edge.id && r.status === "applied");
-  assert.deepEqual(applied.map(r => r.hit_id), [first.id]);
-  assert(applied[0].measurement?.count > 0 && applied[0].measurement.median_m > 0);
+  const applied = measuredHit(edgeReport, edge.id, first.id, "cad_edge");
+  const { measurement, coverage, resolved_target: target } = applied;
+  assert.equal(target.growth, edge.target.growth);
+  for (const key of ["hmin", "thickness"]) assert(Math.abs(target[key] - edge.target[key]) < 1e-18);
+  assert(Math.abs(applied.params.SizeMin - edge.hmax) < 1e-18);
+  assert(Math.abs(applied.params.Transition - edge.transition) < 1e-18);
   phase = "Mesh Edge project reopen";
   const withEdges = await reopenProject(both);
   assert(withEdges.reopened);
@@ -684,11 +802,31 @@ async function run() {
   phase = "Mesh Edge session reload";
   const restored = await ready(1);
   assert.deepEqual(restored.selected, [first.id]);
+  await cad.getByText(/^1 added · 1 excluded/).waitFor();
+  const search = cad.getByLabel("Find CAD entity", { exact: true });
+  await search.fill(second.id);
+  const excluded = button(cad, "Add " + second.id);
+  assert.equal(await excluded.getAttribute("aria-description"), "Excluded");
+  await search.clear();
+  phase = "Mesh Edge published Inspector report";
+  const summary = cad.getByText("Build · 1 applied · 0 skipped · 0 rejected · 1 measured", { exact: true });
+  await summary.waitFor({ timeout: Math.min(60_000, budget()) });
+  if (await cad.locator("details[open]").count() === 0) await summary.click();
+  await cad.getByText("Generation " + next.generation_id, { exact: true }).waitFor();
+  await cad.getByText("1 expected · 0 excluded", { exact: true }).waitFor();
+  await cad.getByText(first.id + " · applied · measured", { exact: true }).waitFor();
+  await cad.getByText("P95 " + Number((measurement.p95_m * 1e9).toPrecision(5)) + " nm").waitFor();
   assert.deepEqual(await fixture(), result.session);
   assert.equal((await get(domain + "/manifest")).generation_id, next.generation_id);
   assert.deepEqual(await local(), both);
   result.cad = { all, intersections: intersections.selected.length, selected: first.id, excluded: second.id,
-    method: "canvas-pointer", count: applied[0].measurement.count, median_m: applied[0].measurement.median_m,
+    object_edges: owned.selected.length, sharp_179: high.selected.length, sharp_160: low.selected.length,
+    material_interfaces: interfaces.selected.length, pointer_patch_sha256: pointer,
+    after_last_exclusion: { selected: empty.selected.length, zones: empty.zones },
+    method: "canvas-pointer", count: measurement.count, median_m: measurement.median_m,
+    measurement_status: measurement.status, magnetic_count: measurement.magnetic_count,
+    air_count: measurement.air_count, p95_m: measurement.p95_m, coverage,
+    transition_by_side: target.transition_by_side,
     thickness_m: preview.thickness, zones: preview.zones, generation: next.generation_id,
     archive_sha256: withEdges.archive_sha256, reopened: true, canvas: await canvas() };
 }
