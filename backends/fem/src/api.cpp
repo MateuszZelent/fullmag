@@ -2764,7 +2764,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     fullmag_fem_frequency_domain_solve_result *out_result,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
-    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics = nullptr
 ) {
     if (request == nullptr || out_result == nullptr) {
         fullmag_fem_set_global_error(
@@ -2838,6 +2839,42 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
     fd::DrivenFrequencyResponseDemagSparseBlocks native_demag_sparse_blocks{};
+    fd::DrivenFrequencyResponseLinearizationPhysics native_linearization_physics{};
+    if (linearization_physics != nullptr) {
+        if (linearization_physics->abi_version !=
+                FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION ||
+            linearization_physics->struct_size !=
+                sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) ||
+            linearization_physics->flags != 0u ||
+            linearization_physics->reserved != 0u) {
+            fullmag_fem_set_global_error(
+                "fullmag_fem_frequency_domain_solve_driven_response_v15 received invalid linearization_physics");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        native_linearization_physics.exchange_inv_mu0_ms_volume =
+            linearization_physics->exchange_inv_mu0_ms_volume;
+        native_linearization_physics.exchange_inv_mu0_ms_volume_len =
+            linearization_physics->exchange_inv_mu0_ms_volume_len;
+        native_linearization_physics.static_h_eff_parallel_a_per_m =
+            linearization_physics->static_h_eff_parallel_a_per_m;
+        native_linearization_physics.static_h_eff_parallel_a_per_m_len =
+            linearization_physics->static_h_eff_parallel_a_per_m_len;
+        native_linearization_physics.h_drive_tangent_real =
+            linearization_physics->h_drive_tangent_real;
+        native_linearization_physics.h_drive_tangent_real_len =
+            linearization_physics->h_drive_tangent_real_len;
+        native_linearization_physics.h_drive_tangent_imag =
+            linearization_physics->h_drive_tangent_imag;
+        native_linearization_physics.h_drive_tangent_imag_len =
+            linearization_physics->h_drive_tangent_imag_len;
+        native_linearization_physics.observable_node_volumes_m3 =
+            linearization_physics->observable_node_volumes_m3;
+        native_linearization_physics.observable_node_volumes_m3_len =
+            linearization_physics->observable_node_volumes_m3_len;
+        native_linearization_physics.excitation_kind =
+            linearization_physics->excitation_kind;
+        native_request.linearization_physics = &native_linearization_physics;
+    }
     if (direct_options != nullptr) {
         if (direct_options->abi_version != FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION ||
             direct_options->struct_size != sizeof(fullmag_fem_frequency_domain_gpu_direct_options) ||
@@ -2903,7 +2940,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     native_request.struct_size = request->struct_size == 0
         ? 0
         : sizeof(fd::DrivenFrequencyResponseSolveRequest);
-    if (artifact_identity != nullptr || direct_options != nullptr) {
+    if (artifact_identity != nullptr || direct_options != nullptr || linearization_physics != nullptr) {
         native_request.abi_version = fd::kDrivenFrequencyResponseSolveRequestAbiVersion;
         native_request.struct_size = sizeof(fd::DrivenFrequencyResponseSolveRequest);
     }
@@ -3365,6 +3402,27 @@ int fullmag_fem_frequency_domain_solve_driven_response_v14(
         out_result,
         identity,
         direct_options);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_v15(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request,
+        mfem_apply_demag_tangent_with_potential,
+        out_result,
+        identity,
+        direct_options,
+        linearization_physics);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(

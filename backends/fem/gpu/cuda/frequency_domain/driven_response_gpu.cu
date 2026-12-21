@@ -542,6 +542,7 @@ __global__ void exchange_kernel(
     const fd::TangentFrameNode *nodes,
     const fd::TangentOperatorEdgeBlock *edges,
     unsigned long long edge_count,
+    const double *exchange_inv_w,
     const double *tangent_in,
     double *effective_tangent)
 {
@@ -567,18 +568,22 @@ __global__ void exchange_kernel(
     const double ti_from_j1 = r10 * qj0 + r11 * qj1;
     const double tj_from_i0 = r00 * qi0 + r10 * qi1;
     const double tj_from_i1 = r01 * qi0 + r11 * qi1;
+    const double inv_wi = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_i] : 1.0;
+    const double inv_wj = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_j] : 1.0;
+    const double si = -inv_wi * edge.stiffness;
+    const double sj = -inv_wj * edge.stiffness;
     frequency_domain_atomic_add_double(
         &effective_tangent[i0],
-        edge.stiffness * (qi0 - ti_from_j0));
+        si * (qi0 - ti_from_j0));
     frequency_domain_atomic_add_double(
         &effective_tangent[i0 + 1],
-        edge.stiffness * (qi1 - ti_from_j1));
+        si * (qi1 - ti_from_j1));
     frequency_domain_atomic_add_double(
         &effective_tangent[j0],
-        edge.stiffness * (qj0 - tj_from_i0));
+        sj * (qj0 - tj_from_i0));
     frequency_domain_atomic_add_double(
         &effective_tangent[j0 + 1],
-        edge.stiffness * (qj1 - tj_from_i1));
+        sj * (qj1 - tj_from_i1));
 }
 
 __global__ void local_precession_mass_kernel(
@@ -587,6 +592,7 @@ __global__ void local_precession_mass_kernel(
     const double *tangent_in,
     const double *alpha_per_node,
     const double *demag_tangent,
+    const double *static_h_eff_parallel,
     double alpha,
     double gamma0,
     int zeeman_enabled,
@@ -623,12 +629,20 @@ __global__ void local_precession_mass_kernel(
         h1 += -h_parallel * q1;
     }
 
+    if (static_h_eff_parallel != nullptr) {
+        const double h_par0 = static_h_eff_parallel[node_index];
+        h0 += -h_par0 * q0;
+        h1 += -h_par0 * q1;
+    }
+
     if (uniaxial_anisotropy_enabled) {
+        const double u_m = dot3_device(anisotropy_axis, node.m);
         const double u0 = dot3_device(anisotropy_axis, node.e1);
         const double u1 = dot3_device(anisotropy_axis, node.e2);
         const double projected = u0 * q0 + u1 * q1;
-        h0 += uniaxial_anisotropy_field_a_per_m * u0 * projected;
-        h1 += uniaxial_anisotropy_field_a_per_m * u1 * projected;
+        const double static_restoring = uniaxial_anisotropy_field_a_per_m * u_m * u_m;
+        h0 += uniaxial_anisotropy_field_a_per_m * u0 * projected - static_restoring * q0;
+        h1 += uniaxial_anisotropy_field_a_per_m * u1 * projected - static_restoring * q1;
     }
 
     out_stiffness[dof0] = gamma0 * h1;
@@ -1001,6 +1015,8 @@ struct FrequencyDomainGpuOperatorContext {
     double *d_dmi_ms_field = nullptr;
     double *d_dmi_delta_xyz = nullptr;
     double *d_dmi_residual_xyz = nullptr;
+    double *d_exchange_inv_w = nullptr;
+    double *d_static_h_eff_parallel = nullptr;
 };
 
 void destroy_context(FrequencyDomainGpuOperatorContext *context)
@@ -1026,6 +1042,8 @@ void destroy_context(FrequencyDomainGpuOperatorContext *context)
     cudaFree(context->d_dmi_ms_field);
     cudaFree(context->d_dmi_delta_xyz);
     cudaFree(context->d_dmi_residual_xyz);
+    cudaFree(context->d_exchange_inv_w);
+    cudaFree(context->d_static_h_eff_parallel);
     if (context->stream != nullptr) {
         (void)cudaStreamDestroy(context->stream);
         context->stream = nullptr;
@@ -1056,7 +1074,7 @@ bool validate_dmi_context_inputs(
         }
         return false;
     }
-    if (!(dmi_uniform_ms > 0.0) || !std::isfinite(dmi_uniform_ms)) {
+    if (dmi_ms_field == nullptr && (!(dmi_uniform_ms > 0.0) || !std::isfinite(dmi_uniform_ms))) {
         if (error_message != nullptr && error_message_len > 0) {
             std::snprintf(
                 error_message,
@@ -1220,6 +1238,27 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator(
     double *d_h_ext = nullptr;
     double *d_anisotropy_axis = nullptr;
 
+    double normalized_anisotropy_axis[3]{0.0, 0.0, 0.0};
+    if (uniaxial_anisotropy_enabled) {
+        const double norm_sq =
+            uniaxial_anisotropy_axis[0] * uniaxial_anisotropy_axis[0] +
+            uniaxial_anisotropy_axis[1] * uniaxial_anisotropy_axis[1] +
+            uniaxial_anisotropy_axis[2] * uniaxial_anisotropy_axis[2];
+        if (!(norm_sq > 0.0) || !std::isfinite(norm_sq)) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(
+                    error_message,
+                    static_cast<std::size_t>(error_message_len),
+                    "GPU frequency-domain operator requires finite non-zero uniaxial anisotropy axis");
+            }
+            return 1;
+        }
+        const double inv_norm = 1.0 / std::sqrt(norm_sq);
+        normalized_anisotropy_axis[0] = uniaxial_anisotropy_axis[0] * inv_norm;
+        normalized_anisotropy_axis[1] = uniaxial_anisotropy_axis[1] * inv_norm;
+        normalized_anisotropy_axis[2] = uniaxial_anisotropy_axis[2] * inv_norm;
+    }
+
     bool ok =
         allocate_and_copy(&d_nodes, nodes, node_count, "tangent frame", error_message, error_message_len) &&
         allocate_and_copy(&d_edges, exchange_edges, exchange_enabled ? exchange_edge_count : 0, "exchange edges", error_message, error_message_len) &&
@@ -1227,7 +1266,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator(
         allocate_and_copy(&d_alpha_per_node, alpha_per_node, alpha_per_node == nullptr ? 0 : node_count, "alpha field", error_message, error_message_len) &&
         allocate_and_copy(&d_demag_tangent, demag_tangent, demag_tangent == nullptr ? 0 : tangent_dof_count, "demag tangent", error_message, error_message_len) &&
         allocate_and_copy(&d_h_ext, h_ext_a_per_m, zeeman_enabled ? 3 : 0, "Zeeman field", error_message, error_message_len) &&
-        allocate_and_copy(&d_anisotropy_axis, uniaxial_anisotropy_axis, uniaxial_anisotropy_enabled ? 3 : 0, "anisotropy axis", error_message, error_message_len);
+        allocate_and_copy(&d_anisotropy_axis, normalized_anisotropy_axis, uniaxial_anisotropy_enabled ? 3 : 0, "anisotropy axis", error_message, error_message_len);
     ok = ok &&
         allocate_device_buffer(&d_effective, tangent_dof_count, "cudaMalloc effective tangent", error_message, error_message_len) &&
         allocate_device_buffer(&d_stiffness, tangent_dof_count, "cudaMalloc stiffness tangent", error_message, error_message_len) &&
@@ -1242,6 +1281,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator(
             d_nodes,
             d_edges,
             exchange_edge_count,
+            nullptr,
             d_tangent_in,
             d_effective);
         ok = cuda_success(cudaGetLastError(), "launch frequency-domain exchange operator", error_message, error_message_len);
@@ -1253,6 +1293,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator(
             d_tangent_in,
             d_alpha_per_node,
             d_demag_tangent,
+            nullptr,
             alpha,
             gamma0,
             zeeman_enabled,
@@ -1416,6 +1457,28 @@ extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
     context->dmi_element_count = dmi_enabled ? dmi_element_count : 0;
     context->dmi_uniform_ms = dmi_uniform_ms;
 
+    double normalized_anisotropy_axis[3]{0.0, 0.0, 0.0};
+    if (uniaxial_anisotropy_enabled) {
+        const double norm_sq =
+            uniaxial_anisotropy_axis[0] * uniaxial_anisotropy_axis[0] +
+            uniaxial_anisotropy_axis[1] * uniaxial_anisotropy_axis[1] +
+            uniaxial_anisotropy_axis[2] * uniaxial_anisotropy_axis[2];
+        if (!(norm_sq > 0.0) || !std::isfinite(norm_sq)) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(
+                    error_message,
+                    static_cast<std::size_t>(error_message_len),
+                    "GPU frequency-domain operator context requires finite non-zero uniaxial anisotropy axis");
+            }
+            destroy_context(context);
+            return 1;
+        }
+        const double inv_norm = 1.0 / std::sqrt(norm_sq);
+        normalized_anisotropy_axis[0] = uniaxial_anisotropy_axis[0] * inv_norm;
+        normalized_anisotropy_axis[1] = uniaxial_anisotropy_axis[1] * inv_norm;
+        normalized_anisotropy_axis[2] = uniaxial_anisotropy_axis[2] * inv_norm;
+    }
+
     bool ok = cuda_success(
         cudaStreamCreateWithFlags(&context->stream, cudaStreamNonBlocking),
         "cudaStreamCreateWithFlags frequency-domain operator stream",
@@ -1426,7 +1489,7 @@ extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
         allocate_and_copy(&context->d_dmi_elements, dmi_elements, context->dmi_element_count, "DMI elements", error_message, error_message_len) &&
         allocate_and_copy(&context->d_alpha_per_node, alpha_per_node, alpha_per_node == nullptr ? 0 : node_count, "alpha field", error_message, error_message_len) &&
         allocate_and_copy(&context->d_h_ext, h_ext_a_per_m, zeeman_enabled ? 3 : 0, "Zeeman field", error_message, error_message_len) &&
-        allocate_and_copy(&context->d_anisotropy_axis, uniaxial_anisotropy_axis, uniaxial_anisotropy_enabled ? 3 : 0, "anisotropy axis", error_message, error_message_len) &&
+        allocate_and_copy(&context->d_anisotropy_axis, normalized_anisotropy_axis, uniaxial_anisotropy_enabled ? 3 : 0, "anisotropy axis", error_message, error_message_len) &&
         allocate_and_copy(&context->d_dmi_lumped_mass, dmi_lumped_mass, dmi_enabled ? node_count : 0, "DMI lumped mass", error_message, error_message_len) &&
         allocate_and_copy(&context->d_dmi_ms_field, dmi_ms_field, dmi_enabled && dmi_ms_field != nullptr ? node_count : 0, "DMI Ms field", error_message, error_message_len) &&
         allocate_device_buffer(&context->d_tangent_in, tangent_dof_count, "cudaMalloc frequency-domain tangent input", error_message, error_message_len) &&
@@ -1442,6 +1505,99 @@ extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
     }
 
     *out_context = context;
+    return 0;
+}
+
+extern "C" int fullmag_fem_frequency_domain_set_mfem_gpu_operator_physics(
+    void *opaque_context,
+    const double *exchange_inv_mu0_ms_volume,
+    unsigned long long exchange_inv_mu0_ms_volume_len,
+    const double *static_h_eff_parallel_a_per_m,
+    unsigned long long static_h_eff_parallel_a_per_m_len,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    auto *context = static_cast<FrequencyDomainGpuOperatorContext *>(opaque_context);
+    if (context == nullptr) {
+        if (error_message != nullptr && error_message_len > 0) {
+            std::snprintf(
+                error_message,
+                static_cast<std::size_t>(error_message_len),
+                "GPU frequency-domain operator physics requires non-null context");
+        }
+        return 1;
+    }
+    if (context->stream != nullptr) {
+        (void)cudaStreamSynchronize(context->stream);
+    }
+    cudaFree(context->d_exchange_inv_w);
+    context->d_exchange_inv_w = nullptr;
+    cudaFree(context->d_static_h_eff_parallel);
+    context->d_static_h_eff_parallel = nullptr;
+
+    if (exchange_inv_mu0_ms_volume != nullptr) {
+        if (exchange_inv_mu0_ms_volume_len != context->node_count) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(
+                    error_message,
+                    static_cast<std::size_t>(error_message_len),
+                    "GPU operator exchange_inv_mu0_ms_volume length mismatch");
+            }
+            return 1;
+        }
+        for (unsigned long long u = 0; u < context->node_count; ++u) {
+            if (!std::isfinite(exchange_inv_mu0_ms_volume[u]) ||
+                exchange_inv_mu0_ms_volume[u] < 0.0) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(
+                        error_message,
+                        static_cast<std::size_t>(error_message_len),
+                        "GPU operator exchange_inv_mu0_ms_volume must be finite and non-negative");
+                }
+                return 1;
+            }
+        }
+        if (!allocate_and_copy(
+                &context->d_exchange_inv_w,
+                exchange_inv_mu0_ms_volume,
+                context->node_count,
+                "exchange inv mass",
+                error_message,
+                error_message_len)) {
+            return 1;
+        }
+    }
+    if (static_h_eff_parallel_a_per_m != nullptr) {
+        if (static_h_eff_parallel_a_per_m_len != context->node_count) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(
+                    error_message,
+                    static_cast<std::size_t>(error_message_len),
+                    "GPU operator static_h_eff_parallel_a_per_m length mismatch");
+            }
+            return 1;
+        }
+        for (unsigned long long u = 0; u < context->node_count; ++u) {
+            if (!std::isfinite(static_h_eff_parallel_a_per_m[u])) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(
+                        error_message,
+                        static_cast<std::size_t>(error_message_len),
+                        "GPU operator static_h_eff_parallel_a_per_m must be finite");
+                }
+                return 1;
+            }
+        }
+        if (!allocate_and_copy(
+                &context->d_static_h_eff_parallel,
+                static_h_eff_parallel_a_per_m,
+                context->node_count,
+                "static h_eff parallel",
+                error_message,
+                error_message_len)) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -1551,6 +1707,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
             context->d_nodes,
             context->d_edges,
             context->exchange_edge_count,
+            context->d_exchange_inv_w,
             context->d_tangent_in,
             context->d_effective);
         ok = cuda_success(cudaGetLastError(), "launch frequency-domain exchange operator", error_message, error_message_len);
@@ -1596,6 +1753,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
             context->d_tangent_in,
             context->d_alpha_per_node,
             demag_tangent == nullptr ? nullptr : context->d_demag_tangent,
+            context->d_static_h_eff_parallel,
             context->alpha,
             context->gamma0,
             context->zeeman_enabled,
@@ -1646,8 +1804,12 @@ __global__ void combine_real_split_operator_kernel(
     const unsigned long long i =
         static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n_q) {
-        out_block[i] = k_re[i] + omega * m_im[i];
-        out_block[i + n_q] = k_im[i] - omega * m_re[i];
+        // Physical linearized LLG under exp(+i*sigma*omega*t):
+        //   (i*sigma*omega*M - K) q = +b
+        //   Re: -K q_r - omega M q_i
+        //   Im: -K q_i + omega M q_r
+        out_block[i] = -k_re[i] - omega * m_im[i];
+        out_block[i + n_q] = -k_im[i] + omega * m_re[i];
     }
 }
 
@@ -1695,36 +1857,63 @@ __global__ void static_periodic_broadcast_kernel(
     out_block[s0 + 1ull + n_q] = accum_block[r0 + 1ull + n_q] * inv_count;
 }
 
-__global__ void floquet_phase_project_kernel(
-    const unsigned long long *__restrict__ pair_nodes,
-    const double *__restrict__ pair_phases,
-    unsigned long long pair_count,
+__global__ void floquet_class_accumulate_kernel(
+    const unsigned long long *__restrict__ rep_node,
+    const double *__restrict__ phase_re,
+    const double *__restrict__ phase_im,
+    const double *__restrict__ in_block,
+    unsigned long long node_count,
     unsigned long long n_q,
-    double *__restrict__ block_vec)
+    double *__restrict__ accum_block)
 {
-    if (blockIdx.x != 0 || threadIdx.x != 0) {
+    const unsigned long long node =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (node >= node_count) {
         return;
     }
-    for (unsigned long long p = 0; p < pair_count; ++p) {
-        const unsigned long long a = pair_nodes[2ull * p];
-        const unsigned long long b = pair_nodes[2ull * p + 1ull];
-        const double theta = pair_phases[p];
-        const double c = cos(theta);
-        const double s = sin(theta);
-        for (unsigned long long comp = 0; comp < 2ull; ++comp) {
-            const unsigned long long sa = a * 2ull + comp;
-            const unsigned long long sb = b * 2ull + comp;
-            const double ar = block_vec[sa];
-            const double ai = block_vec[sa + n_q];
-            const double br = block_vec[sb];
-            const double bi = block_vec[sb + n_q];
-            const double pr = 0.5 * (ar + c * br + s * bi);
-            const double pi = 0.5 * (ai + c * bi - s * br);
-            block_vec[sa] = pr;
-            block_vec[sa + n_q] = pi;
-            block_vec[sb] = c * pr - s * pi;
-            block_vec[sb + n_q] = s * pr + c * pi;
-        }
+    const unsigned long long rep = rep_node[node];
+    const double pr = phase_re[node];
+    const double pi = phase_im[node];
+    const unsigned long long s0 = node * 2ull;
+    const unsigned long long r0 = rep * 2ull;
+    for (unsigned long long c = 0; c < 2ull; ++c) {
+        const double qr = in_block[s0 + c];
+        const double qi = in_block[s0 + c + n_q];
+        // conj(phase) * q = (pr - i*pi) * (qr + i*qi)
+        const double acc_r = pr * qr + pi * qi;
+        const double acc_i = pr * qi - pi * qr;
+        frequency_domain_atomic_add_double(&accum_block[r0 + c], acc_r);
+        frequency_domain_atomic_add_double(&accum_block[r0 + c + n_q], acc_i);
+    }
+}
+
+__global__ void floquet_class_broadcast_kernel(
+    const unsigned long long *__restrict__ rep_node,
+    const unsigned long long *__restrict__ rep_count,
+    const double *__restrict__ phase_re,
+    const double *__restrict__ phase_im,
+    const double *__restrict__ accum_block,
+    unsigned long long node_count,
+    unsigned long long n_q,
+    double *__restrict__ out_block)
+{
+    const unsigned long long node =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (node >= node_count) {
+        return;
+    }
+    const unsigned long long rep = rep_node[node];
+    const double inv_count = 1.0 / static_cast<double>(rep_count[rep]);
+    const double pr = phase_re[node];
+    const double pi = phase_im[node];
+    const unsigned long long s0 = node * 2ull;
+    const unsigned long long r0 = rep * 2ull;
+    for (unsigned long long c = 0; c < 2ull; ++c) {
+        const double sr = accum_block[r0 + c] * inv_count;
+        const double si = accum_block[r0 + c + n_q] * inv_count;
+        // phase * avg = (pr + i*pi) * (sr + i*si)
+        out_block[s0 + c] = pr * sr - pi * si;
+        out_block[s0 + c + n_q] = pr * si + pi * sr;
     }
 }
 
@@ -1907,8 +2096,10 @@ struct DeviceKrylovWorkspace {
     double *d_partials = nullptr;
     unsigned long long *d_static_rep = nullptr;
     unsigned long long *d_static_count = nullptr;
-    unsigned long long *d_floquet_nodes = nullptr;
-    double *d_floquet_phases = nullptr;
+    unsigned long long *d_floquet_rep = nullptr;
+    unsigned long long *d_floquet_count = nullptr;
+    double *d_floquet_phase_re = nullptr;
+    double *d_floquet_phase_im = nullptr;
     double *h_scalars = nullptr;
     bool h_scalars_pinned = false;
 
@@ -1933,8 +2124,10 @@ struct DeviceKrylovWorkspace {
         cudaFree(d_partials);
         cudaFree(d_static_rep);
         cudaFree(d_static_count);
-        cudaFree(d_floquet_nodes);
-        cudaFree(d_floquet_phases);
+        cudaFree(d_floquet_rep);
+        cudaFree(d_floquet_count);
+        cudaFree(d_floquet_phase_re);
+        cudaFree(d_floquet_phase_im);
         if (h_scalars != nullptr) {
             if (h_scalars_pinned) {
                 (void)cudaFreeHost(h_scalars);
@@ -2002,10 +2195,37 @@ bool launch_device_project_block(
             return false;
         }
     }
-    if (floquet_pair_count > 0ull && ws.d_floquet_nodes != nullptr) {
-        floquet_phase_project_kernel<<<1, 1, 0, stream>>>(
-            ws.d_floquet_nodes, ws.d_floquet_phases, floquet_pair_count, n_q, d_vec);
-        if (!cuda_success(cudaGetLastError(), "launch Floquet phase projection", error_message, error_message_len)) {
+    if (floquet_pair_count > 0ull && ws.d_floquet_rep != nullptr) {
+        const unsigned int node_blocks =
+            static_cast<unsigned int>((context->node_count + kBlockSize - 1ull) / kBlockSize);
+        if (!cuda_success(
+                cudaMemsetAsync(ws.d_proj, 0, static_cast<std::size_t>(block_count) * sizeof(double), stream),
+                "cudaMemsetAsync Floquet class scratch",
+                error_message,
+                error_message_len)) {
+            return false;
+        }
+        floquet_class_accumulate_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            ws.d_floquet_rep,
+            ws.d_floquet_phase_re,
+            ws.d_floquet_phase_im,
+            d_vec,
+            context->node_count,
+            n_q,
+            ws.d_proj);
+        if (!cuda_success(cudaGetLastError(), "launch Floquet class accumulate", error_message, error_message_len)) {
+            return false;
+        }
+        floquet_class_broadcast_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            ws.d_floquet_rep,
+            ws.d_floquet_count,
+            ws.d_floquet_phase_re,
+            ws.d_floquet_phase_im,
+            ws.d_proj,
+            context->node_count,
+            n_q,
+            d_vec);
+        if (!cuda_success(cudaGetLastError(), "launch Floquet class broadcast", error_message, error_message_len)) {
             return false;
         }
     }
@@ -2037,6 +2257,7 @@ bool launch_device_real_half_operator(
             context->d_nodes,
             context->d_edges,
             context->exchange_edge_count,
+            context->d_exchange_inv_w,
             d_half_in,
             context->d_effective);
         if (!cuda_success(cudaGetLastError(), "launch GPU Krylov exchange", error_message, error_message_len)) {
@@ -2081,6 +2302,7 @@ bool launch_device_real_half_operator(
         d_half_in,
         context->d_alpha_per_node,
         nullptr,
+        context->d_static_h_eff_parallel,
         context->alpha,
         context->gamma0,
         context->zeeman_enabled,
@@ -2334,9 +2556,76 @@ extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
             allocate_and_copy(&ws.d_static_count, static_periodic_rep_count, context->node_count, "GPU Krylov static count", error_message, error_message_len);
     }
     if (ok && floquet_pair_count > 0ull) {
+        const std::size_t n_nodes = static_cast<std::size_t>(context->node_count);
+        struct AdjEdge {
+            unsigned long long to;
+            double phase;
+        };
+        std::vector<std::vector<AdjEdge>> adj(n_nodes);
+        for (unsigned long long p = 0; p < floquet_pair_count; ++p) {
+            const unsigned long long a = floquet_pair_nodes[2ull * p];
+            const unsigned long long b = floquet_pair_nodes[2ull * p + 1ull];
+            const double theta = floquet_pair_phases[p];
+            if (a >= context->node_count || b >= context->node_count || a == b ||
+                !std::isfinite(theta)) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(error_message, static_cast<std::size_t>(error_message_len),
+                        "GPU Krylov Floquet pair out of range or non-finite phase");
+                }
+                return 1;
+            }
+            adj[static_cast<std::size_t>(a)].push_back(AdjEdge{b, theta});
+            adj[static_cast<std::size_t>(b)].push_back(AdjEdge{a, -theta});
+        }
+        std::vector<unsigned long long> h_fl_rep(n_nodes, 0ull);
+        std::vector<unsigned long long> h_fl_count(n_nodes, 0ull);
+        std::vector<double> h_fl_phase_re(n_nodes, 1.0);
+        std::vector<double> h_fl_phase_im(n_nodes, 0.0);
+        std::vector<unsigned char> visited(n_nodes, 0u);
+        std::vector<unsigned long long> queue;
+        queue.reserve(n_nodes);
+        for (std::size_t root = 0; root < n_nodes; ++root) {
+            if (visited[root] != 0u) {
+                continue;
+            }
+            visited[root] = 1u;
+            h_fl_rep[root] = static_cast<unsigned long long>(root);
+            h_fl_phase_re[root] = 1.0;
+            h_fl_phase_im[root] = 0.0;
+            queue.clear();
+            queue.push_back(static_cast<unsigned long long>(root));
+            for (std::size_t q_head = 0; q_head < queue.size(); ++q_head) {
+                const unsigned long long u = queue[q_head];
+                const double ur = h_fl_phase_re[static_cast<std::size_t>(u)];
+                const double ui = h_fl_phase_im[static_cast<std::size_t>(u)];
+                for (const AdjEdge &e : adj[static_cast<std::size_t>(u)]) {
+                    const double c = std::cos(e.phase);
+                    const double s = std::sin(e.phase);
+                    const double next_r = ur * c - ui * s;
+                    const double next_i = ur * s + ui * c;
+                    const std::size_t v = static_cast<std::size_t>(e.to);
+                    if (visited[v] == 0u) {
+                        visited[v] = 1u;
+                        h_fl_rep[v] = static_cast<unsigned long long>(root);
+                        h_fl_phase_re[v] = next_r;
+                        h_fl_phase_im[v] = next_i;
+                        queue.push_back(e.to);
+                    } else if (std::hypot(h_fl_phase_re[v] - next_r, h_fl_phase_im[v] - next_i) > 1.0e-5) {
+                        if (error_message != nullptr && error_message_len > 0) {
+                            std::snprintf(error_message, static_cast<std::size_t>(error_message_len),
+                                "GPU Krylov Floquet periodic pairs have inconsistent closed-loop Bloch phase");
+                        }
+                        return 1;
+                    }
+                }
+            }
+            h_fl_count[root] = static_cast<unsigned long long>(queue.size());
+        }
         ok =
-            allocate_and_copy(&ws.d_floquet_nodes, floquet_pair_nodes, floquet_pair_count * 2ull, "GPU Krylov Floquet nodes", error_message, error_message_len) &&
-            allocate_and_copy(&ws.d_floquet_phases, floquet_pair_phases, floquet_pair_count, "GPU Krylov Floquet phases", error_message, error_message_len);
+            allocate_and_copy(&ws.d_floquet_rep, h_fl_rep.data(), context->node_count, "GPU Krylov Floquet rep", error_message, error_message_len) &&
+            allocate_and_copy(&ws.d_floquet_count, h_fl_count.data(), context->node_count, "GPU Krylov Floquet count", error_message, error_message_len) &&
+            allocate_and_copy(&ws.d_floquet_phase_re, h_fl_phase_re.data(), context->node_count, "GPU Krylov Floquet phase_re", error_message, error_message_len) &&
+            allocate_and_copy(&ws.d_floquet_phase_im, h_fl_phase_im.data(), context->node_count, "GPU Krylov Floquet phase_im", error_message, error_message_len);
     }
     if (!ok) {
         return 1;
@@ -2452,7 +2741,19 @@ extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
         };
 
         bool freq_converged = converged_check(residual_l2, rel_res);
+        unsigned long long stagnant_restarts = 0;
         while (!freq_converged && iter_count < max_iterations) {
+            if (!std::isfinite(residual_l2) || !std::isfinite(rel_res)) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(error_message, static_cast<std::size_t>(error_message_len),
+                        "GPU device-resident Krylov encountered non-finite residual");
+                }
+                if (out_stats != nullptr) {
+                    *out_stats = stats;
+                }
+                return 1;
+            }
+            const double prev_restart_residual = residual_l2;
             if (cancel_requested != nullptr && cancel_requested(cancel_user_data) != 0) {
                 if (error_message != nullptr && error_message_len > 0) {
                     std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov interrupted");
@@ -2659,7 +2960,34 @@ extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
             }
             residual_l2 = ws.h_scalars[0];
             rel_res = residual_l2 / rhs_l2;
+            if (!std::isfinite(residual_l2) || !std::isfinite(rel_res)) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(error_message, static_cast<std::size_t>(error_message_len),
+                        "GPU device-resident Krylov produced non-finite recomputed residual");
+                }
+                if (out_stats != nullptr) {
+                    *out_stats = stats;
+                }
+                return 1;
+            }
             freq_converged = converged_check(residual_l2, rel_res);
+            if (!freq_converged) {
+                if (residual_l2 >= prev_restart_residual * (1.0 - 1.0e-12)) {
+                    stagnant_restarts += 1ull;
+                    if (stagnant_restarts >= 6ull) {
+                        if (error_message != nullptr && error_message_len > 0) {
+                            std::snprintf(error_message, static_cast<std::size_t>(error_message_len),
+                                "GPU device-resident Krylov stagnated without residual reduction");
+                        }
+                        if (out_stats != nullptr) {
+                            *out_stats = stats;
+                        }
+                        return 1;
+                    }
+                } else {
+                    stagnant_restarts = 0ull;
+                }
+            }
         }
 
         stats.total_iteration_count += iter_count;

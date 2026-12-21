@@ -235,30 +235,48 @@ void build_dense_magnetic_km(
         m_mat[(2 * u + 1) * n_q + (2 * u + 1)] = 1.0;
     }
 
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys = request.linearization_physics;
+    const double *exchange_inv_w =
+        (lin_phys != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume != nullptr &&
+         lin_phys->exchange_inv_mu0_ms_volume_len == n_m)
+            ? lin_phys->exchange_inv_mu0_ms_volume
+            : nullptr;
+    const double *static_h_eff_parallel =
+        (lin_phys != nullptr &&
+         lin_phys->static_h_eff_parallel_a_per_m != nullptr &&
+         lin_phys->static_h_eff_parallel_a_per_m_len == n_m)
+            ? lin_phys->static_h_eff_parallel_a_per_m
+            : nullptr;
+
     if (problem.descriptor.exchange_enabled) {
         for (std::uint64_t e = 0; e < problem.exchange_edge_count; ++e) {
             const auto &edge = problem.exchange_edges[e];
             const std::size_t i = static_cast<std::size_t>(edge.node_i);
             const std::size_t j = static_cast<std::size_t>(edge.node_j);
-            const double s = edge.stiffness;
+            const double wi = exchange_inv_w != nullptr ? exchange_inv_w[i] : 1.0;
+            const double wj = exchange_inv_w != nullptr ? exchange_inv_w[j] : 1.0;
+            const double si = wi * edge.stiffness;
+            const double sj = wj * edge.stiffness;
             const auto &ni = problem.nodes[i];
             const auto &nj = problem.nodes[j];
             const double r00 = dot3(ni.e1, nj.e1);
             const double r01 = dot3(ni.e1, nj.e2);
             const double r10 = dot3(ni.e2, nj.e1);
             const double r11 = dot3(ni.e2, nj.e2);
-            h_mat[(2 * i) * n_q + (2 * i)] += s;
-            h_mat[(2 * i + 1) * n_q + (2 * i + 1)] += s;
-            h_mat[(2 * i) * n_q + (2 * j)] -= s * r00;
-            h_mat[(2 * i) * n_q + (2 * j + 1)] -= s * r01;
-            h_mat[(2 * i + 1) * n_q + (2 * j)] -= s * r10;
-            h_mat[(2 * i + 1) * n_q + (2 * j + 1)] -= s * r11;
-            h_mat[(2 * j) * n_q + (2 * j)] += s;
-            h_mat[(2 * j + 1) * n_q + (2 * j + 1)] += s;
-            h_mat[(2 * j) * n_q + (2 * i)] -= s * r00;
-            h_mat[(2 * j) * n_q + (2 * i + 1)] -= s * r10;
-            h_mat[(2 * j + 1) * n_q + (2 * i)] -= s * r01;
-            h_mat[(2 * j + 1) * n_q + (2 * i + 1)] -= s * r11;
+            // Physical linearized exchange restoring field: -w_i * s_ij * (q_i - R_ij q_j).
+            h_mat[(2 * i) * n_q + (2 * i)] -= si;
+            h_mat[(2 * i + 1) * n_q + (2 * i + 1)] -= si;
+            h_mat[(2 * i) * n_q + (2 * j)] += si * r00;
+            h_mat[(2 * i) * n_q + (2 * j + 1)] += si * r01;
+            h_mat[(2 * i + 1) * n_q + (2 * j)] += si * r10;
+            h_mat[(2 * i + 1) * n_q + (2 * j + 1)] += si * r11;
+            h_mat[(2 * j) * n_q + (2 * j)] -= sj;
+            h_mat[(2 * j + 1) * n_q + (2 * j + 1)] -= sj;
+            h_mat[(2 * j) * n_q + (2 * i)] += sj * r00;
+            h_mat[(2 * j) * n_q + (2 * i + 1)] += sj * r10;
+            h_mat[(2 * j + 1) * n_q + (2 * i)] += sj * r01;
+            h_mat[(2 * j + 1) * n_q + (2 * i + 1)] += sj * r11;
         }
     }
 
@@ -272,13 +290,29 @@ void build_dense_magnetic_km(
 
     if (problem.descriptor.uniaxial_anisotropy_enabled) {
         const double hk = problem.uniaxial_anisotropy_field_a_per_m;
+        const double ax_norm = std::sqrt(dot3(
+            problem.uniaxial_anisotropy_axis, problem.uniaxial_anisotropy_axis));
+        const double unit_axis[3] = {
+            problem.uniaxial_anisotropy_axis[0] / ax_norm,
+            problem.uniaxial_anisotropy_axis[1] / ax_norm,
+            problem.uniaxial_anisotropy_axis[2] / ax_norm,
+        };
         for (std::size_t u = 0; u < n_m; ++u) {
-            const double u0 = dot3(problem.uniaxial_anisotropy_axis, problem.nodes[u].e1);
-            const double u1 = dot3(problem.uniaxial_anisotropy_axis, problem.nodes[u].e2);
-            h_mat[(2 * u) * n_q + (2 * u)] += hk * u0 * u0;
+            const double um = dot3(unit_axis, problem.nodes[u].m);
+            const double u0 = dot3(unit_axis, problem.nodes[u].e1);
+            const double u1 = dot3(unit_axis, problem.nodes[u].e2);
+            const double diag_shift = hk * um * um;
+            h_mat[(2 * u) * n_q + (2 * u)] += hk * u0 * u0 - diag_shift;
             h_mat[(2 * u) * n_q + (2 * u + 1)] += hk * u0 * u1;
             h_mat[(2 * u + 1) * n_q + (2 * u)] += hk * u1 * u0;
-            h_mat[(2 * u + 1) * n_q + (2 * u + 1)] += hk * u1 * u1;
+            h_mat[(2 * u + 1) * n_q + (2 * u + 1)] += hk * u1 * u1 - diag_shift;
+        }
+    }
+
+    if (static_h_eff_parallel != nullptr) {
+        for (std::size_t u = 0; u < n_m; ++u) {
+            h_mat[(2 * u) * n_q + (2 * u)] -= static_h_eff_parallel[u];
+            h_mat[(2 * u + 1) * n_q + (2 * u + 1)] -= static_h_eff_parallel[u];
         }
     }
 
@@ -753,7 +787,7 @@ bool test_no_demag_sweep_parity_and_single_analysis()
             const double omega = kTwoPi * freqs[k];
             std::vector<Complex> z(n_q * n_q);
             for (std::size_t idx = 0; idx < n_q * n_q; ++idx) {
-                z[idx] = Complex(k_mat[idx], -omega * m_mat[idx]);
+                z[idx] = Complex(-k_mat[idx], omega * m_mat[idx]);
             }
             std::vector<Complex> q_ref;
             CHECK(solve_dense_complex_linear_system(n_q, z, rhs, q_ref),
@@ -1001,7 +1035,7 @@ bool test_coupled_airbox_demag_sweep_parity_and_ess_tdofs()
         const double omega = kTwoPi * freqs[k];
         std::vector<Complex> z(n_q * n_q);
         for (std::size_t idx = 0; idx < n_q * n_q; ++idx) {
-            z[idx] = Complex(k_eff[idx], -omega * m_mat[idx]);
+            z[idx] = Complex(-k_eff[idx], omega * m_mat[idx]);
         }
         std::vector<Complex> q_ref;
         CHECK(solve_dense_complex_linear_system(n_q, z, rhs, q_ref),
@@ -1555,7 +1589,7 @@ bool test_asymmetric_1e25_open_airbox_block_prescaling()
         const double omega = kTwoPi * freqs[k];
         std::vector<Complex> z_eff(n_q * n_q);
         for (std::size_t i = 0; i < n_q * n_q; ++i) {
-            z_eff[i] = Complex(k_eff[i], -omega * m_mat[i]);
+            z_eff[i] = Complex(-k_eff[i], omega * m_mat[i]);
         }
         std::vector<Complex> rhs_q(n_q);
         for (std::size_t i = 0; i < n_q; ++i) {
@@ -1754,7 +1788,7 @@ bool test_floquet_nonzero_k_no_demag_parity_and_single_analysis()
                     for (std::size_t cv = 0; cv < 2u; ++cv) {
                         const std::size_t r_full = 2u * u + cu;
                         const std::size_t c_full = 2u * v + cv;
-                        const Complex z_full(k_mat[r_full * n_q + c_full], -omega * m_mat[r_full * n_q + c_full]);
+                        const Complex z_full(-k_mat[r_full * n_q + c_full], omega * m_mat[r_full * n_q + c_full]);
                         z_red[(2u * node_to_red[u] + cu) * n_red + (2u * node_to_red[v] + cv)] +=
                             phase_uv * z_full;
                     }
@@ -2090,7 +2124,7 @@ bool test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h()
         const double omega = kTwoPi * freqs[f];
         std::vector<Complex> z_mat(n_q * n_q);
         for (std::size_t i = 0; i < n_q * n_q; ++i) {
-            z_mat[i] = Complex(k_mat[i], -omega * m_mat[i]);
+            z_mat[i] = Complex(-k_mat[i], omega * m_mat[i]);
         }
         std::vector<Complex> rhs(n_q);
         for (std::size_t i = 0; i < n_q; ++i) {
@@ -2102,6 +2136,167 @@ bool test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h()
         const double err = relative_l2_error(
             resp_re.data() + f * n_q, resp_im.data() + f * n_q, q_ref);
         CHECK(err < 1.0e-9, "GPU device-resident Krylov diverged from dense complex oracle");
+    }
+    return true;
+}
+
+bool test_physical_macrospin_sign_anisotropy_and_exchange_gpu_cudss()
+{
+    constexpr double kH0 = 8.0e4;
+    constexpr double kAlpha = 0.05;
+    constexpr double kHrf = 100.0;
+    const double f0 = (kGamma0 * kH0) / kTwoPi;
+
+    const std::vector<TangentFrameNode> one_node = {make_frame(0.0, 0.0, 1.0)};
+    const double h_ext[3] = {0.0, 0.0, kH0};
+    const double axis[3] = {0.0, 0.0, 1.0};
+    const std::vector<double> drive_re = {0.0, -kGamma0 * kHrf};
+    const std::vector<double> drive_im = {0.0, 0.0};
+
+    // 1. Macrospin DC + Kittel resonance under exp(+i*omega*t)
+    {
+        const std::vector<double> freqs = {1.0, f0};
+        auto req = make_base_request(one_node, freqs, kAlpha);
+        req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        std::vector<double> resp_re(4u, 0.0), resp_im(4u, 0.0), res_l2(2u, 0.0), rel_l2(2u, 0.0);
+        DrivenResponseCudssOutcome outcome{};
+        const auto st = solve_driven_response_gpu_cudss(
+            req, drive_re.data(), drive_im.data(),
+            resp_re.data(), resp_im.data(), res_l2.data(), rel_l2.data(),
+            nullptr, nullptr, nullptr, nullptr, &outcome);
+        CHECK(st == FrequencyDomainStatus::ok && outcome.used_cudss,
+              "cuDSS macrospin physical solve failed");
+        const double expected_dc = kHrf / kH0;
+        CHECK(std::abs(resp_re[0] - expected_dc) < 1.0e-5 * expected_dc,
+              "cuDSS macrospin DC q1 must be +h_rf / H0 (paramagnetic alignment)");
+        CHECK(resp_im[2] < -0.5 * kHrf / (2.0 * kAlpha * kH0),
+              "cuDSS macrospin at Kittel resonance under exp(+i*omega*t) must have Im(q1) < 0");
+    }
+
+    // 2. Macrospin under exp(-i*omega*t): Im(q1) > 0
+    {
+        const std::vector<double> freqs = {f0};
+        auto req = make_base_request(one_node, freqs, kAlpha);
+        req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_minus_i_omega_t;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        std::vector<double> resp_re(2u, 0.0), resp_im(2u, 0.0), res_l2(1u, 0.0), rel_l2(1u, 0.0);
+        DrivenResponseCudssOutcome outcome{};
+        const auto st = solve_driven_response_gpu_cudss(
+            req, drive_re.data(), drive_im.data(),
+            resp_re.data(), resp_im.data(), res_l2.data(), rel_l2.data(),
+            nullptr, nullptr, nullptr, nullptr, &outcome);
+        CHECK(st == FrequencyDomainStatus::ok && outcome.used_cudss,
+              "cuDSS macrospin exp(-i*omega*t) solve failed");
+        CHECK(resp_im[0] > 0.5 * kHrf / (2.0 * kAlpha * kH0),
+              "cuDSS macrospin at Kittel resonance under exp(-i*omega*t) must have Im(q1) > 0");
+    }
+
+    // 3. Uniaxial easy-axis anisotropy u || m0 => restoring field H0 + Hk
+    {
+        constexpr double kHk = 4.0e4;
+        const std::vector<double> freqs = {1.0};
+        auto req = make_base_request(one_node, freqs, kAlpha);
+        req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled = true;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.uniaxial_anisotropy_axis = axis;
+        req.mfem_validation_problem.uniaxial_anisotropy_axis_value_count = 3u;
+        req.mfem_validation_problem.uniaxial_anisotropy_field_a_per_m = kHk;
+        std::vector<double> resp_re(2u, 0.0), resp_im(2u, 0.0), res_l2(1u, 0.0), rel_l2(1u, 0.0);
+        DrivenResponseCudssOutcome outcome{};
+        const auto st = solve_driven_response_gpu_cudss(
+            req, drive_re.data(), drive_im.data(),
+            resp_re.data(), resp_im.data(), res_l2.data(), rel_l2.data(),
+            nullptr, nullptr, nullptr, nullptr, &outcome);
+        CHECK(st == FrequencyDomainStatus::ok && outcome.used_cudss,
+              "cuDSS uniaxial easy-axis solve failed");
+        const double expected_dc = kHrf / (kH0 + kHk);
+        CHECK(std::abs(resp_re[0] - expected_dc) < 1.0e-5 * expected_dc,
+              "cuDSS uniaxial easy-axis u || m0 must shift restoring field to H0 + Hk");
+    }
+
+    // 4. Two-node exchange restoring sign
+    {
+        const std::vector<TangentFrameNode> two_nodes = {
+            make_frame(0.0, 0.0, 1.0), make_frame(0.0, 0.0, 1.0)};
+        constexpr double kEdgeS = 2.0e4;
+        const std::vector<TangentOperatorEdgeBlock> edges = {
+            {FrequencyDomainOperatorTermKind::exchange, 0u, 1u, kEdgeS}};
+        const std::vector<double> anti_re = {0.0, -kGamma0 * kHrf, 0.0, +kGamma0 * kHrf};
+        const std::vector<double> anti_im = {0.0, 0.0, 0.0, 0.0};
+        const std::vector<double> freqs = {1.0};
+        auto req = make_base_request(two_nodes, freqs, kAlpha);
+        req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.exchange_enabled = true;
+        req.mfem_validation_problem.exchange_edges = edges.data();
+        req.mfem_validation_problem.exchange_edge_count = 1u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        std::vector<double> resp_re(4u, 0.0), resp_im(4u, 0.0), res_l2(1u, 0.0), rel_l2(1u, 0.0);
+        DrivenResponseCudssOutcome outcome{};
+        const auto st = solve_driven_response_gpu_cudss(
+            req, anti_re.data(), anti_im.data(),
+            resp_re.data(), resp_im.data(), res_l2.data(), rel_l2.data(),
+            nullptr, nullptr, nullptr, nullptr, &outcome);
+        CHECK(st == FrequencyDomainStatus::ok && outcome.used_cudss,
+              "cuDSS exchange restoring sign solve failed");
+        const double expected_dc = kHrf / (kH0 + 2.0 * kEdgeS);
+        CHECK(std::abs(resp_re[0] - expected_dc) < 1.0e-4 * expected_dc,
+              "cuDSS exchange edge stiffness must act as restoring field H0 + 2*s");
+    }
+
+    // 5. ABI v15 linearization_physics (static_h_eff_parallel + exchange_inv_mu0_ms_volume) on GPU cuDSS
+    {
+        const std::vector<TangentFrameNode> two_nodes = {
+            make_frame(0.0, 0.0, 1.0), make_frame(0.0, 0.0, 1.0)};
+        constexpr double kEdgeS = 1.0e4;
+        constexpr double kInvW = 3.5;
+        constexpr double kStaticPar = -2.0e4;
+        const double inv_w[2] = {kInvW, kInvW};
+        const double static_par[2] = {kStaticPar, kStaticPar};
+        const std::vector<TangentOperatorEdgeBlock> edges = {
+            {FrequencyDomainOperatorTermKind::exchange, 0u, 1u, kEdgeS}};
+        const std::vector<double> anti_re = {0.0, -kGamma0 * kHrf, 0.0, +kGamma0 * kHrf};
+        const std::vector<double> anti_im = {0.0, 0.0, 0.0, 0.0};
+        const std::vector<double> freqs = {1.0};
+        DrivenFrequencyResponseLinearizationPhysics lin_phys{};
+        lin_phys.exchange_inv_mu0_ms_volume = inv_w;
+        lin_phys.exchange_inv_mu0_ms_volume_len = 2u;
+        lin_phys.static_h_eff_parallel_a_per_m = static_par;
+        lin_phys.static_h_eff_parallel_a_per_m_len = 2u;
+        auto req = make_base_request(two_nodes, freqs, kAlpha);
+        req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.exchange_enabled = true;
+        req.mfem_validation_problem.exchange_edges = edges.data();
+        req.mfem_validation_problem.exchange_edge_count = 1u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.linearization_physics = &lin_phys;
+        std::vector<double> resp_re(4u, 0.0), resp_im(4u, 0.0), res_l2(1u, 0.0), rel_l2(1u, 0.0);
+        DrivenResponseCudssOutcome outcome{};
+        const auto st = solve_driven_response_gpu_cudss(
+            req, anti_re.data(), anti_im.data(),
+            resp_re.data(), resp_im.data(), res_l2.data(), rel_l2.data(),
+            nullptr, nullptr, nullptr, nullptr, &outcome);
+        CHECK(st == FrequencyDomainStatus::ok && outcome.used_cudss,
+              "cuDSS ABI v15 linearization_physics solve failed");
+        const double expected_dc = kHrf / (kH0 + kStaticPar + 2.0 * kInvW * kEdgeS);
+        CHECK(std::abs(resp_re[0] - expected_dc) < 1.0e-4 * expected_dc,
+              "cuDSS ABI v15 static_h_eff_parallel + exchange_inv_w must shift restoring field to H0 + H_par + 2*w*s");
     }
     return true;
 }
@@ -2129,7 +2324,8 @@ int main()
         !test_static_periodic_k0_lifting_and_h_demag_recovery() ||
         !test_floquet_nonzero_k_no_demag_parity_and_single_analysis() ||
         !test_floquet_nonzero_k_coupled_airbox_demag_and_null_phi_d2h_skip() ||
-        !test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h()) {
+        !test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h() ||
+        !test_physical_macrospin_sign_anisotropy_and_exchange_gpu_cudss()) {
         return 1;
     }
 #endif
