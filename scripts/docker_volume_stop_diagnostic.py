@@ -11,10 +11,12 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
 import time
 
@@ -586,14 +588,144 @@ def _validate_reconciled_containers(pins, actual):
             _fail("Live service differs from its reconciled idle restart incarnation: " + service)
 
 
-def _probe_script() -> str:
+def _profile_relay_argv(port):
+    if port is None:
+        return None
+    if type(port) is not int or not 1 <= port <= 65535:
+        _fail("Invalid pinned profile relay port")
+    import inspect
+    from microlab_profile_bridge import serve
+
+    program = inspect.getsource(serve) + f"\nraise SystemExit(serve(port={port}))\n"
+    return [b"/usr/local/bin/python3", b"-I", b"-B", b"-c", program.encode("utf-8"), b""]
+
+
+def _profile_relay_identity(by_pid, supervisor_pid, api_pid, probe_pid, port, argv):
+    """Run inside the guest. Only the exact optional profile bridge may coexist."""
+    required = {1, supervisor_pid, api_pid, probe_pid}
+    if len(required) != 4 or not required.issubset(by_pid):
+        raise RuntimeError("Missing or ambiguous diagnostic process identity")
+    extra = set(by_pid) - required
+    if not extra:
+        return None
+    if len(extra) != 1 or argv is None:
+        raise RuntimeError("Unexpected process in diagnostic backend")
+    pid, = extra
+    row = by_pid[pid]
+    root = Path("/proc") / str(pid)
+    interpreter = Path("/usr/local/bin/python3").resolve(strict=True)
+    binary = interpreter.stat()
+    running = (root / "exe").stat()
+    if (row["pid"] != pid or pid <= 1 or row["ppid"] != 0 or row["argv"] != argv
+            or row["exe"] != str(interpreter) or row["exe"] != by_pid[probe_pid]["exe"]
+            or not stat.S_ISREG(binary.st_mode)
+            or (binary.st_dev, binary.st_ino) != (running.st_dev, running.st_ino)
+            or os.getuid() != 65532 or os.geteuid() != 65532):
+        raise RuntimeError("Unexpected profile relay command, user or executable")
+
+    def started(process, parent):
+        directory = Path("/proc") / str(process)
+        status = (directory / "status").read_bytes().splitlines()
+        uids = [line.split()[1:] for line in status if line.startswith(b"Uid:")]
+        raw = (directory / "stat").read_bytes()
+        fields = raw.rsplit(b") ", 1)[-1].split()
+        if (uids != [[b"65532"] * 4] or not raw.startswith(f"{process} (".encode())
+                or len(fields) < 20 or fields[0] not in (b"S", b"R", b"D")
+                or fields[1] != str(parent).encode() or not fields[19].isdigit() or int(fields[19]) == 0):
+            raise RuntimeError("Invalid live API or relay process identity")
+        return int(fields[19])
+
+    start = started(pid, 0)
+    api_start = started(api_pid, supervisor_pid)
+    if start < api_start:
+        raise RuntimeError("Profile relay predates this API")
+    endpoint = Path("/dev/shm/fullmag-profile.sock")
+    lock = Path(str(endpoint) + ".lock")
+    socket_info, lock_info = endpoint.lstat(), lock.lstat()
+    if (endpoint.parent.resolve(strict=True) != endpoint.parent
+            or not stat.S_ISSOCK(socket_info.st_mode) or not stat.S_ISREG(lock_info.st_mode)
+            or any(info.st_uid != 65532 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                   for info in (socket_info, lock_info))):
+        raise RuntimeError("Invalid profile socket or lock ownership")
+
+    # The filesystem inode and the kernel listener inode are distinct. Pin both.
+    listeners = []
+    for line in (root / "net" / "unix").read_bytes().splitlines():
+        fields = line.split(None, 7)
+        if (len(fields) == 8 and fields[7] == str(endpoint).encode()
+                and fields[2:6] == [b"00000000", b"00010000", b"0001", b"01"]):
+            listeners.append(int(fields[6]))
+    if len(listeners) != 1 or listeners[0] <= 0:
+        raise RuntimeError("Missing or ambiguous profile listener")
+    listener = listeners[0]
+    held = (f"FLOCK ADVISORY WRITE {pid} {os.major(lock_info.st_dev):02x}:"
+            f"{os.minor(lock_info.st_dev):02x}:{lock_info.st_ino} 0 EOF").encode().split()
+    locks, sockets = [], []
+    for fd in (root / "fd").iterdir():
+        target = os.readlink(fd)
+        if target == str(lock):
+            descriptor = fd.stat()
+            lines = (root / "fdinfo" / fd.name).read_bytes().splitlines()
+            if ((descriptor.st_dev, descriptor.st_ino) != (lock_info.st_dev, lock_info.st_ino)
+                    or [line.split()[2:] for line in lines if line.startswith(b"lock:")] != [held]):
+                raise RuntimeError("Profile relay does not own the exact exclusive lock")
+            locks.append(int(fd.name))
+        elif target == f"socket:[{listener}]":
+            descriptor = fd.stat()
+            if not stat.S_ISSOCK(descriptor.st_mode) or descriptor.st_ino != listener:
+                raise RuntimeError("Invalid relay listener descriptor")
+            sockets.append(int(fd.name))
+    if len(locks) != 1 or len(sockets) != 1:
+        raise RuntimeError("Profile relay lock or listener descriptor is missing or ambiguous")
+    return {
+        "pid": pid, "ppid": 0, "uid": 65532, "start_ticks": start, "port": port,
+        "api_pid": api_pid, "api_start_ticks": api_start, "exe": row["exe"],
+        "exe_device": binary.st_dev, "exe_inode": binary.st_ino,
+        "argv_sha256": hashlib.sha256(b"\0".join(argv)).hexdigest(),
+        "socket_device": socket_info.st_dev, "socket_inode": socket_info.st_ino,
+        "listener_inode": listener, "listener_fd": sockets[0],
+        "lock_device": lock_info.st_dev, "lock_inode": lock_info.st_ino, "lock_fd": locks[0],
+    }
+
+
+def _assert_no_retained_observed_exit(root, read, parse):
+    """Stopping the backend would discard raw wait evidence tied to its namespaces."""
+    if not os.path.lexists(root):
+        return
+    if root.resolve(strict=True) != root or not root.is_dir():
+        raise RuntimeError("Unexpected supervisor slots directory")
+    for slot in root.iterdir():
+        if slot.is_symlink():
+            raise RuntimeError("Unexpected link under supervisor slots")
+        if not slot.is_dir():
+            continue
+        owner = slot / "owner.v2.json"
+        files = {path.name for path in slot.iterdir()}
+        if (files.intersection({"worker-exit-observation.v1.json", "worker-tree-cleanup.v1.json",
+                                "worker-process-identity.v1.json"})
+                or ("owner.v2.json" in files and parse(read(owner, "slot owner"), "slot owner").get(
+                    "schema_version") == "fullmag.accepted_worker_supervisor_slot.v4")):
+            raise RuntimeError("Settle the retained observed worker exit in the original backend before stopping it")
+
+
+def _verify_same_profile_relay(first, second):
+    if canonical(first.get("profile_relay")) != canonical(second.get("profile_relay")):
+        _fail("Diagnostic profile relay changed during preflight")
+
+
+def _probe_script(port: int | None = None) -> str:
     import inspect
     from docker_dev_recovery_build import require, validate_diagnostic_build
 
     # The shared check authenticates Unknown identity only. The probe below
     # independently requires the exact fenced API and absence of every worker.
     prefix = inspect.getsource(require) + "\n" + inspect.getsource(validate_diagnostic_build) + "\n"
+    argv = _profile_relay_argv(port)
+    prefix += f"PROFILE_PORT={port!r}\nPROFILE_ARGV={argv!r}\n"
+    prefix += inspect.getsource(_profile_relay_identity) + "\n"
+    prefix += inspect.getsource(_assert_no_retained_observed_exit) + "\n"
     return prefix + r'''import base64, hashlib, json, os, pathlib, re, stat, sys, urllib.request
+from pathlib import Path
 
 MAX=1024*1024
 PROCESS='/opt/fullmag/runtime-control/runtime-service/process-tree.json'
@@ -657,6 +789,7 @@ if (config.get('schema_version')!='runtime_service_config.v2'
 sys.path.insert(0,'/opt/fullmag')
 import runtime_service
 paths=runtime_service.canonical_paths()
+_assert_no_retained_observed_exit(paths.store/'supervisor-slots', regular, obj)
 if owner.get('state')=='unknown':
     validate_diagnostic_build(process,owner)
 else:
@@ -733,8 +866,7 @@ if supervisor['ppid']!=1 or not pathlib.Path(supervisor['exe']).name.startswith(
 api=by_pid.get(api_pid)
 if api is None or api['ppid']!=supervisor['pid'] or not api['exe'].endswith('/fullmag-api'):
     raise RuntimeError('retained API process identity differs from its receipt')
-if len({1,supervisor['pid'],api_pid,self_pid})!=4 or set(by_pid)!={1,supervisor['pid'],api_pid,self_pid}:
-    raise RuntimeError('container has a process beyond init, supervisor, fenced API, and this probe')
+profile_relay=_profile_relay_identity(by_pid,supervisor['pid'],api_pid,self_pid,PROFILE_PORT,PROFILE_ARGV)
 environment=(pathlib.Path('/proc')/str(api_pid)/'environ').read_bytes().split(b'\0')
 if b'FULLMAG_API_RUNTIME_FAILURE_FENCE='+failure_path.encode() not in environment:
     raise RuntimeError('API process environment does not contain its exact failure-fence path')
@@ -745,6 +877,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             or response.headers.get('x-fullmag-api-instance')!=api_instance):
         raise RuntimeError('API health does not acknowledge the exact diagnostic fence')
 
+fresh={int(item.name):proc(int(item.name)) for item in pathlib.Path('/proc').iterdir() if item.name.isdigit()}
+if (fresh!=by_pid or
+        _profile_relay_identity(fresh,supervisor['pid'],api_pid,self_pid,PROFILE_PORT,PROFILE_ARGV)!=profile_relay):
+    raise RuntimeError('Diagnostic process inventory changed during API health probe')
 print(json.dumps({
     'schema':'fullmag.docker-api-diagnostic-stop-probe.v1',
     'runtime_config':base64.b64encode(config_raw).decode('ascii'),
@@ -754,7 +890,8 @@ print(json.dumps({
     'api_pid':api_pid,'api_instance_id':api_instance,
     'api_failure_fence':failure_path,
     'owner_pids_absent':sorted(owner_pids),
-    'process_ids':[1,supervisor['pid'],api_pid,self_pid],
+    'process_ids':[1,supervisor['pid'],api_pid,self_pid]+([profile_relay['pid']] if profile_relay else []),
+    'profile_relay':profile_relay,
     'health_status':'degraded',
 },sort_keys=True,separators=(',',':')))
 '''
@@ -773,9 +910,9 @@ def _decode_probe(probe: Mapping[str, object], name: str) -> bytes:
     return raw
 
 
-def _probe_backend(backend_id: str) -> dict[str, object]:
+def _probe_backend(backend_id: str, port: int | None = None) -> dict[str, object]:
     result = docker_capture(
-        "exec", backend_id, "/usr/local/bin/python3", "-B", "-c", _probe_script(),
+        "exec", backend_id, "/usr/local/bin/python3", "-B", "-c", _probe_script(port=port),
         timeout=30,
     )
     try:
@@ -785,6 +922,25 @@ def _probe_backend(backend_id: str) -> dict[str, object]:
     if (not isinstance(probe, dict)
             or probe.get("schema") != "fullmag.docker-api-diagnostic-stop-probe.v1"):
         _fail("Diagnostic-only backend probe has an unsupported schema")
+    relay, pids = probe.get("profile_relay"), probe.get("process_ids")
+    if (not isinstance(pids, list) or len(pids) != (4 if relay is None else 5)
+            or any(type(pid) is not int or pid <= 0 for pid in pids)
+            or len(set(pids)) != len(pids) or pids[0] != 1 or pids[2] != probe.get("api_pid")):
+        _fail("Invalid diagnostic process inventory")
+    if relay is not None:
+        positive = {"pid", "api_pid", "uid", "port", "start_ticks", "api_start_ticks",
+                    "exe_inode", "socket_inode", "listener_inode", "lock_inode"}
+        nonnegative = {"ppid", "exe_device", "socket_device", "lock_device", "listener_fd", "lock_fd"}
+        if (port is None or not isinstance(relay, dict)
+                or set(relay) != positive | nonnegative | {"exe", "argv_sha256"}
+                or any(type(relay[k]) is not int or relay[k] < 0 for k in positive | nonnegative)
+                or any(relay[k] == 0 for k in positive)
+                or relay["pid"] != pids[4] or relay["port"] != port or relay["api_pid"] != pids[2]
+                or relay["ppid"] != 0 or relay["uid"] != 65532
+                or relay["api_start_ticks"] > relay["start_ticks"] or relay["listener_fd"] == relay["lock_fd"]
+                or not isinstance(relay["exe"], str) or not relay["exe"].startswith("/")
+                or relay["argv_sha256"] != _sha256(b"\0".join(_profile_relay_argv(port)))):
+            _fail("Diagnostic relay does not match the pinned group and API")
     return probe
 
 
@@ -1554,8 +1710,7 @@ print(json.dumps({'request':request,'stale_ready':ready,'catalogs':catalogs,'cgr
             or any(request.get(key) != value or ready.get(key) != value for key, value in
                    (("container_id", backend["Id"]), ("compose_project", backend["Config"]["Labels"]["com.docker.compose.project"])))
             or ready.get("image_id") != backend["Image"]
-            or request.get("pid") not in before["probe"]["process_ids"]
-            or request.get("pid") in (1, before["process_receipt"]["api_pid"])
+            or request.get("pid") != before["probe"]["process_ids"][1]
             or not isinstance(request.get("nonce"), str)
             or ATTEMPT_RE.fullmatch(request["nonce"]) is None):
         _fail("Pending cgroup request does not belong to the exact supervisor/group")
@@ -2307,7 +2462,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
         if reconciled_iteration:
             _validate_reconciled_containers(resume_pin["reconciled_containers"], actual)
         helper_id = _assert_group_consumers(control, operation, ids)
-        guest_probe = _probe_backend(ids["backend"])
+        guest_probe = _probe_backend(ids["backend"], port=args.port)
         before = _probe_evidence(control, previous_root, guest_probe)
         if (reconciled_iteration and "diagnostic" in resume_pin
                 and before["process_receipt_sha256"] != resume_pin["diagnostic"]["process_sha256"]):
@@ -2338,7 +2493,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
             _fail("Compose container incarnation changed during diagnostic stop preflight")
         if reconciled_iteration:
             _validate_reconciled_containers(resume_pin["reconciled_containers"], fresh_actual)
-        fresh_probe = _probe_backend(ids["backend"])
+        fresh_probe = _probe_backend(ids["backend"], port=args.port)
         rechecked = _probe_evidence(control, previous_root, fresh_probe)
         if failed_iteration and _failed_iteration_runtime_probe(fresh_actual["backend"], rechecked) != failed_runtime:
             _fail("Failed iteration pending cgroup/run evidence changed")
@@ -2350,6 +2505,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
             _fail("Runtime configuration, owner, process receipt, or failure fence changed before stop")
         if fresh_probe.get("api_instance_id") != guest_probe.get("api_instance_id"):
             _fail("Diagnostic API incarnation changed during stop preflight")
+        _verify_same_profile_relay(guest_probe, fresh_probe)
         operation["receipt"].update(state="stopping-diagnostic-api", helper_container_id=helper_id)
         preflight = {
             "schema": "fullmag.docker-api-diagnostic-stop-preflight.v1",
@@ -2370,6 +2526,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
             "api_failure_fence_sha256": before["api_failure_fence_sha256"],
             "api_instance_id": guest_probe["api_instance_id"],
             "probe_process_ids": fresh_probe["process_ids"],
+            "profile_relay": fresh_probe.get("profile_relay"),
             "owner_pids_absent": fresh_probe["owner_pids_absent"],
             "resource_leases": "untouched",
         }
