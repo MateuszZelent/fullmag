@@ -1115,12 +1115,14 @@ mod recovery_tests {
             Some(&fixture.ledger.worker_launch_binding().unwrap())
         );
 
+        let read = fixture.store.read_transaction().unwrap();
         let application_claim = crate::load_current_task_claim(
             &fixture.store,
             &fullmag_application::RunId::parse(&fixture.request.identity.run_id).unwrap(),
             &fixture.request.identity.task_id,
         )
         .unwrap();
+        drop(read);
         let task = fullmag_application::TaskRecord {
             run_id: application_claim.run_id.clone(),
             task_id: application_claim.task_id.clone(),
@@ -1402,12 +1404,12 @@ impl HostRuntimeAdmission {
     fn current_compute_snapshot_or_failure(
         &self,
     ) -> Result<std::result::Result<ComputeNodeSnapshot, ComputeNodeAdmissionFailure>> {
-        if let Some(expected) = self.runtime_generation_sha256.as_deref() {
-            crate::retry_store_writer_busy(|| self.ledger.validate_runtime_generation(expected))?;
-        }
-        let Some(snapshot) =
-            crate::retry_store_writer_busy(|| self.ledger.read_compute_node_snapshot())?
-        else {
+        let (snapshot, active_owner) = crate::retry_store_writer_busy(|| {
+            self.ledger.read_compute_node_snapshot_with_owner(
+                self.runtime_generation_sha256.as_deref(),
+            )
+        })?;
+        let Some(snapshot) = snapshot else {
             return Ok(Err(ComputeNodeAdmissionFailure::Unavailable(
                 "compute-node snapshot is missing".into(),
             )));
@@ -1426,9 +1428,7 @@ impl HostRuntimeAdmission {
                 snapshot.schema_version, COMPUTE_NODE_SNAPSHOT_SCHEMA_V2
             ))));
         }
-        let Some(active_owner) =
-            crate::retry_store_writer_busy(|| self.ledger.active_inventory_owner())?
-        else {
+        let Some(active_owner) = active_owner else {
             return Ok(Err(ComputeNodeAdmissionFailure::Unavailable(
                 "shared host inventory owner is not active".into(),
             )));
@@ -2328,7 +2328,7 @@ impl HostRuntimeAdmission {
                 _ => bail!("GPU process spawn requires a current GPU inventory"),
             }
         }
-        let snapshot = crate::retry_store_writer_busy(|| self.ledger.read())?;
+        let snapshot = crate::retry_store_writer_busy(|| self.ledger.read_admission_snapshot())?;
         let reservation = snapshot
             .reservations
             .iter()

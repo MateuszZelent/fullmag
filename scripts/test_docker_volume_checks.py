@@ -726,7 +726,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
     def test_woodpile_checks_have_explicit_targets_and_private_receipts(self):
         import docker_authoring_contract_checks as authoring
 
-        for scope in ("woodpile-meshing-contracts", "woodpile-rust-contracts", "woodpile-relaxation-contracts",
+        for scope in ("woodpile-meshing-contracts", "woodpile-ledger-contracts", "woodpile-rust-contracts", "woodpile-relaxation-contracts",
                       "frontend-woodpile", "woodpile-qualify-AB", "woodpile-qualify-R2-both",
                       "woodpile-qualify-F0.5-C0.5", "woodpile-convergence-cpu", "woodpile-convergence-gpu",
                       "woodpile-r3-R1-static", "woodpile-r3-R2-rf", "woodpile-r3-R2-800mT-45deg"):

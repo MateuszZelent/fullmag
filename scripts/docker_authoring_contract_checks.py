@@ -203,6 +203,25 @@ def _woodpile_commands():
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py')),
         'woodpile-relaxation-contracts': ((*native, 'tests/fem_woodpile_validation/relaxation_contracts.py'),),
+        'woodpile-ledger-contracts': (
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-session', '--lib', '-j1', '--', '--test-threads=1',
+             'inventory_polling_shares_the_launch_reader', 'inventory_polling_never_recreates',
+             'compute_node_observation_', 'read_transaction_reuses_shared_fence_without_owner_writes',
+             'preparation_retry_requires_the_exact_failed_attempt_and_sequence',
+             'durable_resource_lease_is_fenced_and_explicitly_released',
+             'preparation_launch_adopts_existing_intent_with_current_owner_once',
+             'consumed_launch_validation_shares_read_transactions', 'previous_owner_sample_remains_typed_pending',
+             'v4_runtime_state_is_pointer_only', 'host_inventory_owner_', 'expired_compute_sample_refusal'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runtime-control', '--lib', '-j1', '--', '--test-threads=1',
+             'closed_cancelled_worker_releases_exact_bound_lease_once',
+             'preparation_prelaunch_allocation_retries_the_contended_ledger_read',
+             'host_admission_retries_when_ledger_writer_is_temporarily_busy',
+             'missing_compute_node_sample_defers_host_admission', 'required_current_snapshot_',
+             'current_snapshot_requires_the_active_shared_host_inventory_owner',
+             'snapshot_from_previous_boot_defers_host_admission', 'stale_compute_node_sample_defers_admission'),
+        ),
         'woodpile-rust-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
@@ -764,7 +783,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
                 harness_error = 'All native relaxation and magnetic space contracts must complete'
                 break
-            if scope == 'woodpile-rust-contracts':
+            if scope in ('woodpile-rust-contracts', 'woodpile-ledger-contracts'):
                 filters = command[command.index('--test-threads=1') + 1:]
                 lines = [line for line in output.splitlines() if line.startswith('test ') and line.endswith(' ... ok')]
                 if any(not any(name in line for line in lines) for name in filters):

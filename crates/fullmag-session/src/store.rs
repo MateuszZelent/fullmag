@@ -3129,8 +3129,9 @@ impl SessionStore {
     ) -> Result<Option<u32>> {
         validate_store_id(run_id)?;
         validate_store_id(task_id)?;
-        let _writer_lease = self.write_transaction()?;
-        self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        })
     }
 
     fn preparation_attempt_authorization_sequence_unlocked(
@@ -6309,15 +6310,16 @@ impl SessionStore {
     }
 
     /// Read the active lease for a task whose ownership is already recorded in
-    /// the run catalog. The catalog binding and lease are checked while the
-    /// store writer is held; absent or unclaimed tasks return `None`.
+    /// the run catalog. A single shared read or the caller's existing write
+    /// transaction protects the binding. Unclaimed tasks return `None`.
     pub fn read_active_resource_lease_for_task(
         &self,
         run_id: &str,
         task_id: &str,
     ) -> Result<Option<FmsResourceLease>> {
-        let _writer_lease = self.write_transaction()?;
-        self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        })
     }
 
     /// Read the same exact active lease under an existing shared store fence.
@@ -6370,6 +6372,12 @@ impl SessionStore {
             || lease.ownership_epoch != ownership_epoch
         {
             anyhow::bail!("active resource lease does not match the durable task claim");
+        }
+        // Verify the canonical token path and the exact heartbeat in this same
+        // observation. A renewal between two independent transactions is legal.
+        let canonical = self.read_resource_lease(run_id, resource_id, &lease.lease_token)?;
+        if canonical.as_ref() != Some(&lease) {
+            anyhow::bail!("active resource lease ownership fence rejected");
         }
         Ok(Some(lease))
     }
@@ -9010,12 +9018,17 @@ mod tests {
             store.commit_preparation_retry_decision(&replay).unwrap(),
             PreparationRetryDecisionCommitDisposition::Replayed
         );
+        let reader = store.read_transaction().unwrap();
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
         assert_eq!(
             store
                 .preparation_attempt_authorization_sequence(run_id, task_id)
                 .unwrap(),
             Some(1)
         );
+        assert_eq!(fs::read(owner_record).unwrap(), before);
+        drop(reader);
 
         let second_now = Utc::now();
         let second_lease = FmsPreparationResourceLease {
@@ -9917,6 +9930,33 @@ mod tests {
         store.heartbeat_resource_lease(&heartbeat).unwrap();
         assert!(store.heartbeat_resource_lease(&lease).is_err());
 
+        let observer = SessionStore::open_existing(store.root()).unwrap();
+        let lookup = |source: &SessionStore| {
+            source.read_active_resource_lease_for_task(&lease.run_id, &lease.task_id)
+        };
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
+        let read = observer.read_transaction().unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert!(store.release_resource_lease(&heartbeat).unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(read);
+        assert_eq!(fs::read(&owner_record).unwrap(), before);
+        let write = store.write_transaction().unwrap();
+        let owned = fs::read(&owner_record).unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert_eq!(fs::read(&owner_record).unwrap(), owned);
+        assert!(lookup(&observer).unwrap_err().is::<crate::StoreWriterBusy>());
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(lookup(&store).unwrap_err().is::<crate::StoreWriterBusy>()));
+        });
+        drop(write);
+
+        // A lookup by resource ID alone must not accept a mismatched token path.
+        let canonical = store.resource_lease_path(&heartbeat).unwrap();
+        let wrong = canonical.with_file_name("other-token.json");
+        fs::rename(&canonical, &wrong).unwrap();
+        assert!(lookup(&store).is_err());
+        fs::rename(&wrong, &canonical).unwrap();
         store.release_resource_lease(&heartbeat).unwrap();
         let mut next = lease;
         next.lease_token = "lease-two".into();

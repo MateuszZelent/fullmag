@@ -217,6 +217,39 @@ impl Writer {
         })
     }
 
+    /// Observe an initialized store without publishing a writer heartbeat.
+    /// A caller already inside its own write transaction must not open another
+    /// descriptor against its exclusive lock. Pin that exact lease instead.
+    pub(crate) fn with_read_fence<T>(
+        self: &Arc<Self>,
+        observe: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let parent = {
+            let mut held = self.held.lock().map_err(|_| anyhow::anyhow!("writer mutex poisoned"))?;
+            if let Some(active) = held.as_mut() {
+                if active.depth == 0 {
+                    return Err(writer_busy_error(&self.root, WriterBusyConflict::DepthZero));
+                }
+                if active.thread != std::thread::current().id() {
+                    return Err(writer_busy_error(&self.root, WriterBusyConflict::InProcessOtherThread));
+                }
+                active.depth += 1;
+                Some(WriteTransaction {
+                    writer: self.clone(),
+                    token: Some(active.record.token.clone()),
+                })
+            } else {
+                None
+            }
+        };
+        // Release the process mutex before any observation or guard drop.
+        if let Some(_parent) = parent {
+            return observe();
+        }
+        let _read = ReadTransaction::acquire_validated(&self.root)?;
+        observe()
+    }
+
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<WriteTransaction> {
         let mut held = self
             .held

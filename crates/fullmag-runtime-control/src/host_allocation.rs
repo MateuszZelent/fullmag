@@ -299,7 +299,7 @@ fn request(
     runtime_generation_sha256: Option<String>,
 ) -> Result<HostReservationRequest> {
     let policy = ledger.policy();
-    let node_policy_revision = crate::retry_store_writer_busy(|| ledger.read())?
+    let node_policy_revision = crate::retry_store_writer_busy(|| ledger.read_admission_snapshot())?
         .node_policy
         .map(|node_policy| node_policy.revision)
         .ok_or_else(|| anyhow::anyhow!("compute host has no configured node policy"))?;
