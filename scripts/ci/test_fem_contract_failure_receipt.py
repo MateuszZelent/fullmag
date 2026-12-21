@@ -72,6 +72,7 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             "fem_plan_fields_contract",
             "fem_contract_validation",
             "fem_relaxation_operator_contract",
+            "fem_ni_prism_pgbb_contract",
             "fem_stage_completion_contract",
             "fem_rk_explicit_contract",
         }

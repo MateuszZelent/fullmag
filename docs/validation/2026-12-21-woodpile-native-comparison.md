@@ -9,6 +9,41 @@ Przypadek mini służy kontroli przepływu danych. W Ni-28 porównujemy też
 pola na końcach prętów i w objętości ich kapturków. Raport nie określa
 dokładności interpolacji przez grubość powłoki ani zgodności z publikacją.
 
+## Regresja małej próbki z zatrzymaniem Armijo
+
+Wcześniejsza próba r47 dla P1 zatrzymała się po 55 przyjętych krokach przy
+0,0078784593 A/m. Wynik przekraczał granicę 0,003 A/m. Ostatnia próba
+zwiększyła energię o 1,026 × 10⁻³⁵ J. W tej sytuacji nie wolno ogłosić
+równowagi ani przekazać stanu jako zrelaksowanego do FMR.
+
+[Natywny test PG-BB](../../backends/fem/tests/ni_prism_pgbb_contract.cpp)
+w profilu CI `accepted-control-cpu` oraz kontroli DEV
+`woodpile-relaxation-contracts` omija kolejkę API. Ponownie liczy obydwa
+rzędy w jednym procesie na [siatce tej próby](../../backends/fem/tests/ni_prism_r47.txt).
+Tekst zachowuje kolejność i współrzędne w SI. Oryginał FMMT v2 ma 105 024 B
+i SHA-256 `f578ffd953de488ff2701b8d6351bbfd62600002f004f62d5e8ebea9ef7d22a1`.
+Dla tekstu SHA-256 wynosi `7b55539ffadba85ddd78f78ddcc5454ae6ac811888e9b3cb3bf7083ed59e22a8`.
+Warunek Robina dotyczy 484 trójkątów na zewnętrznej powierzchni powietrza.
+Pozostałe 232 trójkąty wyznaczają granicę niklu i powietrza.
+
+| Wielkość | P1 | P2 |
+|---|---:|---:|
+| Tet4 w Ni i w powietrzu | 353 + 1544 | 353 + 1544 |
+| Aktywne współczynniki skalarne / wszystkie | 129 / 453 | 726 / 3044 |
+| Waga na współczynnik w jednym Tet4 Ni o objętości V | V/4 | V/10 |
+
+Próbka ma wymiary 42 × 28 × 14 nm i objętość 1,6464 × 10⁻²³ m³.
+Pole wynosi 0,800 T pod kątem 45° w płaszczyźnie xy. Limit wynosi 500
+przyjętych kroków. Wymagamy trzech potwierdzeń progu momentu, dowodu spadku
+energii dla każdego przyjętego kroku i zgodności z momentem policzonym
+niezależnie z magnetyzacji i pola efektywnego. Wyczerpanie budżetu, brak
+reprezentowalnej zmiany i błąd Armijo pozostają odrębnymi niepowodzeniami.
+Test podejmuje próbę P2 również po błędzie P1. Wiersz `NI_PRISM_R47_PAIR`
+podaje różnicę średniej magnetyzacji, energii i błąd RMS pola liczony
+z całki po objętości niklu. Wymaga sukcesu obu rzędów. Takie porównanie
+kontroluje solver na małej bryle. Badanie 56 zakończeń wymaga osobnych
+obliczeń na całej strukturze Ni-28 oraz powtarzalnego przejścia przez API.
+
 ## Uruchomienie po zakończeniu obu obliczeń
 
 `CASES` wskazuje katalog z podkatalogami par, a `STORAGE` ich magazyn WSL

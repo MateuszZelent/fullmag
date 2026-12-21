@@ -1537,17 +1537,27 @@ add_fem_source_facade_contract(
     tests/relaxation_operator_contract.cpp
 )
 if(FULLMAG_USE_MFEM_STACK)
+    add_fem_source_facade_contract(
+        fem_ni_prism_pgbb_contract
+        tests/ni_prism_pgbb_contract.cpp
+    )
+    target_compile_definitions(fem_ni_prism_pgbb_contract PRIVATE
+        FULLMAG_NI_PRISM_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt"
+    )
     if(TARGET MFEM::mfem)
+        target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE MFEM::mfem)
     else()
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE mfem)
+        target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE mfem)
     endif()
 endif()
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
     target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE CUDA::cudart)
     target_link_libraries(fem_relaxation_operator_contract PRIVATE CUDA::cudart)
+    target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE CUDA::cudart)
 endif()
 add_fem_source_facade_contract(
     fem_frequency_domain_contract

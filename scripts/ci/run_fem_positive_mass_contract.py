@@ -489,6 +489,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
              "PASS: fem_contract_validation"),
             ("fem_relaxation_operator_contract", "relaxation_operator_contract",
              "PASS: fem_relaxation_operator_contract"),
+            ("fem_ni_prism_pgbb_contract", "ni_prism_pgbb_contract",
+             "PASS: fem_ni_prism_pgbb_contract"),
             ("fem_stage_completion_contract", "stage_completion_contract",
              "PASS: fem_stage_completion_contract"),
             ("fem_rk_explicit_contract", "rk_explicit_contract",

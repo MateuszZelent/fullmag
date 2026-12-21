@@ -764,6 +764,9 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         inputs = authoring._source_hashes(Path(__file__).resolve().parents[1], woodpile=True)
         self.assertIn("examples/fem_woodpile_mesh_qa.py", inputs)
         self.assertIn("examples/fem_woodpile_ni_28.py", inputs)
+        self.assertEqual(inputs.get("backends/fem/tests/ni_prism_r47.txt"),
+                         "7b55539ffadba85ddd78f78ddcc5454ae6ac811888e9b3cb3bf7083ed59e22a8")
+        self.assertIn("backends/fem/tests/ni_prism_pgbb_contract.cpp", inputs)
         commands = dict(checks.WOODPILE_COMMANDS)
         for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
                      "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
@@ -898,7 +901,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                         "PASS: fem_plan_fields_contract\nPASS: fem_contract_validation\n")
         self.assertFalse(authoring._relaxation_contracts_passed(suite))
         extra = ("PASS: fem_relaxation_operator_contract\n", "PASS: fem_stage_completion_contract\n",
-                 "PASS: fem_rk_explicit_contract\n")
+                 "PASS: fem_rk_explicit_contract\n", "PASS: fem_ni_prism_pgbb_contract\n")
         suite += "".join(extra)
         self.assertTrue(authoring._relaxation_contracts_passed(suite))
         for marker in extra:
