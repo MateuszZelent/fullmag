@@ -16,6 +16,7 @@ import { ProjectBatchesSection } from "../../panels/ProjectBatchesSection";
 import { ProjectRunsSection } from "../../panels/ProjectRunsSection";
 import { hasStudyExecutionProfile } from "../../panels/StudyExecutionProfileModel";
 import {
+  femMagnetizationOrderIssue,
   isOnlyMagnetizationOrderChange,
   normalizeDemagRealizationForLane,
   type StudyGlobalDraft,
@@ -26,13 +27,77 @@ import {
   TIME_UNITS_SI,
   TORQUE_APM_UNITS_SI,
 } from "../../panels/study/ConnectedInspectorSpec";
-import type { InspectorSectionSpec } from "../../template";
+import type { InspectorRowSpec, InspectorSectionSpec } from "../../template";
 import {
   type StudyExecutionTestSnapshot,
   type StudyExecutionDraft,
   isExplicitFdmDraft,
   parseVector3Text,
+  resolveEffectiveDeviceDisplay,
+  resolveLockedSessionDiscretization,
 } from "./studyShared";
+
+export function buildExecutionDeviceRows({
+  incompatibleMeshOrder,
+  requestedBackendHint,
+  hasAuthoredOrder,
+}: {
+  incompatibleMeshOrder: boolean;
+  requestedBackendHint: string | null;
+  hasAuthoredOrder: boolean;
+}): InspectorRowSpec<StudyExecutionDraft>[] {
+  return [
+    {
+      key: "femMagnetizationOrder",
+      label: "Magnetization order",
+      type: "segmented",
+      wide: true,
+      showWhen: (d) => resolveLockedSessionDiscretization(d) === "fem",
+      disabledReason: () => incompatibleMeshOrder ? "Choose linear mesh geometry first." : null,
+      options: [
+        { value: "1", label: "P1 linear" },
+        { value: "2", label: "P2 quadratic" },
+      ],
+      hint: "P2 supports PG-BB relaxation and driven FMR on CPU in double precision. Use one uniform magnet, Tet4, exchange, Zeeman and Poisson demag without periodic boundaries. Mesh and potential orders stay unchanged.",
+      validate: (value, d) => {
+        // The global validator checks the active profile request on Apply.
+        if (d.executionProfileBound) return null;
+        if (value === "1" && !hasAuthoredOrder) return null;
+        return femMagnetizationOrderIssue(
+          value, requestedBackendHint ?? d.discretization,
+          d.requestedDevice, d.precision, d.magneticObjectCount,
+        );
+      },
+      toPythonSnippet: (value) => `study.fem_magnetization_order(${value})`,
+    },
+    {
+      key: "requestedDevice",
+      label: "Device",
+      type: "segmented",
+      structural: true,
+      disabledReason: (d) =>
+        d.executionProfileBound
+          ? "Managed by bound execution profile."
+          : null,
+      validate: (val, d) =>
+        val === "gpu" && !d.cudaAvailable
+          ? "No CUDA GPU detected; explicit GPU never falls back to CPU."
+          : null,
+      options: [
+        { value: "auto", label: "Auto" },
+        { value: "gpu", label: "GPU (CUDA)" },
+        { value: "cpu", label: "CPU" },
+      ],
+    },
+    {
+      label: "Resolved device",
+      type: "readonly",
+      showWhen: (d) => d.requestedDevice === "auto" || d.requestedDevice === "gpu",
+      format: (d) => resolveEffectiveDeviceDisplay(d).readoutValue,
+    },
+  ];
+}
+
 export function buildHydratedStudyExecutionBaseline({
   globalDraft,
   gpuTelemetry,

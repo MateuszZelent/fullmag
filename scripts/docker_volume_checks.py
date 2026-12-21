@@ -337,6 +337,7 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/shared/domain/analysis/spectroscopyFitting.test.ts',
     'src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts',
     'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts',
