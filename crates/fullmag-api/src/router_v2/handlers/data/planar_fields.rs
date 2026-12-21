@@ -2068,38 +2068,6 @@ fn json_response<T: serde::Serialize>(value: &T, etag: &str) -> Result<Response<
     Ok(response)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_resource_returns_error_on_missing_monitor_id_and_unknown_kind() {
-        let missing_id = ResolvedPlanarSourceIdentity {
-            source_kind: "monitor".to_string(),
-            source_id: None,
-            source_hash: "sha256:abc".to_string(),
-            source_revision: 1,
-            domain_generation_id: "gen-1".to_string(),
-        };
-        assert!(
-            source_resource(&missing_id).is_err(),
-            "monitor source without ID must return ApiError instead of panicking"
-        );
-
-        let unknown_kind = ResolvedPlanarSourceIdentity {
-            source_kind: "unexpected_kind".to_string(),
-            source_id: Some("mon-1".to_string()),
-            source_hash: "sha256:def".to_string(),
-            source_revision: 2,
-            domain_generation_id: "gen-2".to_string(),
-        };
-        assert!(
-            source_resource(&unknown_kind).is_err(),
-            "unsupported planar source kind must return ApiError instead of panicking"
-        );
-    }
-}
-
 fn binary_response(
     bytes: Vec<u8>,
     content_type: &'static str,

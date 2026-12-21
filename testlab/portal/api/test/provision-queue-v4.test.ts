@@ -761,13 +761,23 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
       gpu_devices: [],
     });
 
+    const workerCreds = [
+      {
+        token: "worker-tok",
+        worker_id: "runner-solver-1",
+        worker_type: "runner-solver" as const,
+        allowed_environment_ids: ["env-fullmag-repo-unit"],
+      },
+    ];
     const server = createPortalServer({
       store,
       provisionerToken: "prov-tok",
+      workerCredentials: workerCreds,
       catalogEntries: [catalogEntry],
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const workerHeaders = { "Content-Type": "application/json", Authorization: "Bearer worker-tok" };
     const provHeaders = { "Content-Type": "application/json", Authorization: "Bearer prov-tok" };
 
     try {
@@ -777,7 +787,7 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
       });
       const claimAttemptRes = await fetch(`${base}/api/workers/claim`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: workerHeaders,
         body: JSON.stringify({
           worker_id: "runner-solver-1",
           worker_type: "runner-solver",
@@ -793,7 +803,7 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
 
       const provReq = await fetch(`${base}/api/workers/attempts/${assignment.attempt_id}/provision`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: workerHeaders,
         body: JSON.stringify({
           worker_id: "runner-solver-1",
           node_id: "eos",

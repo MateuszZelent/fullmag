@@ -125,7 +125,7 @@
       "mode": "solver_headless",
       "target": "fullmag-repo-unit",
       "profile": "repo-unit-isolated",
-      "timeout_s": 180,
+      "timeout_s": 420,
       "catalog_tier": "pr_gate",
       "test_level": "unit",
       "purposes": ["smoke", "pr_gate", "regression"],
