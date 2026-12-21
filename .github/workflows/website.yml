@@ -10,6 +10,7 @@ on:
       - "apps/control-room/public/fonts/**"
       - "apps/desktop/src-tauri/icons/icon.png"
       - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/brand/fullmag-logo-vector.svg"
       - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   push:
@@ -22,6 +23,7 @@ on:
       - "apps/control-room/public/fonts/**"
       - "apps/desktop/src-tauri/icons/icon.png"
       - "apps/control-room/public/brand/fullmag-favicon.svg"
+      - "apps/control-room/public/brand/fullmag-logo-vector.svg"
       - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   workflow_dispatch:
@@ -50,6 +52,10 @@ jobs:
           python -B -m unittest discover -s website/tests -p 'test_*.py' -v
           node --check website/site/main.js
           node --check website/site/navigation.js
+          node --check website/site/intro.mjs
+          node --check website/site/intro-model.mjs
+          node --check website/site/intro-renderer.mjs
+          node --check website/site/intro.worker.mjs
           node --test website/tests/*.test.mjs
       - name: Package website preview
         run: python -B website/build.py --output website/dist

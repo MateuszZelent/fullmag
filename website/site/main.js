@@ -36,7 +36,14 @@ function render() {
 }
 
 function canAnimate() {
-  return moving && visible && !document.hidden && !tour.open && ctx;
+  return (
+    moving &&
+    visible &&
+    !document.hidden &&
+    !tour.open &&
+    document.documentElement.dataset.intro !== "active" &&
+    ctx
+  );
 }
 
 function tick(time) {
@@ -120,6 +127,8 @@ if (ctx) {
     updateMotion();
   }).observe(canvas);
   document.addEventListener("visibilitychange", updateMotion);
+  document.addEventListener("fullmag-intro-start", updateMotion);
+  document.addEventListener("fullmag-intro-done", updateMotion);
   reducedMotion.addEventListener("change", (event) => {
     if (event.matches) {
       moving = false;

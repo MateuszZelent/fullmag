@@ -24,6 +24,7 @@ ASSETS = {
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "logo.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "logo-mark.svg": ROOT / "apps/control-room/public/brand/fullmag-logo-vector.svg",
     "favicon.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
     "favicon.ico": ROOT / "apps/control-room/public/favicon.ico",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
