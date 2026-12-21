@@ -497,6 +497,29 @@ NCG without `dynamics`. A matrix row rejected by this authoring validation has
 not reached the managed native runtime and cannot be counted as an Armijo,
 energy-monotonicity, or CPU/GPU physics result.
 
+For the lumped CPU/MFEM direct minimizers the tangent gradient $g$ is
+represented in the magnetic moment metric $W = \operatorname{diag}(M_s V_i)$.
+For elementwise material data this means $W_{ii}=\int_{\Omega_m} M_s B_i\,dV$.
+The common factor $\mu_0$ in the energy scalar product cancels in the choice
+of metric. For each Cartesian component we solve
+
+$$
+  A u = W g, \qquad A = M_C + (2\alpha_b/\mu_0) K_A,
+  \qquad d = -P_m u .
+$$
+
+Here $M_C$ is the consistent magnetic mass matrix, $K_A$ includes exchange
+stiffness, and $\alpha_b$ is the bounded step in m/A. Both sides use units
+of magnetic moment times field. Using $M_C g$ on the right can give an
+indefinite symmetric part in the $W$ metric on nonuniform meshes. On active
+controls with positive weights, an SPD solve and a tangent $g$ give
+$\langle g,d\rangle_W=-(Wg)^T A^{-1}(Wg)<0$ for nonzero $g$ in exact
+arithmetic. Zero-weight and air controls supply no load. The computed sign
+and finite-value checks still guard inexact solves. The consistent-mass
+branch, raw direction override, GPU direction and Armijo acceptance policy
+are unchanged. The native operator test independently multiplies back by
+$A$ for a nonconstant tangent vector and checks weighted reciprocity.
+
 Current FEM caveat: `projected_gradient_bb` and `nonlinear_cg` use FEM
 lumped-mass inner products and native Armijo line search on both maintained
 lanes. The CPU/MFEM lane uses exchange-plus-mass preconditioned gradients; the

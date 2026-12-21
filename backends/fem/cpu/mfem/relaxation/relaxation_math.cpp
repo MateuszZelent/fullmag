@@ -633,15 +633,11 @@ double metric_gradient_norm_sq(
     return metric_dot_fields(ctx, gradient, gradient);
 }
 
-EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
-    const Context &ctx,
-    const std::vector<double> &a,
-    const std::vector<double> &b)
+// Keep the direct minimizer load and its scalar product in the same moment metric.
+template <typename Visitor>
+static bool for_each_magnetic_moment_weight(
+    const Context &ctx, size_t nodes, Visitor visit)
 {
-    if (a.size() != b.size() || a.size() % 3u != 0u) {
-        return {invalid_metric_value(), invalid_metric_value()};
-    }
-    const size_t nodes = a.size() / 3u;
     const bool dg0_lumped = ctx.material_fields.runtime &&
         ctx.material_fields.runtime->has_elementwise_ms() &&
         !ctx.exchange.mfem.use_consistent_mass;
@@ -649,17 +645,16 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
     if (dg0_lumped) {
         dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
         if (dg0_w_ms.size() != nodes) {
-            return {invalid_metric_value(), invalid_metric_value()};
+            return false;
         }
     } else if (ctx.integration_weights.mfem_lumped_mass.size() != nodes) {
-        return {invalid_metric_value(), invalid_metric_value()};
+        return false;
     }
     if (!ctx.mesh.magnetic_node_mask.empty() &&
         ctx.mesh.magnetic_node_mask.size() != nodes) {
-        return {invalid_metric_value(), invalid_metric_value()};
+        return false;
     }
 
-    EnergyWeightedDotResult result;
     for (size_t node = 0; node < nodes; ++node) {
         if (!magnetic_node(ctx, node)) {
             continue;
@@ -669,7 +664,7 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             moment_weight = dg0_w_ms[node];
             if (!std::isfinite(moment_weight) ||
                 (ctx.material_fields.allow_zero_ms ? moment_weight < 0.0 : moment_weight <= 0.0)) {
-                return {invalid_metric_value(), invalid_metric_value()};
+                return false;
             }
         } else {
             const double mass = ctx.integration_weights.mfem_lumped_mass[node];
@@ -680,10 +675,26 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             const bool ms_invalid = !std::isfinite(ms) ||
                 (ctx.material_fields.allow_zero_ms ? ms < 0.0 : ms <= 0.0);
             if (!std::isfinite(mass) || mass <= 0.0 || ms_invalid) {
-                return {invalid_metric_value(), invalid_metric_value()};
+                return false;
             }
             moment_weight = ms * mass;
         }
+        visit(node, moment_weight);
+    }
+    return true;
+}
+
+EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
+    const Context &ctx,
+    const std::vector<double> &a,
+    const std::vector<double> &b)
+{
+    if (a.size() != b.size() || a.size() % 3u != 0u) {
+        return {invalid_metric_value(), invalid_metric_value()};
+    }
+    const size_t nodes = a.size() / 3u;
+    EnergyWeightedDotResult result;
+    const bool valid = for_each_magnetic_moment_weight(ctx, nodes, [&](size_t node, double moment_weight) {
         const size_t base = node * 3u;
         const double energy_weight = kMu0 * moment_weight;
         result.value += energy_weight * dot3(a, b, base);
@@ -691,6 +702,9 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             result.absolute_term_sum +=
                 std::abs(energy_weight * a[base + component] * b[base + component]);
         }
+    });
+    if (!valid) {
+        return {invalid_metric_value(), invalid_metric_value()};
     }
     return result;
 }
@@ -935,10 +949,29 @@ bool exchange_mass_preconditioned_gradient(
         return false;
     }
 
-    std::vector<double> mass_gradient;
-    if (!apply_sparse_operator_to_field(mass_form->SpMat(), gradient_xyz, mass_gradient)) {
-        error = "direct FEM relaxation preconditioner mass-gradient RHS produced non-finite values";
+    if (m_xyz.size() % 3u != 0u || gradient_xyz.size() != m_xyz.size()) {
+        error = "direct FEM relaxation preconditioner gradient size mismatch";
         return false;
+    }
+    std::vector<double> mass_gradient;
+    if (ctx.exchange.mfem.use_consistent_mass) {
+        if (!apply_sparse_operator_to_field(mass_form->SpMat(), gradient_xyz, mass_gradient)) {
+            error = "direct FEM relaxation preconditioner mass-gradient RHS produced non-finite values";
+            return false;
+        }
+    } else {
+        // A = M_C + (2 alpha / mu0) K is unchanged. For lumped controls,
+        // A^-1 W is self-adjoint in W, whereas A^-1 M_C need not be.
+        mass_gradient.assign(gradient_xyz.size(), 0.0);
+        const bool valid = for_each_magnetic_moment_weight(ctx, nodes, [&](size_t node, double weight) {
+            for (size_t i = 3u * node; i < 3u * node + 3u; ++i) {
+                mass_gradient[i] = weight * gradient_xyz[i];
+            }
+        });
+        if (!valid || !all_finite(mass_gradient)) {
+            error = "direct FEM relaxation preconditioner has an invalid lumped magnetic load";
+            return false;
+        }
     }
     const double bounded_step_m_per_a = std::clamp(
         step_m_per_a,

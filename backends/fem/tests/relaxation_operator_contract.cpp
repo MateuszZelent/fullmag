@@ -265,6 +265,66 @@ void populate_tet4_cube_context(
     ctx.state.m_xyz = m_xyz;
 }
 
+void lumped_preconditioner_uses_the_energy_metric_on_the_right()
+{
+    ScopedEnvOverride env_solver("FULLMAG_FEM_DIRECT_MINIMIZER_PRECONDITIONER_SOLVER");
+    ScopedEnvOverride env_dir("FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY");
+    env_solver.unset();
+    env_dir.unset();
+    fullmag::fem::Context ctx;
+    std::vector<double> m;
+    populate_tet4_cube_context(ctx, m);
+    ctx.exchange.mfem.use_consistent_mass = false;
+    std::string error;
+    check_result(fullmag::fem::context_initialize_mfem(ctx, error), error,
+                 "lumped preconditioner context initialization");
+    check(!ctx.exchange.mfem.use_consistent_mass, "fixture must exercise lumped magnetization");
+    const auto &volume = ctx.integration_weights.mfem_lumped_mass;
+    const auto ms = ctx.material_fields.material.saturation_magnetisation;
+    const int n = static_cast<int>(ctx.mesh.n_nodes);
+    // A common normal keeps the Cartesian tangent component unchanged by projection.
+    std::vector<double> g(m.size(), 0.0), h(m.size(), 0.0);
+    for (int i = 0; i < n; ++i) {
+        m[3 * i] = 1.0;
+        m[3 * i + 1] = m[3 * i + 2] = 0.0;
+        g[3 * i + 1] = (i % 3 == 0 ? -1.0 : 1.0) * (1.0 + i);
+        h[3 * i + 1] = 1.0 + (i % 5);
+    }
+    const auto solve = [&](const std::vector<double> &gradient) {
+        bool used = false;
+        std::vector<double> u;
+        check_result(fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+                         ctx, m, gradient, 5.2e-8, u, error, nullptr, nullptr, nullptr, &used),
+                     error, "lumped preconditioner solve");
+        check(used && u.size() == m.size(), "a raw direction cannot verify the mass load");
+        return u;
+    };
+    const auto u = solve(g);
+    const auto v = solve(h);
+    mfem::Vector component(n), applied(n);
+    for (int i = 0; i < n; ++i) {
+        component[i] = u[3 * i + 1];
+    }
+    ctx.relaxation.exchange_mass_preconditioner->Mult(component, applied);
+    double scale = 0.0;
+    double residual = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double expected = ms * volume[i] * g[3 * i + 1];
+        scale = std::max(scale, std::abs(expected));
+        residual = std::max(residual, std::abs(applied[i] - expected));
+    }
+    check(scale > 0.0 && residual <= 1.0e-8 * scale,
+          "multiplying back must recover the lumped magnetic load, including corner volumes");
+    using fullmag::fem::relaxation::energy_weighted_dot_fields;
+    const double gu = energy_weighted_dot_fields(ctx, g, u);
+    const double hv = energy_weighted_dot_fields(ctx, h, v);
+    const double cross = energy_weighted_dot_fields(ctx, g, v) -
+                         energy_weighted_dot_fields(ctx, h, u);
+    check(gu > 0.0 && hv > 0.0 && std::abs(cross) <= 1.0e-8 * std::sqrt(gu * hv),
+          "preconditioning must be positive and reciprocal in the magnetic moment metric");
+    fullmag::fem::context_destroy_mfem(ctx);
+}
+
 void cached_exchange_mass_updates_in_place_and_hypre_identity_safe()
 {
     ScopedEnvOverride env_solver("FULLMAG_FEM_DIRECT_MINIMIZER_PRECONDITIONER_SOLVER");
@@ -502,6 +562,7 @@ int main()
 {
     exchange_hessian_uses_si_field_scale();
     local_field_curvature_uses_heterogeneous_ms_weight();
+    lumped_preconditioner_uses_the_energy_metric_on_the_right();
     cached_exchange_mass_updates_in_place_and_hypre_identity_safe();
     tangent_plane_implicit_warm_starts_from_previous_direction();
     std::puts("PASS: fem_relaxation_operator_contract");
