@@ -249,6 +249,32 @@ Worked scripts and per-mode tables are documented in
 {doc}`../examples/magnetoelastic/isolated-phonons/index` and
 {doc}`../examples/magnetoelastic/coupled-magnon-polarons/index`.
 
+## Stoner–Wohlfarth 2D-PBC uniaxial easy- and hard-axis hysteresis
+
+In an infinitely extended uniaxial thin film ($160 \times 160 \times 5\;\mathrm{nm}$ periodic unit
+cell, $40 \times 40 \times 1$ cells, 2D PBC with `truncated_images=(8, 8, 0)`,
+$M_s = 800\;\mathrm{kA\,m^{-1}}$, $A_{\mathrm{ex}} = 13\;\mathrm{pJ\,m^{-1}}$,
+$K_{u1} = 40\;\mathrm{kJ\,m^{-3}}$, $\hat{\mathbf{u}}_K = +\hat{\mathbf{x}}$), exact coherent
+rotation predicts $\mu_0 H_K = 2 K_{u1}/M_s = 100.0\;\mathrm{mT}$: a square easy-axis loop
+($H_c^{\pm} = \pm 100.0\;\mathrm{mT}$, $|M_r| = 1$, area $400.0\;\mathrm{mT}$) and a reversible
+linear hard-axis ramp $m_y = \operatorname{clip}(H_y / H_K, -1, +1)$ ($H_c = 0$, $M_r = 0$,
+area $0\;\mathrm{mT}$).
+
+Measured December 2026 FDM CUDA FP64 results (`NVIDIA GeForce RTX 4080 SUPER`, `fallback_count = 0`,
+zero hot-loop H2D/D2H transfers):
+
+| Sweep axis & mode | Analytical oracle | Measured $|H_c|$ [$\mathrm{mT}$] | Measured $|M_r|$ | Measured area [$\mathrm{mT}$] | Notes |
+|---|---|---:|---:|---:|---|
+| **Easy axis, `supervisor="off"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | locked | `1.0000` | `0.00` | Trapped on zero-torque saddle ($E_{\mathrm{tot}}(-160) = +11.31\;\mathrm{aJ}$) |
+| **Easy axis, `supervisor="auto"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | `98.44` (`-1.56%`) | `1.0000` | `393.75` | Stage A $k=0 + k_1$ escape + Stage B $150\;\mathrm{K}$ kick near vanishing barrier |
+| **Easy axis, `supervisor="pbc_realistic"`** | Polycrystalline Voronoi ($25\;\mathrm{nm}$) | `96.56` | `1.0000` | `386.22` | Physical grain softening (`-3.44%`), seed asymmetry $+0.625\;\mathrm{mT}$ |
+| **Hard axis, `supervisor="off"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | locked | `1.0000` | `0.00` | Trapped on co-aligned pitchfork saddle for $|H_y| < H_K$ |
+| **Hard axis, `supervisor="auto"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | `0.0170` | `0.0002` | `0.228` | Detector 4b escapes unloading saddle; $< 0.4\%$ error vs $H_y/H_K$ across $[-95, +95]\;\mathrm{mT}$ |
+| **Hard axis, `supervisor="pbc_realistic"`** | Polycrystalline linear ramp | `0.2532` | `0.0025` | `0.283` | Smooth grain-induced tilt (`0` saddle escapes needed) |
+
+Full derivation, Control Room setup, interactive plots, and reproducible Python scripts are
+documented in {doc}`../tutorials/control-room-pbc-hysteresis-supervisor`.
+
 ## Four-lane analytical validation coverage
 
 | Analytical case | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Notes |
@@ -260,6 +286,7 @@ Worked scripts and per-mode tables are documented in
 | **Macrospin LLG / STT / DMI / thermal** | unit/reference oracles | CUDA FP64/FP32 precision-policy oracles | local C++ contracts PASS | local C++ contracts + CSR DMI 15-config parity (`<= 1.12e-15`) | Boltzmann macrospin statistics remain unverified |
 | **Modal Kittel & Kalinikos–Slavin** | unsupported (`semantic_only`) | unsupported (`semantic_only`) | source-visible / bounded fixtures | bounded open-airbox `cuDSS` (PR #539) / source-visible Floquet (PR #558) | see {doc}`../numerical-methods/eigensolvers/modal-validation` |
 | **Magnetoelastic (`G1`–`G8`) & pure-phonon (`elastic_only`)** | executed PASS (FP64) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | executed PASS (FP64 + 4-rank MPI `G8`) | executed PASS (RTX 4080 SUPER, parity `< 1e-14`) | see {doc}`../examples/magnetoelastic/index` and {doc}`qualification-status` |
+| **Stoner–Wohlfarth 2D-PBC uniaxial hysteresis** | unit/parity coverage | executed PASS (FP64, RTX 4080 SUPER: easy `98.44 mT`, hard `< 0.4%`, `fallback=0`) | unit/parity coverage | unit/parity coverage | see {doc}`../tutorials/control-room-pbc-hysteresis-supervisor` |
 | **Full-wave FIT surface gap-port TEM** | research-only CPU script | unsupported | research-only (Palace external reference) | unsupported | not promoted to public `ProblemIR` or GPU |
 
 ## Symbols and SI units

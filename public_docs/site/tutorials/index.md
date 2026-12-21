@@ -17,6 +17,13 @@ measure.
 - {doc}`control-room-fdm-relaxation` uses a regular grid.
 - {doc}`control-room-fem-relaxation` uses a mesh that follows the film boundary.
 
+## Hysteresis and magnetization reversal
+
+- {doc}`control-room-pbc-hysteresis-supervisor` compares unsupervised saddle
+  lock-in, online `auto` supervision, and `pbc_realistic` Voronoi grains along
+  the easy and hard axes of an infinite 2D-PBC uniaxial thin film, with
+  interactive loop, energy, and 2D texture figures.
+
 ## Spin waves and spintronics
 
 - {doc}`eigensolve` finds the lowest modes of a periodic strip in Python. It also
@@ -41,6 +48,7 @@ measure.
 
 control-room-fdm-relaxation
 control-room-fem-relaxation
+control-room-pbc-hysteresis-supervisor
 eigensolve
 control-room-spin-wave-dispersion
 control-room-magnonic-crystal-fmr

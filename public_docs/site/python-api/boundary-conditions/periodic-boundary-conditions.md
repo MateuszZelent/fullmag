@@ -211,6 +211,7 @@ FDM GPU executes periodic exchange stencils and periodic FFT demagnetization ker
 - Non-conformal opposite boundary meshes that lack paired vertex correspondence cannot form direct periodic master/slave constraints without conformal periodic meshing.
 - Nonzero wave-vector dispersion ($\mathbf{k}\neq\mathbf{0}$) requires `fm.FloquetBC` rather than `fm.PeriodicBC`.
 - `magnetostatic_bc="open_airbox_k0"` applies only to isolated-body `Eigenmodes` (`spin_wave_bc="free"`, $\mathbf{k}=\mathbf{0}$, `damping_policy="ignore"`) and is rejected on `FrequencyResponse`.
+- On ideal uniform 2D-PBC films swept exactly along a uniaxial easy or hard axis without edges or disorder, zero-torque saddle lock-in prevents reversal unless `HysteresisSupervisor` (`supervisor="auto"` or `"pbc_realistic"`) or an explicit transverse bias is enabled; see {doc}`/tutorials/control-room-pbc-hysteresis-supervisor`.
 
 (python-api-boundary-conditions-periodic-boundary-conditions-scientific-bibliography)=
 ## 12. Scientific bibliography
