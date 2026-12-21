@@ -95,7 +95,7 @@ fn p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode() {
         });
         let root = tempfile::tempdir().unwrap();
         let run = super::try_execute_fem_frequency_response_native_production_cpu(
-            &p, None, root.path(), None, &mut None, &None,
+            &p, None, Some(false), root.path(), None, &mut None, &None,
         ).expect("native production solve must succeed");
         assert!(run.is_some(), "no dense fallback for this test");
         for (index, frequency) in p.frequencies_hz.values_hz.iter().enumerate() {
