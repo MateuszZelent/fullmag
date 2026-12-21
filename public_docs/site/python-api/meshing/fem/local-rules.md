@@ -278,6 +278,14 @@ realized shared mesh and build report supply the solver input and evidence.
 | Validation errors | Rebind changed contact types, missing crossings, ambiguous anchors or scaled object frames. Lower a conflicting global or owner minimum explicitly. A disabled rule remains in the policy. |
 | Unsupported combinations | Use free tetrahedra for local 3D zones. Fixed swept layers, local FDM refinement and automatic isolated-air meshing with periodic pairs cannot satisfy this request. |
 
+Set the base size on each body with `body.mesh(maximum_element_size=...)`.
+A blank compatibility field in an imported scene leaves this size in
+effect. To check a multi-object model, compare each owner's effective
+body target with its volume field and transition. For a local rule,
+match the saved rule ID and the resolved hit ID after **Compute**.
+The background size, the segment lengths on a CAD curve and the longest
+edges of tetrahedra around the curve measure different things.
+
 (python-api-local-rules-discrete-realization)=
 ## How a selection reaches the mesh
 

@@ -109,6 +109,27 @@ Imported STL triangles do not provide this CAD history. Use a spatial
 rule for an imported surface. See the {doc}`Python example </python-api/meshing/fem/local-rules>`
 for reusable selectors.
 
+## Check the mesh used by Compute
+
+1. After **Build Domain from Selection**, open **Realized Size Fields**.
+   Record the crossing and edge IDs, their status, the number of cells
+   measured in each zone and the median longest tetrahedron edge.
+2. Save the project, export the editable Python and reopen it. Check the
+   body size, both rule IDs and the excluded arc. Keep the same penetration
+   and airbox for the comparison.
+3. Run **Compute**. Reopen **Realized Size Fields** for the current domain.
+   Publishing a solver mesh can change the generation ID even when all
+   node coordinates and elements are unchanged. Compare the current
+   measurements and the selected curves. A report from an earlier
+   generation describes the earlier build.
+
+In a solid 3 × 3 test with a 5 nm body target, a 2 nm centre rule and
+a 1.5 nm edge target, the median segment on the selected arc was 1.44 nm.
+The median longest edge of the 2,644 tetrahedra in the 4 nm band was
+2.45 nm. These measurements describe the line and its neighbourhood
+respectively. Three weak tetrahedra remained in the band. Inspect their
+locations before using the result for a convergence study.
+
 ## Expand to more crossings
 
 Choose **Refine layer pair** or Shift-click a marker to add a **Layer

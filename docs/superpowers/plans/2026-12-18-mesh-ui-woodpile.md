@@ -190,6 +190,9 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `bbd4faa911a95764358d8c24120f48488f7a6c8c` — [CI](https://github.com/MateuszZelent/fullmag/actions/runs/50689239468/job/156413029194) potwierdziło fazę, pochodną momentu, makrospin i test niejednorodnego Mₛ. Test DG0 trafił najpierw na odmowę `v3_unsupported_study`.
 - `002b390fa8eee6544ae924033e957d47b6d49d9f` — rozdzielono test publicznej odmowy mixed P1 v3 i kontrolę wewnętrznego przenoszenia współczynników z planu modalnego. Sprawdzono cztery selektory CI, obie mapy, przykłady, strukturę i granice dokumentacji. Wykonanie testów Rust wymaga CI.
 
+- `fb4f9c7c3cf7a4eb2808cd1749a97f003a394be5` — zapisano niezależny pomiar pochodnej momentu na całej siatce Ni i zależności wyniku od dokładności rozwiązania Poissona. CI tej rewizji zakończyło się 36 sukcesami i 14 pominięciami.
+- `36db6bf8c2892f70cce73bda397d95cf647561db` — wspólny odczyt limitów rozmiaru brył przez plan i raport. Przed poprawką trzy warianty pustego aliasu traciły pola i dwa warianty jawnego zera błędnie raportowały 2 nm. Po poprawce 87 testów przeszło, 13 pominięto, a 28 kontroli workflow i mapa 0102 przeszły. Testy z Gmsh włączono do CI. Na działającym pakiecie `6353198bc603c2895f8bfaf8b87b42f7a6925842` potwierdzono ponowny import reguł i dokładną zgodność FMMT z planem oraz próbkami Zarr po jednym kroku. [Pomiary i granice wniosku](../../validation/2026-12-19-woodpile-mesh-qualification.md#czy-compute-zachował-skrzyżowanie-i-wybraną-krawędź).
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

@@ -1156,6 +1156,63 @@ Zakres m_z wyniósł od −0,12329 do +0,12277. Celowo zadano
 `max_steps=1`. Zakończenie `max_steps` i `converged=false` nie oznacza
 równowagi. To inny materiał i pełne pręty, bez powłoki z modelu Ni.
 
+### Czy Compute zachował skrzyżowanie i wybraną krawędź?
+
+W próbie Chromium `7017e483dbcf4126be00a55121e6edc8` zapisano środkowe
+skrzyżowanie `L0:R1/L1:R1`, ręcznie wybrany łuk i jeden wykluczony łuk.
+Porównano projekt `.fms`, zapisany w nim edytowalny Python, jego ponowny
+import przez API i scenę nowej sesji. Obie reguły i ich parametry SI
+były identyczne. W tej sesji powtórzono Build i wykonano jeden krok
+relaksacji. Zestawienie dotyczy pakietu FEM CPU
+`6353198bc603c2895f8bfaf8b87b42f7a6925842`.
+
+| Okno pomiarowe | Tet4 w materiale | Tet4 w powietrzu | Mediana [nm] | P95 [nm] | Słabe | Nieprawidłowe |
+|---|---:|---:|---:|---:|---:|---:|
+| Rdzeń o promieniu 20 nm | 19 766 | 371 | 3,2585 | 3,7408 | 18 | 0 |
+| Strefa Edge o grubości 4 nm | 2 203 | 441 | 2,4514 | 2,8910 | 3 | 0 |
+
+Miarą jest najdłuższa krawędź każdego Tet4 w strefie. Okna nakładają się.
+Mediana 1,4377 nm w tabeli wyboru 3D dotyczy wyłącznie odcinków na łuku.
+W obu strefach minimalny mean ratio wyniósł 0,02027. Zagęszczenie nie
+usunęło wszystkich słabych elementów. Lista grup w rdzeniu jest skrócona.
+
+Przed Compute domena miała generację `15264416089384891332`. Po publikacji
+wyniku miała generację `6047676344591086814`. Każdy raport wskazywał swoją
+aktualną generację. Trzy bufory FMMT v2 z przeglądarki, powtórzonego
+Build i ponownego odczytu po Compute zawierały te same 7 051 296 bajtów.
+Ich SHA-256 wynosi `67eb59f97cbbd5c978d980d0aacde4a9646774080d10184c786bed57f0488bc3`.
+Porównano z planem wszystkie współrzędne, typy, indeksy, offsety, numery
+globalne, role ścian i markery materiału oraz pełne rekordy pomiarowe obu
+reguł. Zgodne były 25 524 węzły, 152 517 Tet4 i 26 334 trójkąty granic.
+W materiale było 20 632 aktywnych węzłów i 92 140 Tet4.
+
+Z planu niezależnie odtworzono [binarny skrót v3 oraz skrót v2 z JSON](../../crates/fullmag-ir/src/mesh_hints.rs).
+Pierwszy identyfikuje topologię w widoku, drugi trafia do metadanych
+przez `topology_fingerprint_v6`. Odtworzono też [podpis solvera](../../crates/fullmag-runner/src/artifacts.rs)
+`solver_mesh_signature`. Porównanie różnych formatów skrótu wprost
+prowadziłoby tu do fałszywego alarmu.
+
+Polecenie `fm-b8d821bd-f6bc-4399-bbf2-43dae0d26502` i próba
+`run-live-5a8c705659f256d5643293c0b772cb28b1e50c6e190bbfee7f57d862e4e34338`
+zakończyły się poprawnie, kod procesu 0. Użyto tego samego materiału
+i wymuszonego FEM CPU double strict co w kontroli powyżej. Po jednym
+zaakceptowanym kroku PG-BB energia zmalała z 91,9369 do 88,7754 aJ,
+a μ₀ max ‖m × H_eff‖ z 280,462 do 115,796 mT. Zakres m_z wyniósł
+od −0,12479 do +0,12259. Początkowe i końcowe m są zgodne bajtowo z Zarr
+po uwzględnieniu porządku składowych. Sprawdzono normy, średnie ważone
+objętością i bilans energii. Zakończenie `max_steps` z `converged=false`
+potwierdza wyłącznie przepływ danych i jeden krok. Próba nie kwalifikuje
+równowagi ani widma powłoki Ni.
+
+Porównanie pokazało też, że źródło limitu objętościowego 5 nm zmieniło się
+z domyślnego na jawne po uzupełnieniu przez importer pustego aliasu
+`hmax`. Przy jednym obiekcie limit odziedziczony miał tę samą wartość.
+Na dwóch właścicielach z różnymi limitami odtworzono utratę pól 2 i 8 nm
+oraz stref przejścia. [Test regresji](../../packages/fullmag-py/tests/test_mesh_bulk_fields.py)
+sprawdza uzgodnienie planu z raportem po poprawce. [Test z dwiema kulami](../../packages/fullmag-py/tests/test_shared_domain_body_hmax.py)
+mierzy oddzielnie efekt zamiany limitów 6 i 18 nm. Powyższy przebieg
+Compute pochodzi sprzed tej poprawki.
+
 ## Identyfikatory prób
 
 | Kontrola | Identyfikator operacji |
