@@ -328,6 +328,37 @@ describe("ProjectDocumentController", () => {
       await next.open({ bytes: new Uint8Array([1]), fileName: "other.fms" });
       expect(next.getScriptImportNotice()).toBeNull();
     });
+
+    it("keeps state loading and leaves no fidelity notice until activate succeeds (and clears notice on activation failure)", async () => {
+      const api = apiFor();
+      const controller = new ProjectDocumentController(api);
+      const statesDuringActivate: string[] = [];
+      let noticeDuringActivate: unknown = "unset";
+      const response = await controller.createFromScript(request, async () => {
+        statesDuringActivate.push(controller.getSnapshot().state);
+        noticeDuringActivate = controller.getScriptImportNotice();
+        return {
+          projectId: "project-script",
+          verifyCurrent: async () => undefined,
+          readSceneDocument: async () => ({}),
+        };
+      });
+      expect(response.project_id).toBe("project-script");
+      expect(statesDuringActivate).toEqual(["loading"]);
+      expect(noticeDuringActivate).toBeNull();
+      expect(controller.getSnapshot().state).toBe("ready");
+      expect(controller.getScriptImportNotice()?.projectId).toBe("project-script");
+
+      const failing = new ProjectDocumentController(apiFor());
+      await expect(
+        failing.createFromScript(request, async () => {
+          throw new Error("activation aborted");
+        }),
+      ).rejects.toThrow("activation aborted");
+      expect(failing.getSnapshot().state).toBe("error");
+      expect(failing.getSnapshot().resource?.archive_base64).toBe(fromScriptResource().archive_base64);
+      expect(failing.getScriptImportNotice()).toBeNull();
+    });
   });
 
   it("creates a project through the resource facade and exposes a ready snapshot", async () => {

@@ -6794,8 +6794,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     return this.expectedApiInstance;
   }
 
-  private rewritePath(path: string): string {
-    return rewriteSessionScopedApiPath(path, this.activeSessionId);
+  private rewritePath(path: string, sessionIdOverride?: string | null): string {
+    return rewriteSessionScopedApiPath(path, sessionIdOverride ?? this.activeSessionId);
   }
 
   private requireApiInstanceCurrent(): void {
@@ -6810,7 +6810,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6825,7 +6825,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T | null> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6845,7 +6845,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<PendingJsonResourceResult<T>> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6910,7 +6910,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.POST(this.rewritePath(path) as never, {
+    const result = await this.transport.POST(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -6955,7 +6955,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -6978,7 +6978,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -7005,7 +7005,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PUT(this.rewritePath(path) as never, {
+    const result = await this.transport.PUT(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -7026,7 +7026,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       path,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -7048,7 +7048,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),

@@ -69,6 +69,7 @@ import {
   type StageRecoverySettingsRequest,
 } from "./stageRecoveryDialogRequest";
 import { LimitApprovalNotice } from "./LimitApprovalNotice";
+import { ScriptImportNoticeControl } from "./ScriptImportNoticeControl";
 import { DataPreviewDialog } from "./DataPreviewDialog";
 import { MaterialLibraryDialog } from "./MaterialLibraryDialog";
 import { RegistryInspectorDialog } from "./RegistryInspectorDialog";
@@ -746,6 +747,7 @@ function NoSessionAppMenuBar({
         </>
       )}
       <div className="fm-header__actions">
+        <ScriptImportNoticeControl />
         <ProjectDocumentStatus />
         {homeVisible ? null : <WorkspaceFullscreenButton />}
       </div>
@@ -982,6 +984,7 @@ function SessionAppMenuBar({
 
       <div className="fm-header__actions">
         <LimitApprovalNotice />
+        <ScriptImportNoticeControl />
         <ProjectDocumentStatus />
         {homeOpen ? null : <WorkspaceFullscreenButton />}
       </div>
