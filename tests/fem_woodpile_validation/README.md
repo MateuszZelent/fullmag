@@ -301,5 +301,12 @@ w `Ni-28.fmce`, topologie z obu przebudów w `Ni-A.fmmt` i `Ni-B.fmmt`
 oraz odpowiednie dane JSON zgodnie z opisem w `verify_ni_edges.py`.
 Uruchom ten skrypt w katalogu z pomiarami, z włączonymi asercjami.
 Porównuje zamknięte przecięcie w środku i osiem przecięć kontrolnych.
+Domyślnie odtwarza wciśnięcie 410 nm. Dla próby 430 nm zmień
+`penetration` w obu skryptach. Pobierz ponownie katalog CAD, a w B
+wskaż cztery nowe łuki zewnętrzne środkowego skrzyżowania warstw 2 i 3.
+Dla nowej pary użyj osobnego katalogu i opcji `--penetration-nm 430`.
+Wyszukiwanie obejmuje połowę wciśnięcia z zapasem 6 nm po każdej stronie.
+Dopiero zgodność z równaniami obu elips kwalifikuje punkty. Każda próba
+porównuje dwie siatki przy stałej geometrii i wymaga kompletu 172 pętli CAD.
 [Raport](../../docs/validation/2026-12-19-woodpile-mesh-qualification.md) rozdziela wyniki pomiaru geometrii,
 siatkowania i obliczeń.

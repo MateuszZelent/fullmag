@@ -20,6 +20,31 @@ def _slow_teardown(case):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_ni_edges_cover_full_moving_intersection_and_all_controls(self):
+        from verify_ni_edges import loops
+
+        for depth in (410., 430.):
+            # The four ellipse extrema of each outer crossing alternate in z.
+            # At 430 nm the top and bottom escape the original 211 nm window.
+            r = 155 * math.sqrt(1 - ((depth - 380) / 380) ** 2)
+            xyz, edges, perimeters = [], [], {}
+            for i, x in enumerate((-1000, 0, 1000)):
+                for j, y in enumerate((-1000, 0, 1000)):
+                    start = len(xyz)
+                    middle = -250 * math.sqrt(2)
+                    xyz.extend([(x, y + r, middle + depth / 2), (x + r, y, middle - depth / 2),
+                                (x, y - r, middle + depth / 2), (x - r, y, middle - depth / 2)])
+                    edges.extend((start + n, start + (n + 1) % 4) for n in range(4))
+                    perimeters[((2, i, 0), (3, j, 0))] = {n: math.hypot(math.sqrt(2)*r, depth)
+                                                         for n in range(4)}
+            stats = loops((np.array(xyz), np.array(edges)), perimeters, penetration_nm=depth)
+            self.assertEqual(len(stats), 9)
+            for loop in stats.values():
+                self.assertEqual(loop["segments"], 4)
+                self.assertAlmostEqual(loop["ratio"], 1.)
+            with self.assertRaises((ValueError, AssertionError)):
+                loops((np.array(xyz), np.array(edges)), perimeters, penetration_nm=760.)
+
     def test_worker_teardown_within_budget_keeps_original_diagnostic(self):
         from qualify import bounded_trial
 

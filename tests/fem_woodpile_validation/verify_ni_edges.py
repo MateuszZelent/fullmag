@@ -5,6 +5,7 @@ Run in a directory with Ni-28.fmce (CAD catalog), Ni-{A,B}.fmmt
 The two JSON objects hold the unmodified API resources and the SHA-256
 of the corresponding FMMT bytes. All measurements below are in nm.
 """
+import argparse
 from collections import defaultdict
 from hashlib import sha256
 from itertools import combinations
@@ -17,16 +18,24 @@ from scipy.sparse.csgraph import connected_components
 
 
 CENTERS = [np.arange(4 - i // 2 % 2) * 1000 - (3 - i // 2 % 2) * 500 for i in range(8)]
-Z = [(i // 2 - 1.5) * 500 * np.sqrt(2) + (i % 2 - .5) * 350 for i in range(8)]
 
 
-def residual(points, layer, rod, inset):
+def layer_heights(penetration_nm):
+    spacing = 760 - penetration_nm
+    repeat = 500 * np.sqrt(2)
+    if not 0 < spacing < repeat:
+        raise ValueError("the two Ni sublayers must stay within the pair repeat")
+    return [(i // 2 - 1.5) * repeat + (i % 2 - .5) * spacing for i in range(8)]
+
+
+def residual(points, layer, rod, inset, z):
     distance = points[:, layer % 2] - CENTERS[layer][rod]
-    height = points[:, 2] - Z[layer]
+    height = points[:, 2] - z[layer]
     return np.abs(np.hypot(distance / (155 - inset), height / (380 - inset)) - 1)
 
 
-def intersections():
+def intersections(*, penetration_nm=410.):
+    z = layer_heights(penetration_nm)
     data = Path("Ni-28.fmce").read_bytes()
     assert data[:4] == b"FMCE"
     start = 8 + int.from_bytes(data[4:8], "little")
@@ -43,7 +52,7 @@ def intersections():
             for inset in (0, 30)
             for layer in range(8)
             for rod in range(len(CENTERS[layer]))
-            if residual(curve, layer, rod, inset).max() < .003
+            if residual(curve, layer, rod, inset, z).max() < .003
         ]
         assert len(hits) == 2 and hits[0][0] + 1 == hits[1][0] and hits[0][2] == hits[1][2]
         length = np.linalg.norm(np.diff(curve, axis=0), axis=1).sum()
@@ -74,16 +83,19 @@ def read_mesh(name, selected):
     return p, np.unique(np.sort(pairs, axis=1), axis=0)
 
 
-def loops(mesh, groups):
+def loops(mesh, groups, *, penetration_nm=410.):
+    z = layer_heights(penetration_nm)
     points, links = mesh
     stats = {}
     for i, x in enumerate(CENTERS[2]):
         for j, y in enumerate(CENTERS[3]):
             # Only use the straight spans near this joint, away from the rounded ends.
             mask = (np.abs(points[:, 0] - x) < 156) & (np.abs(points[:, 1] - y) < 156)
-            mask &= np.abs(points[:, 2] - (Z[2] + Z[3]) / 2) < 211
+            # The intersection reaches half the penetration on either side
+            # of the midpoint. Keep the 6 nm search margin of the 410 nm case.
+            mask &= np.abs(points[:, 2] - (z[2] + z[3]) / 2) < penetration_nm / 2 + 6
             nearby = points[mask]
-            mask[mask] = (residual(nearby, 2, i, 0) < .003) & (residual(nearby, 3, j, 0) < .003)
+            mask[mask] = (residual(nearby, 2, i, 0, z) < .003) & (residual(nearby, 3, j, 0, z) < .003)
             segments = links[mask[links].all(axis=1)]
             ids, inverse, degrees = np.unique(segments, return_inverse=True, return_counts=True)
             assert len(ids) >= 3 and (degrees == 2).all()
@@ -101,10 +113,13 @@ def loops(mesh, groups):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run with assertions enabled")
-    curves = intersections()
-    before = loops(read_mesh("Ni-A", ()), curves)
-    after = loops(read_mesh("Ni-B", curves[((2, 1, 0), (3, 1, 0))]), curves)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--penetration-nm", type=float, default=410., help="outer overlap inside each pair in nm")
+    depth = parser.parse_args().penetration_nm
+    curves = intersections(penetration_nm=depth)
+    before = loops(read_mesh("Ni-A", ()), curves, penetration_nm=depth)
+    after = loops(read_mesh("Ni-B", curves[((2, 1, 0), (3, 1, 0))]), curves, penetration_nm=depth)
     for joint, baseline in before.items():
         change = after[joint]["median_nm"] / baseline["median_nm"] - 1
         assert (change <= -.2 if joint == "1/1" else abs(change) <= .15), (joint, change)
-    print(json.dumps({"A": before, "B": after}, indent=2, allow_nan=False))
+    print(json.dumps({"penetration_nm": depth, "A": before, "B": after}, indent=2, allow_nan=False))
