@@ -38,7 +38,7 @@ python -B scripts/test_docker_container_runtime_recovery.py -v
 python -B scripts/test_docker_pending_admission_build.py -v
 python -B scripts/test_docker_dev_recovery_build.py -v
 python -B scripts/test_docker_volume_claimed_interruption.py -v
-PYTHONPATH=scripts python -B -m unittest -v test_docker_observed_exit test_docker_volume_stop_diagnostic_relay
+PYTHONPATH=scripts python -B -m unittest -v test_docker_observed_exit test_docker_observed_exit_settlement test_docker_volume_stop_diagnostic_relay
 python -B scripts/test_docker_volume_no_spawn_cancellation.py -v
 python -B scripts/test_docker_volume_container_recovery.py -v
 python -B scripts/test_linux_native_device_preparation.py -v

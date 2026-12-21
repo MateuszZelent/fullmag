@@ -757,6 +757,49 @@ Nadzór startu odczytuje receipt PID 1 przez kanoniczne `runtime_service.process
 Każdy wariant wymaga zakończonego API, braku żywych procesów i aktywnych lease’ów oraz zwolnionych rezerwacji hosta. Bezpośrednio przed zapisem journalu komenda ponownie pobiera dowody i porównuje receipt oraz surowe piny `OWNER`; drift przerywa operację. Po zatrzymaniu weryfikuje niezmienionego ownera. Sam stop nie odzyskuje GPU, nie zmienia ownera i nie powtarza skryptu; dalszy start nadal podlega natywnym bramkom recovery. Obserwacja nieznana lub aktywne zasoby blokują komendę.
 Stara komenda odtwarzania przez hostowy receipt DEV odmawia wykonania.
 
+#### Zakończony worker v4 z zachowaną obserwacją procesu
+
+Gdy po `Start` worker zakończył się błędem, a jego nadzorca nie zdążył zapisać
+potwierdzenia zakończenia, zachowaj działający kontener i jego przestrzenie
+nazw. Restart przed weryfikacją może uniemożliwić potwierdzenie dowodu.
+Plik `owner.v2.json` rozpoznawaj po polu `schema_version`. Wersja v4 wymaga
+właściciela, tożsamości procesu, wyniku `wait` oraz potwierdzenia zakończenia
+drzewa procesów. Przerwanie v3 i brak dowodu wyjścia mają inne znaczenie.
+
+W Linux DEV użyj faz programu `scripts/docker_volume_claimed_interruption.py`
+w wybranym worktree. Każda faza wymaga tych samych identyfikatorów kontenera,
+obrazu, runu oraz zadania i tych samych skrótów dokumentu procesu i właściciela.
+Program sprawdza diagnostyczny stan API, oryginalny kontener i pakiet, pojedynczą
+zajętą rezerwację, próbę i jej historię. Uruchom `--help`, aby odczytać nazwy opcji.
+
+1. `collect-observed-exit` wymaga też unikatowego `--collection-id` w formacie
+   32 małych cyfr szesnastkowych. Zachowaj ścieżkę i SHA-256 pliku `build-pin.json`.
+   W razie potrzeby zbuduj i opublikuj zgodny pakiet w tej samej usłudze
+   przez `scripts/docker_dev_recovery_build.py` z `--diagnostic-api-only` oraz
+   obiema wartościami `--claimed-build-pin` i `--claimed-build-pin-sha256`.
+   Samo zbudowanie lub opublikowanie pakietu nie zwalnia rezerwacji.
+2. `verify-observed-exit` wymaga obu powyższych wartości oraz
+   `--package-receipt-sha256` z zainstalowanego pakietu. Natywny nadzorca
+   weryfikuje zapis pod blokadami usługi bez publikacji wyniku zadania.
+   Kontroler porównuje skróty danych sprzed sprawdzenia i po nim. Zachowaj
+   `attempt` oraz `terminal_sha256` z wyniku `verified`.
+3. `settle-observed-exit` wymaga identycznych wejść oraz tych dwóch wartości
+   jako `--verification-attempt` i `--verification-sha256`. Nadzorca zapisuje
+   potwierdzenie wyjścia, archiwizuje cztery dokumenty, oznacza zadanie jako
+   zakończone błędem i zwalnia zasoby na podstawie oryginalnego dowodu.
+   Kontroler wymaga zgodności wpisu końcowego, katalogu, rezerwacji oraz
+   treści dowodu zwolnienia zasobów. Operacja nie uruchamia kolejnego Solve.
+4. Dopiero wynik `settled` z `retry_scheduled=false` pozwala przejść do
+   podglądu `stop-diagnostic-volume`. Sprawdź stan grupy i zapisane wyniki po
+   wznowieniu bez argumentu skryptu. Ewentualne niepowodzenie numeryczne
+   pierwotnego Solve nadal pozostaje niepowodzeniem.
+
+Zmiana wejść, niepełne dowody, aktywny proces lub niezgodność rejestru
+wykluczają potwierdzenie. Przy wyniku nieznanym zachowaj identyfikator
+operacji i jej blokadę do sprawdzenia stanu. Nie powtarzaj zapisu na podstawie
+samego braku odpowiedzi. Kontroler ponawia tylko odczyt zajętej blokady,
+maksymalnie przez 30 sekund.
+
 #### Diagnostyczny stop po udanym przygotowaniu, bez Start
 
 Gdy przygotowanie FEM zakończyło się exit 0, lecz runtime jest Failed przed

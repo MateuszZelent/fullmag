@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Collect authority and explicitly prepare one dead Started claim interruption.
+"""Collect a dead worker claim and explicitly prepare or settle its evidence.
 
 Collection preserves the lease, consumed launch gate, catalog and results.
 Explicit prepare invokes native quarantine with fresh namespace admission.
-Neither phase stops containers, publishes packages, starts runtime or Solve.
+An observed v4 wait has its own verification and no-dispatch settlement.
+No phase stops containers, publishes packages, starts runtime or Solve.
 """
 from __future__ import annotations
 
@@ -692,19 +693,28 @@ def prepare_request(args):
         return dict(result, operation_root=operation['root'])
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['collect-build-pin', 'collect-observed-exit', 'collect-request', 'prepare-request', 'verify-prepare'])
+    from docker_volume_observed_exit import run as observed_exit
+
+    actions = {'collect-build-pin': collect_build_pin, 'collect-observed-exit': collect_build_pin,
+               'collect-request': collect_request, 'prepare-request': prepare_request,
+               'verify-prepare': prepare_request, 'verify-observed-exit': observed_exit,
+               'settle-observed-exit': observed_exit}
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('phase', choices=list(actions))
     parser.add_argument('--source-root', type=Path, required=True)
     parser.add_argument('--use-installed-package', action='store_true')
     for name in ('backend-container-id', 'image-id', 'process-receipt-sha256', 'owner-sha256'):
         parser.add_argument('--'+name, required=True)
     for name in ('collection-id', 'run-id', 'task-id', 'claimed-build-pin', 'claimed-build-pin-sha256', 'candidate-basename', 'candidate-receipt-sha256', 'request-id', 'request-path', 'request-sha256'):
         parser.add_argument('--'+name)
+    for name in ('package-receipt-sha256', 'verification-attempt', 'verification-sha256'):
+        parser.add_argument('--'+name)
     args = parser.parse_args(argv)
+    action = actions[args.phase]
+    if action is not observed_exit and any(value is not None for value in (
+            args.package_receipt_sha256, args.verification_attempt, args.verification_sha256)):
+        parser.error('Installed package and verification receipts require an observed exit phase')
     try:
-        action = {'collect-build-pin': collect_build_pin, 'collect-observed-exit': collect_build_pin,
-                  'collect-request': collect_request,
-                  'prepare-request': prepare_request, 'verify-prepare': prepare_request}[args.phase]
         print(json.dumps(action(args), sort_keys=True))
         return 0
     except (BuildControlError, ValueError, KeyError, OSError) as error:
