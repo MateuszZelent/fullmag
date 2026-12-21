@@ -797,14 +797,16 @@ public:
 
     fullmag_fem_step_stats snapshot(const std::vector<double> &m)
     {
+        const int upload_status =
+            fullmag_fem_backend_upload_magnetization_f64(handle_, m.data(), m.size());
         check(
-            fullmag_fem_backend_upload_magnetization_f64(handle_, m.data(), m.size()) ==
-                FULLMAG_FEM_OK,
+            upload_status == FULLMAG_FEM_OK,
             std::string("upload m for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         fullmag_fem_step_stats stats{};
+        const int snapshot_status = fullmag_fem_backend_snapshot_stats(handle_, &stats);
         check(
-            fullmag_fem_backend_snapshot_stats(handle_, &stats) == FULLMAG_FEM_OK,
+            snapshot_status == FULLMAG_FEM_OK,
             std::string("snapshot for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         return stats;
@@ -813,12 +815,10 @@ public:
     std::vector<double> field()
     {
         std::vector<double> result(kFieldLength, 0.0);
+        const int copy_status = fullmag_fem_backend_copy_field_f64(
+            handle_, interaction_observable(interaction_), result.data(), result.size());
         check(
-            fullmag_fem_backend_copy_field_f64(
-                handle_,
-                interaction_observable(interaction_),
-                result.data(),
-                result.size()) == FULLMAG_FEM_OK,
+            copy_status == FULLMAG_FEM_OK,
             std::string("copy field for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         return result;
@@ -854,9 +854,10 @@ public:
         plan.external_field_am[0] = 0.0;
         plan.external_field_am[1] = 5.0e5;
         plan.external_field_am[2] = 0.0;
-        check(
-            fullmag::fem::initialize_backend_runtime(ctx_, plan, error_),
-            "direct Armijo transaction fixture initialization failed: " + error_);
+        // Function arguments have no guaranteed left-to-right evaluation order.
+        // Capture the return value before reading the diagnostic out-parameter.
+        const bool initialized = fullmag::fem::initialize_backend_runtime(ctx_, plan, error_);
+        check(initialized, "direct Armijo transaction fixture initialization failed: " + error_);
         original_demag_rtol_ = ctx_.demag.solver.relative_tolerance;
         current_stats_ = snapshot(current_m_, "ordinary current");
         previous_h_demag_ = ctx_.demag.h_xyz;
@@ -877,11 +878,11 @@ public:
     {
         error_.clear();
         fullmag_fem_step_stats stats{};
+        const int status = fullmag::fem::relaxation::upload_and_snapshot(
+            ctx_, magnetization, stats, "direct Armijo transaction", label, error_);
         check(
-            fullmag::fem::relaxation::upload_and_snapshot(
-                ctx_, magnetization, stats, "direct Armijo transaction", label, error_) ==
-                FULLMAG_FEM_OK,
-            std::string("direct Armijo transaction snapshot failed: ") + error_);
+            status == FULLMAG_FEM_OK,
+            std::string("direct Armijo transaction snapshot failed at ") + label + ": " + error_);
         return stats;
     }
 

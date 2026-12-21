@@ -479,6 +479,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
         for name, source, marker in (
             ("fem_relaxation_source_contract", "relaxation_source_contract",
              "PASS: FEM relaxation source contract"),
+            ("fem_demag_fem_bem_contract", "demag_fem_bem_contract",
+             "PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual"),
             ("fem_relaxation_energy_derivative_contract", "relaxation_energy_derivative_contract",
              "PASS: FEM relaxation energy derivative matrix"),
             ("fem_mesh_space_preparation_contract", "mesh_space_preparation_contract",

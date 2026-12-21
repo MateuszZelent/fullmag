@@ -45,6 +45,43 @@ void check_near(double actual, double expected, double tol, const char *msg) {
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+#ifdef MFEM_USE_MPI
+void fem_bem_accepts_exact_initial_dirichlet_solution() {
+    // All four P1 nodes of a single tetrahedron are prescribed. The FK
+    // Dirichlet correction therefore starts with A = I and x = b != 0.
+    fullmag::fem::Context ctx;
+    ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_GMRES;
+    ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+    ctx.demag.solver.relative_tolerance = 1.0e-10;
+    ctx.demag.solver.has_absolute_tolerance = 1;
+    ctx.demag.solver.absolute_tolerance = 1.0e-14;
+    ctx.demag.solver.max_iterations = 500;
+    mfem::SparseMatrix op(4, 4);
+    mfem::Vector rhs(4);
+    for (int i = 0; i < 4; ++i) {
+        op.Add(i, i, 1.0);
+        rhs(i) = std::ldexp(i % 2 == 0 ? 1.0 : -1.0, i - 12);
+    }
+    op.Finalize();
+    mfem::Vector solution(rhs);
+    fullmag::fem::FemBemHypreCache *cache = nullptr;
+    int iterations = -1;
+    double residual = -1.0;
+    std::string error;
+    setenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER", "hypre", 1);
+    const bool ok = fullmag::fem::solve_demag_fem_bem_sparse_system(
+        ctx, op, rhs, solution, iterations, residual, cache, error);
+    unsetenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+    fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+    check(ok, error.c_str());
+    check(iterations == 0 && residual == 0.0,
+          "exact FK Dirichlet data must be certified without an iteration");
+    for (int i = 0; i < 4; ++i) {
+        check(solution(i) == rhs(i), "exact FK Dirichlet data must stay unchanged");
+    }
+}
+#endif
+
 void fem_bem_rejects_one_iteration_candidate_without_publishing_it() {
     fullmag::fem::Context ctx;
     ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
@@ -1231,6 +1268,9 @@ void fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized() {
 
 int main() {
 #if FULLMAG_HAS_MFEM_STACK
+#ifdef MFEM_USE_MPI
+    fem_bem_accepts_exact_initial_dirichlet_solution();
+#endif
     fem_bem_rejects_one_iteration_candidate_without_publishing_it();
     fem_bem_neumann_rhs_zeros_every_gauge_dof();
     fem_bem_neumann_rhs_rejects_invalid_gauge_lists();
@@ -1268,5 +1308,8 @@ int main() {
     fem_bem_neumann_rhs_is_owned_by_rhs_module();
     fem_bem_gpu_solver_helpers_are_guarded_from_cpu_builds();
     fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized();
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    std::puts("PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual");
+#endif
     return 0;
 }

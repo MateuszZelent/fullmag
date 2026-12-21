@@ -394,6 +394,18 @@ solver kind, iteration count, residual, relative/absolute tolerance, and
 maximum iterations. Last-attempt iteration/residual telemetry remains
 available for diagnosis, but the failed field is never current solver state.
 
+For the CPU Fredkin–Koehler Dirichlet correction, a mesh with all nodes
+on the boundary can start at the exact imposed solution. When HYPRE returns
+zero iterations, recompute the residual using the original host matrix,
+the candidate and the right-hand side. Check that the norms are finite and
+apply the same residual thresholds and iteration cap before publication.
+A solver flag left unset in this case cannot by itself invalidate an
+independent residual check. The regression in
+`backends/fem/tests/demag_fem_bem_contract.cpp` uses nonzero Dirichlet data
+and a unit matrix, alongside a failed iteration with no publication.
+This preserves the existing field model and the Python and ProblemIR solver
+settings. It has no effect on a CUDA execution decision.
+
 #### Independent GPU residual check and qualification boundary
 
 At source revision `53a5d5171e06db3c4950511d4523f872f58317f1`, a reported

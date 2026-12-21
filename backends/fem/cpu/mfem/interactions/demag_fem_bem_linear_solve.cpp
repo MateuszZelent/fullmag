@@ -324,6 +324,11 @@ bool solve_demag_fem_bem_sparse_system(
     DemagLinearSolveResult result;
     result.solver_kind = solver_kind;
     result.solver_reported_converged = solver_reported_converged;
+    // Hypre can leave the convergence flag unset for an exact initial guess.
+    // The independently recomputed Ax-b still has to pass the configured limits.
+    result.residual_independently_certified =
+        iterations == 0 && std::isfinite(rhs_norm) &&
+        std::isfinite(absolute_residual) && std::isfinite(candidate.Norml2());
     result.iterations = iterations;
     result.relative_residual = relative_residual;
     result.has_absolute_residual = true;

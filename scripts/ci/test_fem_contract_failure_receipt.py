@@ -68,6 +68,7 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             "fem_accepted_control_checkpoint_cpu",
             "fem_relaxation_source_contract",
             "fem_relaxation_energy_derivative_contract",
+            "fem_demag_fem_bem_contract",
             "fem_mesh_space_preparation_contract",
             "fem_plan_fields_contract",
             "fem_contract_validation",

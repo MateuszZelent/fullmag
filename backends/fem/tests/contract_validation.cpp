@@ -8,6 +8,7 @@
 
 #include "fullmag_fem.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,11 +85,19 @@ static fullmag_fem_plan_desc make_plan(const std::vector<double> &m0) {
     return plan;
 }
 
+static void check_create_diagnostic(const char *needle) {
+    const char *error = fullmag_fem_backend_last_error(nullptr);
+    if (error == nullptr || std::strstr(error, needle) == nullptr) {
+        std::fprintf(stderr, "FAIL: expected '%s', got '%s'\n",
+                     needle, error == nullptr ? "<no diagnostic>" : error);
+        std::exit(1);
+    }
+}
+
 static void expect_create_error(fullmag_fem_plan_desc &plan, const char *needle) {
     fullmag_fem_backend *handle = fullmag_fem_backend_create(&plan);
     check(handle == nullptr, "fullmag_fem_backend_create should reject invalid plan");
-    const char *error = fullmag_fem_backend_last_error(nullptr);
-    check(error != nullptr && std::strstr(error, needle) != nullptr, needle);
+    check_create_diagnostic(needle);
 }
 
 static void expect_create_v3_error(
@@ -96,8 +105,7 @@ static void expect_create_v3_error(
     const char *needle) {
     fullmag_fem_backend *handle = fullmag_fem_backend_create_v3(&plan, nullptr);
     check(handle == nullptr, "fullmag_fem_backend_create_v3 should reject invalid plan");
-    const char *error = fullmag_fem_backend_last_error(nullptr);
-    check(error != nullptr && std::strstr(error, needle) != nullptr, needle);
+    check_create_diagnostic(needle);
 }
 
 int main() {
@@ -147,20 +155,25 @@ int main() {
     adaptive.dt_initial = 1e-13;
     adaptive.dt_min = 1e-16;
     adaptive.dt_max = 1e-10;
-    adaptive.safety = 1.0;
     adaptive.growth_limit = 2.0;
     adaptive.shrink_limit = 0.2;
     adaptive.max_reject = 50;
 
     plan = make_plan(m0);
     plan.adaptive_config = &adaptive;
-    expect_create_error(plan, "0 < safety < 1");
+    for (double safety : {
+             0.0,
+             std::nextafter(1.0, std::numeric_limits<double>::infinity()),
+             std::numeric_limits<double>::infinity(),
+             std::numeric_limits<double>::quiet_NaN()}) {
+        adaptive.safety = safety;
+        expect_create_error(plan, "adaptive_config.safety must be finite and satisfy 0 < safety <= 1");
+    }
 
-    adaptive.safety = 0.9;
+    // The inclusive limit must reach the next invalid field before MFEM starts.
+    adaptive.safety = 1.0;
     adaptive.max_reject = 0;
-    plan = make_plan(m0);
-    plan.adaptive_config = &adaptive;
-    expect_create_error(plan, "max_reject");
+    expect_create_error(plan, "adaptive_config.max_reject must be > 0");
 
     fullmag_fem_plan_desc_v2 rotated_open = {};
     rotated_open.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
