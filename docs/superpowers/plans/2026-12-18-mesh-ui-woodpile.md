@@ -198,6 +198,10 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 
 - `3af50354a6f589faba2e5b5a2974d41bebd2815a` — [testy Pythona w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50702356801/job/156454401403) potwierdziły na siatkach Gmsh zamianę rozmiarów 6 i 18 nm między dwiema bryłami, strefę złej jakości i markery regionu. Ponowiono analizę kroku 22 na archiwalnym polu Ni. Weryfikacja obejmuje dwie tolerancje kierunku PG-BB, 18 obliczeń Poissona, 391 długości kroku w kontroli, kontrolę 60-cyfrową i pięć prób z uszkodzonymi danymi. Nie odblokowuje to kwalifikacji natywnej.
 
+- `26cc7902947c15d765fe09407241b4a5d5a91e75` — zapis pomiarów Armijo i naprawa odnośnika do eksportera polityki solvera. [CI](https://github.com/MateuszZelent/fullmag/actions/runs/50705592335) potwierdziło 36 zadań po ponowieniu instalacji przy HTTP 403, 14 zadań pominięto.
+- `0bfaae35b08b556dfe9125543ecac3aaa064d0d4` — publikacja logów weryfikacji przez przypięty kontroler pod blokadą katalogu. Test wykazał uruchamianie oddzielnego kontenera zapisu poza procesem właściciela. Po poprawce przeszły 92 testy blokad i kontroli weryfikacji.
+- `d2957d3ffda47e4834f029c1800f9eebf1bf1a8c` — jednorazowa obsługa próby `737f1d03e5ab4fffbf77035d11e22bc7` po udzieleniu wyjątku przez użytkownika. Jedenaście testów sprawdziło m.in. odmowę przy obcym właścicielu, zmianie dowodów i trwającym procesie oraz wznowienie po błędzie synchronizacji. Sprawdzono tylko wybrane środowisko i przypięty podgląd `dc5ead0a0704058761ef3e262bca14cd18c9e6fc79e026b25410aa8e1317e1f1`. Oryginalny kontroler zwolnił blokadę po zapisie `failed-confirmed`, bez kodu wyjścia i bez kwalifikacji. SHA-256 terminala `5851bb056b089c51d0a47831e8fb951c530d54ea07c1431dfe5668d6c9812708`. Odczyt potwierdził oryginalny raport i niezmieniony poprzedni sukces. Wycofano zużytą receptę z bieżących źródeł. Pozostawiono trwałą ochronę zapisu logów. Na WSL zweryfikowano archiwa sześciu bezczynnych sesji, sceny, oba warianty skryptów i wejściowe tablice.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

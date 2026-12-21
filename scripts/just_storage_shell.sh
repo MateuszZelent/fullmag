@@ -565,19 +565,6 @@ case "${recipe}" in
     fi
     exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
     ;;
-  *"scripts/docker_woodpile_verification_close.py"*)
-    woodpile_close_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_woodpile_verification_close.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --stdout-sha256 '([0-9a-f]{64})' --helper-id '([0-9a-f]{64})'( --apply-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
-    if [[ ! "$recipe" =~ $woodpile_close_pattern || "${BASH_REMATCH[1]}" != "$repo_root" ]]; then
-      echo "[fullmag just] invalid woodpile verification pins or source checkout" >&2
-      exit 2
-    fi
-    woodpile_close_args=(--source-root "$repo_root" --attempt "${BASH_REMATCH[2]}"
-      --receipt-sha256 "${BASH_REMATCH[3]}" --stdout-sha256 "${BASH_REMATCH[4]}" --helper-id "${BASH_REMATCH[5]}")
-    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
-      woodpile_close_args+=(--apply-sha256 "${BASH_REMATCH[7]}")
-    fi
-    exec "$python_cmd" -B "$script_dir/docker_woodpile_verification_close.py" "${woodpile_close_args[@]}"
-    ;;
   *"scripts/docker_volume_verification_interrupted.py"*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --active-sha256 '([0-9a-f]{64})' --development-attempt '([0-9a-f]{32})' --development-terminal-sha256 '([0-9a-f]{64})' --compose-sha256 '([0-9a-f]{64})' --engine-id '([0-9a-f-]{36})' --boot-id '([0-9a-f-]{36})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
