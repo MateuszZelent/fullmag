@@ -20461,6 +20461,10 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
                     .and_then(|hints| hints.fem.as_mut())
                     .expect("mixed fixture has FEM hints")
                     .order = 2;
+                // Satisfy the independent P2 initialization contract so the
+                // mixed-topology gate must reject this order on its own.
+                ir.magnets[0].initial_magnetization =
+                    Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
             }
             "non_box" => {
                 ir.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Cylinder {
@@ -20493,6 +20497,9 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
             "case={case}: {reason}"
         );
         assert!(reason.contains("fallback=none"), "case={case}: {reason}");
+        if case == "high_order" {
+            assert!(reason.contains("fem_order_not_p1"), "{reason}");
+        }
     }
 }
 
