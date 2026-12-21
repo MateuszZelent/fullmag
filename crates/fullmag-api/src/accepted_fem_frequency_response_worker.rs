@@ -301,8 +301,11 @@ pub(crate) fn validate_native_runtime(
             );
         }
     }
-    if problem.backend_policy.requested_device == fullmag_ir::ExecutionDevice::Gpu
-        && preflight.resolved_device != "gpu"
+    if matches!(
+        &execution_plan.backend_plan,
+        BackendPlanIR::FemFrequencyResponse(plan)
+            if plan.requested_device == fullmag_ir::ExecutionDevice::Gpu
+    ) && preflight.resolved_device != "gpu"
     {
         bail!(
             "accepted driven response forbids CPU fallback when GPU was explicitly requested (resolved `{}`)",
@@ -954,7 +957,6 @@ mod tests {
     fn response_plan_scope_admits_gpu_cudss_pbc_and_relaxed_equilibrium_and_rejects_mismatches() {
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
         problem.backend_policy.requested_backend = BackendTarget::Fem;
-        problem.backend_policy.requested_device = fullmag_ir::ExecutionDevice::Gpu;
         problem.backend_policy.execution_precision = ExecutionPrecision::Double;
         problem.validation_profile.execution_mode = ExecutionMode::Strict;
 
