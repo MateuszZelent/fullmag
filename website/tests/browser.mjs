@@ -3,6 +3,17 @@ import assert from "node:assert/strict";
 
 const base = process.env.FULLMAG_WEBSITE_PREVIEW_URL || "http://127.0.0.1:4180";
 const browser = await chromium.launch({ headless: true });
+const choiceCookie = "fullmag-cookie-choice-v1";
+const introCookie = "fullmag-intro-day";
+
+async function selectCookieChoice(page, label) {
+  await page.getByRole("button", { name: label, exact: true }).click();
+  await page.locator("#cookie-notice").waitFor({ state: "hidden" });
+}
+
+async function getCookie(page, name) {
+  return (await page.context().cookies()).find((cookie) => cookie.name === name);
+}
 
 async function assertMobileHeroControls(page) {
   const examples = page.getByRole("link", { name: "Browse examples" });
@@ -42,7 +53,8 @@ try {
     if (response.status() >= 400)
       errors.push(`${response.status()} ${response.url()}`);
   });
-  await page.goto(base, { waitUntil: "networkidle" });
+  await page.goto(base + "/?intro=0", { waitUntil: "networkidle" });
+  await selectCookieChoice(page, "Essential only");
   await page.evaluate(() => document.fonts.ready);
   await page.waitForFunction(
     () => document.querySelector("#field").width > 300,
@@ -246,6 +258,7 @@ try {
   assert.ok(earlyState.active);
   assert.equal(earlyState.act, "build");
   assert.ok(earlyState.renderedFrames >= 2);
+  assert.equal(await getCookie(autoplay, introCookie), undefined, "no optional storage before consent");
   await autoplay.waitForFunction(
     () =>
       document.querySelector("#fm-intro")?.dataset.act === "morph",
@@ -282,17 +295,21 @@ try {
     4,
   );
   await autoplay.locator("#fm-intro").waitFor({ state: "detached", timeout: 10000 });
-  assert.equal(
-    await autoplay.evaluate(() => localStorage.getItem("fullmag-intro-seen")),
-    "1",
-  );
+  assert.equal(await getCookie(autoplay, introCookie), undefined);
+  await selectCookieChoice(autoplay, "Allow daily intro");
+  const marker = await getCookie(autoplay, introCookie);
+  assert.equal(marker.value, "1");
+  assert.equal(marker.sameSite, "Lax");
+  assert.ok(marker.expires > Date.now() / 1000 + 86360);
+  assert.ok(marker.expires <= Date.now() / 1000 + 86401);
+  assert.equal(await autoplay.evaluate(() => localStorage.getItem("fullmag-intro-seen")), null);
   assert.equal(
     await autoplay.evaluate(() => document.documentElement.dataset.intro ?? null),
     null,
   );
   assert.deepEqual(introErrors, []);
 
-  // Reloading after the first visit must go straight to the page without the intro.
+  // Reloading within 24 hours must go straight to the page without the intro.
   await autoplay.reload({ waitUntil: "networkidle" });
   assert.equal(await autoplay.locator("#fm-intro").count(), 0);
   await autoplay.waitForFunction(() => phase > 0.1);
@@ -314,12 +331,34 @@ try {
   );
   await autoplay.keyboard.press("Escape");
   await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
+  assert.equal((await getCookie(autoplay, introCookie)).expires, marker.expires, "replay does not extend the daily marker");
+  // Simulate expiration by deleting exactly the 24-hour marker, retaining consent.
+  await autoplay.context().clearCookies({ name: introCookie });
+  await autoplay.reload({ waitUntil: "domcontentloaded" });
+  await autoplay.locator("#fm-intro").waitFor({ state: "visible" });
+  await autoplay.locator("#fm-intro-skip").click();
+  await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
+  assert.equal((await getCookie(autoplay, introCookie)).value, "1");
 
-  // Explicit ?intro=1 works even under reduced motion and Skip intro dismisses it immediately.
+  // Reduced-motion users see a static welcome and can choose to replay the animation.
   const forcedReplay = await browser.newPage({
     viewport: { width: 1280, height: 800 },
     reducedMotion: "reduce",
   });
+  await forcedReplay.goto(base, { waitUntil: "domcontentloaded" });
+  await forcedReplay.locator("#fm-intro[data-reduced]").waitFor({ state: "visible" });
+  const staticWelcome = await forcedReplay.evaluate(() => window.__FULLMAG_SITE_INTRO__.getState());
+  assert.equal(staticWelcome.act, "premiere");
+  assert.equal(staticWelcome.reduced, true);
+  assert.equal(staticWelcome.renderedFrames, 0);
+  assert.ok(await forcedReplay.getByRole("button", { name: "Play animation", exact: true }).isVisible());
+  await forcedReplay.locator("#fm-intro-skip").click();
+  await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
+  await selectCookieChoice(forcedReplay, "Essential only");
+  assert.equal((await getCookie(forcedReplay, choiceCookie)).value, "essential-only");
+  assert.equal(await getCookie(forcedReplay, introCookie), undefined);
+  await forcedReplay.reload({ waitUntil: "networkidle" });
+  assert.equal(await forcedReplay.locator("#fm-intro").count(), 0);
   await forcedReplay.goto(base + "/?intro=1", { waitUntil: "domcontentloaded" });
   await forcedReplay.locator("#fm-intro").waitFor({ state: "visible" });
   await forcedReplay.waitForFunction(
@@ -327,6 +366,16 @@ try {
   );
   await forcedReplay.locator("#fm-intro-skip").click();
   await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
+  assert.equal(await getCookie(forcedReplay, introCookie), undefined, "manual replay does not override refusal");
+  await forcedReplay.locator(".footer-legal").getByRole("button", { name: "Cookie settings" }).click();
+  await forcedReplay.locator("[data-full-motion-choice]").check();
+  await selectCookieChoice(forcedReplay, "Allow daily intro");
+  assert.equal((await getCookie(forcedReplay, choiceCookie)).value, "daily-full");
+  await forcedReplay.context().clearCookies({ name: introCookie });
+  await forcedReplay.goto(base, { waitUntil: "domcontentloaded" });
+  await forcedReplay.waitForFunction(() => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 2);
+  assert.equal(await forcedReplay.evaluate(() => window.__FULLMAG_SITE_INTRO__.getState().reduced), false);
+  await forcedReplay.locator("#fm-intro-skip").click();
   await forcedReplay.close();
 
   await autoplay.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
@@ -374,7 +423,8 @@ try {
     hasTouch: true,
     reducedMotion: "reduce",
   });
-  await mobile.goto(base, { waitUntil: "networkidle" });
+  await mobile.goto(base + "/?intro=0", { waitUntil: "networkidle" });
+  await selectCookieChoice(mobile, "Essential only");
   await mobile.evaluate(() => document.fonts.ready);
   assert.equal(
     await mobile.evaluate(
@@ -478,6 +528,7 @@ try {
   );
   await mobileAutoplay.locator("#fm-intro-skip").click();
   await mobileAutoplay.locator("#fm-intro").waitFor({ state: "detached" });
+  await selectCookieChoice(mobileAutoplay, "Essential only");
   await mobileAutoplay.locator("#field").scrollIntoViewIfNeeded();
   await mobileAutoplay.waitForFunction(() => phase > 0.1);
   assert.equal(
@@ -490,6 +541,7 @@ try {
     colorScheme: "light",
     reducedMotion: "reduce",
   });
+  await themeContext.addCookies([{ name: choiceCookie, value: "essential-only", url: base }]);
   const themed = await themeContext.newPage();
   const secondTab = await themeContext.newPage();
   const background = (page) =>
@@ -578,6 +630,7 @@ try {
   );
   await narrowDark.locator("#fm-intro-skip").click();
   await narrowDark.locator("#fm-intro").waitFor({ state: "detached" });
+  await selectCookieChoice(narrowDark, "Essential only");
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
   for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1440]) {
@@ -599,7 +652,25 @@ try {
   );
   await narrowDark.keyboard.press("Escape");
   await narrowDark.close();
-  console.log("Desktop, mobile and theme browser smoke checks passed.");
+  const privacy = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: "dark" });
+  await privacy.goto(base + "/privacy.html");
+  assert.ok(await privacy.getByRole("heading", { name: "Privacy, cookies & website terms" }).isVisible());
+  assert.equal(await getCookie(privacy, introCookie), undefined);
+  await selectCookieChoice(privacy, "Allow daily intro");
+  assert.equal(await getCookie(privacy, introCookie), undefined, "consent alone doesn't mark an intro shown");
+  await privacy.goto(base);
+  await privacy.locator("#fm-intro").waitFor({ state: "visible" });
+  await privacy.locator("#fm-intro-skip").click();
+  await privacy.locator("#fm-intro").waitFor({ state: "detached" });
+  assert.equal((await getCookie(privacy, introCookie)).value, "1");
+  await privacy.locator(".footer-legal").getByRole("button", { name: "Cookie settings" }).click();
+  await selectCookieChoice(privacy, "Essential only");
+  assert.equal(await getCookie(privacy, introCookie), undefined, "withdrawal removes optional cookie");
+  await privacy.goto(base + "/privacy.html#cookie-settings");
+  assert.ok(await privacy.locator("#cookie-notice").isVisible());
+  assert.ok(await privacy.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await privacy.close();
+  console.log("Desktop, mobile, theme and cookie browser smoke checks passed.");
 } finally {
   await browser.close();
 }

@@ -1,6 +1,6 @@
 /* Fullscreen first-visit mirrored FDM | FEM startup intro & cinematic reveal
    for fullmag.mzelent.pl. Default hidden so no-JS, returning visitors,
-   crawlers and reduced-motion landings incur zero layout shift or flash. */
+   crawlers and visitors with disabled autoplay incur zero layout shift. */
 
 #fm-intro {
   display: none;
@@ -780,4 +780,17 @@ html[data-intro="active"] #fm-intro[data-closing] {
     background: none;
     color: CanvasText;
   }
+}
+
+
+#fm-intro .fm-intro__play-full[hidden] { display: none; }
+#fm-intro[data-reduced] .fm-intro__brand { display: none; }
+#fm-intro[data-reduced] .fm-intro__bar { justify-content: flex-end; }
+#fm-intro[data-reduced] .fm-intro__stage,
+#fm-intro[data-reduced] .fm-intro__copy,
+#fm-intro[data-reduced] .fm-intro__milestones { visibility: hidden; }
+#fm-intro[data-reduced], #fm-intro[data-reduced] * {
+  animation: none !important;
+  transition: none !important;
+  transform: none;
 }

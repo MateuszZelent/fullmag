@@ -55,6 +55,9 @@ def build(output: Path, docs_base: str) -> None:
         html = html.replace("@@THEME_CSS@@", "/theme.css" if page.name == "404.html" else "theme.css")
         theme_script = "assets/fullmag-theme-preference.js"
         html = html.replace("@@THEME_SCRIPT@@", "/" + theme_script if page.name == "404.html" else theme_script)
+        asset_prefix = "/" if page.name == "404.html" else ""
+        html = html.replace("@@PRIVACY_CSS@@", asset_prefix + "privacy.css")
+        html = html.replace("@@PRIVACY_SCRIPT@@", asset_prefix + "privacy-preferences.js")
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
