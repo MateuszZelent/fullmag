@@ -508,6 +508,78 @@ body.mesh.local_rule(**{rule(mode="sharp")!r})
 @unittest.skipUnless(importlib.util.find_spec("gmsh") or os.getenv("FULLMAG_RUN_GMSH_TESTS"),
                      "Gmsh unavailable")
 class CadOcc(unittest.TestCase):
+    def test_ni_28_penetration_moves_both_skins_and_requires_manual_rebinding(self):
+        from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
+
+        script = Path(__file__).resolve().parents[3] / "examples/fem_woodpile_ni_28.py"
+        source = script.read_bytes()
+        self.assertEqual(source.count(b"penetration = 410."), 1)
+        owner = "woodpile-ni"
+        # COMSOL reconstruction in nm. Pair centers stay fixed while the
+        # spacing inside each pair and the gap to the next change oppositely.
+        centers = [(np.arange(n) - (n - 1) / 2) * 1000 for n in (4, 4, 3, 3) * 2]
+        for depth in (410, 430):
+            data = source.replace(b"penetration = 410.", f"penetration = {depth}.".encode())
+            problem = fm.load_problem_from_script(script, source_bytes=data, lightweight_assets=True).problem
+            shape = problem.magnets[0].geometry
+            self.assertIsInstance(shape, fm.Difference)
+            entry, = problem.runtime_metadata["mesh_workflow"]["per_geometry"]
+            params, = [f["params"] for f in entry["size_fields"] if f["kind"] == "LocalRule"]
+            target = params["target"]
+            self.assertEqual((params["enabled"], target["mode"]), (True, "manual"))
+            request = payload(shape)
+            request["geometry_object_ids"] = {shape.geometry_name: owner}
+            request["geometry_material_ids"] = {owner: "Ni"}
+            request["declared_universe"].update(size=[6.465e-6, 6.465e-6, 5e-6], airbox_hmax=300e-9)
+            if depth == 410:
+                request["validate_rules"] = [{"geometry": owner, "params": params}]
+            rows = build_cad_catalog(request)["entities"]
+            z = [(i // 2 - 1.5) * 500 * np.sqrt(2) + (i % 2 - .5) * (760 - depth)
+                 for i in range(8)]
+            groups = {}
+            for edge in rows:
+                if edge["level"] != "edge" or not edge["intersection"]:
+                    continue
+                self.assertFalse(edge["seam"] or edge["ambiguous"])
+                self.assertEqual(edge["object_ids"], [owner])
+                p = np.asarray(edge["points"]) * 1e9
+                self.assertGreaterEqual(len(p), 33)
+                # All 28 rods cross within the straight spans. Check every
+                # OCC sample against two independent, adjacent ellipse skins.
+                hits = [(layer, rod, inset)
+                        for inset in (0, 30)
+                        for layer in range(8)
+                        for rod, axis in enumerate(centers[layer])
+                        if np.max(np.abs(np.hypot((p[:, layer % 2] - axis) / (155 - inset),
+                                                 (p[:, 2] - z[layer]) / (380 - inset)) - 1)) < .003]
+                self.assertEqual(len(hits), 2, (depth, edge["id"], hits))
+                (lower, i, inset), (upper, j, other) = hits
+                self.assertEqual((upper, other), (lower + 1, inset))
+                groups.setdefault((lower, i, j, inset), []).append(edge)
+            self.assertEqual(len(groups), 2 * 86)
+            for (layer, _, _, inset), arcs in groups.items():
+                curves = [np.asarray(e["points"]) * 1e9 for e in arcs]
+                ends = np.vstack([curve[[0, -1]] for curve in curves])
+                links = np.linalg.norm(ends[:, None] - ends[None, :], axis=2) < .01
+                self.assertTrue(np.all(links.sum(axis=1) == 2), (depth, layer, inset))
+                heights = np.vstack(curves)[:, 2]
+                h = 380 - inset
+                np.testing.assert_allclose([heights.min(), heights.max()],
+                                           [z[layer+1] - h, z[layer] + h], atol=2., rtol=0.)
+            key = (2, 1, 1, 0)
+            ids = sorted(e["id"] for e in groups[key])
+            if depth == 410:
+                self.assertEqual(len(ids), 4)
+                self.assertEqual(sorted(target["include"]), ids)
+                original = target
+            else:
+                self.assertEqual(target, original)
+                self.assertTrue(set(original["include"]).isdisjoint(e["id"] for e in rows))
+                with self.assertRaisesRegex(ValueError, "missing CAD edge.*rebind"):
+                    select_entities(rows, owner, original)
+            rebound = select_entities(rows, owner, dict(target, include=ids))
+            self.assertEqual(sorted(e["id"] for e in rebound), ids)
+
     def test_intersections_cover_all_nine_pairs_when_outer_arcs_extend_onto_caps(self):
         from fullmag.meshing._cad_entities import build_cad_catalog
 
