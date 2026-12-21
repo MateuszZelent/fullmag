@@ -54,6 +54,9 @@ class WebsiteBuildTest(unittest.TestCase):
                         self.assertTrue((output / link).is_file(), link)
                 for asset, source in ASSETS.items():
                     self.assertEqual((output / "assets" / asset).read_bytes(), source.read_bytes())
+                self.assertIn("Fullmag", (output / "assets/logo-mark.svg").read_text(encoding="utf-8"))
+                for intro_file in ("intro.css", "intro.mjs", "intro-model.mjs", "intro-renderer.mjs", "intro.worker.mjs"):
+                    self.assertTrue((output / intro_file).is_file(), intro_file)
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
 
     def test_authors_and_citation_match_the_archived_software(self) -> None:

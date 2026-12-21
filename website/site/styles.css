@@ -945,6 +945,25 @@ th small {
 .footer-grid > div:not(:first-child) > a:hover {
   color: var(--blue);
 }
+.footer-intro-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 0.82rem;
+  margin-block: 9px;
+  text-align: left;
+}
+.footer-intro-button .icon {
+  width: 0.88em;
+  height: 0.88em;
+  color: var(--blue);
+}
+.footer-intro-button:hover {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 0.23em;
+}
 .funding {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
