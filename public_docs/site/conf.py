@@ -124,6 +124,7 @@ html_js_files = [
     "fullmag-figure-theme.js",
     "interactive-dispersion-figures.js",
     "interactive-mc-fmr-figures.js",
+    "interactive-hysteresis-figures.js",
 ]
 
 page_last_modified_label = "Last changes:"

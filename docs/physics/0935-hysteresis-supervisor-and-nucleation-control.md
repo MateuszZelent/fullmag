@@ -81,18 +81,26 @@ A coarse candidate triggers rollback and step halving whenever $\Delta H > \Delt
 
 where $\hat{\mathbf{m}}_k = \langle\mathbf{m}\rangle_k / \lVert\langle\mathbf{m}\rangle_k\rVert_2$ (evaluated when both norms exceed $10^{-12}$), with defaults $\Delta m_{\max} = 0.06$, $\epsilon_{E,\text{struct}} = 0.10$ (disabled in Mode 2 isothermal sweeps), $\theta_{\max} = 15^\circ$ ($0.2618\,\text{rad}$), and $\gamma_{\text{shrink}} = 0.5$. The supervisor rolls back to $\mathbf{m}_{i-1}$—or to $\mathbf{m}_{i-2}$ if two consecutive rollbacks occur at the same locus and $K \ge 2$ (`rollback_depth` default $2$, valid $1 \le K \le 4$)—then marches forward densely through the transition.
 
-**Detector 4 — Saddle / PBC Anti-Aligned Lock-In Detector ($T = 0$ conservative sweeps only).**
-With unit opposing field direction $\hat{\mathbf{h}}_{\text{cand}} = \operatorname{sign}(h_{\text{cand}})\,\mathbf{u}_H$, a converged candidate is flagged as a suspect anti-aligned saddle state when:
+**Detector 4 — Saddle / PBC Lock-In Detector ($T = 0$ conservative sweeps only).**
+With unit opposing field direction $\hat{\mathbf{h}}_{\text{cand}} = \operatorname{sign}(h_{\text{cand}})\,\mathbf{u}_H$ and branch saturation direction $\hat{\mathbf{s}}_{\text{sat}} = -s\,\mathbf{u}_H$, a converged uniform candidate ($\lVert\langle\mathbf{m}\rangle_{\text{cand}}\rVert_2 > 0.97$, $\tau_{\max,\text{cand}} \le \tau_{\text{tol}}$) is flagged as a suspect saddle state when either:
+- **(4a) Easy-axis / anti-aligned lock-in:** sweeping into opposing polarity past $H = 0$, or
+- **(4b) Hard-axis / co-aligned unloading lock-in:** unloading from saturation along a hard axis perpendicular to a positive uniform uniaxial easy axis $\hat{\mathbf{u}}_K$ ($\lvert\mathbf{u}_H \cdot \hat{\mathbf{u}}_K\rvert < 0.05$, $K_{u1} > 0$, after the initial saturation vertex):
 
 ```{math}
 :label: supervisor-saddle-lockin
-s \cdot h_{\text{cand}} > 0, \qquad
-\langle\mathbf{m}\rangle_{\text{cand}} \cdot \hat{\mathbf{h}}_{\text{cand}} < -0.95, \qquad
-\left\lVert\langle\mathbf{m}\rangle_{\text{cand}}\right\rVert_2 > 0.97, \qquad
-\tau_{\max,\text{cand}} \le \tau_{\text{tol}},
+\begin{aligned}
+\text{(4a)}\quad & s \cdot h_{\text{cand}} > 0, \quad
+\langle\mathbf{m}\rangle_{\text{cand}} \cdot \hat{\mathbf{h}}_{\text{cand}} < -0.95, \quad
+\left\lVert\langle\mathbf{m}\rangle_{\text{cand}}\right\rVert_2 > 0.97, \quad
+\tau_{\max,\text{cand}} \le \tau_{\text{tol}}, \\
+\text{(4b)}\quad & s \cdot h_{\text{cand}} \le 0, \quad
+\langle\mathbf{m}\rangle_{\text{cand}} \cdot \hat{\mathbf{s}}_{\text{sat}} > 0.995, \quad
+\left\lvert\langle\mathbf{m}\rangle_{\text{cand}} \cdot \hat{\mathbf{u}}_K\right\rvert < 0.05, \quad
+\left\lvert\mathbf{u}_H \cdot \hat{\mathbf{u}}_K\right\rvert < 0.05,
+\end{aligned}
 ```
 
-and the probe cadence is satisfied (first locked point with $\lvert h_{\text{cand}}\rvert \ge H_{\text{probe,min}}$ or every `probe_every_n_locked` locked points, default `2`), subject to the per-branch probe budget.
+and the probe cadence is satisfied (first locked point with $\lvert h_{\text{cand}}\rvert \ge H_{\text{probe,min}}$ for 4a or any unloading point after saturation for 4b, or every `probe_every_n_locked` locked points, default `2`), subject to the per-branch probe budget. Condition (4b) resolves the classic uniaxial Stoner–Wohlfarth hard-axis bifurcation at $\lvert h\rvert = H_K = 2 K_{u1}/(\mu_0 M_s)$, where $\mathbf{m} \parallel \mathbf{H} \perp \hat{\mathbf{u}}_K$ has identically zero torque yet becomes unstable for $\lvert h\rvert < H_K$.
 
 **Detector 5 — Flat Plateau Accelerator (post-accept).**
 After a candidate is accepted cleanly on the first attempt without intervention, if the last $N_{\text{flat}}$ (default `3`) consecutive accepted points satisfy $\Delta m < \Delta m_{\text{flat}}$ (`0.004`), $\lvert\chi_{\Delta}\rvert = \lvert\Delta m_{\parallel} / \Delta H_{\text{mT}}\rvert < \chi_{\text{flat}}$ (`0.001` $\text{mT}^{-1}$), and $\lvert\Delta E_{\text{struct}}\rvert / E_{\text{scale}} < 0.005$ (the structural energy clause is skipped in Mode 2 isothermal sweeps), the next step grows while remaining clamped against every pinned milestone field $h_{\text{pin}} \in \mathcal{H}_{\text{pin}}$:
@@ -124,9 +132,9 @@ If `perturbation_probe.policy == Auto`, each active, unfrozen magnetic degree of
 
 where $(\mathbf{e}_1(\mathbf{r}_j), \mathbf{e}_2(\mathbf{r}_j))$ is a deterministic right-handed orthonormal tangent basis perpendicular to $\mathbf{m}_{\text{base}}(\mathbf{r}_j)$ constructed identically on every lane ($\mathbf{e}_1 = \operatorname{normalize}(-m_{\text{base}, y}, m_{\text{base}, x}, 0)$ if $\lvert m_{\text{base}, z}\rvert < 0.9$, else $\mathbf{e}_1 = \operatorname{normalize}(0, -m_{\text{base}, z}, m_{\text{base}, y})$, and $\mathbf{e}_2 = \mathbf{m}_{\text{base}} \times \mathbf{e}_1$). The counter-based **Philox-4x32-10** bijection (Salmon et al., 2011; multipliers `0xD2511F53`, `0xCD9E8D57`, Weyl steps `0x9E3779B9`, `0xBB67AE85`, 10 rounds, key `(S_probe_lo, S_probe_hi)`) supplies both:
 - per-DOF bounded uniform transverse draws (`mode_flags & 1`, counter `(j_lo, j_hi, stream_tag, 0x53555052)`) mapped to $u_\nu^{\text{Philox}} = (r_\nu + 0.5)\cdot 2^{-31} - 1 \in (-1, 1)$, and
-- optional PBC-compatible low-wavenumber spatial modes (`mode_flags & 2`, phase draw `(0xFFFFFFFF, 0xFFFFFFFF, stream_tag, 0x4D4F4445)` $\to$ uniform phases $\phi_q \in [0, 2\pi)$) summed over active in-plane periodic axes $\mathcal{A}_{\text{mode}} \subseteq \{x, y\}$ (falling back to $\{z\}$ for 1D $z$-only stacks, with $d_{\text{act}} = \lvert\mathcal{A}_{\text{mode}}\rvert$) using normalized coordinates $r_{j,q}/L_q$ (cell-centered $(i_q + 0.5)/N_q$ on FDM, vertex bounding-box coordinates on FEM).
+- optional PBC-compatible coherent ($k = 0$) plus low-wavenumber ($k_q = 2\pi / L_q$) spatial modes (`mode_flags & 2`, phase draw `(0xFFFFFFFF, 0xFFFFFFFF, stream_tag, 0x4D4F4445)` $\to$ uniform phases $\phi_q \in [0, 2\pi)$): blends a zero-exchange-barrier coherent transverse tilt ($\operatorname{sign}(\pi - \phi_z)$ along $\mathbf{e}_1$, $\sin\phi_z$ along $\mathbf{e}_2$, weight $0.6$) with the normalized periodic wave sum over active in-plane periodic axes $\mathcal{A}_{\text{mode}} \subseteq \{x, y\}$ (falling back to $\{z\}$ for 1D $z$-only stacks, with $d_{\text{act}} = \lvert\mathcal{A}_{\text{mode}}\rvert$, weight $0.4$) using normalized coordinates $r_{j,q}/L_q$ (cell-centered $(i_q + 0.5)/N_q$ on FDM, vertex bounding-box coordinates on FEM).
 
-When both flags are enabled, $c_{\text{rand}} = c_{\text{mode}} = 0.5$; otherwise the enabled component carries unit weight. Because the low-$k$ modes directly excite long-wavelength PBC-compatible domain nucleation patterns that short-wavelength pixel noise cannot trigger due to exchange stiffness, all four lanes (FDM CUDA, FEM CUDA, FDM CPU Rayon, FEM CPU C++) reproduce bit-identical perturbation streams. Inactive cells ($a_j = 0$), airbox nodes, zero-$M_s$ cells, and frozen spins ($f_j = 1$, see [0996-frozen-spins-constraint.md](0996-frozen-spins-constraint.md)) are left identically unchanged.
+When both flags are enabled, $c_{\text{rand}} = c_{\text{mode}} = 0.5$; otherwise the enabled component carries unit weight. Combining the uniform $k = 0$ coherent component (which has zero exchange stiffness $\frac{2 A_{\text{ex}}}{\mu_0 M_s} k^2 = 0$, immediately triggering coherent Stoner–Wohlfarth easy-axis reversal and hard-axis unloading instabilities even on small periodic unit cells where $k_1 = 2\pi/L$ remains exchange-stabilized) with the $k_q = 2\pi/L_q$ periodic modes (which directly seed long-wavelength PBC-compatible domain nucleation) and cellwise Philox noise ensures all four lanes (FDM CUDA, FEM CUDA, FDM CPU Rayon, FEM CPU C++) reproduce bit-identical perturbation streams. Inactive cells ($a_j = 0$), airbox nodes, zero-$M_s$ cells, and frozen spins ($f_j = 1$, see [0996-frozen-spins-constraint.md](0996-frozen-spins-constraint.md)) are left identically unchanged.
 
 After perturbing $\mathbf{m}'$, the solver runs deterministic $T = 0$ settle (`PG-BB` with overdamped `LLG` fallback) to produce $\mathbf{m}_{\text{probe}}$, evaluated by the **strict variational acceptance criterion**:
 
