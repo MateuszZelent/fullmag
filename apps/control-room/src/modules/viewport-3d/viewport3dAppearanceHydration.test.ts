@@ -7,6 +7,7 @@ import {
 import {
   DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES,
   DEFAULT_VIEWPORT_3D_PERSISTED_WIDGET_PREFERENCES,
+  parseViewport3DPersistedPreferences,
   serializeViewport3DPersistedPreferences,
   VIEWPORT_3D_APPEARANCE_PREFERENCES_STORAGE_KEY,
   type Viewport3DAppearancePreferences,
@@ -16,6 +17,15 @@ import {
 } from "./viewport3dAppearancePreferences";
 
 describe("viewport3dAppearanceHydration", () => {
+  it("uses safe performance defaults for saved settings from older versions", () => {
+    const preferences = parseViewport3DPersistedPreferences('{"schemaVersion":1,"appearance":{"renderMode":"presentation"}}');
+    expect(preferences?.appearance).toMatchObject({
+      renderMode: "presentation",
+      showFps: false,
+      interactionMeshMode: "auto",
+    });
+  });
+
   it("hydrates once after subscription and writes only persisted preference changes", () => {
     const camera = { position: [1, 2, 3] };
     let snapshot: Viewport3DPersistedPreferencesSource & {
@@ -34,6 +44,8 @@ describe("viewport3dAppearanceHydration", () => {
       appearance: {
         ...DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES,
         backgroundMode: "gradient",
+        showFps: true,
+        interactionMeshMode: "off",
       },
       widgets: {
         ...DEFAULT_VIEWPORT_3D_PERSISTED_WIDGET_PREFERENCES,
@@ -72,7 +84,7 @@ describe("viewport3dAppearanceHydration", () => {
     hydrate();
 
     expect(applyPreferences).toHaveBeenCalledTimes(1);
-    expect(snapshot.appearance).toMatchObject({ backgroundMode: "gradient" });
+    expect(snapshot.appearance).toMatchObject({ backgroundMode: "gradient", showFps: true, interactionMeshMode: "off" });
     expect(snapshot.visualProfileId).toBe("figure");
     expect(snapshot.camera).toBe(camera);
 
@@ -86,7 +98,9 @@ describe("viewport3dAppearanceHydration", () => {
     };
     for (const listener of listeners) listener();
     expect(writes).toHaveLength(1);
-    expect(JSON.parse(writes[0] ?? "{}").appearance.backgroundStrength).toBe(0.8);
+    expect(JSON.parse(writes[0] ?? "{}").appearance).toMatchObject({
+      backgroundStrength: 0.8, showFps: true, interactionMeshMode: "off",
+    });
     expect(JSON.parse(writes[0] ?? "{}").camera).toBeUndefined();
   });
 

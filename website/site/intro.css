@@ -1,0 +1,796 @@
+/* Fullscreen first-visit mirrored FDM | FEM startup intro & cinematic reveal
+   for fullmag.mzelent.pl. Default hidden so no-JS, returning visitors,
+   crawlers and visitors with disabled autoplay incur zero layout shift. */
+
+#fm-intro {
+  display: none;
+}
+
+html[data-intro="active"] body {
+  overflow: hidden;
+}
+
+html[data-intro="active"] #fm-intro {
+  position: fixed;
+  inset: 0;
+  z-index: 220;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: minmax(10.5rem, min(50dvh, 34rem)) auto auto;
+  align-content: safe center;
+  justify-items: center;
+  padding: clamp(58px, 6.5vh, 80px) 16px clamp(16px, 3vh, 36px);
+  gap: clamp(14px, 2.5vh, 26px);
+  color: var(--ink);
+  background:
+    radial-gradient(
+      ellipse at 36% 36%,
+      color-mix(in srgb, #0ea5e9 13%, transparent),
+      transparent 54%
+    ),
+    radial-gradient(
+      ellipse at 64% 38%,
+      color-mix(in srgb, #d946ef 11%, transparent),
+      transparent 54%
+    ),
+    var(--surface);
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 800ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 800ms cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: opacity, transform;
+}
+
+@starting-style {
+  html[data-intro="active"] #fm-intro {
+    opacity: 0.96;
+  }
+}
+
+html[data-intro="active"] #fm-intro[data-closing] {
+  opacity: 0;
+  transform: scale(1.018);
+  pointer-events: none;
+}
+
+/* Cinema backdrop veil that dims the screen smoothly when entering Act 2. */
+.fm-intro__curtain {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  background:
+    radial-gradient(
+      ellipse 46% 36% at 38% 42%,
+      rgba(14, 165, 233, 0.16),
+      transparent 70%
+    ),
+    radial-gradient(
+      ellipse 46% 36% at 62% 42%,
+      rgba(217, 70, 239, 0.15),
+      transparent 70%
+    ),
+    radial-gradient(
+      ellipse 80% 70% at 50% 50%,
+      rgba(10, 14, 28, 0.96),
+      #050811 85%
+    );
+  transition: opacity 1100ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+#fm-intro[data-act="morph"] .fm-intro__curtain,
+#fm-intro[data-act="premiere"] .fm-intro__curtain {
+  opacity: 1;
+}
+
+.fm-intro__bar {
+  position: absolute;
+  inset: 16px clamp(16px, 3vw, 32px) auto;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fm-intro__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 22px;
+  font-weight: 690;
+  letter-spacing: -0.055em;
+  color: var(--ink);
+  transition: opacity 520ms ease-out;
+}
+
+#fm-intro[data-act="morph"] .fm-intro__brand,
+#fm-intro[data-act="premiere"] .fm-intro__brand {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.fm-intro__brand img {
+  width: 34px;
+  height: 34px;
+  border-radius: 24%;
+  display: block;
+}
+
+.fm-intro__skip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--secondary-line);
+  background: var(--glass);
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+  backdrop-filter: blur(12px);
+  transition:
+    background 0.24s,
+    border-color 0.24s,
+    color 0.24s;
+}
+
+.fm-intro__skip:hover {
+  border-color: var(--blue);
+  background: var(--surface);
+  color: var(--blue);
+}
+
+#fm-intro[data-act="morph"] .fm-intro__skip,
+#fm-intro[data-act="premiere"] .fm-intro__skip {
+  border-color: rgba(164, 186, 224, 0.28);
+  background: rgba(15, 22, 42, 0.62);
+  color: #dce6f8;
+}
+
+#fm-intro[data-act="morph"] .fm-intro__skip:hover,
+#fm-intro[data-act="premiere"] .fm-intro__skip:hover {
+  border-color: rgba(138, 198, 255, 0.65);
+  background: rgba(24, 34, 62, 0.85);
+  color: #ffffff;
+}
+
+/* Act 1 copy & milestones sit below the curtain; stage sits ABOVE the curtain
+   (z-index: 3) so the two morphing vortex disks glow cleanly through the
+   darkening cinema backdrop before cross-dissolving 1:1 into the SVG logo. */
+.fm-intro__copy,
+.fm-intro__milestones {
+  position: relative;
+  z-index: 1;
+  transition:
+    opacity 520ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 560ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+#fm-intro[data-act="morph"] .fm-intro__copy,
+#fm-intro[data-act="morph"] .fm-intro__milestones,
+#fm-intro[data-act="premiere"] .fm-intro__copy,
+#fm-intro[data-act="premiere"] .fm-intro__milestones {
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+}
+
+.fm-intro__stage {
+  position: relative;
+  z-index: 3;
+  width: min(100%, 60rem);
+  min-height: 0;
+  transition: opacity 480ms ease-out 120ms;
+}
+
+.fm-intro__stage-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--blue) 16%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+  transition: opacity 480ms ease-out;
+}
+
+#fm-intro[data-act="morph"] .fm-intro__stage-grid,
+#fm-intro[data-act="morph"] .fm-intro__hud,
+#fm-intro[data-act="morph"] .fm-intro__controls,
+#fm-intro[data-act="morph"] .fm-intro__guide,
+#fm-intro[data-act="morph"] .fm-intro__stage::before,
+#fm-intro[data-act="morph"] .fm-intro__stage::after,
+#fm-intro[data-act="premiere"] .fm-intro__stage-grid,
+#fm-intro[data-act="premiere"] .fm-intro__hud,
+#fm-intro[data-act="premiere"] .fm-intro__controls,
+#fm-intro[data-act="premiere"] .fm-intro__guide,
+#fm-intro[data-act="premiere"] .fm-intro__stage::before,
+#fm-intro[data-act="premiere"] .fm-intro__stage::after {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#fm-intro[data-act="morph"] .fm-intro__stage canvas {
+  cursor: default;
+  pointer-events: none;
+}
+
+#fm-intro[data-act="premiere"] .fm-intro__stage {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.fm-intro__stage::before,
+.fm-intro__stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid color-mix(in srgb, var(--blue) 38%, transparent);
+  border-radius: 6px;
+  pointer-events: none;
+  transition: opacity 480ms ease-out;
+  clip-path: polygon(
+    0 0,
+    22px 0,
+    22px 100%,
+    0 100%,
+    0 calc(100% - 22px),
+    100% calc(100% - 22px),
+    100% 100%,
+    calc(100% - 22px) 100%,
+    calc(100% - 22px) 0,
+    100% 0,
+    100% 22px,
+    0 22px
+  );
+}
+
+.fm-intro__stage::after {
+  transform: scaleX(-1);
+}
+
+.fm-intro__stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+
+.fm-intro__stage canvas:active {
+  cursor: grabbing;
+}
+
+.fm-intro__guide {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--blue);
+  pointer-events: none;
+  transition: opacity 240ms ease-out;
+}
+
+.fm-intro__stage canvas[data-drawn] + .fm-intro__guide {
+  opacity: 0;
+}
+
+.fm-intro__hud {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 16px;
+  pointer-events: none;
+  font: 11px/1.5 var(--mono);
+  color: var(--text);
+  transition: opacity 480ms ease-out;
+}
+
+.fm-intro__hud span {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.fm-intro__hud .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--blue);
+}
+
+.fm-intro__controls {
+  position: absolute;
+  inset: auto auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  transition: opacity 480ms ease-out;
+}
+
+.fm-intro__stage canvas:not([data-interactive]) ~ .fm-intro__controls {
+  visibility: hidden;
+}
+
+.fm-intro__controls button {
+  display: grid;
+  place-items: center;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--controls-line);
+  background: var(--controls);
+  color: var(--ink);
+  backdrop-filter: blur(10px);
+  transition:
+    background 0.14s,
+    border-color 0.14s,
+    color 0.14s;
+}
+
+.fm-intro__controls button:hover {
+  background: var(--controls-hover);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+
+.fm-intro__controls .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.fm-intro__stage canvas:not([data-paused]) ~ .fm-intro__controls [data-intro-action="pause"] .fm-intro__icon-play,
+.fm-intro__stage canvas[data-paused] ~ .fm-intro__controls [data-intro-action="pause"] .fm-intro__icon-pause {
+  display: none;
+}
+
+.fm-intro__copy {
+  display: grid;
+  gap: 8px;
+  text-align: center;
+  min-height: 5.1rem;
+  align-content: center;
+  max-width: 46rem;
+  padding-inline: 8px;
+}
+
+.fm-intro__title {
+  margin: 0;
+  font-size: clamp(23px, 3.1vw, 39px);
+  line-height: 1.14;
+  font-weight: 650;
+  letter-spacing: -0.044em;
+  color: var(--ink);
+  text-wrap: balance;
+}
+
+.fm-intro__copy[data-unified] .fm-intro__title {
+  background: linear-gradient(90deg, #0ea5e9 0%, var(--blue) 48%, #d946ef 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.fm-intro__detail {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(0.92rem, 1.15vw, 1.04rem);
+  line-height: 1.48;
+  text-wrap: balance;
+}
+
+@keyframes fm-intro-copy-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fm-intro__copy[data-swap] .fm-intro__title,
+.fm-intro__copy[data-swap] .fm-intro__detail {
+  animation: fm-intro-copy-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.fm-intro__milestones {
+  width: min(100%, 38rem);
+  display: grid;
+  gap: 14px;
+}
+
+.fm-intro__meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.2ch;
+  align-items: center;
+  gap: 1rem;
+  color: var(--ink);
+  font: 600 13px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-intro__meter::after {
+  content: attr(data-percent) "%";
+  justify-self: end;
+}
+
+.fm-intro__meter progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  color: var(--blue);
+  background: color-mix(in srgb, var(--line) 75%, transparent);
+  accent-color: var(--blue);
+}
+
+.fm-intro__meter progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.fm-intro__meter progress::-webkit-progress-value {
+  background: linear-gradient(90deg, #0ea5e9 0%, #6366f1 52%, #d946ef 100%);
+  border-radius: inherit;
+}
+
+.fm-intro__meter progress::-moz-progress-bar {
+  background: linear-gradient(90deg, #0ea5e9 0%, #6366f1 52%, #d946ef 100%);
+  border-radius: inherit;
+}
+
+.fm-intro__steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+}
+
+.fm-intro__steps li {
+  padding: 0 2px;
+  justify-content: center;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  transition: color 0.2s;
+}
+
+.fm-intro__steps li span {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 19px;
+  height: 19px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font: 11px/1 var(--mono);
+}
+
+.fm-intro__steps li[aria-current="step"] {
+  font-weight: 630;
+  color: var(--ink);
+}
+
+.fm-intro__steps li[aria-current="step"] span {
+  background: var(--blue);
+  color: var(--surface);
+  border-color: transparent;
+}
+
+.fm-intro__steps li[data-intro-step="done"] {
+  color: var(--ink);
+}
+
+.fm-intro__steps li[data-intro-step="done"] span,
+#fm-intro[data-complete] .fm-intro__steps li[aria-current="step"] span {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  border-color: var(--blue);
+}
+
+/* ============================================================================
+   Act 2: Hollywood Dim-Out Premiere Card (Large Vector Logo + Title + Credits)
+   ============================================================================ */
+
+.fm-intro__premiere {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  padding: clamp(68px, 8vh, 96px) clamp(20px, 5vw, 48px) clamp(28px, 6vh, 64px);
+  gap: clamp(14px, 2.2vh, 22px);
+  color: #eef4ff;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+#fm-intro[data-act="premiere"] .fm-intro__premiere {
+  visibility: visible;
+}
+
+.fm-intro__premiere-logo {
+  position: relative;
+  width: clamp(220px, 26vw, 310px);
+  aspect-ratio: 16 / 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  margin-bottom: 6px;
+  opacity: 0;
+  transform: none;
+  transition: opacity 420ms ease-out 0ms;
+}
+
+.fm-intro__premiere-logo img {
+  position: relative;
+  width: 100%;
+  height: auto;
+  flex: none;
+  display: block;
+  filter: drop-shadow(0 14px 32px rgba(4, 10, 28, 0.8));
+}
+
+.fm-intro__premiere-eyebrow {
+  margin: 0;
+  font-size: clamp(0.72rem, 1.05vw, 0.9rem);
+  font-weight: 560;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: #9cb6df;
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity 720ms cubic-bezier(0.16, 1, 0.3, 1) 220ms,
+    transform 780ms cubic-bezier(0.16, 1, 0.3, 1) 220ms;
+}
+
+.fm-intro__premiere-brand {
+  margin: -4px 0 0;
+  font-size: clamp(44px, 6.4vw, 82px);
+  line-height: 1.02;
+  font-weight: 700;
+  letter-spacing: -0.055em;
+  background: linear-gradient(100deg, #dff6ff 0%, #ffffff 42%, #f7d6ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  opacity: 0;
+  transform: translateY(12px) scale(0.97);
+  transition:
+    opacity 800ms cubic-bezier(0.16, 1, 0.3, 1) 420ms,
+    transform 880ms cubic-bezier(0.16, 1, 0.3, 1) 420ms;
+}
+
+.fm-intro__premiere-tagline {
+  margin: 0;
+  font-size: clamp(0.95rem, 1.25vw, 1.12rem);
+  font-weight: 450;
+  letter-spacing: -0.015em;
+  color: #b4c5e2;
+  max-width: 44ch;
+  text-wrap: balance;
+  opacity: 0;
+  transform: translateY(8px);
+  transition:
+    opacity 720ms cubic-bezier(0.16, 1, 0.3, 1) 640ms,
+    transform 760ms cubic-bezier(0.16, 1, 0.3, 1) 640ms;
+}
+
+#fm-intro[data-act="premiere"] .fm-intro__premiere-logo,
+#fm-intro[data-act="premiere"] .fm-intro__premiere-eyebrow,
+#fm-intro[data-act="premiere"] .fm-intro__premiere-brand,
+#fm-intro[data-act="premiere"] .fm-intro__premiere-tagline {
+  opacity: 1;
+  transform: none;
+}
+
+.fm-intro__credits {
+  margin-top: clamp(10px, 2vh, 22px);
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  max-width: 46rem;
+  opacity: 0;
+  transform: translateY(14px);
+  transition:
+    opacity 850ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 920ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+#fm-intro[data-credits-visible] .fm-intro__credits {
+  opacity: 1;
+  transform: none;
+}
+
+.fm-intro__credits-rule {
+  width: min(19rem, 62vw);
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.72) 26%,
+    rgba(165, 180, 252, 0.8) 50%,
+    rgba(232, 121, 249, 0.72) 74%,
+    transparent 100%
+  );
+  margin-bottom: 4px;
+}
+
+.fm-intro__credits-kicker {
+  margin: 0;
+  font-size: 0.7rem;
+  font-weight: 560;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #7d96be;
+}
+
+.fm-intro__authors {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 20px;
+  font-size: clamp(0.95rem, 1.25vw, 1.12rem);
+  font-weight: 560;
+  letter-spacing: -0.015em;
+  color: #eaf1ff;
+}
+
+.fm-intro__affiliations {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  font-size: clamp(0.76rem, 0.96vw, 0.87rem);
+  color: #93a9cc;
+  letter-spacing: -0.005em;
+  text-wrap: balance;
+}
+
+@media (max-width: 640px) {
+  html[data-intro="active"] #fm-intro {
+    grid-template-rows: minmax(13rem, min(42dvh, 24rem)) auto auto;
+    padding-top: 62px;
+  }
+
+  .fm-intro__brand {
+    font-size: 19px;
+    gap: 8px;
+  }
+
+  .fm-intro__brand img {
+    width: 28px;
+    height: 28px;
+  }
+
+  .fm-intro__steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 10px;
+  }
+
+  .fm-intro__steps li {
+    justify-content: flex-start;
+    font-size: 12px;
+  }
+
+  .fm-intro__hud span + span {
+    display: none;
+  }
+
+  .fm-intro__hud {
+    padding: 8px 10px;
+  }
+
+  .fm-intro__copy {
+    min-height: 5.8rem;
+  }
+
+  .fm-intro__premiere-eyebrow {
+    letter-spacing: 0.18em;
+  }
+
+  .fm-intro__authors {
+    gap: 4px 14px;
+  }
+}
+
+@media (max-height: 560px) {
+  .fm-intro__hud {
+    visibility: hidden;
+  }
+
+  .fm-intro__premiere-logo {
+    width: 176px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-intro="active"] #fm-intro {
+    transition: opacity 240ms ease-out;
+    transform: none;
+  }
+
+  html[data-intro="active"] #fm-intro[data-closing] {
+    transform: none;
+  }
+
+  .fm-intro__copy[data-swap] .fm-intro__title,
+  .fm-intro__copy[data-swap] .fm-intro__detail {
+    animation: none;
+  }
+
+  .fm-intro__premiere-logo,
+  .fm-intro__premiere-eyebrow,
+  .fm-intro__premiere-brand,
+  .fm-intro__premiere-tagline,
+  .fm-intro__credits {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .fm-intro__stage {
+    display: none;
+  }
+
+  html[data-intro="active"] #fm-intro {
+    grid-template-rows: auto auto;
+  }
+
+  .fm-intro__meter progress {
+    appearance: auto;
+  }
+
+  .fm-intro__copy[data-unified] .fm-intro__title,
+  .fm-intro__premiere-brand {
+    background: none;
+    color: CanvasText;
+  }
+}
+
+
+#fm-intro .fm-intro__play-full[hidden] { display: none; }
+#fm-intro[data-reduced] .fm-intro__brand { display: none; }
+#fm-intro[data-reduced] .fm-intro__bar { justify-content: flex-end; }
+#fm-intro[data-reduced] .fm-intro__stage,
+#fm-intro[data-reduced] .fm-intro__copy,
+#fm-intro[data-reduced] .fm-intro__milestones { visibility: hidden; }
+#fm-intro[data-reduced], #fm-intro[data-reduced] * {
+  animation: none !important;
+  transition: none !important;
+  transform: none;
+}

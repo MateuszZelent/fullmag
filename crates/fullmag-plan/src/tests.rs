@@ -16193,7 +16193,7 @@ fn fem_frequency_response_rejects_unsupported_production_slice_cases() {
     if let fullmag_ir::StudyIR::FrequencyResponse { operator, .. } = &mut demag.study {
         operator.include_demag = true;
     }
-    let planned = plan(&demag).expect("CPU frequency-response demag should plan");
+    let planned = plan(&demag).expect("default/auto frequency-response demag should plan");
     match planned.backend_plan {
         BackendPlanIR::FemFrequencyResponse(fem) => {
             assert!(fem.enable_demag);
@@ -16201,6 +16201,19 @@ fn fem_frequency_response_rejects_unsupported_production_slice_cases() {
                 fem.demag_realization,
                 Some(fullmag_ir::ResolvedFemDemagIR::FredkinKoehler)
             );
+            assert_eq!(fem.requested_device, fullmag_ir::ExecutionDevice::Auto);
+        }
+        other => panic!("expected FemFrequencyResponse plan, got {other:?}"),
+    }
+
+    let mut cpu_demag = demag.clone();
+    cpu_demag.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "cpu", "precision": "double"}),
+    );
+    let planned = plan(&cpu_demag).expect("explicit CPU frequency-response demag should plan");
+    match planned.backend_plan {
+        BackendPlanIR::FemFrequencyResponse(fem) => {
             assert_eq!(fem.requested_device, fullmag_ir::ExecutionDevice::Cpu);
         }
         other => panic!("expected FemFrequencyResponse plan, got {other:?}"),
@@ -16254,10 +16267,10 @@ fn fem_frequency_response_rejects_unsupported_production_slice_cases() {
         build_report: None,
     });
     let planned = plan(&shared_domain)
-        .expect("CPU no-demag shared-domain response should plan as a magnetic slice");
+        .expect("default/auto no-demag shared-domain response should plan as a magnetic slice");
     match planned.backend_plan {
         BackendPlanIR::FemFrequencyResponse(fem) => {
-            assert_eq!(fem.requested_device, fullmag_ir::ExecutionDevice::Cpu);
+            assert_eq!(fem.requested_device, fullmag_ir::ExecutionDevice::Auto);
             assert_eq!(
                 fem.domain_mesh_mode,
                 fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
@@ -25860,4 +25873,53 @@ fn dipolar_tip_field_periodic_seam_is_symmetric_and_canonicalized() {
             basis.drive_id
         );
     }
+}
+
+#[test]
+fn fem_frequency_response_preserves_auto_device_and_rejects_unsupported_physics() {
+    let ir = fem_frequency_response_mesh_asset_problem();
+
+    // Default (omitted / "auto") must preserve ExecutionDevice::Auto in the plan.
+    let planned = crate::plan(&ir).expect("FEM frequency response with auto device should plan");
+    let fullmag_ir::BackendPlanIR::FemFrequencyResponse(fr) = planned.backend_plan else {
+        panic!("expected FemFrequencyResponse plan");
+    };
+    assert_eq!(fr.requested_device, fullmag_ir::ExecutionDevice::Auto);
+
+    // Explicit finite temperature must be rejected fail-closed.
+    let mut thermal_ir = ir.clone();
+    thermal_ir.temperature = Some(300.0);
+    let err = crate::plan(&thermal_ir).expect_err("thermal FEM frequency response must fail closed");
+    assert!(
+        err.reasons.iter().any(|r| r.contains("temperature")),
+        "unexpected error reasons: {:?}",
+        err.reasons
+    );
+
+    // Explicit time-domain field_drives must be rejected fail-closed.
+    let mut drive_ir = ir.clone();
+    drive_ir.field_drives.push(fullmag_ir::RegionalFieldDriveIR {
+        id: "rf1".to_string(),
+        name: "rf1".to_string(),
+        kind: fullmag_ir::FieldDriveKindIR::Regional,
+        enabled: true,
+        target: fullmag_ir::FieldTargetIR::Global {},
+        amplitude_b_t: 1.0e-4,
+        direction: [1.0, 0.0, 0.0],
+        spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+        waveform: fullmag_ir::TimeDependenceIR::Sinusoidal {
+            frequency_hz: 1.0e9,
+            phase_rad: 0.0,
+            offset: 0.0,
+        },
+        time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+        activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+        migration: None,
+    });
+    let err = crate::plan(&drive_ir).expect_err("field_drives on FEM frequency response must fail closed");
+    assert!(
+        err.reasons.iter().any(|r| r.contains("field_drives")),
+        "unexpected error reasons: {:?}",
+        err.reasons
+    );
 }

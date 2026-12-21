@@ -4362,6 +4362,52 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v14(
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+#define FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION 1u
+
+/* Optional additive linearization physics payload for driven frequency response
+ * (ABI v15): per-node inverse exchange lumped mass 1/(mu0*Ms*V_eff),
+ * static equilibrium parallel restoring field m0.(H_ex0 + H_dmi0 + H_demag0),
+ * tangent RF drive field phasor h_rf [A/m], nodal volumes [m^3] for physical
+ * volume-weighted susceptibility and W/m^3 absorbed power density, and
+ * excitation kind provenance ("uniform_field" or "spatial_rf_profile").
+ * Exact LP64 size = 104 bytes, alignment = 8 bytes, zero implicit padding. */
+typedef struct fullmag_fem_frequency_domain_linearization_physics_v1 {
+    uint32_t abi_version;   /* FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION */
+    uint32_t struct_size;   /* sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) == 104 */
+    uint32_t flags;         /* Reserved, must be 0. */
+    uint32_t reserved;      /* Reserved, must be 0. */
+    const double *exchange_inv_mu0_ms_volume;        /* nullable; len == node_count [m/(A*J)] */
+    uint64_t exchange_inv_mu0_ms_volume_len;
+    const double *static_h_eff_parallel_a_per_m;     /* nullable; len == node_count [A/m] */
+    uint64_t static_h_eff_parallel_a_per_m_len;
+    const double *h_drive_tangent_real;              /* nullable; len == 2*node_count [A/m] */
+    uint64_t h_drive_tangent_real_len;
+    const double *h_drive_tangent_imag;              /* nullable; len == 2*node_count [A/m] */
+    uint64_t h_drive_tangent_imag_len;
+    const double *observable_node_volumes_m3;        /* nullable; len == node_count [m^3] */
+    uint64_t observable_node_volumes_m3_len;
+    const char *excitation_kind;                     /* nullable UTF-8 */
+} fullmag_fem_frequency_domain_linearization_physics_v1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) == 104,
+              "fullmag_fem_frequency_domain_linearization_physics_v1 size mismatch");
+static_assert(alignof(fullmag_fem_frequency_domain_linearization_physics_v1) == 8,
+              "fullmag_fem_frequency_domain_linearization_physics_v1 align mismatch");
+#endif
+
+/* Additive ABI v15 entrypoint extending v14 with optional linearization physics
+ * payload (exact P1 exchange inverse mass, static equilibrium restoring field,
+ * physical RF drive phasor, nodal volumes, and excitation kind provenance). */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 /* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
  * for this call and have node_count entries in compact magnetic node order.
  * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales

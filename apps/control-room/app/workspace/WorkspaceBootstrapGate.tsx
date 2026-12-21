@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState, type ComponentType } from "react";
 
 import { SessionAssembly } from "@/kernel/layout/SessionAssembly";
+import { isEmbeddedInstanceTab, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
+import { Button } from "@/shared/ui/Button";
 import {
   startupSplashBridge,
   useStartupSplashState,
@@ -53,6 +55,7 @@ async function waitForSplashFirstFrame(maxWaitMs = 400): Promise<void> {
 
 export function WorkspaceBootstrapGate() {
   const splash = useStartupSplashState();
+  const embedded = useEmbeddedInstanceTab();
   const [AppRoot, setAppRoot] = useState<ComponentType | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
@@ -61,13 +64,15 @@ export function WorkspaceBootstrapGate() {
   }, []);
 
   useEffect(() => {
-    return startupSplashBridge.mountHost();
+    const unmount = startupSplashBridge.mountHost();
+    if (isEmbeddedInstanceTab()) startupSplashBridge.markPresented();
+    return unmount;
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      await waitForSplashFirstFrame(400);
+      if (!isEmbeddedInstanceTab()) await waitForSplashFirstFrame(400);
       if (cancelled) return;
       try {
         const mod = await import("./WorkspaceAppRoot");
@@ -87,7 +92,7 @@ export function WorkspaceBootstrapGate() {
 
   return (
     <div className="fm-startup-root">
-      {splash.visible && (
+      {splash.visible && !embedded && (
         <SessionAssembly
           target={splash.target}
           checking={splash.checking}
@@ -97,8 +102,16 @@ export function WorkspaceBootstrapGate() {
           onPresented={startupSplashBridge.markPresented}
         />
       )}
-      <div className="fm-startup-app" inert={splash.visible || undefined}>
-        {AppRoot ? <AppRoot /> : null}
+      <div className="fm-startup-app" inert={(splash.visible && !embedded) || undefined}>
+        {AppRoot ? <AppRoot /> : embedded ? (
+          <div
+            className="grid h-full place-content-center gap-3 p-8 text-center"
+            role={splash.error ? "alert" : "status"}
+          >
+            <p>{splash.error ? "Couldn’t open the instance" : "Connecting to instance"}</p>
+            {splash.error && <Button type="button" onClick={retryLoad}>Retry</Button>}
+          </div>
+        ) : null}
       </div>
     </div>
   );

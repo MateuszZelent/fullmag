@@ -2577,6 +2577,7 @@ pub const FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_DISABLED: u32 = 1;
 pub const FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED: u32 = 2;
 
 pub const FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -2586,6 +2587,26 @@ pub struct fullmag_fem_frequency_domain_gpu_direct_options {
     pub gpu_direct_policy: u32,
     pub reserved: u32,
     pub demag_sparse_blocks: *const fullmag_fem_demag_poisson_sparse_blocks,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_frequency_domain_linearization_physics_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub exchange_inv_mu0_ms_volume: *const f64,
+    pub exchange_inv_mu0_ms_volume_len: u64,
+    pub static_h_eff_parallel_a_per_m: *const f64,
+    pub static_h_eff_parallel_a_per_m_len: u64,
+    pub h_drive_tangent_real: *const f64,
+    pub h_drive_tangent_real_len: u64,
+    pub h_drive_tangent_imag: *const f64,
+    pub h_drive_tangent_imag_len: u64,
+    pub observable_node_volumes_m3: *const f64,
+    pub observable_node_volumes_m3_len: u64,
+    pub excitation_kind: *const c_char,
 }
 
 const _: () = {
@@ -2616,6 +2637,24 @@ const _: () = {
             fullmag_fem_frequency_domain_gpu_direct_options,
             demag_sparse_blocks
         ) == 16
+    );
+    assert!(
+        std::mem::size_of::<fullmag_fem_frequency_domain_linearization_physics_v1>() == 104
+    );
+    assert!(
+        std::mem::align_of::<fullmag_fem_frequency_domain_linearization_physics_v1>() == 8
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fem_frequency_domain_linearization_physics_v1,
+            exchange_inv_mu0_ms_volume
+        ) == 16
+    );
+    assert!(
+        std::mem::offset_of!(
+            fullmag_fem_frequency_domain_linearization_physics_v1,
+            excitation_kind
+        ) == 96
     );
 };
 
@@ -4007,6 +4046,14 @@ extern "C" {
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
         mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
         direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_v15(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        linearization_physics: *const fullmag_fem_frequency_domain_linearization_physics_v1,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
     pub fn fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(

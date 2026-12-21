@@ -85,6 +85,20 @@ impl FrcPointCertificate {
         &self,
         history: &[Option<Self>; 2],
     ) -> Result<Option<FoldBracket>, RunError> {
+        let last_nonzero_step = match (history[0], history[1]) {
+            (Some(older), Some(previous)) if previous.frequency_direction != 0 => {
+                Some((older, previous.frequency_direction))
+            }
+            _ => None,
+        };
+        self.verify_continuation_with_plateau(history, last_nonzero_step)
+    }
+
+    fn verify_continuation_with_plateau(
+        &self,
+        history: &[Option<Self>; 2],
+        last_nonzero_step: Option<(Self, i32)>,
+    ) -> Result<Option<FoldBracket>, RunError> {
         let invalid = || error("FRC point conflicts with the accepted branch history");
         let Some(previous) = history[1] else {
             if self.index != 0
@@ -122,7 +136,14 @@ impl FrcPointCertificate {
         {
             return Err(invalid());
         }
-        let turns = previous.frequency_direction * direction < 0;
+        let (left_point, prior_dir) = if previous.frequency_direction != 0 {
+            (older, previous.frequency_direction)
+        } else if let Some((left, dir)) = last_nonzero_step {
+            (left, dir)
+        } else {
+            (older, 0)
+        };
+        let turns = prior_dir * direction < 0;
         if self.fold.is_some() != turns {
             return Err(invalid());
         }
@@ -135,11 +156,11 @@ impl FrcPointCertificate {
             "maximum_frequency"
         };
         let frequencies_hz =
-            [older, previous, *self].map(|p| p.angular_frequency_rad_s / std::f64::consts::TAU);
+            [left_point, previous, *self].map(|p| p.angular_frequency_rad_s / std::f64::consts::TAU);
         let [a, b, c] = frequencies_hz;
         if fold.kind != kind
-            || fold.point_indices != [older.index, previous.index, self.index]
-            || fold.arclength_bounds != [older.cumulative_arclength, self.cumulative_arclength]
+            || fold.point_indices != [left_point.index, previous.index, self.index]
+            || fold.arclength_bounds != [left_point.cumulative_arclength, self.cumulative_arclength]
             || fold.frequency_envelope_hz != [a.min(b).min(c), a.max(b).max(c)]
         {
             return Err(invalid());
@@ -286,6 +307,7 @@ struct FrcPublication {
     files: OrbitBranch,
     maximum_residual: f64,
     recent: [Option<FrcPointCertificate>; 2],
+    last_nonzero_step: Option<(FrcPointCertificate, i32)>,
     folds: Vec<FoldBracket>,
     phase_count: usize,
     phase_quadrature: Vec<(f64, f64)>,
@@ -353,6 +375,7 @@ impl FrcPublication {
             files,
             maximum_residual: 0.0,
             recent: [None, None],
+            last_nonzero_step: None,
             folds: Vec::new(),
             phase_count,
             phase_quadrature: Vec::new(),
@@ -382,7 +405,7 @@ impl FrcPublication {
             return Err(error("FEM returned an invalid FRC point or phase buffer"));
         }
 
-        let fold = certificate.verify_continuation(&self.recent)?;
+        let fold = certificate.verify_continuation_with_plateau(&self.recent, self.last_nonzero_step)?;
 
         // Allocate once, only after receiving a complete certified phase buffer.
         if self.phase_quadrature.is_empty() {
@@ -405,6 +428,11 @@ impl FrcPublication {
 
         if let Some(fold) = fold {
             self.folds.push(fold);
+        }
+        if certificate.frequency_direction != 0 {
+            if let Some(previous) = self.recent[1] {
+                self.last_nonzero_step = Some((previous, certificate.frequency_direction));
+            }
         }
         self.recent = [self.recent[1], Some(certificate)];
         self.maximum_residual = self.maximum_residual.max(certificate.relative_llg_residual);
@@ -566,6 +594,65 @@ mod tests {
         c.frequency_direction = 1;
         c.accepted_arc_step = 0.0625;
         assert!(c.verify_continuation(&history).is_err());
+    }
+
+    #[test]
+    fn fold_brackets_turning_point_across_zero_delta_plateau() {
+        let root = tempfile::tempdir().unwrap();
+        let mut branch = publication(root.path()).unwrap();
+        let frames = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0].repeat(9);
+        let p0 = first_point();
+        let p1 = super::FrcPointCertificate {
+            index: 1,
+            angular_frequency_rad_s: p0.angular_frequency_rad_s * 0.9,
+            cumulative_arclength: 0.125,
+            point_kind: "second_fixed_frequency",
+            frequency_direction: -1,
+            ..p0
+        };
+        let p2 = super::FrcPointCertificate {
+            index: 2,
+            angular_frequency_rad_s: p1.angular_frequency_rad_s,
+            accepted_arc_step: 0.125,
+            cumulative_arclength: 0.25,
+            point_kind: "palc_corrector",
+            frequency_direction: 0,
+            fold: None,
+            ..p0
+        };
+        let f = |point: super::FrcPointCertificate| {
+            point.angular_frequency_rad_s / std::f64::consts::TAU
+        };
+        let fold = super::FrcFoldCertificate {
+            kind: "minimum_frequency",
+            point_indices: [0, 2, 3],
+            arclength_bounds: [0.0, 0.375],
+            frequency_envelope_hz: [f(p2), f(p0)],
+        };
+        let p3_missing_fold = super::FrcPointCertificate {
+            index: 3,
+            angular_frequency_rad_s: p0.angular_frequency_rad_s * 0.95,
+            accepted_arc_step: 0.125,
+            cumulative_arclength: 0.375,
+            point_kind: "palc_corrector",
+            frequency_direction: 1,
+            fold: None,
+            ..p0
+        };
+        let p3 = super::FrcPointCertificate {
+            fold: Some(fold),
+            ..p3_missing_fold
+        };
+        branch.publish_point(p0, &frames).unwrap();
+        branch.publish_point(p1, &frames).unwrap();
+        branch.publish_point(p2, &frames).unwrap();
+        assert!(
+            branch.publish_point(p3_missing_fold, &frames).is_err(),
+            "missing fold after zero-delta plateau must be rejected"
+        );
+        branch.publish_point(p3, &frames).unwrap();
+        assert_eq!(branch.folds.len(), 1);
+        assert_eq!(branch.folds[0].certificate.point_indices, [0, 2, 3]);
     }
 
     #[test]

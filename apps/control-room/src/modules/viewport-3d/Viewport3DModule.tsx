@@ -123,6 +123,8 @@ import {
   useViewport3DInspectorDestination,
 } from "./viewport3dInspectorState";
 import { Viewport3DAppearanceHud } from "./components/Viewport3DAppearanceHud";
+import { Viewport3DFpsMonitor } from "./components/Viewport3DFpsMonitor";
+import { createViewport3DFrameRateChannel } from "./viewport3dFrameRate";
 import { Viewport3DCanvas } from "./Viewport3DCanvas";
 import { Viewport3DErrorBoundary } from "./Viewport3DErrorBoundary";
 import { type Viewport3DPartSelection } from "./viewport3dDomainAdapter";
@@ -1231,6 +1233,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [renderDetailsOpen, setRenderDetailsOpen] = useState(false);
+  const frameRateChannel = useMemo(() => createViewport3DFrameRateChannel(), []);
   const [idleInspection, setIdleInspection] = useState<Viewport3DIdleObservation | null>(null);
   useEffect(() => {
     if (!renderDetailsOpen) return;
@@ -2336,6 +2339,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
           <Viewport3DFrameCommitQueueProvider queue={visualizationFrameCommitQueue}>
           <Viewport3DScene
             {...sceneProps}
+            frameRateChannel={frameRateChannel}
             qualityProfileId={canvasContextProfileId}
             savedFieldIdentity={savedFieldIdentity}
             visibleColorScaleStore={savedViewportActive ? visibleSavedScaleStore : undefined}
@@ -2382,15 +2386,18 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             : "Preparing viewport"}
         </div>
       )}
-      {discretizationKind && (
-        <div
-          aria-label={`Discretization method: ${discretizationKind}`}
-          role="note"
-          className="fm-viewport-3d__method-badge"
-        >
-          {discretizationKind}
-        </div>
-      )}
+      <div className="fm-viewport-3d__corner-readouts">
+        {discretizationKind && (
+          <div
+            aria-label={`Discretization method: ${discretizationKind}`}
+            role="note"
+            className="fm-viewport-3d__method-badge"
+          >
+            {discretizationKind}
+          </div>
+        )}
+        {clientReady && colors ? <Viewport3DFpsMonitor channel={frameRateChannel} /> : null}
+      </div>
       {displayedColorbarLegends.length > 0 ? (
         <div className="fm-viewport-3d__colorbar-stack">
           {displayedColorbarLegends.map(({ key, legend }) => (

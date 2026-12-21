@@ -12,6 +12,7 @@ import { MU0, resolveGammaGHzPerT, solveSmitBeljersEquilibrium } from "./magnoni
 
 export type ResonanceFitModel = "lorentzian" | "dyson" | "fano";
 export type VirtualAntennaPreset = "uniform" | "microstrip" | "cpw" | "ubls";
+export type HarmonicTimeConvention = "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
 export type SusceptibilityChannelKey =
   | "xx"
   | "xy"
@@ -34,6 +35,8 @@ export interface ExtractSusceptibilityOptions {
   readonly isCalibratedSusceptibility?: boolean;
   /** Optional explicit quantity label for axis/legend honesty. */
   readonly quantityLabel?: string;
+  /** Harmonic time convention governing the sign of Im(chi) in P_abs ~ +/- omega * Im(chi). */
+  readonly timeConvention?: HarmonicTimeConvention;
 }
 
 export interface ComplexSusceptibilitySpectrum {
@@ -60,6 +63,8 @@ export interface ComplexSusceptibilitySpectrum {
   powerAbsUnit?: string;
   /** Selected tensor / projection channel held fixed across the entire spectrum. */
   selectedChannelLabel?: string;
+  /** Resolved harmonic time convention used to compute relative absorbed power. */
+  timeConvention?: HarmonicTimeConvention;
 }
 
 export interface ResonancePeakFitResult {
@@ -184,6 +189,8 @@ export interface VirtualAntennaConfig {
   frequencyPointCount?: number;
   /** Fallback Gilbert alpha used if a mode omits fwhmGHz (default 0.008). */
   fallbackAlpha?: number;
+  /** Harmonic time convention for synthetic susceptibility reconstruction (default "exp_minus_i_omega_t" for positive Im(chi)). */
+  timeConvention?: HarmonicTimeConvention;
 }
 
 export interface AntennaCouplingModeInput {
@@ -490,7 +497,6 @@ export function extractComplexSusceptibility(
 
       const absVal = Math.hypot(cr, ci);
       const ph = Math.atan2(ci, cr);
-      const pAbs = Math.max(0, 2 * Math.PI * (f * 1e-9) * ci);
 
       outFreqsHz.push(f);
       outFreqsGHz.push(f * 1e-9);
@@ -498,7 +504,15 @@ export function extractComplexSusceptibility(
       chiImag.push(ci);
       chiAbs.push(absVal);
       phaseRad.push(ph);
-      powerAbs.push(pAbs);
+    }
+
+    const resolvedConv = resolveSpectrumTimeConvention(
+      [options.timeConvention, payload.phase_convention, payload.time_convention],
+      chiImag,
+    );
+    const absSign = resolvedConv === "exp_plus_i_omega_t" ? -1 : 1;
+    for (let i = 0; i < outFreqsGHz.length; i++) {
+      powerAbs.push(Math.max(0, absSign * 2 * Math.PI * outFreqsGHz[i]! * chiImag[i]!));
     }
 
     const isCalibrated = options.isCalibratedSusceptibility ?? hasSourceDeconv;
@@ -517,6 +531,7 @@ export function extractComplexSusceptibility(
         (isCalibrated ? "χ(f) = R(f)/S(f)" : "m̃(f) (uncalibrated arb.)"),
       powerAbsKind: "relative_omega_chi_imag",
       powerAbsUnit: "arb.",
+      timeConvention: resolvedConv,
     };
   }
 
@@ -549,7 +564,15 @@ export function extractComplexSusceptibility(
       chiImag.push(ci);
       chiAbs.push(Math.hypot(cr, ci));
       phaseRad.push(Math.atan2(ci, cr));
-      powerAbs.push(Math.max(0, 2 * Math.PI * (f * 1e-9) * ci));
+    }
+
+    const resolvedConv = resolveSpectrumTimeConvention(
+      [options.timeConvention, payload.phase_convention, payload.time_convention],
+      chiImag,
+    );
+    const absSign = resolvedConv === "exp_plus_i_omega_t" ? -1 : 1;
+    for (let i = 0; i < n; i++) {
+      powerAbs.push(Math.max(0, absSign * 2 * Math.PI * freqsGHz[i]! * chiImag[i]!));
     }
 
     // Raw TrajectoryPostprocessResult carries `operation: "temporal_fft"` without drive deconvolution -> uncalibrated!
@@ -577,6 +600,7 @@ export function extractComplexSusceptibility(
           : "m̃(f) FFT spectrum (uncalibrated, no h_rf deconvolution)"),
       powerAbsKind: "relative_omega_chi_imag",
       powerAbsUnit: "arb.",
+      timeConvention: resolvedConv,
     };
   }
 
@@ -588,6 +612,53 @@ export function extractComplexSusceptibility(
   }
 
   return empty;
+}
+
+function parseExplicitHarmonicTimeConvention(raw: unknown): HarmonicTimeConvention | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase().replace(/\s+/g, "");
+  if (
+    normalized === "exp_plus_i_omega_t" ||
+    normalized === "exp_i_omega_t" ||
+    normalized === "exp(+i*omega*t)" ||
+    normalized === "exp(+iwt)" ||
+    normalized === "+iwt"
+  ) {
+    return "exp_plus_i_omega_t";
+  }
+  if (
+    normalized === "exp_minus_i_omega_t" ||
+    normalized === "exp(-i*omega*t)" ||
+    normalized === "exp(-iwt)" ||
+    normalized === "-iwt"
+  ) {
+    return "exp_minus_i_omega_t";
+  }
+  return null;
+}
+
+function resolveSpectrumTimeConvention(
+  candidates: readonly unknown[],
+  chiImag: readonly number[],
+): HarmonicTimeConvention {
+  for (const candidate of candidates) {
+    const parsed = parseExplicitHarmonicTimeConvention(candidate);
+    if (parsed !== null) return parsed;
+  }
+  // When no explicit convention is published, infer absorption polarity from the sweep:
+  // Fullmag's exp(+i*omega*t) convention yields negative Im(chi) at passive resonance.
+  let minIm = 0;
+  let maxIm = 0;
+  for (let i = 0; i < chiImag.length; i++) {
+    const ci = chiImag[i]!;
+    if (!Number.isFinite(ci)) continue;
+    if (ci < minIm) minIm = ci;
+    if (ci > maxIm) maxIm = ci;
+  }
+  if (minIm < 0 && -minIm > maxIm) {
+    return "exp_plus_i_omega_t";
+  }
+  return "exp_minus_i_omega_t";
 }
 
 function extractFromResponsePoints(
@@ -702,6 +773,7 @@ function extractFromResponsePoints(
   }
 
   let sawPublishedPower = false;
+  const publishedPowerByPoint: (number | null)[] = [];
   for (const entry of points) {
     const item = asRecord(entry);
     if (!item) continue;
@@ -783,12 +855,7 @@ function extractFromResponsePoints(
       item.absorbedPowerDensity ?? item.absorbed_power_density,
     );
     if (publishedPower != null) sawPublishedPower = true;
-    // The applied-field projection uses exp(+i omega t). Preserve the
-    // signed loss when only a relative spectrum can be recovered.
-    const relativeLoss = 2 * Math.PI * (f * 1e-9) * ci;
-    const pAbs = publishedPower ?? (tensorProv?.basis === "applied_field_a_per_m"
-      ? -relativeLoss
-      : Math.max(0, relativeLoss));
+    publishedPowerByPoint.push(publishedPower);
 
     freqsHz.push(f);
     freqsGHz.push(f * 1e-9);
@@ -796,7 +863,30 @@ function extractFromResponsePoints(
     chiImag.push(ci);
     chiAbs.push(absVal);
     phaseRad.push(resolvedPhase);
-    powerAbs.push(pAbs);
+  }
+
+  const resolvedConv = resolveSpectrumTimeConvention(
+    [
+      options.timeConvention,
+      tensorProv?.basis === "applied_field_a_per_m" ? "exp_plus_i_omega_t" : null,
+      powerProv?.phase_convention,
+      powerProv?.time_convention,
+      tensorProv?.phase_convention,
+      tensorProv?.time_convention,
+      firstPointRec?.phase_convention,
+      firstPointRec?.time_convention,
+      parentMetadata?.phase_convention,
+      parentMetadata?.time_convention,
+    ],
+    chiImag,
+  );
+  const absSign = resolvedConv === "exp_plus_i_omega_t" ? -1 : 1;
+  for (let i = 0; i < freqsGHz.length; i++) {
+    const pub = publishedPowerByPoint[i];
+    const relativeLoss = absSign * 2 * Math.PI * freqsGHz[i]! * chiImag[i]!;
+    powerAbs.push(pub ?? (tensorProv?.basis === "applied_field_a_per_m"
+      ? relativeLoss
+      : Math.max(0, relativeLoss)));
   }
 
   const isPhysicalPowerDensity =
@@ -835,6 +925,7 @@ function extractFromResponsePoints(
     powerAbsKind,
     powerAbsUnit,
     selectedChannelLabel,
+    timeConvention: resolvedConv,
   };
 }
 
@@ -2000,9 +2091,11 @@ export function computeAntennaCouplingWeights(
   const powerAbs = new Array<number>(freqsGHz.length);
 
   // Physical Lorentzian susceptibility normalization:
-  // chi(f) = sum_nu (eta_nu * g_ref) / ((f_nu - f) - i * g_nu)
-  // Peak chi''(f_nu) = eta_nu * (g_ref / g_nu) scales physically as 1 / alpha!
+  // Under exp(-i*omega*t): chi(f) = sum_nu (eta_nu * g_ref) / ((f_nu - f) - i * g_nu), Im(chi) > 0, P_abs ~ +omega * Im(chi).
+  // Under exp(+i*omega*t): chi(f) = sum_nu (eta_nu * g_ref) / ((f_nu - f) + i * g_nu), Im(chi) < 0, P_abs ~ -omega * Im(chi).
+  // Peak |chi''(f_nu)| = eta_nu * (g_ref / g_nu) scales physically as 1 / alpha!
   const gRefGHz = 0.25;
+  const imagSign = config.timeConvention === "exp_plus_i_omega_t" ? -1 : 1;
   for (let i = 0; i < freqsGHz.length; i++) {
     const f = freqsGHz[i]!;
     let re = 0;
@@ -2013,12 +2106,12 @@ export function computeAntennaCouplingWeights(
       const df = w.frequencyGHz - f;
       const denom = df * df + g * g;
       re += (w.eta * gRefGHz * df) / denom;
-      im += (w.eta * gRefGHz * g) / denom;
+      im += imagSign * (w.eta * gRefGHz * g) / denom;
     }
     chiReal[i] = re;
     chiImag[i] = im;
     chiAbs[i] = Math.hypot(re, im);
-    powerAbs[i] = Math.max(0, 2 * Math.PI * f * im);
+    powerAbs[i] = Math.max(0, imagSign * 2 * Math.PI * f * im);
   }
 
   return {

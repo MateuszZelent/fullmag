@@ -122,10 +122,13 @@ escape control:
 
 - **Two-layer Hamiltonian integrity:** in-loop numerical actions (adaptive
   $\Delta H$ shrink/grow, rollback up to `rollback_depth` points, in-place
-  `PG-BB` $\to$ `LLG` escalation, deterministic Philox-4x32-10 + low-$k$ PBC
-  transverse probes, and Stage B `thermal_kick` + $T = 0$ quench) never
-  permanently alter the sample Hamiltonian. At $T = 0$, any escape probe is
-  accepted strictly when $E_{\text{tot}}(\mathbf{m}_{\text{probe}}) < E_{\text{base}} - \Delta E_{\text{accept}}$;
+  `PG-BB` $\to$ `LLG` escalation, deterministic Philox-4x32-10 + coherent
+  $k = 0$ / periodic $k_1 = 2\pi / L$ transverse probes, and Stage B
+  `thermal_kick` + $T = 0$ quench) never permanently alter the sample
+  Hamiltonian. Saddle detection monitors both anti-aligned switching saddles
+  and co-aligned uniaxial hard-axis unloading saddles ($|H| < H_K$). At
+  $T = 0$, any escape probe is accepted strictly when
+  $E_{\text{tot}}(\mathbf{m}_{\text{probe}}) < E_{\text{base}} - \Delta E_{\text{accept}}$;
   otherwise exact $\mathbf{m}_{\text{base}}$ is restored (`minimum_certified`).
 - **Model-level sample realism:** `GrainsPreset` (Voronoi polycrystalline
   disorder) and `NucleationSpot` (radial softening of $K_{u1}$ when positive,
@@ -141,6 +144,11 @@ escape control:
   Non-conservative STT/SOT sweeps (`dc_bias_current != 0`) automatically disable
   Lyapunov energy checks and variational probes with explicit provenance while
   keeping stall, overshoot, and plateau detectors active.
+
+For a worked end-to-end 2D-PBC easy- and hard-axis walkthrough comparing
+`supervisor="off"`, `"auto"`, and `"pbc_realistic"` with GPU results,
+screenshots, and interactive plots, see
+{doc}`/tutorials/control-room-pbc-hysteresis-supervisor`.
 
 (python-api-studies-hysteresis-symbols-and-si-units)=
 ## Symbols and SI units
@@ -585,7 +593,9 @@ Status: Stage authoring, $M(B)$ loop plotting, and snapshot replay are `partial`
 ```
 
 Study parameters and nested settle pipelines outside `HysteresisStageSpec` remain Python-only.
-See {doc}`/frontend/capability-register` and {doc}`/frontend/inspectors/studies-and-stages`.
+See {doc}`/frontend/capability-register`,
+{doc}`/frontend/inspectors/studies-and-stages`, and the worked walkthrough
+{doc}`/tutorials/control-room-pbc-hysteresis-supervisor`.
 Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/study/StudyStagesSpec.tsx`, `apps/control-room/src/modules/inspector/inspectors/study/stages/HysteresisStageSpec.tsx`, and `apps/control-room/src/modules/analysis-plots/AnalysisPlotsView.tsx`.
 
 (python-api-studies-hysteresis-source-code-index)=

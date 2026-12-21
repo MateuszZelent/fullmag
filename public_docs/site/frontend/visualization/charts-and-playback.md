@@ -26,7 +26,12 @@ table. Check the sample window before exporting the visible values to CSV.
 Select a field step on the ascending or descending branch of $M(B)$.
 If a snapshot was saved at that step, inspect the magnetization in 2D
 or 3D. At the same applied field, the two branches can show different
-domain patterns.
+domain patterns. When the online `HysteresisSupervisor` is enabled, the chart
+overlays decision-log markers (`saddle_escaped`, `rollback_and_shrink`,
+`minimum_certified`) synchronized with the right-hand **Hysteresis Supervisor**
+panel and multi-run **Pinned Compare Matrix** overlays; see
+{doc}`/tutorials/control-room-pbc-hysteresis-supervisor` for a complete
+easy- and hard-axis walkthrough.
 
 ```{image} /_static/images/ui/charts-hysteresis-loop-playback.png
 :alt: Hysteresis loop chart linked with snapshot selection for synchronized 2D/3D spatial replay

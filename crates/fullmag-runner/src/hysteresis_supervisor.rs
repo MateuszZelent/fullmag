@@ -862,7 +862,23 @@ pub fn perturb_grid_slice_rayon(
                 m1 += arg.cos();
                 m2 += arg.sin();
             }
-            (m1 * mode_norm, m2 * mode_norm)
+            let k0_1 = if phi_z < std::f64::consts::PI {
+                1.0
+            } else {
+                -1.0
+            };
+            let k0_2 = phi_z.sin();
+            (
+                0.6 * k0_1 + 0.4 * (m1 * mode_norm),
+                0.6 * k0_2 + 0.4 * (m2 * mode_norm),
+            )
+        } else if want_mode {
+            let k0_1 = if phi_z < std::f64::consts::PI {
+                1.0
+            } else {
+                -1.0
+            };
+            (0.6 * k0_1, 0.6 * phi_z.sin())
         } else {
             (0.0, 0.0)
         };
@@ -959,29 +975,40 @@ pub fn perturb_fem_nodes_rayon(
             (0.0, 0.0)
         };
 
-        let (mode1, mode2) = if want_mode && active_axes > 0 {
+        let (mode1, mode2) = if want_mode {
             if let Some(pt) = nodes.get(idx) {
                 let mut m1 = 0.0_f64;
                 let mut m2 = 0.0_f64;
-                if use_x {
-                    let fx = (pt[0] - min_c[0]) / span[0];
-                    let arg = two_pi * fx + phi_x;
-                    m1 += arg.cos();
-                    m2 += arg.sin();
+                if active_axes > 0 {
+                    if use_x {
+                        let fx = (pt[0] - min_c[0]) / span[0];
+                        let arg = two_pi * fx + phi_x;
+                        m1 += arg.cos();
+                        m2 += arg.sin();
+                    }
+                    if use_y {
+                        let fy = (pt[1] - min_c[1]) / span[1];
+                        let arg = two_pi * fy + phi_y;
+                        m1 += arg.cos();
+                        m2 += arg.sin();
+                    }
+                    if use_z {
+                        let fz = (pt[2] - min_c[2]) / span[2];
+                        let arg = two_pi * fz + phi_z;
+                        m1 += arg.cos();
+                        m2 += arg.sin();
+                    }
                 }
-                if use_y {
-                    let fy = (pt[1] - min_c[1]) / span[1];
-                    let arg = two_pi * fy + phi_y;
-                    m1 += arg.cos();
-                    m2 += arg.sin();
-                }
-                if use_z {
-                    let fz = (pt[2] - min_c[2]) / span[2];
-                    let arg = two_pi * fz + phi_z;
-                    m1 += arg.cos();
-                    m2 += arg.sin();
-                }
-                (m1 * mode_norm, m2 * mode_norm)
+                let k0_1 = if phi_z < std::f64::consts::PI {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let k0_2 = phi_z.sin();
+                (
+                    0.6 * k0_1 + 0.4 * (m1 * mode_norm),
+                    0.6 * k0_2 + 0.4 * (m2 * mode_norm),
+                )
             } else {
                 (0.0, 0.0)
             }
@@ -1366,6 +1393,90 @@ pub fn is_anti_aligned_saddle_locked(
         _ => cand_converged,
     };
     m_dot_h < SADDLE_ANTI_ALIGN_THRESHOLD && m_norm > SADDLE_UNIFORMITY_THRESHOLD && torque_ok
+}
+
+/// Extract a unique normalized easy axis `u_K` when the problem defines positive
+/// uniaxial anisotropy (`Ku1 > 0`) along a single common direction.
+pub fn resolve_uniform_uniaxial_easy_axis(problem: &fullmag_ir::ProblemIR) -> Option<[f64; 3]> {
+    let mut resolved: Option<[f64; 3]> = None;
+    for magnet in &problem.magnets {
+        let Some(mat) = problem.materials.iter().find(|m| m.name == magnet.material) else {
+            continue;
+        };
+        let Some(ku1) = mat.uniaxial_anisotropy.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let _ = ku1;
+        let raw_axis = mat.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]);
+        let norm_sq =
+            raw_axis[0] * raw_axis[0] + raw_axis[1] * raw_axis[1] + raw_axis[2] * raw_axis[2];
+        if !(norm_sq > 1.0e-24) {
+            return None;
+        }
+        let inv = norm_sq.sqrt().recip();
+        let unit = [raw_axis[0] * inv, raw_axis[1] * inv, raw_axis[2] * inv];
+        if let Some(prev) = resolved {
+            let dot = (prev[0] * unit[0] + prev[1] * unit[1] + prev[2] * unit[2]).abs();
+            if dot < 0.999 {
+                return None;
+            }
+        } else {
+            resolved = Some(unit);
+        }
+    }
+    resolved
+}
+
+/// Detector 4b: Hard-axis unloading saddle lock-in condition (T=0 conservative only).
+///
+/// When sweeping perpendicular to a positive uniaxial easy axis (`|u_H . u_K| < 0.05`)
+/// and unloading from saturation (`branch_direction * field_mT <= 0.0`), the uniform
+/// state co-aligned with the hard axis (`m || sat_dir`, `|m . u_K| < 0.05`) has
+/// identically zero torque yet becomes a saddle for `|H| < H_K = 2 Ku1 / (mu0 Ms)`.
+pub fn is_hard_axis_unloading_saddle_locked(
+    cand: &PointEnergySnapshot,
+    branch_direction: f64,
+    u_H: [f64; 3],
+    easy_axis_u_k: Option<[f64; 3]>,
+    torque_tol_apm: Option<f64>,
+    cand_converged: bool,
+) -> bool {
+    let Some(u_k) = easy_axis_u_k else {
+        return false;
+    };
+    // Only triggers while unloading toward/at H = 0 (descending at H >= 0, ascending at H <= 0).
+    if branch_direction * cand.field_mT > 0.0 {
+        return false;
+    }
+    let uh_dot_uk = (u_H[0] * u_k[0] + u_H[1] * u_k[1] + u_H[2] * u_k[2]).abs();
+    if uh_dot_uk >= 0.05 {
+        return false;
+    }
+    let m_norm =
+        (cand.m_avg[0] * cand.m_avg[0] + cand.m_avg[1] * cand.m_avg[1] + cand.m_avg[2] * cand.m_avg[2])
+            .sqrt();
+    if m_norm <= SADDLE_UNIFORMITY_THRESHOLD {
+        return false;
+    }
+    let m_dot_uk = (cand.m_avg[0] * u_k[0] + cand.m_avg[1] * u_k[1] + cand.m_avg[2] * u_k[2]).abs();
+    if m_dot_uk >= 0.05 {
+        return false;
+    }
+    // Branch saturation direction: descending (dir=-1) starts from +u_H; ascending (dir=+1) from -u_H.
+    let sat_dir = [
+        -branch_direction * u_H[0],
+        -branch_direction * u_H[1],
+        -branch_direction * u_H[2],
+    ];
+    let m_dot_sat =
+        cand.m_avg[0] * sat_dir[0] + cand.m_avg[1] * sat_dir[1] + cand.m_avg[2] * sat_dir[2];
+    if m_dot_sat <= 0.995 {
+        return false;
+    }
+    match torque_tol_apm {
+        Some(tol) if tol.is_finite() && tol > 0.0 => cand.max_torque_apm <= tol,
+        _ => cand_converged,
+    }
 }
 
 /// Variational acceptance threshold for Mode 1 T=0 saddle escape probes.
@@ -2153,6 +2264,49 @@ mod tests {
         assert!(probe_cadence_satisfied(1, 2));
         assert!(!probe_cadence_satisfied(2, 2));
         assert!(probe_cadence_satisfied(3, 2));
+
+        // Detector 4b: hard-axis unloading saddle (m || +Y, easy axis +X, descending at H = +80 mT).
+        let hard_locked = PointEnergySnapshot {
+            field_mT: 80.0,
+            h_ext_apm: [0.0, 0.08 / MU0, 0.0],
+            m_avg: [0.0, 1.0, 0.0],
+            m_parallel: 1.0,
+            e_ex_j: 0.0,
+            e_demag_j: 0.0,
+            e_ani_j: 4.0e-18,
+            e_dmi_j: 0.0,
+            e_zeeman_j: -6.4e-18,
+            e_tot_j: -2.4e-18,
+            max_torque_apm: 1e-4,
+        };
+        assert!(is_hard_axis_unloading_saddle_locked(
+            &hard_locked,
+            -1.0,
+            [0.0, 1.0, 0.0],
+            Some([1.0, 0.0, 0.0]),
+            Some(1.0),
+            true,
+        ));
+        // Once tilted off hard axis (|m . u_K| = 0.25 >= 0.05), Detector 4b turns off.
+        let mut hard_tilted = hard_locked;
+        hard_tilted.m_avg = [0.25, (1.0_f64 - 0.0625).sqrt(), 0.0];
+        assert!(!is_hard_axis_unloading_saddle_locked(
+            &hard_tilted,
+            -1.0,
+            [0.0, 1.0, 0.0],
+            Some([1.0, 0.0, 0.0]),
+            Some(1.0),
+            true,
+        ));
+        // Easy-axis sweep never triggers Detector 4b.
+        assert!(!is_hard_axis_unloading_saddle_locked(
+            &hard_locked,
+            -1.0,
+            [1.0, 0.0, 0.0],
+            Some([1.0, 0.0, 0.0]),
+            Some(1.0),
+            true,
+        ));
 
         // Detector 5: tiny dm & susceptibility is clean flat.
         let mut cand_flat = prev;

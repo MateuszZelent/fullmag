@@ -95,8 +95,29 @@ struct DrivenSystem final : Continuation {
         using Status = fd::DrivenOrbitStatus;
         arc = distance > 0;
         pump.amplitude = amplitude;
-        if (arc) predict(distance);
-        else set_scalars(omega / frequency_scale, 0.0);
+        // Preserve the last accepted device Fourier state during fixed-frequency
+        // startup ramp steps so adaptive step-halving retries cleanly after a
+        // Newton or residual failure (`normal` is unused when `arc == false`).
+        struct FixedStateRollback {
+            Buffer<double> &state;
+            const Buffer<double> &backup;
+            bool active = false;
+            ~FixedStateRollback() {
+                if (active) {
+                    try {
+                        state.copy_from(backup.data(), state.size());
+                    } catch (...) {
+                    }
+                }
+            }
+        } rollback{x, normal, false};
+        if (arc) {
+            predict(distance);
+        } else {
+            normal.copy_from(x.data(), x.size());
+            rollback.active = true;
+            set_scalars(omega / frequency_scale, 0.0);
+        }
 
         double target = std::min(p.newton_rtol, 0.01 * p.llg_residual_rtol);
         int remaining = static_cast<int>(p.max_iterations);
@@ -147,6 +168,7 @@ struct DrivenSystem final : Continuation {
             remember();
             accepted_frequency = omega;
         }
+        rollback.active = false;
         result.certified = true;
         return Status::success;
     }

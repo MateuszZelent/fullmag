@@ -15,6 +15,7 @@ pub enum RuntimeEngineId {
     FemEigenNativeGpu,
     FemFrequencyResponseDenseValidation,
     FemFrequencyResponseProductionCpu,
+    FemFrequencyResponseProductionGpu,
 }
 
 impl RuntimeEngineId {
@@ -29,6 +30,7 @@ impl RuntimeEngineId {
             Self::FemEigenNativeGpu => "fem_eigen_native_gpu",
             Self::FemFrequencyResponseDenseValidation => "fem_frequency_response_dense_validation",
             Self::FemFrequencyResponseProductionCpu => "fem_frequency_response_production_cpu",
+            Self::FemFrequencyResponseProductionGpu => "fem_frequency_response_production_gpu",
         }
     }
 }
@@ -1495,7 +1497,10 @@ pub(crate) fn capabilities_for_fem_frequency_response_validation_engine(
     capabilities.supports_frequency_domain_elastodynamics = true;
     #[cfg(feature = "fem-gpu")]
     {
-        capabilities.engine_id = RuntimeEngineId::FemFrequencyResponseProductionCpu;
+        capabilities.engine_id = match engine {
+            FemEngine::CpuNative => RuntimeEngineId::FemFrequencyResponseProductionCpu,
+            FemEngine::NativeGpu => RuntimeEngineId::FemFrequencyResponseProductionGpu,
+        };
     }
     #[cfg(not(feature = "fem-gpu"))]
     {
@@ -1876,10 +1881,16 @@ mod tests {
         assert_eq!(fem_cpu.engine_id.as_str(), "fem_cpu_native");
         assert_eq!(fem_eigen_cpu.engine_id.as_str(), "fem_eigen_cpu_baseline");
         #[cfg(feature = "fem-gpu")]
-        assert_eq!(
-            fem_response_cpu.engine_id.as_str(),
-            "fem_frequency_response_production_cpu"
-        );
+        {
+            assert_eq!(
+                fem_response_cpu.engine_id.as_str(),
+                "fem_frequency_response_production_cpu"
+            );
+            assert_eq!(
+                fem_response_gpu.engine_id.as_str(),
+                "fem_frequency_response_production_gpu"
+            );
+        }
         #[cfg(not(feature = "fem-gpu"))]
         assert_eq!(
             fem_response_cpu.engine_id.as_str(),
@@ -1980,6 +1991,7 @@ mod tests {
             let expect_fd_elasto = matches!(
                 capability.engine_id,
                 RuntimeEngineId::FemFrequencyResponseProductionCpu
+                    | RuntimeEngineId::FemFrequencyResponseProductionGpu
                     | RuntimeEngineId::FemFrequencyResponseDenseValidation
             );
             assert_eq!(

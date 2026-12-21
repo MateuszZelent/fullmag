@@ -514,4 +514,38 @@ describe("spectroscopyFitting", () => {
     expect(fit.tmsCurveGHz[0]).toBeCloseTo(trueDf0 + 2 * trueAlpha * freqs[0]!, 8);
     expect(fit.tmsCurveGHz[2]).toBeCloseTo(trueDf0 + 2 * trueAlpha * freqs[2]!, 8);
   });
+
+  it("computes positive absorbed power for exp(+i*omega*t) negative-Im susceptibility sweeps and antenna curves", () => {
+    const expPlusSweep = {
+      phase_convention: "exp_plus_i_omega_t",
+      points: [
+        { frequency_hz: 8e9, chi_real: 1.0, chi_imag: -0.5 },
+        { frequency_hz: 10e9, chi_real: 0.0, chi_imag: -4.0 },
+        { frequency_hz: 12e9, chi_real: -1.0, chi_imag: -0.5 },
+      ],
+    };
+    const spec = extractComplexSusceptibility(expPlusSweep);
+    expect(spec.timeConvention).toBe("exp_plus_i_omega_t");
+    expect(spec.powerAbs[0]).toBeGreaterThan(0);
+    expect(spec.powerAbs[1]).toBeCloseTo(2 * Math.PI * 10 * 4.0, 6);
+    expect(spec.powerAbs[1]).toBeGreaterThan(spec.powerAbs[0]!);
+
+    // Even when phase_convention is omitted, predominantly negative Im(chi) infers exp(+i*omega*t) cleanly.
+    const unmarkedExpPlus = extractComplexSusceptibility({
+      freqsHz: [8e9, 10e9, 12e9],
+      chiReal: [1.0, 0.0, -1.0],
+      chiImag: [-0.4, -3.5, -0.4],
+    });
+    expect(unmarkedExpPlus.timeConvention).toBe("exp_plus_i_omega_t");
+    expect(unmarkedExpPlus.powerAbs[1]).toBeCloseTo(2 * Math.PI * 10 * 3.5, 6);
+
+    // Virtual antenna coupling honors explicit exp_plus_i_omega_t convention cleanly.
+    const ant = computeAntennaCouplingWeights(
+      [{ id: "kittel", frequencyGHz: 10, fwhmGHz: 0.4, wavevectorRadPerUm: 0 }],
+      "uniform",
+      { freqsGHz: [10], timeConvention: "exp_plus_i_omega_t" },
+    );
+    expect(ant.chiImag[0]).toBeLessThan(0);
+    expect(ant.powerAbs[0]).toBeGreaterThan(0);
+  });
 });

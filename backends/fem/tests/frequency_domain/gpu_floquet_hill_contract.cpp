@@ -334,9 +334,45 @@ void compare_2a_device_spectrum_to_cpu_reference(
     }
     check(maximum_relative_error <= 2.0e-7,
           "GPU FP64 Floquet exponents differ from the CPU P1 reference");
+    for (std::size_t i = 0u; i < expected_frequency.size(); ++i) {
+        check(std::abs(cpu_result.exponents_s_inv[i] - gpu_result.exponents_s_inv[i]) / omega <= 2.0e-7,
+              "CPU and GPU Floquet exponents must share the same canonical output order");
+    }
     std::fprintf(stdout,
         "PASS: fem_gpu_floquet_hill_contract_2a_larmor_p1 ratio=%.1f equatorial_ku2=%d\n",
         exchange_ratio, equatorial_ku2 ? 1 : 0);
+}
+
+void subharmonic_centered_replicas_do_not_crowd_out_distinct_modes()
+{
+    using namespace fullmag::fem::nonlinear::gpu;
+    constexpr double omega = 1.0e9;
+    // Period-doubling/subharmonic mode at -0.01*omega +/- 0.5i*omega produces
+    // two centered eigenlines separated by omega in raw Im(mu). A second
+    // distinct physical mode at -0.05*omega + 0.1i*omega must still be selected
+    // when requested == 2.
+    const std::vector<Complex64> eigenvalues{
+        {-0.01 * omega, -0.5 * omega},  // 0: centered subharmonic replica (-)
+        {-0.01 * omega,  0.5 * omega},  // 1: centered subharmonic replica (+)
+        {-0.05 * omega,  0.1 * omega},  // 2: distinct physical mode #2
+        {-0.01 * omega, -1.5 * omega},  // 3: -omega replica of 0
+        {-0.01 * omega,  1.5 * omega},  // 4: +omega replica of 1
+        {-0.05 * omega, -0.9 * omega},  // 5: -omega replica of 2
+        {-0.05 * omega,  1.1 * omega},  // 6: +omega replica of 2
+        {-0.20 * omega,  0.2 * omega},  // 7: lower-growth mode #3
+    };
+    const std::vector<std::size_t> valid{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    const std::vector<std::size_t> centered{0u, 1u, 2u, 7u};
+    const auto selected = select_gpu_hill_mode_indices(
+        eigenvalues, valid, centered, 2u, omega, 1.0e-4, true);
+    const auto has = [&](std::size_t index) {
+        return std::find(selected.begin(), selected.end(), index) != selected.end();
+    };
+    check(has(0u) && has(1u), "both centered subharmonic replicas must be retained for host deduplication");
+    check(has(2u), "subharmonic +/-0.5 replicas must not crowd out the second physical mode");
+    check(has(5u) && has(6u), "replicas of the second physical mode must be selected");
+    check(!has(7u), "modes strictly below the second distinct physical mode should remain excluded");
+    std::puts("PASS: GPU subharmonic centered replica selection preserves distinct physical modes");
 }
 
 struct SyntheticGpuSpectrum {
@@ -966,6 +1002,7 @@ void finite_gpu_2c_llgs_phase_and_fold_contract()
 
 int main()
 {
+    subharmonic_centered_replicas_do_not_crowd_out_distinct_modes();
     refinement_preserves_complete_eigenspaces();
     compare_2a_device_spectrum_to_cpu_reference(1000.1, false);
     // Weak-bias regression: preserve the eight Larmor lines and their

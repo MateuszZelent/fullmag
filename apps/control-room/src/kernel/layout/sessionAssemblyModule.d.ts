@@ -12,7 +12,8 @@ declare module "*/brand/session-assembly.mjs" {
     | "os-reduced-motion"
     | "paused"
     | "document-hidden"
-    | "waiting-first-paint";
+    | "waiting-first-paint"
+    | "logo-ready";
 
   export interface AssemblyDiagSnapshot {
     protocolVersion: number;
@@ -53,6 +54,7 @@ declare module "*/brand/session-assembly.mjs" {
       motion: boolean;
       motionMode?: AssemblyMotionMode;
       failed: boolean;
+      ready?: boolean;
       onAssemblyChange?: (assembled: boolean) => void;
       onMotionOverride?: (mode: AssemblyMotionMode) => void;
     }): () => void;
@@ -117,6 +119,7 @@ declare module "*/brand/session-assembly.mjs" {
   export function assemblyPhase(time: number): string;
   export function pieceProgress(time: number, layer: number, piece: number): number;
   export function startupFrame(elapsedSeconds: number): number;
+  export function startupPhase(frame: number): string;
   export function startupProgress(frame: number, ready: boolean): number;
   export function paintStartupProgress(bar: HTMLProgressElement | null, value: number): void;
   export function createAssemblyRenderer(

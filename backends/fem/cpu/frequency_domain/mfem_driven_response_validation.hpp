@@ -36,6 +36,9 @@ struct MfemDrivenResponseValidationProblem {
     bool (*cancel_requested)(void *user_data) = nullptr;
     void *cancel_user_data = nullptr;
     const double *drive_imag = nullptr;
+    double angular_frequency_sign = 1.0;
+    const double *exchange_inv_mu0_ms_volume = nullptr;
+    const double *static_h_eff_parallel_a_per_m = nullptr;
 };
 
 struct MfemDrivenResponseValidationResult {

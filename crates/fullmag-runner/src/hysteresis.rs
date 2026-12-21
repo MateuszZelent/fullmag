@@ -3256,13 +3256,15 @@ fn run_supervised_branch(
     use crate::hysteresis_supervisor::{
         build_event_metrics, build_tool_advisory_payload, check_energy_monotonicity_violation,
         check_overshoot_jump, derive_supervisor_seed, is_anti_aligned_saddle_locked,
-        is_clean_flat_step, is_clean_recovery_step, is_variational_escape_accepted,
-        probe_cadence_satisfied, saddle_detector_enabled, variational_accept_drop_j,
+        is_clean_flat_step, is_clean_recovery_step, is_hard_axis_unloading_saddle_locked,
+        is_variational_escape_accepted, probe_cadence_satisfied,
+        resolve_uniform_uniaxial_easy_axis, saddle_detector_enabled, variational_accept_drop_j,
         vector_diff_norm, AdaptiveBranchCursor, EscalationLevel, HysteresisSupervisorEventMetrics,
         PointEnergySnapshot, SupervisorRingHistory, HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC,
         HYSTERESIS_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE,
     };
     use fullmag_ir::ToolPolicyIR;
+    let uniform_uniaxial_easy_axis = resolve_uniform_uniaxial_easy_axis(problem);
 
     let already_at_start = !hysteresis_points.is_empty()
         && spec.skip_duplicate_start
@@ -3942,14 +3944,23 @@ fn run_supervised_branch(
                 .min_step_mT()
                 .min(cursor.spec().nominal_step_mT)
                 .max(1.0e-3);
-            if is_anti_aligned_saddle_locked(
+            let is_locked = is_anti_aligned_saddle_locked(
                 &cand_snapshot,
                 cursor.spec().direction,
                 u_H,
                 min_probe_h,
                 primary_torque_tol,
                 !cand.non_converged,
-            ) {
+            ) || (prev_entry.is_some()
+                && is_hard_axis_unloading_saddle_locked(
+                    &cand_snapshot,
+                    cursor.spec().direction,
+                    u_H,
+                    uniform_uniaxial_easy_axis,
+                    primary_torque_tol,
+                    !cand.non_converged,
+                ));
+            if is_locked {
                 cand_is_anti_aligned_locked = true;
                 locked_streak += 1;
                 let auto_stage_a = planned_sup.perturbation_probe.policy == ToolPolicyIR::Auto;
@@ -4454,7 +4465,7 @@ fn run_supervised_branch(
         // -------------------------------------------------------------------
         consecutive_rollbacks_at_locus = 0;
         let accepted_still_anti_aligned = cand_is_anti_aligned_locked
-            && is_anti_aligned_saddle_locked(
+            && (is_anti_aligned_saddle_locked(
                 &cand_snapshot,
                 cursor.spec().direction,
                 u_H,
@@ -4464,7 +4475,14 @@ fn run_supervised_branch(
                     .max(1.0e-3),
                 None,
                 true,
-            );
+            ) || is_hard_axis_unloading_saddle_locked(
+                &cand_snapshot,
+                cursor.spec().direction,
+                u_H,
+                uniform_uniaxial_easy_axis,
+                None,
+                true,
+            ));
         if !accepted_still_anti_aligned {
             bisecting_nucleation = false;
         }

@@ -12,7 +12,7 @@
 
 namespace fullmag::fem::frequency_domain {
 
-constexpr std::uint32_t kDrivenFrequencyResponseSolveRequestAbiVersion = 14;
+constexpr std::uint32_t kDrivenFrequencyResponseSolveRequestAbiVersion = 15;
 
 enum class DrivenFrequencyResponseGpuDirectPolicy : std::uint32_t {
     Auto = 0,
@@ -46,6 +46,20 @@ struct DrivenFrequencyResponseDemagSparseBlocks {
     const std::uint32_t *magnetic_node_indices = nullptr;
     const std::uint32_t *ess_tdofs = nullptr;
     const std::uint32_t *periodic_reduced_node = nullptr;
+};
+
+struct DrivenFrequencyResponseLinearizationPhysics {
+    const double *exchange_inv_mu0_ms_volume = nullptr;
+    std::uint64_t exchange_inv_mu0_ms_volume_len = 0;
+    const double *static_h_eff_parallel_a_per_m = nullptr;
+    std::uint64_t static_h_eff_parallel_a_per_m_len = 0;
+    const double *h_drive_tangent_real = nullptr;
+    std::uint64_t h_drive_tangent_real_len = 0;
+    const double *h_drive_tangent_imag = nullptr;
+    std::uint64_t h_drive_tangent_imag_len = 0;
+    const double *observable_node_volumes_m3 = nullptr;
+    std::uint64_t observable_node_volumes_m3_len = 0;
+    const char *excitation_kind = nullptr;
 };
 
 struct DrivenFrequencyResponseSolverOptions {
@@ -111,9 +125,6 @@ struct DrivenFrequencyResponseMfemValidationProblem {
     void *demag_tangent_user_data = nullptr;
     const double *demag_tangent_matrix_row_major = nullptr;
     std::uint64_t demag_tangent_matrix_value_count = 0;
-    // Paired, borrowed P1 CPU rows in compact magnetic node order.
-    const double *exchange_row_scale = nullptr;
-    const double *internal_longitudinal_a_per_m = nullptr;
 };
 
 struct DrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem {
@@ -199,6 +210,7 @@ struct DrivenFrequencyResponseSolveRequest {
     DrivenFrequencyResponseGpuDirectPolicy gpu_direct_policy =
         DrivenFrequencyResponseGpuDirectPolicy::Auto;
     const DrivenFrequencyResponseDemagSparseBlocks *demag_sparse_blocks = nullptr;
+    const DrivenFrequencyResponseLinearizationPhysics *linearization_physics = nullptr;
 };
 
 struct DrivenFrequencyResponseSolveResult {
@@ -220,6 +232,7 @@ struct DrivenFrequencyResponseSolveResult {
 struct AppliedFieldProjection {
     double field_norm_sq_a2_m;
     double excitation_phase_rad;
+    bool calibrated = true;
 };
 
 FrequencyDomainStatus solve_driven_frequency_response_with_projection(

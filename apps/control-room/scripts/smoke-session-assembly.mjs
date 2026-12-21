@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 
 /** Exercise the real startup sequence, including:
  * - Pre-hydration OffscreenCanvas Worker + first-presented-frame clock gate
- * - Actual pixel progression across Reference axes -> Wireframe -> Layer assembly -> Shaded model
+ * - Actual pixel progression across Reference frame -> FDM/FEM meshes -> vortex -> solver comparison -> logotype
  * - Continuous worker frame rendering during a 1.5s main-thread stall
  * - Early user interaction preserving the Worker (no premature fallback)
  * - Reduced-motion (OS) transparency + one-click "Play anyway" override
@@ -96,27 +96,27 @@ export async function checkSessionAssembly(page, url) {
   // geometry is genuinely animating on screen, not a static finished model.
   const shotEarly = await model.screenshot();
   await page.waitForFunction(
-    () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Layer assembly",
+    () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Mirrored mesh build",
     { timeout: 25_000 },
   );
   const shotMid = await model.screenshot();
   await page.waitForFunction(
-    () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Shaded model",
+    () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Evolving into FullMag",
     { timeout: 25_000 },
   );
   const shotLate = await model.screenshot();
 
-  assert.ok(!shotEarly.equals(shotMid), "Canvas pixels must change between intro/wireframe and Layer assembly");
-  assert.ok(!shotMid.equals(shotLate), "Canvas pixels must change between Layer assembly and Shaded model");
-  assert.ok(!shotEarly.equals(shotLate), "Canvas pixels must differ between start and Shaded model");
+  assert.ok(!shotEarly.equals(shotMid), "Canvas pixels must change between intro/wireframe and Mirrored mesh build");
+  assert.ok(!shotMid.equals(shotLate), "Canvas pixels must change between Mirrored mesh build and the morph");
+  assert.ok(!shotEarly.equals(shotLate), "Canvas pixels must differ between start and the morph");
 
   await page.locator("dialog.fm-assembly").waitFor({ state: "detached", timeout: 90_000 });
   const sample = await page.evaluate(() => window.startupSample);
   assert.equal(sample.canvases, 1, "The same model should remain visible during startup");
   assert.deepEqual(
     sample.phases,
-    ["Reference axes", "Wireframe", "Layer assembly", "Shaded model"],
-    `Expected all 4 startup phases in order, got ${JSON.stringify(sample.phases)}`,
+    ["Reference frame", "FDM | FEM wireframes", "Mirrored mesh build", "Vortex magnetization", "Direct solver comparison", "Evolving into FullMag", "FullMag logotype"],
+    `Expected all startup phases in order, got ${JSON.stringify(sample.phases)}`,
   );
   assert.ok(
     sample.backends.includes("worker-offscreen"),
@@ -208,21 +208,21 @@ export async function checkReducedMotionPlayAnyway(page, url) {
       { timeout: 5_000 },
     );
     await page.waitForFunction(
-      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Wireframe",
+      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "FDM | FEM wireframes",
       { timeout: 10_000 },
     );
     const wireframeShot = await model.screenshot();
     assert.ok(
       !beforeClickShot.equals(wireframeShot),
-      "Clicking Play anyway must restart geometry from Reference axes / Wireframe",
+      "Clicking Play anyway must restart geometry from Reference frame / FDM | FEM wireframes",
     );
 
     await page.waitForFunction(
-      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Layer assembly",
+      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Mirrored mesh build",
       { timeout: 15_000 },
     );
     const assemblyShot = await model.screenshot();
-    assert.ok(!wireframeShot.equals(assemblyShot), "Play anyway must animate through Layer assembly");
+    assert.ok(!wireframeShot.equals(assemblyShot), "Play anyway must animate through Mirrored mesh build");
 
     release();
     await page.unroute(/\/v2\/sessions(?:\?|$)/, holdSessions);
@@ -287,12 +287,12 @@ export async function checkEarlyInput(page, url) {
     assert.equal(await progress(), pausedAt, "Rotating must not resume playback");
     await play.click();
     await page.waitForFunction(
-      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Layer assembly",
+      () => document.querySelector("[data-assembly-phase]")?.dataset.assemblyPhase === "Mirrored mesh build",
       { timeout: 20_000 },
     );
     assert.ok((await progress()) > 15);
     await page.waitForFunction(() => document.querySelector("progress")?.value === 90, { timeout: 20_000 });
-    assert.equal(await phase.getAttribute("data-assembly-phase"), "Shaded model");
+    assert.equal(await phase.getAttribute("data-assembly-phase"), "FullMag logotype");
     assert.equal(await page.locator("dialog.fm-assembly").evaluate((el) => el.open), false);
   } finally {
     release();

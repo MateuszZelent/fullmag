@@ -942,6 +942,15 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 .to_string(),
         });
     }
+    if matches!(
+        plan.excitation.spatial_profile.as_ref(),
+        Some(profile) if !matches!(profile, fullmag_ir::SpatialRfProfileIR::Uniform)
+    ) {
+        return Err(RunError {
+            message: "Coupled FEM frequency_response currently supports only uniform RF excitation (excitation.spatial_profile must be omitted or uniform); fallback=none"
+                .to_string(),
+        });
+    }
 
     validate_coupled_spectral_feature_support(
         "frequency_response",

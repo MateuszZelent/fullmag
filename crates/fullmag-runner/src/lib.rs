@@ -2019,6 +2019,19 @@ fn fem_engine_kind(engine: dispatch::FemEngine) -> fem::engine::FemEngineKind {
     }
 }
 
+fn resolve_fem_frequency_response_use_gpu(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> bool {
+    match response.requested_device {
+        fullmag_ir::ExecutionDevice::Gpu => true,
+        fullmag_ir::ExecutionDevice::Cpu => false,
+        fullmag_ir::ExecutionDevice::Auto => dispatch::resolve_fem_engine_with_trail(problem)
+            .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
+            .unwrap_or(false),
+    }
+}
+
 fn resolve_fem_coupled_frequency_response_engine(
     problem: &ProblemIR,
     response: &fullmag_ir::FemFrequencyResponsePlanIR,
@@ -5152,8 +5165,9 @@ fn run_planned_problem_with_artifact_context(
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
             let resolved_use_gpu = coupled_resolution
                 .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
-            let bound_gpu = if resolved_use_gpu == Some(true) {
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
+                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let bound_gpu = if coupled_resolution.is_some() && resolved_use_gpu == Some(true) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
                 None
@@ -5934,8 +5948,9 @@ fn run_planned_problem_with_callback_artifact_context(
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
             let resolved_use_gpu = coupled_resolution
                 .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
-            let bound_gpu = if resolved_use_gpu == Some(true) {
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
+                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let bound_gpu = if coupled_resolution.is_some() && resolved_use_gpu == Some(true) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
                 None
@@ -6935,8 +6950,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
             let resolved_use_gpu = coupled_resolution
                 .as_ref()
-                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu));
-            let bound_gpu = if resolved_use_gpu == Some(true) {
+                .map(|resolution| matches!(resolution.engine, dispatch::FemEngine::NativeGpu))
+                .or_else(|| Some(resolve_fem_frequency_response_use_gpu(problem, response)));
+            let bound_gpu = if coupled_resolution.is_some() && resolved_use_gpu == Some(true) {
                 solver_runtime::selection::resolve_and_bind_problem_gpu(problem, "fem", None)?
             } else {
                 None
@@ -8246,9 +8262,10 @@ pub fn resolve_planned_runtime_engine(
                 accelerator: "cpu".into(),
             })
         }
-        BackendPlanIR::FemFrequencyResponse(_) => {
+        BackendPlanIR::FemFrequencyResponse(response) => {
+            let use_gpu = resolve_fem_frequency_response_use_gpu(problem, response);
             let (engine_id, engine_label, accelerator) =
-                fem_frequency_response_runtime_engine_info();
+                fem_frequency_response_runtime_engine_info(use_gpu);
             Ok(RuntimeEngineInfo {
                 backend_family: "fem_frequency_response".to_string(),
                 engine_id: engine_id.to_string(),
@@ -8396,8 +8413,8 @@ fn fem_frequency_response_session_runtime_defaults(
         ),
         #[cfg(feature = "fem-gpu")]
         dispatch::FemEngine::NativeGpu => (
-            "fem-frequency-response-production-cpu",
-            "fem_frequency_response_production_cpu",
+            "fem-frequency-response-production-gpu",
+            "fem_frequency_response_production_gpu",
             "bin/fullmag-fem-gpu-bin",
         ),
         #[cfg(not(feature = "fem-gpu"))]
@@ -8409,17 +8426,28 @@ fn fem_frequency_response_session_runtime_defaults(
     }
 }
 
-fn fem_frequency_response_runtime_engine_info() -> (&'static str, &'static str, &'static str) {
+fn fem_frequency_response_runtime_engine_info(
+    use_gpu: bool,
+) -> (&'static str, &'static str, &'static str) {
     #[cfg(feature = "fem-gpu")]
     {
-        (
-            "fem_frequency_response_production_cpu",
-            "FEM Frequency Response Production CPU",
-            "cpu",
-        )
+        if use_gpu {
+            (
+                "fem_frequency_response_production_gpu",
+                "FEM Frequency Response Production GPU",
+                "gpu",
+            )
+        } else {
+            (
+                "fem_frequency_response_production_cpu",
+                "FEM Frequency Response Production CPU",
+                "cpu",
+            )
+        }
     }
     #[cfg(not(feature = "fem-gpu"))]
     {
+        let _ = use_gpu;
         (
             "fem_frequency_response_dense_validation",
             "FEM Frequency Response Dense Validation",
@@ -8539,11 +8567,14 @@ pub fn resolve_planned_runtime_capabilities(
         BackendPlanIR::FemWaveguideOrbit(_) => {
             Ok(fem_spectral_artifact_capabilities("fem_waveguide_orbit.v1"))
         }
-        BackendPlanIR::FemFrequencyResponse(_) => {
+        BackendPlanIR::FemFrequencyResponse(response) => {
+            let engine = if resolve_fem_frequency_response_use_gpu(problem, response) {
+                dispatch::FemEngine::NativeGpu
+            } else {
+                dispatch::FemEngine::CpuNative
+            };
             Ok(mark_study_quantity_registry_as_resolved_plan(
-                capabilities_for_fem_frequency_response_validation_engine(
-                    dispatch::FemEngine::CpuNative,
-                ),
+                capabilities_for_fem_frequency_response_validation_engine(engine),
             ))
         }
         BackendPlanIR::FdmEigen(fdm_eigen) => {
@@ -14915,7 +14946,13 @@ mod tests {
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9, 2.0e9],
             },
-            solver_policy: None,
+            solver_policy: Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            }),
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -15028,7 +15065,16 @@ mod tests {
     #[cfg(not(feature = "fem-gpu"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
-        let problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9]);
+        let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         let plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -15057,6 +15103,15 @@ mod tests {
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         problem.energy_terms = vec![
             fullmag_ir::EnergyTermIR::Exchange,
             fullmag_ir::EnergyTermIR::BulkDmi { d: 2.5e-3 },
@@ -15392,7 +15447,16 @@ mod tests {
     #[cfg(not(feature = "fem-gpu"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
-        let problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9, 3.0e9]);
+        let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9, 3.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         let plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

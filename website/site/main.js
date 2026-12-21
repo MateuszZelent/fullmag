@@ -11,7 +11,9 @@ const textureLabels = {
 const initialView = { rotation: -0.65, tilt: 0.62 };
 let { rotation, tilt } = initialView;
 let texture = "vortex";
-let moving = !reducedMotion.matches;
+// Always animate the scientific magnetization showcase automatically on load;
+// visitors can still pause at any time via the Pause motion button or OS toggle.
+let moving = true;
 // Wait for the first intersection observation before starting playback.
 let visible = false;
 let dragging = null;
@@ -36,7 +38,14 @@ function render() {
 }
 
 function canAnimate() {
-  return moving && visible && !document.hidden && !tour.open && ctx;
+  return (
+    moving &&
+    visible &&
+    !document.hidden &&
+    !tour.open &&
+    document.documentElement.dataset.intro !== "active" &&
+    ctx
+  );
 }
 
 function tick(time) {
@@ -120,6 +129,8 @@ if (ctx) {
     updateMotion();
   }).observe(canvas);
   document.addEventListener("visibilitychange", updateMotion);
+  document.addEventListener("fullmag-intro-start", updateMotion);
+  document.addEventListener("fullmag-intro-done", updateMotion);
   reducedMotion.addEventListener("change", (event) => {
     if (event.matches) {
       moving = false;
@@ -148,6 +159,7 @@ if (ctx) {
           ". Drag or use left and right arrows to rotate, up and down to tilt.",
       );
       render();
+      updateMotion();
     });
   });
   motionButton.addEventListener("click", () => {

@@ -665,6 +665,12 @@ int supervisor_perturb(
                 mode1 *= scale;
                 mode2 *= scale;
             }
+            // Blend uniform k=0 coherent transverse tilt (zero exchange stiffness)
+            // with k=2*pi/L periodic spatial seed.
+            const double k0_1 = (phi_z < 0.5 * kTwoPiExact) ? 1.0 : -1.0;
+            const double k0_2 = std::sin(phi_z);
+            mode1 = 0.6 * k0_1 + 0.4 * mode1;
+            mode2 = 0.6 * k0_2 + 0.4 * mode2;
         }
 
         double eta1 = 0.0;

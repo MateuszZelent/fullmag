@@ -1,9 +1,11 @@
 // This file must be usable as a standalone browser module before React downloads.
 // The interactive player imports the same geometry, projection and shading code.
-// Orthographic projection of an illustrative three-layer sample. Time controls
-// the illustration alone. Connection milestones are driven by the session API.
+// Startup uses the shared mirrored FDM/FEM vortex and logo renderer. The
+// independent three-layer illustration remains available in Home. Connection
+// milestones are always driven by the session API.
+import { createHybridAssemblyRenderer, hybridAssemblyPhase } from "./hybrid-assembly-renderer.mjs";
 
-const PLAYER_PROTOCOL_VERSION = 4;
+const PLAYER_PROTOCOL_VERSION = 5;
 const DEFAULT_APPEARANCE_KEY = "fullmag.home.appearance.v1";
 const WORKER_HANDSHAKE_TIMEOUT_MS = 2500;
 const TRANSFERRED_CANVASES = new WeakSet();
@@ -564,18 +566,24 @@ export function createAssemblyRenderer(ctx) {
 }
 
 const startupIntro = 0;
-const startupEnd = 10;
-const startupSpeed = 1.35;
+const startupMorph = 10.2;
+const startupEnd = 13.6;
+const startupBuildSeconds = 6.8;
+const startupMorphSeconds = 2.2;
 
-/** Start from reference axes (t=0), build through wireframe and all three layers,
- * then settle into continuous 3D orbit at normal speed while waiting for readiness. */
+/** Use the website's geometry timeline and hold the final mark until ready. */
 export function startupFrame(seconds) {
-  const elapsed = Math.max(0, seconds);
-  const buildDuration = (startupEnd - startupIntro) / startupSpeed;
-  return (
-    Math.min(startupEnd, startupIntro + elapsed * startupSpeed) +
-    Math.max(0, elapsed - buildDuration)
+  const elapsed = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  if (elapsed <= startupBuildSeconds) {
+    return startupMorph * elapsed / startupBuildSeconds;
+  }
+  return startupMorph + (startupEnd - startupMorph) * ramp(
+    elapsed, startupBuildSeconds, startupBuildSeconds + startupMorphSeconds,
   );
+}
+
+export function startupPhase(frame) {
+  return frame >= startupEnd ? "FullMag logotype" : hybridAssemblyPhase(frame);
 }
 
 /** The last tenth is reserved for the confirmed session and mounted interface.
@@ -614,7 +622,9 @@ export function completionProgress(seconds) {
 export function runAssembly(canvas, report) {
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Missing assembly canvas context");
-  const draw = createAssemblyRenderer(context);
+  // Initialize only the renderer actually used by the canvas.
+  let drawSample = null;
+  let drawStartup = null;
   let state = null,
     frame = 0,
     previous = null,
@@ -634,7 +644,8 @@ export function runAssembly(canvas, report) {
         current.motion &&
         !current.paused &&
         !current.hidden &&
-        current.clockArmed !== false,
+        current.clockArmed !== false &&
+        (!current.startup || startupFrame(seconds) < startupEnd),
     );
   }
 
@@ -649,34 +660,41 @@ export function runAssembly(canvas, report) {
       light,
       startup,
       motion,
-      paused,
       azimuth,
       failed,
+      ready = false,
       clockArmed = true,
       resetToken = 0,
     } = state;
-    const moving = motion && !paused && clockArmed !== false;
-    if (moving) frame = requestAnimationFrame(render);
-    if (
-      moving &&
-      previous !== null &&
-      (!startup || startupFrame(seconds) >= startupEnd) &&
-      now - previous < 32
-    ) {
+    const moving = isMoving(state);
+    if (moving && !startup && previous !== null && now - previous < 32) {
+      frame = requestAnimationFrame(render);
       return;
     }
-    if (moving) seconds += assemblyStep(previous, now);
-    previous = moving ? now : null;
-    const t = failed ? 3.9 : !motion ? 11 : startup ? startupFrame(seconds) : seconds;
+    // If the session and shell are ready, complete the remaining visual
+    // sequence promptly instead of waiting for the full promotional timeline.
+    if (moving) seconds += assemblyStep(previous, now) * (startup && ready ? 3 : 1);
+    const t = startup
+      ? (!motion || failed ? startupEnd : startupFrame(seconds))
+      : (failed ? 3.9 : !motion ? 11 : seconds);
+    const continueMoving = moving && (!startup || t < startupEnd);
+    if (continueMoving) frame = requestAnimationFrame(render);
+    previous = continueMoving ? now : null;
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
-    draw(t, width, height, light, azimuth + Math.max(0, t - startupEnd) * 0.17, failed);
+    if (startup) {
+      drawStartup ??= createHybridAssemblyRenderer(context);
+      drawStartup(t, width, height, light, azimuth);
+    } else {
+      drawSample ??= createAssemblyRenderer(context);
+      drawSample(t, width, height, light, azimuth + Math.max(0, t - 10) * 0.17, failed);
+    }
     renderedFrames += 1;
     lastT = t;
     lastRenderAt = now;
-    const phase = assemblyPhase(t);
+    const phase = startup ? startupPhase(t) : assemblyPhase(t);
     const value = startup && motion ? startupProgress(t, false) : 0;
     const heartbeatDue = now - lastReportAt >= 200;
     if (renderedFrames === 1 || lastValue !== value || lastPhase !== phase || heartbeatDue) {
@@ -692,7 +710,7 @@ export function runAssembly(canvas, report) {
         seconds,
         t,
         clockArmed: clockArmed !== false,
-        moving,
+        moving: continueMoving,
         resetToken,
       });
     }
@@ -1014,12 +1032,14 @@ export function assemblyPlayer(
   const stage = canvas.parentElement;
   const phase = stage?.querySelector("[data-assembly-phase]") ?? null;
   const pauseButton = stage?.querySelector('[data-assembly-action="pause"]') ?? null;
-  const bar = startup ? canvas.closest("dialog")?.querySelector("progress") ?? null : null;
+  const dialog = startup ? canvas.closest("dialog") : null;
+  const bar = dialog?.querySelector("progress") ?? null;
 
   let motionMode = resolveMotionMode(initialMotionMode, initialMotion);
   let motion = motionMode !== "off";
   let preConnectPlayAnyway = false;
   let failed = false,
+    ready = false,
     paused = false,
     dragging = false;
   let disposed = false,
@@ -1040,7 +1060,7 @@ export function assemblyPlayer(
     lastWorkerT = 0,
     workerReports = 0;
   let onAssemblyChange, onMotionOverride, lastComplete;
-  let label = startup ? "Reference axes" : "Wireframe";
+  let label = startup ? "Reference frame" : "Wireframe";
   let disposeTimer = null;
 
   let firstFrameResolve = null;
@@ -1071,7 +1091,7 @@ export function assemblyPlayer(
   function getDiagSnapshot() {
     const animated = canAnimate();
     const hidden = document.hidden || forced.matches;
-    const stopReason = computeAutoplayStopReason({
+    const autoplayReason = computeAutoplayStopReason({
       disposed,
       unavailable,
       failed,
@@ -1084,6 +1104,9 @@ export function assemblyPlayer(
       startup,
       clockArmed,
     });
+    const stopReason = autoplayReason === "running" && startup && lastWorkerT >= startupEnd
+      ? "logo-ready"
+      : autoplayReason;
     return {
       protocolVersion: PLAYER_PROTOCOL_VERSION,
       backend: surface.getBackend(),
@@ -1181,7 +1204,13 @@ export function assemblyPlayer(
       workerReports += 1;
       if (typeof message.renderedFrames === "number") lastWorkerFrames = message.renderedFrames;
       if (typeof message.seconds === "number") lastWorkerSeconds = message.seconds;
-      if (typeof message.t === "number") lastWorkerT = message.t;
+      if (typeof message.t === "number") {
+        lastWorkerT = message.t;
+        if (dialog) {
+          const act = message.t >= startupEnd ? "logo" : message.t >= startupMorph ? "morph" : "build";
+          if (dialog.dataset.startupAct !== act) dialog.dataset.startupAct = act;
+        }
+      }
       if (!canvas.hasAttribute("data-drawn")) canvas.setAttribute("data-drawn", "");
       if (startup && !clockArmed) {
         if (canAnimate()) armClockAfterPresentation();
@@ -1202,6 +1231,7 @@ export function assemblyPlayer(
     },
     () => {
       unavailable = true;
+      if (dialog) dialog.dataset.startupAct = "logo";
       canvas.removeAttribute("data-drawn");
       canvas.removeAttribute("data-interactive");
       resolveFirstFrame();
@@ -1218,6 +1248,7 @@ export function assemblyPlayer(
       light: root.dataset.theme === "light",
       motion: canAnimate(),
       failed,
+      ready,
       paused,
       azimuth,
       hidden: document.hidden || forced.matches,
@@ -1233,10 +1264,13 @@ export function assemblyPlayer(
     motion = true;
     paused = false;
     resetToken += 1;
+    lastWorkerT = 0;
+    lastWorkerSeconds = 0;
+    if (dialog) dialog.dataset.startupAct = "build";
     target = 0;
     displayed = 0;
     lastComplete = undefined;
-    label = startup ? "Reference axes" : "Wireframe";
+    label = startup ? "Reference frame" : "Wireframe";
     if (startup) {
       clockArmed = true;
       if (firstFramePresentedAt === null) {
@@ -1259,6 +1293,7 @@ export function assemblyPlayer(
     canvas.toggleAttribute("data-animated", animated);
     canvas.toggleAttribute("data-paused", paused);
     canvas.toggleAttribute("data-reduced-motion", isReducedByOs());
+    dialog?.toggleAttribute("data-motion-active", animated);
     pauseButton?.setAttribute("aria-label", paused ? "Play animation" : "Pause animation");
     updateLabel();
     if (startup && !clockArmed && canvas.hasAttribute("data-drawn")) {
@@ -1350,6 +1385,7 @@ export function assemblyPlayer(
         motion = motionMode !== "off";
       }
       failed = options.failed;
+      ready = options.ready === true;
       onAssemblyChange = options.onAssemblyChange;
       onMotionOverride = options.onMotionOverride;
       lastComplete = undefined;

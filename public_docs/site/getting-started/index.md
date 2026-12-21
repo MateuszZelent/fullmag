@@ -29,6 +29,7 @@ in a notebook.
 
 ## What to try next
 
+- {doc}`Simulate 2D-PBC thin-film hysteresis with the online supervisor <../tutorials/control-room-pbc-hysteresis-supervisor>`.
 - {doc}`Find the spin-wave modes of a periodic strip <../tutorials/eigensolve>`.
 - {doc}`Excite a waveguide with a short pulse <../tutorials/control-room-spin-wave-dispersion>`.
 - {doc}`Build a film with holes <../tutorials/control-room-perforated-film>`.

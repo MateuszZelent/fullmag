@@ -143,12 +143,22 @@ Disposal rules:
 | object mesh | topology revision, displayed object/part set, per-object display style |
 | scalar field | field revision, quantity/component, color range, compatible topology, FMVP indexing map |
 | vector glyphs | vector field revision, density, vector scope, per-object glyph visibility/style, FMVP indexing map for sampled/scoped payloads |
-| wireframe | topology revision, per-object wireframe visibility/extent; prepared preview selected during camera navigation |
+| wireframe | topology revision, per-object wireframe visibility/extent, motion preview policy |
 | airbox | mesh/manifest revision or airbox visualization state |
 | axes/grid/bounds | camera/domain setting |
 | selection | kernel selection change |
 
 Layers may share render-model inputs, but one layer cannot own another layer's disposal.
+
+Visualization Settings → Quality stores two browser-local preferences shared
+by FEM and FDM. The optional FPS monitor samples rendered frames and shows a dash
+after rendering settles. Sampling never requests frames. Motion simplification
+defaults to Auto, which starts at full detail and uses the prepared wireframe
+preview after two consecutive slow frame windows during a gesture. A new
+gesture or a pause starts at full detail again. On requests the available
+preview during motion and Off keeps full detail. The preview affects FEM
+wireframe edges and FDM object wireframe cells. Shaded surfaces, field data,
+and Airbox cell representation retain their own render settings.
 
 Object and airbox layers resolve display settings through the target visualization registry. A target can independently enable/disable shader surface, wireframe, points, vector glyphs, visibility, and opacity. The renderer applies those settings per manifest object/part where the backend supplies object/part mapping; otherwise it falls back to the domain-level target and marks the display as degraded.
 

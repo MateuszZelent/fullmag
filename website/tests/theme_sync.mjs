@@ -60,6 +60,7 @@ async function makeContext(browser, colorScheme = "light") {
     reducedMotion: "reduce",
     viewport: { width: 1440, height: 980 },
   });
+  await context.addCookies([{ name: "fullmag-cookie-choice-v1", value: "essential-only", url: website }]);
   // Keep the actual public HTTPS origins in the browser so Chromium evaluates
   // cookie domain scope normally. All responses come from local files.
   await context.route("**/*", async (route) => {

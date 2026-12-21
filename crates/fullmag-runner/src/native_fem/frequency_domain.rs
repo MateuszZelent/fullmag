@@ -186,6 +186,12 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub apply_demag_tangent_with_potential: Option<NativeFrequencyDomainApplyWithPotentialCallback>,
     pub demag_tangent_user_data: *mut c_void,
     pub demag_tangent_matrix_row_major: Option<&'a [f64]>,
+    pub exchange_inv_mu0_ms_volume: Option<&'a [f64]>,
+    pub static_h_eff_parallel_a_per_m: Option<&'a [f64]>,
+    pub h_drive_tangent_real: Option<&'a [f64]>,
+    pub h_drive_tangent_imag: Option<&'a [f64]>,
+    pub observable_node_volumes_m3: Option<&'a [f64]>,
+    pub excitation_kind: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1856,6 +1862,68 @@ fn solve_native_driven_frequency_response_impl(
     };
     let mfem_apply_demag_tangent_with_potential =
         mfem_operator.and_then(|problem| problem.apply_demag_tangent_with_potential);
+    let mfem_excitation_kind_c = mfem_operator
+        .and_then(|problem| problem.excitation_kind)
+        .map(|kind| {
+            CString::new(kind).map_err(|_| {
+                "native FEM frequency response excitation_kind contains NUL".to_string()
+            })
+        })
+        .transpose()?;
+    let has_linearization_physics = mfem_operator.is_some_and(|problem| {
+        problem.exchange_inv_mu0_ms_volume.is_some()
+            || problem.static_h_eff_parallel_a_per_m.is_some()
+            || problem.h_drive_tangent_real.is_some()
+            || problem.h_drive_tangent_imag.is_some()
+            || problem.observable_node_volumes_m3.is_some()
+            || problem.excitation_kind.is_some()
+    });
+    let linearization_physics = ffi::fullmag_fem_frequency_domain_linearization_physics_v1 {
+        abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION,
+        struct_size: std::mem::size_of::<
+            ffi::fullmag_fem_frequency_domain_linearization_physics_v1,
+        >() as u32,
+        flags: 0,
+        reserved: 0,
+        exchange_inv_mu0_ms_volume: mfem_operator
+            .and_then(|problem| problem.exchange_inv_mu0_ms_volume)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        exchange_inv_mu0_ms_volume_len: mfem_operator
+            .and_then(|problem| problem.exchange_inv_mu0_ms_volume)
+            .map_or(0, |values| values.len() as u64),
+        static_h_eff_parallel_a_per_m: mfem_operator
+            .and_then(|problem| problem.static_h_eff_parallel_a_per_m)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        static_h_eff_parallel_a_per_m_len: mfem_operator
+            .and_then(|problem| problem.static_h_eff_parallel_a_per_m)
+            .map_or(0, |values| values.len() as u64),
+        h_drive_tangent_real: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_real)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        h_drive_tangent_real_len: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_real)
+            .map_or(0, |values| values.len() as u64),
+        h_drive_tangent_imag: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_imag)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        h_drive_tangent_imag_len: mfem_operator
+            .and_then(|problem| problem.h_drive_tangent_imag)
+            .map_or(0, |values| values.len() as u64),
+        observable_node_volumes_m3: mfem_operator
+            .and_then(|problem| problem.observable_node_volumes_m3)
+            .map_or(std::ptr::null(), slice_ptr_or_null),
+        observable_node_volumes_m3_len: mfem_operator
+            .and_then(|problem| problem.observable_node_volumes_m3)
+            .map_or(0, |values| values.len() as u64),
+        excitation_kind: mfem_excitation_kind_c
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr()),
+    };
+    let linearization_physics_ptr = if has_linearization_physics {
+        &linearization_physics as *const _
+    } else {
+        std::ptr::null()
+    };
     let direct_options = ffi::fullmag_fem_frequency_domain_gpu_direct_options {
         abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION,
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frequency_domain_gpu_direct_options>()
@@ -1886,11 +1954,12 @@ fn solve_native_driven_frequency_response_impl(
                 )
             }
         } else {
-            ffi::fullmag_fem_frequency_domain_solve_driven_response_v14(
+            ffi::fullmag_fem_frequency_domain_solve_driven_response_v15(
                 &ffi_request,
                 identity,
                 mfem_apply_demag_tangent_with_potential,
                 &direct_options,
+                linearization_physics_ptr,
                 &mut ffi_result.inner,
             )
         }
@@ -6713,6 +6782,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect_err("invalid Floquet pair id should reject before C ABI call");
@@ -6795,6 +6870,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -6911,6 +6992,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -7045,6 +7132,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -7558,6 +7651,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response boundary should return a structured result");
@@ -7679,6 +7778,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: Some(&demag_tangent_matrix),
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect(
@@ -7791,6 +7896,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response DMI boundary should return a structured result");
@@ -7889,6 +8000,12 @@ mod tests {
                 apply_demag_tangent_with_potential: None,
                 demag_tangent_user_data: std::ptr::null_mut(),
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: None,
+                static_h_eff_parallel_a_per_m: None,
+                h_drive_tangent_real: None,
+                h_drive_tangent_imag: None,
+                observable_node_volumes_m3: None,
+                excitation_kind: None,
             }),
         })
         .expect("native frequency response with explicit ABI solver options should succeed");

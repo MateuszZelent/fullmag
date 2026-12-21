@@ -1134,6 +1134,8 @@ describe("WorkspaceShellClient Home entry surface", () => {
       });
       await settle();
 
+      // Session switches keep the initial startup presentation retired.
+      expect(findByAttribute(container, "data-startup-model", "")).toBeNull();
       // WorkspaceShellClient auto-closed Home, yet did NOT bump the user-navigation generation.
       expect(homeView.isOpen()).toBe(false);
       expect(findByAttribute(container, "data-state", "home-overlay")).toBeNull();

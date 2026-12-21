@@ -41,3 +41,13 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     }, 1800);
   });
 }
+
+// On secondary pages (e.g. Authors) that do not host #fm-intro directly,
+// reveal the footer "Intro animation" button and route it back to ./?intro=1.
+const footerIntroReplay = document.getElementById("fm-intro-replay");
+if (footerIntroReplay && !document.getElementById("fm-intro") && !window.__FULLMAG_SITE_INTRO__) {
+  footerIntroReplay.hidden = false;
+  footerIntroReplay.addEventListener("click", () => {
+    window.location.href = "./?intro=1";
+  });
+}

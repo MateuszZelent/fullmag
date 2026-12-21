@@ -259,10 +259,10 @@ FrequencyDomainStatus assemble_mfem_modal_dense_operator_payload(
         }
 
         for (std::uint64_t row = 0; row < tangent_dof_count; ++row) {
-            // Preserve the public legacy S/M payload while materializing it
-            // from the canonical L/B_alpha JVP action.
-            const double dynamic_value = -dynamic_column[static_cast<std::size_t>(row)];
-            const double mass_value = -dynamic_mass_column[static_cast<std::size_t>(row)];
+            // Canonical L = K, B_alpha = M matches both modal L q = lambda B_alpha q
+            // and driven (i*sigma*omega*B_alpha - L) q = b.
+            const double dynamic_value = dynamic_column[static_cast<std::size_t>(row)];
+            const double mass_value = dynamic_mass_column[static_cast<std::size_t>(row)];
             const double tangent_mass_value = row == column ?
                 problem.tangent_lumped_mass[static_cast<std::size_t>(
                     column / problem.layout.tangent_stride)] :
@@ -286,13 +286,13 @@ FrequencyDomainStatus assemble_mfem_modal_dense_operator_payload(
         out_result->assembled_column_count = column + 1;
     }
 
-    // Preserve the historical homogeneous modal representation (-S,-M).
-    // Forced CPU response uses (S,M) to retain the absolute drive phase.
+    // Materialize the canonical pencil L = K, B_alpha = M used directly by
+    // both modal L q = lambda B_alpha q and driven (i*sigma*omega*B_alpha - L) q = b.
     std::vector<std::complex<double>> l(matrix_entry_count);
     std::vector<std::complex<double>> b_alpha(matrix_entry_count);
     for (std::uint64_t index = 0; index < matrix_entry_count; ++index) {
-        l[index] = {-problem.out_dynamic_matrix_row_major[index], 0.0};
-        b_alpha[index] = {-problem.out_dynamic_mass_matrix_row_major[index], 0.0};
+        l[index] = {problem.out_dynamic_matrix_row_major[index], 0.0};
+        b_alpha[index] = {problem.out_dynamic_mass_matrix_row_major[index], 0.0};
     }
     const std::string dependency_digest = mfem_linearized_pencil_dependency_digest(
         MfemLinearizedPencilDependency{

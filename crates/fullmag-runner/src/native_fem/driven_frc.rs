@@ -136,7 +136,7 @@ fn fold_certificate(
     };
     if point.fold_right_point_index != point.point_index
         || point.point_index.checked_sub(1) != Some(point.fold_turning_point_index)
-        || point.point_index.checked_sub(2) != Some(point.fold_left_point_index)
+        || point.fold_left_point_index >= point.fold_turning_point_index
         || !(point.fold_arclength_lower >= 0.0
             && point.fold_arclength_lower < point.fold_arclength_upper
             && point.fold_arclength_upper.is_finite())

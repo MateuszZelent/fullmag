@@ -1277,6 +1277,8 @@ struct NativeAbsorbedPowerDensityProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ms_factor_applied: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_convention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ms_source: Option<String>,
     normalization: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1492,7 +1494,10 @@ fn validate_sweeps(
     if v1.schema_version != "magnetic_response_sweep.v1"
         || v1.point_count != frequency_count
         || v1.backend_engine_id != "native_fem_mfem"
-        || v1.excitation_kind != "uniform_field"
+        || !matches!(
+            v1.excitation_kind.as_str(),
+            "uniform_field" | "spatial_rf_profile"
+        )
         || v1.solver_model.is_empty()
         || v1.damping_policy.is_empty()
         || v1.lane_classification.is_empty()
@@ -1582,11 +1587,13 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
             return Err(invalid(format!("native absorption provenance exceeds its bounded size at point {index}")));
         }
     }
-    let weighted = point.susceptibility_tensor_provenance.as_ref()
-        .is_some_and(|p| p.volume_weighted == Some(true));
-    let physical = point.absorbed_power_density_provenance.as_ref()
-        .is_some_and(|p| p.physical_power_density);
-    if weighted != physical {
+    let physical_chi = point.susceptibility_tensor_provenance.as_ref()
+        .filter(|p| matches!(p.basis.as_str(), "applied_field_a_per_m" | "local_tangent_h_rf"));
+    let physical_power = point.absorbed_power_density_provenance.as_ref()
+        .filter(|p| p.physical_power_density);
+    if physical_chi.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+        != physical_power.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+    {
         return Err(invalid(format!("native RF projection and power use different measures at point {index}")));
     }
     if let (Some(susceptibility), Some(absorption)) = (
@@ -1595,7 +1602,6 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
     ) {
         if (susceptibility.kind == "drive_projected_si_susceptibility")
             != (absorption.mu0_ms_factor_applied == Some(true))
-            || (weighted && susceptibility.ms_source != absorption.ms_source)
         {
             return Err(invalid(format!("native observable provenance disagrees about the Ms factor at point {index}")));
         }
@@ -1608,6 +1614,21 @@ fn validate_susceptibility_tensor_provenance(
     index: usize,
 ) -> Result<(), RunError> {
     let has_ms = provenance.kind == "drive_projected_si_susceptibility";
+    let valid_physical_h_rf = has_ms
+        && provenance.basis == "local_tangent_h_rf"
+        && provenance.component_pair_count == 1
+        && !provenance.full_tensor
+        && provenance.response_quantity == "delta_M_over_h_rf"
+        && provenance.response_units == "dimensionless"
+        && provenance.dimensionless_si_susceptibility
+        && !provenance.requires_ms_for_chi_si
+        && provenance.ms_factor_applied
+        && provenance.volume_weighted.is_some()
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.normalization == "sum(w*Ms*q*conj(h_rf))/sum(w*abs(h_rf)^2)";
+    if valid_physical_h_rf {
+        return Ok(());
+    }
     let weighted = provenance.basis == "applied_field_a_per_m"
         && provenance.volume_weighted == Some(true)
         && provenance.spatial_reduction.as_deref() == Some("magnetic_lumped_mass");
@@ -1665,6 +1686,29 @@ fn validate_absorption_provenance(
     {
         return Ok(());
     }
+    let valid_physical_power = provenance.kind == "physical_absorbed_power_density"
+        && provenance.basis == "local_tangent_h_rf"
+        && provenance.physical_power_density
+        && provenance.units == "W/m^3"
+        && !provenance.requires_mu0_ms_factor
+        && applied
+        && matches!(
+            provenance.phase_convention.as_deref(),
+            Some("exp_i_omega_t" | "exp_minus_i_omega_t")
+        )
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.normalization
+            == "-0.5*conv_sign*mu0*omega*imag(sum(w*Ms*q*conj(h_rf)))/sum(w)"
+        && provenance.volume_weighted.is_some()
+        && matches!(
+            provenance.spatial_reduction.as_deref(),
+            Some("volume_weighted_average" | "uniform_node_average")
+        )
+        && !provenance.absolute_value_applied
+        && provenance.full_power_density;
+    if valid_physical_power {
+        return Ok(());
+    }
     let with_ms = provenance.units == "drive_projected_proxy_not_W_per_m3";
     let valid_common = provenance.kind == "drive_projected_absorption_proxy"
         && provenance.basis == "local_tangent_drive"
@@ -1674,8 +1718,11 @@ fn validate_absorption_provenance(
     let valid_ms = provenance.requires_mu0_ms_factor == false
         && applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
-        && provenance.normalization
-            == "0.5*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+        && matches!(
+            provenance.normalization.as_str(),
+            "0.5*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+                | "-0.5*conv_sign*mu0*omega*imag(sum(Ms*response*conj(drive)))/tangent_dof_count"
+        )
         && provenance.volume_weighted == Some(false)
         && provenance.spatial_reduction.as_deref()
             == Some("drive_projected_tangent_dof_average");
@@ -1683,10 +1730,15 @@ fn validate_absorption_provenance(
         && provenance.requires_mu0_ms_factor
         && !applied
         && provenance.ms_source.is_none()
-        && provenance.normalization
-            == "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
-        && provenance.volume_weighted.is_none()
-        && provenance.spatial_reduction.is_none();
+        && matches!(
+            provenance.normalization.as_str(),
+            "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
+                | "-0.5*conv_sign*omega*imag(sum(response*conj(drive)))/tangent_dof_count"
+        )
+        && (provenance.volume_weighted.is_none() || provenance.volume_weighted == Some(false))
+        && (provenance.spatial_reduction.is_none()
+            || provenance.spatial_reduction.as_deref()
+                == Some("drive_projected_tangent_dof_average"));
     if !valid_common
         || (with_ms && !valid_ms)
         || (!with_ms && !valid_without_ms)

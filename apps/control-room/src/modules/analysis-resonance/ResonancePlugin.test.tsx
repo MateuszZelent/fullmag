@@ -938,4 +938,78 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
     expect(defaultSample0).toHaveLength(1);
     expect(defaultSample0[0]?.frequencyGHz).toBeCloseTo(5.1, 4);
   });
+
+  it("marks analytic/antenna fallback uncalibrated, never fabricates Gilbert linewidths, and gates cuDSS provenance", () => {
+    const registry = createDerivedDatasetRegistry();
+
+    // 1. Analytic/antenna curve MUST report isCalibratedSusceptibility=false and isCudssProvenance=false,
+    // and modes without explicit fwhmGHz MUST NOT fabricate Gilbert linewidth points from material.alpha.
+    const noFwhmBundle = resolveResonanceBundle({
+      activeSource: null,
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: true,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      simulatedModes: [
+        { id: 0, frequencyGHz: 8.0 },
+        { id: 1, frequencyGHz: 12.0 },
+        { id: 2, frequencyGHz: 16.0 },
+      ],
+    });
+    expect(noFwhmBundle.spectrum.isCalibratedSusceptibility).toBe(false);
+    expect(noFwhmBundle.isCudssProvenance).toBe(false);
+    expect(noFwhmBundle.gilbertPoints).toHaveLength(0);
+    expect(noFwhmBundle.gilbertFit).toBeNull();
+
+    // 2. Non-cuDSS simulated sweep keeps isCudssProvenance=false; cuDSS sweep sets it true.
+    const krylovBundle = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:krylov", runId: "krylov", label: "Krylov" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      nativeResponseSweepPayload: {
+        solver_method: "gpu_device_krylov",
+        points: [
+          { frequency_hz: 8e9, chi_real: 1, chi_imag: -1 },
+          { frequency_hz: 10e9, chi_real: 0, chi_imag: -5 },
+        ],
+      },
+    });
+    expect(krylovBundle.isCudssProvenance).toBe(false);
+
+    const cudssBundle = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:cudss", runId: "cudss", label: "cuDSS" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      nativeResponseSweepPayload: {
+        solver_method: "gpu_sparse_direct",
+        points: [
+          { frequency_hz: 8e9, chi_real: 1, chi_imag: -1 },
+          { frequency_hz: 10e9, chi_real: 0, chi_imag: -5 },
+        ],
+      },
+    });
+    expect(cudssBundle.isCudssProvenance).toBe(true);
+  });
 });

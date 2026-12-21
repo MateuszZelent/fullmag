@@ -12523,12 +12523,12 @@ void driven_response_solver_writes_minimal_assembled_validation_artifacts()
     check(contains(sweep.c_str(), "\"frequency_hz\":0.15915494309189535"), "response sweep records first frequency point");
     check(contains(sweep.c_str(), "\"frequency_hz\":0.079577471545947"), "response sweep records second frequency point");
     check(contains(sweep.c_str(), "\"response_amplitude\":0.666666666666666"), "response sweep records amplitude");
-    check(contains(sweep.c_str(), "\"response_phase\":3.141592653589793"), "response sweep records phase of max component");
-    check(contains(sweep.c_str(), "\"phase_rad\":3.141592653589793"), "response sweep records scalar chart phase");
-    check(contains(sweep.c_str(), "\"m_complex\":[[0,-0.333333333333333"), "response sweep records first complex tangent component");
-    check(contains(sweep.c_str(), "[-0.666666666666666"), "response sweep records second complex tangent component");
+    check(contains(sweep.c_str(), "\"response_phase\":0,"), "response sweep records phase of max component");
+    check(contains(sweep.c_str(), "\"phase_rad\":0,"), "response sweep records scalar chart phase");
+    check(contains(sweep.c_str(), "\"m_complex\":[[0,0.333333333333333"), "response sweep records first complex tangent component");
+    check(contains(sweep.c_str(), "[0.666666666666666"), "response sweep records second complex tangent component");
     check(contains(sweep.c_str(), "\"component_response_amplitude\":[0.333333333333333"), "response sweep records component amplitudes");
-    check(contains(sweep.c_str(), "\"component_response_phase\":[-1.570796326794896"), "response sweep records first component phase");
+    check(contains(sweep.c_str(), "\"component_response_phase\":[1.570796326794896"), "response sweep records first component phase");
     check(contains(sweep.c_str(), "\"residual_source\":\"dense_block_real\""), "response sweep records residual source");
     check(
         contains(sweep.c_str(), "\"excitation_provenance\":{\"kind\":\"field\",\"phase_rad\":0"),
@@ -12687,19 +12687,19 @@ void driven_response_solver_writes_minimal_assembled_validation_artifacts()
         contains(point.c_str(), "\"angular_frequency_rad_per_s\":1"),
         "frequency point metadata records angular frequency");
     check(
-        contains(point.c_str(), "\"m_complex\":[[0,-0.333333333333333"),
+        contains(point.c_str(), "\"m_complex\":[[0,0.333333333333333"),
         "frequency point metadata records complex tangent response");
     check(
         contains(point.c_str(), "\"response_amplitude\":0.666666666666666"),
         "frequency point metadata records scalar response amplitude");
     check(
-        contains(point.c_str(), "\"response_phase\":3.141592653589793"),
+        contains(point.c_str(), "\"response_phase\":0,"),
         "frequency point metadata records scalar response phase");
     check(
         contains(point.c_str(), "\"component_response_amplitude\":[0.333333333333333"),
         "frequency point metadata records component response amplitudes");
     check(
-        contains(point.c_str(), "\"component_response_phase\":[-1.570796326794896"),
+        contains(point.c_str(), "\"component_response_phase\":[1.570796326794896"),
         "frequency point metadata records component response phases");
     check(
         contains(point.c_str(), "\"tangent_field_payload_path\":\"response/field_payloads.zarr/frequency_0000/vector_tangent_complex/0.0.0\""),
@@ -17418,17 +17418,17 @@ void mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass()
     check(diagnostics.node_count == 2, "MFEM linearized diagnostics keep node count");
     check(diagnostics.tangent_dof_count == 4, "MFEM linearized diagnostics keep tangent DOFs");
     check(diagnostics.exchange_edge_count == 1, "MFEM linearized diagnostics keep exchange edge count");
-    check(std::abs(diagnostics.max_abs_effective_field - 10.0) < 1.0e-12, "MFEM linearized diagnostics effective field max");
-    check(std::abs(diagnostics.max_abs_stiffness_rhs - 100.0) < 1.0e-12, "MFEM linearized diagnostics stiffness max");
+    check(std::abs(diagnostics.max_abs_effective_field - 17.0) < 1.0e-12, "MFEM linearized diagnostics effective field max");
+    check(std::abs(diagnostics.max_abs_stiffness_rhs - 170.0) < 1.0e-12, "MFEM linearized diagnostics stiffness max");
     check(std::abs(diagnostics.max_abs_mass_rhs - 4.3) < 1.0e-12, "MFEM linearized diagnostics mass max");
-    check(std::abs(effective_field_workspace[0] - 5.0) < 1.0e-12, "MFEM linearized effective node0 e1");
-    check(std::abs(effective_field_workspace[1] + 10.0) < 1.0e-12, "MFEM linearized effective node0 e2");
-    check(std::abs(effective_field_workspace[2] - 1.0) < 1.0e-12, "MFEM linearized effective node1 e1");
-    check(std::abs(effective_field_workspace[3] + 8.0) < 1.0e-12, "MFEM linearized effective node1 e2");
-    check(std::abs(stiffness_rhs[0] + 100.0) < 1.0e-12, "MFEM linearized stiffness node0 e1");
-    check(std::abs(stiffness_rhs[1] + 50.0) < 1.0e-12, "MFEM linearized stiffness node0 e2");
-    check(std::abs(stiffness_rhs[2] + 80.0) < 1.0e-12, "MFEM linearized stiffness node1 e1");
-    check(std::abs(stiffness_rhs[3] + 10.0) < 1.0e-12, "MFEM linearized stiffness node1 e2");
+    check(std::abs(effective_field_workspace[0] + 11.0) < 1.0e-12, "MFEM linearized effective node0 e1");
+    check(std::abs(effective_field_workspace[1] + 2.0) < 1.0e-12, "MFEM linearized effective node0 e2");
+    check(std::abs(effective_field_workspace[2] - 17.0) < 1.0e-12, "MFEM linearized effective node1 e1");
+    check(std::abs(effective_field_workspace[3] + 16.0) < 1.0e-12, "MFEM linearized effective node1 e2");
+    check(std::abs(stiffness_rhs[0] + 20.0) < 1.0e-12, "MFEM linearized stiffness node0 e1");
+    check(std::abs(stiffness_rhs[1] - 110.0) < 1.0e-12, "MFEM linearized stiffness node0 e2");
+    check(std::abs(stiffness_rhs[2] + 160.0) < 1.0e-12, "MFEM linearized stiffness node1 e1");
+    check(std::abs(stiffness_rhs[3] + 170.0) < 1.0e-12, "MFEM linearized stiffness node1 e2");
     check(std::abs(mass_rhs[0] - 1.2) < 1.0e-12, "MFEM linearized mass node0 e1");
     check(std::abs(mass_rhs[1] - 1.9) < 1.0e-12, "MFEM linearized mass node0 e2");
     check(std::abs(mass_rhs[2] + 2.6) < 1.0e-12, "MFEM linearized mass node1 e1");
@@ -17457,7 +17457,9 @@ void mfem_open_p1_rows_match_cartesian_torque_derivative()
     fd::MfemTangentSpaceDiagnostics layout_info{};
     check(fd::build_mfem_tangent_space_layout(d, &layout, &layout_info) == fd::FrequencyDomainStatus::ok,
           "P1 derivative layout");
-    const fd::TangentOperatorEdgeBlock edge{fd::FrequencyDomainOperatorTermKind::exchange, 0, 1, -2.};
+    // ABI v15 stores -2 K_ij and 1/(mu0 Ms V_i); K_01 = -2 in this test.
+    const fd::TangentOperatorEdgeBlock edge{fd::FrequencyDomainOperatorTermKind::exchange, 0, 1, 4.};
+    const double inverse_mass[] = {1.5, 2.5};
     const double scale[] = {3., 5.};
     const double internal[] = {-1.2, -2.}; // -2 scale_i (1 - dot(m0, m1))
     const double ext[] = {1., 2., 3.};
@@ -17465,8 +17467,8 @@ void mfem_open_p1_rows_match_cartesian_torque_derivative()
     fd::TangentOperatorLocalBlock zeeman[2]{}, ani[2]{};
     double ex[4]{}, hz[4]{}, ha[4]{}, field[4]{}, l[4]{}, b[4]{};
     fd::MfemLinearizedOperatorWorkspace w{zeeman, ani, ex, hz, ha, field};
-    w.exchange_row_scale = scale;
-    w.internal_longitudinal_a_per_m = internal;
+    w.exchange_inv_mu0_ms_volume = inverse_mass;
+    w.static_h_eff_parallel_a_per_m = internal;
     fd::MfemLinearizedOperatorDiagnostics diagnostics{};
     check(fd::apply_mfem_linearized_cpu_operator(d, layout, nodes, &edge, 1, ext, nullptr,
           0., nullptr, 10., 0.1, w, q, l, b, &diagnostics) == fd::FrequencyDomainStatus::ok,

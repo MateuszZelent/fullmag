@@ -24,6 +24,7 @@ ASSETS = {
     "CITATION.bib": ROOT / "CITATION.bib",
     "logo.png": ROOT / "apps/desktop/src-tauri/icons/icon.png",
     "logo.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
+    "logo-mark.svg": ROOT / "apps/control-room/public/brand/fullmag-logo-vector.svg",
     "favicon.svg": ROOT / "apps/control-room/public/brand/fullmag-favicon.svg",
     "favicon.ico": ROOT / "apps/control-room/public/favicon.ico",
     "inter.woff2": FONTS / "InterVariable-v4.1.woff2",
@@ -44,6 +45,10 @@ def build(output: Path, docs_base: str) -> None:
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copytree(WEBSITE / "site", output, dirs_exist_ok=True)
+    shutil.copyfile(
+        ROOT / "apps/control-room/public/brand/hybrid-assembly-renderer.mjs",
+        output / "intro-renderer.mjs",
+    )
     theme_head = (WEBSITE / "theme-head.html").read_text(encoding="utf-8")
     header = (WEBSITE / "header.html").read_text(encoding="utf-8")
     footer = (WEBSITE / "footer.html").read_text(encoding="utf-8")
@@ -54,6 +59,9 @@ def build(output: Path, docs_base: str) -> None:
         html = html.replace("@@THEME_CSS@@", "/theme.css" if page.name == "404.html" else "theme.css")
         theme_script = "assets/fullmag-theme-preference.js"
         html = html.replace("@@THEME_SCRIPT@@", "/" + theme_script if page.name == "404.html" else theme_script)
+        asset_prefix = "/" if page.name == "404.html" else ""
+        html = html.replace("@@PRIVACY_CSS@@", asset_prefix + "privacy.css")
+        html = html.replace("@@PRIVACY_SCRIPT@@", asset_prefix + "privacy-preferences.js")
         html = html.replace("@@HEADER@@", header).replace("@@FOOTER@@", footer)
         html = html.replace("@@HOME@@", "" if page.name == "index.html" else "./")
         html = html.replace("@@AUTHORS_CURRENT@@", "page" if page.name == "authors.html" else "false")
