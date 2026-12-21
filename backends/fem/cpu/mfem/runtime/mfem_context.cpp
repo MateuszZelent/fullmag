@@ -290,6 +290,11 @@ try
         error = "P2 magnetization requires an MFEM-addressable mesh and a complete element mask";
         return false;
     }
+    // P2 is CPU-only. Its space is constructed before the common initializer,
+    // so establish the same host policy here, after pure mesh validation.
+    if (!configure_hypre_host_policy(error)) {
+        return false;
+    }
     prepared.fec = std::make_unique<mfem::H1_FECollection>(2, mesh.Dimension(), mfem::BasisType::Positive);
     prepared.fes = std::make_unique<mfem::FiniteElementSpace>(prepared.mesh.get(), prepared.fec.get());
     if (!verify_mfem_magnetization_ordering(ctx.mesh, *prepared.fes, 2u, error)) {
