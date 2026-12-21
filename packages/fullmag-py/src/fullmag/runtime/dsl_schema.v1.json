@@ -55470,7 +55470,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2034",
+      "description": "Enum choices from fullmag/model/problem.py:2040",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55526,7 +55526,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2228",
+      "description": "Enum choices from fullmag/model/problem.py:2234",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55556,7 +55556,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:2028",
+      "description": "Enum choices from fullmag/model/problem.py:2034",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -55570,7 +55570,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:2041",
+      "description": "Enum choices from fullmag/model/problem.py:2047",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -55598,7 +55598,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2046",
+      "description": "Enum choices from fullmag/model/problem.py:2052",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -56929,6 +56929,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "2f47ab478f50c849db291aeeedc074b796ae38ca45c26dd2b9318e614050b375",
+  "schema_sha256": "a99d391fb76962eacbbcf46c410974cef17ffb685e70aadb41d231ef3f377cb7",
   "schema_version": "dsl_schema.v1"
 }
