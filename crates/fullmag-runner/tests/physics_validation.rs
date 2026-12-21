@@ -21,6 +21,9 @@ use fullmag_runner::RunStatus;
 #[path = "physics_validation/fdm_relaxation.rs"]
 mod fdm_relaxation;
 
+#[path = "physics_validation/frequency_domain.rs"]
+mod frequency_domain;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

@@ -27,9 +27,10 @@ pub fn frequency_response_input_descriptor(
     if !matches!(
         &plan.equilibrium,
         fullmag_ir::EquilibriumSourceIR::Provided
+            | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
     ) {
         return Err(invalid(
-            "frequency-response input descriptor requires a provided equilibrium",
+            "frequency-response input descriptor requires a provided or relaxed-initial-state equilibrium",
         ));
     }
 
@@ -222,5 +223,11 @@ mod tests {
         let mut p2 = shared_domain_plan(4, &[0, 2]);
         p2.fe_order = 2;
         assert!(frequency_response_input_descriptor(&p2).is_err());
+
+        let mut relaxed = shared_domain_plan(4, &[0, 2]);
+        relaxed.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        let relaxed_descriptor = frequency_response_input_descriptor(&relaxed)
+            .expect("materialized relaxed-initial-state equilibrium should be describable");
+        assert_eq!(relaxed_descriptor.native_node_count, 2);
     }
 }

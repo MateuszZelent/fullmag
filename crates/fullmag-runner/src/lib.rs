@@ -206,11 +206,20 @@ mod dispersive_nep;
 pub use dispersive_nep::run_dispersive_nep as run_planned_dispersive_nep;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
+    assemble_llg_tangent_rf_rhs,
     collect_publish_accepted_frequency_response_artifacts,
+    evaluate_localized_rf_source_field,
+    evaluate_modal_expansion_driven_response,
+    frequency_response_equilibrium_verified,
+    isotropic_macrospin_circular_response,
     validate_accepted_frequency_response_physics,
     preflight_frequency_response_artifact_resources, AcceptedFrequencyResponseArtifactLimits,
     AcceptedFrequencyResponseArtifacts, AcceptedFrequencyResponsePoint,
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,
+};
+pub use fem::eigen_operator::{
+    solve_fem_frequency_response_reference_operator, ReferenceFemFrequencyResponsePoint,
+    ReferenceFemFrequencyResponseSweep,
 };
 pub mod frames_index;
 pub mod hysteresis;
@@ -4524,10 +4533,11 @@ pub fn study_magnetization_layout_for_plan(
         }
         if !matches!(
             &response.equilibrium,
-            &fullmag_ir::EquilibriumSourceIR::Provided
+            fullmag_ir::EquilibriumSourceIR::Provided
+                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
         ) {
             return Err(RunError {
-                message: "study magnetization input currently requires a provided FEM frequency-response equilibrium M0".into(),
+                message: "study magnetization input requires a provided or relaxed-initial-state FEM frequency-response equilibrium M0".into(),
             });
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
