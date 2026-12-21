@@ -781,9 +781,22 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
     const provHeaders = { "Content-Type": "application/json", Authorization: "Bearer prov-tok" };
 
     try {
+      const hbNode = await fetch(`${base}/api/provisioner/heartbeat`, {
+        method: "POST",
+        headers: provHeaders,
+        body: JSON.stringify({
+          node_id: "eos",
+          hostname: "eos",
+          capabilities: ["fullmag-checkout-provision"],
+          checkouts: [],
+        }),
+      });
+      assert.equal(hbNode.status, 200);
+
       const { run } = store.enqueueRun({
         scenario_id: "fullmag-py-dsl-unit",
         environment_id: "env-fullmag-repo-unit",
+        requested_node_id: "eos",
       });
       const claimAttemptRes = await fetch(`${base}/api/workers/claim`, {
         method: "POST",
@@ -793,13 +806,20 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
           worker_type: "runner-solver",
           supported_modes: ["solver_headless"],
           environment_ids: ["env-fullmag-repo-unit"],
+          node_id: "eos",
         }),
       });
       assert.equal(claimAttemptRes.status, 200);
       const { assignment } = (await claimAttemptRes.json()) as {
-        assignment: { attempt_id: string };
+        assignment: { attempt_id: string; lease_token: string; lease_generation: number };
       };
       assert.equal(run.attempts[0]?.attempt_id, assignment.attempt_id);
+      store.heartbeatAttempt(assignment.attempt_id, {
+        worker_id: "runner-solver-1",
+        lease_token: assignment.lease_token,
+        lease_generation: assignment.lease_generation,
+        status: "running",
+      });
 
       const provReq = await fetch(`${base}/api/workers/attempts/${assignment.attempt_id}/provision`, {
         method: "POST",
