@@ -92,6 +92,7 @@ async function checkScope(scope, mode) {
             clientX: box.x + box.width / 2, clientY: box.y + box.height / 2, deltaY: -35 }));
           await new Promise(requestAnimationFrame);
           frames.push({ time: performance.now(),
+            fps: element.closest(".fm-viewport-3d")?.querySelector(".fm-viewport-3d__fps-monitor")?.textContent.trim(),
             wires: window.__FULLMAG_READ_VIEWPORT_3D_LIGHTING__?.().presentation?.wireframes ?? [] });
           if (index < 4) await new Promise((done) => setTimeout(done, gap));
         }
@@ -116,6 +117,8 @@ async function checkScope(scope, mode) {
       assert.deepEqual(restored.map((wire) => [wire.geometry, wire.indices]), before.map((wire) => [wire.geometry, wire.indices]));
       trials.push({ interval, samples, commits, changeCount: changes.length });
     }
+    assert.ok(trials.some(({ samples }) => samples.some(({ fps }) => /^\d+ FPS$/.test(fps ?? ""))),
+      "The FPS monitor did not show a sampled frame rate during navigation");
     await page.waitForTimeout(1200);
     await page.waitForFunction(() =>
       document.querySelector(".fm-viewport-3d__fps-monitor")?.textContent.trim() === "— FPS",

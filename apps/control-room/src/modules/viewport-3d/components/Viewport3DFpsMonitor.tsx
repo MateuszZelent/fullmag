@@ -12,20 +12,15 @@ export function Viewport3DFpsMonitor({ channel }: { channel: Viewport3DFrameRate
 }
 
 function Viewport3DFpsReadout({ channel }: { channel: Viewport3DFrameRateChannel }) {
-  const [fps, setFps] = useState<number | null>(null);
+  const [sample, setSample] = useState<{ fps: number } | null>(null);
+  useEffect(() => channel.subscribe((fps) => setSample({ fps })), [channel]);
   useEffect(() => {
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const unsubscribe = channel.subscribe((next) => {
-      clearTimeout(timeout);
-      setFps(next);
-      timeout = setTimeout(() => setFps(null), VIEWPORT_FPS_READOUT_TIMEOUT_MS);
-    });
-    return () => {
-      unsubscribe();
-      clearTimeout(timeout);
-    };
-  }, [channel]);
+    if (!sample) return;
+    const timeout = setTimeout(() => setSample(null), VIEWPORT_FPS_READOUT_TIMEOUT_MS);
+    return () => clearTimeout(timeout);
+  }, [sample]);
 
+  const fps = sample?.fps ?? null;
   return (
     <span
       aria-label={fps === null ? "Viewport frame rate idle" : `Viewport frame rate ${fps} FPS`}

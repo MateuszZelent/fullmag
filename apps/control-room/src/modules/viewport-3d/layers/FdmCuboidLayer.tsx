@@ -420,25 +420,6 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
     ? surfaceMaterialPolicyPropsFront(effectivePolicyOpacity)
     : surfaceMaterialPolicyPropsFront(surfaceOpacity);
   const renderCount = preparedInstances.count;
-  const preview = useContext(Viewport3DMeshPreviewContext);
-  const previewRef = useRef<InstancedMesh>(null);
-  const hasPreview = interactionPreviewAllowed && preview?.enabled === true &&
-    renderPlan.wireframe.visible && renderCount > VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS;
-  useLayoutEffect(() => {
-    const mesh = previewRef.current;
-    if (!mesh || !hasPreview) return;
-    sampleViewport3DWireframeMatrices(preparedInstances.matrices, mesh.instanceMatrix.array as Float32Array);
-    mesh.instanceMatrix.needsUpdate = true;
-    invalidate();
-  }, [hasPreview, invalidate, preparedInstances.matrices]);
-
-  useFrame(() => {
-    const full = wireframeRef.current;
-    const sampled = previewRef.current;
-    const simplified = sampled !== null && preview?.simplified.current === true;
-    if (full) full.visible = renderPlan.wireframe.visible && !simplified;
-    if (sampled) sampled.visible = simplified;
-  });
   const usesInstanceColors = fdmCuboidUsesInstanceColors(
     renderSettings,
     surfaceColors,
@@ -960,18 +941,16 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
           object={wireframeMaterial}
         />
       </instancedMesh>
-      {hasPreview ? (
-        <instancedMesh
-          args={[undefined, undefined, VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS]}
-          frustumCulled={false}
-          geometry={geometry}
-          material={wireframeMaterial}
-          raycast={() => undefined}
-          ref={previewRef}
-          renderOrder={wireframePolicy.renderOrder}
-          visible={false}
-        />
-      ) : null}
+      <FdmCuboidWireframePreview
+        allowed={interactionPreviewAllowed}
+        fullRef={wireframeRef}
+        geometry={geometry}
+        material={wireframeMaterial}
+        matrices={preparedInstances.matrices}
+        renderCount={renderCount}
+        renderOrder={wireframePolicy.renderOrder}
+        visible={renderPlan.wireframe.visible}
+      />
     </>
   );
 });
@@ -1057,6 +1036,61 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
     </points>
   );
 });
+
+function FdmCuboidWireframePreview({
+  allowed,
+  fullRef,
+  geometry,
+  material,
+  matrices,
+  renderCount,
+  renderOrder,
+  visible,
+}: {
+  allowed: boolean;
+  fullRef: RefObject<InstancedMesh | null>;
+  geometry: BufferGeometry;
+  material: MeshBasicMaterial;
+  matrices: Float32Array;
+  renderCount: number;
+  renderOrder: number;
+  visible: boolean;
+}) {
+  const preview = useContext(Viewport3DMeshPreviewContext);
+  const previewRef = useRef<InstancedMesh>(null);
+  const invalidate = useBatchedInvalidate("fdm-cuboids");
+  const hasPreview = allowed && preview?.enabled === true &&
+    visible && renderCount > VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS;
+
+  useLayoutEffect(() => {
+    const mesh = previewRef.current;
+    if (!mesh || !hasPreview) return;
+    sampleViewport3DWireframeMatrices(matrices, mesh.instanceMatrix.array as Float32Array);
+    mesh.instanceMatrix.needsUpdate = true;
+    invalidate();
+  }, [hasPreview, invalidate, matrices]);
+
+  useFrame(() => {
+    const full = fullRef.current;
+    const sampled = previewRef.current;
+    const simplified = sampled !== null && preview?.simplified.current === true;
+    if (full) full.visible = visible && !simplified;
+    if (sampled) sampled.visible = simplified;
+  });
+
+  return hasPreview ? (
+    <instancedMesh
+      args={[undefined, undefined, VIEWPORT_3D_INTERACTION_WIREFRAME_CELLS]}
+      frustumCulled={false}
+      geometry={geometry}
+      material={material}
+      raycast={() => undefined}
+      ref={previewRef}
+      renderOrder={renderOrder}
+      visible={false}
+    />
+  ) : null;
+}
 
 export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   adoptionRegistry,
