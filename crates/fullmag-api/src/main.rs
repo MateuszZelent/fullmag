@@ -7902,7 +7902,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
     scope_epoch: Option<&str>,
     adopted_target: Option<&fullmag_runner::gpu_reservations::PendingReservationTarget>,
 ) -> SessionGpuReleaseOutcome {
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let scope_epoch_owned = scope_epoch
         .map(str::trim)
@@ -7967,7 +7967,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
         }
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = captured_targets.clone();
     let mark_result = tokio::task::spawn_blocking(move || {
@@ -8014,7 +8014,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
     if targets.is_empty() {
         return SessionGpuReleaseOutcome::Released;
     }
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let targets_vec = targets.to_vec();
     let release_result = tokio::task::spawn_blocking(move || {
@@ -8035,7 +8035,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
         )),
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = targets.to_vec();
     let mark_result = tokio::task::spawn_blocking(move || {

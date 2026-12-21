@@ -606,6 +606,15 @@ and the most recent preceding completed stage. The failed attempt stays in
 the catalog. Control Room leaves the workspace open for an operator decision
 and shows retry availability from the backend.
 
+A native preparation exit can be recorded without advancing the run or
+artifact catalog. The live projection also checks the preparation attempt,
+exit receipt, released lease and retry decisions. A verified failure updates
+the stage and preparation resources and the solver warning. The command
+remains accepted while its task can be retried. A retry invalidates this
+observation for the previous attempt. Status and recovery reads do not
+publish a writer heartbeat. Retry submission still acquires the writer
+and revalidates the run, catalog revision and attempt before committing.
+
 `POST /v2/sessions/current/simulation/stage-recovery/retry` authorizes one new
 attempt for the selected stage. It requires the current run ID, the failure
 ID, and the catalog revision seen by the operator. Execution retry requires a
@@ -1012,6 +1021,20 @@ Capability resources have distinct scopes:
 - `sessions/current/gpu-reservation` (`GET`, `PUT`, `DELETE`, ADR 0090): active session GPU reservation resource (acquire/update/release exclusive session GPU lease, invalidating subscribers via WebSocket `resource.batch_changed`). `GET /v2/sessions/current/status` carries only a thin `gpu_reservation` summary and `run.resolved_gpu_*` fields, keeping full GPU telemetry and candidate evaluations in `platform/gpus`.
 - `sessions/current/status.capabilities`: the only UI gating source for the active session.
 - `meshing/capabilities`: meshing policy/build feature matrix only; it must not drive global UI gating.
+
+The GPU summary in session status is optional. Reading status for a scene
+without a session reservation skips the GPU ledger. Other status reads try
+the file lock once, outside the session snapshot lock. A missing summary
+does not establish that the device is free. The dedicated reservation
+resource owns recovery and renewal. It may report a lease as active only
+after confirming the observed reservation, owner generation and API instance.
+If the reservation registry is unavailable, the platform inventory reports
+`unavailable` and offers no devices. A reservation request waits up to 250 ms
+per file lock acquisition, including session teardown and its retry. If
+release cannot be confirmed or queued durably, the session stays open for
+retry. Only an absent ledger is initialized as empty. A truncated ledger is
+preserved and reported as unavailable. The lock budget excludes the rest of
+the HTTP exchange and solver admission.
 
 `status.capabilities.active_lane` is the planner-owned operation snapshot for
 the current session. It carries authored ProblemIR intent, the effective

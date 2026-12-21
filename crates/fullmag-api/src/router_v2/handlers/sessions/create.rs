@@ -579,17 +579,26 @@ pub async fn delete_session(
     let Some(ctx) = target_ctx else {
         // Idempotent retry after a prior DELETE closed the session context but
         // encountered a transient GPU reservation release failure.
-        if state.gpu_reservations.has_pending_owner_release(
-            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-            &session_id,
-        ) {
-            let registry = state.gpu_reservations.clone();
-            tokio::task::spawn_blocking(move || registry.reconcile_pending_releases())
-                .await
-                .map_err(|err| {
-                    ApiError::internal(format!("GPU reservation reconciliation task failed: {err}"))
-                })?
-                .map_err(|err| ApiError::internal(err.to_string()))?;
+        let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(&state);
+        let owner_id = session_id.clone();
+        let reconciled = tokio::task::spawn_blocking(move || {
+            // Cancellation cannot let a replacement session race this retry.
+            let _registry_transition = registry_transition;
+            let pending = registry.try_pending_owner_release(
+                fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+                &owner_id,
+            )?;
+            if pending.is_some() {
+                registry.reconcile_pending_releases()?;
+            }
+            Ok::<_, fullmag_runner::gpu_reservations::GpuReservationError>(pending.is_some())
+        })
+        .await
+        .map_err(|err| {
+            ApiError::internal(format!("GPU reservation reconciliation task failed: {err}"))
+        })?
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+        if reconciled {
             return Ok(StatusCode::NO_CONTENT);
         }
         return Err(ApiError::not_found_with_code(
@@ -806,7 +815,7 @@ async fn rollback_acquired_handoff(
 ) -> Option<String> {
     let target =
         fullmag_runner::gpu_reservations::PendingReservationTarget::from_record(&handoff.record);
-    let rollback_reg = state.gpu_reservations.clone();
+    let rollback_reg = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let rollback_target = target.clone();
     let rollback_owner = session_id.to_string();
     let replaced_records = handoff.replaced_records;
@@ -895,7 +904,7 @@ async fn persist_handoff_rollback_recovery(
     restore_records: Vec<fullmag_runner::gpu_reservations::GpuReservationRecord>,
     reason: String,
 ) -> String {
-    let reg = state.gpu_reservations.clone();
+    let reg = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let entry = fullmag_runner::gpu_reservations::PendingHandoffRollback {
         recovery_id: uuid_v4_hex(),
         owner_kind: fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
@@ -1144,6 +1153,64 @@ fn scratch_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease() {
+        use fullmag_runner::gpu_reservations::{
+            GpuReservationOwnerKind, GpuReservationRegistry, GpuReservationRequest,
+            PendingReservationTarget,
+        };
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        Arc::get_mut(&mut state).unwrap().gpu_reservations = GpuReservationRegistry::open(&path);
+        let registry = &state.gpu_reservations;
+        let request = GpuReservationRequest {
+            gpu_uuid: "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f".into(),
+            gpu_name: "test GPU".into(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: "test-session".into(),
+            owner_label: "test".into(),
+            api_instance_id: None,
+            owner_generation: None,
+            ttl_ms: None,
+            replace_owner_reservations: true,
+        };
+        let prior = registry.reserve(request.clone()).unwrap();
+        let acquired = registry.reserve_with_scoped_owner_handoff_detailed(
+            GpuReservationRequest {
+                api_instance_id: Some("api".into()),
+                owner_generation: Some("api:2".into()),
+                ..request
+            },
+            None,
+            Some(&PendingReservationTarget::from_record(&prior)),
+        ).unwrap();
+        assert_eq!(acquired.replaced_records, [prior.clone()]);
+        let before = std::fs::read(&path).unwrap();
+        let lock = std::fs::File::create(dir.path().join("gpu.json.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let signalled = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(lock);
+            signalled
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2), rollback_acquired_handoff(&state, "test-session", acquired),
+        ).await.expect("rollback or its marker waited for the watchdog");
+        assert!(result.unwrap().contains("gpu_handoff_rollback_recovery_not_durable"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        release.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        assert_eq!(registry.pending_handoff_rollbacks().len(), 1);
+        registry.reconcile_pending_releases().unwrap();
+        assert_eq!(registry.list_active().unwrap(), [prior]);
+        assert!(registry.pending_handoff_rollbacks().is_empty());
+    }
 
     #[test]
     fn create_empty_scene_document_uses_request_name_and_generates_session_id() {

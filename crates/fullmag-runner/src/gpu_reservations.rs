@@ -6,13 +6,16 @@
 //! Expired leases and leases owned by dead local processes in the same boot and
 //! PID namespace are pruned automatically under the lock.
 
+mod session_release;
+pub use session_release::SessionReleaseIntent;
+
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const GPU_RESERVATIONS_SCHEMA_V1: &str = "fullmag.gpu_reservations.v1";
 pub const DEFAULT_SESSION_RESERVATION_TTL_MS: u64 = 15 * 60 * 1000;
@@ -377,7 +380,11 @@ fn upsert_pending_release(list: &mut Vec<PendingOwnerRelease>, mut entry: Pendin
     }
     if let Some(existing) = list
         .iter_mut()
-        .find(|e| e.owner_kind == entry.owner_kind && e.owner_id == entry.owner_id)
+        .find(|e| {
+            e.owner_kind == entry.owner_kind
+                && e.owner_id == entry.owner_id
+                && !e.request_id.starts_with("session-release-")
+        })
     {
         let mut merged_targets = existing.targets.clone();
         for target in entry.targets {
@@ -589,6 +596,7 @@ enum RegistryBacking {
 #[derive(Clone, Debug)]
 pub struct GpuReservationRegistry {
     backing: RegistryBacking,
+    file_lock_timeout: Option<Duration>,
     fail_next_releases: Arc<AtomicUsize>,
     fail_next_pending_writes: Arc<AtomicUsize>,
     fail_next_rollbacks: Arc<AtomicUsize>,
@@ -606,6 +614,7 @@ impl GpuReservationRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             backing: RegistryBacking::File(path.into()),
+            file_lock_timeout: None,
             fail_next_releases: Arc::new(AtomicUsize::new(0)),
             fail_next_pending_writes: Arc::new(AtomicUsize::new(0)),
             fail_next_rollbacks: Arc::new(AtomicUsize::new(0)),
@@ -620,12 +629,20 @@ impl GpuReservationRegistry {
             backing: RegistryBacking::Memory(Arc::new(Mutex::new(
                 GpuReservationLedgerDoc::default(),
             ))),
+            file_lock_timeout: None,
             fail_next_releases: Arc::new(AtomicUsize::new(0)),
             fail_next_pending_writes: Arc::new(AtomicUsize::new(0)),
             fail_next_rollbacks: Arc::new(AtomicUsize::new(0)),
             pending_releases_mem: Arc::new(Mutex::new(Vec::new())),
             pending_handoff_rollbacks_mem: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Bound only this handle's wait for the OS lock. Clones still share all
+    /// in-memory recovery queues. A zero budget makes one nonblocking attempt.
+    pub fn with_file_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.file_lock_timeout = Some(timeout);
+        self
     }
 
     /// Fault-injection hook for tests: causes the next `release`,
@@ -1178,6 +1195,17 @@ impl GpuReservationRegistry {
         owner_kind: GpuReservationOwnerKind,
         owner_id: &str,
     ) -> Option<PendingOwnerRelease> {
+        self.try_pending_owner_release(owner_kind, owner_id)
+            .ok()
+            .flatten()
+    }
+
+    /// A failed observation cannot authorize a session renewal.
+    pub fn try_pending_owner_release(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+    ) -> Result<Option<PendingOwnerRelease>, GpuReservationError> {
         {
             let mem = self
                 .pending_releases_mem
@@ -1187,7 +1215,7 @@ impl GpuReservationRegistry {
                 .iter()
                 .find(|e| e.owner_kind == owner_kind && e.owner_id == owner_id)
             {
-                return Some(found.clone());
+                return Ok(Some(found.clone()));
             }
         }
         self.with_locked_doc(false, |doc| {
@@ -1198,8 +1226,48 @@ impl GpuReservationRegistry {
                 .cloned();
             Ok((found, false))
         })
-        .ok()
-        .flatten()
+    }
+
+    /// The session may be either end of a failed handoff. Inspect both queues
+    /// and the durable document together, propagating any read/lock failure.
+    pub fn try_has_pending_owner_recovery(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+        scope: OwnerReleaseScope<'_>,
+    ) -> Result<bool, GpuReservationError> {
+        let eligible = |generation: Option<&str>, instance: Option<&str>| {
+            generation.is_none_or(|value| scope.owner_generation == Some(value))
+                && instance.is_none_or(|value| scope.api_instance_id == Some(value))
+        };
+        self.with_locked_doc(false, |doc| {
+            let release = {
+                let pending = self
+                    .pending_releases_mem
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                doc.pending_owner_releases
+                    .iter()
+                    .chain(pending.iter())
+                    .any(|p| p.owner_kind == owner_kind && p.owner_id == owner_id)
+            };
+            let rollback = self.any_pending_handoff(doc, |rb| {
+                if rb.owner_kind == owner_kind && rb.new_owner_id == owner_id {
+                    // A legacy predecessor must not let an old request trigger
+                    // rollback of a different generation of the same session.
+                    return eligible(
+                        rb.remove_target.owner_generation.as_deref(),
+                        rb.remove_target.api_instance_id.as_deref(),
+                    );
+                }
+                rb.restore_records.iter().any(|r| {
+                    r.owner_kind == owner_kind
+                        && r.owner_id == owner_id
+                        && eligible(r.owner_generation.as_deref(), r.api_instance_id.as_deref())
+                })
+            });
+            Ok((release || rollback, false))
+        })
     }
 
     /// Check whether `(owner_kind, owner_id)` currently has an unreconciled
@@ -1216,6 +1284,27 @@ impl GpuReservationRegistry {
     /// recovery operations recorded in memory or on disk. No-op (without writing
     /// or consuming fault injection) when no pending operations exist.
     pub fn reconcile_pending_releases(&self) -> Result<usize, GpuReservationError> {
+        self.reconcile_pending_inner(None)
+    }
+
+    /// A session GET may have its own cleanup to apply in the same journal
+    /// as a different generation's handoff. Do not trigger that rollback and
+    /// then mistakenly adopt its restored legacy lease in this request.
+    pub fn reconcile_session_releases(
+        &self,
+        owner_id: &str,
+        scope: OwnerReleaseScope<'_>,
+    ) -> Result<usize, GpuReservationError> {
+        if owner_id.is_empty() || !scope.is_scoped() {
+            return Err(GpuReservationError::Invalid("missing session recovery scope".into()));
+        }
+        self.reconcile_pending_inner(Some((owner_id, scope)))
+    }
+
+    fn reconcile_pending_inner(
+        &self,
+        session: Option<(&str, OwnerReleaseScope<'_>)>,
+    ) -> Result<usize, GpuReservationError> {
         let mem_has_entries = {
             let mem = self
                 .pending_releases_mem
@@ -1231,13 +1320,13 @@ impl GpuReservationRegistry {
             !mem.is_empty()
         };
         if !mem_has_entries && !mem_has_rollbacks {
-            let has_persisted = self.with_locked_doc(false, |doc| {
+            let has_persisted = self.with_locked_doc_inner(false, true, |doc| {
                 Ok((
                     !doc.pending_owner_releases.is_empty()
                         || !doc.pending_handoff_rollbacks.is_empty(),
                     false,
                 ))
-            })?;
+            }, |_| {})?;
             if !has_persisted {
                 return Ok(0);
             }
@@ -1264,6 +1353,31 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.clone()
                 };
+                if let Some((owner_id, scope)) = session {
+                    let foreign = |generation: Option<&str>, instance: Option<&str>| {
+                        generation.is_some_and(|g| scope.owner_generation != Some(g))
+                            || instance.is_some_and(|i| scope.api_instance_id != Some(i))
+                    };
+                    let conflict = doc.pending_handoff_rollbacks.iter()
+                        .chain(mem_rollback_snapshot.iter()).any(|rb| {
+                            if rb.owner_kind == GpuReservationOwnerKind::Session
+                                && rb.new_owner_id == owner_id
+                            {
+                                return foreign(rb.remove_target.owner_generation.as_deref(),
+                                    rb.remove_target.api_instance_id.as_deref());
+                            }
+                            rb.restore_records.iter().any(|r| {
+                                r.owner_kind == GpuReservationOwnerKind::Session
+                                    && r.owner_id == owner_id
+                                    && foreign(r.owner_generation.as_deref(), r.api_instance_id.as_deref())
+                            })
+                        });
+                    if conflict {
+                        return Err(GpuReservationError::Storage(
+                            "GPU handoff recovery belongs to another session generation".into(),
+                        ));
+                    }
+                }
                 let had_persisted_pending = !doc.pending_owner_releases.is_empty();
                 let had_persisted_rollbacks = !doc.pending_handoff_rollbacks.is_empty();
                 if mem_snapshot.is_empty()
@@ -1292,12 +1406,12 @@ impl GpuReservationRegistry {
                 // Apply handoff rollbacks FIRST, then explicit owner releases SECOND so
                 // an explicit `PendingOwnerRelease` for `R_old` ALWAYS wins over an
                 // earlier `PendingHandoffRollback` and never resurrects a released lease.
-                let (removed_rollbacks, _applied_rb) = apply_pending_handoff_rollbacks(doc, now);
+                let (removed_rollbacks, applied_rollback) = apply_pending_handoff_rollbacks(doc, now);
                 let (removed_releases, _applied_rel) = apply_pending_owner_releases(doc, now);
                 let removed = removed_releases.saturating_add(removed_rollbacks);
-                if removed > 0 || had_persisted_pending || had_persisted_rollbacks {
-                    changed = true;
-                }
+                // A RAM-only rollback can restore a predecessor after another
+                // process has already removed the aborted lease (removed == 0).
+                changed |= applied_rollback || removed > 0 || had_persisted_pending;
                 Ok(((removed, applied_ids, applied_rollback_ids), changed))
             },
             |(_removed, applied_ids, applied_rollback_ids)| {
@@ -1362,6 +1476,74 @@ impl GpuReservationRegistry {
             RegistryBacking::File(path) => Some(path.as_path()),
             RegistryBacking::Memory(_) => None,
         }
+    }
+
+    /// Observe the owner's active leases and pending releases in one snapshot.
+    /// Filter stale leases in the local copy only. Status polling must not write
+    /// the ledger, complete pending releases, or refresh heartbeats.
+    pub fn observe_active_for_owner(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+    ) -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
+        self.with_locked_doc(false, |doc| {
+            prune_stale_records(doc, now_unix_ms());
+            let active = doc
+                .reservations
+                .iter()
+                .filter(|r| r.owner_kind == owner_kind && r.owner_id == owner_id)
+                .filter(|r| !self.handoff_pending_for_record(doc, r))
+                .filter(|r| !self.release_pending_for_record(doc, r))
+                .cloned()
+                .collect();
+            Ok((active, false))
+        })
+    }
+
+    fn release_pending_for_record(
+        &self,
+        doc: &GpuReservationLedgerDoc,
+        record: &GpuReservationRecord,
+    ) -> bool {
+        let pending = self
+            .pending_releases_mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        doc.pending_owner_releases
+            .iter()
+            .chain(pending.iter())
+            .any(|release| reservation_matches_pending(record, release))
+    }
+
+    fn any_pending_handoff(
+        &self,
+        doc: &GpuReservationLedgerDoc,
+        matches: impl FnMut(&PendingHandoffRollback) -> bool,
+    ) -> bool {
+        let rollbacks = self
+            .pending_handoff_rollbacks_mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        doc.pending_handoff_rollbacks
+            .iter()
+            .chain(rollbacks.iter())
+            .any(matches)
+    }
+
+    fn handoff_pending_for_record(
+        &self,
+        doc: &GpuReservationLedgerDoc,
+        record: &GpuReservationRecord,
+    ) -> bool {
+        self.any_pending_handoff(doc, |rb| {
+            (rb.owner_kind == record.owner_kind
+                && rb.new_owner_id == record.owner_id
+                && rb.remove_target.matches_record(record))
+                || rb.restore_records.iter().any(|prior| {
+                    prior.owner_kind == record.owner_kind && prior.owner_id == record.owner_id
+                        && PendingReservationTarget::from_record(prior).matches_record(record)
+                })
+        })
     }
 
     /// List all currently active (non-expired, live-owner) reservations.
@@ -1958,18 +2140,57 @@ impl GpuReservationRegistry {
         owner_id: &str,
         ttl_ms: Option<u64>,
     ) -> Result<GpuReservationRecord, GpuReservationError> {
-        let now = now_unix_ms();
+        self.renew_inner(reservation_id, owner_id, ttl_ms, None)
+    }
+
+    /// Renew only the lease observed by the session GET, never its successor.
+    pub fn renew_observed(
+        &self,
+        observed: &GpuReservationRecord,
+    ) -> Result<GpuReservationRecord, GpuReservationError> {
+        self.renew_inner(
+            &observed.reservation_id,
+            &observed.owner_id,
+            None,
+            Some(observed),
+        )
+    }
+
+    fn renew_inner(
+        &self,
+        reservation_id: &str,
+        owner_id: &str,
+        ttl_ms: Option<u64>,
+        observed: Option<&GpuReservationRecord>,
+    ) -> Result<GpuReservationRecord, GpuReservationError> {
         self.with_locked_doc(true, |doc| {
+            // Time spent waiting for the lock counts against the prior lease.
+            let now = now_unix_ms();
             prune_stale_records(doc, now);
-            let Some(record) = doc
-                .reservations
-                .iter_mut()
-                .find(|r| r.reservation_id == reservation_id && r.owner_id == owner_id)
-            else {
+            // A rollback can have arrived after the GET's initial read.
+            // Report indeterminate ownership, not a successfully released GPU.
+            if observed.is_some_and(|prior| self.handoff_pending_for_record(doc, prior)) {
+                return Err(GpuReservationError::Storage(
+                    "GPU reservation handoff rollback is pending".into(),
+                ));
+            }
+            let Some(index) = doc.reservations.iter().position(|r| {
+                r.reservation_id == reservation_id
+                    && r.owner_id == owner_id
+                    && observed.is_none_or(|prior| {
+                        r.owner_kind == prior.owner_kind
+                            && r.owner_generation == prior.owner_generation
+                            && r.api_instance_id == prior.api_instance_id
+                            && r.gpu_uuid == prior.gpu_uuid
+                            && r.created_at_unix_ms == prior.created_at_unix_ms
+                            && !self.release_pending_for_record(doc, r)
+                    })
+            }) else {
                 return Err(GpuReservationError::NotFound {
                     reservation_id: reservation_id.to_string(),
                 });
             };
+            let record = &mut doc.reservations[index];
             let default_ttl = match record.owner_kind {
                 GpuReservationOwnerKind::Session => DEFAULT_SESSION_RESERVATION_TTL_MS,
                 GpuReservationOwnerKind::ComputeRun | GpuReservationOwnerKind::PythonScript => {
@@ -2341,6 +2562,24 @@ impl GpuReservationRegistry {
         scope: OwnerReleaseScope<'_>,
         extra_targets: &[PendingReservationTarget],
     ) -> Result<Vec<PendingReservationTarget>, GpuReservationError> {
+        let records = self.capture_owner_records(owner_kind, owner_id, scope, extra_targets)?;
+        let mut targets = Vec::new();
+        for record in &records {
+            let target = PendingReservationTarget::from_record(record);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        Ok(targets)
+    }
+
+    fn capture_owner_records(
+        &self,
+        owner_kind: GpuReservationOwnerKind,
+        owner_id: &str,
+        scope: OwnerReleaseScope<'_>,
+        extra_targets: &[PendingReservationTarget],
+    ) -> Result<Vec<GpuReservationRecord>, GpuReservationError> {
         let now = now_unix_ms();
         let matches_owner = |r: &GpuReservationRecord| {
             r.owner_kind == owner_kind
@@ -2356,11 +2595,11 @@ impl GpuReservationRegistry {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 mem_rb.clone()
             };
-            let mut targets: Vec<PendingReservationTarget> = doc
+            let mut targets: Vec<GpuReservationRecord> = doc
                 .reservations
                 .iter()
                 .filter(|r| r.expires_at_unix_ms > now && matches_owner(r))
-                .map(PendingReservationTarget::from_record)
+                .cloned()
                 .collect();
             for entry in doc
                 .pending_handoff_rollbacks
@@ -2369,9 +2608,8 @@ impl GpuReservationRegistry {
             {
                 for rec in &entry.restore_records {
                     if rec.expires_at_unix_ms > now && matches_owner(rec) {
-                        let target = PendingReservationTarget::from_record(rec);
-                        if !targets.contains(&target) {
-                            targets.push(target);
+                        if !targets.contains(rec) {
+                            targets.push(rec.clone());
                         }
                     }
                 }
@@ -2478,6 +2716,20 @@ impl GpuReservationRegistry {
         F: FnOnce(&mut GpuReservationLedgerDoc) -> Result<(T, bool), GpuReservationError>,
         C: FnOnce(&T),
     {
+        self.with_locked_doc_inner(create_parent, false, f, on_commit)
+    }
+
+    fn with_locked_doc_inner<T, F, C>(
+        &self,
+        create_parent: bool,
+        retire_obsolete_releases: bool,
+        f: F,
+        on_commit: C,
+    ) -> Result<T, GpuReservationError>
+    where
+        F: FnOnce(&mut GpuReservationLedgerDoc) -> Result<(T, bool), GpuReservationError>,
+        C: FnOnce(&T),
+    {
         match &self.backing {
             RegistryBacking::Memory(mutex) => {
                 let mut guard = mutex
@@ -2492,8 +2744,12 @@ impl GpuReservationRegistry {
                 Ok(result)
             }
             RegistryBacking::File(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.exists() {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if !parent.try_exists().map_err(|error| {
+                        GpuReservationError::Storage(format!(
+                            "cannot inspect GPU reservation directory '{}': {error}", parent.display()
+                        ))
+                    })? {
                         if create_parent {
                             fs::create_dir_all(parent).map_err(|e| {
                                 GpuReservationError::Storage(format!(
@@ -2510,25 +2766,39 @@ impl GpuReservationRegistry {
                     }
                 }
                 let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-                let lock_file = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)
+                let lock_file = open_registry_file(&lock_path, true)
                     .map_err(|e| {
                         GpuReservationError::Storage(format!(
                             "failed to open lock file '{}': {e}",
                             lock_path.display()
                         ))
                     })?;
-                let _guard = acquire_exclusive_file_lock(&lock_file)?;
+                // The lock file lives through the callback and atomic rename.
+                acquire_exclusive_file_lock(&lock_file, self.file_lock_timeout)?;
 
                 let mut doc = read_doc_or_default(path)?;
+                let mut journal = session_release::import(self, path, &mut doc)?;
                 let (result, changed) = f(&mut doc)?;
                 if changed {
+                    // A concurrent heartbeat may update the same ID. Keep
+                    // unconsumed observations outside the v1 JSON, so every
+                    // replay checks their complete identity again.
+                    session_release::retain_unapplied(&mut doc, &mut journal);
                     write_doc_atomic(path, &doc)?;
                 }
                 on_commit(&result);
+                // Explicit reconciliation can also retire a marker whose
+                // exact target has disappeared or been renewed. Ordinary
+                // reads never consume journal files.
+                let obsolete = retire_obsolete_releases && doc.pending_owner_releases.is_empty()
+                    && doc.pending_handoff_rollbacks.is_empty();
+                if changed || obsolete {
+                    // A cleanup error cannot turn a committed acquisition into
+                    // a failed one. Exact replay is safe on the next access.
+                    if let Err(error) = session_release::acknowledge(path, journal) {
+                        eprintln!("GPU release journal cleanup deferred: {error}");
+                    }
+                }
                 Ok(result)
             }
         }
@@ -2692,20 +2962,56 @@ fn prune_stale_records(doc: &mut GpuReservationLedgerDoc, now_ms: u64) -> bool {
     doc.reservations.len() != before
 }
 
-fn read_doc_or_default(path: &Path) -> Result<GpuReservationLedgerDoc, GpuReservationError> {
-    if !path.exists() {
-        return Ok(GpuReservationLedgerDoc::default());
+fn open_registry_file(path: &Path, lock: bool) -> std::io::Result<File> {
+    // A dangling link indicates a bad ledger. A FIFO must never wait for a peer while holding the lock.
+    let invalid = || std::io::Error::new(
+        std::io::ErrorKind::InvalidData, "expected a regular GPU registry file",
+    );
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(invalid()),
+        Ok(_) => {}
+        Err(error) if lock && error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    let mut options = OpenOptions::new();
+    options.read(true).write(lock).create(lock);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+fn read_doc_or_default(path: &Path) -> Result<GpuReservationLedgerDoc, GpuReservationError> {
+    let mut file = match open_registry_file(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GpuReservationLedgerDoc::default());
+        }
+        Err(error) => {
+            return Err(GpuReservationError::Storage(format!(
+                "failed to read '{}': {error}",
+                path.display()
+            )));
+        }
+    };
     let mut contents = String::new();
-    let mut file = File::open(path).map_err(|e| {
-        GpuReservationError::Storage(format!("failed to read '{}': {e}", path.display()))
-    })?;
     file.read_to_string(&mut contents).map_err(|e| {
         GpuReservationError::Storage(format!("failed to read '{}': {e}", path.display()))
     })?;
-    if contents.trim().is_empty() {
-        return Ok(GpuReservationLedgerDoc::default());
-    }
+    // Only absence initializes the ledger. An existing empty file may be
+    // truncated and must never authorize a new reservation.
     serde_json::from_str(&contents).map_err(|e| {
         GpuReservationError::Storage(format!(
             "corrupt GPU reservations ledger '{}': {e}",
@@ -2755,41 +3061,32 @@ fn write_doc_atomic(
     })
 }
 
-struct FileLockGuard<'a> {
-    #[cfg(unix)]
-    file: &'a File,
-    #[cfg(not(unix))]
-    _phantom: std::marker::PhantomData<&'a File>,
-}
-
-#[cfg(unix)]
-fn acquire_exclusive_file_lock(file: &File) -> Result<FileLockGuard<'_>, GpuReservationError> {
-    use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(GpuReservationError::Storage(format!(
-            "flock LOCK_EX failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(FileLockGuard { file })
-}
-
-#[cfg(unix)]
-impl Drop for FileLockGuard<'_> {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+fn acquire_exclusive_file_lock(
+    file: &File,
+    timeout: Option<Duration>,
+) -> Result<(), GpuReservationError> {
+    let failed = |error: std::io::Error| {
+        GpuReservationError::Storage(format!("GPU reservation lock failed: {error}"))
+    };
+    let Some(timeout) = timeout else {
+        return file.lock().map_err(failed);
+    };
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(GpuReservationError::Storage(
+                        "GPU reservation registry busy (file lock timeout)".into(),
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
         }
     }
-}
-
-#[cfg(not(unix))]
-fn acquire_exclusive_file_lock(_file: &File) -> Result<FileLockGuard<'_>, GpuReservationError> {
-    Ok(FileLockGuard {
-        _phantom: std::marker::PhantomData,
-    })
 }
 
 #[cfg(test)]
@@ -2798,6 +3095,102 @@ mod tests {
 
     const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
     const GPU_B: &str = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_rejects_non_regular_files_without_blocking_its_lock() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.json");
+        symlink(dir.path().join("missing"), &link).unwrap();
+        assert!(GpuReservationRegistry::open(link).list_active().is_err());
+        let fifo = dir.path().join("pipe.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL-terminated and lives through mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let reader = GpuReservationRegistry::open(&fifo);
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(3)).is_err() {
+                // Unblock a broken blocking reader so the suite can fail.
+                let _ = OpenOptions::new().read(true).write(true).open(fifo);
+                return false;
+            }
+            true
+        });
+        assert!(reader.list_active().is_err());
+        done.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        std::fs::File::open(dir.path().join("pipe.json.lock")).unwrap().try_lock_shared().unwrap();
+    }
+
+    #[test]
+    fn relative_gpu_ledger_observes_the_local_file() {
+        // Isolate cwd in a subprocess so parallel tests keep their own roots.
+        const PROBE: &str = "FULLMAG_TEST_RELATIVE_LEDGER_DIR";
+        if let Some(expected) = std::env::var_os(PROBE) {
+            assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), PathBuf::from(expected));
+            let registry = GpuReservationRegistry::open("gpu.json");
+            assert!(matches!(registry.list_active(), Err(GpuReservationError::Storage(_))));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gpu.json"), b"truncated").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env(PROBE, dir.path().canonicalize().unwrap())
+            .args(["--exact", "gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file"])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        assert!(dir.path().join("gpu.json.lock").is_file(), "child probe did not open the ledger");
+    }
+
+    #[test]
+    fn bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu-reservations.v1.json");
+        let registry = GpuReservationRegistry::open(&path);
+        let owner = GpuReservationOwnerKind::Session;
+        let reserve = |uuid: &str| {
+            registry
+                .reserve(GpuReservationRequest {
+                    gpu_uuid: uuid.into(),
+                    gpu_name: "test".into(),
+                    gpu_ordinal_hint: None,
+                    owner_kind: owner,
+                    owner_id: "test".into(),
+                    owner_label: "test".into(),
+                    api_instance_id: Some("instance".into()),
+                    owner_generation: Some("instance:4".into()),
+                    ttl_ms: None,
+                    replace_owner_reservations: false,
+                })
+                .unwrap()
+        };
+        let expired = reserve(GPU_A);
+        let pending = reserve(GPU_B);
+        let observer = registry.clone().with_file_lock_timeout(Duration::ZERO);
+        assert_eq!(observer.observe_active_for_owner(owner, "test").unwrap().len(), 2);
+        registry
+            .mark_targets_release_pending(
+                owner,
+                "test",
+                vec![PendingReservationTarget::from_record(&pending)],
+                None,
+            )
+            .unwrap();
+        let mut doc = read_doc_or_default(&path).unwrap();
+        doc.reservations
+            .iter_mut()
+            .find(|r| r.reservation_id == expired.reservation_id)
+            .unwrap()
+            .expires_at_unix_ms = 0;
+        write_doc_atomic(&path, &doc).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(observer.observe_active_for_owner(owner, "test").unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(registry.has_pending_owner_release(owner, "test"));
+    }
 
     #[test]
     fn exclusive_reservation_blocks_other_owners_and_allows_owner_renewal_and_swap() {
