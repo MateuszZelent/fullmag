@@ -277,6 +277,15 @@ The server keeps the command status `accepted`. With
 the returned command detail. After an operator retries the stage, call
 `wait()` again on the same handle. Waiting never submits another Compute.
 
+A local Python script without a live connection can also reserve a GPU
+through `fm.reserve_gpu()`. It waits at most five seconds for each access
+to the local reservation file lock. A timeout does not establish that the
+GPU is free. If the file exists but cannot be read or validated, the
+operation fails and preserves it. A failed local release can be retried
+with the same lease. This only targets its original reservation.
+Live sessions manage reservations through the server. Avoid releasing an
+old live handle after replacing the reservation in that session.
+
 (python-api-runtime-live-session-discrete-realization)=
 ## Discrete realization
 
@@ -354,4 +363,5 @@ Frontend source owners: `apps/control-room/src/modules/start/home/ActiveSessions
 | Sweeps | [`packages/fullmag-py/src/fullmag/live/sweep.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/sweep.py) | `sweep` | Dispatch parameter sweep points concurrently across running groups | `test_live_sweep.py` |
 | Jupyter monitor | [`packages/fullmag-py/src/fullmag/live/jupyter.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/jupyter.py) | `monitor` | Stream scalar telemetry for live notebook plots and headless capture | `test_live_client_data.py` |
 | Server presence store | [`crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs) | `SESSION_CLIENT_TTL_MS` | Track live client heartbeats within 30 s TTL and emit `"session-clients"` invalidations | `live` presence API handler |
+| Local GPU leases | `packages/fullmag-py/src/fullmag/gpu_selection.py` | `_locked_reservations` | Bound local lock acquisition and validate the ledger before changes. | `test_gpu_reservation_ledger.py` |
 | Preparation failures | `packages/fullmag-py/src/fullmag/client/commands.py` | `class CommandHandle` | Match failure notices to the accepted command and stage. | `test_live_command_preparation.py` |

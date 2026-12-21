@@ -29,6 +29,12 @@
   "symbols": [],
   "sources": [
     {
+      "id": "local_gpu_lock",
+      "path": "packages/fullmag-py/src/fullmag/gpu_selection.py",
+      "symbol": "_locked_reservations",
+      "responsibility": "Bound file lock acquisition and protect local reservation records."
+    },
+    {
       "id": "source-1",
       "path": "packages/fullmag-py/src/fullmag/live/__init__.py",
       "symbol": "connect",
