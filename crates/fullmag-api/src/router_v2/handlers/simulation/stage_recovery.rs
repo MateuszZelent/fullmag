@@ -276,12 +276,12 @@ fn find_recovery(
     study: &RecoveryStudy,
 ) -> Result<Option<Recovery>, ApiError> {
     let run_id = study.run_id.as_str();
+    let read = store.read_transaction().map_err(store_error)?;
+    let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
+        return Ok(None);
+    };
+    let steps = catalog_steps(study, &catalog)?;
     {
-        let read = store.read_transaction().map_err(store_error)?;
-        let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
-            return Ok(None);
-        };
-        let steps = catalog_steps(study, &catalog)?;
         if let Some(mut recovery) = find_execution_recovery(store, &read, study, &catalog, &steps)?
         {
             drop(read);
@@ -315,18 +315,14 @@ fn find_recovery(
             return Ok(None);
         }
     }
-    // Preparation authorization validates retry history under the store writer.
-    // Release the shared fence before using that existing authorization path.
-    let _writer = store.write_transaction().map_err(store_error)?;
-    let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
-        return Ok(None);
-    };
+    // Keep the same snapshot through retry-history validation. Only the
+    // later retry commit acquires EX and rechecks the expected revision.
+    read.validate_writer_admission().map_err(store_error)?;
     let Some(preparation) =
         preparation_recovery::find_preparation_recovery(store, run_id, &study.accepted, &catalog)?
     else {
         return Ok(None);
     };
-    let steps = catalog_steps(study, &catalog)?;
     let position = steps
         .iter()
         .position(|(step, task)| {
@@ -948,5 +944,35 @@ mod tests {
         let (status, recovered) = request(&app, Method::GET, get, json!(null)).await;
         assert_eq!(status, StatusCode::OK, "{recovered}");
         assert!(recovered.get("notice").is_none());
+
+        // A historical preparation exit for the completed producer triggers
+        // the recovery scan, but cannot authorize another retry or require EX.
+        let historical = fullmag_session::FmsPreparationProcessExitReceipt {
+            schema_version: fullmag_session::FMS_PREPARATION_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
+            receipt_id: "prep-exit-old".into(),
+            run_id: fixture.run_id.clone(),
+            task_id: relax.task_id.clone(),
+            preparation_attempt_id: "prep-attempt-r0-old".into(),
+            resource_id: "cpu-old".into(),
+            lease_token: "prep-lease-old".into(),
+            lease_heartbeat_sequence: 0,
+            process_id: 42,
+            process_start_token: None,
+            status_success: false,
+            exit_code: Some(1),
+            timed_out: false,
+            failure_reason: Some("old preparation".into()),
+            observed_at: chrono::Utc::now(),
+        };
+        let path = store.root().join(historical.relative_path().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&historical).unwrap()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let before = std::fs::read(&owner).unwrap();
+        let _reader = store.read_transaction().unwrap();
+        let (status, observed) = request(&app, Method::GET, get, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{observed}");
+        assert!(observed.get("notice").is_none());
+        assert_eq!(std::fs::read(&owner).unwrap(), before);
     }
 }

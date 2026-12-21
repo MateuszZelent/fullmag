@@ -184,8 +184,13 @@ impl ReadTransaction {
                 error
             }
         })?;
-        validate_existing_writer_admission(root)?;
+        guard.validate_writer_admission()?;
         Ok(guard)
+    }
+
+    /// Check the writer admission record without acquiring EX or publishing an owner.
+    pub fn validate_writer_admission(&self) -> Result<()> {
+        validate_existing_writer_admission(&self.root)
     }
 
     pub(crate) fn require_root(&self, root: &Path) -> Result<()> {
@@ -224,6 +229,13 @@ impl Writer {
         self: &Arc<Self>,
         observe: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.with_read_transaction(|_| observe())
+    }
+
+    pub(crate) fn with_read_transaction<T>(
+        self: &Arc<Self>,
+        observe: impl FnOnce(Option<&ReadTransaction>) -> Result<T>,
+    ) -> Result<T> {
         let parent = {
             let mut held = self.held.lock().map_err(|_| anyhow::anyhow!("writer mutex poisoned"))?;
             if let Some(active) = held.as_mut() {
@@ -244,10 +256,10 @@ impl Writer {
         };
         // Release the process mutex before any observation or guard drop.
         if let Some(_parent) = parent {
-            return observe();
+            return observe(None);
         }
-        let _read = ReadTransaction::acquire_validated(&self.root)?;
-        observe()
+        let read = ReadTransaction::acquire_validated(&self.root)?;
+        observe(Some(&read))
     }
 
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<WriteTransaction> {

@@ -5,6 +5,8 @@
 //! projector for the Docker API-only lane: it never claims a task, starts a
 //! solver, allocates a device, or writes a durable catalog.
 
+mod preparation_failure;
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -314,6 +316,7 @@ fn journal_retry_schedule(
 
 #[derive(Debug, Clone, PartialEq)]
 struct ProjectionCursor {
+    preparation_key: Option<preparation_failure::FailureKey>,
     api_instance_id: String,
     session_id: String,
     session_epoch: u64,
@@ -375,6 +378,12 @@ impl CompletedModalEigenProjection {
 
 #[derive(Debug, Clone)]
 struct DurableProjection {
+    preparation_key: Option<preparation_failure::FailureKey>,
+    previous_preparation_key: Option<preparation_failure::FailureKey>,
+    failed_preparation: Option<crate::types::SimulationPreparationSnapshot>,
+    // Retain the catalog lifecycle separately while a preparation failure
+    // overlays one pending stage. A retry can reuse the verified outputs.
+    pending_stages: Option<crate::types::StageExecutionState>,
     run_catalog_revision: u64,
     artifact_catalog_revision: Option<u64>,
     terminal_without_outputs: bool,
@@ -976,6 +985,7 @@ async fn poll_once(
         projection.stage_journal_attempted, Instant::now(),
     );
     let next_cursor = ProjectionCursor {
+        preparation_key: projection.preparation_key.clone(),
         api_instance_id: context.api_instance_id.clone(),
         session_id: context.session_id.clone(),
         session_epoch: context.session_epoch,
@@ -997,7 +1007,7 @@ async fn poll_once(
         live_field_sequence: projection.live_field_sequence,
         live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
         live_modal_progress_sequence: projection.live_modal_progress_sequence,
-        stage_execution: projection.stage_execution.clone(),
+        stage_execution: projection.pending_stages.as_ref().unwrap_or(&projection.stage_execution).clone(),
         stage_journal_details: projection.stage_journal_details.clone(),
         stage_journal_pending: projection.stage_journal_pending,
         stage_journal_identity: projection.stage_journal_identity.clone(),
@@ -1403,6 +1413,14 @@ fn load_durable_projection_with_journal_and_revision(
     } else {
         accepted_projection_status(&store, &context.run_id, &run_catalog.tasks)?
     };
+    // A native preparation may finish without changing either catalog.
+    // Leave manual Solve gates and their startup observer untouched.
+    let preparation_key = if status == "waiting_for_compute" {
+        preparation_failure::candidate(&store, &run_catalog)
+            .map_err(|error| ApiError::conflict(format!("read preparation exit: {error:#}")))?
+    } else {
+        None
+    };
     drop(core_transaction);
     drop(core_elapsed);
     let stage_journal_identity = journal_identity(&run_catalog);
@@ -1419,6 +1437,10 @@ fn load_durable_projection_with_journal_and_revision(
     }
     let current_recovery_id =
         crate::modal_artifact_source::latest_recovered_modal_solution_set_id(&store, &context.run_id)?;
+    let previous_preparation_key = previous_cursor
+        .filter(|cursor| cursor_matches_context(cursor, context))
+        .and_then(|cursor| cursor.preparation_key.clone());
+    let preparation_changed = previous_preparation_key != preparation_key;
     let durable_unchanged = previous_cursor.is_some_and(|cursor| {
         cursor_matches_context(cursor, context)
             && cursor.run_revision == run_catalog.revision
@@ -1449,11 +1471,11 @@ fn load_durable_projection_with_journal_and_revision(
             && cursor.live_modal_progress_sequence.is_none()
     });
     if !first_failure_candidate
-        && durable_unchanged && previous_journal_pending && !stage_journal_attempted
+        && durable_unchanged && !preparation_changed && previous_journal_pending && !stage_journal_attempted
         && !has_active_task && previous_live_observation_is_empty {
         return Ok(None);
     }
-    if !first_failure_candidate && durable_unchanged && !previous_journal_pending
+    if !first_failure_candidate && durable_unchanged && !preparation_changed && !previous_journal_pending
         && !has_active_task && previous_live_observation_is_empty {
         // RunIntent, catalog identities, lifecycle, start gate, and current
         // session binding were freshly checked above. With no active attempt
@@ -1723,7 +1745,7 @@ fn load_durable_projection_with_journal_and_revision(
             || cursor.live_modal_progress_identity != live_modal_progress_identity
             || cursor.live_modal_progress_sequence != live_modal_progress_sequence
     });
-    if !durable_changed && !live_changed {
+    if !durable_changed && !preparation_changed && !live_changed {
         // Keep the bounded sidecar header fresh, but do not decode CAS outputs
         // or rebuild the read model until a durable or live sequence changes.
         return Ok(None);
@@ -1893,6 +1915,11 @@ fn load_durable_projection_with_journal_and_revision(
             preserve_verified_modal_manifest_refs(&mut stage_execution, &cursor.stage_execution);
         }
     }
+    let pending_stages = preparation_key.as_ref().map(|_| stage_execution.clone());
+    let failed_preparation = preparation_key.as_ref().map(|key| {
+        preparation_failure::project(&store, &run_catalog, &accepted, key, &mut stage_execution)
+            .map_err(|error| ApiError::conflict(format!("validate preparation failure: {error:#}")))
+    }).transpose()?;
     let command_id = intent
         .specification
         .pointer("/parameters/live_workspace/command_id")
@@ -1948,6 +1975,10 @@ fn load_durable_projection_with_journal_and_revision(
         .and_then(|modal| modal.recovery_solution_set_id.clone())
         .or(current_recovery_id);
     Ok(Some(DurableProjection {
+        preparation_key,
+        previous_preparation_key,
+        failed_preparation,
+        pending_stages,
         solver_profile,
         run_catalog_revision: run_catalog.revision,
         artifact_catalog_revision,
@@ -5135,7 +5166,7 @@ async fn invalidate_rejected_preparation(
     if matches!(
         error.code.as_deref(),
         Some("accepted_preparation_current_state_changed" | "accepted_preparation_pending"
-            | "accepted_projection_receipt_read_deferred" | "accepted_projection_output_layout_invalid")
+            | "accepted_projection_store_pending" | "accepted_projection_receipt_read_deferred" | "accepted_projection_output_layout_invalid")
     ) {
         return Ok(());
     }
@@ -5569,19 +5600,24 @@ fn accepted_profile_candidate(
     candidate
 }
 
-async fn validate_observation_publication_candidate(
+fn validate_observation_publication_candidate(
     state: &AppState,
     context: &ProjectionContext,
     display_revision: u64,
     expected: &ProjectionPublicationFence,
 ) -> Result<(), ApiError> {
-    if state.current_display_selection.read().await.revision != display_revision {
+    // The second CAS runs with a shared native observation fence.
+    let busy = |_| ApiError::conflict_with_code(
+        "accepted_projection_store_pending",
+        "live resources are busy during observation validation",
+    );
+    if state.current_display_selection.try_read().map_err(busy)?.revision != display_revision {
         return Err(ApiError::conflict_with_code(
             "accepted_projection_current_state_changed",
             "display selection changed while accepted output was being projected",
         ));
     }
-    let current = state.current_live_state.read().await;
+    let current = state.current_live_state.try_read().map_err(busy)?;
     let snapshot = current
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
@@ -5872,6 +5908,9 @@ async fn apply_projection(
         changed = true;
     }
 
+    changed |= preparation_failure::install(
+        &mut next, projection.failed_preparation.clone(), projection.previous_preparation_key.as_ref(),
+    );
     if crate::session::replace_current_live_stage_execution(
         &mut next,
         projection.stage_execution.clone(),
@@ -6198,7 +6237,7 @@ async fn apply_projection(
     // only the final identity/revision CAS, terminal command completion, and
     // state pointer swap.
     let transition = state.current_live_session_transition.lock().await;
-    validate_observation_publication_candidate(state, context, display_revision, &publication_fence).await?;
+    validate_observation_publication_candidate(state, context, display_revision, &publication_fence)?;
     let journal_before = state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire);
     if let Some(record) = projection.recovered_compute {
         crate::live_command_journal::recover_accepted_compute(state, &next, record).await?;
@@ -6248,13 +6287,13 @@ async fn apply_projection(
                     ).await?;
                     let transition = state.current_live_session_transition.try_lock().map_err(|_| {
                         ApiError::conflict_with_code(
-                            "accepted_projection_current_state_changed",
+                            "accepted_projection_store_pending",
                             "session transition is busy after reading the live observation",
                         )
                     })?;
                     validate_observation_publication_candidate(
                         state, context, display_revision, &publication_fence,
-                    ).await?;
+                    )?;
                     if state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire) != journal_after {
                         return Err(ApiError::conflict_with_code(
                             "accepted_projection_current_state_changed",
@@ -6268,10 +6307,32 @@ async fn apply_projection(
         } else {
             (transition, None)
         };
+    // Clearing an old failure must also prove that no newer exit arrived
+    // after the retry. Running and terminal states have their own authority.
+    let preparation_fence = if projection.status == "waiting_for_compute"
+        && (projection.preparation_key.is_some() || projection.previous_preparation_key.is_some())
+    {
+        let root = state.submit_store_root.clone()
+            .ok_or_else(|| ApiError::conflict("preparation projection has no session store"))?;
+        Some(preparation_failure::publication_fence(
+            root, context.run_id.clone(), projection.run_catalog_revision, projection.preparation_key.clone(),
+        ).await?)
+    } else {
+        None
+    };
     let previous = {
-        let mut current = state.current_live_state.write().await;
+        let mut current = if preparation_fence.is_some() || observation_fence.is_some() {
+            // Do not wait on a session reader while holding the store fence.
+            state.current_live_state.try_write().map_err(|_| ApiError::conflict_with_code(
+                "accepted_projection_store_pending",
+                "session state is in use while publishing accepted output",
+            ))?
+        } else {
+            state.current_live_state.write().await
+        };
         std::mem::replace(&mut *current, Some(next))
     };
+    drop(preparation_fence);
     drop(observation_fence);
     if let Some(sample) = scalar_sample {
         crate::queue_current_live_realtime_scalar_sample(state.as_ref(), sample).await?;
@@ -6542,6 +6603,10 @@ mod tests {
             "writer holds the session store",
         );
         assert_eq!(projection_deferral_backoff(&busy, 20), Duration::ZERO);
+        let publication = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::Error::new(fullmag_session::StoreWriterBusy),
+        );
+        assert_eq!(projection_deferral_backoff(&publication, 20), Duration::ZERO);
 
         let awaiting_preparation = ApiError::with_status_and_code(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -7129,6 +7194,7 @@ mod tests {
 
     fn pending_cursor(context: &ProjectionContext, projection: &DurableProjection) -> ProjectionCursor {
         ProjectionCursor {
+            preparation_key: projection.preparation_key.clone(),
             api_instance_id: context.api_instance_id.clone(), session_id: context.session_id.clone(),
             session_epoch: context.session_epoch, scene_revision: context.scene_revision,
             execution_input_sha256: context.execution_input.as_ref().map(|v| v.sha256.clone()),
@@ -7143,7 +7209,8 @@ mod tests {
             live_field_sequence: projection.live_field_sequence,
             live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
             live_modal_progress_sequence: projection.live_modal_progress_sequence,
-            stage_execution: projection.stage_execution.clone(), stage_journal_details: projection.stage_journal_details.clone(),
+            stage_execution: projection.pending_stages.as_ref().unwrap_or(&projection.stage_execution).clone(),
+            stage_journal_details: projection.stage_journal_details.clone(),
             stage_journal_pending: projection.stage_journal_pending, stage_journal_identity: projection.stage_journal_identity.clone(),
             stage_journal_retry_after: Some(Instant::now() + Duration::from_secs(30)),
             stage_journal_retry_delay: Duration::from_secs(30),
@@ -7610,6 +7677,38 @@ mod tests {
             *wrong.pointer_mut(pointer).unwrap() = value;
             assert!(!displays_current_step_input(&wrong, &workspace, &header, "grid"), "{pointer}");
         }
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it() {
+        let (_directory, store, context, _catalog) =
+            accepted_projection_fixture(None, &["step:run"], false);
+        let state = projection_workspace(&context).await;
+        let field = json!({"values": [[1.0, 0.0, 0.0]], "provenance": {"source": "prepared"}});
+        state.current_live_state.write().await.as_mut().unwrap()
+            .latest_fields.insert("m".into(), field.clone());
+        let reader = store.read_transaction().unwrap();
+        let conflict = store.write_transaction().err().unwrap().context("commit stage receipt");
+        let pending = crate::live_scene_preparation::preparation_publication_error(conflict);
+        assert_eq!(pending.code.as_deref(), Some("accepted_projection_store_pending"));
+        assert_eq!(pending.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        drop(reader);
+        invalidate_rejected_preparation(&state, &context, &pending).await.unwrap();
+        assert_eq!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m"),
+                   Some(&field));
+        let io = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::Error::new(std::io::Error::from_raw_os_error(12)),
+        );
+        assert_eq!(io.code.as_deref(), Some("accepted_projection_store_pending"));
+        invalidate_rejected_preparation(&state, &context, &io).await.unwrap();
+        assert_eq!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m"),
+                   Some(&field));
+        let corrupt = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::anyhow!("session store writer is busy"),
+        );
+        assert_eq!(corrupt.status, axum::http::StatusCode::CONFLICT);
+        invalidate_rejected_preparation(&state, &context, &corrupt).await.unwrap();
+        assert!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m").is_none());
     }
 
     #[tokio::test]
@@ -8999,6 +9098,154 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_native_preparation_surfaces_and_retries_without_a_catalog_change() {
+        use fullmag_application::{ProjectEnvelope, ProjectId, ProjectSnapshot, RunIntent};
+        use fullmag_session::{FmsPreparationRetryDecision, FMS_PREPARATION_RETRY_DECISION_SCHEMA};
+        use crate::types::StageLifecycleState;
+
+        use fullmag_ir::{FemConnectivityIR, FemFacetConnectivityIR, FemMeshAssetIR, GeometryAssetsIR, MeshIR};
+        let mut fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runtime/accepted-fem-preparation-run-v2.json"
+        ))).unwrap();
+        // Inline structural mesh; no file reads, runtime session, or solver execution.
+        fixture["study_problem_catalog"]["entries"][0]["problem"]["geometry_assets"] =
+            serde_json::to_value(GeometryAssetsIR {
+                fem_mesh_assets: vec![FemMeshAssetIR {
+                    geometry_name: "strip".into(),
+                    mesh_source: None,
+                    mesh: Some(MeshIR {
+                        mesh_name: "identity-fixture".into(),
+                        nodes: vec![
+                            [0.0, 0.0, 0.0],
+                            [1e-9, 0.0, 0.0],
+                            [0.0, 1e-9, 0.0],
+                            [0.0, 0.0, 1e-9],
+                        ],
+                        cells: FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                        element_markers: vec![1],
+                        facets: FemFacetConnectivityIR::empty(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        // Keep this structural identity fixture below the inline mesh exchange limit.
+        fixture["study_problem_catalog"]["entries"][0]["problem"]["study"]["dynamics"]
+            ["fixed_timestep"] = serde_json::json!(1e-15);
+        let study: fullmag_authoring::StudyPlan =
+            serde_json::from_value(fixture["study_plan"].clone()).unwrap();
+        let problems: fullmag_plan::StudyProblemCatalog =
+            serde_json::from_value(fixture["study_problem_catalog"].clone()).unwrap();
+        let mut intent: RunIntent = serde_json::from_value(fixture["run_intent"].clone()).unwrap();
+        let project_id = ProjectId::parse("project-submit").unwrap();
+        let definition = ProjectEnvelope::blank(project_id.clone(), "Fixture").unwrap();
+        let spec = &mut intent.specification;
+        spec.snapshot = ProjectSnapshot::from_envelope(&definition).unwrap();
+        spec.study.plan_sha256 = study.canonical_sha256().unwrap();
+        spec.study_catalog_sha256 =
+            fullmag_session::canonical_json_sha256(&serde_json::to_value(&problems).unwrap());
+        let context = ProjectionContext {
+            api_instance_id: "api-prep".into(), session_id: "session-prep".into(),
+            session_epoch: 2, scene_revision: 3, execution_input: None,
+            run_id: spec.run_id.as_str().into(), allow_api_instance_rebind: false,
+        };
+        spec.parameters = json!({"live_workspace": {
+            "api_instance_id": context.api_instance_id, "session_id": context.session_id,
+            "session_epoch": context.session_epoch, "scene_revision": context.scene_revision,
+            "command_id": "compute-exact",
+        }});
+        let directory = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(directory.path().join("store")).unwrap();
+        crate::run_intent_persistence::commit_validated_run_intent(
+            &store, &intent, &definition, &study, &problems, &Default::default(),
+        ).unwrap();
+        let run_id = context.run_id.as_str();
+        let catalog = crate::run_intent_persistence::materialize_accepted_run_catalog(
+            &store, run_id, &project_id,
+        ).unwrap();
+        let task = &catalog.tasks[0];
+        let mut cache = None;
+        let pending = load_durable_projection(store.root(), &context, None, &mut cache)
+            .unwrap().unwrap();
+        let before = pending_cursor(&context, &pending);
+        assert_eq!(before.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        crate::development_accepted_restore::tests::commit_failed_preparation(
+            &store, run_id, &task.task_id,
+        );
+        assert_eq!(store.read_run_catalog(run_id).unwrap().as_ref(), Some(&catalog));
+        let owner = std::fs::read(store.root().join("WRITER.owner.json")).unwrap();
+        let failed = load_durable_projection(store.root(), &context, Some(&before), &mut cache)
+            .unwrap().expect("a finalized preparation failure changes an otherwise idle projection");
+        assert_eq!(failed.status, pending.status);
+        assert_eq!(failed.command_id.as_deref(), Some("compute-exact"));
+        assert_eq!(failed.stage_execution.stage_statuses, [StageLifecycleState::Failed]);
+        let stage = &failed.stage_execution.stages[0];
+        assert_eq!(stage.stage_id.as_deref(), Some(study.steps[0].step_id.as_str()));
+        assert!(stage.state_transition_reason.as_deref().unwrap().contains("fixture failure"));
+        assert!(stage.applied_step.is_none() && stage.completed_step.is_none());
+        let observed = pending_cursor(&context, &failed);
+        assert_eq!(observed.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        let mut state = projection_workspace(&context).await;
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store.root().to_path_buf());
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"compute-exact","kind":"solve","created_at_unix_ms":1},
+            "status":"accepted"
+        })).unwrap());
+        apply_projection(&state, &context, failed.clone()).await.unwrap();
+        use crate::router_v2::handlers::simulation::runtime::{get_simulation_preparation, get_solver_status};
+        let prep = get_simulation_preparation(axum::extract::State(state.clone())).await.unwrap().0;
+        assert_eq!(prep.preparation_id, "prep-attempt-r0-first");
+        assert!(prep.receipt.is_none());
+        assert_eq!(prep.failure.unwrap().error_code, "accepted_preparation_process_failed");
+        let solver = get_solver_status(axum::extract::State(state.clone())).await.unwrap().0;
+        assert!(solver.warnings.iter().any(|message| message.contains("Preparation failed")));
+        assert_eq!(state.current_command_ledger.lock().await.back().unwrap().status,
+            crate::types::CommandLifecycleState::Accepted);
+        assert!(load_durable_projection(store.root(), &context, Some(&observed), &mut cache)
+            .unwrap().is_none());
+        assert_eq!(std::fs::read(store.root().join("WRITER.owner.json")).unwrap(), owner);
+
+        store.commit_preparation_retry_decision(&FmsPreparationRetryDecision {
+            schema_version: FMS_PREPARATION_RETRY_DECISION_SCHEMA.into(),
+            decision_id: "retry-exact".into(), run_id: run_id.into(), task_id: task.task_id.clone(),
+            failed_preparation_attempt_id: "prep-attempt-r0-first".into(),
+            retry_sequence: 1, max_attempts: 2, reason: "operator approved retry".into(),
+            created_at: chrono::Utc::now(),
+        }).unwrap();
+        assert_eq!(store.read_run_catalog(run_id).unwrap().as_ref(), Some(&catalog));
+        let retried = load_durable_projection(store.root(), &context, Some(&observed), &mut cache)
+            .unwrap().expect("an explicit retry clears the previous attempt without a new run");
+        assert_eq!(retried.status, pending.status);
+        assert_eq!(retried.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        // A delayed poll must not put the old attempt back after retry.
+        let stale = apply_projection(&state, &context, failed).await.unwrap_err();
+        assert_eq!(stale.code.as_deref(), Some("accepted_projection_store_pending"));
+        apply_projection(&state, &context, retried.clone()).await.unwrap();
+        let solver = get_solver_status(axum::extract::State(state.clone())).await.unwrap().0;
+        assert!(!solver.warnings.iter().any(|message| message.contains("Preparation failed")));
+        assert_eq!(retried.stage_execution.stages[0].state_transition_reason,
+            pending.stage_execution.stages[0].state_transition_reason);
+        // A retry can itself fail before the observer publishes its prior
+        // clear. Both transitions leave RunCatalog and artifacts unchanged.
+        let after_retry = pending_cursor(&context, &retried);
+        crate::development_accepted_restore::tests::fail_preparation_attempt(
+            &store, run_id, &task.task_id, 1,
+        );
+        let second = load_durable_projection(store.root(), &context, Some(&after_retry), &mut cache)
+            .unwrap().expect("observe the next failed preparation");
+        apply_projection(&state, &context, second).await.unwrap();
+        let stale_clear = apply_projection(&state, &context, retried).await.unwrap_err();
+        assert_eq!(stale_clear.code.as_deref(), Some("accepted_projection_store_pending"));
+        let live = state.current_live_state.read().await;
+        let live = live.as_ref().unwrap();
+        assert_eq!(live.simulation_preparation.as_ref().unwrap().preparation_id,
+            "prep-attempt-r1-second");
+        assert_eq!(live.stage_execution.as_ref().unwrap().stage_statuses, [StageLifecycleState::Failed]);
+    }
+
     #[test]
     fn preclaim_cancellation_projects_terminal_metadata_without_creating_artifacts() {
         let (_directory, store, context, catalog) = preclaim_cancelled_fixture();
@@ -9771,6 +10018,7 @@ mod tests {
             allow_api_instance_rebind: false,
         };
         let previous = ProjectionCursor {
+            preparation_key: None,
             api_instance_id: "instance".into(),
             session_id: "session-a".into(),
             session_epoch: 1,

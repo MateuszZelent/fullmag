@@ -758,6 +758,35 @@ fn accepted_store_read_is_transient(error: &anyhow::Error) -> bool {
         })
 }
 
+// An observation already has a bounded outer poll and a pinned source.
+// Waiting for a writer here would stall a Tokio thread under the session
+// transition. One-shot callers still need the existing short retry.
+fn commit_preparation_publication<T>(
+    has_outer_poll: bool,
+    mut publish: impl FnMut() -> anyhow::Result<T>,
+) -> Result<T, ApiError> {
+    if has_outer_poll {
+        publish()
+    } else {
+        fullmag_runtime_control::retry_store_writer_busy(publish)
+    }
+    .map_err(preparation_publication_error)
+}
+
+pub(crate) fn preparation_publication_error(error: anyhow::Error) -> ApiError {
+    if !error.chain().any(|cause| cause.is::<fullmag_session::PublicationUncertain>())
+        && (fullmag_runtime_control::is_transient_store_io(&error)
+            || error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>()))
+    {
+        return ApiError::with_status_and_code(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "accepted_projection_store_pending",
+            format!("waiting to publish accepted preparation: {error:#}"),
+        );
+    }
+    ApiError::conflict(error.to_string())
+}
+
 fn accepted_preparation_store_read_error(
     operation: &str,
     step_id: &str,
@@ -2034,7 +2063,8 @@ pub(crate) async fn publish_accepted_preparation_for_retry(
 fn is_pending_preparation_publication(error: &ApiError) -> bool {
     matches!(
         error.code.as_deref(),
-        Some("accepted_preparation_pending" | "accepted_preparation_current_state_changed")
+        Some("accepted_preparation_pending" | "accepted_projection_store_pending"
+            | "accepted_preparation_current_state_changed")
     )
 }
 
@@ -3136,7 +3166,8 @@ async fn publish_accepted_preparation_target(
         .await;
         match publication {
             Ok(published) => return Ok(published),
-            Err(error) if error.code.as_deref() == Some("accepted_preparation_pending") => {
+            Err(error) if matches!(error.code.as_deref(),
+                Some("accepted_preparation_pending" | "accepted_projection_store_pending")) => {
                 state.development_admission.refresh_runtime_failure_fence().await;
                 if let Some(reason) = state.development_admission.runtime_failure_reason() {
                     return Err(accepted_preparation_runtime_failure(reason));
@@ -3985,8 +4016,22 @@ async fn publish_prepared_candidate_after_final_fence(
     final_fence: Result<Option<fullmag_session::ReadTransaction>, ApiError>,
 ) -> Result<Option<SessionStateResponse>, ApiError> {
     let final_fence = final_fence?;
-    let mut current = state.current_live_state.write().await;
-    let mut current_receipt = state.current_live_preparation_receipt.write().await;
+    // Never queue a Tokio lock while an OS read lock fences worker exit.
+    // Rebuild and revalidate the candidate on the next projection pass.
+    let pending = |_| ApiError::with_status_and_code(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "accepted_projection_store_pending",
+        "the live state or preparation receipt is in use",
+    );
+    let (mut current, mut current_receipt) = if final_fence.is_some() {
+        let current = state.current_live_state.try_write().map_err(pending)?;
+        let receipt = state.current_live_preparation_receipt.try_write().map_err(pending)?;
+        (current, receipt)
+    } else {
+        let current = state.current_live_state.write().await;
+        let receipt = state.current_live_preparation_receipt.write().await;
+        (current, receipt)
+    };
     let previous = current.replace(prepared_snapshot);
     *current_receipt = Some(receipt);
     drop(current_receipt);
@@ -4387,15 +4432,14 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
             }
         }
 
-        let stage_disposition = fullmag_runtime_control::retry_store_writer_busy(|| {
+        let has_outer_poll = validated_source.is_some();
+        let stage_disposition = commit_preparation_publication(has_outer_poll, || {
             accepted_store.commit_accepted_stage_preparation_receipt(&stage_receipt)
-        })
-        .map_err(|error| ApiError::conflict(error.to_string()))?;
+        })?;
         match previous_durable_receipt.as_ref() {
-            None => fullmag_runtime_control::retry_store_writer_busy(|| {
+            None => commit_preparation_publication(has_outer_poll, || {
                 accepted_store.commit_preparation_receipt(&durable_receipt)
-            })
-            .map_err(|error| ApiError::conflict(error.to_string()))?,
+            })?,
             Some(existing) if existing.same_immutable_payload(&durable_receipt) => {
                 fullmag_session::PreparationReceiptCommitDisposition::Replayed
             }
@@ -7129,6 +7173,40 @@ mod tests {
             state.current_live_preparation_receipt.read().await.as_ref().unwrap().preparation_id,
             "prep-a",
         );
+
+        // A live observation pins the store only during the pointer swap.
+        // A reader of either UI resource must never block the worker's exit.
+        let directory = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(directory.path().join("store")).unwrap();
+        for block_snapshot in [true, false] {
+            let snapshot_guard = if block_snapshot {
+                Some(state.current_live_state.read().await)
+            } else {
+                None
+            };
+            let receipt_guard = if block_snapshot {
+                None
+            } else {
+                Some(state.current_live_preparation_receipt.read().await)
+            };
+            let fence = store.read_transaction().unwrap();
+            let pending = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                publish_prepared_candidate_after_final_fence(
+                    &state, candidate.clone(), receipt_b.clone(), Ok(Some(fence)),
+                ),
+            ).await.expect("held native fence while waiting for a UI lock")
+                .err().expect("a busy UI cannot publish a partial pair");
+            assert_eq!(pending.code.as_deref(), Some("accepted_projection_store_pending"));
+            assert!(is_pending_preparation_publication(&pending));
+            drop(store.write_transaction().expect("native fence leaked after deferral"));
+            drop(receipt_guard);
+            drop(snapshot_guard);
+            assert_eq!(state.current_live_state.read().await.as_ref().unwrap().state_version,
+                       original.state_version);
+            assert_eq!(state.current_live_preparation_receipt.read().await.as_ref().unwrap().preparation_id,
+                       "prep-a");
+        }
 
         // Cancel after taking the snapshot lock but before the receipt lock.
         // No reader may see a snapshot from the candidate after cancellation.

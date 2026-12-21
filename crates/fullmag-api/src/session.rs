@@ -1827,8 +1827,25 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
 
 fn merge_simulation_preparation(
     current: &mut SessionStateResponse,
-    incoming: Option<SimulationPreparationSnapshot>,
+    mut incoming: Option<SimulationPreparationSnapshot>,
+    incoming_run_id: Option<&str>,
 ) {
+    // An accepted preparation failure belongs to one run. A new Compute
+    // normally carries no preparation snapshot of its own.
+    if incoming_run_id.is_some_and(|id| current.run.as_ref().is_some_and(|run| run.run_id != id))
+        && current.simulation_preparation.as_ref().is_some_and(|previous| {
+            previous.status == "failed" && previous.failure.as_ref().is_some_and(|failure| {
+                failure.error_code == "accepted_preparation_process_failed"
+            })
+        })
+    {
+        let previous = current.simulation_preparation.take().expect("checked above");
+        let revision = next_revision(current.simulation_preparation_revision.max(previous.revision));
+        current.simulation_preparation_revision = revision;
+        if let Some(new) = incoming.as_mut() {
+            new.revision = new.revision.max(revision);
+        }
+    }
     let Some(incoming) = incoming else {
         return;
     };
@@ -2837,7 +2854,9 @@ fn apply_current_live_snapshot_in_place(
     if let Some(mesh_workspace) = req.mesh_workspace {
         apply_mesh_workspace_update(current, mesh_workspace);
     }
-    merge_simulation_preparation(current, req.simulation_preparation);
+    merge_simulation_preparation(
+        current, req.simulation_preparation, req.run.as_ref().map(|run| run.run_id.as_str()),
+    );
     if let Some(mut stage_execution) = req.stage_execution {
         merge_stage_execution_linkage(current.stage_execution.as_ref(), &mut stage_execution);
         current.stage_execution = Some(stage_execution);
@@ -3002,7 +3021,9 @@ pub(crate) fn apply_current_live_session_frame(
     if let Some(mesh_workspace) = frame.mesh_workspace {
         apply_mesh_workspace_update(current, mesh_workspace);
     }
-    merge_simulation_preparation(current, frame.simulation_preparation);
+    merge_simulation_preparation(
+        current, frame.simulation_preparation, frame.run.as_ref().map(|run| run.run_id.as_str()),
+    );
     if let Some(mut stage_execution) = frame.stage_execution {
         merge_stage_execution_linkage(current.stage_execution.as_ref(), &mut stage_execution);
         current.stage_execution = Some(stage_execution);

@@ -507,8 +507,12 @@ pub fn recover_coordinator(
     store: &SessionStore,
     claim: &fullmag_application::TaskClaim,
 ) -> Result<RecoveredCoordinator> {
-    let _transaction = store.write_transaction()?;
-    recover_coordinator_locked(store, claim)
+    // Read the catalog and its validated journal under the same fence.
+    // Repairs and new events still require their own writer transactions.
+    store.with_read_transaction(|read| match read {
+        Some(transaction) => recover_coordinator_readonly(store, claim, transaction),
+        None => recover_coordinator_locked(store, claim),
+    })
 }
 
 /// Replay an exact coordinator under an existing shared store fence without repairs.
@@ -1027,6 +1031,30 @@ mod tests {
         let replay=recover_coordinator(&store,&claim).unwrap();
         assert_eq!(replay.commands.len(),1);
         assert!(matches!(replay.commands[0].command,WorkerCommand::Stop{..}));
+
+        // A replay, including the final heartbeat after child exit, is a
+        // consistent observation. It must not publish writer ownership.
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let check_replay = || {
+            let before = std::fs::read(&owner).unwrap();
+            let observed = recover_coordinator(&store, &claim).unwrap();
+            assert_eq!(observed.commands, replay.commands);
+            assert_eq!(observed.events, replay.events);
+            assert_eq!(observed.catalog_revision, replay.catalog_revision);
+            assert!(recover_coordinator(&store, &stale).is_err());
+            assert_eq!(std::fs::read(&owner).unwrap(), before);
+        };
+        let shared = peer.read_transaction().unwrap();
+        check_replay();
+        drop(shared);
+        let writer = store.write_transaction().unwrap();
+        check_replay();
+        assert!(peer.read_transaction().is_err());
+        drop(writer);
+        let _foreign = peer.write_transaction().unwrap();
+        let busy = recover_coordinator(&store, &claim).err().unwrap();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
     }
 
     #[test]

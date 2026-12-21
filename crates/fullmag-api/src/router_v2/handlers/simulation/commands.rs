@@ -5398,6 +5398,23 @@ mod tests {
             session_epoch: 17,
             request_scope_epoch: "scope:17".into(),
         };
+        let prior_failure = crate::development_accepted_restore::restored_preparation_failure_snapshot(
+            &serde_json::json!({"failures": [{
+                "preparation_attempt_id": "prep-attempt-r0-prior",
+                "exit_receipt_id": "exit-prior",
+                "task_id": "task-a",
+                "started_at_unix_ms": 1000,
+                "completed_at_unix_ms": 1001,
+                "error": "failed only in run A"
+            }]}),
+        ).unwrap();
+        snapshot.simulation_preparation_revision = prior_failure.revision;
+        snapshot.simulation_preparation = Some(prior_failure);
+        let same = prepare_accepted_live_compute_snapshot(
+            &snapshot, &context, 17, "relax-a", &["stage-a".into()],
+        ).unwrap();
+        assert_eq!(same.simulation_preparation.as_ref().unwrap().preparation_id,
+            "prep-attempt-r0-prior");
         let next = prepare_accepted_live_compute_snapshot(
             &snapshot, &context, 17, "relax-b", &["stage-b".into()],
         ).unwrap();
@@ -5406,6 +5423,9 @@ mod tests {
         assert_eq!(snapshot.stage_execution.as_ref().unwrap().stages[0].stage_id.as_deref(), Some("stage-a"));
         assert_eq!(next.session.run_id, "relax-b");
         assert_eq!(next.run.as_ref().unwrap().run_id, "relax-b");
+        assert!(next.simulation_preparation.is_none());
+        assert!(next.simulation_preparation_revision > snapshot.simulation_preparation_revision);
+        assert!(snapshot.simulation_preparation.is_some());
         assert_eq!(next.runtime_status.code, "waiting_for_compute");
         assert_eq!(next.stage_execution.as_ref().unwrap().stages[0].stage_id.as_deref(), Some("stage-b"));
 
