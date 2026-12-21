@@ -196,6 +196,8 @@ Dowód z kodu nie kwalifikuje solvera. Wciśnięcie opisuje geometrię.
 - `f1e867136040e6c4b08141e2d213c879bd78f06c` — opisano trzy zgodne bufory FMMT, kontrolę 25 524 węzłów i 152 517 Tet4 w planie, pomiary i pola w Zarr. Przeszły mapy, kontrola struktury, przykładów oraz granic dokumentacji publicznej, lokalne linki i tabele.
 - `f5326400a309214b43cff47839e5492d0b78c2d2` — włączono `2b76e6f99222bd62b0e3c75829cb46192dfecd66` z obsługą sweepów. Generator odtworzył wspólny schemat DSL, w tym `fm.Woodpile`, `GeometryMeshHandle.local_rule`, `study.sweep` i `study.h_ext`. Sprawdzono dokładną sumę rozszerzeń dokumentu OpenAPI obu gałęzi (769 ścieżek, 1573 schematy). W zestawie integracyjnym przeszły 42 testy, jeden pominięto z powodu braku lokalnego Gmsh. Wspólne były 23 ścieżki, pozostałe 116 plików z upstreamu zachowało oryginalną treść.
 
+- `3af50354a6f589faba2e5b5a2974d41bebd2815a` — [testy Pythona w CI](https://github.com/MateuszZelent/fullmag/actions/runs/50702356801/job/156454401403) potwierdziły na siatkach Gmsh zamianę rozmiarów 6 i 18 nm między dwiema bryłami, strefę złej jakości i markery regionu. Ponowiono analizę kroku 22 na archiwalnym polu Ni. Weryfikacja obejmuje dwie tolerancje kierunku PG-BB, 18 obliczeń Poissona, 391 długości kroku w kontroli, kontrolę 60-cyfrową i pięć prób z uszkodzonymi danymi. Nie odblokowuje to kwalifikacji natywnej.
+
 ## Przegląd niezależny
 
 Wstępny przegląd wstrzymał integrację. Dla każdej pozycji potrzebne jest ponowne sprawdzenie na docelowych źródłach.

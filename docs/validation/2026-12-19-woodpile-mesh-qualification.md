@@ -651,13 +651,64 @@ całkowitych nie opisuje przyczyny. Nie zmieniono progu ani wymogu spadku.
   Kryterium dotyczy maksimum, więc mały RMS nie potwierdza równowagi.
 - Przy stałym polu i kierunku ujemnego gradientu wśród 391 dodatkowych
   próbek od 0,1 do 4,0 × 10⁻⁶ m/A co 10⁻⁸ m/A w 31 przypadkach człon
-  liniowy był ujemny. Nie przeliczono dla nich potencjału Poissona ani
-  pełnej energii. Nie można z tego wyprowadzić ani akceptacji kroku,
-  ani braku jakiegokolwiek dopuszczalnego kroku pomiędzy próbkami.
+  liniowy był ujemny. Sama wartość tego składnika nie rozstrzyga
+  o akceptacji prób. Poniżej podano wynik późniejszej kontroli pola.
 
 Zarejestrowano szczyty RSS procesu 1,995 GiB dla PG-BB i 2,037 GiB
 dla NCG. Odczyty dotyczą obliczeń CPU. Pamięć GPU oraz cała grupa
 Docker Compose mają osobne budżety.
+
+### Wpływ błędu normy na próbę kroku 23
+
+Dla tego samego pola i siatki B odtworzono kierunek PG-BB w SciPy.
+Wykorzystano spójną macierz masy P1 w operatorze wstępnego uwarunkowania,
+skalowanie diagonalne oraz tolerancje PCG 10⁻¹¹ i 10⁻¹³. W obu wariantach
+pochodna kierunkowa zgadza się z logiem z błędem względnym poniżej
+2 × 10⁻¹³. Log natywny zawiera wynik ostatniej próby. Kierunek i wcześniejsze
+próby są rekonstrukcją. Zgodność skalarów nie potwierdza identyczności
+wektorów w kolejnych iteracjach MFEM.
+
+Porównano przemieszczenie zapisane w podwójnej precyzji `d = u − m`
+i zmianę kierunku `d̂ = u/|u| − m/|m|` odtworzoną w rozszerzonej precyzji.
+Dla drugiej pary skorygowano też pole początkowe o wkład wymiany
+i rozmagnesowania od `m/|m| − m`. Przyrost energii jest sumą składnika
+liniowego `L = −μ₀ Mₛ Σᵢ Vᵢ dᵢ·H_eff,ᵢ` i dwóch form kwadratowych
+dla wymiany i rozmagnesowania. Składowa liniowa była dodatnia dla
+zapisu i ujemna dla kierunków jednostkowych przy każdej z 21 długości
+kroku, od 1,55281842 × 10⁻⁶ m/A do 1,48088305 × 10⁻¹² m/A.
+Kontrola w arytmetyce dziesiętnej o 60 cyfrach dla obu skrajnych
+długości i ustalonego pola potwierdziła znaki L.
+
+Dla obu skrajnych prób ponownie rozwiązano równanie Poissona z warunkiem
+Robina na 703 661 stopniach swobody P2. Błąd względny odtworzenia
+statycznego pola efektywnego względem zapisu wyniósł 4,40 × 10⁻¹⁴.
+Poniższe wartości dotyczą tolerancji 10⁻¹³.
+
+| Liczba podziałów kroku przez dwa | ΔE dla zapisu [J] | ΔE dla kierunków jednostkowych [J] |
+|---:|---:|---:|
+| 0 | +6,297229 × 10⁻³¹ | −1,497249 × 10⁻³¹ |
+| 20 | +5,515009 × 10⁻³¹ | −2,005398 × 10⁻³⁷ |
+
+W ostatniej próbie przed normalizacją zmieniło się 37 150 wektorów,
+po niej 43 935. Przyrost dla zapisu zgadza się z natywnym
+`direct_delta_j` z błędem względnym poniżej 3 × 10⁻¹³. W oddzielnej
+kontroli dla gradientu bez wstępnego uwarunkowania zbadano dwie
+spośród 391 dodatkowych długości. Dla 0,36 i 1,35 µm/A pełna
+zmiana energii dla zapisu wyniosła odpowiednio −2,08611 × 10⁻³¹
+i −4,09377 × 10⁻³¹ J. Nie były to próby z natywnej sekwencji PG-BB.
+
+Wyniki wskazują, że błąd długości wektora może przesłonić spadek
+energii związany ze zmianą kierunku. Nie stanowią certyfikatu błędu
+obliczeń ani podstawy do przyjęcia kroku 23. Obowiązuje dotychczasowe
+kryterium dla zapisywanego stanu. Maksimum 0,027710 A/m pozostaje
+powyżej progu 0,003 A/m.
+
+Archiwum pomiarowe `Fullmag-Armijo-22.zip` ma SHA-256
+`fb8c895c1cc1a5e13119a33cd13905cfb659a2d3611356bd72f007a5262540be`.
+Zawiera FMMT, pole i metadane kroku 22, tabelę 391 prób, wyniki oraz
+skrypty odtwarzające. Kontrola `python3 -B sprawdz_armijo_22.py`
+sprawdza obie tolerancje PG-BB, 18 rozwiązań Poissona i obliczenia
+dziesiętne. Wykonano ją po rozpakowaniu w osobnym katalogu.
 
 ### Potwierdzenie stanu statycznego po korekcie wektorów
 

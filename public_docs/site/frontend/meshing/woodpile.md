@@ -288,6 +288,16 @@ to 0.000511 A/m, below the requested 0.003 A/m. The solver recomputed
 the full field at step zero. The image uses the resulting certified
 vectors. The one-step example alone does not produce this state.
 
+**If Armijo stops near equilibrium, check the last accepted state.**
+In this case, reconstructing all 21 trial lengths from step 22 showed
+that small errors in vector length could mask the energy decrease from
+a change of direction. For the first trial, recomputing the demagnetizing
+field gave an energy change of +6.30 × 10⁻³¹ J for the double-precision
+vectors and −1.50 × 10⁻³¹ J for the same directions normalized at higher
+precision. This independent calculation explains why shortening the step
+may fail. It does not certify a new step. Keep the last accepted state
+and check its torque before using it for a frequency study.
+
 Check the field magnitude and angle, the stopping reason and the maximum
 torque before comparing textures. At 45° the paper shows a static state
 at 0.8 T and a dynamic response at 0.794 T. A similar static texture
