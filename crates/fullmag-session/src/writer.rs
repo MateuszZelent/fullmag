@@ -319,8 +319,8 @@ impl Writer {
             heartbeat_at: now,
             released: false,
         };
+        // The atomic owner publication already fences its parent directory.
         write_owner_record(&self.root, &record)?;
-        crate::durability::sync_directory(&self.root)?;
         let token = record.token.clone();
         *held = Some(Held {
             lock,
@@ -570,6 +570,36 @@ pub(crate) fn require_local_filesystem(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_barriers_for_writer_acquisition_and_release() {
+        use crate::durability::{fail_directory_barrier_for, DIRECTORY_BARRIER_CALLS};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        let mut first = writer.acquire().unwrap();
+        // The new descriptor and its separate owner each need a barrier.
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert!(!read_owner_record(root).unwrap().unwrap().released);
+        assert!(first.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 3);
+        assert!(read_owner_record(root).unwrap().unwrap().released);
+
+        let mut second = writer.acquire().unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 4);
+        assert!(second.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 5);
+
+        let owner = root.join(OWNER_RECORD_PATH);
+        fail_directory_barrier_for(&owner);
+        let error = writer.acquire().err().expect("unconfirmed owner was admitted");
+        let uncertain = error.downcast_ref::<crate::PublicationUncertain>().unwrap();
+        assert_eq!(uncertain.destination(), owner.as_path());
+        let lock = File::open(root.join(LOCK_DESCRIPTOR_PATH)).unwrap();
+        lock.try_lock_shared().expect("owner failure leaked the writer lock");
+    }
 
     #[test]
     fn explicit_writer_finish_reports_failed_durable_publication() {

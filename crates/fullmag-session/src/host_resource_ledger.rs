@@ -4166,6 +4166,9 @@ impl HostResourceLedger {
         let destination = checked_path(&self.root, HOST_COMPUTE_NODE_SNAPSHOT_FILE)?;
         reject_link(&destination)?;
         match atomic_write(&destination, bytes) {
+            // Unix already synced the file and its renamed directory entry.
+            // Preserve the post-rename file flush without a directory barrier.
+            Ok(()) if cfg!(unix) => {}
             Ok(()) => confirm_publication(&destination)?,
             Err(write_error) => match read_bounded_regular_file(
                 &self.root,
@@ -6420,6 +6423,8 @@ pub(crate) fn publish_immutable_exact(
     }
 
     match atomic_write(&destination, bytes) {
+        // Only a fresh, successful write includes both barriers on Unix.
+        Ok(()) if cfg!(unix) => Ok(()),
         Ok(()) => confirm_publication(&destination),
         Err(write_error) => match read_bounded_regular_file(root, relative, maximum) {
             Ok(published) if published == bytes => confirm_publication(&destination),
@@ -8464,6 +8469,74 @@ mod tests {
             collected_at,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn publication_barriers_for_fresh_replayed_and_uncertain_host_proofs() {
+        use crate::durability::{
+            fail_directory_barrier_for, fail_publication_after, DIRECTORY_BARRIER_CALLS,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let _transaction = writer.acquire().unwrap();
+        let target = root.join("proof.json");
+        let publish = || publish_immutable_exact(root, "proof.json", b"proof", 32);
+        fail_publication_after(0);
+        assert!(publish().is_err());
+        assert!(!target.exists());
+
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        publish().unwrap();
+        let expected = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, expected);
+        assert_eq!(fs::read(&target).unwrap(), b"proof");
+
+        // An existing exact proof still needs confirmation. Conflicting bytes
+        // must never replace it, even after an uncertain confirmation.
+        fail_directory_barrier_for(&target);
+        let error = publish().unwrap_err();
+        let uncertain = error.downcast_ref::<crate::PublicationUncertain>().unwrap();
+        assert_eq!(uncertain.destination(), target.as_path());
+        assert!(publish_immutable_exact(root, "proof.json", b"other", 32).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"proof");
+
+        let other = root.join("other.json");
+        fail_directory_barrier_for(&other);
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        publish_immutable_exact(root, "other.json", b"other", 32).unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert_eq!(fs::read(other).unwrap(), b"other");
+    }
+
+    #[test]
+    fn publication_barriers_for_compute_node_snapshot() {
+        use crate::durability::DIRECTORY_BARRIER_CALLS;
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = policy();
+        let ledger = HostResourceLedger::initialize(directory.path(), policy.clone()).unwrap();
+        let snapshot = compute_node_snapshot(&policy, ledger.node_id(), chrono::Utc::now(), 1, 1);
+        assert!(snapshot.sample.boot_monotonic_ns.is_none());
+        // No sample-order sidecar or GC in this fixture. Count only the
+        // snapshot while the initialized ledger's writer is already held.
+        let _writer = ledger.writer.acquire().unwrap();
+        let document = ledger.read_document_locked().unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        assert_eq!(
+            ledger
+                .publish_compute_node_snapshot_locked(document, &snapshot, &bytes)
+                .unwrap(),
+            ComputeNodeSnapshotPublicationDisposition::Accepted,
+        );
+        let expected = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, expected);
+        assert_eq!(
+            ledger.read_compute_node_snapshot_locked().unwrap(),
+            Some(snapshot)
+        );
     }
 
     #[test]
