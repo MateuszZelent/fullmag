@@ -399,10 +399,27 @@ Po dwóch przekroczeniach limitu 4096 MiB dla celu 0,5 nm i promienia
 i ogranicza objętość najdrobniejszej siatki. Obejmuje środek połączenia.
 Przy wciśnięciu 2 nm narożnik przekroju jest oddalony od środka o około
 18,5 nm, a przy 4 nm o 25,5 nm. Zbieżność w środku nie dowodzi więc
-zbieżności na całym obrzeżu. Nadal mierzymy błąd na obu przekątnych. Serie Compact i F
-mają przejście 10 nm i niezmienione okna pomiarów siatki (12 nm) i pola
-(20 nm). Porównania rozdzielczości prowadzimy wyłącznie wewnątrz serii,
-przy stałym wciśnięciu. Pierwotne C pozostaje osobną próbą.
+zbieżności na całym obrzeżu. Nadal mierzymy błąd na obu przekątnych. W seriach
+Compact i F przejście ma szerokość 10 nm. Okno pomiaru pola zachowuje
+promień 20 nm. Porównujemy poziomy wewnątrz serii przy stałym wciśnięciu.
+
+Dla nowych pomiarów w `tests/fem_woodpile_validation/qualify.py` funkcja
+`analyze` rozdziela rdzeń i przejście według odległości centroidu Tet4 od
+środka skrzyżowania. W Compact i F rdzeń sięga 10 nm włącznie, przejście
+obejmuje odległości powyżej 10 do 20 nm włącznie, także w tle F. W podstawowym
+kuponie A–E rdzeń sięga 12 nm, a przejście obejmuje odległości powyżej 20
+do 30 nm. Sonda 12 nm z wcześniejszych pomiarów Compact i F pozostaje
+osobną statystyką. Historyczne pasy tła F sięgały od 20 do 30 nm.
+Zapisane mediany nie pozwalają odtworzyć wyników dla nowych okien.
+
+Funkcja `compare` sprawdza lokalność B względem A przy każdym wciśnięciu.
+W nowych próbach D porównujemy D9 względem D8, więc dodaną regułą jest
+narożnik 0/0. Przyjmujemy te same progi jak dla dodania środkowej reguły
+w B. W obu przypadkach zmienia się jeden cel 2 nm przy tle 5 nm.
+Wymagamy spadku mediany w jego rdzeniu o co najmniej 20% oraz zmiany
+median pozostałych ośmiu rdzeni najwyżej o 15%. Percentyl 95 i oba
+wskaźniki przejścia są diagnostyczne. Brak próbki w którymkolwiek
+porównywanym oknie uniemożliwia zaliczenie pary.
 
 W pierwszym F przy 4 nm okno równe promieniowi pola wraz z przejściem
 (20 nm) nie obejmowało powietrza przy narożniku. Przed powtórzeniem F
@@ -551,6 +568,7 @@ próbek. Nie potwierdzono odtworzenia widma publikacji.
 | `crates/fullmag-plan/src/validate.rs` | `resolve_auto_backend` | wybór FEM dla trybu auto |
 | `crates/fullmag-ir/tests/woodpile_geometry.rs` | `woodpile_ir_preserves_flat_canonical_parameters_and_validates_contact` | walidacja kontraktu Rust |
 | `tests/fem_woodpile_validation/qualify.py` | `analyze` | pomiary na elementach Tet4 i sondach |
+| `tests/fem_woodpile_validation/qualify.py` | `compare` | lokalność w zgodnych oknach dla B/A i D9/D8 |
 | `tests/fem_woodpile_validation/reference.py` | `audit_stl` | kontrola skali, powłok i położeń zakończeń STL |
 | `tests/fem_woodpile_validation/reference.py` | `r3_script` | statyka i odpowiedź liniowa rekonstrukcji |
 | `tests/fem_woodpile_validation/reference.py` | `response_signal` | całkowanie koherentne na elementach Tet4 |

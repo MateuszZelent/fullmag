@@ -1,9 +1,13 @@
 """Lightweight tests for the qualification plan and measurements, without Gmsh."""
 
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import math
 from multiprocessing.util import Finalize
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -116,18 +120,21 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(data["zones"]["L0:R1/L1:R1"]["core"]["count"], 1)
         self.assertIsNone(data["zones"]["L0:R0/L1:R0"]["core"]["median_m"])
 
-    def test_air_and_contact_window_does_not_shrink_with_the_refinement_field(self):
-        # A 4 nm penetration puts the diagonal corner at 25.46 nm. Check all
-        # phases against the same survey, with a separate 10–20 nm ramp.
+    def test_penetration_core_and_ramp_use_disjoint_fixed_windows_including_background(self):
+        # The 11 nm cell belongs to the ramp and the historical survey only.
+        # At 4 nm penetration the diagonal corner is 25.46 nm from the centre.
         unit = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
-        points = np.vstack([unit + [x, 0., 0.] for x in (0., 14., 24., 27., 31.)]) * 1e-9
-        cells = np.arange(20).reshape(-1, 4)
-        for key in ("F4-B", "F4-C1", "F4-C0.5"):
-            data = analyze(CASES[key], points, cells, np.array([1, 1, 1, 0, 0]))
-            zone = data["zones"]["L0:R1/L1:R1"]
-            self.assertEqual(zone["air"]["count"], 1)
-            self.assertEqual(zone["transition"]["count"], 1)
-            self.assertEqual(zone["core"]["count"], 1)
+        points = np.vstack([unit + [x, 0., 0.] for x in (0., 11., 14., 24., 27., 31.)]) * 1e-9
+        cells = np.arange(24).reshape(-1, 4)
+        for key in ("F0.5-A", "F1-A", "F4-A", "F4-B", "F4-C1", "F4-C0.5", "Compact-B"):
+            with self.subTest(key=key):
+                data = analyze(CASES[key], points, cells, np.array([1, 1, 1, 1, 0, 0]))
+                zone = data["zones"]["L0:R1/L1:R1"]
+                self.assertEqual(zone["air"]["count"], 1)
+                self.assertEqual(zone["core"]["count"], 1)
+                self.assertEqual(zone["transition"]["count"], 2)
+                self.assertEqual(zone["survey_12nm"]["count"], 2)
+                self.assertEqual(data["probe_windows_m"]["transition"], [10e-9, 20e-9])
 
     def test_shell_probes_cross_outer_and_inner_walls(self):
         spec = CASES["R1"].spec
@@ -201,13 +208,54 @@ class QualificationTests(unittest.TestCase):
                     prefix = f"{rod.id}/{sign}/arc/"
                     self.assertGreaterEqual(sum(p["name"].startswith(prefix) for p in profile_lines(spec)), 2)
 
-    def test_comparison_checks_unselected_nodes(self):
-        baseline = {hit.id: {"core": {"median_m": 5e-9}} for hit in CASES["A"].spec.crossings()}
-        candidate = {key: {"core": {"median_m": 5e-9}} for key in baseline}
-        candidate["L0:R1/L1:R1"]["core"]["median_m"] = 2e-9
+    @staticmethod
+    def _trial(name):
+        case = CASES[name]
+        zones = {}
+        for hit in case.spec.crossings():
+            h = 2e-9 if hit.id in case.active() else 5e-9
+            zones[hit.id] = dict(center_m=hit.center, core=dict(count=8, median_m=h, p95_m=1.2*h),
+                                 transition=dict(count=9, median_m=5e-9, p95_m=6e-9))
+        return dict(status="measured", geometry=case.spec.to_dict(), hmax_m=case.hmax, zones=zones,
+                    probe_windows_m=dict(core=min(case.radius, 12e-9),
+                                         transition=[case.radius, case.radius + 10e-9], survey=30e-9))
+
+    def test_comparison_rejects_mismatched_geometry_windows_and_missing_measurements(self):
+        baseline, candidate = self._trial("A"), self._trial("B")
         self.assertTrue(compare(baseline, candidate)["pass"])
-        candidate["L0:R0/L1:R0"]["core"]["median_m"] = None
-        self.assertFalse(compare(baseline, candidate)["pass"])
+        for wrong in (self._trial("Compact-B"), self._trial("F1-B"),
+                      dict(candidate, probe_windows_m=None), dict(candidate, status="budget_exceeded")):
+            self.assertFalse(compare(baseline, wrong)["pass"])
+        self.assertFalse(compare(self._trial("F1-A"), self._trial("F4-B"))["pass"])
+        control = candidate["zones"]["L0:R0/L1:R0"]
+        for region, metric in (("core", "median_m"), ("transition", "p95_m")):
+            with patch.dict(control[region], {metric: None}):
+                self.assertFalse(compare(baseline, candidate)["pass"])
+
+    def test_command_checks_penetration_controls_and_excluded_corner_in_either_order(self):
+        from qualify import main
+
+        trials = {name: self._trial(name) for name in ("F4-B", "F4-A", "D9", "D8", "B", "A")}
+        trials["F4-B"]["zones"]["L0:R0/L1:R0"]["core"]["median_m"] = 2e-9
+        with patch("sys.argv", ["qualify", "--output", "-", "--case", *trials]), \
+                patch("qualify.bounded_trial", side_effect=lambda name, *_: trials[name]), \
+                redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(), 1)
+        report = json.loads(output.getvalue().split("WOODPILE_REPORT ")[1])
+        self.assertTrue(report["locality"]["pass"])
+        self.assertFalse(report["comparisons"]["F4-B/F4-A"]["pass"])
+        selected = report["comparisons"]["D9/D8"]
+        self.assertTrue(selected["pass"])
+        self.assertAlmostEqual(selected["p95_ratios"]["L0:R0/L1:R0"], .4)
+        self.assertEqual(selected["transition_median_ratios"]["L0:R1/L1:R1"], 1.)
+
+    def test_rss_limit_is_not_a_measurement(self):
+        from qualify import bounded_trial
+
+        report = bounded_trial("A", 15, 1, measurement=_slow_teardown)
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertGreater(report["peak_rss_bytes"], 1)
+        self.assertGreater(report["elapsed_s"], 0.)
 
 
 if __name__ == "__main__":

@@ -484,6 +484,12 @@
       "responsibility": "pomiary na elementach Tet4 i sondach"
     },
     {
+      "id": "compare_woodpile_locality",
+      "path": "tests/fem_woodpile_validation/qualify.py",
+      "symbol": "compare",
+      "responsibility": "lokalność w zgodnych oknach dla B/A i D9/D8"
+    },
+    {
       "id": "audit_stl",
       "path": "tests/fem_woodpile_validation/reference.py",
       "symbol": "audit_stl",

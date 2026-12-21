@@ -56,10 +56,11 @@ def _cases():
     for p in (2, 0.5, 1, 4):
         spec = replace(coupon, axis_spacing=(20 - p) * NM)
         prefix = "" if p == 2 else f"F{p}-"
-        result[prefix + "A"] = Case(spec, 5 * NM)
+        # A has no local field, but must sample the same ramp as its B/C trials.
+        radius = (10 if prefix else 20) * NM
+        result[prefix + "A"] = Case(spec, 5 * NM, radius=radius)
         for key, local in (("B", 2), ("C1", 1), ("C0.5", .5)):
-            result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",),
-                                        radius=(10 if prefix else 20) * NM)
+            result[prefix + key] = Case(spec, 5 * NM, local * NM, ("crossing",), radius=radius)
             if prefix in ("F0.5-", "F1-") and key == "C0.5":
                 result[prefix + key] = replace(result[prefix + key], algorithm_3d=10)
             if not prefix:
@@ -301,7 +302,7 @@ def analyze(case, nodes, cells, markers):
         return _probe(start, end, nodes, body_cells, body_markers, wall_tree)
 
     shell = bool(case.spec.shell_thickness)
-    inner_radius = (200 if shell else 12) * NM
+    inner_radius = 200 * NM if shell else min(12 * NM, case.radius)
     # Survey the same physical volume across resolution levels and penetration
     # depths, including the air outside the diagonal contact corner.
     outer_radius = (315 if shell else 30) * NM
@@ -335,6 +336,9 @@ def analyze(case, nodes, cells, markers):
             inner_contour_error_m=max(inner_errors) if shell and len(inner_errors) == 4 else None,
             membrane=bool(shell and any(parts and parts[0][0] <= 1e-12 for parts in spans)),
         )
+        if inner_radius < 12 * NM:
+            # Preserve the historical diagnostic separately from the disjoint masks.
+            zones[hit.id]["survey_12nm"] = _stats(data, ids[magnetic & (radial <= 12 * NM)])
 
     wall = {}
     if shell:
@@ -348,6 +352,7 @@ def analyze(case, nodes, cells, markers):
             wall[line["name"]] = row
     volumes = data["signed_volume_m3"]
     return dict(
+        probe_windows_m=dict(core=inner_radius, transition=[case.radius, transition_end], survey=outer_radius),
         nodes=len(nodes), scalar_p1_dofs=len(nodes), magnetic_p1_nodes=len(np.unique(body_cells)),
         magnetic=_stats(data, body), air=_stats(data, np.flatnonzero(markers == 0)),
         magnetic_volume_m3=float(np.abs(volumes[body]).sum()),
@@ -359,16 +364,50 @@ def analyze(case, nodes, cells, markers):
     )
 
 
-def compare(baseline, candidate):
-    ratios = {}
-    for key, reference in baseline.items():
-        a = reference["core"]["median_m"]
-        b = candidate.get(key, {}).get("core", {}).get("median_m")
-        ratios[key] = b / a if a and b else None
-    passed = (len(ratios) == 9 and ratios.get(CENTER) is not None and ratios[CENTER] <= .8
-              and all(value is not None and abs(value - 1) <= .15
-                      for key, value in ratios.items() if key != CENTER))
-    return {"median_ratios": ratios, "pass": passed}
+def compare(baseline, candidate, *, changed=CENTER):
+    """Compare two complete 3x3 trials with one newly refined crossing."""
+    expected = {hit.id for hit in CASES["A"].spec.crossings()}
+    if any(t.get("status") != "measured" or set(t.get("zones", {})) != expected
+           for t in (baseline, candidate)):
+        return {"pass": False, "reason": "two measured 3x3 trials required"}
+    for key in ("geometry", "hmax_m", "probe_windows_m"):
+        if not baseline.get(key) or baseline[key] != candidate.get(key):
+            return {"pass": False, "reason": f"missing or incompatible {key}"}
+
+    result = {"changed_hit": changed}
+    for hit in sorted(expected):
+        before, after = baseline["zones"][hit], candidate["zones"][hit]
+        if before.get("center_m") is None or before["center_m"] != after.get("center_m"):
+            return {"pass": False, "reason": f"{hit}: different or missing centre"}
+        for area, prefix in (("core", ""), ("transition", "transition_")):
+            for metric in ("median", "p95"):
+                values = []
+                for zone in (before, after):
+                    sample = zone.get(area, {})
+                    value = sample.get(metric + "_m")
+                    if not sample.get("count") or value is None or not 0 < value < math.inf:
+                        return {"pass": False, "reason": f"{hit}: missing {area} {metric}"}
+                    values.append(value)
+                result.setdefault(prefix + metric + "_ratios", {})[hit] = values[1] / values[0]
+    ratios = result["median_ratios"]
+    result["pass"] = (ratios[changed] <= .8 and
+                      all(.85 <= r <= 1.15 for hit, r in ratios.items() if hit != changed))
+    return result
+
+
+def compare_pairs(trials):
+    """Pair only trials in this invocation, regardless of execution order."""
+    pairs = {}
+    for name in trials:
+        if name == "D9":
+            baseline, changed = "D8", CORNER
+        elif name == "B" or name.endswith("-B"):
+            baseline, changed = name[:-1] + "A", CENTER
+        else:
+            continue
+        if baseline in trials:
+            pairs[f"{name}/{baseline}"] = compare(trials[baseline], trials[name], changed=changed)
+    return pairs
 
 
 def run_case(case):
@@ -564,8 +603,9 @@ def main():
     for name in dict.fromkeys(args.case):
         trials[name] = bounded_trial(name, args.seconds, args.memory_mib * 1024**2)
         print(f"{name} {trials[name]['status']}", flush=True)
-        if all("zones" in trials.get(k, {}) for k in ("A", "B")):
-            report["locality"] = compare(trials["A"]["zones"], trials["B"]["zones"])
+        report["comparisons"] = compare_pairs(trials)
+        if "B/A" in report["comparisons"]:
+            report["locality"] = report["comparisons"]["B/A"]
         if not to_stdout:
             temp = args.output.with_suffix(args.output.suffix + ".partial")
             temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
@@ -573,7 +613,7 @@ def main():
     if to_stdout:
         print("WOODPILE_REPORT " + json.dumps(report, allow_nan=False, separators=(",", ":")), flush=True)
     return int(any(t["status"] not in ("measured", "expected_rejection") for t in trials.values())
-               or not report.get("locality", {}).get("pass", True))
+               or any(not comparison["pass"] for comparison in report["comparisons"].values()))
 
 
 if __name__ == "__main__":

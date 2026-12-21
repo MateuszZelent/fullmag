@@ -55,19 +55,48 @@ do interpretacji w raporcie zadania.
 | `R1` | Dwa prostopadłe pręty z powłoką Ni 30 nm. Tło 30 nm i cel 10 nm w węźle. |
 | `R2-base`, `R2-joints`, `R2-caps`, `R2-both`, `R2-global` | Osiem podwarstw. W R2 żądamy HXT. W R3 zaczynamy od algorytmu 1, który zakończył wszystkie próby R2 po odrzuceniu HXT. Tło 60 nm, lokalnie 30 nm dla 63 skrzyżowań lub 48 końców, następnie oba zestawy i wariant globalny 30 nm. |
 
+## Powtórzenie pomiarów lokalności
+
+Na tej samej wersji źródeł i Gmsh uruchom poniższe kontrole kolejno.
+Zachowaj identyfikatory obu prób AB, aby rozpoznać zmienność samego tła.
+
+```bash
+just docker-dev-control-checks "$PWD" woodpile-qualify-AB
+just docker-dev-control-checks "$PWD" woodpile-qualify-AB
+just docker-dev-control-checks "$PWD" woodpile-qualify-selection
+just docker-dev-control-checks "$PWD" woodpile-qualify-penetration
+```
+
+Porównaj `topology_sha256` obu A. Jeśli skróty się różnią, przedstaw zmianę
+A względem powtórzonego A w każdym oknie obok efektu B/A. W raporcie
+`comparisons` każda para pochodzi z jednej próby. Pole `locality` zachowuje
+wynik podstawowego B/A. Osobne wywołanie tylko dla B nie tworzy pary.
+Przekroczenie budżetu C0.5 może zakończyć całą kontrolę kodem niezerowym.
+Wtedy osobno odczytaj statusy A i B, ich porównanie oraz przyczynę
+nieukończenia C0.5. Czas `elapsed_s` i maksimum RSS `peak_rss_bytes`
+obejmują proces potomny wraz z analizą. Czas generatora to `build_seconds`.
+
 ## Odczyt wyniku
 
-- Porównujemy medianę i percentyl 95 najdłuższej krawędzi każdego Tet4,
-  według położenia jego środka ciężkości. Rdzeń ma promień 12 nm w kuponie
-  oraz 200 nm w R. Obrzeże to otoczenie krawędzi kwadratu przecięcia.
-  Osobno mierzymy pas przejścia, powietrze i każdą zewnętrzną półelipsoidę
-  zakończenia pręta. Dla szczeliny nie istnieje obrzeże styku. Brak próbek
-  w którejkolwiek wymaganej strefie uniemożliwia zaliczenie próby.
-- Dla AB mediana w środkowym węźle ma zmaleć o co najmniej 20%. Dopuszczalna
-  zmiana w każdym z ośmiu pozostałych wynosi 15%. Każde wykluczenie wymaga
-  potwierdzenia w raporcie. Dla każdego trafienia wymagamy `coverage.complete`
-  oraz `measurement.status` równego `measured` z niezerową liczbą próbek
-  albo `excluded` dla jawnego wyłączenia.
+- Porównujemy medianę i percentyl 95 najdłuższej krawędzi każdego Tet4
+  według położenia jego środka ciężkości. W podstawowym kuponie rdzeń
+  sięga 12 nm, a przejście obejmuje odległości powyżej 20 do 30 nm.
+  W Compact i F, w tym w tle F, rdzeń sięga 10 nm, a przejście obejmuje
+  odległości powyżej 10 do 20 nm. Dodatkowa sonda `survey_12nm` służy
+  wyłącznie porównaniu ze starszymi pomiarami. Łączenie różnych geometrii
+  lub okien `probe_windows_m` oraz raportów bez tych danych jest niedozwolone.
+  Nie można przeliczyć historycznych median na nowe okna.
+- Osobno mierzymy obrzeże kwadratu przecięcia, powietrze i każdą zewnętrzną
+  półelipsoidę zakończenia. Dla szczeliny nie istnieje obrzeże styku.
+  W R rdzeń zachowuje promień 200 nm. Brak próbek w wymaganej strefie
+  uniemożliwia zaliczenie próby.
+- W B/A dla każdego wciśnięcia mediana w środkowym rdzeniu ma zmaleć
+  o co najmniej 20%. W D9/D8 tę samą zmianę sprawdzamy w narożniku 0/0
+  wykluczonym w D8. W każdej parze dopuszczalna zmiana w ośmiu pozostałych
+  rdzeniach wynosi 15%. Raport pokazuje także ilorazy p95 i obu statystyk
+  przejścia. Dla każdego trafienia wymagamy `coverage.complete` oraz
+  `measurement.status` równego `measured` z niezerową liczbą próbek albo
+  `excluded` dla jawnego wyłączenia.
 - Sondy w czterech kierunkach przekątnych sprawdzają wklęsły kontur przy
   skrzyżowaniu. W każdej wymagamy jednego przedziału w materiale oraz
   odchylenia współrzędnej naroża najwyżej o docelowy lokalny rozmiar elementu.
