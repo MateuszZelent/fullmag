@@ -21,6 +21,54 @@ def model(blocks):
 
 
 class BulkMeshTests(unittest.TestCase):
+    def test_control_room_sizes_survive_empty_aliases_and_python_reimport(self):
+        import fullmag as fm
+        from fullmag.meshing._mesh_targets import resolve_shared_domain_targets
+        from fullmag.meshing._size_field_plan import _build_field_stack
+
+        sizes = {"left": 2e-9, "right": 8e-9}
+        bodies = [fm.Box(30e-9, 30e-9, 30e-9, name=owner) for owner in sizes]
+        policies = [
+            {"geometry": owner, "mode": "custom", "maximum_element_size": str(size),
+             "hmax": "", "transition_distance": "8e-9"}
+            for owner, size in sizes.items()
+        ]
+        for alias in ("", "  ", None, "normalized"):
+            with self.subTest(alias=alias):
+                entries = [dict(p, hmax=p["maximum_element_size"] if alias == "normalized" else alias)
+                           for p in reversed(policies)]
+                targets = resolve_shared_domain_targets(
+                    bodies, fm.FEM(order=1, maximum_element_size=8e-9), airbox_hmax=30e-9,
+                    mesh_workflow={"per_geometry": entries}, per_object_recipes=None,
+                )
+                fields = _build_field_stack(bodies, default_hmax=30e-9,
+                                            per_geometry=entries, component_aware=True)
+                self.assertEqual({k: v.hmax for k, v in targets.per_object.items()}, sizes)
+                for kind, value in (("ComponentVolumeConstant", "VIn"),
+                                    ("TransitionShellThreshold", "SizeMin")):
+                    measured = [(f["params"]["GeometryName"], f["params"][value])
+                                for f in fields if f["kind"] == kind]
+                    self.assertCountEqual(measured, sizes.items())
+
+    def test_explicit_bulk_disable_cannot_be_reactivated_by_an_alias(self):
+        import fullmag as fm
+        from fullmag.meshing._mesh_targets import resolve_shared_domain_targets
+        from fullmag.meshing._size_field_plan import _build_field_stack
+
+        body = fm.Box(30e-9, 30e-9, 30e-9, name="body")
+        for value in (0, "0"):
+            with self.subTest(value=value):
+                entries = [{"geometry": "body", "bulk_hmax": value, "hmax": "2e-9",
+                            "maximum_element_size": "2e-9"}]
+                targets = resolve_shared_domain_targets(
+                    [body], fm.FEM(order=1, maximum_element_size=8e-9), airbox_hmax=30e-9,
+                    mesh_workflow={"per_geometry": entries}, per_object_recipes=None,
+                )
+                self.assertEqual(targets.per_object["body"].hmax, 8e-9)
+                self.assertEqual(targets.per_object["body"].source, "study_default")
+                self.assertEqual(_build_field_stack([body], default_hmax=30e-9,
+                                                    per_geometry=entries, component_aware=True), [])
+
     def test_marker_mapping_does_not_allocate_a_python_set_per_element(self):
         tags = np.arange(100_000, 150_000, dtype=np.uint64)
         gmsh = model({11: tags[::2], 7: tags[1::2]})

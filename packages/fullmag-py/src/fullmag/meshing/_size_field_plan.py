@@ -43,6 +43,7 @@ from ._mesh_targets import (
     _MESH_GEOMETRY_POLICY_KEYS,
     _canonicalize_geometry_owner_mapping,
     _coerce_positive_float,
+    _entry_hmax,
     _geometry_owner_alias_index,
     _resolve_geometry_owner_name,
     _scope_per_geometry_entries,
@@ -394,14 +395,7 @@ def _build_perimeter_refinement_fields(
         axis_a, axis_b = in_plane_axes
         use_rectangular_distance_fields = _unwrap_translated_box_geometry(geometry) is None
         air_side_fields: list[dict[str, object]] = []
-        raw_bulk_hmax = (
-            _first_defined(entry, "bulk_hmax", "hmax")
-            if entry is not None
-            else None
-        )
-        bulk_hmax = _coerce_positive_float(raw_bulk_hmax)
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
         transition_growth = (
             _coerce_positive_float(entry.get("transition_growth"))
             if entry is not None
@@ -655,16 +649,6 @@ def _build_perimeter_refinement_fields(
 # Legacy Box-only fields (pre-Commit 2 path)
 # ===================================================================
 
-def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
-    if not isinstance(entry, Mapping):
-        return None
-    for key in ("maximum_element_size", "hmax", "bulk_hmax"):
-        value = _coerce_positive_float(entry.get(key))
-        if value is not None:
-            return value
-    return None
-
-
 def _legacy_box_size_fields(
     geometries: list[Geometry],
     *,
@@ -736,11 +720,7 @@ def _build_object_bulk_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
 
         if bulk_hmax >= default_hmax:
             continue
@@ -802,11 +782,6 @@ def _build_interface_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
         interface_hmax = _coerce_positive_float(
             entry.get("interface_hmax") if entry else None  # type: ignore[union-attr]
         )
@@ -916,11 +891,7 @@ def _build_transition_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
         raw_transition_distance = entry.get("transition_distance") if entry else None  # type: ignore[union-attr]
         if raw_transition_distance == 0 or raw_transition_distance == 0.0:
             continue
