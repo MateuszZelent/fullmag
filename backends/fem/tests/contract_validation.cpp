@@ -243,5 +243,6 @@ int main() {
         expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
     }
 
+    std::puts("PASS: fem_contract_validation");
     return 0;
 }

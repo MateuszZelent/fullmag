@@ -429,7 +429,8 @@ def _relaxation_contracts_passed(output):
     return all(lines.count(marker) == 1 for marker in (
         "PASS: FEM relaxation source contract", "PASS: FEM relaxation energy derivative matrix",
         "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
-        "PASS: fem_contract_validation",
+        "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
+        "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
     ))
 
 
@@ -818,7 +819,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
-            'woodpile-relaxation-contracts': 'Isolated FEM source and energy derivative tests in the selected backend',
+            'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
         }.get(scope, 'source tests only')
         if scope in WOODPILE_TRIALS:
             qualification = 'Gmsh mesh measurements only, no solver execution'

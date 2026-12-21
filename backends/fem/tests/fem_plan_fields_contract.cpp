@@ -243,5 +243,6 @@ int main() {
     base_plan_import_copies_runtime_scalars_and_counts();
     base_plan_defaults_to_precessional_llg_for_legacy_abi_callers();
     base_plan_validation_rejects_invalid_inputs();
+    std::puts("PASS: fem_plan_fields_contract");
     return 0;
 }

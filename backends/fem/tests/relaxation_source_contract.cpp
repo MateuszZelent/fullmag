@@ -9,6 +9,7 @@
 #include "source_facade_contract_utils.hpp"
 
 #include <cctype>
+#include <cstdio>
 
 namespace {
 
@@ -2932,5 +2933,6 @@ int main() {
     direct_minimizer_accepted_armijo_proof_crosses_native_abi_only_after_acceptance();
     mixed_p1_gpu_relaxators_depend_on_operators_not_tetrahedral_connectivity();
     fem_relaxation_benchmark_recipes_prepare_required_binaries();
+    std::puts("PASS: FEM relaxation source contract");
     return 0;
 }

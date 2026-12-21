@@ -545,5 +545,9 @@ int main()
     check(evidence.node_count == 91u, "unsupported order does not publish partial evidence");
 
     quadratic_magnetization_contract();
-    return failures == 0 ? 0 : 1;
+    if (failures != 0) {
+        return 1;
+    }
+    std::cout << "PASS: fem_mesh_space_preparation_contract\n";
+    return 0;
 }

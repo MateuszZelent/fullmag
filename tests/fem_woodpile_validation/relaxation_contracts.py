@@ -18,7 +18,8 @@ def main(snapshot, arch):
         raise SystemExit("Native contracts require the selected backend, source and CUDA target")
     targets = ("fem_relaxation_source_contract", "fem_relaxation_energy_derivative_contract",
                "fem_mesh_space_preparation_contract", "fem_plan_fields_contract",
-               "fem_contract_validation")
+               "fem_contract_validation", "fem_relaxation_operator_contract",
+               "fem_stage_completion_contract", "fem_rk_explicit_contract")
     with tempfile.TemporaryDirectory(dir=temporary, prefix="relaxation-") as name:
         build = Path(name)
         directory = build / "backends/fem"
@@ -42,12 +43,9 @@ def main(snapshot, arch):
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(block)
                 print(artifact, digest.hexdigest(), flush=True)
-        subprocess.run([directory / targets[0]], env=environment, check=True)
-        print("PASS: FEM relaxation source contract", flush=True)
-        subprocess.run([directory / targets[1]], env=environment, check=True)
-        for target in targets[2:]:
+        # Each executable emits its own PASS marker after its last assertion.
+        for target in targets:
             subprocess.run([directory / target], env=environment, check=True)
-            print("PASS:", target, flush=True)
 
 
 if __name__ == "__main__":

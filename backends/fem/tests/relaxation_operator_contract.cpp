@@ -504,5 +504,6 @@ int main()
     local_field_curvature_uses_heterogeneous_ms_weight();
     cached_exchange_mass_updates_in_place_and_hypre_identity_safe();
     tangent_plane_implicit_warm_starts_from_previous_direction();
+    std::puts("PASS: fem_relaxation_operator_contract");
     return 0;
 }

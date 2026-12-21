@@ -896,7 +896,15 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertFalse(authoring._relaxation_contracts_passed(pair))
         suite = pair + ("PASS: fem_mesh_space_preparation_contract\n"
                         "PASS: fem_plan_fields_contract\nPASS: fem_contract_validation\n")
+        self.assertFalse(authoring._relaxation_contracts_passed(suite))
+        extra = ("PASS: fem_relaxation_operator_contract\n", "PASS: fem_stage_completion_contract\n",
+                 "PASS: fem_rk_explicit_contract\n")
+        suite += "".join(extra)
         self.assertTrue(authoring._relaxation_contracts_passed(suite))
+        for marker in extra:
+            with self.subTest(marker=marker):
+                self.assertFalse(authoring._relaxation_contracts_passed(suite.replace(marker, "")))
+                self.assertFalse(authoring._relaxation_contracts_passed(suite + marker))
         self.assertFalse(authoring._relaxation_contracts_passed(suite + pair))
 
     def test_woodpile_convergence_report_is_bound_to_the_requested_device(self):
