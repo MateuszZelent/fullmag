@@ -750,6 +750,29 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.control.write_bytes("backend/group-storage.json", b"outside the operation\n")
         self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
 
+    def test_verification_logs_use_the_live_owner_and_never_a_late_writer(self):
+        self.operation["receipt"].update(phase="verification", state="running")
+        self.operation["root"] = root = "verification/attempts/" + self.token
+        for log in ("stdout.log", "stderr.log"):
+            self.control.write_bytes(root + "/" + log, b"evidence\n")
+            command = self.capture.call_args.args[0]
+            self.assertEqual(command[:6], ["docker", "exec", "-i", "--user", "65532:65532", self.helper])
+            self.assertIn("flock -n", command[-1])
+            self.assertIn(root + "/terminal.json", command[-1])
+            self.assertIn("/control/active", command[-1])
+            self.assertEqual(self.capture.call_args.kwargs["data"], b"evidence\n")
+        self.capture.reset_mock()
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes("verification/attempts/" + "f"*32 + "/stdout.log", b"wrong")
+        self.operation["logger"].poll.return_value = 0
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stderr.log", b"lost")
+        self.control._active_operation = None
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stdout.log", b"unbound")
+        self.capture.assert_not_called()
+        self.control.helper_args.assert_not_called()
+
     def test_lost_or_malformed_lease_cannot_fall_back_to_a_new_writer(self):
         self.operation["logger"].poll.return_value = 0
         with self.assertRaises(control.ControlOutcomeUnknown):

@@ -845,18 +845,26 @@ class BuildControl:
         cache_record = (relative == "backend/group-storage.json"
                         or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
         service_record = re.fullmatch(r"development/attempts/[0-9a-f]{32}/(compose|receipt)\.json", relative)
-        operation = self._active_operation if cache_record or service_record else None
+        verification_log = re.fullmatch(r"verification/attempts/[0-9a-f]{32}/(stdout|stderr)\.log", relative)
+        operation = self._active_operation if cache_record or service_record or verification_log else None
+        if verification_log and operation is None:
+            raise ControlOutcomeUnknown("Verification logs require their original operation lease")
         starting = service_record and operation is not None and operation["receipt"].get("state") == "starting-services"
-        leased_write = (operation is not None and operation["receipt"].get("phase") == "development"
-                        and (cache_record or starting))
+        phase = "verification" if verification_log else "development"
+        # Log publication is synchronous with the original lease. A separate docker run
+        # can outlive a disconnected client and write after a failure was recorded.
+        leased_write = verification_log is not None or (
+            operation is not None and operation["receipt"].get("phase") == "development" and (cache_record or starting)
+        )
         if leased_write:
             identifier = self._assert_live_operation_helper(operation)
             token = operation["receipt"].get("attempt")
             if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
-                    or operation.get("root") != "development/attempts/" + token
-                    or (starting and relative.rsplit("/", 1)[0] != operation["root"])
+                    or operation["receipt"].get("phase") != phase
+                    or operation.get("root") != phase + "/attempts/" + token
+                    or ((starting or verification_log) and relative.rsplit("/", 1)[0] != operation["root"])
                     or (cache_record and relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json"))):
-                raise ControlOutcomeUnknown("Development publication differs from its lease; resources retained")
+                raise ControlOutcomeUnknown(f"{phase.capitalize()} publication differs from its lease; resources retained")
             attempt_path = self.path(operation["root"])
             active = shlex.quote(self.path("active"))
             terminal = shlex.quote(attempt_path + "/terminal.json")
@@ -871,7 +879,7 @@ class BuildControl:
         if leased_write:
             self._assert_live_operation_helper(operation)
             if result.returncode:
-                raise ControlOutcomeUnknown("Development publication was not acknowledged; resources retained: "
+                raise ControlOutcomeUnknown(f"{phase.capitalize()} publication was not acknowledged; resources retained: "
                                             + result.stderr.decode("utf-8", "replace")[-1024:])
         if result.returncode:
             raise BuildControlError(result.stderr.decode("utf-8", "replace"))
