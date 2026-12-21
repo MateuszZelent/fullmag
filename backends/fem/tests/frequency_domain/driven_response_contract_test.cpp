@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -853,6 +855,521 @@ void test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu()
     }
 }
 
+void test_c_abi_v15_safety_strict_gpu_and_bfs_loop_guards()
+{
+    using namespace fullmag::fem::frequency_domain;
+    // 1. Extended ABI _v15 rejects abi_version == 0 and safely zeros *out_result
+    {
+        fullmag_fem_frequency_domain_driven_response_request c_req{};
+        c_req.abi_version = 0u;
+        c_req.struct_size = 0u;
+        fullmag_fem_frequency_domain_linearization_physics_v1 lin_phys{};
+        lin_phys.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION;
+        lin_phys.struct_size = sizeof(lin_phys);
+
+        fullmag_fem_frequency_domain_solve_result c_res{};
+        c_res.error_message = reinterpret_cast<char *>(0x1);
+        c_res.diagnostics_json = reinterpret_cast<char *>(0x1);
+        const int rc = fullmag_fem_frequency_domain_solve_driven_response_v15(
+            &c_req,
+            nullptr,
+            nullptr,
+            nullptr,
+            &lin_phys,
+            &c_res);
+        check(rc == FULLMAG_FEM_ERR_INVALID,
+              "_v15 must reject legacy abi_version=0 bypass");
+        check(c_res.error_message == nullptr && c_res.diagnostics_json == nullptr,
+              "_v15 early error must zero-initialize *out_result");
+        fullmag_fem_frequency_domain_solve_result_release(&c_res);
+    }
+
+    // 2. Overlong / unterminated excitation_kind is rejected safely
+    {
+        fullmag_fem_frequency_domain_driven_response_request c_req{};
+        c_req.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION;
+        c_req.struct_size = sizeof(c_req);
+        char unterminated[140];
+        std::memset(unterminated, 'x', sizeof(unterminated));
+        fullmag_fem_frequency_domain_linearization_physics_v1 lin_phys{};
+        lin_phys.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION;
+        lin_phys.struct_size = sizeof(lin_phys);
+        lin_phys.excitation_kind = unterminated;
+
+        fullmag_fem_frequency_domain_solve_result c_res{};
+        const int rc = fullmag_fem_frequency_domain_solve_driven_response_v15(
+            &c_req,
+            nullptr,
+            nullptr,
+            nullptr,
+            &lin_phys,
+            &c_res);
+        check(rc == FULLMAG_FEM_ERR_INVALID,
+              "_v15 must reject unterminated/overlong excitation_kind");
+        fullmag_fem_frequency_domain_solve_result_release(&c_res);
+    }
+
+    // 3. strict_gpu = true rejects hybrid_cpu_poisson on production_gpu
+    {
+        const double m0[3] = {0.0, 0.0, 1.0};
+        TangentFrameNode node{};
+        TangentFrameDiagnostics frame_diag{};
+        check(build_tangent_frame(m0, 1u, &node, &frame_diag) == FrequencyDomainStatus::ok,
+              "strict_gpu guard tangent frame failed");
+        const double freq = 1.0e9;
+        const double h_ext[3] = {0.0, 0.0, 1.0e5};
+        const double drive_re[2] = {1.0, 0.0};
+        DrivenFrequencyResponseSolveRequest req{};
+        req.abi_version = kDrivenFrequencyResponseSolveRequestAbiVersion;
+        req.struct_size = sizeof(req);
+        req.reserved_contract_flags =
+            (FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
+             << FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT) &
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK;
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_gpu;
+        req.solve_request.operator_request.node_count = 1u;
+        req.solve_request.operator_request.tangent_dof_count = 2u;
+        req.solve_request.operator_request.alpha = 0.01;
+        req.solve_request.operator_request.gamma0 = 2.2127614886e5;
+        req.solve_request.operator_request.include_zeeman = true;
+        req.solve_request.operator_request.strict_gpu = true;
+        req.solve_request.frequencies_hz = &freq;
+        req.solve_request.frequency_count = 1u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 1u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 3u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 2u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.mfem_mesh_available = true;
+        req.mfem_validation_problem.layout.node_count = 1u;
+        req.mfem_validation_problem.layout.full_dof_count = 3u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 2u;
+        req.mfem_validation_problem.layout.tangent_components_per_node = 2u;
+        req.mfem_validation_problem.layout.tangent_stride = 2u;
+        req.mfem_validation_problem.nodes = &node;
+        req.mfem_validation_problem.node_count = 1u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.drive_real = drive_re;
+        req.mfem_validation_problem.drive_real_value_count = 2u;
+
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        check(st == FrequencyDomainStatus::unavailable,
+              "strict_gpu=true must reject hybrid_cpu_poisson on production_gpu");
+        check(contains(res.diagnostics_json, "strict_gpu_rejects_hybrid_cpu_poisson"),
+              "strict_gpu rejection must report strict_gpu_rejects_hybrid_cpu_poisson");
+        release_driven_frequency_response_result(&res);
+    }
+
+    // 4. Inconsistent 3-node Floquet phase cycle is rejected by BFS loop check
+    {
+        const double m0[9] = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0};
+        TangentFrameNode nodes[3]{};
+        TangentFrameDiagnostics frame_diag{};
+        check(build_tangent_frame(m0, 3u, nodes, &frame_diag) == FrequencyDomainStatus::ok,
+              "3-node BFS loop tangent frame failed");
+        const FrequencyDomainFloquetPeriodicPair bad_cycle[3] = {
+            {"c01", 0u, 1u, true, {1.0e-7, 0.0, 0.0}, true, 0.4},
+            {"c12", 1u, 2u, true, {0.0, 1.0e-7, 0.0}, true, 0.4},
+            {"c20", 2u, 0u, true, {-1.0e-7, -1.0e-7, 0.0}, true, 0.4},
+        };
+        const double freq = 1.0e9;
+        const double h_ext[3] = {0.0, 0.0, 1.0e5};
+        const double drive_re[6] = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
+        DrivenFrequencyResponseSolveRequest req{};
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.has_floquet_k_vector = true;
+        req.floquet_k_vector_rad_per_m[0] = 4.0e6;
+        req.floquet_periodic_pairs = bad_cycle;
+        req.floquet_periodic_pair_count = 3u;
+        req.solve_request.operator_request.node_count = 3u;
+        req.solve_request.operator_request.tangent_dof_count = 6u;
+        req.solve_request.operator_request.alpha = 0.02;
+        req.solve_request.operator_request.gamma0 = 2.2127614886e5;
+        req.solve_request.frequencies_hz = &freq;
+        req.solve_request.frequency_count = 1u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 3u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 9u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 6u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::floquet_bloch;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = 3u;
+        req.mfem_validation_problem.layout.full_dof_count = 9u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 6u;
+        req.mfem_validation_problem.nodes = nodes;
+        req.mfem_validation_problem.node_count = 3u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.drive_real = drive_re;
+        req.mfem_validation_problem.drive_real_value_count = 6u;
+
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        check(st == FrequencyDomainStatus::validation_error,
+              "inconsistent 3-node Floquet phase cycle must fail validation");
+        release_driven_frequency_response_result(&res);
+    }
+}
+
+void test_multi_element_3d_fem_standing_spin_wave_mesh_convergence_and_textured_dmi()
+{
+    using namespace fullmag::fem::frequency_domain;
+    constexpr double kPi = 3.141592653589793238462643383279502884;
+    constexpr double kMu0 = 1.25663706143591729538505735331180115e-6;
+    constexpr double kGamma0 = 2.2127614886e5;
+    constexpr double kMs = 8.0e5;
+    constexpr double kAex = 1.3e-11;
+    constexpr double kH0 = 1.0e5;
+    constexpr double kHk = 2.0e4;
+    constexpr double kAlpha = 0.02;
+    constexpr double kHrf = 50.0;
+    constexpr double kLx = 100.0e-9;
+    constexpr double kLy = 20.0e-9;
+    constexpr double kLz = 20.0e-9;
+
+    // Analytical n=1 standing spin-wave effective restoring field along x:
+    // H_eff,1 = H0 + Hk + (2 * Aex / (mu0 * Ms)) * (pi / Lx)^2
+    const double k1 = kPi / kLx;
+    const double h_ex_1 = (2.0 * kAex / (kMu0 * kMs)) * (k1 * k1);
+    const double h_res_1 = kH0 + kHk + h_ex_1;
+    // Probe at DC-limit (1 Hz) where chi_11_exact = Ms / H_res_1
+    const double chi_dc_exact = kMs / h_res_1;
+
+    auto invert_tet_grads = [](const double p[4][3], double &vol, double grad[4][3]) {
+        // B_col_j = p_{j+1} - p_0
+        double b[3][3]{};
+        for (int j = 0; j < 3; ++j) {
+            for (int r = 0; r < 3; ++r) {
+                b[r][j] = p[j + 1][r] - p[0][r];
+            }
+        }
+        const double det =
+            b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1]) -
+            b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0]) +
+            b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0]);
+        vol = std::abs(det) / 6.0;
+        double inv_bt[3][3]{};
+        const double inv_det = 1.0 / det;
+        inv_bt[0][0] =  (b[1][1] * b[2][2] - b[1][2] * b[2][1]) * inv_det;
+        inv_bt[0][1] = -(b[1][0] * b[2][2] - b[1][2] * b[2][0]) * inv_det;
+        inv_bt[0][2] =  (b[1][0] * b[2][1] - b[1][1] * b[2][0]) * inv_det;
+        inv_bt[1][0] = -(b[0][1] * b[2][2] - b[0][2] * b[2][1]) * inv_det;
+        inv_bt[1][1] =  (b[0][0] * b[2][2] - b[0][2] * b[2][0]) * inv_det;
+        inv_bt[1][2] = -(b[0][0] * b[2][1] - b[0][1] * b[2][0]) * inv_det;
+        inv_bt[2][0] =  (b[0][1] * b[1][2] - b[0][2] * b[1][1]) * inv_det;
+        inv_bt[2][1] = -(b[0][0] * b[1][2] - b[0][2] * b[1][0]) * inv_det;
+        inv_bt[2][2] =  (b[0][0] * b[1][1] - b[0][1] * b[1][0]) * inv_det;
+        // Reference grads: g1=(1,0,0), g2=(0,1,0), g3=(0,0,1), g0=(-1,-1,-1)
+        for (int r = 0; r < 3; ++r) {
+            grad[1][r] = inv_bt[r][0];
+            grad[2][r] = inv_bt[r][1];
+            grad[3][r] = inv_bt[r][2];
+            grad[0][r] = -(grad[1][r] + grad[2][r] + grad[3][r]);
+        }
+    };
+
+    // Kuhn 6-tet subdivision of unit cube [0,1]^3 with vertices idx(dx,dy,dz) = dx + 2*dy + 4*dz
+    constexpr int kKuhnTets[6][4] = {
+        {0, 1, 3, 7},
+        {0, 1, 5, 7},
+        {0, 2, 3, 7},
+        {0, 2, 6, 7},
+        {0, 4, 5, 7},
+        {0, 4, 6, 7},
+    };
+
+    const int nx_levels[3] = {6, 12, 24};
+    double rel_errors[3]{};
+    const char *tmp_3d = "/tmp/fullmag_3d_fem_conv_test";
+
+    for (int lvl = 0; lvl < 3; ++lvl) {
+        const int nx = nx_levels[lvl];
+        const int ny = 2;
+        const int nz = 2;
+        const auto v_id = [&](int ix, int iy, int iz) -> std::uint64_t {
+            return static_cast<std::uint64_t>((iz * (ny + 1) + iy) * (nx + 1) + ix);
+        };
+        const std::uint64_t n_nodes =
+            static_cast<std::uint64_t>((nx + 1) * (ny + 1) * (nz + 1));
+        std::vector<double> coords(static_cast<std::size_t>(n_nodes * 3), 0.0);
+        for (int iz = 0; iz <= nz; ++iz) {
+            for (int iy = 0; iy <= ny; ++iy) {
+                for (int ix = 0; ix <= nx; ++ix) {
+                    const std::uint64_t id = v_id(ix, iy, iz);
+                    coords[3 * id + 0] = kLx * static_cast<double>(ix) / static_cast<double>(nx);
+                    coords[3 * id + 1] = kLy * static_cast<double>(iy) / static_cast<double>(ny);
+                    coords[3 * id + 2] = kLz * static_cast<double>(iz) / static_cast<double>(nz);
+                }
+            }
+        }
+
+        std::vector<double> node_vol(static_cast<std::size_t>(n_nodes), 0.0);
+        std::map<std::pair<std::uint64_t, std::uint64_t>, double> edge_map;
+        std::vector<MfemDmiElementTangentData> dmi_elems;
+
+        for (int iz = 0; iz < nz; ++iz) {
+            for (int iy = 0; iy < ny; ++iy) {
+                for (int ix = 0; ix < nx; ++ix) {
+                    std::uint64_t cube_v[8]{};
+                    for (int dz = 0; dz < 2; ++dz) {
+                        for (int dy = 0; dy < 2; ++dy) {
+                            for (int dx = 0; dx < 2; ++dx) {
+                                cube_v[dx + 2 * dy + 4 * dz] = v_id(ix + dx, iy + dy, iz + dz);
+                            }
+                        }
+                    }
+                    for (int t = 0; t < 6; ++t) {
+                        std::uint64_t tv[4]{};
+                        double p[4][3]{};
+                        for (int a = 0; a < 4; ++a) {
+                            tv[a] = cube_v[kKuhnTets[t][a]];
+                            for (int r = 0; r < 3; ++r) {
+                                p[a][r] = coords[3 * tv[a] + r];
+                            }
+                        }
+                        double vol = 0.0;
+                        double grad[4][3]{};
+                        invert_tet_grads(p, vol, grad);
+                        for (int a = 0; a < 4; ++a) {
+                            node_vol[static_cast<std::size_t>(tv[a])] += 0.25 * vol;
+                        }
+                        for (int a = 0; a < 4; ++a) {
+                            for (int b = a + 1; b < 4; ++b) {
+                                const double dot_g =
+                                    grad[a][0] * grad[b][0] +
+                                    grad[a][1] * grad[b][1] +
+                                    grad[a][2] * grad[b][2];
+                                // Off-diagonal FEM stiffness entry K_ab = 2 * Aex * vol * (grad N_a . grad N_b);
+                                // native edge block stores positive coupling s_ab = -K_ab.
+                                const double s_ab = -2.0 * kAex * vol * dot_g;
+                                const auto key = tv[a] < tv[b]
+                                    ? std::make_pair(tv[a], tv[b])
+                                    : std::make_pair(tv[b], tv[a]);
+                                edge_map[key] += s_ab;
+                            }
+                        }
+                        if (lvl == 1) {
+                            MfemDmiElementTangentData de{};
+                            de.kind = MfemDmiInteractionKind::interfacial;
+                            for (int a = 0; a < 4; ++a) {
+                                de.node_indices[a] = tv[a];
+                                de.shape[a] = 0.25;
+                                for (int r = 0; r < 3; ++r) {
+                                    de.grad_shape[a][r] = grad[a][r];
+                                }
+                            }
+                            de.weight = vol;
+                            de.d = 0.5e-3;
+                            de.normal[0] = 0.0;
+                            de.normal[1] = 0.0;
+                            de.normal[2] = 1.0;
+                            dmi_elems.push_back(de);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<TangentOperatorEdgeBlock> edges;
+        edges.reserve(edge_map.size());
+        for (const auto &kv : edge_map) {
+            if (std::abs(kv.second) > 1.0e-30) {
+                edges.push_back(TangentOperatorEdgeBlock{
+                    FrequencyDomainOperatorTermKind::exchange,
+                    kv.first.first,
+                    kv.first.second,
+                    kv.second,
+                });
+            }
+        }
+
+        std::vector<double> m0_xyz(static_cast<std::size_t>(n_nodes * 3), 0.0);
+        for (std::uint64_t u = 0; u < n_nodes; ++u) {
+            m0_xyz[3 * u + 2] = 1.0;
+        }
+        std::vector<TangentFrameNode> nodes(static_cast<std::size_t>(n_nodes));
+        TangentFrameDiagnostics frame_diag{};
+        check(build_tangent_frame(m0_xyz.data(), n_nodes, nodes.data(), &frame_diag) ==
+                  FrequencyDomainStatus::ok,
+              "3D FEM standing-wave tangent frame build failed");
+
+        std::vector<double> inv_mu0_ms_vol(static_cast<std::size_t>(n_nodes), 0.0);
+        std::vector<double> h_drive_re(static_cast<std::size_t>(2 * n_nodes), 0.0);
+        std::vector<double> h_drive_im(static_cast<std::size_t>(2 * n_nodes), 0.0);
+        std::vector<double> drive_re(static_cast<std::size_t>(2 * n_nodes), 0.0);
+        std::vector<double> drive_im(static_cast<std::size_t>(2 * n_nodes), 0.0);
+        for (std::uint64_t u = 0; u < n_nodes; ++u) {
+            inv_mu0_ms_vol[u] = 1.0 / (kMu0 * kMs * node_vol[u]);
+            const double x = coords[3 * u + 0];
+            const double hx = kHrf * std::cos(k1 * x);
+            const double h1 = hx * nodes[u].e1[0];
+            const double h2 = hx * nodes[u].e2[0];
+            h_drive_re[2 * u + 0] = h1;
+            h_drive_re[2 * u + 1] = h2;
+            // b = (+gamma0 * h2, -gamma0 * h1)
+            drive_re[2 * u + 0] = +kGamma0 * h2;
+            drive_re[2 * u + 1] = -kGamma0 * h1;
+        }
+
+        const double h_ext[3] = {0.0, 0.0, kH0};
+        const double u_axis[3] = {0.0, 0.0, 1.0};
+        const double freq_dc = 1.0;
+        if (std::system("rm -rf /tmp/fullmag_3d_fem_conv_test && mkdir -p /tmp/fullmag_3d_fem_conv_test") != 0) {}
+
+        DrivenFrequencyResponseLinearizationPhysics lin_phys{};
+        lin_phys.exchange_inv_mu0_ms_volume = inv_mu0_ms_vol.data();
+        lin_phys.exchange_inv_mu0_ms_volume_len = n_nodes;
+        lin_phys.h_drive_tangent_real = h_drive_re.data();
+        lin_phys.h_drive_tangent_real_len = 2 * n_nodes;
+        lin_phys.h_drive_tangent_imag = h_drive_im.data();
+        lin_phys.h_drive_tangent_imag_len = 2 * n_nodes;
+        lin_phys.observable_node_volumes_m3 = node_vol.data();
+        lin_phys.observable_node_volumes_m3_len = n_nodes;
+        lin_phys.excitation_kind = "spatial_rf_profile";
+
+        DrivenFrequencyResponseSolveRequest req{};
+        req.abi_version = kDrivenFrequencyResponseSolveRequestAbiVersion;
+        req.struct_size = sizeof(req);
+        req.output_directory = tmp_3d;
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.operator_request.node_count = n_nodes;
+        req.solve_request.operator_request.tangent_dof_count = 2 * n_nodes;
+        req.solve_request.operator_request.alpha = kAlpha;
+        req.solve_request.operator_request.gamma0 = kGamma0;
+        req.solve_request.frequencies_hz = &freq_dc;
+        req.solve_request.frequency_count = 1u;
+        req.solver_options.relative_tolerance = 1.0e-12;
+        req.solver_options.max_iterations = 512u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = n_nodes;
+        req.mfem_validation_problem.descriptor.full_dof_count = 3 * n_nodes;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 2 * n_nodes;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled = true;
+        req.mfem_validation_problem.descriptor.exchange_enabled = true;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = n_nodes;
+        req.mfem_validation_problem.layout.full_dof_count = 3 * n_nodes;
+        req.mfem_validation_problem.layout.tangent_dof_count = 2 * n_nodes;
+        req.mfem_validation_problem.nodes = nodes.data();
+        req.mfem_validation_problem.node_count = n_nodes;
+        req.mfem_validation_problem.exchange_edges = edges.data();
+        req.mfem_validation_problem.exchange_edge_count = edges.size();
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.uniaxial_anisotropy_axis = u_axis;
+        req.mfem_validation_problem.uniaxial_anisotropy_axis_value_count = 3u;
+        req.mfem_validation_problem.uniaxial_anisotropy_field_a_per_m = kHk;
+        req.mfem_validation_problem.observable_uniform_ms = kMs;
+        req.mfem_validation_problem.drive_real = drive_re.data();
+        req.mfem_validation_problem.drive_real_value_count = 2 * n_nodes;
+        req.mfem_validation_problem.drive_imag = drive_im.data();
+        req.mfem_validation_problem.drive_imag_value_count = 2 * n_nodes;
+        req.linearization_physics = &lin_phys;
+
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        check(st == FrequencyDomainStatus::ok, "3D FEM multi-element standing-wave solve failed");
+        release_driven_frequency_response_result(&res);
+
+        char sweep_path[512]{};
+        std::snprintf(sweep_path, sizeof(sweep_path), "%s/response/magnetic_response_sweep.v1.json", tmp_3d);
+        FILE *fp = std::fopen(sweep_path, "rb");
+        check(fp != nullptr, "3D FEM sweep json missing");
+        std::string sweep;
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+            sweep.append(buf, n);
+        }
+        std::fclose(fp);
+        const std::size_t tensor_pos = sweep.find("\"susceptibility_tensor\":[[");
+        check(tensor_pos != std::string::npos, "3D FEM sweep missing susceptibility_tensor");
+        double chi_re = 0.0, chi_im = 0.0;
+        check(std::sscanf(sweep.c_str() + tensor_pos + 26, "%lf,%lf", &chi_re, &chi_im) == 2,
+              "3D FEM susceptibility_tensor parse failed");
+        rel_errors[lvl] = std::abs(chi_re - chi_dc_exact) / chi_dc_exact;
+
+        // On lvl == 1 (288 3D tetrahedra, 117 nodes), also test non-collinear 3D spiral texture
+        // with exchange + Zeeman + uniaxial anisotropy + interfacial DMI + explicit block_jacobi!
+        if (lvl == 1) {
+            std::vector<double> tex_m0(static_cast<std::size_t>(n_nodes * 3), 0.0);
+            for (std::uint64_t u = 0; u < n_nodes; ++u) {
+                const double x = coords[3 * u + 0];
+                const double theta = 0.35 * std::sin(kPi * x / kLx);
+                tex_m0[3 * u + 0] = std::sin(theta);
+                tex_m0[3 * u + 1] = 0.0;
+                tex_m0[3 * u + 2] = std::cos(theta);
+            }
+            std::vector<TangentFrameNode> tex_nodes(static_cast<std::size_t>(n_nodes));
+            check(build_tangent_frame(tex_m0.data(), n_nodes, tex_nodes.data(), &frame_diag) ==
+                      FrequencyDomainStatus::ok,
+                  "3D textured spiral tangent frame build failed");
+            for (std::uint64_t u = 0; u < n_nodes; ++u) {
+                const double hy = kHrf;
+                const double h1 = hy * tex_nodes[u].e1[1];
+                const double h2 = hy * tex_nodes[u].e2[1];
+                h_drive_re[2 * u + 0] = h1;
+                h_drive_re[2 * u + 1] = h2;
+                drive_re[2 * u + 0] = +kGamma0 * h2;
+                drive_re[2 * u + 1] = -kGamma0 * h1;
+            }
+            const double freq_rf = (kGamma0 * (kH0 + kHk)) / (2.0 * kPi);
+            DrivenFrequencyResponseSolveRequest tex_req = req;
+            tex_req.reserved_contract_flags =
+                (FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI
+                 << FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT) &
+                FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK;
+            tex_req.solve_request.frequencies_hz = &freq_rf;
+            tex_req.mfem_validation_problem.descriptor.dmi_enabled = true;
+            tex_req.mfem_validation_problem.descriptor.element_count = dmi_elems.size();
+            tex_req.mfem_validation_problem.descriptor.element_node_count = 4u;
+            tex_req.mfem_validation_problem.nodes = tex_nodes.data();
+            tex_req.mfem_validation_problem.dmi_elements = dmi_elems.data();
+            tex_req.mfem_validation_problem.dmi_element_count = dmi_elems.size();
+            tex_req.mfem_validation_problem.dmi_lumped_mass = node_vol.data();
+            tex_req.mfem_validation_problem.dmi_lumped_mass_value_count = n_nodes;
+            tex_req.mfem_validation_problem.dmi_uniform_ms = kMs;
+
+            if (std::system("rm -rf /tmp/fullmag_3d_fem_conv_test/*") != 0) {}
+            DrivenFrequencyResponseSolveResult tex_res{};
+            const FrequencyDomainStatus tex_st = solve_driven_frequency_response(tex_req, &tex_res);
+            check(tex_st == FrequencyDomainStatus::ok,
+                  "3D textured spiral FEM solve with exchange + Zeeman + anisotropy + DMI + block_jacobi failed");
+            check(contains(tex_res.diagnostics_json, "\"complete\":true"),
+                  "3D textured spiral FEM solve must complete");
+            release_driven_frequency_response_result(&tex_res);
+
+            FILE *tfp = std::fopen(sweep_path, "rb");
+            check(tfp != nullptr, "3D textured spiral sweep json missing");
+            std::string tex_sweep;
+            while ((n = std::fread(buf, 1, sizeof(buf), tfp)) > 0) {
+                tex_sweep.append(buf, n);
+            }
+            std::fclose(tfp);
+            const std::size_t p_pos = tex_sweep.find("\"absorbed_power_density\":");
+            check(p_pos != std::string::npos, "3D textured spiral sweep missing absorbed_power_density");
+            double tex_p_abs = 0.0;
+            check(std::sscanf(tex_sweep.c_str() + p_pos + 25, "%lf", &tex_p_abs) == 1 && tex_p_abs > 0.0,
+                  "3D textured spiral FEM solve must produce positive physical absorbed_power_density");
+        }
+    }
+
+    if (std::system("rm -rf /tmp/fullmag_3d_fem_conv_test") != 0) {}
+    check(rel_errors[0] > rel_errors[1] && rel_errors[1] > rel_errors[2],
+          "3D FEM standing-spin-wave mesh refinement must converge monotonically (Nx=6 -> 12 -> 24)");
+    check(rel_errors[0] / rel_errors[1] > 3.2 && rel_errors[1] / rel_errors[2] > 3.2,
+          "3D FEM standing-spin-wave P1 mesh refinement must exhibit O(h^2) convergence rate");
+    check(rel_errors[2] < 5.0e-3,
+          "3D FEM 576-tetrahedron mesh must match analytical standing-spin-wave susceptibility within 0.5%");
+}
+
 } // namespace
 
 int main()
@@ -900,6 +1417,8 @@ int main()
     test_cpu_krylov_workspace_and_sparse_direct_symbolic_reuse();
     test_explicit_c_abi_contract_flags_encoding();
     test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu();
+    test_c_abi_v15_safety_strict_gpu_and_bfs_loop_guards();
+    test_multi_element_3d_fem_standing_spin_wave_mesh_convergence_and_textured_dmi();
 
     return 0;
 }
