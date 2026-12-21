@@ -14842,7 +14842,13 @@ mod tests {
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9, 2.0e9],
             },
-            solver_policy: None,
+            solver_policy: Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            }),
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -14955,7 +14961,16 @@ mod tests {
     #[cfg(not(feature = "fem-gpu"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
-        let problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9]);
+        let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         let plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -14984,6 +14999,15 @@ mod tests {
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         problem.energy_terms = vec![
             fullmag_ir::EnergyTermIR::Exchange,
             fullmag_ir::EnergyTermIR::BulkDmi { d: 2.5e-3 },
@@ -15319,7 +15343,16 @@ mod tests {
     #[cfg(not(feature = "fem-gpu"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
-        let problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9, 3.0e9]);
+        let mut problem = fem_frequency_response_validation_problem(vec![1.0e9, 2.0e9, 3.0e9]);
+        if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut problem.study {
+            *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+                method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+                preconditioner: None,
+                rtol: None,
+                max_iterations: None,
+                restart_iterations: None,
+            });
+        }
         let plan = fullmag_plan::plan(&problem).expect("frequency response should plan");
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
