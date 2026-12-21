@@ -24,7 +24,12 @@ try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise RuntimeError('invalid backend build lock')
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("backend build lock is busy, no checks were run for this command. "
+              "Retry after package build or maintenance finishes.", file=sys.stderr)
+        sys.exit(75)
     temp = root / 'verification' / 'authoring-contracts' / 'tmp'
     temp.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
@@ -53,6 +58,8 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
     if woodpile:
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
+        paths.append(selected / 'examples/fem_woodpile_ni_28.py')
+        paths.append(selected / 'tests/fixtures/runtime/accepted-fem-preparation-run-v2.json')
         paths.extend((selected / 'tests/fem_woodpile_validation').glob('*.py'))
     if bdmm:
         paths.extend(selected / 'examples' / 'validation' / name for name in (
@@ -184,7 +191,8 @@ def _woodpile_commands():
     tests = tuple(
         (*discover, 'packages/fullmag-py/tests', '-p', module)
         for module in ('test_cad_entities.py', 'test_cad_measurements.py',
-                       'test_woodpile_geometry.py', 'test_fem_magnetization_order.py',
+                       'test_woodpile_geometry.py', 'test_fem_magnetization_order.py', 'test_live_command_preparation.py',
+                       'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py',
                        'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
                        'test_mesh_bulk_fields.py',
                        'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
@@ -201,11 +209,22 @@ def _woodpile_commands():
         'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
-                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py')),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_native_comparison.py')),
         'woodpile-relaxation-contracts': ((*native, 'tests/fem_woodpile_validation/relaxation_contracts.py'),),
         'woodpile-ledger-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              *cargo[1:], 'fullmag-session', '--lib', '-j1', '--', '--test-threads=1',
+             'accepted_stage_', 'accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer',
+             'accepted_stage_replay_rejects_corrupt_pointer_and_task_under_shared_fence',
+             'accepted_stage_first_publish_preserves_uncertain_directory_barrier',
+             'accepted_stage_receipt_rejects_fifo_and_symlink_task_sources',
+             'journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat',
+             'writer::tests::publication_barriers_for_writer_acquisition_and_release',
+             'host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs',
+             'host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot',
+             'coordinator_journal_is_contiguous_idempotent_and_terminal_fenced',
+             'task_preparation_receipt_is_scoped_immutable_and_replayable',
              'inventory_polling_shares_the_launch_reader', 'inventory_polling_never_recreates',
              'compute_node_observation_', 'read_transaction_reuses_shared_fence_without_owner_writes',
              'preparation_retry_requires_the_exact_failed_attempt_and_sequence',
@@ -220,7 +239,54 @@ def _woodpile_commands():
              'host_admission_retries_when_ledger_writer_is_temporarily_busy',
              'missing_compute_node_sample_defers_host_admission', 'required_current_snapshot_',
              'current_snapshot_requires_the_active_shared_host_inventory_owner',
-             'snapshot_from_previous_boot_defers_host_admission', 'stale_compute_node_sample_defers_admission'),
+             'snapshot_from_previous_boot_defers_host_admission', 'stale_compute_node_sample_defers_admission',
+             'no_spawn_genesis_recovers_only_exact_immutable_admission_and_replays',
+             'accepted_task_stop_waits_for_writer_before_recovery_without_duplicating_stop',
+             'prepare_and_start_rehydration_', 'prepare_and_start_rehydration_refuse_completion_changed_after_publication',
+             'prepare_and_start_rehydration_preserve_busy_and_bounded_wait_under_foreign_writer',
+             'prepare_and_start_rehydration_share_readers_and_pin_owned_writer_without_heartbeat',
+             'readiness_shares_readers_and_reuses_the_callers_writer_without_heartbeats',
+             'shared_frontier_rechecks_completion_after_the_producer_finishes',
+             'stale_successful_attempt_or_epoch_cannot_authorize_new_consumer'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-scheduler', '-j1', '--', '--test-threads=1',
+             'reaped_worker_waits_past_scheduler_poll_and_settles_without_replay',
+             'reaped_child_receipt_survives_unacknowledged_final_heartbeat',
+             'started_solver_exit_137_does_not_schedule_automatic_retry',
+             'host_bound_pre_spawn_retries_writer_busy_without_re_admission'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '-j1', '--', '--test-threads=1',
+             'live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it',
+             'live_view_continuity_rejected_final_fence_preserves_the_current_snapshot_and_receipt',
+             'accepted_commit_ignores_busy_live_journal_and_legacy_commit_still_uses_it',
+             'final_attempt_fence_rechecks_identity_after_short_native_writer_contention',
+             'optional_journal_pending_does_not_bypass_publication_resource_cas',
+             'retryable_store_contention_keeps_the_normal_live_poll_period',
+             'failed_native_preparation_surfaces_and_retries_without_a_catalog_change',
+             'compute_prepares_replacement_view_for_the_exact_admitted_run',
+             'task_failure_', 'stage_recovery_', 'retry_action_is_bound_to_the_exact_preparation_failure',
+             'operator_retries_only_the_failed_eigen_stage_and_keeps_relax_output',
+             'preclaim_cancellation_completes_bound_command_and_keeps_workspace_open',
+             'busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease',
+             'busy_gpu_retirement_replay_keeps_the_commitment_for_retry',
+             'router_v2::handlers::sessions::gpu_reservation::observation_tests::',
+             'gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gpu',
+             'gpu_reservation_put_and_delete_preserve_old_lease_across_failed_commit_under_concurrent_contention',
+             'gpu_reservation_put_and_delete_reject_stale_scope_and_deleted_context_preserving_reimported_lease',
+             'delete_replace_and_import_preserve_session_when_both_gpu_release_and_durable_marker_fail',
+             'gpu_to_gpu_session_replace_post_handoff_failure_rolls_back_atomically_and_skips_redundant_release',
+             'gpu_reservation_put_same_gpu_cross_instance_commit_failure_restores_prior_lease',
+             'adopted_legacy_gpu_lease_released_by_delete_session_replace_to_cpu_and_fms_reimport',
+             'delete_session_survives_http_future_cancellation_after_gpu_release_closing_ws_and_removing_session',
+             'gpu_reservation_get_reconciles_pending_delete_without_renewing_stale_lease',
+             'gpu_reservation_post_commit_release_failure_returns_500_and_reconciles_idempotently',
+             'shared_ledger_old_generation_gpu_operations_never_touch_newer_generation_same_session_id',
+             'gpu_reservation_legacy_isolation_adopted_cleanup_and_put_conflict_no_zombie_rollback'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runner', '--lib', '-j1', '--', '--test-threads=1',
+             'gpu_reservations::tests::bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases',
+             'gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file',
+             'gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock'),
         ),
         'woodpile-rust-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
@@ -378,7 +444,7 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if scope in ('static-field-probes', 'woodpile-rust-contracts') and '/root/.cargo/bin/cargo' in command:
+    if scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts') and '/root/.cargo/bin/cargo' in command:
         return 2 * 60 * 60
     return 30 * 60
 
@@ -774,6 +840,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             outputs.append((result.stdout, result.stderr))
             if result.returncode:
                 exit_code = result.returncode
+                if exit_code == 75 and b'backend build lock is busy' in result.stderr:
+                    operation['receipt']['error'] = 'Backend build lock busy before command, retry after package maintenance'
+                    operation['receipt']['blocked_command_index'] = len(outputs) - 1
                 break
             output = result.stdout.decode('utf-8', 'replace')
             if ('/root/.cargo/bin/cargo' in command

@@ -8,6 +8,31 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
+    def test_authoring_verification_reports_a_busy_backend_without_running_the_command(self):
+        import fcntl
+        import subprocess
+        import tempfile
+        import docker_authoring_contract_checks as authoring
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "executed"
+            script = authoring.CHECK_SCRIPT.replace("pathlib.Path('/build')", f"pathlib.Path({directory!r})")
+            with (root / ".fullmag-backend-runtime.lock").open("xb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, sys.executable, "-B", "-c",
+                     f"from pathlib import Path; Path({str(marker)!r}).touch()"],
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn("backend build lock is busy", result.stderr)
+                self.assertIn("no checks were run", result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse((root / "verification").exists())
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
 
@@ -738,6 +763,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             self.assertEqual(self.dispatch(recipe + '; echo BAD').returncode, 2)
         inputs = authoring._source_hashes(Path(__file__).resolve().parents[1], woodpile=True)
         self.assertIn("examples/fem_woodpile_mesh_qa.py", inputs)
+        self.assertIn("examples/fem_woodpile_ni_28.py", inputs)
         commands = dict(checks.WOODPILE_COMMANDS)
         for path in ("src/kernel/api/ControlRoomApi.ts", "src/kernel/resources/geometryLifecycleResources.ts",
                      "src/modules/viewport-3d/layers/localMeshPicking.test.ts",
@@ -754,6 +780,40 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertIn("--no-score", doctor)
         self.assertIn("--no-supply-chain", doctor)
         self.assertFalse(any("@latest" in arg for arg in doctor))
+        ledger = authoring.WOODPILE_COMMANDS['woodpile-ledger-contracts']
+        for target, case in (
+            ("fullmag-runner", "gpu_reservations::tests::bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases"),
+            ("fullmag-runner", "gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file"),
+            ("fullmag-runner", "gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock"),
+            ("fullmag-api", "busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease"),
+            ("fullmag-api", "busy_gpu_retirement_replay_keeps_the_commitment_for_retry"),
+            ("fullmag-api", "router_v2::handlers::sessions::gpu_reservation::observation_tests::"),
+            ("fullmag-api", "gpu_reservation_put_and_delete_preserve_old_lease_across_failed_commit_under_concurrent_contention"),
+            ("fullmag-api", "gpu_reservation_put_and_delete_reject_stale_scope_and_deleted_context_preserving_reimported_lease"),
+            ("fullmag-api", "delete_replace_and_import_preserve_session_when_both_gpu_release_and_durable_marker_fail"),
+            ("fullmag-api", "gpu_to_gpu_session_replace_post_handoff_failure_rolls_back_atomically_and_skips_redundant_release"),
+            ("fullmag-api", "gpu_reservation_put_same_gpu_cross_instance_commit_failure_restores_prior_lease"),
+            ("fullmag-api", "adopted_legacy_gpu_lease_released_by_delete_session_replace_to_cpu_and_fms_reimport"),
+            ("fullmag-api", "delete_session_survives_http_future_cancellation_after_gpu_release_closing_ws_and_removing_session"),
+            ("fullmag-api", "shared_ledger_old_generation_gpu_operations_never_touch_newer_generation_same_session_id"),
+            ("fullmag-runtime-control", "readiness_shares_readers_and_reuses_the_callers_writer_without_heartbeats"),
+            ("fullmag-runtime-control", "no_spawn_genesis_recovers_only_exact_immutable_admission_and_replays"),
+            ("fullmag-runtime-control", "prepare_and_start_rehydration_"),
+            ("fullmag-session", "accepted_stage_"),
+            ("fullmag-session", "journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat"),
+            ("fullmag-session", "writer::tests::publication_barriers_for_writer_acquisition_and_release"),
+            ("fullmag-session", "host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs"),
+            ("fullmag-session", "host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot"),
+            ("fullmag-runtime-control", "shared_frontier_rechecks_completion_after_the_producer_finishes"),
+            ("fullmag-api-accepted-scheduler", "reaped_worker_waits_past_scheduler_poll_and_settles_without_replay"),
+            ("fullmag-api", "live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it"),
+            ("fullmag-api", "live_view_continuity_rejected_final_fence_preserves_the_current_snapshot_and_receipt"),
+            ("fullmag-api", "failed_native_preparation_surfaces_and_retries_without_a_catalog_change"),
+            ("fullmag-api", "operator_retries_only_the_failed_eigen_stage_and_keeps_relax_output"),
+        ):
+            self.assertTrue(any(target in cmd and case in cmd for cmd in ledger), case)
+        self.assertIn("tests/fixtures/runtime/accepted-fem-preparation-run-v2.json", inputs)
+        self.assertIn("src/kernel/layout/stageRecoveryPresentation.test.ts", commands["vitest"])
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
         for command in rust:
@@ -791,7 +851,9 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertEqual(api[1:5], ('-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE'))
         python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
         self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
-        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_mesh_section.py',
+        self.assertTrue(any('test_live_command_preparation.py' in cmd for cmd in python))
+        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py',
+                       'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py', 'test_mesh_section.py',
                        'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))
         for device in ('cpu', 'gpu'):
