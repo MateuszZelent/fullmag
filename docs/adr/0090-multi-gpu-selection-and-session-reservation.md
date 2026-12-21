@@ -64,6 +64,14 @@ obsługi żądań. Limit wynosi 250 ms na próbę przejęcia blokady plikowej
 zasobu sesji. Lokalny klient Python czeka do 5 s. Harmonogram obliczeń
 zachowuje własne ograniczenia czasu.
 
+Żądania GET, PUT i DELETE rezerwacji zachowują wskazaną sesję oraz
+obie wersje jej kontekstu również w zadaniu wykonującym operację.
+Rozłączenie klienta przed przejęciem blokady przejścia sesji anuluje
+oczekiwanie. Po wejściu w sekcję krytyczną to zadanie zachowuje blokadę
+do zakończenia zapisu, wycofania lub oznaczenia zaległej operacji.
+Kolejna rezerwacja tej samej sesji czeka, aż poprzedni zapis zostanie
+rozstrzygnięty. Utrata odpowiedzi wymaga odczytu bieżącego stanu.
+
 Przy `DELETE /v2/sessions/current/gpu-reservation` ze stanem na dysku
 rejestr najpierw identyfikuje dokładne rezerwacje przypisane do danej
 generacji oraz jawnie przejęte starsze wpisy. Błąd na tym etapie zachowuje

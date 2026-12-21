@@ -31,6 +31,40 @@ use crate::{
     types::{AppState, PendingGpuReservationReconcile},
 };
 
+type GpuRequestResult = Result<Json<SessionGpuReservationResource>, ApiError>;
+type GpuClient = tokio::sync::oneshot::Sender<()>;
+
+// A blocking ledger operation outlives a cancelled HTTP future. Keep the
+// transition, scene commit and rollback in the same task as its continuation.
+// The receiver belongs to HTTP. Closing it only cancels admission to the next
+// critical section, never the one already writing the scene or ledger.
+async fn finish_gpu_request<F>(
+    operation: impl FnOnce(GpuClient) -> F,
+) -> GpuRequestResult
+where
+    F: std::future::Future<Output = GpuRequestResult> + Send + 'static,
+{
+    use crate::router_v2::middleware::{
+        session_scope::bind_current_session_scope, session_target::bind_current_session_target,
+    };
+    let (client, waiter) = tokio::sync::oneshot::channel();
+    let task = bind_current_session_target(bind_current_session_scope(operation(client)));
+    let result = tokio::spawn(Box::pin(task)).await;
+    drop(waiter);
+    result.map_err(|error| ApiError::internal(format!("GPU session task failed: {error}")))?
+}
+
+async fn gpu_transition<'a>(
+    state: &'a AppState,
+    client: &mut GpuClient,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, ApiError> {
+    tokio::select! {
+        biased;
+        _ = client.closed() => Err(ApiError::internal("GPU request disconnected before admission")),
+        guard = state.current_live_session_transition.lock() => Ok(guard),
+    }
+}
+
 fn build_validated_selection_request(
     session_id: &str,
     session_name: &str,
@@ -670,6 +704,17 @@ pub async fn get_session_gpu_reservation(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SessionGpuReservationResource>, ApiError> {
     let request_context = crate::capture_current_live_read_context(&state).await?;
+    finish_gpu_request(move |client| {
+        get_gpu_transaction(state, request_context, client)
+    })
+    .await
+}
+
+async fn get_gpu_transaction(
+    state: Arc<AppState>,
+    request_context: crate::types::CurrentLiveRequestContext,
+    mut client: GpuClient,
+) -> GpuRequestResult {
     let expected_context_id = state.bound_session.context_id;
     let session_id = request_context.session_id.clone();
 
@@ -677,7 +722,7 @@ pub async fn get_session_gpu_reservation(
     // pending post-commit reconciliation (including 1-lease `ReleaseAllForSession`),
     // persisted scene-vs-registry reconciliation after restart, and lease
     // lookup/renewal can never interleave with a racing PUT or DELETE.
-    let session_transition = state.current_live_session_transition.lock().await;
+    let session_transition = gpu_transition(&state, &mut client).await?;
     ensure_bound_context_is_active(&state, &session_id, expected_context_id)?;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     let own_scope_epoch = format!(
@@ -819,6 +864,18 @@ pub async fn put_session_gpu_reservation(
     Json(req): Json<SessionGpuReservationRequest>,
 ) -> Result<Json<SessionGpuReservationResource>, ApiError> {
     let request_context = crate::capture_current_live_request_context(&state).await?;
+    finish_gpu_request(move |client| {
+        put_gpu_transaction(state, req, request_context, client)
+    })
+    .await
+}
+
+async fn put_gpu_transaction(
+    state: Arc<AppState>,
+    req: SessionGpuReservationRequest,
+    request_context: crate::types::CurrentLiveRequestContext,
+    mut client: GpuClient,
+) -> GpuRequestResult {
     let expected_context_id = state.bound_session.context_id;
     let expected_epoch = request_context.session_epoch;
     let (session_id, session_name, needs_scene_load) = {
@@ -851,7 +908,7 @@ pub async fn put_session_gpu_reservation(
     if state.pending_gpu_reservation_reconcile.read().await.is_some()
         || has_pending_session_recovery(&state, &session_id, &own_scope_epoch).await?
     {
-        let session_transition = state.current_live_session_transition.lock().await;
+        let session_transition = gpu_transition(&state, &mut client).await?;
         if state.current_live_session_epoch.load(Ordering::Acquire) != expected_epoch {
             return Err(ApiError::conflict_with_code(
                 "request_context_stale",
@@ -882,7 +939,7 @@ pub async fn put_session_gpu_reservation(
         let snapshot = discover_platform_gpu_inventory(&state).await?;
         let decision = select_gpu(&snapshot, &selection_request).map_err(map_selection_error)?;
 
-        let session_transition = state.current_live_session_transition.lock().await;
+        let session_transition = gpu_transition(&state, &mut client).await?;
         if state.current_live_session_epoch.load(Ordering::Acquire) != expected_epoch {
             return Err(ApiError::conflict_with_code(
                 "request_context_stale",
@@ -1348,6 +1405,17 @@ pub async fn delete_session_gpu_reservation(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SessionGpuReservationResource>, ApiError> {
     let request_context = crate::capture_current_live_request_context(&state).await?;
+    finish_gpu_request(move |client| {
+        delete_gpu_transaction(state, request_context, client)
+    })
+    .await
+}
+
+async fn delete_gpu_transaction(
+    state: Arc<AppState>,
+    request_context: crate::types::CurrentLiveRequestContext,
+    mut client: GpuClient,
+) -> GpuRequestResult {
     let expected_context_id = state.bound_session.context_id;
     let expected_epoch = request_context.session_epoch;
     let session_id = request_context.session_id.clone();
@@ -1364,7 +1432,7 @@ pub async fn delete_session_gpu_reservation(
             .await?;
     }
 
-    let session_transition = state.current_live_session_transition.lock().await;
+    let session_transition = gpu_transition(&state, &mut client).await?;
     if state.current_live_session_epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(ApiError::conflict_with_code(
             "request_context_stale",
@@ -1814,6 +1882,98 @@ mod observation_tests {
         assert!(watchdog.join().unwrap());
     }
 
+    fn provide_gpu(state: &AppState, uuid: &str) {
+        *state.test_gpu_inventory_override.lock().unwrap() =
+            Some(vec![fullmag_runner::gpu_inventory::GpuInventoryDevice {
+                uuid: uuid.to_string(),
+                host_index: 0,
+                cuda_ordinal: Some(0),
+                name: "test GPU".into(),
+                pci_bus_id: "0000:01:00.0".into(),
+                compute_capability: "8.6".into(),
+                compute_capability_major: 8,
+                compute_capability_minor: 6,
+                memory_total_bytes: 4096,
+                memory_free_bytes: 4096,
+                memory_used_bytes: 0,
+                utilization_gpu_percent: 0.0,
+                utilization_memory_percent: 0.0,
+                temperature_c: None,
+                arch_compatible: true,
+                arch_compatibility_reason: None,
+                policy_allowed: true,
+                reservation: None,
+            }]);
+    }
+
+    #[tokio::test]
+    async fn disconnected_delete_stays_serialized_through_the_next_put_in_the_same_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let state = reserved_session(GpuReservationRegistry::open(&path)).await;
+        {
+            let mut current = state.current_live_state.write().await;
+            let scene = current.as_mut().unwrap().scene_document.as_mut().unwrap();
+            scene.study.requested_device = "gpu".into();
+        }
+        let epoch = generation(&state);
+        let old = reserve(&state, &epoch);
+        *state.active_gpu_reservation_target.write().await =
+            Some(PendingReservationTarget::from_record(&old));
+        provide_gpu(&state, &old.gpu_uuid);
+
+        // Pause inside the admitted scene transaction, then detach its HTTP
+        // waiter. A second request must not overtake any of the ledger writes.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *state.before_scene_commit_hook.lock().await = Some(crate::types::BeforeSceneCommitHook {
+            target_session_id: old.owner_id.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fail_with_message: None,
+        });
+        let delete = tokio::spawn(delete_session_gpu_reservation(State(state.clone())));
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+        *state.before_scene_commit_hook.lock().await = None;
+        delete.abort();
+        assert!(delete.await.unwrap_err().is_cancelled());
+        assert!(state.current_live_session_transition.try_lock().is_err(),
+                "dropping HTTP released the transition before DELETE completed");
+        let put = put_session_gpu_reservation(
+            State(state.clone()),
+            Json(serde_json::from_value(serde_json::json!({"selector": "any_compatible"})).unwrap()),
+        );
+        tokio::pin!(put);
+        tokio::select! {
+            biased;
+            result = &mut put => panic!("PUT overtook an admitted DELETE: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        resume.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(5), put)
+            .await.expect("PUT failed to acquire the transition").unwrap();
+        let new_id = response.0.reservation.unwrap().reservation_id;
+        assert_ne!(new_id, old.reservation_id);
+        let peer = GpuReservationRegistry::open(path);
+        assert!(state.pending_gpu_reservation_reconcile.read().await.is_none());
+        assert!(!peer.has_pending_owner_release(old.owner_kind, &old.owner_id));
+        let active = peer.list_active().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].reservation_id, new_id);
+        assert_eq!(active[0].owner_generation.as_deref(), Some(epoch.as_str()));
+    }
+
+    #[tokio::test]
+    async fn disconnected_waiter_cannot_start_a_new_gpu_mutation_after_admission_reopens() {
+        let state = cpu_session(GpuReservationRegistry::in_memory()).await;
+        let held = state.current_live_session_transition.lock().await;
+        let (mut client, waiter) = tokio::sync::oneshot::channel();
+        drop(waiter);
+        drop(held);
+        assert!(gpu_transition(&state, &mut client).await.is_err());
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+    }
+
     #[tokio::test]
     async fn dropped_request_still_queues_its_failed_captured_release() {
         let dir = tempfile::tempdir().unwrap();
@@ -2163,27 +2323,7 @@ mod observation_tests {
         let path = dir.path().join("gpu-reservations.v1.json");
         let state = cpu_session(GpuReservationRegistry::open(&path)).await;
         let observed = reserve(&state, "api:1");
-        *state.test_gpu_inventory_override.lock().unwrap() =
-            Some(vec![fullmag_runner::gpu_inventory::GpuInventoryDevice {
-                uuid: observed.gpu_uuid.clone(),
-                host_index: 0,
-                cuda_ordinal: Some(0),
-                name: "test GPU".into(),
-                pci_bus_id: "0000:01:00.0".into(),
-                compute_capability: "8.6".into(),
-                compute_capability_major: 8,
-                compute_capability_minor: 6,
-                memory_total_bytes: 4096,
-                memory_free_bytes: 4096,
-                memory_used_bytes: 0,
-                utilization_gpu_percent: 0.0,
-                utilization_memory_percent: 0.0,
-                temperature_c: None,
-                arch_compatible: true,
-                arch_compatibility_reason: None,
-                policy_allowed: true,
-                reservation: None,
-            }]);
+        provide_gpu(&state, &observed.gpu_uuid);
         for invalid in [b"{".as_slice(), b"", b"  \n"] {
             std::fs::write(&path, invalid).unwrap();
             assert!(renew_observed_session_lease(&state, observed.clone()).await.is_err());

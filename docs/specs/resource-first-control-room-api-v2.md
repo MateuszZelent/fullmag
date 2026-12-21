@@ -1034,7 +1034,11 @@ per file lock acquisition, including session teardown and its retry. If
 release cannot be confirmed or queued durably, the session stays open for
 retry. Only an absent ledger is initialized as empty. A truncated ledger is
 preserved and reported as unavailable. The lock budget excludes the rest of
-the HTTP exchange and solver admission.
+the HTTP exchange and solver admission. A disconnected GPU reservation
+request is cancelled while waiting to enter a session transition. An
+admitted transition keeps the original session target and both epochs
+until its update or rollback finishes, including blocking ledger work.
+After a lost response, read the session reservation before retrying.
 
 `status.capabilities.active_lane` is the planner-owned operation snapshot for
 the current session. It carries authored ProblemIR intent, the effective

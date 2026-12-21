@@ -156,6 +156,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::create::tests::busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_retirement::tests::busy_gpu_retirement_replay_keeps_the_commitment_for_retry -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::middleware::session_scope::tests::owned_session_task_retains_both_request_fences -- --exact || failed=1
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/gpu-observation.log" || failed=1
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/gpu-observation.log" || failed=1
           exit "$failed"
