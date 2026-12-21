@@ -5,25 +5,45 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/shared/ui/Dialog";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
+import { buildTemplateProjectSource, type ProjectCreator } from "../model/scriptProject";
+import { templateScriptFileName } from "../model/templates";
+import type { ComputeProbeState, SolverKind } from "../model/types";
+import { CreateProjectAction } from "../ui/CreateProjectAction";
 import { libraryPreferences, useLibraryPreferences } from "./libraryPreferences";
-import { completedSteps, type Lesson } from "./LearnSection.lessons";
+import { completedSteps, resolveLessonStep, type Lesson } from "./LearnSection.lessons";
 import { inspectStudy, LibraryHeader, StudyModel, studyById } from "./LibraryStudy";
 
-export function LessonView({ lesson, onClose }: {
+const SOLVER_OPTIONS = [
+  { label: "FDM", value: "FDM" },
+  { label: "FEM", value: "FEM" },
+] as const;
+
+export function LessonView({
+  lesson,
+  initialSolver,
+  compute = null,
+  projectCreator = null,
+  onClose,
+}: {
   readonly lesson: Lesson;
+  readonly initialSolver?: SolverKind;
+  readonly compute?: ComputeProbeState;
+  readonly projectCreator?: ProjectCreator | null;
   readonly onClose: () => void;
 }) {
   const { progress } = useLibraryPreferences();
   const completed = completedSteps(lesson, progress);
   const study = studyById(lesson.studyId);
+  const [solver, setSolver] = useState<SolverKind>(initialSolver ?? study?.solver ?? "FDM");
   const max = lesson.steps.length;
   const [current, setCurrent] = useState(completed === max ? 0 : completed);
   const [answer, setAnswer] = useState<string | null>(null);
   const [finished, setFinished] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
   const index = Math.min(current, completed);
-  const step = lesson.steps[index];
+  const step = resolveLessonStep(lesson.steps[index], solver);
   const correct = answer === step.correct;
   const goTo = (next: number) => {
     setCurrent(next);
@@ -47,12 +67,31 @@ export function LessonView({ lesson, onClose }: {
       <Button className="fm-library-back" onClick={onClose} size="sm" type="button" variant="ghost">
         <ArrowLeft aria-hidden="true" data-icon="inline-start" size={15} />All lessons
       </Button>
-      <LibraryHeader description={`${lesson.level} · ${lesson.minutes} min`} title={lesson.title}>
+      <LibraryHeader description={`${lesson.level} · ${lesson.minutes} min · FDM & FEM`} title={lesson.title}>
+        <SegmentedControl
+          aria-label="Lesson discretization"
+          onValueChange={(nextSolver) => {
+            setSolver(nextSolver);
+            setAnswer(null);
+          }}
+          options={SOLVER_OPTIONS}
+          value={solver}
+        />
         {study && (
-          <Button onClick={() => inspectStudy(study.id)} type="button">
+          <Button onClick={() => inspectStudy(study.id, solver)} type="button">
             <LayoutGrid aria-hidden="true" data-icon="inline-start" size={16} />Study template
           </Button>
         )}
+        {study && projectCreator ? (
+          <CreateProjectAction
+            compute={compute}
+            creator={projectCreator}
+            initialSolver={solver}
+            label="Use template"
+            source={buildTemplateProjectSource(study, solver)}
+            template={study}
+          />
+        ) : null}
       </LibraryHeader>
       <div className="fm-library-detail">
         <nav className="fm-library-panel fm-library-stack fm-library-pad fm-library-steps" aria-label="Lesson steps">
@@ -78,8 +117,14 @@ export function LessonView({ lesson, onClose }: {
           })}
         </nav>
         <section className="fm-library-panel">
-          {study && <StudyModel className="fm-library-model--lesson" showSolver study={study} />}
+          {study && <StudyModel className="fm-library-model--lesson" showSolver solver={solver} study={study} />}
           <div className="fm-library-stack fm-library-pad">
+            <div className="fm-library-note" data-solver={solver}>
+              <span>
+                <strong>{solver} mode:</strong> {lesson.solverNotes[solver]}
+                {study ? <> (<code>{templateScriptFileName(study, solver)}</code>)</> : null}
+              </span>
+            </div>
             <span className="fm-library-hint">Step {index + 1} of {max}</span>
             <h2 ref={title} tabIndex={-1}>{step.title}</h2>
             <p>{step.body}</p>
@@ -122,11 +167,11 @@ export function LessonView({ lesson, onClose }: {
         <DialogContent>
           <DialogHeader>
             <DialogTitle><BadgeCheck aria-hidden="true" size={22} /> Lesson complete</DialogTitle>
-            <DialogDescription>You completed all {max} steps of {lesson.title}. Open the example or choose another lesson.</DialogDescription>
+            <DialogDescription>You completed all {max} steps of {lesson.title} ({solver}). Open the example or choose another lesson.</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button onClick={onClose} type="button">Back to Learn</Button>
-            {study && <Button onClick={() => inspectStudy(study.id)} type="button" variant="primary">Open template</Button>}
+            {study && <Button onClick={() => inspectStudy(study.id, solver)} type="button" variant="primary">Open template ({solver})</Button>}
           </DialogFooter>
         </DialogContent>
       </Dialog>

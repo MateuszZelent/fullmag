@@ -1,4 +1,5 @@
-import type { StudyTemplate } from "../model/templates";
+import { templateVariant, type StudyTemplate } from "../model/templates";
+import type { SolverKind } from "../model/types";
 
 const featuredStudies: Readonly<Record<string, string>> = {
   "vortex-gyration": "Pulsed excitation in a Permalloy disc",
@@ -23,13 +24,20 @@ const rank = (study: StudyTemplate) => {
 
 export function matchStudy(study: StudyTemplate, query: string) {
   return [
-    study.id, study.name, study.solver, study.description, study.reference, studyCaption(study),
-    ...study.model.map(({ label, value }) => `${label} ${value}`),
+    study.id, study.name, ...study.supportedSolvers, study.description, study.reference, studyCaption(study),
+    study.variants.FDM.note, study.variants.FEM.note,
+    ...study.variants.FDM.model.map(({ label, value }) => `${label} ${value}`),
+    ...study.variants.FEM.model.map(({ label, value }) => `${label} ${value}`),
   ].join(" ").toLowerCase().includes(query.trim().toLowerCase());
 }
 
-export function orderStudies(a: StudyTemplate, b: StudyTemplate, sort: string) {
+export function orderStudies(a: StudyTemplate, b: StudyTemplate, sort: string, solver?: SolverKind | null) {
   if (sort === "name") return a.name.localeCompare(b.name, "en-US");
-  if (sort === "time") return a.estimate.gpuMinutes - b.estimate.gpuMinutes;
+  if (sort === "time") {
+    return (
+      templateVariant(a, solver ?? a.solver).estimate.gpuMinutes -
+      templateVariant(b, solver ?? b.solver).estimate.gpuMinutes
+    );
+  }
   return rank(a) - rank(b);
 }
