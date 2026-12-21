@@ -263,12 +263,12 @@ area $0\;\mathrm{mT}$).
 Measured December 2026 FDM CUDA FP64 results (`NVIDIA GeForce RTX 4080 SUPER`, `fallback_count = 0`,
 zero hot-loop H2D/D2H transfers):
 
-| Sweep axis & mode | Analytical oracle | Measured $|H_c|$ [$\mathrm{mT}$] | Measured $|M_r|$ | Measured area [$\mathrm{mT}$] | Notes |
+| Sweep axis & mode | Analytical oracle | Measured $\lvert H_c\rvert$ [$\mathrm{mT}$] | Measured $\lvert M_r\rvert$ | Measured area [$\mathrm{mT}$] | Notes |
 |---|---|---:|---:|---:|---|
 | **Easy axis, `supervisor="off"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | locked | `1.0000` | `0.00` | Trapped on zero-torque saddle ($E_{\mathrm{tot}}(-160) = +11.31\;\mathrm{aJ}$) |
 | **Easy axis, `supervisor="auto"`** | $100.0\;\mathrm{mT}$, area $400.0\;\mathrm{mT}$ | `98.44` (`-1.56%`) | `1.0000` | `393.75` | Stage A $k=0 + k_1$ escape + Stage B $150\;\mathrm{K}$ kick near vanishing barrier |
 | **Easy axis, `supervisor="pbc_realistic"`** | Polycrystalline Voronoi ($25\;\mathrm{nm}$) | `96.56` | `1.0000` | `386.22` | Physical grain softening (`-3.44%`), seed asymmetry $+0.625\;\mathrm{mT}$ |
-| **Hard axis, `supervisor="off"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | locked | `1.0000` | `0.00` | Trapped on co-aligned pitchfork saddle for $|H_y| < H_K$ |
+| **Hard axis, `supervisor="off"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | locked | `1.0000` | `0.00` | Trapped on co-aligned pitchfork saddle for $\lvert H_y\rvert < H_K$ |
 | **Hard axis, `supervisor="auto"`** | $0.0\;\mathrm{mT}$, linear $m_y = H_y/H_K$ | `0.0170` | `0.0002` | `0.228` | Detector 4b escapes unloading saddle; $< 0.4\%$ error vs $H_y/H_K$ across $[-95, +95]\;\mathrm{mT}$ |
 | **Hard axis, `supervisor="pbc_realistic"`** | Polycrystalline linear ramp | `0.2532` | `0.0025` | `0.283` | Smooth grain-induced tilt (`0` saddle escapes needed) |
 
