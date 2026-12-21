@@ -2629,6 +2629,13 @@ def _parser() -> argparse.ArgumentParser:
     reattest.add_argument("--expected-host-device", type=int, required=True)
     reattest.add_argument("--apply", action="store_true")
     reattest.add_argument("--interrupted-iteration", help="exact absent helper iteration to reconcile after an abrupt host stop")
+    observe_start = subparsers.add_parser(
+        "observe-pending-development", help="Observe an interrupted Linux GUI start under its original live lease")
+    observe_start.add_argument("--source-root", type=Path, required=True)
+    observe_start.add_argument("--port", type=int, required=True)
+    for pin in ("attempt", "config-sha256", "receipt-sha256", "helper-container-id"):
+        observe_start.add_argument("--" + pin, required=True)
+    observe_start.add_argument("--apply", action="store_true")
     resume_parser = subparsers.add_parser("resume-volume", help="Observe one exact retained volume DEV start without restarting backend")
     resume_parser.add_argument("--attempt", required=True)
     resume_parser.add_argument("--config-sha256", required=True)
@@ -3504,6 +3511,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "reattest-host-device-volume":
             from docker_volume_host_device import run as reattest_host_device
             print(json.dumps(reattest_host_device(args), sort_keys=True))
+        elif args.action == "observe-pending-development":
+            from docker_volume_development_observe import observe
+            observe(args)
         elif args.action == "resume-volume":
             from docker_volume_dev import resume
             resume(args)

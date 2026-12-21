@@ -223,6 +223,33 @@ odebranie pakietu. Kolejne odczyty tego samego wpisu nie wydłużają czasu.
 Jawny limit i operacje odzyskiwania zachowują jeden wspólny budżet czasu.
 Po przekroczeniu limitu launcher zachowuje usługi, wolumeny i dzierżawę.
 
+### Przerwany nadzór podczas kompilacji na Linuxie
+
+Gdy proces hosta został zakończony podczas kompilacji, a **obie** usługi
+i pierwotny kontroler nadal działają, można obserwować tę samą próbę GUI.
+Najpierw potwierdź utratę procesu hosta. Z logu kontrolera wymagane są oba
+potwierdzenia `READY` oraz `LOGGED`. Stan próby musi wynosić `starting-services`.
+Odrzucone są wcześniejsza publikacja pakietu, automatyczny Solve przy starcie,
+zmiana instancji usług i inny projekt. Operacja obsługuje grupę z własnym
+ledgerem i kontrolą poza migrowaną przestrzenią nazw.
+
+```bash
+python3 -B scripts/docker_dev.py --repo-root "$PWD" observe-pending-development \
+  --source-root "$PWD" --port "$port" --attempt "$attempt" \
+  --config-sha256 "$config_sha256" --receipt-sha256 "$receipt_sha256" \
+  --helper-container-id "$helper_id"
+```
+
+Podaj SHA-256 kanonicznego renderu Compose oraz oryginalnych bajtów
+`receipt.json` w katalogu próby i pełny identyfikator pierwotnego kontrolera.
+Domyślnie polecenie sprawdza dowody pod blokadą obserwatora. Z `--apply`
+zachowuje oryginalny dokument, sprawdza publikację pakietu, magazyn sesji,
+delegację cgroup, ledger oraz gotowość API i frontendu. Po potwierdzeniu
+zgodności obu instancji publikuje terminal jako ostatni dokument. Wyłącznie
+pierwotny kontroler zwalnia `active`. Operacja nie tworzy usług i nie ponawia
+uruchomienia symulacji. Jeżeli obserwacja zostanie przerwana po `BEGIN`,
+blokada i identyfikator obserwatora pozostają do odrębnego rozstrzygnięcia.
+
 ### Utrata obserwacji pierwszego startu przed przyjęciem pakietu na Linuxie
 
 Jeżeli początkowa próba `development` zakończyła się błędem
