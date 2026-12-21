@@ -3080,6 +3080,61 @@ def _validate_startup_unmount_cancellation_probes(events_value: object, probes_v
         raise BuildControlError("Airbox Inspector startup request failure was not resolved by an exact follow-up probe")
 
 
+def _woodpile_generation(value) -> bool:
+    # IDs are opaque. Both the numeric and string encodings occur in receipts.
+    return ((type(value) is int and value > 0) or
+            (isinstance(value, str) and 1 <= len(value.strip()) <= 512))
+
+
+def _woodpile_count(value) -> bool:
+    # The browser requires Number.isSafeInteger for each Tet4 census.
+    return type(value) is int and 0 < value < 2**53
+
+
+def _woodpile_length(value) -> bool:
+    try:
+        return type(value) in (int, float) and value > 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_woodpile_cad(cad):
+    # The pinned 3x3 single-material coupon has four intersection arcs per
+    # crossing. Automatic filters omit the additional periodic seams.
+    expected = dict(all=36, intersections=36, object_edges=36, sharp_179=0,
+                    sharp_160=36, material_interfaces=0, zones=2)
+    if (any(type(cad.get(k)) is not int or cad[k] != value for k, value in expected.items())
+            or any(not isinstance(cad.get(k), str) or not re.fullmatch(r"cad-edge-[0-9a-f]{32}", cad[k])
+                   for k in ("selected", "excluded"))
+            or cad["selected"] == cad["excluded"]
+            or canonical(cad.get("after_last_exclusion")) != canonical(dict(selected=0, zones=0))):
+        raise BuildControlError("Woodpile CAD filters, edge identities or exclusion preview differ")
+    patches = cad.get("pointer_patch_sha256")
+    if (not isinstance(patches, dict) or set(patches) != {"available", "hovered", "selected"}
+            or any(not isinstance(digest, str) or not SHA256_RE.fullmatch(digest) for digest in patches.values())
+            or len(set(patches.values())) != 3):
+        raise BuildControlError("Woodpile CAD pointer states need three distinct rendered patches")
+
+    # The excluded manual ID is absent from the requested set. There is only
+    # one expected hit. These are sample counts, not a local refinement ratio:
+    # the previous generation measured a crossing, not the same CAD arc.
+    coverage = dict(expected=1, found=1, excluded=0, applied=1, measured=1, unmeasured=0, complete=True)
+    if (cad.get("measurement_status") != "measured" or canonical(cad.get("coverage")) != canonical(coverage)
+            or not all(_woodpile_count(cad.get(k)) for k in ("count", "magnetic_count", "air_count"))
+            or cad["count"] != cad["magnetic_count"] + cad["air_count"]
+            or not all(_woodpile_length(cad.get(k)) for k in ("median_m", "p95_m", "thickness_m"))
+            or cad["p95_m"] < cad["median_m"] or abs(cad["thickness_m"] - 4e-9) >= 1e-18):
+        raise BuildControlError("Woodpile CAD measurement or two-sided coverage is incomplete")
+    transition = cad.get("transition_by_side")
+    # Max of the requested 12 nm and the ramp needed for growth 1.6.
+    expected_m = {"material": 12e-9, "air": (30e-9 - 1.5e-9) / (1.6 - 1)}
+    if not isinstance(transition, dict) or any(
+        not _woodpile_length(transition.get(k)) or abs(transition[k] - value) >= 1e-18
+        for k, value in expected_m.items()
+    ):
+        raise BuildControlError("Woodpile CAD transitions differ on the material or air side")
+
+
 def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
     """Require the task-owned fixture, real WebGL, a selected hit and two distinct mesh generations."""
     _validate_woodpile_hashes(expected_sources)
@@ -3126,8 +3181,7 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or not isinstance(rule.get("id"), str) or not 1 <= len(rule["id"].strip()) <= 512
             or type(rule.get("hmax_m")) not in (int, float)
             or not math.isclose(rule["hmax_m"], 2e-9, rel_tol=1e-12)
-            or not ((type(generation) is int and generation > 0) or
-                    (isinstance(generation, str) and 1 <= len(generation.strip()) <= 512))
+            or not _woodpile_generation(generation)
             or type(build.get("applied_hits")) is not int or build["applied_hits"] != 1):
         raise BuildControlError("Woodpile central selection or realized local mesh field differs")
     if (comparison.get("passed") is not True or comparison.get("before_sha256") == comparison.get("after_sha256")
@@ -3137,9 +3191,7 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
     after = payload.get("canvas_after")
     if (not isinstance(after, dict) or after.get("visible") is not True or after.get("context_lost") is not False
             or any(type(after.get(k)) is not int or after[k] <= 0 for k in ("width", "height"))
-            or type(build.get("count")) is not int or build["count"] <= 0
-            or type(build.get("median_m")) not in (int, float)
-            or not math.isfinite(build["median_m"]) or build["median_m"] <= 0):
+            or not _woodpile_count(build.get("count")) or not _woodpile_length(build.get("median_m"))):
         raise BuildControlError("Woodpile reopened canvas or local measurement is missing")
     policy, recovery = payload.get("policy"), payload.get("recovery")
     if (payload.get("cancelled_before_submit") is not True or not isinstance(policy, dict)
@@ -3186,21 +3238,16 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
         raise BuildControlError("Woodpile portable project round trip is incomplete")
     cad = payload.get("cad")
     if (not isinstance(cad, dict) or cad.get("method") != "canvas-pointer"
-            or any(type(cad.get(k)) is not int or cad[k] <= 0 for k in ("all", "intersections", "zones", "count"))
-            or not 9 <= cad["intersections"] <= cad["all"]
-            or any(not isinstance(cad.get(k), str) or not cad[k].strip() for k in ("selected", "excluded"))
-            or cad["selected"] == cad["excluded"] or cad.get("reopened") is not True
+            or cad.get("reopened") is not True
             or not isinstance(cad.get("archive_sha256"), str) or not SHA256_RE.fullmatch(cad["archive_sha256"])
             or cad["archive_sha256"] == project["archive_sha256"]
-            or type(cad.get("generation")) is not type(generation) or not cad["generation"]
-            or cad["generation"] == generation
-            or any(type(cad.get(k)) not in (int, float) or not math.isfinite(cad[k]) or cad[k] <= 0
-                   for k in ("thickness_m", "median_m"))
-            or not math.isclose(cad["thickness_m"], 4e-9, rel_tol=1e-10)
+            or not _woodpile_generation(cad.get("generation"))
+            or type(cad["generation"]) is not type(generation) or cad["generation"] == generation
             or not isinstance(cad.get("canvas"), dict) or cad["canvas"].get("visible") is not True
             or cad["canvas"].get("context_lost") is not False
             or any(type(cad["canvas"].get(k)) is not int or cad["canvas"][k] <= 0 for k in ("width", "height"))):
-        raise BuildControlError("Woodpile CAD selection, zone, realized hit or project restore is incomplete")
+        raise BuildControlError("Woodpile CAD build, canvas or project restore is incomplete")
+    _validate_woodpile_cad(cad)
     images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
     stages = set(expected_themes)
     if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):

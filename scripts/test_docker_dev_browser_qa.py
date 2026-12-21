@@ -1553,8 +1553,16 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             recovery=dict(submitted=2, command_id="cmd", body_sha256="d"*64, matched_intent=True, identical=True),
             cancelled_before_submit=True, retained_after_invalid_input=True,
             themes={"before":"dark", "draft":"dark", "comparison":"dark", "reopened":"light", "edges":"light"},
-            cad=dict(all=32, intersections=18, selected="edge1", excluded="edge2", method="canvas-pointer",
-                     count=12, median_m=1.6e-9, thickness_m=4e-9, zones=2, generation=3,
+            cad=dict(all=36, intersections=36, object_edges=36, sharp_179=0, sharp_160=36,
+                     material_interfaces=0, selected="cad-edge-" + "1"*32, excluded="cad-edge-" + "2"*32,
+                     method="canvas-pointer", pointer_patch_sha256=dict(
+                         available="1"*64, hovered="2"*64, selected="3"*64),
+                     after_last_exclusion=dict(selected=0, zones=0),
+                     count=12, magnetic_count=7, air_count=5, measurement_status="measured",
+                     median_m=1.6e-9, p95_m=2.1e-9, thickness_m=4e-9, zones=2, generation=3,
+                     coverage=dict(expected=1, found=1, excluded=0, applied=1, measured=1,
+                                   unmeasured=0, complete=True),
+                     transition_by_side=dict(material=12e-9, air=47.5e-9),
                      archive_sha256="7"*64, reopened=True,
                      canvas=dict(visible=True, context_lost=False, width=1200, height=800)),
             project=dict(project_id="fixture", revision=2, archive_sha256="e"*64, source_hash="e"*64,
@@ -1572,6 +1580,40 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             return qa._parse_woodpile_result(json.dumps(value).encode(), result["public_url"], result["probe_url"], sources)
 
         self.assertEqual(parse(result), result)
+        # Generation IDs can be opaque. The central crossing and the selected
+        # edge use different masks, so their counts and medians are not paired.
+        opaque = deepcopy(result)
+        opaque["build"].update(generation="generation-Z", count=2)
+        opaque["cad"].update(generation="generation-A", median_m=3e-9, p95_m=3e-9,
+                             transition_by_side=dict(material=12.0000000001e-9, air=47.5e-9))
+        self.assertEqual(parse(opaque), opaque)
+        for key in ("build", "cad"):
+            for missing in result[key]:
+                incomplete = deepcopy(result)
+                del incomplete[key][missing]
+                with self.subTest(key=key, missing=missing), self.assertRaises(qa.BuildControlError):
+                    parse(incomplete)
+            for generation in (-1, 0, True, "   ", "a"*513):
+                invalid = deepcopy(opaque if isinstance(generation, str) else result)
+                invalid[key]["generation"] = generation
+                with self.subTest(key=key, generation=generation), self.assertRaises(qa.BuildControlError):
+                    parse(invalid)
+        cad = result["cad"]
+        for key, override in (
+            ("pointer_patch_sha256", dict(hovered="1"*64)),
+            ("pointer_patch_sha256", dict(selected="invalid")),
+            ("pointer_patch_sha256", dict(available=True)),
+            ("after_last_exclusion", dict(selected=False)),
+            ("after_last_exclusion", dict(zones=2)),
+            ("coverage", dict(expected=2)), ("coverage", dict(found=0)),
+            ("coverage", dict(applied=True)), ("coverage", dict(complete=1)),
+            ("coverage", dict(measured=0, unmeasured=1)), ("coverage", dict(excluded=1)),
+            ("transition_by_side", dict(air=12e-9)), ("transition_by_side", dict(material=47.5e-9)),
+            ("transition_by_side", dict(air=float("nan"))),
+        ):
+            changed = dict(cad, **{key: dict(cad[key], **override)})
+            with self.subTest(key=key, override=override), self.assertRaises(qa.BuildControlError):
+                parse(dict(result, cad=changed))
         without_preparation = deepcopy(result)
         del without_preparation["preparation_recovery"]
         with self.assertRaisesRegex(qa.BuildControlError, "preparation"):
@@ -1594,7 +1636,18 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             ("build", dict(applied_hits=0)), ("comparison", dict(after_sha256="b" * 64)),
             ("selection", dict(method="list-only")),
             ("cad", dict(method="list-only")), ("cad", dict(all=0)), ("cad", dict(intersections=0)),
-            ("cad", dict(excluded="edge1")), ("cad", dict(zones=0)), ("cad", dict(reopened=False)),
+            ("cad", dict(selected="edge1")), ("cad", dict(excluded=cad["selected"])),
+            ("cad", dict(all=32, intersections=18)), ("cad", dict(object_edges=35)),
+            ("cad", dict(sharp_179=1)), ("cad", dict(sharp_160=35)),
+            ("cad", dict(material_interfaces=False)), ("cad", dict(zones=1)),
+            ("cad", dict(pointer_patch_sha256={})), ("cad", dict(after_last_exclusion=None)),
+            ("cad", dict(measurement_status="unmeasured")), ("cad", dict(coverage=None)),
+            ("cad", dict(magnetic_count=0, air_count=12)), ("cad", dict(magnetic_count=12, air_count=0)),
+            ("cad", dict(magnetic_count=11, air_count=True)), ("cad", dict(count=13)),
+            ("cad", dict(p95_m=1e-9)), ("cad", dict(p95_m=float("inf"))),
+            ("cad", dict(transition_by_side=dict(air=47.5e-9))),
+            ("cad", dict(generation="3")), ("cad", dict(zones=0)), ("cad", dict(reopened=False)),
+            ("build", dict(count=2**53)), ("cad", dict(count=2**53, magnetic_count=2**53-5)),
             ("cad", dict(count=0)), ("cad", dict(generation=2)), ("cad", dict(canvas=None)),
             ("cad", dict(archive_sha256="")), ("cad", dict(thickness_m=0)), ("cad", dict(median_m=-1)),
             ("themes", dict(reopened="dark")),
