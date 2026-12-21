@@ -6,13 +6,11 @@ siatek. Przy otworze o średnicy 3 nm mediana liniowego rozmiaru tetraedrów
 w materiale była o 27,7% mniejsza niż w pierścieniu kontrolnym. Automat
 zachował wszystkie zadane limity.
 
-[Prezentacja PDF](assets/fem-airbox-auto/Fullmag-Automatyczna-siatka-FEM.pdf) · [Edytowalny PowerPoint](assets/fem-airbox-auto/Fullmag-Automatyczna-siatka-FEM.pptx) · [Wyniki obliczeń](assets/fem-airbox-auto/native-verification.json)
+*(Prezentacje PDF/PowerPoint i surowe pakiety wyników `docs/guides/assets/fem-airbox-auto/` są przechowywane lokalnie poza repozytorium Git.)*
 
 - Slajdy 5–10 wyprowadzają równanie poprawki brzegowej i kryterium doboru wymiarów. Wybrane pudełko jest najmniejsze w badanej rodzinie zagnieżdżonych pudełek, które przechodzą test estymatora. Błąd rzeczywisty wymaga porównania z rozwiązaniem referencyjnym.
 - Slajdy 23–27 pokazują otwór, sterowanie rozmiarem, niezależne przekroje i porównanie z polem w otwartej przestrzeni.
-- Slajd 28 zawiera porównanie CPU i GPU. Slajdy 29–32 pokazują ustawienia w Pythonie i w interfejsie. Slajdy 33–35 pokazują, kiedy automat odrzuca gyroid z pliku STL i jak krzywizna zmienia zalecane rozmiary elementów na osobnej siatce. [Kontrola obsługi STL w wersji v8](assets/fem-airbox-auto/public-routes.json)
-
-![Pierścień kontrolny oraz okolica otworu w górnej warstwie](assets/fem-airbox-auto/defect-strip.png)
+- Slajd 28 zawiera porównanie CPU i GPU. Slajdy 29–32 pokazują ustawienia w Pythonie i w interfejsie. Slajdy 33–35 pokazują, kiedy automat odrzuca gyroid z pliku STL i jak krzywizna zmienia zalecane rozmiary elementów na osobnej siatce (kontrola obsługi STL v8 w lokalnym pakiecie wyników).
 
 ## Otwór w górnym pasku i ponowna kontrola granicy
 
@@ -57,7 +55,7 @@ policzono po wszystkich węzłach siatki, a RMS po węzłach aktywnych magnetycz
 | Paski z otworem | 42 404 | 30 734 | 6,71 × 10⁻⁶ | 3,79 × 10⁻⁷ |
 
 Wartości maksymalne z sond i ze wszystkich węzłów dotyczą różnych zbiorów
-punktów. [Porównanie pól węzłowych](assets/fem-airbox-auto/porownanie-pol.json) · [Indeks pól](assets/fem-airbox-auto/indeks-pol.json)
+punktów (szczegółowe pliki `porownanie-pol.json` i `indeks-pol.json` w archiwum wyników).
 
 ### Śledzenie tej samej szczeliny
 
@@ -283,7 +281,7 @@ się z zapisanymi przez solver.
 
 Aby powtórzyć porównanie, umieść obok siebie pakiet
 `20-pola-wezlowe-19-przebiegow.tar.gz`, pliki `indeks-pol.json`,
-`porownanie-pol.json` i [skrypt sprawdzający](assets/fem-airbox-auto/sprawdz-pola.py).
+`porownanie-pol.json` i skrypt sprawdzający `sprawdz-pola.py` z archiwum wyników.
 Uruchom `python3 sprawdz-pola.py` z zainstalowanym NumPy.
 
 Zestaw `Fullmag-STL-gyroid-prototyp.zip` zawiera surowe siatki, dane i logi prototypu z aktualizacji prezentacji do 41 slajdów. Pakiet ma 124 844 148 bajtów i SHA-256 `7303b82f34d0e49a828238fda25295d2f7644380694c9820621c3c2986aa5deb`.

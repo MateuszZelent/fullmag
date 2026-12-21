@@ -52,6 +52,5 @@ frame (u, v) and world (x, y, z) coordinates; empty pixels keep an empty value.
 ## Limits
 
 FEM sampling accepts Tet4, Prism6, Pyramid5 and Hex8 carriers (scientific note
-`docs/physics/0970-planar-monitor-sampling-and-projection.md`). Multislice and streamlines are planned in
-`docs/plans/active/viewport-2d-mumax-parity-2026-10-27/05-plan-wdrozenia.md`.
-Current evidence per lane is in `docs/status/2d-slice-capabilities.md`.
+`docs/physics/0970-planar-monitor-sampling-and-projection.md`). Current capability
+status per lane is tracked in `docs/specs/capability-matrix-v0.md`.
