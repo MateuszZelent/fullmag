@@ -160,8 +160,8 @@ bool copy_mfem_sparse_matrix_sorted_csr(
                 error = "demag Poisson sparse export accumulated non-finite Poisson matrix entry";
                 return false;
             }
-            if (nnz >= std::numeric_limits<uint32_t>::max()) {
-                error = "demag Poisson sparse export exceeded 32-bit CSR nnz capacity";
+            if (nnz >= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                error = "demag Poisson sparse export exceeded 32-bit signed CSR nnz capacity";
                 return false;
             }
             col_indices.push_back(col);
@@ -382,6 +382,10 @@ bool export_demag_poisson_sparse_blocks(
             return false;
         }
 
+        const auto &periodic_dof_map = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+            ? ctx.poisson_demag.periodic_potential_reduced_dof
+            : ctx.mesh.periodic_reduced_node;
+
         // Collect all essential boundary / gauge-pin potential true DOFs in
         // the exported potential space (already reduced when periodic_reduced).
         owner->ess_tdofs = active_ws->ess_tdofs;
@@ -392,11 +396,11 @@ bool export_demag_poisson_sparse_blocks(
             }
             uint32_t mapped = static_cast<uint32_t>(tdof);
             if (periodic_reduced) {
-                if (static_cast<uint64_t>(tdof) >= full_node_count) {
-                    error = "demag Poisson sparse export essential true DOF exceeds mesh nodes";
+                if (static_cast<size_t>(tdof) >= periodic_dof_map.size()) {
+                    error = "demag Poisson sparse export essential true DOF exceeds periodic potential DOF map";
                     return false;
                 }
-                mapped = ctx.mesh.periodic_reduced_node[static_cast<size_t>(tdof)];
+                mapped = periodic_dof_map[static_cast<size_t>(tdof)];
             }
             if (static_cast<uint64_t>(mapped) >= phi_dof_count) {
                 error = "demag Poisson sparse export essential true DOF exceeds Poisson dimension";
@@ -488,7 +492,13 @@ bool export_demag_poisson_sparse_blocks(
         }
 
         if (periodic_reduced) {
-            owner->periodic_reduced_node = ctx.mesh.periodic_reduced_node;
+            if (periodic_dof_map.size() < static_cast<size_t>(full_node_count)) {
+                error = "demag Poisson sparse export periodic DOF map is smaller than full mesh vertex count";
+                return false;
+            }
+            owner->periodic_reduced_node.assign(
+                periodic_dof_map.begin(),
+                periodic_dof_map.begin() + static_cast<std::ptrdiff_t>(full_node_count));
         }
 
         out_blocks.abi_version = FULLMAG_FEM_DEMAG_POISSON_SPARSE_BLOCKS_ABI_VERSION;

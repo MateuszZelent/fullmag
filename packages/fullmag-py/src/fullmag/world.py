@@ -14851,6 +14851,13 @@ def _build_problem(
             if frequency_observable is None
             else frequency_observable
         )
+        if (
+            frequency_excitation_field_au_per_m is not None
+            and frequency_excitation_field_t is not None
+        ):
+            raise ValueError(
+                "Cannot specify both excitation_field_au_per_m and excitation_field_t"
+            )
         resolved_fr_excitation = (
             ((0.0, 0.0, 0.0) if elastic_only else (0.0, 0.0, 1.0))
             if frequency_excitation_field_au_per_m is None

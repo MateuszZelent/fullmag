@@ -3114,6 +3114,14 @@ class FrequencyResponse:
             raise ValueError("frequencies_hz must contain finite positive values only")
         object.__setattr__(self, "frequencies_hz", normalized_freqs)
         if self.excitation_field_t is not None:
+            existing_au = _normalize_finite_vec3(
+                self.excitation_field_au_per_m,
+                "excitation_field_au_per_m",
+            )
+            if existing_au != (0.0, 0.0, 1.0):
+                raise ValueError(
+                    "Cannot specify both excitation_field_au_per_m and excitation_field_t"
+                )
             b_vec = _normalize_finite_vec3(self.excitation_field_t, "excitation_field_t")
             object.__setattr__(self, "excitation_field_t", b_vec)
             object.__setattr__(
@@ -3129,6 +3137,10 @@ class FrequencyResponse:
                     self.excitation_field_au_per_m,
                     "excitation_field_au_per_m",
                 ),
+            )
+        if not self.include_mechanics and math.hypot(*self.excitation_field_au_per_m) <= 0.0:
+            raise ValueError(
+                "excitation field must be non-zero for magnetic FrequencyResponse"
             )
         if self.excitation_spatial_profile is not None:
             if isinstance(self.excitation_spatial_profile, Mapping):

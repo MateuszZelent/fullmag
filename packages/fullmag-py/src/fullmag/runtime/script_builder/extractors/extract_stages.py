@@ -858,6 +858,11 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             "frequency_values_hz": ",".join(str(freq) for freq in study.frequencies_hz),
             "frequency_excitation_field_au_per_m": ",".join(str(component) for component in study.excitation_field_au_per_m),
             "frequency_excitation_phase_rad": _text_number(study.excitation_phase_rad),
+            **(
+                {"frequency_excitation_spatial_profile": study.excitation_spatial_profile.to_ir()}
+                if study.excitation_spatial_profile is not None
+                else {}
+            ),
             "frequency_include_demag": study.include_demag,
             "frequency_equilibrium_source": study.equilibrium_source,
             "frequency_equilibrium_artifact": _text_value(study.equilibrium_artifact),

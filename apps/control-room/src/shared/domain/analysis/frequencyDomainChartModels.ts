@@ -1916,6 +1916,7 @@ export function buildFrequencyResponseChartModel(
   ];
 
   if (options.includeComplexSusceptibilitySeries) {
+    const fixedDominantIndex = selectFixedDominantSusceptibilityIndex(points);
     seriesList.push(
       responseSeries(
         points,
@@ -1924,7 +1925,7 @@ export function buildFrequencyResponseChartModel(
         "susceptibility-real",
         "Susceptibility χ′ (Re)",
         susceptibilityUnit,
-        (point) => dominantComponentByAbs(point.susceptibilityReal, point.susceptibilityAbs),
+        (point) => componentAtFixedIndex(point.susceptibilityReal, fixedDominantIndex),
       ),
       responseSeries(
         points,
@@ -1933,7 +1934,7 @@ export function buildFrequencyResponseChartModel(
         "susceptibility-imag",
         "Susceptibility χ″ (Im)",
         susceptibilityUnit,
-        (point) => dominantComponentByAbs(point.susceptibilityImag, point.susceptibilityAbs),
+        (point) => componentAtFixedIndex(point.susceptibilityImag, fixedDominantIndex),
       ),
     );
   }
@@ -1947,25 +1948,48 @@ export function buildFrequencyResponseChartModel(
   };
 }
 
-function dominantComponentByAbs(
-  values: readonly number[] | null | undefined,
-  absValues: readonly number[] | null | undefined,
-): number | null {
-  if (!values || values.length === 0) return null;
-  let bestIdx = -1;
-  let bestAbs = -1;
-  for (let i = 0; i < values.length; i += 1) {
-    const v = values[i]!;
-    if (!Number.isFinite(v)) continue;
-    const mag = absValues && i < absValues.length && Number.isFinite(absValues[i]!)
-      ? absValues[i]!
-      : Math.abs(v);
-    if (mag > bestAbs) {
-      bestAbs = mag;
-      bestIdx = i;
+function selectFixedDominantSusceptibilityIndex(
+  points: readonly FrequencyResponsePoint[],
+): number {
+  const energyByIndex: number[] = [];
+  for (const point of points) {
+    const absArr = point.susceptibilityAbs;
+    const reArr = point.susceptibilityReal;
+    const imArr = point.susceptibilityImag;
+    const count = Math.max(absArr?.length ?? 0, reArr?.length ?? 0, imArr?.length ?? 0);
+    for (let k = 0; k < count; k += 1) {
+      let magSq = 0;
+      if (absArr && k < absArr.length && Number.isFinite(absArr[k]!)) {
+        magSq = absArr[k]! * absArr[k]!;
+      } else {
+        const re = reArr && k < reArr.length && Number.isFinite(reArr[k]!) ? reArr[k]! : 0;
+        const im = imArr && k < imArr.length && Number.isFinite(imArr[k]!) ? imArr[k]! : 0;
+        magSq = re * re + im * im;
+      }
+      energyByIndex[k] = (energyByIndex[k] ?? 0) + magSq;
     }
   }
-  return bestIdx >= 0 ? values[bestIdx]! : null;
+  let bestIdx = 0;
+  let bestEnergy = -1;
+  for (let k = 0; k < energyByIndex.length; k += 1) {
+    const energy = energyByIndex[k] ?? 0;
+    if (energy > bestEnergy) {
+      bestEnergy = energy;
+      bestIdx = k;
+    }
+  }
+  return bestIdx;
+}
+
+function componentAtFixedIndex(
+  values: readonly number[] | null | undefined,
+  fixedIndex: number,
+): number | null {
+  if (!values || values.length === 0) return null;
+  if (fixedIndex >= 0 && fixedIndex < values.length && Number.isFinite(values[fixedIndex]!)) {
+    return values[fixedIndex]!;
+  }
+  return Number.isFinite(values[0]!) ? values[0]! : null;
 }
 
 type ResponseObservableKind =

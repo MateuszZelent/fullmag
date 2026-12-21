@@ -550,6 +550,17 @@ bool build_phi_reduction(
         }
         const std::uint64_t n_mag = blocks->magnetic_node_count;
         const std::uint32_t *mag_to_full = blocks->magnetic_node_indices;
+        constexpr std::uint32_t kNotMagnetic = std::numeric_limits<std::uint32_t>::max();
+        std::vector<std::uint32_t> full_to_mag(
+            static_cast<std::size_t>(blocks->full_node_count), kNotMagnetic);
+        if (mag_to_full != nullptr) {
+            for (std::uint64_t u = 0; u < n_mag; ++u) {
+                const std::uint32_t g = mag_to_full[u];
+                if (static_cast<std::uint64_t>(g) < blocks->full_node_count) {
+                    full_to_mag[static_cast<std::size_t>(g)] = static_cast<std::uint32_t>(u);
+                }
+            }
+        }
         pairs.reserve(static_cast<std::size_t>(
             request.periodic_airbox_magnetostatic_periodic_node_pair_count));
         for (std::uint64_t p = 0;
@@ -559,29 +570,49 @@ bool build_phi_reduction(
                 request.periodic_airbox_magnetostatic_periodic_node_pairs[2u * p];
             const std::uint64_t b =
                 request.periodic_airbox_magnetostatic_periodic_node_pairs[2u * p + 1u];
+            const bool both_magnetic =
+                a < blocks->full_node_count &&
+                b < blocks->full_node_count &&
+                full_to_mag[static_cast<std::size_t>(a)] != kNotMagnetic &&
+                full_to_mag[static_cast<std::size_t>(b)] != kNotMagnetic;
             bool found = false;
             double matched_phase = 0.0;
-            for (std::uint64_t fp_i = 0; fp_i < request.floquet_periodic_pair_count; ++fp_i) {
-                const FrequencyDomainFloquetPeriodicPair &fp = request.floquet_periodic_pairs[fp_i];
-                if (!fp.has_phase || !std::isfinite(fp.phase_rad)) {
-                    continue;
+            // First pass: for pairs with both endpoints in the magnetic domain, prefer
+            // compact magnetic-index pairs mapped through magnetic_node_indices; for
+            // pairs involving any non-magnetic airbox node, match full-mesh indices
+            // directly without remapping through magnetic_node_indices (prevents
+            // aliasing when airbox vertex indices happen to be < n_mag).
+            for (int pass = 0; pass < 2 && !found; ++pass) {
+                const bool use_compact_map = (pass == 0) && both_magnetic && (mag_to_full != nullptr);
+                if (pass == 0 && !both_magnetic) {
+                    // Airbox pairs must never be remapped through mag_to_full.
                 }
-                // Map compact magnetic indices through magnetic_node_indices when present;
-                // pairs with either endpoint >= n_mag are already in full-mesh airbox indices.
-                std::uint64_t full_a = fp.node_a;
-                std::uint64_t full_b = fp.node_b;
-                if (mag_to_full != nullptr && fp.node_a < n_mag && fp.node_b < n_mag) {
-                    full_a = static_cast<std::uint64_t>(mag_to_full[fp.node_a]);
-                    full_b = static_cast<std::uint64_t>(mag_to_full[fp.node_b]);
+                for (std::uint64_t fp_i = 0; fp_i < request.floquet_periodic_pair_count; ++fp_i) {
+                    const FrequencyDomainFloquetPeriodicPair &fp = request.floquet_periodic_pairs[fp_i];
+                    if (!fp.has_phase || !std::isfinite(fp.phase_rad)) {
+                        continue;
+                    }
+                    std::uint64_t full_a = fp.node_a;
+                    std::uint64_t full_b = fp.node_b;
+                    if (use_compact_map) {
+                        if (fp.node_a >= n_mag || fp.node_b >= n_mag) {
+                            continue;
+                        }
+                        full_a = static_cast<std::uint64_t>(mag_to_full[fp.node_a]);
+                        full_b = static_cast<std::uint64_t>(mag_to_full[fp.node_b]);
+                    }
+                    if (full_a == a && full_b == b) {
+                        matched_phase = fp.phase_rad;
+                        found = true;
+                        break;
+                    }
+                    if (full_a == b && full_b == a) {
+                        matched_phase = -fp.phase_rad;
+                        found = true;
+                        break;
+                    }
                 }
-                if (full_a == a && full_b == b) {
-                    matched_phase = fp.phase_rad;
-                    found = true;
-                    break;
-                }
-                if (full_a == b && full_b == a) {
-                    matched_phase = -fp.phase_rad;
-                    found = true;
+                if (!both_magnetic) {
                     break;
                 }
             }
@@ -676,7 +707,10 @@ bool assemble_augmented_csr(
         }
     };
 
-    // Left-multiplies an effective-field 2x2 block B by R_{gamma0} = gamma0 * [[0, 1], [-1, 0]]
+    // Left-multiplies an effective-field 2x2 block B by -R_{gamma0} = gamma0 * [[0, -1], [+1, 0]]
+    // to assemble -K_{qq} in the physical linearized LLG system:
+    //   (-K_{qq} + i*sigma*omega*M) q - K_{q phi} delta_phi = +f
+    //   -R_{phi q} q + P delta_phi = 0
     // and applies periodic/Floquet Bloch row compression (e^{-i phi_u} / |C_{r_u}|)
     // and column prolongation (e^{+i phi_v}).
     auto add_effective_field_block = [&](
@@ -697,13 +731,30 @@ bool assemble_augmented_csr(
         const std::uint32_t r1 = r0 + 1u;
         const std::uint32_t c0 = 2u * rv;
         const std::uint32_t c1 = c0 + 1u;
-        add_phased_real_entry(r0, c0, scale * b10, ph);
-        add_phased_real_entry(r0, c1, scale * b11, ph);
-        add_phased_real_entry(r1, c0, -scale * b00, ph);
-        add_phased_real_entry(r1, c1, -scale * b01, ph);
+        add_phased_real_entry(r0, c0, -scale * b10, ph);
+        add_phased_real_entry(r0, c1, -scale * b11, ph);
+        add_phased_real_entry(r1, c0, scale * b00, ph);
+        add_phased_real_entry(r1, c1, scale * b01, ph);
     };
 
-    // 1. Exchange edges (matches driven_response_gpu.cu::exchange_kernel)
+    const DrivenFrequencyResponseLinearizationPhysics *lin_phys = request.linearization_physics;
+    const double *exchange_inv_w = nullptr;
+    if (lin_phys != nullptr && lin_phys->exchange_inv_mu0_ms_volume != nullptr) {
+        if (lin_phys->exchange_inv_mu0_ms_volume_len != n_m) {
+            error = "cuDSS driven response exchange_inv_mu0_ms_volume length mismatch";
+            return false;
+        }
+        for (std::uint64_t u = 0; u < n_m; ++u) {
+            if (!std::isfinite(lin_phys->exchange_inv_mu0_ms_volume[u]) ||
+                lin_phys->exchange_inv_mu0_ms_volume[u] < 0.0) {
+                error = "cuDSS driven response exchange_inv_mu0_ms_volume must be finite and non-negative";
+                return false;
+            }
+        }
+        exchange_inv_w = lin_phys->exchange_inv_mu0_ms_volume;
+    }
+
+    // 1. Exchange edges: delta_H_ex[i] = -inv_w[i] * sum_j w_ij (q_i - R_ij q_j)
     if (problem.descriptor.exchange_enabled && problem.exchange_edge_count > 0u) {
         if (problem.exchange_edges == nullptr) {
             error = "cuDSS driven response requires non-null exchange_edges when exchange is enabled";
@@ -718,17 +769,20 @@ bool assemble_augmented_csr(
             }
             const TangentFrameNode &ni = problem.nodes[edge.node_i];
             const TangentFrameNode &nj = problem.nodes[edge.node_j];
-            const double s = edge.stiffness;
+            const double inv_wi = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_i] : 1.0;
+            const double inv_wj = exchange_inv_w != nullptr ? exchange_inv_w[edge.node_j] : 1.0;
+            const double si = -inv_wi * edge.stiffness;
+            const double sj = -inv_wj * edge.stiffness;
             const double r00 = dot3(ni.e1, nj.e1);
             const double r01 = dot3(ni.e1, nj.e2);
             const double r10 = dot3(ni.e2, nj.e1);
             const double r11 = dot3(ni.e2, nj.e2);
-            add_effective_field_block(edge.node_i, edge.node_i, s, 0.0, 0.0, s);
+            add_effective_field_block(edge.node_i, edge.node_i, si, 0.0, 0.0, si);
             add_effective_field_block(
-                edge.node_i, edge.node_j, -s * r00, -s * r01, -s * r10, -s * r11);
-            add_effective_field_block(edge.node_j, edge.node_j, s, 0.0, 0.0, s);
+                edge.node_i, edge.node_j, -si * r00, -si * r01, -si * r10, -si * r11);
+            add_effective_field_block(edge.node_j, edge.node_j, sj, 0.0, 0.0, sj);
             add_effective_field_block(
-                edge.node_j, edge.node_i, -s * r00, -s * r10, -s * r01, -s * r11);
+                edge.node_j, edge.node_i, -sj * r00, -sj * r10, -sj * r01, -sj * r11);
         }
     }
 
@@ -747,7 +801,23 @@ bool assemble_augmented_csr(
         }
     }
 
-    // 3. Uniaxial anisotropy (matches driven_response_gpu.cu::local_precession_mass_kernel)
+    // 2b. Static equilibrium parallel restoring field -(m0 . (H_ex0 + H_dmi0 + H_demag0)) I
+    if (lin_phys != nullptr && lin_phys->static_h_eff_parallel_a_per_m != nullptr) {
+        if (lin_phys->static_h_eff_parallel_a_per_m_len != n_m) {
+            error = "cuDSS driven response static_h_eff_parallel_a_per_m length mismatch";
+            return false;
+        }
+        for (std::uint64_t u = 0; u < n_m; ++u) {
+            const double h_par0 = lin_phys->static_h_eff_parallel_a_per_m[u];
+            if (!std::isfinite(h_par0)) {
+                error = "cuDSS driven response static_h_eff_parallel_a_per_m must be finite";
+                return false;
+            }
+            add_effective_field_block(u, u, -h_par0, 0.0, 0.0, -h_par0);
+        }
+    }
+
+    // 3. Uniaxial anisotropy: H_K [ (u_a u_b) - (u.m0)^2 delta_{ab} ]
     if (problem.descriptor.uniaxial_anisotropy_enabled) {
         if (problem.uniaxial_anisotropy_axis == nullptr ||
             !std::isfinite(problem.uniaxial_anisotropy_axis[0]) ||
@@ -757,12 +827,33 @@ bool assemble_augmented_csr(
             error = "cuDSS driven response requires finite uniaxial anisotropy parameters";
             return false;
         }
+        const double axis_norm_sq =
+            problem.uniaxial_anisotropy_axis[0] * problem.uniaxial_anisotropy_axis[0] +
+            problem.uniaxial_anisotropy_axis[1] * problem.uniaxial_anisotropy_axis[1] +
+            problem.uniaxial_anisotropy_axis[2] * problem.uniaxial_anisotropy_axis[2];
+        if (!(axis_norm_sq > 0.0) || !std::isfinite(axis_norm_sq)) {
+            error = "cuDSS driven response requires non-zero uniaxial anisotropy axis";
+            return false;
+        }
+        const double inv_axis_norm = 1.0 / std::sqrt(axis_norm_sq);
+        const double unit_axis[3] = {
+            problem.uniaxial_anisotropy_axis[0] * inv_axis_norm,
+            problem.uniaxial_anisotropy_axis[1] * inv_axis_norm,
+            problem.uniaxial_anisotropy_axis[2] * inv_axis_norm,
+        };
         const double hk = problem.uniaxial_anisotropy_field_a_per_m;
         for (std::uint64_t u = 0; u < n_m; ++u) {
-            const double u0 = dot3(problem.uniaxial_anisotropy_axis, problem.nodes[u].e1);
-            const double u1 = dot3(problem.uniaxial_anisotropy_axis, problem.nodes[u].e2);
+            const double u_m = dot3(unit_axis, problem.nodes[u].m);
+            const double u0 = dot3(unit_axis, problem.nodes[u].e1);
+            const double u1 = dot3(unit_axis, problem.nodes[u].e2);
+            const double static_restoring = hk * u_m * u_m;
             add_effective_field_block(
-                u, u, hk * u0 * u0, hk * u0 * u1, hk * u1 * u0, hk * u1 * u1);
+                u,
+                u,
+                hk * u0 * u0 - static_restoring,
+                hk * u0 * u1,
+                hk * u1 * u0,
+                hk * u1 * u1 - static_restoring);
         }
     }
 
@@ -770,10 +861,18 @@ bool assemble_augmented_csr(
     if (problem.descriptor.dmi_enabled && problem.dmi_element_count > 0u) {
         if (problem.dmi_elements == nullptr ||
             problem.dmi_lumped_mass == nullptr ||
-            !std::isfinite(problem.dmi_uniform_ms) ||
-            problem.dmi_uniform_ms <= 0.0) {
+            (problem.dmi_ms_field == nullptr &&
+             (!std::isfinite(problem.dmi_uniform_ms) || problem.dmi_uniform_ms <= 0.0))) {
             error = "cuDSS driven response requires complete DMI element payload";
             return false;
+        }
+        if (problem.dmi_ms_field != nullptr) {
+            for (std::uint64_t u = 0; u < n_m; ++u) {
+                if (!std::isfinite(problem.dmi_ms_field[u]) || problem.dmi_ms_field[u] <= 0.0) {
+                    error = "cuDSS driven response requires positive finite dmi_ms_field";
+                    return false;
+                }
+            }
         }
         for (std::uint64_t e = 0; e < problem.dmi_element_count; ++e) {
             const MfemDmiElementTangentData &elem = problem.dmi_elements[e];
@@ -893,8 +992,8 @@ bool assemble_augmented_csr(
                             periodic.node_phase[static_cast<std::size_t>(node_a)],
                             periodic.node_phase[static_cast<std::size_t>(node_b)]);
                         const std::uint32_t col = 2u * rb + static_cast<std::uint32_t>(t);
-                        add_phased_real_entry(2u * ra, col, scale * h1, ph);
-                        add_phased_real_entry(2u * ra + 1u, col, -scale * h0, ph);
+                        add_phased_real_entry(2u * ra, col, -scale * h1, ph);
+                        add_phased_real_entry(2u * ra + 1u, col, scale * h0, ph);
                     }
                 }
             }
@@ -992,8 +1091,8 @@ bool assemble_augmented_csr(
                         mag_phase,
                         phi_periodic.node_phase[static_cast<std::size_t>(p)]);
                     const std::uint32_t col = static_cast<std::uint32_t>(n_q) + rp;
-                    const double c0 = scale * node.e2[c] * val;
-                    const double c1 = -scale * node.e1[c] * val;
+                    const double c0 = -scale * node.e2[c] * val;
+                    const double c1 = scale * node.e1[c] * val;
                     add_phased_real_entry(2u * ru, col, c0, ph);
                     add_phased_real_entry(2u * ru + 1u, col, c1, ph);
                 }
@@ -1040,9 +1139,18 @@ bool assemble_augmented_csr(
             }
         }
 
-        // P = C_{Fl,phi} P_raw L_{Fl,phi}
+        // P = C_{Fl,phi} P_raw L_{Fl,phi}, preserving exact identity rows for essential DOFs
+        for (std::uint64_t rp = 0; rp < n_phi; ++rp) {
+            if (is_ess_reduced[static_cast<std::size_t>(rp)] != 0u) {
+                const std::uint32_t row_aug = static_cast<std::uint32_t>(n_q + rp);
+                add_phased_real_entry(row_aug, row_aug, 1.0, ComplexScalar{1.0, 0.0});
+            }
+        }
         for (std::uint64_t p = 0; p < n_phi_raw; ++p) {
             const std::uint32_t rp = phi_periodic.node_to_reduced[static_cast<std::size_t>(p)];
+            if (is_ess_reduced[static_cast<std::size_t>(rp)] != 0u) {
+                continue;
+            }
             const double phi_scale =
                 1.0 / static_cast<double>(phi_periodic.class_size[static_cast<std::size_t>(rp)]);
             const ComplexScalar phi_phase = phi_periodic.node_phase[static_cast<std::size_t>(p)];
@@ -1183,7 +1291,7 @@ bool compute_ruiz_equilibration(
         const std::uint32_t idx = csr.slot_csr_indices[slot];
         abs_ref[idx] = std::hypot(
             csr.base_values[idx].x,
-            csr.base_values[idx].y - omega_ref * csr.slot_mass_entries[slot]);
+            csr.base_values[idx].y + omega_ref * csr.slot_mass_entries[slot]);
     }
 
     row_scale.assign(n, 1.0);
@@ -1680,7 +1788,8 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
         }
 
         constexpr double kTwoPi = 6.283185307179586476925286766559005768;
-        const double omega_ref = kTwoPi * std::sqrt(min_freq_hz * max_freq_hz);
+        const double omega_ref =
+            phase_sign(request.phase_convention) * kTwoPi * std::sqrt(min_freq_hz * max_freq_hz);
         std::vector<double> row_scale;
         std::vector<double> col_scale;
         if (!compute_ruiz_equilibration(csr, omega_ref, row_scale, col_scale, error)) {
@@ -1758,7 +1867,7 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
         }
 
         const int hybrid_off = 0;
-        const int ir_steps = 1;
+        const int ir_steps = 4;
         if (cudssConfigSet(
                 dev.config, CUDSS_CONFIG_HYBRID_MEMORY_MODE, &hybrid_off, sizeof(hybrid_off)) !=
                 CUDSS_STATUS_SUCCESS ||
@@ -2044,87 +2153,172 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                 return finish(FrequencyDomainStatus::solve_error);
             }
 
-            const cudaError_t cert_rc = detail::launch_driven_response_unscaled_residual_cert(
-                dev.d_row_ptr,
-                dev.d_col_indices,
-                dev.d_csr_values,
-                dev.d_row_scale,
-                dev.d_col_scale,
-                dev.d_b_unscaled,
-                dev.d_b_scaled,
-                dev.d_y_scaled,
-                csr.n_q,
-                csr.n_aug,
-                dev.d_x_unscaled,
-                dev.d_norm_partials,
-                dev.d_out_norms,
-                dev.stream);
-            if (cert_rc != cudaSuccess ||
-                cudaMemcpyAsync(
-                    dev.h_out_norms,
-                    dev.d_out_norms,
-                    8u * sizeof(double),
-                    cudaMemcpyDeviceToHost,
-                    dev.stream) != cudaSuccess ||
-                cudaMemcpyAsync(
-                    h_x_unscaled.data(),
-                    dev.d_x_unscaled,
-                    solution_d2h_bytes_per_freq,
-                    cudaMemcpyDeviceToHost,
-                    dev.stream) != cudaSuccess ||
-                cudaStreamSynchronize(dev.stream) != cudaSuccess) {
-                outcome.used_cudss = true;
-                outcome.fallback_to_krylov = false;
-                outcome.completed_frequency_count = k;
-                outcome.error_message =
-                    "cuDSS driven response GPU residual certification readback failed";
-                return finish(FrequencyDomainStatus::solve_error);
-            }
-            outcome.solution_d2h_bytes += static_cast<std::uint64_t>(solution_d2h_bytes_per_freq);
-            if (need_phi_d2h && csr.n_phi > 0u) {
-                outcome.airbox_phi_d2h_bytes +=
-                    static_cast<std::uint64_t>(csr.n_phi) * sizeof(double2);
-            }
-
-            const double norm_r_q = dev.h_out_norms[0];
-            const double norm_f = dev.h_out_norms[1];
-            const double norm_q = dev.h_out_norms[2];
-            const double norm_r_phi = dev.h_out_norms[3];
-            const double norm_r_phi_q = dev.h_out_norms[4];
-            const double norm_p_delta_phi = dev.h_out_norms[5];
-            const double norm_delta_phi = dev.h_out_norms[6];
-            const bool any_nonfinite = dev.h_out_norms[7] != 0.0 ||
-                !std::isfinite(norm_r_q) ||
-                !std::isfinite(norm_f) ||
-                !std::isfinite(norm_q) ||
-                !std::isfinite(norm_r_phi) ||
-                !std::isfinite(norm_r_phi_q) ||
-                !std::isfinite(norm_p_delta_phi) ||
-                !std::isfinite(norm_delta_phi);
-
-            const double q_tol = norm_f > 0.0
-                ? std::max(rtol * norm_f, atol)
-                : std::max(atol, 1.0e-14);
-            const bool q_ok = !any_nonfinite && (norm_r_q <= q_tol);
-            const double rel_r_q = norm_f > 0.0 ? (norm_r_q / norm_f) : norm_r_q;
-
+            double norm_r_q = 0.0;
+            double norm_f = 0.0;
+            double norm_q = 0.0;
+            double norm_r_phi = 0.0;
+            double norm_r_phi_q = 0.0;
+            double norm_p_delta_phi = 0.0;
+            double norm_delta_phi = 0.0;
+            bool any_nonfinite = false;
+            double q_tol = 0.0;
+            bool q_ok = false;
+            double rel_r_q = 0.0;
             bool phi_ok = true;
             double rel_r_phi = 0.0;
-            if (csr.n_phi > 0u) {
-                const double phi_scale = std::max(norm_r_phi_q, norm_p_delta_phi);
-                const double atol_phi = 1.0e-14 * std::max({
-                    csr.inf_norm_p * norm_delta_phi,
-                    csr.inf_norm_r_phi_q * norm_q,
-                    1.0e-300,
-                });
-                const double phi_tol = std::max(rtol * phi_scale, atol_phi);
-                phi_ok = !any_nonfinite && (norm_r_phi <= phi_tol);
-                const double rel_phi_denom = std::max({
-                    phi_scale,
-                    atol_phi / std::max(rtol, 1.0e-300),
-                    1.0e-300,
-                });
-                rel_r_phi = norm_r_phi / rel_phi_denom;
+
+            for (int eq_attempt = 0; eq_attempt < 2; ++eq_attempt) {
+                if (eq_attempt == 1) {
+                    // Adaptive Ruiz re-equilibration at the exact current omega_k
+                    // (preserves CSR sparsity pattern and 1x symbolic analysis).
+                    std::vector<double> retry_row_scale;
+                    std::vector<double> retry_col_scale;
+                    std::string retry_err;
+                    if (!compute_ruiz_equilibration(csr, omega_k, retry_row_scale, retry_col_scale, retry_err)) {
+                        break;
+                    }
+                    row_scale = std::move(retry_row_scale);
+                    col_scale = std::move(retry_col_scale);
+                    for (std::size_t row = 0; row < n_aug; ++row) {
+                        const double dr = row_scale[row];
+                        const std::uint32_t begin = csr.row_ptr[row];
+                        const std::uint32_t end = csr.row_ptr[row + 1u];
+                        for (std::uint32_t idx = begin; idx < end; ++idx) {
+                            const double scale_rc = dr * col_scale[csr.col_indices[idx]];
+                            h_scaled_base_values[idx] = make_double2(
+                                scale_rc * csr.base_values[idx].x,
+                                scale_rc * csr.base_values[idx].y);
+                        }
+                    }
+                    for (std::size_t slot = 0; slot < slot_count; ++slot) {
+                        const std::uint32_t node_r = static_cast<std::uint32_t>(slot / 4u);
+                        const std::uint32_t local_row = static_cast<std::uint32_t>((slot % 4u) / 2u);
+                        const std::uint32_t local_col = static_cast<std::uint32_t>(slot % 2u);
+                        const std::uint32_t row = 2u * node_r + local_row;
+                        const std::uint32_t col = 2u * node_r + local_col;
+                        const std::uint32_t csr_idx = csr.slot_csr_indices[slot];
+                        h_slot_base_values[slot] = h_scaled_base_values[csr_idx];
+                        h_slot_omega_imag_coeffs[slot] =
+                            row_scale[row] * csr.slot_mass_entries[slot] * col_scale[col];
+                    }
+                    for (std::size_t i = 0; i < n_aug; ++i) {
+                        h_b_scaled[i] = make_double2(
+                            row_scale[i] * h_b_unscaled[i].x,
+                            row_scale[i] * h_b_unscaled[i].y);
+                    }
+                    if (cudaMemcpyAsync(dev.d_csr_values, h_scaled_base_values.data(), nnz * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_slot_base_values, h_slot_base_values.data(), slot_count * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_slot_omega_imag_coeffs, h_slot_omega_imag_coeffs.data(), slot_count * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_row_scale, row_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_col_scale, col_scale.data(), n_aug * sizeof(double), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(dev.d_b_scaled, h_b_scaled.data(), n_aug * sizeof(double2), cudaMemcpyHostToDevice, dev.stream) != cudaSuccess ||
+                        detail::launch_driven_response_update_omega_entries(
+                            dev.d_slot_csr_indices, dev.d_slot_base_values, dev.d_slot_omega_imag_coeffs,
+                            omega_k, dev.d_csr_values, static_cast<std::uint32_t>(slot_count), dev.stream) != cudaSuccess ||
+                        cudssMatrixSetValues(dev.matrix, dev.d_csr_values) != CUDSS_STATUS_SUCCESS ||
+                        cudssExecute(dev.handle, CUDSS_PHASE_FACTORIZATION, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc) != CUDSS_STATUS_SUCCESS ||
+                        cudaStreamSynchronize(dev.stream) != cudaSuccess) {
+                        break;
+                    }
+                    outcome.numeric_factorization_count += 1u;
+                    int retry_info = 0;
+                    std::size_t retry_info_written = 0;
+                    if (cudssDataGet(dev.handle, dev.data, CUDSS_DATA_INFO, &retry_info, sizeof(retry_info), &retry_info_written) != CUDSS_STATUS_SUCCESS ||
+                        retry_info_written != sizeof(retry_info) || retry_info != 0 ||
+                        cudssExecute(dev.handle, CUDSS_PHASE_SOLVE, dev.config, dev.data, dev.matrix, dev.sol_desc, dev.rhs_desc) != CUDSS_STATUS_SUCCESS) {
+                        break;
+                    }
+                }
+
+                const cudaError_t cert_rc = detail::launch_driven_response_unscaled_residual_cert(
+                    dev.d_row_ptr,
+                    dev.d_col_indices,
+                    dev.d_csr_values,
+                    dev.d_row_scale,
+                    dev.d_col_scale,
+                    dev.d_b_unscaled,
+                    dev.d_b_scaled,
+                    dev.d_y_scaled,
+                    csr.n_q,
+                    csr.n_aug,
+                    dev.d_x_unscaled,
+                    dev.d_norm_partials,
+                    dev.d_out_norms,
+                    dev.stream);
+                if (cert_rc != cudaSuccess ||
+                    cudaMemcpyAsync(
+                        dev.h_out_norms,
+                        dev.d_out_norms,
+                        8u * sizeof(double),
+                        cudaMemcpyDeviceToHost,
+                        dev.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(
+                        h_x_unscaled.data(),
+                        dev.d_x_unscaled,
+                        solution_d2h_bytes_per_freq,
+                        cudaMemcpyDeviceToHost,
+                        dev.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(dev.stream) != cudaSuccess) {
+                    outcome.used_cudss = true;
+                    outcome.fallback_to_krylov = false;
+                    outcome.completed_frequency_count = k;
+                    outcome.error_message =
+                        "cuDSS driven response GPU residual certification readback failed";
+                    return finish(FrequencyDomainStatus::solve_error);
+                }
+                outcome.solution_d2h_bytes += static_cast<std::uint64_t>(solution_d2h_bytes_per_freq);
+                if (need_phi_d2h && csr.n_phi > 0u) {
+                    outcome.airbox_phi_d2h_bytes +=
+                        static_cast<std::uint64_t>(csr.n_phi) * sizeof(double2);
+                }
+
+                norm_r_q = dev.h_out_norms[0];
+                norm_f = dev.h_out_norms[1];
+                norm_q = dev.h_out_norms[2];
+                norm_r_phi = dev.h_out_norms[3];
+                norm_r_phi_q = dev.h_out_norms[4];
+                norm_p_delta_phi = dev.h_out_norms[5];
+                norm_delta_phi = dev.h_out_norms[6];
+                any_nonfinite = dev.h_out_norms[7] != 0.0 ||
+                    !std::isfinite(norm_r_q) ||
+                    !std::isfinite(norm_f) ||
+                    !std::isfinite(norm_q) ||
+                    !std::isfinite(norm_r_phi) ||
+                    !std::isfinite(norm_r_phi_q) ||
+                    !std::isfinite(norm_p_delta_phi) ||
+                    !std::isfinite(norm_delta_phi);
+
+                q_tol = norm_f > 0.0
+                    ? std::max(rtol * norm_f, atol)
+                    : std::max(atol, 1.0e-14);
+                q_ok = !any_nonfinite && (norm_r_q <= q_tol);
+                rel_r_q = norm_f > 0.0 ? (norm_r_q / norm_f) : norm_r_q;
+
+                phi_ok = true;
+                rel_r_phi = 0.0;
+                if (csr.n_phi > 0u) {
+                    const double phi_scale = std::max(norm_r_phi_q, norm_p_delta_phi);
+                    const double atol_phi = 1.0e-14 * std::max({
+                        csr.inf_norm_p * norm_delta_phi,
+                        csr.inf_norm_r_phi_q * norm_q,
+                        1.0e-300,
+                    });
+                    const double phi_tol = std::max(rtol * phi_scale, atol_phi);
+                    phi_ok = !any_nonfinite && (norm_r_phi <= phi_tol);
+                    const double rel_phi_denom = std::max({
+                        phi_scale,
+                        atol_phi / std::max(rtol, 1.0e-300),
+                        1.0e-300,
+                    });
+                    rel_r_phi = norm_r_phi / rel_phi_denom;
+                }
+
+                if (!any_nonfinite && q_ok && phi_ok) {
+                    break;
+                }
+                if (any_nonfinite) {
+                    break;
+                }
             }
 
             if (any_nonfinite || !q_ok || !phi_ok) {

@@ -3882,7 +3882,7 @@ pub(crate) fn can_materialize_preview_quantity(
 }
 
 #[cfg(test)]
-fn make_test_plan() -> fullmag_ir::FemPlanIR {
+pub(crate) fn make_test_plan() -> fullmag_ir::FemPlanIR {
     use fullmag_ir::{
         ExchangeBoundaryCondition, ExecutionPrecision, FemPlanIR, IntegratorChoice, MaterialIR,
         MeshIR,

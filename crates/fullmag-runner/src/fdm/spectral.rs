@@ -2324,8 +2324,20 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                             dst[3 * c_m + 2] += dh[2];
                         }
                     }
-                    ku1_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0);
-                    ku2_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0);
+                    ku1_mech[c_m] = plan
+                        .fdm_base
+                        .material
+                        .ku1_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0));
+                    ku2_mech[c_m] = plan
+                        .fdm_base
+                        .material
+                        .ku2_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0));
                     kc1_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
                     kc2_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0);
                     kc3_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
@@ -2334,6 +2346,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         }
         }
 
+        if matches!(
+            plan.excitation.spatial_profile.as_ref(),
+            Some(profile) if !matches!(profile, fullmag_ir::SpatialRfProfileIR::Uniform)
+        ) {
+            return Err(RunError {
+                message: "FDM 3D harmonic balance currently supports only uniform RF excitation (excitation.spatial_profile must be omitted or uniform); fallback=none"
+                    .to_string(),
+            });
+        }
         let phase_c = plan.excitation.phase_rad.cos();
         let phase_s = plan.excitation.phase_rad.sin();
         let h_rf_re = [

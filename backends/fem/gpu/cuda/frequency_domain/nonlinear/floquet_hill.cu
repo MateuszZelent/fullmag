@@ -1473,10 +1473,38 @@ std::vector<std::size_t> select_gpu_hill_mode_indices(
             if (ap.real() != bp.real()) return ap.real() > bp.real();
             return ap.imag() < bp.imag();
         });
-        const std::size_t count = std::min(requested, centered.size());
-        if (count != 0u) {
+        if (requested != 0u) {
             const double tolerance = 1.0e-8 * std::max(omega, 1.0);
-            const double cutoff = eigenvalues[centered[count - 1u]].real;
+            const double replica_window =
+                std::max(replica_shift_rtol, 1.0e-8) * std::max(omega, 1.0);
+            // A subharmonic (<h> = +/-0.5) mode produces two centered eigenlines
+            // separated by +/-omega in raw Im(mu). Pair +/-omega replicas so they
+            // do not consume two slots of `requested` before host deduplication.
+            std::vector<std::size_t> primary_indices;
+            std::vector<bool> primary_paired;
+            primary_indices.reserve(centered.size());
+            primary_paired.reserve(centered.size());
+            double cutoff = eigenvalues[centered.back()].real;
+            for (const std::size_t idx : centered) {
+                const Complex64 mu = eigenvalues[idx];
+                bool matched_replica = false;
+                for (std::size_t j = 0u; j < primary_indices.size(); ++j) {
+                    if (primary_paired[j]) continue;
+                    const Complex64 prev = eigenvalues[primary_indices[j]];
+                    if (std::abs(mu.real - prev.real) <= replica_window &&
+                        std::abs(std::abs(mu.imag - prev.imag) - omega) <= replica_window) {
+                        primary_paired[j] = true;
+                        matched_replica = true;
+                        break;
+                    }
+                }
+                if (!matched_replica) {
+                    primary_indices.push_back(idx);
+                    primary_paired.push_back(false);
+                    cutoff = mu.real;
+                    if (primary_indices.size() >= requested) break;
+                }
+            }
             for (const std::size_t index : centered)
                 if (eigenvalues[index].real >= cutoff - tolerance) selected[index] = true;
         }
@@ -1891,7 +1919,24 @@ FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,
                         "GPU Floquet K+1 spectrum could not be matched one-to-one");
             return FloquetHillStatus::convergence_rejected;
         }
-        (void)matching;
+        std::vector<bool> refined_candidate_used(problem.num_exponents, false);
+        for (const std::size_t refined_index : matching) {
+            if (refined_index >= problem.num_exponents ||
+                refined_candidate_used[refined_index]) {
+                *out_result = result;
+                write_error(error_message, error_capacity,
+                            "GPU Floquet K+1 leading candidate was unmatched or reused");
+                return FloquetHillStatus::convergence_rejected;
+            }
+            refined_candidate_used[refined_index] = true;
+        }
+        if (std::find(refined_candidate_used.begin(), refined_candidate_used.end(), false) !=
+            refined_candidate_used.end()) {
+            *out_result = result;
+            write_error(error_message, error_capacity,
+                        "GPU Floquet K+1 leading spectrum contains an unmatched candidate");
+            return FloquetHillStatus::convergence_rejected;
+        }
 
         result.maximum_hill_relative_residual = 0.0;
         result.maximum_outer_harmonic_fraction = 0.0;

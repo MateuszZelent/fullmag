@@ -470,6 +470,22 @@ std::string mfem_linearized_pencil_dependency_digest(
         digest,
         dependency.mtj_extension,
         dependency.mtj_term_presence_mask);
+    if (dependency.exchange_inv_mu0_ms_volume != nullptr &&
+        dependency.exchange_inv_mu0_ms_volume_len > 0) {
+        add_doubles(
+            &digest,
+            "exchange_inv_mu0_ms_volume",
+            dependency.exchange_inv_mu0_ms_volume,
+            dependency.exchange_inv_mu0_ms_volume_len);
+    }
+    if (dependency.static_h_eff_parallel_a_per_m != nullptr &&
+        dependency.static_h_eff_parallel_a_per_m_len > 0) {
+        add_doubles(
+            &digest,
+            "static_h_eff_parallel_a_per_m",
+            dependency.static_h_eff_parallel_a_per_m,
+            dependency.static_h_eff_parallel_a_per_m_len);
+    }
     return digest.sha256_hex();
 }
 
@@ -659,8 +675,28 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
             }
             return status;
         }
+        // Physical linearized exchange field: delta_H_ex = -(1/(mu0*Ms*V_i)) * sum_j w_ij (q_i - R_ij q_j).
+        // apply_mfem_exchange_operator computes +sum_j w_ij (q_i - R_ij q_j); negate and apply optional inverse mass.
+        double max_abs_exchange = 0.0;
+        for (std::uint64_t node = 0; node < descriptor.node_count; ++node) {
+            const double inv_w = workspace.exchange_inv_mu0_ms_volume != nullptr
+                ? workspace.exchange_inv_mu0_ms_volume[node]
+                : 1.0;
+            if (!std::isfinite(inv_w) || inv_w < 0.0) {
+                if (out_diagnostics != nullptr) {
+                    copy_error(out_diagnostics->error_message, "exchange_inv_mu0_ms_volume must be finite and non-negative");
+                }
+                return FrequencyDomainStatus::validation_error;
+            }
+            const std::uint64_t d0 = node * 2;
+            const std::uint64_t d1 = d0 + 1;
+            workspace.exchange_tangent[d0] *= -inv_w;
+            workspace.exchange_tangent[d1] *= -inv_w;
+            max_abs_exchange = std::max(max_abs_exchange, std::abs(workspace.exchange_tangent[d0]));
+            max_abs_exchange = std::max(max_abs_exchange, std::abs(workspace.exchange_tangent[d1]));
+        }
         if (out_diagnostics != nullptr) {
-            out_diagnostics->max_abs_exchange_field = exchange_diagnostics.max_abs_output;
+            out_diagnostics->max_abs_exchange_field = max_abs_exchange;
         }
     }
 
@@ -760,6 +796,17 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
         }
     }
 
+    if (workspace.static_h_eff_parallel_a_per_m != nullptr) {
+        for (std::uint64_t node = 0; node < descriptor.node_count; ++node) {
+            if (!std::isfinite(workspace.static_h_eff_parallel_a_per_m[node])) {
+                if (out_diagnostics != nullptr) {
+                    copy_error(out_diagnostics->error_message, "static_h_eff_parallel_a_per_m must be finite");
+                }
+                return FrequencyDomainStatus::validation_error;
+            }
+        }
+    }
+
     for (std::uint64_t dof = 0; dof < tangent_dof_count; ++dof) {
         const double exchange_value = descriptor.exchange_enabled ? workspace.exchange_tangent[dof] : 0.0;
         const double zeeman_value = descriptor.zeeman_enabled ? workspace.zeeman_tangent[dof] : 0.0;
@@ -771,8 +818,12 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_operator(
             descriptor.demag_enabled && workspace.demag_tangent != nullptr ?
             workspace.demag_tangent[dof] :
             0.0;
+        const double static_restoring_value =
+            workspace.static_h_eff_parallel_a_per_m != nullptr ?
+            -workspace.static_h_eff_parallel_a_per_m[dof / 2] * tangent_in[dof] :
+            0.0;
         workspace.effective_field_tangent[dof] =
-            exchange_value + zeeman_value + anisotropy_value + dmi_value + demag_value;
+            exchange_value + zeeman_value + anisotropy_value + dmi_value + demag_value + static_restoring_value;
     }
 
     TangentPrecessionDiagnostics precession_diagnostics{};
@@ -863,10 +914,6 @@ FrequencyDomainStatus apply_mfem_linearized_cpu_pencil(
         out_diagnostics);
     if (status != FrequencyDomainStatus::ok) {
         return status;
-    }
-    for (std::uint64_t dof = 0; dof < descriptor.tangent_dof_count; ++dof) {
-        out_l_tangent[dof] = -out_l_tangent[dof];
-        out_b_alpha_tangent[dof] = -out_b_alpha_tangent[dof];
     }
     return FrequencyDomainStatus::ok;
 }

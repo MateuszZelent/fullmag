@@ -135,7 +135,7 @@ DrivenOrbitBranchResult run(
     if (!std::isfinite(policy.first_frequency_rad_s) || policy.first_frequency_rad_s <= 0.0 ||
         !std::isfinite(policy.second_frequency_rad_s) || policy.second_frequency_rad_s <= 0.0 ||
         policy.second_frequency_rad_s == policy.first_frequency_rad_s ||
-        policy.drive_ramp_steps == 0u || policy.drive_ramp_steps > 200u ||
+        policy.drive_ramp_steps == 0u || policy.drive_ramp_steps > 10000u ||
         !std::isfinite(policy.min_arc_step) || policy.min_arc_step <= 0.0 ||
         !std::isfinite(policy.initial_arc_step) ||
         policy.initial_arc_step < policy.min_arc_step ||
@@ -145,7 +145,7 @@ DrivenOrbitBranchResult run(
         policy.max_steps > 10000u) {
         result.status = DrivenOrbitBranchStatus::invalid_input;
         set_branch_message(result,
-            "branch policy requires distinct positive anchors, 1..200 drive ramp steps, and ordered PALC limits");
+            "branch policy requires distinct positive anchors, 1..10000 drive ramp steps, and ordered PALC limits");
         return result;
     }
 
@@ -217,27 +217,70 @@ DrivenOrbitBranchResult run(
     const double *seed_pointer = resolved.seed_m_aos;
     std::size_t seed_phase_count = resolved.seed_phase_count;
     try {
+        constexpr std::size_t kMaxRampHalvings = 8u;
+        const double base_drive_step = 1.0 / static_cast<double>(policy.drive_ramp_steps);
+        double current_drive_scale = 0.0;
         for (std::size_t ramp = 0u; ramp <= policy.drive_ramp_steps; ++ramp) {
-            if (branch_cancelled(callbacks) || poll_interruption(resolved)) {
-                result.status = DrivenOrbitBranchStatus::cancelled;
-                set_branch_message(result, "branch cancelled during zero-to-full RF startup ramp");
-                return result;
-            }
-            DrivenOrbitProblem ramp_problem = resolved;
-            ramp_problem.seed_phase_count = seed_phase_count;
-            ramp_problem.seed_m_aos = seed_pointer;
-            ramp_problem.output_phase_count = ramp == policy.drive_ramp_steps
-                ? resolved.output_phase_count
-                : seed_phase_count;
-            const double drive_scale = static_cast<double>(ramp) /
-                static_cast<double>(policy.drive_ramp_steps);
-            DrivenOrbitResult ramp_result{};
-            solver_error.fill('\0');
-            const DrivenOrbitStatus solver_status = fixed(
-                ramp_problem, policy.first_frequency_rad_s, drive_scale,
-                &ramp_result, solver_error.data(), solver_error.size());
-            result.last_solver_status = solver_status;
-            if (solver_status != DrivenOrbitStatus::success || !ramp_result.certified) {
+            const double target_drive_scale = ramp == policy.drive_ramp_steps
+                ? 1.0
+                : static_cast<double>(ramp) / static_cast<double>(policy.drive_ramp_steps);
+            double local_step = ramp == 0u
+                ? 0.0
+                : std::min(base_drive_step, target_drive_scale - current_drive_scale);
+            std::size_t halvings = 0u;
+            while (true) {
+                if (branch_cancelled(callbacks) || poll_interruption(resolved)) {
+                    result.status = DrivenOrbitBranchStatus::cancelled;
+                    set_branch_message(result, "branch cancelled during zero-to-full RF startup ramp");
+                    return result;
+                }
+                const bool reaching_final =
+                    ramp == policy.drive_ramp_steps &&
+                    current_drive_scale + local_step >= target_drive_scale - 1.0e-15;
+                const double drive_scale = ramp == 0u
+                    ? 0.0
+                    : (reaching_final
+                           ? 1.0
+                           : std::min(target_drive_scale, current_drive_scale + local_step));
+                DrivenOrbitProblem ramp_problem = resolved;
+                ramp_problem.seed_phase_count = seed_phase_count;
+                ramp_problem.seed_m_aos = seed_pointer;
+                ramp_problem.output_phase_count = reaching_final
+                    ? resolved.output_phase_count
+                    : seed_phase_count;
+                DrivenOrbitResult ramp_result{};
+                solver_error.fill('\0');
+                const DrivenOrbitStatus solver_status = fixed(
+                    ramp_problem, policy.first_frequency_rad_s, drive_scale,
+                    &ramp_result, solver_error.data(), solver_error.size());
+                result.last_solver_status = solver_status;
+                if (solver_status == DrivenOrbitStatus::success && ramp_result.certified) {
+                    current_drive_scale = drive_scale;
+                    if (reaching_final) {
+                        first_anchor = std::move(ramp_result);
+                        break;
+                    }
+                    // Only a sample-seeded corrector needs a host copy. A
+                    // resident device stepper carries its Fourier state forward.
+                    ramp_seed = std::move(ramp_result.sampled_m_aos);
+                    seed_pointer = ramp_seed.data();
+                    seed_phase_count = ramp_result.output_phase_count;
+                    if (ramp == 0u || current_drive_scale >= target_drive_scale - 1.0e-15) {
+                        break;
+                    }
+                    local_step = std::min(target_drive_scale - current_drive_scale,
+                                          std::min(base_drive_step, local_step * 2.0));
+                    continue;
+                }
+                if (ramp > 0u && is_retryable(solver_status) && halvings < kMaxRampHalvings) {
+                    const double reduced_step = local_step * 0.5;
+                    if (reduced_step > 0.0 && current_drive_scale + reduced_step > current_drive_scale) {
+                        local_step = reduced_step;
+                        ++halvings;
+                        ++result.retry_count;
+                        continue;
+                    }
+                }
                 result.status = branch_status_for_solver(solver_status);
                 char ramp_diagnostic[sizeof(result.message)]{};
                 std::snprintf(ramp_diagnostic, sizeof(ramp_diagnostic),
@@ -249,15 +292,6 @@ DrivenOrbitBranchResult run(
                                               : "solver returned no diagnostic");
                 set_branch_solver_message(result, solver_status, ramp_diagnostic);
                 return result;
-            }
-            if (ramp < policy.drive_ramp_steps) {
-                // Only a sample-seeded corrector needs a host copy. A
-                // resident device stepper carries its Fourier state forward.
-                ramp_seed = std::move(ramp_result.sampled_m_aos);
-                seed_pointer = ramp_seed.data();
-                seed_phase_count = ramp_result.output_phase_count;
-            } else {
-                first_anchor = std::move(ramp_result);
             }
         }
 
@@ -310,12 +344,15 @@ DrivenOrbitBranchResult run(
         if (callback_completed) return result;
 
         DrivenOrbitResult previous_anchor = std::move(first_anchor);
-        double older_frequency = previous_anchor.angular_frequency_rad_s;
         double current_frequency = current_anchor.angular_frequency_rad_s;
-        double older_arclength = 0.0;
         double current_arclength = anchor_distance;
-        std::size_t older_index = 0u;
         std::size_t current_index = 1u;
+        // Preserve the last strictly nonzero frequency step across exact
+        // zero-delta plateau steps so turning points are never missed.
+        int last_nonzero_dir = second_point.frequency_direction;
+        std::size_t last_nonzero_left_index = 0u;
+        double last_nonzero_left_frequency = previous_anchor.angular_frequency_rad_s;
+        double last_nonzero_left_arclength = 0.0;
         double arc_step = policy.initial_arc_step;
         result.next_arc_step = arc_step;
 
@@ -340,7 +377,6 @@ DrivenOrbitBranchResult run(
             result.last_solver_status = solver_status;
             if (solver_status == DrivenOrbitStatus::success && candidate.certified) {
                 const std::size_t candidate_index = result.accepted_point_count;
-                const double previous_delta = current_frequency - older_frequency;
                 const double candidate_delta = candidate.angular_frequency_rad_s - current_frequency;
                 DrivenOrbitBranchPoint point{};
                 point.point_index = candidate_index;
@@ -349,21 +385,21 @@ DrivenOrbitBranchResult run(
                 point.cumulative_arclength = candidate_arclength;
                 point.frequency_direction = frequency_direction(candidate_delta);
                 point.caller_may_complete = true;
-                if (frequency_direction(previous_delta) * point.frequency_direction < 0) {
+                if (last_nonzero_dir * point.frequency_direction < 0) {
                     DrivenOrbitFrequencyFoldBracket fold{};
-                    fold.kind = previous_delta < 0.0
+                    fold.kind = last_nonzero_dir < 0
                         ? DrivenOrbitFoldKind::local_minimum
                         : DrivenOrbitFoldKind::local_maximum;
-                    fold.left_point_index = older_index;
+                    fold.left_point_index = last_nonzero_left_index;
                     fold.turning_point_index = current_index;
                     fold.right_point_index = candidate_index;
-                    fold.arclength_lower = older_arclength;
+                    fold.arclength_lower = last_nonzero_left_arclength;
                     fold.arclength_upper = candidate_arclength;
                     fold.frequency_lower_rad_s = std::min({
-                        older_frequency, current_frequency,
+                        last_nonzero_left_frequency, current_frequency,
                         candidate.angular_frequency_rad_s});
                     fold.frequency_upper_rad_s = std::max({
-                        older_frequency, current_frequency,
+                        last_nonzero_left_frequency, current_frequency,
                         candidate.angular_frequency_rad_s});
                     point.has_frequency_fold_bracket = true;
                     point.frequency_fold_bracket = fold;
@@ -372,13 +408,16 @@ DrivenOrbitBranchResult run(
                 ++result.accepted_palc_step_count;
                 if (callback_completed) return result;
 
+                if (point.frequency_direction != 0) {
+                    last_nonzero_dir = point.frequency_direction;
+                    last_nonzero_left_index = current_index;
+                    last_nonzero_left_frequency = current_frequency;
+                    last_nonzero_left_arclength = current_arclength;
+                }
                 previous_anchor = std::move(current_anchor);
                 current_anchor = std::move(candidate);
-                older_frequency = current_frequency;
                 current_frequency = current_anchor.angular_frequency_rad_s;
-                older_arclength = current_arclength;
                 current_arclength = candidate_arclength;
-                older_index = current_index;
                 current_index = candidate_index;
                 arc_step = std::min(policy.max_arc_step, arc_step * 1.25);
                 result.next_arc_step = arc_step;
