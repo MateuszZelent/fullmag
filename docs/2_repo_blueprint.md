@@ -27,11 +27,10 @@ The canonical bootstrap flow is:
 - `crates/fullmag-cli` — bootstrap CLI for validating and planning Python-built IR.
 - `crates/fullmag-api` — control-plane HTTP API.
 - `crates/fullmag-py-core` — private PyO3 bridge for Python/Rust validation helpers.
-- `apps/web` — script editor, jobs, logs, and artifact UI.
-- `native/` — backend ABI and native implementation seams.
-- `external_solvers/` — **reference solver codebases** (gitignored, read-only): mumax3, mumax+, BORIS, tetmag, tetrax.
+- `apps/control-room` — unified Control Room workspace, model tree, viewport, and analysis UI.
+- `backends/` and `native/` — native FDM/FEM backends and C ABI seams.
+- `external_solvers/` — **reference solver codebases** (gitignored/submodules, read-only): mumax3, mumax+, BORIS, tetmag, tetrax.
 - `docs/specs` — canonical architecture and IR specs.
-- `docs/plans` — active and archived implementation plans.
 - `docs/physics` — publication-style physics documentation and validation notes.
 
 ## Python package split
