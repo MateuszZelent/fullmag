@@ -9,6 +9,7 @@
 #include "cpu/mfem/interactions/exchange_legacy_gpu_upload.hpp"
 #include "cpu/mfem/interactions/zeeman_energy.hpp"
 #include "cpu/mfem/relaxation/direct_energy_increment.hpp"
+#include "cpu/mfem/relaxation/projected_gradient_bb.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
@@ -1786,6 +1787,117 @@ void representable_chord_armijo_matches_the_fp_retraction()
         cudaFree(pointer);
     }
 #endif
+}
+
+void pgbb_raw_restart_requires_non_descending_changed_chords()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    constexpr double initial_step = 4.3970102536246563e-7;
+    constexpr double ms = 4.0e5;
+    constexpr double torque = 0.03;
+    constexpr double volume = 1.6464e-23;
+    constexpr double mx = 0.7024701641224862;
+    constexpr double my = 0.7117131925977821;
+    // One Tet4's P1 or Bernstein P2 control layout plus one inactive DOF.
+    // Only the last active control (an edge for P2) has a transverse field.
+    for (const size_t controls : {4u, 10u}) {
+        Context ctx;
+        ctx.mesh.magnetic_node_mask.assign(controls + 1, 1u);
+        ctx.mesh.magnetic_node_mask.back() = 0u;
+        ctx.integration_weights.mfem_lumped_mass.assign(controls + 1, volume / controls);
+        ctx.integration_weights.mfem_lumped_mass.back() = 0.0;
+        ctx.material_fields.Ms_field.assign(controls + 1, ms);
+        std::vector<double> m(3 * (controls + 1), 0.0);
+        std::vector<double> g(m.size(), 0.0);
+        for (size_t i = 0; i < controls; ++i) {
+            m[3 * i] = 1.0;
+        }
+        const size_t base = 3 * (controls - 1);
+        m[base] = mx;
+        m[base + 1] = my;
+        g[base + 2] = -torque;
+        ctx.zeeman.has_external_field = true;
+        auto &field = ctx.zeeman.h_ext_xyz;
+        field = m;
+        for (auto &value : field) {
+            value *= 0.8 / kMu0;
+        }
+        field[base + 2] = torque;
+
+        // The suppressed direction has a negative analytic slope. All 21
+        // stored chords increase Zeeman energy through FP64 normalization.
+        std::vector<double> direction(m.size(), 0.0);
+        direction[base + 2] = torque / 8.0;
+        double slope = energy_weighted_dot_fields(ctx, direction, g);
+        double step = initial_step;
+        uint32_t backtracks = 0;
+        PgbbRawGradientRestart restart(true, initial_step);
+        check(slope < 0.0, "preconditioned test direction must descend analytically");
+        for (;;) {
+            const auto trial = retracted_step(ctx, m, direction, step);
+            const auto chord = representable_chord_energy_linear_increment(ctx, m, trial, field);
+            const auto direct = zeeman_energy_difference_from_field(ctx, m, trial);
+            check(trial[base + 2] > 0.0 && chord.value > 0.0 &&
+                      direct.delta_joules > direct.roundoff_bound_joules,
+                  "all suppressed trials must move and fail strict Zeeman descent");
+            restart.record_changed_rejection(direct, kArmijoCoefficient * chord.value);
+            if (backtracks == kProjectedGradientMaxBacktracks) {
+                break;
+            }
+            check(!restart.try_raw_gradient_restart(ctx, g, direction, slope, step, backtracks),
+                  "the initial search must consume its full budget before restart");
+            ++backtracks;
+            step *= 0.5;
+        }
+        check(restart.try_raw_gradient_restart(ctx, g, direction, slope, step, backtracks) &&
+                  restart.restarted() && backtracks == 0 && step == initial_step &&
+                  direction == negative_field(g) && slope < 0.0 &&
+                  slope == energy_weighted_dot_fields(ctx, direction, g),
+              "one raw retry must reset the step and recompute the weighted slope");
+        const auto retry = retracted_step(ctx, m, direction, step);
+        const auto chord = representable_chord_energy_linear_increment(ctx, m, retry, field);
+        const auto direct = zeeman_energy_difference_from_field(ctx, m, retry);
+        const double rhs = kArmijoCoefficient * chord.value;
+        check(rhs < 0.0 && strict_armijo_difference_decision(direct, rhs) ==
+                  ArmijoDifferenceDecision::Accept,
+              "only the newly evaluated raw chord may certify sufficient decrease");
+
+        // A second exhausted search must never start a third. Deliberately
+        // supply a distinct direction so the one-retry guard is exercised.
+        direction[base + 2] = torque / 8.0;
+        backtracks = kProjectedGradientMaxBacktracks;
+        step = std::ldexp(initial_step, -static_cast<int>(backtracks));
+        const auto rejects = [&](PgbbRawGradientRestart candidate) {
+            auto d = direction;
+            double dot = energy_weighted_dot_fields(ctx, d, g);
+            const double original_dot = dot;
+            double h = step;
+            uint32_t k = backtracks;
+            return !candidate.try_raw_gradient_restart(ctx, g, d, dot, h, k) &&
+                d == direction && dot == original_dot && h == step && k == backtracks;
+        };
+        check(rejects(restart), "a raw restart must be single-use");
+        const EnergyDifference uphill{1.e-35, 1.e-32, 1.e-46};
+        PgbbRawGradientRestart unchanged(true, initial_step);
+        check(rejects(unchanged), "unchanged trials alone cannot start a raw search");
+        PgbbRawGradientRestart raw(false, initial_step);
+        raw.record_changed_rejection(uphill, 1.e-39);
+        check(rejects(raw), "an initial raw policy or fallback must not restart");
+        for (const double threshold : {-1.e-39, 0.0, std::numeric_limits<double>::infinity()}) {
+            PgbbRawGradientRestart mixed(true, initial_step);
+            mixed.record_changed_rejection(uphill, threshold);
+            mixed.record_changed_rejection(uphill, 1.e-39);
+            check(rejects(mixed), "a final positive chord cannot hide an ineligible rejection");
+        }
+        PgbbRawGradientRestart invalid(true, initial_step);
+        invalid.record_changed_rejection({1.e-35, 1.e-32, -1.0}, 1.e-39);
+        check(rejects(invalid), "invalid energy intervals must not enable restart");
+        PgbbRawGradientRestart same(true, initial_step);
+        same.record_changed_rejection(uphill, 1.e-39);
+        direction = negative_field(g);
+        check(rejects(same), "an identical raw direction cannot add a second budget");
+    }
 }
 
 void pgbb_stationary_requires_every_permitted_active_trial_to_be_bitwise_unchanged()
@@ -3603,6 +3715,7 @@ int main()
     direct_uniaxial_roundoff_bound_retains_denormal_operation_floor();
     representably_nonunit_tangent_projection_is_orthogonal();
     representable_chord_armijo_matches_the_fp_retraction();
+    pgbb_raw_restart_requires_non_descending_changed_chords();
     pgbb_stationary_requires_every_permitted_active_trial_to_be_bitwise_unchanged();
     direct_minimizer_stationary_accepts_only_fp64_unrepresentable_energy_intervals();
     near_aligned_uniaxial_increment_preserves_descent_and_strict_armijo();

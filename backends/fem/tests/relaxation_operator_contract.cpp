@@ -295,11 +295,25 @@ void cached_exchange_mass_updates_in_place_and_hypre_identity_safe()
     uint32_t hits = 0u;
     uint32_t misses = 0u;
     std::vector<double> pg1;
+    bool used_exchange_preconditioner = false;
     check_result(
         fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
-            ctx, m_xyz, grad, 1.0e-9, pg1, error, nullptr, &hits, &misses),
+            ctx, m_xyz, grad, 1.0e-9, pg1, error, nullptr, &hits, &misses,
+            &used_exchange_preconditioner),
         error,
         "cached exchange-mass first solve");
+    check(used_exchange_preconditioner, "the CPU solve must mark a preconditioned direction");
+    env_dir.set("raw_tangent_gradient");
+    std::vector<double> raw;
+    check_result(
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 1.0e-9, raw, error, nullptr, &hits, &misses,
+            &used_exchange_preconditioner),
+        error,
+        "explicit raw direction after an exchange-mass solve");
+    check(!used_exchange_preconditioner,
+          "an explicit raw policy must clear stale PG-BB restart eligibility");
+    env_dir.unset();
     const mfem::SparseMatrix *cached_ptr = ctx.relaxation.exchange_mass_preconditioner;
     check(cached_ptr != nullptr && misses == 1u && hits == 0u,
           "first preconditioner solve must populate cached SparseMatrix once");

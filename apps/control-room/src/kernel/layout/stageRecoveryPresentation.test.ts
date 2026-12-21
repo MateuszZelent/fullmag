@@ -19,6 +19,20 @@ describe("stage recovery presentation", () => {
     expect(message).not.toContain("mesh");
   });
 
+  it("distinguishes rejected trials from halvings when PG-BB tried a second direction", () => {
+    const message = stageRecoveryMessage(
+      "projected-gradient BB relaxation failed Armijo line search after 40 backtracks; previous state restored; " +
+      "armijo_device=cpu accepted_step=55 armijo_reason=non_descent raw_gradient_restart=1 rejected_attempts=42",
+    );
+    expect(message).toContain("after 40 reductions");
+    expect(message).toContain("42 trials");
+    expect(message).toContain("unpreconditioned gradient");
+    expect(message).toContain("step was 55");
+    expect(message).toContain("Equilibrium is unconfirmed");
+    expect(stageRecoveryMessage("GPU nonlinear-CG failed Armijo line search after 40 backtracks; rejected_attempts=42"))
+      .not.toContain("unpreconditioned gradient");
+  });
+
   it("distinguishes unchanged trials, energy bounds and unsuccessful rollback", () => {
     const gpu = "GPU nonlinear-CG failed Armijo line search after 90 backtracks; ";
     expect(stageRecoveryMessage(gpu + "armijo_reason=uncertain")).toContain("overlaps");

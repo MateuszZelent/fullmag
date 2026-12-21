@@ -33,6 +33,13 @@ function armijoRecoveryMessage(message: string): string | null {
   const parts = [
     `${method}${device ? ` (${device})` : ""} stopped after ${match[1]} reductions of the trial step. The solver could not confirm a sufficient decrease in energy.`,
   ];
+  if (method === "PG-BB" && device === "CPU" && fields.get("raw_gradient_restart") === "1") {
+    const attempts = fields.get("rejected_attempts");
+    parts.push("The solver also tried the unpreconditioned gradient.");
+    if (attempts && /^[1-9]\d*$/.test(attempts)) {
+      parts.push(`It rejected ${attempts} trials across both directions.`);
+    }
+  }
   const reason = fields.get("armijo_reason");
   if (reason === "unchanged") {
     parts.push("The last trial left every active magnetic vector unchanged at the working precision.");

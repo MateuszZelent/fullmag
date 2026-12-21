@@ -102,7 +102,8 @@ bool exchange_mass_preconditioned_gradient(
     std::string &error,
     uint64_t *preconditioner_wall_time_ns,
     uint32_t *preconditioner_cache_hits,
-    uint32_t *preconditioner_cache_misses);
+    uint32_t *preconditioner_cache_misses,
+    bool *used_exchange_preconditioner = nullptr);
 
 void destroy_exchange_mass_preconditioner_cache(Context &ctx);
 

@@ -10,6 +10,11 @@
   ],
   "equations": [
     {
+      "id": "fem-cpu-pgbb-raw-restart",
+      "symbols": ["p", "g", "lambda", "lambda_0"],
+      "sources": ["cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbDirection", "cpuPgbbRestartTest"]
+    },
+    {
       "id": "fdm-cuda-fp32-armijo-budget",
       "symbols": ["epsilon_E_single", "epsilon_f32", "E"],
       "sources": ["fp32ArmijoBudget"]
@@ -26,6 +31,9 @@
     }
   ],
   "symbols": [
+    {"id": "p", "latex": "\\mathbf p", "meaning": "direct-minimizer search direction", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "g", "latex": "\\mathbf g", "meaning": "tangent field gradient", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "lambda_0", "latex": "\\lambda_0", "meaning": "bounded initial PG-BB step of the current iteration", "si_unit": "\\mathrm{m\\,A^{-1}}"},
     {"id": "epsilon_E_single", "latex": "\\varepsilon_{E,\\mathrm{single}}", "meaning": "FP32 CUDA absolute energy roundoff budget", "si_unit": "\\mathrm{J}"},
     {"id": "epsilon_f32", "latex": "\\varepsilon_{\\mathrm{f32}}", "meaning": "float32 machine epsilon", "si_unit": "1"},
     {"id": "E", "latex": "E", "meaning": "total conservative energy", "si_unit": "\\mathrm{J}"},
@@ -42,6 +50,30 @@
     {"id": "Delta_E_lin_chord", "latex": "\\Delta E_{\\mathrm{lin,chord}}", "meaning": "first-order energy increment along the stored trial chord", "si_unit": "\\mathrm{J}"}
   ],
   "sources": [
+    {
+      "id": "cpuPgbbStep",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "Runs both directions against the same accepted CPU state and Armijo proof."
+    },
+    {
+      "id": "cpuPgbbRestart",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "try_raw_gradient_restart",
+      "responsibility": "Checks eligibility, changes direction once and resets the step."
+    },
+    {
+      "id": "cpuPgbbDirection",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "exchange_mass_preconditioned_gradient",
+      "responsibility": "Identifies an actual exchange-mass solve or a raw direction."
+    },
+    {
+      "id": "cpuPgbbRestartTest",
+      "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Calls pgbb_raw_restart_requires_non_descending_changed_chords for both CPU control layouts."
+    },
     {
       "id": "adaptive-timestep-authoring",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",

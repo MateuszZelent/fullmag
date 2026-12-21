@@ -893,8 +893,12 @@ bool exchange_mass_preconditioned_gradient(
     std::string &error,
     uint64_t *preconditioner_wall_time_ns,
     uint32_t *preconditioner_cache_hits,
-    uint32_t *preconditioner_cache_misses)
+    uint32_t *preconditioner_cache_misses,
+    bool *used_exchange_preconditioner)
 {
+    if (used_exchange_preconditioner != nullptr) {
+        *used_exchange_preconditioner = false;
+    }
 #if FULLMAG_HAS_MFEM_STACK
     ScopedPhaseTimer preconditioner_timer(preconditioner_wall_time_ns);
     const char *direction_policy = std::getenv(
@@ -971,6 +975,9 @@ bool exchange_mass_preconditioned_gradient(
     if (!all_finite(preconditioned_gradient_xyz)) {
         error = "direct FEM relaxation preconditioned gradient contains non-finite values";
         return false;
+    }
+    if (used_exchange_preconditioner != nullptr) {
+        *used_exchange_preconditioner = true;
     }
     return true;
 #else

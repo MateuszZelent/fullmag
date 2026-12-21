@@ -988,11 +988,11 @@ void c_abi_exposes_native_relaxation_step() {
         projected_gradient.find("kLineSearchEnergyNoiseFloorJ") == std::string::npos &&
         projected_gradient.find("kLineSearchEnergyNoiseRelative") == std::string::npos &&
             pgbb_first_armijo != std::string::npos &&
-            projected_gradient.find("direct_minimizer_armijo_accepts(", pgbb_main_backtracks) <
             pgbb_backtrack_limit != std::string::npos &&
-            projected_gradient.find(
-                "if (backtracks >= relaxation::kProjectedGradientMaxBacktracks)",
-                pgbb_first_armijo) &&
+            projected_gradient.find("direct_minimizer_armijo_accepts(", pgbb_first_armijo) <
+                pgbb_backtrack_limit &&
+            projected_gradient.find("restart.try_raw_gradient_restart(", pgbb_backtrack_limit) !=
+                std::string::npos &&
             direct_energy_increment.find("strict_armijo_difference_decision(") !=
                 std::string::npos &&
             direct_energy_increment.find("evaluate_refined_armijo(") !=

@@ -2,7 +2,7 @@
 
 - Status: approved contract; implementation incomplete
 - Owners: Fullmag physics, planner, backend, API, and Control Room maintainers
-- Last updated: 2026-08-19
+- Last updated: 2026-12-21
 - Related ADRs: `docs/adr/0011-resource-first-api.md`
 - Related specs: `docs/specs/capability-matrix-v0.md`,
   `docs/specs/resource-first-control-room-api-v2.md`,
@@ -366,8 +366,9 @@ for a lane, that lane rejects Oersted during relaxation.
 | `gamma` | gyromagnetic ratio used with `H` | `m/(A s)` |
 | `alpha` | Gilbert damping | `1` |
 | $E$ | total conservative energy | $\mathrm{J}$ |
-| `g` | tangent field gradient | `A/m` |
-| `p` | direct-minimizer search direction | `A/m` |
+| $\mathbf g$ | tangent field gradient | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf p$ | direct-minimizer search direction | $\mathrm{A\,m^{-1}}$ |
+| $\lambda_0$ | bounded initial PG-BB step of the current iteration | $\mathrm{m\,A^{-1}}$ |
 | `lambda` ($\lambda$) | direct-minimizer line-search step | $\mathrm{m\,A^{-1}}$ |
 | $V_i$ | nodal/cell integration weight | $\mathrm{m^3}$ |
 | `max_torque_Apm` | maximum field equilibrium residual | `A/m` |
@@ -516,6 +517,47 @@ The subsystem boundaries remain:
 
 No new relaxation physics belongs in a monolithic bridge or cross-cutting
 `Context` helper.
+
+#### 3.2.1 FEM CPU PG-BB restart after non-descending chords
+
+A large longitudinal field can amplify a one-ulp change in the length of
+a normalized vector. Near equilibrium this contribution can exceed the
+tangential energy decrease. Halving the step also reduces that decrease.
+A different search direction can yield a descending stored chord, although
+there is no guarantee that one exists.
+
+The CPU/MFEM P1 and P2 line search permits one retry per accepted-state
+iteration. The first direction must come from the exchange-mass
+preconditioner. Exhaust its initial trial and 20 halvings. At least one trial
+must change active magnetic coefficients. Every changed trial must have a
+finite, strictly positive $c_1\Delta E_{\mathrm{lin,chord}}$ and a valid
+finite direct-energy interval. A zero scaled threshold, a descending chord
+with insufficient or uncertain decrease, invalid data or interruption
+precludes this retry. A raw first direction also precludes it.
+
+Reuse the accepted coefficients, fields and tangent gradient. Reset the
+trial step and replace the direction only when it changes and has a finite,
+strictly negative energy-weighted slope.
+
+```{math}
+:label: fem-cpu-pgbb-raw-restart
+
+\mathbf p=-\mathbf g,\qquad \lambda=\lambda_0.
+```
+
+The same active mask, frozen constraints, retraction, zero-start field
+evaluations and strict direct Armijo proof apply for up to 21 further
+trials. The energy metric uses the realized magnetic integration weights
+$V_i$, including the shared edge controls for P2. The retry changes no
+accepted step, BB history, physical time or stop criterion by itself.
+Accumulate rejected attempts across both directions. Report the last
+trial and the number of halvings across both searches on exhaustion,
+then restore the accepted state. Changed trials in either search exclude
+bitwise stationarity even if the entire second search rounds to zero.
+
+This is internal to FEM CPU PG-BB. FEM GPU, FDM CPU, FDM GPU and other
+minimizers retain their own policies. Python, ProblemIR, backend selection,
+the public ABI, artifact schema and workspace controls are unchanged.
 
 ### 3.3 Hybrid
 
@@ -919,6 +961,13 @@ forbidden.
 - Control Room defaults, conditional fields, capability gating, units,
   import/export, completion, and failure rendering.
 - Browser smoke for the Study inspector transaction and submitted payload.
+- FEM CPU PG-BB restart regression with P1 and P2 weights, including a
+  transverse Zeeman perturbation, raw-direction acceptance, invalid and
+  mixed rejection histories, and a second exhaustion. Managed P1/P2
+  validation remains open. Repeat a fixed-mesh nickel prism with exchange,
+  Zeeman and Poisson-Robin demagnetization. Check the full Armijo proof,
+  restored state on failure and the configured torque in A/m independently
+  of the restart. A failed search does not certify equilibrium for FMR.
 
 ### 5.4 Managed runtime gates
 
@@ -1011,6 +1060,10 @@ from the current runs.
 | `backends/fdm/gpu/cuda/runtime/telemetry.cu` | `nativeF32Energy` / `context_fill_current_stats` | Publishes FP32-state energy reductions as joules. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordIncrement` / `representable_chord_energy_linear_increment` | Computes the increment from the stored chord. |
 | `crates/fullmag-api/src/accepted_fem_study_worker.rs` | `stationaryFemCpuEndpoint` / `cpu_endpoint_snapshot` | Validates the unchanged initial state, native clock and torque completion on CPU. |
+| `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbStep` / `run_projected_gradient_bb_step` | Runs both directions against the same accepted CPU state and Armijo proof. |
+| `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbRestart` / `try_raw_gradient_restart` | Checks eligibility, changes direction once and resets the step. |
+| `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `cpuPgbbDirection` / `exchange_mass_preconditioned_gradient` | Identifies an actual exchange-mass solve or a raw direction. |
+| `backends/fem/tests/relaxation_energy_derivative_contract.cpp` | `cpuPgbbRestartTest` / `main` | Calls pgbb_raw_restart_requires_non_descending_changed_chords for both CPU control layouts. |
 | `backends/fem/src/armijo_failure.hpp` | `femArmijoFailure` / `armijo_failure_summary` | Explains a rejected FEM trial without changing acceptance. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordRegression` / `armijo_uses_representable_retraction_chord` | Checks the stored chord against the analytic step. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoRegression` / `single_precision_armijo_uses_bounded_energy_roundoff_budget` | Guards single-vs-double acceptance semantics. |
