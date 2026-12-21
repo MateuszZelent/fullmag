@@ -480,7 +480,7 @@ fn history_streams(
             stream_id: format!("field:{}", binding.name),
             physical_id: format!("field:{}", binding.name),
             quantity: binding.name.clone(),
-            unit: fullmag_runner::terminal_output_quantity_unit(&binding.name).into(),
+            unit: fullmag_runner::terminal_output_quantity_unit(&binding.name)?.into(),
             collection: FmsHistoryCollection::Field,
             projection: FmsHistoryProjection::Field,
         };
@@ -1747,7 +1747,7 @@ fn validate_committed_history(
                     FmsHistoryProjection::Field => {
                         index.collection != FmsHistoryCollection::Field
                             || index.unit
-                                != fullmag_runner::terminal_output_quantity_unit(&index.quantity_id)
+                                != fullmag_runner::terminal_output_quantity_unit(&index.quantity_id)?
                     }
                     FmsHistoryProjection::ScalarColumn {
                         column_index,

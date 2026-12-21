@@ -1129,7 +1129,7 @@ async fn planar_meta_response(
     if etag_matches(headers, &built.etag) {
         return not_modified(&built.etag);
     }
-    let meta = meta_resource(&built);
+    let meta = meta_resource(&built)?;
     json_response(&meta, &built.etag)
 }
 
@@ -1366,7 +1366,7 @@ async fn planar_probe_response(
     Ok(Json(PlanarFieldProbeResource {
         nearest_node,
         nearest_node_status: nearest_node_status.to_string(),
-        source: source_resource(&built.source),
+        source: source_resource(&built.source)?,
         quantity_id: quantity_id.to_string(),
         u_m: probe.u_m,
         v_m: probe.v_m,
@@ -1767,9 +1767,9 @@ fn spatial_field_content_fingerprint(values: &[f64]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
-fn meta_resource(built: &BuiltPlanarField) -> PlanarFieldMetaResource {
+fn meta_resource(built: &BuiltPlanarField) -> Result<PlanarFieldMetaResource, ApiError> {
     let bounds = built.result.meta.bounds_uv_m;
-    let base = source_base_path(built);
+    let base = source_base_path(built)?;
     let query = canonical_sample_query(built);
     // Extrema describe occupied support only; empty bins serialized as zero
     // (`include_air_as_zero`) must not widen the scientific range (PM-N05).
@@ -1786,12 +1786,12 @@ fn meta_resource(built: &BuiltPlanarField) -> PlanarFieldMetaResource {
                 Some(max.map_or(*value, |current| current.max(*value))),
             )
         });
-    PlanarFieldMetaResource {
+    Ok(PlanarFieldMetaResource {
         observation_frame: built.observation_frame.clone(),
         schema_version: "planar_sample_meta.v7".to_string(),
         sample_token: built.sample_token.clone(),
         scene_revision: built.scene_revision,
-        source: source_resource(&built.source),
+        source: source_resource(&built.source)?,
         quantity_id: built.quantity_id.clone(),
         canonical_unit: quantity_unit(&built.quantity_id).to_string(),
         component: built.component.clone(),
@@ -1876,7 +1876,7 @@ fn meta_resource(built: &BuiltPlanarField) -> PlanarFieldMetaResource {
             probe: format!("{base}/probe?{query}"),
             render_png: format!("{base}/render.png?{query}"),
         },
-    }
+    })
 }
 
 fn fdm_grid_overlay_available(built: &BuiltPlanarField) -> bool {
@@ -1952,24 +1952,25 @@ fn canonical_sample_query(built: &BuiltPlanarField) -> String {
         .join("&")
 }
 
-fn source_base_path(built: &BuiltPlanarField) -> String {
+fn source_base_path(built: &BuiltPlanarField) -> Result<String, ApiError> {
     match built.source.source_kind.as_str() {
-        "default" => format!(
+        "default" => Ok(format!(
             "/v2/sessions/current/data/fields/{}/planar-default",
             encode_query_component(&built.quantity_id)
-        ),
-        "monitor" => format!(
-            "/v2/sessions/current/data/fields/{}/planar-monitors/{}",
-            encode_query_component(&built.quantity_id),
-            encode_query_component(
-                built
-                    .source
-                    .source_id
-                    .as_deref()
-                    .expect("authored planar source has an ID"),
-            )
-        ),
-        other => panic!("unsupported resolved planar source kind: {other}"),
+        )),
+        "monitor" => {
+            let source_id = built.source.source_id.as_deref().ok_or_else(|| {
+                ApiError::internal("authored planar source is missing a monitor ID")
+            })?;
+            Ok(format!(
+                "/v2/sessions/current/data/fields/{}/planar-monitors/{}",
+                encode_query_component(&built.quantity_id),
+                encode_query_component(source_id)
+            ))
+        }
+        other => Err(ApiError::internal(format!(
+            "unsupported resolved planar source kind: {other}"
+        ))),
     }
 }
 
@@ -1993,22 +1994,28 @@ fn section_resource(section: &ResolvedPlanarSection) -> PlanarSectionResource {
     }
 }
 
-fn source_resource(identity: &ResolvedPlanarSourceIdentity) -> PlanarSampleSourceResource {
+fn source_resource(
+    identity: &ResolvedPlanarSourceIdentity,
+) -> Result<PlanarSampleSourceResource, ApiError> {
     match identity.source_kind.as_str() {
-        "default" => PlanarSampleSourceResource::Default {
+        "default" => Ok(PlanarSampleSourceResource::Default {
             default_slice_hash: identity.source_hash.clone(),
             default_slice_revision: identity.source_revision,
             domain_generation_id: identity.domain_generation_id.clone(),
-        },
-        "monitor" => PlanarSampleSourceResource::Monitor {
-            monitor_id: identity
-                .source_id
-                .clone()
-                .expect("authored planar source has an ID"),
-            monitor_hash: identity.source_hash.clone(),
-            monitor_revision: identity.source_revision,
-        },
-        other => panic!("unsupported resolved planar source kind: {other}"),
+        }),
+        "monitor" => {
+            let monitor_id = identity.source_id.clone().ok_or_else(|| {
+                ApiError::internal("authored planar source is missing a monitor ID")
+            })?;
+            Ok(PlanarSampleSourceResource::Monitor {
+                monitor_id,
+                monitor_hash: identity.source_hash.clone(),
+                monitor_revision: identity.source_revision,
+            })
+        }
+        other => Err(ApiError::internal(format!(
+            "unsupported resolved planar source kind: {other}"
+        ))),
     }
 }
 
@@ -2075,4 +2082,36 @@ fn binary_response(
         HeaderValue::from_str(etag).map_err(|error| ApiError::internal(error.to_string()))?,
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_resource_returns_error_on_missing_monitor_id_and_unknown_kind() {
+        let missing_id = ResolvedPlanarSourceIdentity {
+            source_kind: "monitor".to_string(),
+            source_id: None,
+            source_hash: "sha256:abc".to_string(),
+            source_revision: 1,
+            domain_generation_id: "gen-1".to_string(),
+        };
+        assert!(
+            source_resource(&missing_id).is_err(),
+            "monitor source without ID must return ApiError instead of panicking"
+        );
+
+        let unknown_kind = ResolvedPlanarSourceIdentity {
+            source_kind: "unexpected_kind".to_string(),
+            source_id: Some("mon-1".to_string()),
+            source_hash: "sha256:def".to_string(),
+            source_revision: 2,
+            domain_generation_id: "gen-2".to_string(),
+        };
+        assert!(
+            source_resource(&unknown_kind).is_err(),
+            "unsupported planar source kind must return ApiError instead of panicking"
+        );
+    }
 }

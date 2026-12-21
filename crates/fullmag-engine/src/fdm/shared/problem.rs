@@ -465,13 +465,19 @@ impl ExchangeLlgProblem {
             && !self.boundary_policy.has_any_periodic()
             && self.demag_boundary == FdmDemagBoundary::Open
         {
-            return Ok(FftWorkspace::new_open_single_layer(
+            return FftWorkspace::try_new_open_single_layer(
                 self.grid.nx,
                 self.grid.ny,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            ));
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            });
         }
 
         match self.demag_boundary {
@@ -509,14 +515,20 @@ impl ExchangeLlgProblem {
                     )
                 })
             }
-            _ => Ok(FftWorkspace::new(
+            _ => FftWorkspace::try_new(
                 self.grid.nx,
                 self.grid.ny,
                 self.grid.nz,
                 self.cell_size.dx,
                 self.cell_size.dy,
                 self.cell_size.dz,
-            )),
+            )
+            .map_err(|reason| {
+                EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!("FDM FFT workspace rejected: {reason}"),
+                )
+            }),
         }
     }
 

@@ -66,16 +66,18 @@ pub fn is_fsal(choice: IntegratorChoice) -> bool {
 /// FULLMAG_FEM_INTEGRATOR_RK23_BS   = 3
 /// FULLMAG_FEM_INTEGRATOR_RK45_DP54 = 4
 /// ```
-pub fn abi_integrator_code(choice: IntegratorChoice) -> i32 {
+pub fn abi_integrator_code(choice: IntegratorChoice) -> Result<i32, crate::RunError> {
     match choice {
-        IntegratorChoice::Heun => 1,
-        IntegratorChoice::Rk4 => 2,
-        IntegratorChoice::Rk23 => 3,
-        IntegratorChoice::Rk45 => 4,
+        IntegratorChoice::Heun => Ok(1),
+        IntegratorChoice::Rk4 => Ok(2),
+        IntegratorChoice::Rk23 => Ok(3),
+        IntegratorChoice::Rk45 => Ok(4),
         IntegratorChoice::Abm3 => {
             // ABM3 is not in the native ABI yet; callers should check
             // `IntegratorFamily::of(choice)` and route to the reference path.
-            panic!("ABM3 is not supported on the native FEM GPU backend");
+            Err(crate::RunError {
+                message: "ABM3 is not supported on the native FEM GPU backend".to_string(),
+            })
         }
     }
 }
@@ -89,5 +91,21 @@ pub fn integrator_label(choice: IntegratorChoice) -> &'static str {
         IntegratorChoice::Rk23 => "rk23",
         IntegratorChoice::Rk45 => "rk45",
         IntegratorChoice::Abm3 => "abm3",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_integrator_code_returns_err_for_abm3_instead_of_panicking() {
+        assert_eq!(abi_integrator_code(IntegratorChoice::Heun).unwrap(), 1);
+        assert_eq!(abi_integrator_code(IntegratorChoice::Rk4).unwrap(), 2);
+        assert_eq!(abi_integrator_code(IntegratorChoice::Rk23).unwrap(), 3);
+        assert_eq!(abi_integrator_code(IntegratorChoice::Rk45).unwrap(), 4);
+        let err = abi_integrator_code(IntegratorChoice::Abm3)
+            .expect_err("ABM3 must return an error on native FEM GPU ABI");
+        assert!(err.message.contains("ABM3"));
     }
 }
