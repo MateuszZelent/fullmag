@@ -4,6 +4,33 @@ import assert from "node:assert/strict";
 const base = process.env.FULLMAG_WEBSITE_PREVIEW_URL || "http://127.0.0.1:4180";
 const browser = await chromium.launch({ headless: true });
 
+async function assertMobileHeroControls(page) {
+  const examples = page.getByRole("link", { name: "Browse examples" });
+  assert.ok(await examples.isVisible(), "the examples link remains visible on mobile");
+  assert.equal(
+    new URL(await examples.getAttribute("href"), base).pathname,
+    "/tutorials/index.html",
+  );
+  const controls = await page.locator(".field-controls button").evaluateAll(
+    (buttons) => buttons.map((button) => {
+      const rect = button.getBoundingClientRect();
+      return {
+        label: button.getAttribute("aria-label") || button.textContent.trim(),
+        width: rect.width,
+        height: rect.height,
+        insideViewport: rect.left >= 0 && rect.right <= innerWidth,
+      };
+    }),
+  );
+  assert.equal(controls.length, 5);
+  for (const control of controls) {
+    assert.ok(
+      control.width >= 44 && control.height >= 44 && control.insideViewport,
+      `Mobile magnetization control must have a 44 px touch target inside the viewport: ${JSON.stringify(control)}`,
+    );
+  }
+}
+
 try {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -253,6 +280,7 @@ try {
     }),
     "mobile hero text fits the viewport",
   );
+  await assertMobileHeroControls(mobile);
   await mobile.getByRole("button", { name: "Menu" }).click();
   assert.equal(
     await mobile
@@ -272,8 +300,9 @@ try {
   await mobile.getByRole("button", { name: "Previous" }).click();
   assert.equal(await mobile.locator("#tour-index").textContent(), "1 / 3");
   await mobile.getByRole("button", { name: "Close tour" }).click();
-  for (const width of [320, 768, 1024, 1920]) {
+  for (const width of [320, 390, 430, 768, 1024, 1920]) {
     await mobile.setViewportSize({ width, height: 900 });
+    await assertMobileHeroControls(mobile);
     assert.ok(
       await mobile.evaluate(
         () =>
@@ -417,8 +446,9 @@ try {
   await narrowDark.goto(base);
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
-  for (const width of [320, 390, 768, 1024, 1121, 1181, 1440]) {
+  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1440]) {
     await narrowDark.setViewportSize({ width, height: 900 });
+    await assertMobileHeroControls(narrowDark);
     assert.ok(
       await narrowDark.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
