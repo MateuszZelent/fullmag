@@ -410,6 +410,10 @@ def collect_entities(gmsh, geometries, volumes, air, object_ids, materials, scal
                        seam=bool(seam), ambiguous=False, _names=names, _tag=tag, _dim=dim,
                        _points=points, _material_volumes=sorted(tags & volume_names.keys()),
                        _air_volumes=sorted(tags - volume_names.keys()), _surfaces=sorted(surfaces))
+            # Keep the same material identity used for the interface selector
+            # until measurement. The catalog and report omit these private keys.
+            if len(row["_material_volumes"]) > 1:
+                row["_material_refs"] = {v: volume_materials[v] for v in row["_material_volumes"]}
             rows.append(row)
             signatures[key].append(row)
     for name, body in by_name.items():

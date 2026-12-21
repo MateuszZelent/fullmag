@@ -151,6 +151,77 @@ class CadSelections(unittest.TestCase):
                     self.assertEqual(measurement["reason"], "no_" + missing + "_cell_centroids")
                     self.assertIsNone(measurement["median_m"])
 
+    def test_material_coverage_requires_centroids_from_each_distinct_incident_policy(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from fullmag.mesh_diagnostics import measure_hits
+        from fullmag.meshing._cad_entities import collect_entities
+        from fullmag.meshing._cad_fields import _plans, measure_cad_hits
+        from fullmag.meshing.mesh_build_report import _realized_size_field_report
+
+        # Two Tet4 share the z=0 face. The near centroid is 0.354 nm from
+        # the x edge, while the far centroid is more than 3 nm away.
+        gmsh = Mock()
+        model = gmsh.model
+        boundary = {(3, 701): [(2, 80)], (3, 902): [(2, 80)], (2, 80): [(1, 501)], (1, 501): []}
+        model.getBoundary.side_effect = lambda entities, **kw: boundary[entities[0]]
+        model.getType.return_value = "Line"
+        model.occ.getMass.return_value = 1e-3
+        model.occ.getCenterOfMass.return_value = [0., 0., 0.]
+        model.getBoundingBox.return_value = [0., 0., 0., .001, .001, .001]
+        model.getParametrizationBounds.return_value = ([0.], [.001])
+        model.getValue.side_effect = lambda dim, tag, u: np.column_stack((u, u*0, u*0)).ravel()
+        model.mesh.getNodes.return_value = (np.array([8, 2]), np.array([0., 0., 0., .001, 0., 0.]), [])
+        model.mesh.getElementsByType.return_value = ([10], [8, 2])
+        override = dict(parameter="ms", value=dict(kind="uniform", value=8e5))
+        for material_ids, regions, depth, complete in (
+            ({"a": "Ni", "b": "Py"}, [], 12, False),
+            ({"a": "Ni", "b": "Py"}, [], 1, True),
+            ({"a": "Ni", "b": "Ni"}, [], 12, True),
+            ({"a": "Ni", "b": "Ni"}, [dict(region_id="core", material_overrides=[override])], 12, False),
+            ({}, [], 12, False),
+        ):
+            with self.subTest(materials=material_ids, regions=regions, depth=depth):
+                rows = collect_entities(gmsh, [], {"a": [701], "b": [902]}, [], {}, material_ids,
+                                        1e6, {"core": [902]}, regions)
+                edge, = [r for r in rows if r["level"] == "edge"]
+                target = rule(mode="manual", include=[edge["id"]], scope="material", thickness=1e-9)["target"]
+                field = dict(kind="CadSelection", owner="a", rule_id="edge",
+                             params=dict(Shape=target, SizeMin=1.5e-9, Transition=12e-9))
+                opts = SimpleNamespace(hmin=None, lower_bound_fields=[], size_fields=[field])
+                _, hits = _plans([field], rows, opts, {}, {}, 1e-8, None)
+                mesh = SimpleNamespace(
+                    nodes=np.array([[0,0,0], [1,0,0], [0,1,0], [0,0,1], [0,0,-depth]]) * 1e-9,
+                    elements=np.array([[0,1,2,3], [0,2,1,4]]),
+                    cell_types=["tet4", "tet4"], element_markers=np.array([1, 2]),
+                )
+                measure_cad_hits(model, hits, mesh, {701: (0, 1, 1), 902: (1, 1, 2)}, 1e6)
+                result, = measure_hits(mesh, _realized_size_field_report([field]))
+                measurement = result["measurement"]
+                self.assertEqual(measurement["magnetic_count"], 2 if depth == 1 else 1)
+                self.assertEqual(measurement["air_count"], 0)
+                self.assertEqual(result["coverage"]["complete"], complete)
+                self.assertEqual(result["coverage"]["unmeasured"], int(not complete))
+                self.assertEqual(measurement["status"], "measured" if complete else "unmeasured")
+                if not complete:
+                    self.assertEqual(measurement["reason"], "missing_material_side_centroids")
+                    self.assertIsNone(measurement["median_m"])
+                    self.assertIsNone(measurement["p95_m"])
+                self.assertNotIn("_material_refs", str(result))
+                self.assertNotIn("_tag", str(result))
+
+    def test_only_active_cad_rules_invalidate_older_shared_domain_coverage(self):
+        from fullmag.model.problem import _fem_shared_domain_cache_document
+
+        body = fm.Box(30e-9, 30e-9, 30e-9, name="body")
+        for selection, active in ((None, False), (dict(rule(), enabled=False), False), (rule(), True)):
+            _, doc = _fem_shared_domain_cache_document(
+                [body], fm.FEM(order=1, hmax=1e-8), study_universe=None,
+                mesh_workflow=payload(body, selection=selection)["mesh_options"],
+                per_object_recipes=None, object_regions=None,
+            )
+            self.assertEqual(doc.get("cad_centroid_coverage"), "material_sides.v1" if active else None)
+
     def test_comparison_uses_physical_probe_and_excludes_ramp_controls(self):
         from fullmag.mesh_diagnostics import compare_resolutions
 

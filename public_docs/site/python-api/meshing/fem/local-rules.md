@@ -340,6 +340,16 @@ A missing centroid measurement gives no evidence of resolution. Repeat
 with a smaller local size at fixed geometry and compare exchange energy
 and moment before accepting a result.
 
+At a CAD material interface, each distinct material assignment in the
+selected scope must contribute a tetrahedron centroid. Region overrides
+are part of the assignment. Splitting one assignment into several CAD
+volumes does not create additional materials. If one side has no sample,
+the report keeps the cell counts and marks the hit `unmeasured`. In
+particular, `missing_material_side_centroids` means that a sampled
+magnetic side could mask a missing one. The median and p95 are absent
+and `coverage.complete` is false. Rebuild to evaluate a historical mesh
+under this rule.
+
 ### What changes in a 3 × 3 sample?
 
 For the solid geometry above, a Gmsh 4.15.2 run used a 5 nm background,

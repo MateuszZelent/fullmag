@@ -139,6 +139,22 @@ def apply_cad_fields(model, fields, rows, opts, object_ids, targets, hmax, airbo
     return upper, lower, hits
 
 
+def _all_material_sides_sampled(row, required, sampled, volume_ranges):
+    """Treat fragments of the same assigned material and overrides as one side."""
+    refs = row.get("_material_refs", {})
+
+    def identity(tag):
+        ref = refs.get(tag)
+        if ref is not None and ref[0]:
+            return ref
+        # A geometry-only build may have no material assignments. Distinct
+        # semantic cell markers then provide the conservative partition.
+        return volume_ranges[tag][2] if tag in volume_ranges else None
+
+    present = required.intersection(np.unique(sampled))
+    return {identity(v) for v in required} <= {identity(v) for v in present}
+
+
 def measure_cad_hits(model, hits, mesh, volume_ranges, scale):
     from scipy.spatial import cKDTree
     from ..mesh_diagnostics import _CHUNK, _summarize, _unmeasured, _within_surface
@@ -189,12 +205,21 @@ def measure_cad_hits(model, hits, mesh, volume_ranges, scale):
             ids = candidates(row, hit["resolved_target"]["thickness"])
             ids = ids[np.isin(volumes[ids], allowed)]
             if len(ids):
-                air = int(np.isin(volumes[ids], row["_air_volumes"]).sum())
+                sampled = volumes[ids]
+                air = int(np.isin(sampled, row["_air_volumes"]).sum())
                 required_air = set(allowed).intersection(row["_air_volumes"])
                 required_material = set(allowed).difference(required_air)
-                if (required_air and not air) or (required_material and air == len(ids)):
-                    missing = "air" if not air else "material"
-                    measurement = _unmeasured(f"no_{missing}_cell_centroids")
+                reason = None
+                if required_air and not air:
+                    reason = "no_air_cell_centroids"
+                elif required_material and air == len(ids):
+                    reason = "no_material_cell_centroids"
+                elif len(required_material) > 1 and not _all_material_sides_sampled(
+                    row, required_material, sampled, volume_ranges,
+                ):
+                    reason = "missing_material_side_centroids"
+                if reason:
+                    measurement = _unmeasured(reason)
                     measurement.update(count=len(ids), magnetic_count=len(ids)-air, air_count=air)
                 else:
                     measurement = dict(metric="tet4_longest_edge", status="measured", count=len(ids),

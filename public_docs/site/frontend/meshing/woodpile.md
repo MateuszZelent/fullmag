@@ -123,6 +123,17 @@ for reusable selectors.
    measurements and the selected curves. A report from an earlier
    generation describes the earlier build.
 
+At a material boundary, inspect the coverage as well as the cell count.
+**Unmeasured** can mean that the selected zone contains centroids on
+only one side. Check the material assignments, then refine the missing
+side or widen the zone. Rebuild before comparing local sizes.
+
+If **Compute** stops at preparation or worker startup, open the stage
+failure and expand **Technical details**. A busy resource ledger can
+prevent the solver from starting. The reported count measures busy
+checks, independent of the number of mesh cells or relaxation steps.
+Wait for writes to finish and use the stage retry when available.
+
 In a solid 3 × 3 test with a 5 nm body target, a 2 nm centre rule and
 a 1.5 nm edge target, the median segment on the selected arc was 1.44 nm.
 The median longest edge of the 2,644 tetrahedra in the 4 nm band was
