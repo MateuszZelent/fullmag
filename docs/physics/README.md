@@ -40,7 +40,7 @@ Recommended filenames:
 - `0400-demagnetization.md`
 - `0406-rotated-interfacial-dmi.md` — kanoniczny kontrakt obróconego interfejsowego DMI z pracy Göbel 2019, stabilizującego bimerony; realizacje FDM/FEM CPU/GPU pozostają `NOT VERIFIED` do przejścia bramek runtime i naukowych.
 - `0421-fdm-multilayer-convolution-demag.md` — kanoniczny kontrakt FDM dla wielowarstwowej konwolucji demagnetyzacyjnej; statusy kwalifikacji są w `multilayer_convolution/qualification-matrix.md`.
-  Powiązane dowody: `0421-fdm-multilayer-convolution-demag.source-map.json`, źródłowy PDF w `multilayer_convolution/1_5116754 -- 4fb8226c2651eae7580a917b21d4fb18 -- Anna’s Archive.pdf` oraz jedyny manifest snapshotu BORIS `multilayer_convolution/boris-reference-manifest.v1.json`.
+  Powiązane dowody: `0421-fdm-multilayer-convolution-demag.source-map.json`, publikacja źródłowa S. Lepadatu, *J. Appl. Phys.* **126**, 103903 (2019), `doi:10.1063/1.5116754`, oraz jedyny manifest snapshotu BORIS `multilayer_convolution/boris-reference-manifest.v1.json`.
 - `fem_exchange.md`
 - `llg_conventions.md`
 - `fem_zeeman.md`

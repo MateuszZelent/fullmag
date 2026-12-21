@@ -13,6 +13,7 @@ apps/desktop/src-tauri/gen/
 !docs/**/*.md
 !/AGENTS.md
 !/CLAUDE.md
+!/SECURITY.md
 !/readme.md
 !.agents/**/*.md
 !.github/**/*.md
@@ -71,9 +72,26 @@ external_solvers/BORIS/
 
 # === Environment & secrets ===
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
+!*.env.example
+fullmagvalid.env
+.aws/
+.superpowers/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.har
+.npmrc
+.pypirc
+.netrc
 
 # === IDE ===
 .vscode/
@@ -88,7 +106,6 @@ Thumbs.db
 
 # === Logs ===
 *.log
-!docs/plans/**/reproductions/*.log
 
 # === Data & artifacts ===
 artifacts/
@@ -104,21 +121,61 @@ coverage/
 .fullmag-cache/
 .fullmag-cargo/
 .fullmag-rustup/
+# === Internal dev docs, audits, plans, reports & local-only binaries ===
+# Kept locally for development when desired, never tracked on origin/master.
+docs/plans/
+docs/superpowers/
+docs/audits/
+docs/reports/
 docs/raports/
-docs/reports/*
-!docs/reports/fullmag_native_fem_magnetoelastic_frequency_audit.md
-!docs/reports/23.04.2026/
-docs/reports/23.04.2026/*
-!docs/reports/23.04.2026/canonicalization/
-!docs/reports/23.04.2026/canonicalization/*.md
-!docs/reports/2026-07-10/
-!docs/reports/2026-07-10/frontend-3d-visualization-audit/
-!docs/reports/2026-07-10/frontend-3d-visualization-audit/*.md
-!docs/reports/2026-07-13/
-!docs/reports/2026-07-13/fem-fdm-mesh-production-audit/
-!docs/reports/2026-07-13/fem-fdm-mesh-production-audit/*.md
+docs/reviews/
+docs/diagnostics/
+docs/profiler/
+docs/pictures/
+docs/comsol/
+docs/papers/
+docs/refactors/
+docs/status/
+docs/engineering/
+docs/ui/
+docs/design/
+docs/guides/assets/
+docs/guides/frontend/
+docs/guides/all-in-docker-windows.md
+docs/guides/antenna-external-lead-http-smoke.md
+docs/guides/docker-isolated-session-recovery.md
+docs/guides/docker-new-windows-host.md
+docs/guides/eigensolve-frozen-v2-parity.md
+docs/guides/eigensolve-single-k-checkpoints.md
+docs/guides/eigensolve-waveguide-frame-source-contract.md
+docs/guides/fem-airbox-auto-qualification.md
+docs/guides/fem-airbox-auto-results.md
+docs/guides/fem-periodic-antidot-equilibrium-cache.md
+docs/guides/in-app-documentation.md
+docs/guides/local-container-runner.md
+docs/guides/region-owned-authoring.md
+docs/guides/region-owned-migration.md
+docs/guides/solver-crash-recovery.md
+docs/guides/storage-capability-gate.md
+docs/1_project_scope.md
+docs/2_repo_blueprint.md
+docs/specs/frontend-v2/3Dview_plan/
+docs/performance/fem-gpu-performance-remediation-2026-09-01/
+docs/performance/mumax3-fdm-fem-benchmark-2026-11-30/
+docs/performance/mumax3-fdm-fem-benchmark-2026-11-30.md
+docs/performance/*-audit-*.md
+docs/validation/2026-07-*
+docs/validation/antenna/
+docs/validation/topological-charge/
+docs/architecture/*-audit*
+docs/physics/**/*.pdf
+scientific_papers/
+run_output/
+packages/fullmag-py/run_output/
+verification_output/
+tests/fem_fdm_mumax3_sinc_layer/results/current/
+examples/bimeron-cylinder-relax/scenario-matrix/cases/comparison.results/
 !public_docs/
-!public_docs/fullmag_profesjonalna_dokumentacja_architektura.md
 !public_docs/site/
 !public_docs/site/**/*.md
 # === CUDA ===
@@ -184,10 +241,4 @@ task-storage/
 .codex*
 target-tracking-fix/
 *.jsonl
-examples/bimeron-cylinder-relax/
-scripts/docker_volume_resume_finalization_interrupted.py
-.gitignore
-scripts/test_docker_volume_resume_finalization_interrupted.py
-scripts/test_docker_volume_stop_failed_resume_diagnostic.py
-scripts/docker_volume_stop_failed_resume_diagnostic.py
 external_solvers/3

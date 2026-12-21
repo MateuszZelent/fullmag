@@ -2,20 +2,25 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Security fixes are applied to the `master` branch and the latest published release of FullMag.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+| Version | Supported |
+| ------- | --------- |
+| `master` / latest release | Yes |
+| Older snapshots | No |
 
 ## Reporting a Vulnerability
 
-Use this section to tell people how to report a vulnerability.
+Please report security vulnerabilities privately rather than opening a public GitHub issue:
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+1. Use [GitHub Private Vulnerability Reporting](https://github.com/MateuszZelent/fullmag/security/advisories/new) on this repository.
+2. If you cannot use GitHub Advisories, contact the maintainer listed in [CITATION.cff](CITATION.cff) directly.
+
+Please include:
+
+- A description of the vulnerability and affected component (backend API, Python SDK, Control Room, desktop app, or validation tooling).
+- Minimal steps to reproduce or a proof of concept.
+- Any relevant commit SHA, environment details, or suggested mitigation.
+
+We aim to acknowledge reports within 5 business days and coordinate disclosure once a fix is verified.
+

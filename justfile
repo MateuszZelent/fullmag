@@ -1803,9 +1803,6 @@ verify-relaxation-production-matrix:
     just ensure-python
     receipt_root="${FULLMAG_RELAXATION_RECEIPT_ROOT:-.fullmag/reports/relaxation-qualification}"; artifact_root="${FULLMAG_RELAXATION_ARTIFACT_ROOT:-$receipt_root}"; expected_identity="${FULLMAG_RELAXATION_EXPECTED_IDENTITY:-$receipt_root/expected-identity.json}"; output="${FULLMAG_RELAXATION_MATRIX_OUTPUT:-.fullmag/reports/relaxation-production-matrix/manifest.v1.json}"; mkdir -p "$(dirname "$output")"; PYTHONDONTWRITEBYTECODE=1 "{{repo_python}}" scripts/verify_relaxation_production_matrix.py --receipt-root "$receipt_root" --artifact-root "$artifact_root" --expected-identity "$expected_identity" --source-root "$(pwd)" --output "$output"
 
-verify-fem-solver-optimization-ledger:
-    python3 scripts/validate_fem_solver_optimization_ledger.py docs/audits/2026-07-29-fem-solver-optimization-remediation-ledger.md
-
 # T14 source/API trace contract.  The managed browser smoke remains a separate
 # measurement gate; this recipe proves the bounded server model, API mapping,
 # publisher propagation and browser observer units without inventing a runtime
