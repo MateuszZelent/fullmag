@@ -1526,6 +1526,31 @@ Restart przygotowanej sesji dopuszcza zakończone polecenia Build Grid i
 Compute Fields, jeżeli solver pozostaje w czasie i kroku zero, a wszystkie
 zadania zachowały ręczne, niezwolnione bramki startu.
 
+### Zatrzymanie przed restartem przy fladze OOM
+
+Jeśli obie usługi zakończyły pracę z kodem 0, ale Docker sygnalizuje
+`OOMKilled=true` dla backendu, launcher zachowuje zasoby i wstrzymuje
+restart. Flaga sama w sobie nie identyfikuje procesu ani chwili zdarzenia.
+Przed wznowieniem sprawdź stan sesji, zabezpiecz projekty i odczytaj
+SHA-256 uwierzytelnionego `runtime-control/runtime-service/process-tree.json`
+w wolumenie tej grupy. Poniższe polecenia dotyczą wyłącznie zatrzymanej
+pary usług z ostatniej udanej iteracji i aktywnego oryginalnego pomocnika.
+
+```sh
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256" false "" "$process_sha256"
+# Po sprawdzeniu wyniku podglądu
+just docker-dev-reconcile-interrupted-idle "$attempt" "$receipt_sha256" true "$plan_sha256" "$process_sha256"
+```
+
+Kontroler sprawdza właściciela procesów, zakończenie obu procesów roboczych,
+tożsamość API, końcowy stan zadania, pustą kolejkę, okno czasowe,
+poprzedni pakiet i wyłączność dostępu do prywatnego wolumenu. Pod blokadą
+ponownie porównuje dowody. Zapisuje `failed-confirmed` dla przerwanej
+iteracji. Zachowuje jej pierwotny zapis, flagę OOM i ostatni zweryfikowany
+pakiet. Blokadę zwalnia pierwotny pomocnik. Uruchomienie wymaga osobnego
+`just docker-dev "$PWD" "$port"`. Testy i obliczenia bez potwierdzonego
+wyniku trzeba powtórzyć.
+
 ## Authored input after accepted recovery
 
 Accepted live runs retain the authored SceneDocument in the immutable project

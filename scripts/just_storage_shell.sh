@@ -553,7 +553,7 @@ case "${recipe}" in
     exec "${python_cmd}" -B "${script_dir}/docker_volume_frontend_refresh_reconcile.py" "${frontend_completion_args[@]}"
     ;;
   *"scripts/docker_volume_idle_restart_interrupted.py"*)
-    idle_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_idle_restart_interrupted.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    idle_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_idle_restart_interrupted.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})'( --stopped-drain-sha256 '([0-9a-f]{64})')?( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "$recipe" =~ $idle_interrupted_pattern || "${BASH_REMATCH[1]}" != "$repo_root" ]]; then
       echo "[fullmag just] invalid interrupted idle restart recipe or source checkout" >&2
       exit 2
@@ -561,7 +561,10 @@ case "${recipe}" in
     idle_interrupted_args=(--source-root "$repo_root" --attempt "${BASH_REMATCH[2]}"
       --receipt-sha256 "${BASH_REMATCH[3]}")
     if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
-      idle_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[5]}")
+      idle_interrupted_args+=(--stopped-drain-sha256 "${BASH_REMATCH[5]}")
+    fi
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      idle_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[7]}")
     fi
     exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
     ;;
