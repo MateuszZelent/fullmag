@@ -8817,6 +8817,7 @@ fn is_fem_runtime(snapshot: &crate::types::SessionStateResponse) -> bool {
                 | RuntimeEngineId::FemEigenNativeGpu
                 | RuntimeEngineId::FemFrequencyResponseDenseValidation
                 | RuntimeEngineId::FemFrequencyResponseProductionCpu
+                | RuntimeEngineId::FemFrequencyResponseProductionGpu
         )
     ) || (snapshot.fem_mesh.is_some() && !is_fdm_snapshot(snapshot))
 }

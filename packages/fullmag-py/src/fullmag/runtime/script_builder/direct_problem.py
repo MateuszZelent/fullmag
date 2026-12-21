@@ -4026,6 +4026,7 @@ def _apply_stage(
                 "integrator", "fixed_timestep", "demag_interval_s", "gamma", "g",
                 "frequency_values_hz", "frequencies_hz",
                 "frequency_excitation_field_au_per_m", "frequency_excitation_phase_rad",
+                "frequency_excitation_spatial_profile", "excitation_spatial_profile",
                 "frequency_solver_rtol", "frequency_include_demag", "frequency_observable",
                 "frequency_equilibrium_source", "frequency_equilibrium_artifact",
                 "frequency_normalization", "frequency_damping_policy",
@@ -4046,6 +4047,13 @@ def _apply_stage(
         exc = _float_sequence(stage.get("frequency_excitation_field_au_per_m"), count=3)
         if exc is not None:
             fr_kw["excitation_field_au_per_m"] = exc
+        raw_spatial_profile = (
+            stage.get("frequency_excitation_spatial_profile")
+            if stage.get("frequency_excitation_spatial_profile") is not None
+            else stage.get("excitation_spatial_profile")
+        )
+        if isinstance(raw_spatial_profile, Mapping):
+            fr_kw["excitation_spatial_profile"] = raw_spatial_profile
         for tk, sk in (
             ("excitation_phase_rad", "frequency_excitation_phase_rad"),
             ("solver_rtol", "frequency_solver_rtol"),

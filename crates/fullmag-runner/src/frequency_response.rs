@@ -523,6 +523,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     if let Some(executed) = try_execute_fem_frequency_response_native_production_cpu(
         plan,
         artifact_identity,
+        resolved_use_gpu,
         output_dir,
         interrupt_requested,
         &mut on_step,
@@ -530,18 +531,17 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     )? {
         return Ok(executed);
     }
-    if artifact_identity.is_some()
-        && plan.solver_policy.as_ref().and_then(|policy| policy.method)
-            != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
-    {
-        return Err(RunError {
-            message: "native FMR could not execute the exact artifact context; dense fallback is disabled".into(),
-        });
-    }
     #[cfg(not(feature = "fem-gpu"))]
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
         return Err(RunError {
             message: "FEM frequency response magnetostatic_bc=periodic_airbox_k0 requires the native FEM production frequency-domain solver with the demag tangent-with-potential provider; dense validation fallback is disabled because it would not solve the requested coupled delta_m/delta_phi operator.".to_string(),
+        });
+    }
+    if plan.solver_policy.as_ref().and_then(|policy| policy.method)
+        != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
+    {
+        return Err(RunError {
+            message: "FEM frequency response production execution requires native FEM; dense validation fallback is disabled unless solver_method=dense_reference is explicitly requested".into(),
         });
     }
     if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
@@ -2112,22 +2112,39 @@ fn patch_delta_phi_flux_fields(
 fn try_execute_fem_frequency_response_native_production_cpu(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     artifact_identity: Option<&FrequencyDomainArtifactIdentity>,
+    resolved_use_gpu: Option<bool>,
     output_dir: &Path,
     interrupt_requested: Option<&AtomicBool>,
     on_step: &mut Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
     fem_mesh_generation_id: &Option<String>,
 ) -> Result<Option<ExecutedRun>, RunError> {
-    let requested_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
     if plan.solver_policy.as_ref().and_then(|policy| policy.method)
         == Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
     {
         return Ok(None);
     }
-    if requested_gpu {
+    let forced_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
+    let requested_gpu = match plan.requested_device {
+        fullmag_ir::ExecutionDevice::Gpu => true,
+        fullmag_ir::ExecutionDevice::Cpu => false,
+        fullmag_ir::ExecutionDevice::Auto => {
+            resolved_use_gpu.unwrap_or(false)
+                && production_gpu_frequency_response_rejection_reason(plan).is_none()
+        }
+    };
+    if forced_gpu {
         if let Some(reason) = production_gpu_frequency_response_rejection_reason(plan) {
             return Err(RunError {
                 message: format!(
                     "FEM frequency response requested production GPU execution, but the current native GPU frequency-domain slice is unavailable: {reason}. Dense validation and CPU fallback are disabled for forced GPU frequency response."
+                ),
+            });
+        }
+    } else if !requested_gpu {
+        if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+            return Err(RunError {
+                message: format!(
+                    "FEM frequency response requested physics is not executable by the current production CPU frequency-domain solver: {reason}. Dense validation fallback is disabled for this case because it would not solve the requested operator."
                 ),
             });
         }
@@ -2149,15 +2166,19 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     } else {
         build_native_production_cpu_payload(plan)
     }) else {
+        let lane = if requested_gpu { "GPU" } else { "CPU" };
         if has_requested_dmi(plan) {
-            let lane = if requested_gpu { "GPU" } else { "CPU" };
             return Err(RunError {
                 message: format!(
                     "FEM frequency response DMI requires a valid first-order tetrahedral magnetic mesh, finite DMI constants, and positive Ms for production {lane} execution"
                 ),
             });
         }
-        return Ok(None);
+        return Err(RunError {
+            message: format!(
+                "FEM frequency response native production {lane} payload could not be constructed for this plan (check mesh topology, material parameters, anisotropy support, and excitation); dense validation fallback is disabled unless solver_method=dense_reference is explicitly requested"
+            ),
+        });
     };
     if trace_enabled {
         eprintln!(
@@ -2250,6 +2271,11 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     } else {
         None
     };
+    let static_h_eff_parallel_a_per_m = compute_total_static_h_eff_parallel_a_per_m(
+        plan,
+        &payload,
+        demag_tangent_provider.as_mut(),
+    )?;
     let gpu_direct_policy = if !requested_gpu {
         ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_DISABLED
     } else {
@@ -2448,6 +2474,12 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 apply_demag_tangent_with_potential: demag_tangent_provider_with_potential_callback,
                 demag_tangent_user_data: demag_tangent_provider_user_data,
                 demag_tangent_matrix_row_major: None,
+                exchange_inv_mu0_ms_volume: payload.exchange_inv_mu0_ms_volume.as_deref(),
+                static_h_eff_parallel_a_per_m: static_h_eff_parallel_a_per_m.as_deref(),
+                h_drive_tangent_real: Some(&payload.h_drive_tangent_real),
+                h_drive_tangent_imag: Some(&payload.h_drive_tangent_imag),
+                observable_node_volumes_m3: payload.observable_node_volumes_m3.as_deref(),
+                excitation_kind: Some(payload.excitation_kind),
             }),
         });
     let native_result = native_result.map_err(|message| RunError {
@@ -2728,7 +2760,13 @@ struct NativeProductionCpuPayload {
     alpha_per_node: Option<Vec<f64>>,
     drive_tangent_real: Vec<f64>,
     drive_tangent_imag: Vec<f64>,
+    h_drive_tangent_real: Vec<f64>,
+    h_drive_tangent_imag: Vec<f64>,
     exchange_edges: Vec<NativeDrivenFrequencyResponseExchangeEdge>,
+    exchange_inv_mu0_ms_volume: Option<Vec<f64>>,
+    static_h_eff_parallel_base_a_per_m: Option<Vec<f64>>,
+    observable_node_volumes_m3: Option<Vec<f64>>,
+    excitation_kind: &'static str,
     dmi_elements: Vec<NativeDrivenFrequencyResponseDmiElement>,
     dmi_lumped_mass: Option<Vec<f64>>,
     dmi_ms_field: Option<Vec<f64>>,
@@ -3506,19 +3544,6 @@ fn build_native_production_payload(
             plan.equilibrium_magnetization.len()
         );
     }
-    let exchange_start = Instant::now();
-    let exchange_edges = if plan.enable_exchange {
-        build_exchange_edges(plan, &node_index_map)?
-    } else {
-        Vec::new()
-    };
-    if trace_enabled {
-        eprintln!(
-            "[fullmag-runner] frequency-response payload: exchange edges built in {:.3}s count={}",
-            exchange_start.elapsed().as_secs_f64(),
-            exchange_edges.len()
-        );
-    }
     let periodic_start = Instant::now();
     let static_periodic_node_pairs = build_static_periodic_node_pairs(plan, &node_index_map)?;
     let floquet_periodic_pairs = build_floquet_periodic_pairs(plan, &node_index_map)?;
@@ -3533,6 +3558,34 @@ fn build_native_production_payload(
             periodic_airbox_magnetostatic_periodic_node_pairs.len()
         );
     }
+    let periodic_classes = build_periodic_equivalence_classes(
+        equilibrium_magnetization.len(),
+        &static_periodic_node_pairs,
+        &floquet_periodic_pairs,
+    );
+    let nodal_volumes =
+        build_magnetic_nodal_volumes(plan, &node_index_map, equilibrium_magnetization.len())?;
+    let exchange_start = Instant::now();
+    let (exchange_edges, exchange_inv_mu0_ms_volume) = if plan.enable_exchange {
+        let volumes = nodal_volumes.as_deref()?;
+        let edges = build_exchange_edges(plan, &node_index_map)?;
+        let inv_w = build_exchange_inv_mu0_ms_volume(
+            volumes,
+            &periodic_classes,
+            observable_ms_field.as_deref(),
+            plan.material.saturation_magnetisation,
+        )?;
+        (edges, Some(inv_w))
+    } else {
+        (Vec::new(), None)
+    };
+    if trace_enabled {
+        eprintln!(
+            "[fullmag-runner] frequency-response payload: exchange edges built in {:.3}s count={}",
+            exchange_start.elapsed().as_secs_f64(),
+            exchange_edges.len()
+        );
+    }
     let floquet_k_vector_rad_per_m = if frequency_response_effective_spin_wave_bc_kind(plan)
         == fullmag_ir::SpinWaveBoundaryKindIR::Floquet
     {
@@ -3543,7 +3596,22 @@ fn build_native_production_payload(
     } else {
         None
     };
-    let dmi_payload = build_dmi_payload(plan, &node_index_map, &magnetic_node_indices)?;
+    let dmi_payload = build_dmi_payload(
+        plan,
+        &node_index_map,
+        &magnetic_node_indices,
+        &periodic_classes,
+    )?;
+    let static_h_eff_parallel_base_a_per_m = compute_static_exchange_and_dmi_h_eff_parallel(
+        &equilibrium_magnetization,
+        &exchange_edges,
+        exchange_inv_mu0_ms_volume.as_deref(),
+        &dmi_payload.elements,
+        dmi_payload.lumped_mass.as_deref(),
+        dmi_payload.ms_field.as_deref(),
+        dmi_payload.uniform_ms,
+        &periodic_classes,
+    )?;
     if trace_enabled {
         eprintln!(
             "[fullmag-runner] frequency-response payload: dmi payload built in {:.3}s elements={}",
@@ -3656,8 +3724,14 @@ fn build_native_production_payload(
         }
         _ => None,
     };
+    let excitation_kind = match plan.excitation.spatial_profile.as_ref() {
+        Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot { .. }) => "spatial_rf_profile",
+        _ => "uniform_field",
+    };
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
+    let mut h_drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
+    let mut h_drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     for (node_index, m) in equilibrium_magnetization.iter().enumerate() {
         let (e1, e2) = tangent_basis(*m)?;
         let full_node_index = magnetic_node_indices[node_index];
@@ -3695,6 +3769,10 @@ fn build_native_production_payload(
         drive_tangent_real.push(rhs_e2 * node_phase_cos);
         drive_tangent_imag.push(rhs_e1 * node_phase_sin);
         drive_tangent_imag.push(rhs_e2 * node_phase_sin);
+        h_drive_tangent_real.push(h1 * node_phase_cos);
+        h_drive_tangent_real.push(h2 * node_phase_cos);
+        h_drive_tangent_imag.push(h1 * node_phase_sin);
+        h_drive_tangent_imag.push(h2 * node_phase_sin);
     }
     if trace_enabled {
         eprintln!(
@@ -3714,7 +3792,13 @@ fn build_native_production_payload(
         alpha_per_node,
         drive_tangent_real,
         drive_tangent_imag,
+        h_drive_tangent_real,
+        h_drive_tangent_imag,
         exchange_edges,
+        exchange_inv_mu0_ms_volume,
+        static_h_eff_parallel_base_a_per_m,
+        observable_node_volumes_m3: nodal_volumes,
+        excitation_kind,
         dmi_elements: dmi_payload.elements,
         dmi_lumped_mass: dmi_payload.lumped_mass,
         dmi_ms_field: dmi_payload.ms_field,
@@ -4381,13 +4465,15 @@ fn production_gpu_frequency_response_rejection_reason(
             "production GPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",
         );
     }
-    if has_requested_dmi(plan) {
-        return Some("DMI is not implemented for production GPU frequency response until the device weak residual path exists");
-    }
     let has_nonzero_k = plan
         .k_sampling
         .as_ref()
         .is_some_and(|k_sampling| !k_sampling.is_single_gamma());
+    if has_nonzero_k && has_requested_dmi(plan) {
+        return Some(
+            "DMI is not implemented for nonzero-k Floquet production GPU frequency response",
+        );
+    }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
         if plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir {
             return Some("magnetostatic_bc=floquet_airbox requires a shared-domain airbox mesh");
@@ -4962,10 +5048,361 @@ struct DmiPayload {
 }
 
 #[cfg(feature = "fem-gpu")]
+struct PeriodicEquivalenceClasses {
+    representative: Vec<usize>,
+    class_members: BTreeMap<usize, Vec<usize>>,
+}
+
+#[cfg(feature = "fem-gpu")]
+fn build_periodic_equivalence_classes(
+    node_count: usize,
+    static_pairs: &[NativeDrivenFrequencyResponsePeriodicNodePair],
+    floquet_pairs: &[FloquetPeriodicPairMetadata],
+) -> PeriodicEquivalenceClasses {
+    let mut parent: Vec<usize> = (0..node_count).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let grand = parent[parent[x]];
+            parent[x] = grand;
+            x = grand;
+        }
+        x
+    }
+    let mut union = |a: usize, b: usize| {
+        if a >= node_count || b >= node_count {
+            return;
+        }
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
+        if ra != rb {
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    };
+    for pair in static_pairs {
+        union(pair.node_a as usize, pair.node_b as usize);
+    }
+    for pair in floquet_pairs {
+        union(pair.node_a as usize, pair.node_b as usize);
+    }
+    let mut representative = vec![0usize; node_count];
+    let mut class_members = BTreeMap::<usize, Vec<usize>>::new();
+    for node in 0..node_count {
+        let rep = find(&mut parent, node);
+        representative[node] = rep;
+        class_members.entry(rep).or_default().push(node);
+    }
+    PeriodicEquivalenceClasses {
+        representative,
+        class_members,
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+fn build_magnetic_nodal_volumes(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    node_index_map: &[Option<u64>],
+    compact_node_count: usize,
+) -> Option<Option<Vec<f64>>> {
+    if plan.mesh.cells.is_empty() {
+        return Some(None);
+    }
+    if !plan.mesh.element_markers.is_empty()
+        && plan.mesh.element_markers.len() != plan.mesh.cell_count()
+    {
+        return None;
+    }
+    let tet_elements = plan.mesh.cells.require_tet4().ok()?;
+    let mut volumes = vec![0.0_f64; compact_node_count];
+    let mut magnetic_element_count = 0usize;
+    for (element_index, element) in tet_elements.iter().enumerate() {
+        if plan
+            .mesh
+            .element_markers
+            .get(element_index)
+            .is_some_and(|marker| *marker == 0)
+        {
+            continue;
+        }
+        let mut compact_element = [0usize; 4];
+        let mut has_airbox_node = false;
+        for (local_index, node) in element.iter().enumerate() {
+            let Some(compact_node) = node_index_map.get(*node as usize).copied().flatten() else {
+                has_airbox_node = true;
+                break;
+            };
+            let compact_idx = compact_node as usize;
+            if compact_idx >= compact_node_count {
+                return None;
+            }
+            compact_element[local_index] = compact_idx;
+        }
+        if has_airbox_node {
+            continue;
+        }
+        let geometry = tetra_p1_geometry(&plan.mesh.nodes, *element)?;
+        let quarter_volume = geometry.volume * 0.25;
+        for compact_idx in compact_element {
+            volumes[compact_idx] += quarter_volume;
+        }
+        magnetic_element_count += 1;
+    }
+    if magnetic_element_count == 0 {
+        return Some(None);
+    }
+    if volumes
+        .iter()
+        .any(|volume| !volume.is_finite() || *volume <= 0.0)
+    {
+        return None;
+    }
+    Some(Some(volumes))
+}
+
+#[cfg(feature = "fem-gpu")]
+fn build_exchange_inv_mu0_ms_volume(
+    nodal_volumes: &[f64],
+    periodic_classes: &PeriodicEquivalenceClasses,
+    observable_ms_field: Option<&[f64]>,
+    uniform_ms: f64,
+) -> Option<Vec<f64>> {
+    if !uniform_ms.is_finite() || uniform_ms <= 0.0 {
+        return None;
+    }
+    let node_count = nodal_volumes.len();
+    let mut inv_w = vec![0.0_f64; node_count];
+    for members in periodic_classes.class_members.values() {
+        let class_volume: f64 = members.iter().map(|&u| nodal_volumes[u]).sum();
+        if !class_volume.is_finite() || class_volume <= 0.0 {
+            return None;
+        }
+        let class_size = members.len() as f64;
+        for &u in members {
+            let ms = observable_ms_field
+                .and_then(|values| values.get(u).copied())
+                .unwrap_or(uniform_ms);
+            if !ms.is_finite() || ms <= 0.0 {
+                return None;
+            }
+            let value = class_size / (crate::MU0 * ms * class_volume);
+            if !value.is_finite() || value <= 0.0 {
+                return None;
+            }
+            inv_w[u] = value;
+        }
+    }
+    Some(inv_w)
+}
+
+#[cfg(feature = "fem-gpu")]
+fn compute_static_exchange_and_dmi_h_eff_parallel(
+    equilibrium_m: &[[f64; 3]],
+    exchange_edges: &[NativeDrivenFrequencyResponseExchangeEdge],
+    exchange_inv_mu0_ms_volume: Option<&[f64]>,
+    dmi_elements: &[NativeDrivenFrequencyResponseDmiElement],
+    dmi_lumped_mass: Option<&[f64]>,
+    dmi_ms_field: Option<&[f64]>,
+    dmi_uniform_ms: f64,
+    periodic_classes: &PeriodicEquivalenceClasses,
+) -> Option<Option<Vec<f64>>> {
+    let node_count = equilibrium_m.len();
+    let has_exchange = !exchange_edges.is_empty() && exchange_inv_mu0_ms_volume.is_some();
+    let has_dmi = !dmi_elements.is_empty() && dmi_lumped_mass.is_some();
+    if !has_exchange && !has_dmi {
+        return Some(None);
+    }
+    let mut h_par = vec![0.0_f64; node_count];
+    if let Some(inv_w) = exchange_inv_mu0_ms_volume.filter(|_| !exchange_edges.is_empty()) {
+        let mut h_ex_raw = vec![[0.0_f64; 3]; node_count];
+        for edge in exchange_edges {
+            let i = edge.node_i as usize;
+            let j = edge.node_j as usize;
+            if i >= node_count || j >= node_count {
+                return None;
+            }
+            let mi = equilibrium_m[i];
+            let mj = equilibrium_m[j];
+            let diff = [mi[0] - mj[0], mi[1] - mj[1], mi[2] - mj[2]];
+            let si = -inv_w[i] * edge.stiffness;
+            let sj = -inv_w[j] * edge.stiffness;
+            for c in 0..3 {
+                h_ex_raw[i][c] += si * diff[c];
+                h_ex_raw[j][c] -= sj * diff[c];
+            }
+        }
+        for members in periodic_classes.class_members.values() {
+            let inv_size = 1.0 / (members.len() as f64);
+            let mut h_avg = [0.0_f64; 3];
+            for &u in members {
+                for c in 0..3 {
+                    h_avg[c] += h_ex_raw[u][c] * inv_size;
+                }
+            }
+            for &u in members {
+                let contrib = dot3(equilibrium_m[u], h_avg);
+                if !contrib.is_finite() {
+                    return None;
+                }
+                h_par[u] += contrib;
+            }
+        }
+    }
+    if let Some(lumped_mass) = dmi_lumped_mass.filter(|_| !dmi_elements.is_empty()) {
+        let mut residual_xyz = vec![[0.0_f64; 3]; node_count];
+        for elem in dmi_elements {
+            let mut m_q = [0.0_f64; 3];
+            let mut grad_m = [[0.0_f64; 3]; 3];
+            for a in 0..4 {
+                let idx = elem.node_indices[a] as usize;
+                if idx >= node_count {
+                    return None;
+                }
+                let m_node = equilibrium_m[idx];
+                let sh = elem.shape[a];
+                for comp in 0..3 {
+                    m_q[comp] += sh * m_node[comp];
+                    for dir in 0..3 {
+                        grad_m[comp][dir] += elem.grad_shape[a * 3 + dir] * m_node[comp];
+                    }
+                }
+            }
+            match elem.kind {
+                NativeDrivenFrequencyResponseDmiKind::Interfacial => {
+                    let n_hat = elem.normal;
+                    let div_m = grad_m[0][0] + grad_m[1][1] + grad_m[2][2];
+                    let grad_m_dot_n = [
+                        n_hat[0] * grad_m[0][0] + n_hat[1] * grad_m[1][0] + n_hat[2] * grad_m[2][0],
+                        n_hat[0] * grad_m[0][1] + n_hat[1] * grad_m[1][1] + n_hat[2] * grad_m[2][1],
+                        n_hat[0] * grad_m[0][2] + n_hat[1] * grad_m[1][2] + n_hat[2] * grad_m[2][2],
+                    ];
+                    let m_dot_n = dot3(m_q, n_hat);
+                    for a in 0..4 {
+                        let idx = elem.node_indices[a] as usize;
+                        let sh = elem.shape[a];
+                        for comp in 0..3 {
+                            let dw_dm = elem.d * (n_hat[comp] * div_m - grad_m_dot_n[comp]);
+                            let mut grad_action = 0.0;
+                            for dir in 0..3 {
+                                let delta = if comp == dir { 1.0 } else { 0.0 };
+                                let dw_dg = elem.d * (m_dot_n * delta - n_hat[comp] * m_q[dir]);
+                                grad_action += dw_dg * elem.grad_shape[a * 3 + dir];
+                            }
+                            residual_xyz[idx][comp] += elem.weight * (sh * dw_dm + grad_action);
+                        }
+                    }
+                }
+                NativeDrivenFrequencyResponseDmiKind::Bulk => {
+                    let curl_m = [
+                        grad_m[2][1] - grad_m[1][2],
+                        grad_m[0][2] - grad_m[2][0],
+                        grad_m[1][0] - grad_m[0][1],
+                    ];
+                    for a in 0..4 {
+                        let idx = elem.node_indices[a] as usize;
+                        let sh = elem.shape[a];
+                        let gx = elem.grad_shape[a * 3];
+                        let gy = elem.grad_shape[a * 3 + 1];
+                        let gz = elem.grad_shape[a * 3 + 2];
+                        residual_xyz[idx][0] +=
+                            elem.d * elem.weight * (sh * curl_m[0] + m_q[1] * gz - m_q[2] * gy);
+                        residual_xyz[idx][1] +=
+                            elem.d * elem.weight * (sh * curl_m[1] - m_q[0] * gz + m_q[2] * gx);
+                        residual_xyz[idx][2] +=
+                            elem.d * elem.weight * (sh * curl_m[2] + m_q[0] * gy - m_q[1] * gx);
+                    }
+                }
+            }
+        }
+        let mut h_dmi_raw = vec![[0.0_f64; 3]; node_count];
+        for u in 0..node_count {
+            let mass = lumped_mass[u];
+            let ms = dmi_ms_field
+                .and_then(|values| values.get(u).copied())
+                .unwrap_or(dmi_uniform_ms);
+            if !mass.is_finite() || mass <= 0.0 || !ms.is_finite() || ms <= 0.0 {
+                return None;
+            }
+            let inv_proj = -1.0 / (crate::MU0 * ms * mass);
+            for c in 0..3 {
+                h_dmi_raw[u][c] = residual_xyz[u][c] * inv_proj;
+            }
+        }
+        for members in periodic_classes.class_members.values() {
+            let inv_size = 1.0 / (members.len() as f64);
+            let mut h_avg = [0.0_f64; 3];
+            for &u in members {
+                for c in 0..3 {
+                    h_avg[c] += h_dmi_raw[u][c] * inv_size;
+                }
+            }
+            for &u in members {
+                let contrib = dot3(equilibrium_m[u], h_avg);
+                if !contrib.is_finite() {
+                    return None;
+                }
+                h_par[u] += contrib;
+            }
+        }
+    }
+    Some(Some(h_par))
+}
+
+#[cfg(feature = "fem-gpu")]
+fn compute_total_static_h_eff_parallel_a_per_m(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    payload: &NativeProductionCpuPayload,
+    demag_provider: Option<&mut NativeBackendDemagTangentProvider>,
+) -> Result<Option<Vec<f64>>, RunError> {
+    let node_count = payload.equilibrium_magnetization.len();
+    let mut h_par = payload.static_h_eff_parallel_base_a_per_m.clone();
+    if let Some(provider) = demag_provider {
+        let h_demag0_full = provider
+            .backend
+            .apply_demag_tangent(&plan.equilibrium_magnetization)?;
+        if h_demag0_full.len() != plan.equilibrium_magnetization.len() {
+            return Err(RunError {
+                message: "native FEM static equilibrium demag evaluation returned inconsistent node count"
+                    .to_string(),
+            });
+        }
+        let periodic_classes = build_periodic_equivalence_classes(
+            node_count,
+            &payload.static_periodic_node_pairs,
+            &payload.floquet_periodic_pairs,
+        );
+        let target = h_par.get_or_insert_with(|| vec![0.0_f64; node_count]);
+        for members in periodic_classes.class_members.values() {
+            let inv_size = 1.0 / (members.len() as f64);
+            let mut avg_par = 0.0_f64;
+            for &u in members {
+                let full_idx = payload.magnetic_node_indices[u];
+                let h_d0 = h_demag0_full[full_idx];
+                let contrib = dot3(payload.equilibrium_magnetization[u], h_d0);
+                if !contrib.is_finite() {
+                    return Err(RunError {
+                        message: "native FEM static equilibrium demag field contains non-finite values"
+                            .to_string(),
+                    });
+                }
+                avg_par += contrib * inv_size;
+            }
+            for &u in members {
+                target[u] += avg_par;
+            }
+        }
+    }
+    Ok(h_par)
+}
+
+#[cfg(feature = "fem-gpu")]
 fn build_dmi_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
     magnetic_node_indices: &[usize],
+    periodic_classes: &PeriodicEquivalenceClasses,
 ) -> Option<DmiPayload> {
     if plan.interfacial_dmi.is_some_and(|value| !value.is_finite())
         || plan.bulk_dmi.is_some_and(|value| !value.is_finite())
@@ -5026,7 +5463,7 @@ fn build_dmi_payload(
     let mut lumped_mass = vec![0.0; node_count];
     let mut dmi_elements = Vec::new();
 
-    let tet_elements = plan.mesh.require_tet4_elements().ok()?;
+    let tet_elements = plan.mesh.cells.require_tet4().ok()?;
     for (element_index, element) in tet_elements.iter().enumerate() {
         if plan
             .mesh
@@ -5086,9 +5523,20 @@ fn build_dmi_payload(
     {
         return None;
     }
+    let mut class_lumped_mass = vec![0.0_f64; node_count];
+    for members in periodic_classes.class_members.values() {
+        let total_class_mass: f64 = members.iter().map(|&u| lumped_mass[u]).sum();
+        if !total_class_mass.is_finite() || total_class_mass <= 0.0 {
+            return None;
+        }
+        let per_member_mass = total_class_mass / (members.len() as f64);
+        for &u in members {
+            class_lumped_mass[u] = per_member_mass;
+        }
+    }
     Some(DmiPayload {
         elements: dmi_elements,
-        lumped_mass: Some(lumped_mass),
+        lumped_mass: Some(class_lumped_mass),
         ms_field,
         uniform_ms: plan.material.saturation_magnetisation,
     })
@@ -5195,8 +5643,19 @@ fn build_exchange_edges(
     {
         return None;
     }
-    let mut pairs = std::collections::BTreeSet::<(usize, usize)>::new();
-    let elements = plan.mesh.require_tet4_elements().ok()?;
+    let a_field = match plan.material.a_field.as_ref() {
+        Some(values) => {
+            if values.len() != plan.mesh.nodes.len()
+                || values.iter().any(|value| !value.is_finite() || *value < 0.0)
+            {
+                return None;
+            }
+            Some(values.as_slice())
+        }
+        None => None,
+    };
+    let mut edge_stiffness = std::collections::BTreeMap::<(usize, usize), f64>::new();
+    let elements = plan.mesh.cells.require_tet4().ok()?;
     for (element_index, element) in elements.iter().enumerate() {
         if plan
             .mesh
@@ -5206,65 +5665,85 @@ fn build_exchange_edges(
         {
             continue;
         }
-        let mut compact_element = Vec::with_capacity(element.len());
+        let mut compact_element = [0usize; 4];
         let mut has_airbox_node = false;
-        for node in element {
-            let Some(node) = node_index_map.get(*node as usize).copied().flatten() else {
+        for (local_index, node) in element.iter().enumerate() {
+            let Some(compact_node) = node_index_map.get(*node as usize).copied().flatten() else {
                 has_airbox_node = true;
                 break;
             };
-            compact_element.push(node as usize);
+            compact_element[local_index] = compact_node as usize;
         }
         if has_airbox_node {
             continue;
         }
-        for left in 0..element.len() {
-            for right in (left + 1)..element.len() {
+        let geometry = tetra_p1_geometry(&plan.mesh.nodes, *element)?;
+        let a_elem = match a_field {
+            Some(values) => {
+                0.25 * (values[element[0] as usize]
+                    + values[element[1] as usize]
+                    + values[element[2] as usize]
+                    + values[element[3] as usize])
+            }
+            None => plan.material.exchange_stiffness,
+        };
+        if !a_elem.is_finite() || a_elem < 0.0 {
+            return None;
+        }
+        let grads = [
+            [
+                geometry.grad_shape[0],
+                geometry.grad_shape[1],
+                geometry.grad_shape[2],
+            ],
+            [
+                geometry.grad_shape[3],
+                geometry.grad_shape[4],
+                geometry.grad_shape[5],
+            ],
+            [
+                geometry.grad_shape[6],
+                geometry.grad_shape[7],
+                geometry.grad_shape[8],
+            ],
+            [
+                geometry.grad_shape[9],
+                geometry.grad_shape[10],
+                geometry.grad_shape[11],
+            ],
+        ];
+        // Exact P1 tetrahedral exchange edge stiffness:
+        //   s_ij = -2 * sum_{e ni i,j} A_e * V_e * (grad N_i^(e) . grad N_j^(e))
+        // Acute tets yield s_ij > 0; obtuse tets can yield negative finite s_ij.
+        // Periodic seam nodes are coupled by periodic equivalence-class projection,
+        // never by synthetic duplicate edges across the seam.
+        for left in 0..4 {
+            for right in (left + 1)..4 {
                 let i = compact_element[left];
                 let j = compact_element[right];
                 if i == j {
                     return None;
                 }
-                pairs.insert(if i < j { (i, j) } else { (j, i) });
-            }
-        }
-    }
-    match frequency_response_effective_spin_wave_bc_kind(plan) {
-        fullmag_ir::SpinWaveBoundaryKindIR::Periodic
-        | fullmag_ir::SpinWaveBoundaryKindIR::Floquet => {
-            let requested_pair_ids = plan.spin_wave_bc.boundary_pair_ids();
-            for pair in &plan.mesh.periodic_node_pairs {
-                if !requested_pair_ids.is_empty()
-                    && !requested_pair_ids.contains(&pair.pair_id.as_str())
-                {
-                    continue;
-                }
-                let i = node_index_map.get(pair.node_a as usize).copied().flatten();
-                let j = node_index_map.get(pair.node_b as usize).copied().flatten();
-                let (Some(i), Some(j)) = (i, j) else {
-                    continue;
-                };
-                let i = i as usize;
-                let j = j as usize;
-                if i == j {
+                let contrib = -2.0 * a_elem * geometry.volume * dot3(grads[left], grads[right]);
+                if !contrib.is_finite() {
                     return None;
                 }
-                pairs.insert(if i < j { (i, j) } else { (j, i) });
+                let key = if i < j { (i, j) } else { (j, i) };
+                *edge_stiffness.entry(key).or_insert(0.0) += contrib;
             }
         }
-        _ => {}
     }
-    if pairs.is_empty() {
+    if edge_stiffness.is_empty() {
         return None;
     }
     Some(
-        pairs
+        edge_stiffness
             .into_iter()
             .map(
-                |(node_i, node_j)| NativeDrivenFrequencyResponseExchangeEdge {
+                |((node_i, node_j), stiffness)| NativeDrivenFrequencyResponseExchangeEdge {
                     node_i: node_i as u64,
                     node_j: node_j as u64,
-                    stiffness: plan.material.exchange_stiffness,
+                    stiffness,
                 },
             )
             .collect(),
@@ -6594,7 +7073,7 @@ mod tests {
     fn periodic_airbox_payload_compacts_magnetic_dofs_when_airbox_nodes_have_zero_m() {
         let mut plan = qualified_periodic_airbox_frequency_response_plan();
         plan.enable_exchange = true;
-        plan.mesh.nodes.push([1.0, 1.0, 0.0]);
+        plan.mesh.nodes.push([0.0, 0.0, 1.0]);
         plan.mesh.nodes.push([2.0, 1.0, 0.0]);
         plan.mesh.set_tet4_cells(vec![[0, 1, 2, 3]]);
         plan.equilibrium_magnetization.push([1.0, 0.0, 0.0]);
@@ -6634,6 +7113,13 @@ mod tests {
     #[test]
     fn dense_validation_frequency_response_emits_live_progress_updates() {
         let mut plan = minimal_frequency_response_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+            preconditioner: None,
+            rtol: None,
+            max_iterations: None,
+            restart_iterations: None,
+        });
         plan.frequencies_hz.values_hz = vec![1.0e9, 2.0e9];
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6665,6 +7151,13 @@ mod tests {
     #[test]
     fn dense_validation_frequency_response_live_stop_cancels_after_first_point() {
         let mut plan = minimal_frequency_response_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+            preconditioner: None,
+            rtol: None,
+            max_iterations: None,
+            restart_iterations: None,
+        });
         plan.frequencies_hz.values_hz = vec![1.0e9, 2.0e9, 3.0e9];
         let unique_suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7118,6 +7611,14 @@ mod tests {
         );
 
         let mut demag = minimal_frequency_response_plan();
+        demag.mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        demag.mesh.set_tet4_cells(vec![[0, 1, 2, 3]]);
+        demag.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; 4];
         demag.enable_demag = true;
         demag.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
         assert!(
@@ -7666,8 +8167,25 @@ mod tests {
         let mut dmi = supported.clone();
         dmi.bulk_dmi = Some(2.5e-3);
         assert!(
-            super::production_gpu_frequency_response_rejection_reason(&dmi)
-                .expect("DMI must reject on GPU until device weak residual exists")
+            super::production_gpu_frequency_response_rejection_reason(&dmi).is_none(),
+            "open / k=0 GPU frequency response should accept DMI via the device weak residual path"
+        );
+        let mut nonzero_k_dmi = dmi.clone();
+        nonzero_k_dmi.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+            k_vector: [1.0e6, 0.0, 0.0],
+        });
+        nonzero_k_dmi.spin_wave_bc =
+            fullmag_ir::SpinWaveBoundaryConditionIR::Config(fullmag_ir::SpinWaveBoundaryConfigIR {
+                kind: fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+                boundary_pair_id: Some("x_faces".to_string()),
+                pair_ids: Vec::new(),
+                phase_convention: fullmag_ir::PhaseConventionIR::default(),
+                surface_anisotropy_ks: None,
+                surface_anisotropy_axis: None,
+            });
+        assert!(
+            super::production_gpu_frequency_response_rejection_reason(&nonzero_k_dmi)
+                .expect("nonzero-k Floquet DMI must remain rejected on GPU")
                 .contains("DMI")
         );
 
@@ -7834,13 +8352,13 @@ mod tests {
             let mut floquet_boundary_exchange = floquet.clone();
             floquet_boundary_exchange.mesh.nodes = vec![
                 [0.0, 0.0, 0.0],
+                [0.25, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
-                [0.0, 1.0, 1.0],
                 [1.0, 0.0, 0.0],
+                [0.75, 0.0, 0.0],
                 [1.0, 1.0, 0.0],
                 [1.0, 0.0, 1.0],
-                [1.0, 1.0, 1.0],
             ];
             floquet_boundary_exchange
                 .mesh
@@ -7858,12 +8376,21 @@ mod tests {
                     "Floquet GPU response with boundary exchange should build a native payload",
                 );
 
+            assert_eq!(payload.floquet_periodic_pairs.len(), 1);
             assert!(
-                payload
+                !payload
                     .exchange_edges
                     .iter()
                     .any(|edge| edge.node_i == 0 && edge.node_j == 4),
-                "Floquet GPU exchange payload must include the selected periodic boundary edge"
+                "Floquet GPU exchange must couple periodic partners via equivalence-class projection, not synthetic duplicate seam edges"
+            );
+            let inv_w = payload
+                .exchange_inv_mu0_ms_volume
+                .as_ref()
+                .expect("P1 exchange payload must include periodic-class volume weights");
+            assert!(
+                (inv_w[0] - inv_w[4]).abs() < 1.0e-12 * inv_w[0].abs(),
+                "periodic partners must share merged equivalence-class inverse volume weight"
             );
         }
 
@@ -7876,21 +8403,28 @@ mod tests {
                 [1.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
-                [1.0, 1.0, 0.0],
+                [0.0, 0.0, -1.0],
             ];
             periodic_airbox_exchange.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 5];
             periodic_airbox_exchange
                 .mesh
-                .set_tet4_cells(vec![[0, 1, 2, 3], [0, 1, 2, 4]]);
-            periodic_airbox_exchange.mesh.element_markers = vec![1, 0];
+                .set_tet4_cells(vec![[0, 1, 2, 3], [0, 1, 2, 4], [1, 2, 3, 4]]);
+            periodic_airbox_exchange.mesh.element_markers = vec![1, 1, 0];
 
             let payload = super::build_native_production_cpu_payload(&periodic_airbox_exchange)
                 .expect("periodic-airbox response should build exchange payload");
 
             assert_eq!(
                 payload.exchange_edges.len(),
-                6,
+                9,
                 "exchange graph must ignore air-volume elements even when all element nodes are magnetic interface nodes"
+            );
+            assert!(
+                !payload
+                    .exchange_edges
+                    .iter()
+                    .any(|edge| edge.node_i == 3 && edge.node_j == 4),
+                "air-only bridge edge (3, 4) from marker=0 element must be excluded from magnetic exchange"
             );
         }
 
@@ -8129,6 +8663,7 @@ mod tests {
         ];
         plan.material.ms_field = Some(vec![8.0e5, 1.0, 8.1e5, 8.2e5, 1.0, 8.3e5]);
         plan.bulk_dmi = Some(2.0e-3);
+        plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
 
         let payload = super::build_native_production_gpu_payload(&plan)
             .expect("shared-domain DMI payload should build on compact magnetic nodes");
@@ -8798,5 +9333,230 @@ mod localized_rf_audit_tests {
             rel_err < 1.0e-2,
             "localized strip response must match linear-time LLG in complex amplitude and phase: rel_err={rel_err}"
         );
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    fn single_cube_tet4_frequency_response_plan(
+        edge_length_m: f64,
+        h_ext_z_a_per_m: f64,
+        ku1_j_per_m3: Option<f64>,
+        requested_device: fullmag_ir::ExecutionDevice,
+        frequencies_hz: Vec<f64>,
+    ) -> fullmag_ir::FemFrequencyResponsePlanIR {
+        let l = edge_length_m;
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, l, 0.0],
+            [0.0, l, 0.0],
+            [0.0, 0.0, l],
+            [l, 0.0, l],
+            [l, l, l],
+            [0.0, l, l],
+        ];
+        // Kuhn decomposition of the cube into 6 positive-volume P1 tetrahedra.
+        let tets = vec![
+            [0, 1, 2, 6],
+            [0, 2, 3, 6],
+            [0, 3, 7, 6],
+            [0, 7, 4, 6],
+            [0, 4, 5, 6],
+            [0, 5, 1, 6],
+        ];
+        let mut plan = tests::minimal_frequency_response_plan();
+        plan.mesh.nodes = nodes;
+        plan.mesh.set_tet4_cells(tets);
+        plan.mesh.element_markers = vec![1; 6];
+        plan.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; 8];
+        plan.material.saturation_magnetisation = 8.0e5;
+        plan.material.exchange_stiffness = 1.3e-11;
+        plan.material.damping = 0.05;
+        plan.material.uniaxial_anisotropy = ku1_j_per_m3;
+        plan.material.anisotropy_axis = ku1_j_per_m3.map(|_| [0.0, 0.0, 1.0]);
+        plan.external_field = Some([0.0, 0.0, h_ext_z_a_per_m]);
+        plan.excitation.field_au_per_m = [10.0, 0.0, 0.0];
+        plan.excitation.phase_rad = 0.0;
+        plan.enable_exchange = true;
+        plan.enable_demag = false;
+        plan.demag_realization = None;
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+        plan.requested_device = requested_device;
+        plan.frequencies_hz.values_hz = frequencies_hz;
+        plan
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn native_production_cpu_and_gpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+        let gamma0 = 2.212761569e5_f64;
+        let ms = 8.0e5_f64;
+        let alpha = 0.05_f64;
+        let h0 = 8.0e4_f64;
+        let h_rf = 10.0_f64;
+        let f_res = gamma0 * h0 / std::f64::consts::TAU;
+        let f_dc = 1.0e-3 * f_res;
+
+        for device in [
+            fullmag_ir::ExecutionDevice::Cpu,
+            fullmag_ir::ExecutionDevice::Gpu,
+        ] {
+            let plan = single_cube_tet4_frequency_response_plan(
+                10.0e-9,
+                h0,
+                None,
+                device,
+                vec![f_dc, f_res],
+            );
+            let output_dir = std::env::temp_dir().join(format!(
+                "fullmag-runner-native-kittel-{:?}-{}",
+                device,
+                uuid::Uuid::new_v4()
+            ));
+            let executed =
+                execute_fem_frequency_response_validation(&plan, &output_dir, None, None)
+                    .expect("native FEM production frequency response must execute cleanly");
+            assert_eq!(executed.result.status, RunStatus::Completed);
+
+            let sweep: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(output_dir.join("response/magnetic_response_sweep.v1.json"))
+                    .expect("v1 sweep artifact must exist"),
+            )
+            .expect("valid v1 sweep JSON");
+            let points = sweep["points"].as_array().expect("points array");
+            assert_eq!(points.len(), 2);
+
+            // DC point: Re(chi_xx(0)) = +Ms / H0 > 0
+            let chi_dc_re = points[0]["susceptibility_tensor"][0][0]
+                .as_f64()
+                .expect("DC susceptibility real");
+            let expected_dc = ms / h0;
+            assert!(
+                (chi_dc_re - expected_dc).abs() / expected_dc < 1.0e-3,
+                "device={device:?}: DC Re(chi_xx)={chi_dc_re}, expected={expected_dc}"
+            );
+
+            // Resonance point: Im(chi_xx(w0)) = -Ms / (2 * alpha * H0) < 0 under exp(+i*omega*t),
+            // and physical absorbed power density P_abs = 0.5 * mu0 * w0 * (-Im(chi)) * h_rf^2 > 0 [W/m^3].
+            let chi_res_im = points[1]["susceptibility_tensor"][0][1]
+                .as_f64()
+                .expect("res susceptibility imag");
+            let expected_res_im = -ms / (2.0 * alpha * h0);
+            assert!(
+                chi_res_im < 0.0
+                    && (chi_res_im - expected_res_im).abs() / expected_res_im.abs() < 2.0e-2,
+                "device={device:?}: res Im(chi_xx)={chi_res_im}, expected={expected_res_im}"
+            );
+
+            let p_abs = points[1]["absorbed_power_density"]
+                .as_f64()
+                .expect("physical absorbed power density");
+            let omega_res = std::f64::consts::TAU * f_res;
+            let expected_p_abs = 0.5 * crate::MU0 * omega_res * (-expected_res_im) * h_rf * h_rf;
+            assert!(
+                p_abs > 0.0 && (p_abs - expected_p_abs).abs() / expected_p_abs < 2.0e-2,
+                "device={device:?}: P_abs={p_abs} W/m^3, expected={expected_p_abs} W/m^3"
+            );
+            assert_eq!(
+                points[1]["absorbed_power_density_provenance"]["units"],
+                "W/m^3"
+            );
+            assert_eq!(
+                points[1]["absorbed_power_density_provenance"]["physical_power_density"],
+                true
+            );
+            assert_eq!(
+                points[1]["susceptibility_tensor_provenance"]["volume_weighted"],
+                true
+            );
+            let _ = std::fs::remove_dir_all(output_dir);
+        }
+
+        // Uniaxial anisotropy Ku1 must shift resonance by H_k = 2*Ku1/(mu0*Ms).
+        let ku1 = 5.0e4_f64;
+        let h_k = 2.0 * ku1 / (crate::MU0 * ms);
+        let f_res_aniso = gamma0 * (h0 + h_k) / std::f64::consts::TAU;
+        let plan_aniso = single_cube_tet4_frequency_response_plan(
+            10.0e-9,
+            h0,
+            Some(ku1),
+            fullmag_ir::ExecutionDevice::Cpu,
+            vec![f_res, f_res_aniso],
+        );
+        let output_dir = std::env::temp_dir().join(format!(
+            "fullmag-runner-native-aniso-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let executed =
+            execute_fem_frequency_response_validation(&plan_aniso, &output_dir, None, None)
+                .expect("native FEM anisotropy sweep must execute cleanly");
+        assert_eq!(executed.result.status, RunStatus::Completed);
+        let sweep: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output_dir.join("response/magnetic_response_sweep.v1.json")).unwrap(),
+        )
+        .unwrap();
+        let p_bare = sweep["points"][0]["absorbed_power_density"].as_f64().unwrap();
+        let p_shifted = sweep["points"][1]["absorbed_power_density"].as_f64().unwrap();
+        assert!(
+            p_shifted > 10.0 * p_bare,
+            "Ku1 must shift resonance peak to gamma0*(H0+Hk): p_bare={p_bare}, p_shifted={p_shifted}"
+        );
+        let _ = std::fs::remove_dir_all(output_dir);
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn exact_p1_tet4_exchange_weights_scale_as_inverse_length_squared() {
+        let plan_1x = single_cube_tet4_frequency_response_plan(
+            10.0e-9,
+            8.0e4,
+            None,
+            fullmag_ir::ExecutionDevice::Cpu,
+            vec![1.0e9],
+        );
+        let plan_2x = single_cube_tet4_frequency_response_plan(
+            20.0e-9,
+            8.0e4,
+            None,
+            fullmag_ir::ExecutionDevice::Cpu,
+            vec![1.0e9],
+        );
+        let p1 = super::build_native_production_cpu_payload(&plan_1x).expect("1x payload");
+        let p2 = super::build_native_production_cpu_payload(&plan_2x).expect("2x payload");
+        let w1 = p1.exchange_inv_mu0_ms_volume.as_ref().expect("1x inv_w");
+        let w2 = p2.exchange_inv_mu0_ms_volume.as_ref().expect("2x inv_w");
+        assert_eq!(p1.exchange_edges.len(), p2.exchange_edges.len());
+        // Physical exchange operator coefficient w_i * s_ij scales as (1/V) * (V/L^2) = 1/L^2.
+        for (e1, e2) in p1.exchange_edges.iter().zip(p2.exchange_edges.iter()) {
+            assert_eq!(e1.node_i, e2.node_i);
+            assert_eq!(e1.node_j, e2.node_j);
+            let coeff1 = w1[e1.node_i as usize] * e1.stiffness;
+            let coeff2 = w2[e2.node_i as usize] * e2.stiffness;
+            if coeff1.abs() > 1.0e-12 {
+                let ratio = coeff1 / coeff2;
+                assert!(
+                    (ratio - 4.0).abs() < 1.0e-10,
+                    "P1 exchange operator must scale as 1/L^2 (ratio=4.0), got {ratio}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_dense_reference_plan_fails_closed_without_toy_dense_fallback() {
+        let mut plan = tests::minimal_frequency_response_plan();
+        plan.enable_exchange = true; // cell-less mesh cannot build P1 exchange payload
+        plan.solver_policy = None;
+        let output_dir = std::env::temp_dir().join(format!(
+            "fullmag-runner-fd5-fail-closed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let err = execute_fem_frequency_response_validation(&plan, &output_dir, None, None)
+            .expect_err("unsupported non-DenseReference plan must fail closed instead of running dense fallback");
+        assert!(
+            err.message.contains("dense validation fallback is disabled"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(output_dir);
     }
 }
