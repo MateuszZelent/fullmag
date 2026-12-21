@@ -3,7 +3,8 @@
 [Geometria, równania i tolerancje](../../docs/physics/woodpile-geometry.md)
 oraz [plan odbioru](../../docs/superpowers/plans/2026-12-18-mesh-ui-woodpile.md)
 opisują założenia prób. Ten katalog zawiera analizę danych, generator skryptów
-i oddzielne próby siatki i solvera. Status `measured` dotyczy wyłącznie
+i oddzielne próby siatki i solvera. [Porównanie P1 i P2](../../docs/validation/2026-12-21-woodpile-native-comparison.md)
+obejmuje natywne wyniki relaksacji na wspólnej siatce. Status `measured` dotyczy wyłącznie
 wielkości z danej próby. Przejście testów jednostkowych nie potwierdza
 wykonania solvera ani zgodności z publikacją.
 
