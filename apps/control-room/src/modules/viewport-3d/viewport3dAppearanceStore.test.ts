@@ -134,6 +134,8 @@ describe("viewport3dStore appearance preferences", () => {
       backgroundMode: "gradient",
       lightingIntensity: 1.7,
       exportAnnotations: false,
+      showFps: true,
+      interactionMeshMode: "on",
     });
     viewport3dStore.setDimensionFrameMode("cage");
     viewport3dStore.setScaleUnitMode("nm");
@@ -152,6 +154,8 @@ describe("viewport3dStore appearance preferences", () => {
       backgroundMode: "gradient",
       lightingIntensity: 1,
       exportAnnotations: true,
+      showFps: false,
+      interactionMeshMode: "auto",
     });
     expect(viewport3dStore.getSnapshot().widgets.dimensionFrameMode).toBe("floor");
     expect(viewport3dStore.getSnapshot().widgets.scaleUnitMode).toBe("auto");

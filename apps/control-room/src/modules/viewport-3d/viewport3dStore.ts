@@ -465,6 +465,11 @@ class Viewport3DStore {
       };
     }
     if (resetAll) {
+      appearance = {
+        ...appearance,
+        showFps: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.showFps,
+        interactionMeshMode: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.interactionMeshMode,
+      };
       widgets = {
         ...widgets,
         fdmCellBudget: DEFAULT_VIEWPORT_3D_PERSISTED_WIDGET_PREFERENCES.fdmCellBudget,
@@ -1430,6 +1435,8 @@ function sameViewport3DAppearancePreferences(
     left.materialRoughness === right.materialRoughness &&
     left.materialMetalness === right.materialMetalness &&
     left.softShadows === right.softShadows &&
+    left.showFps === right.showFps &&
+    left.interactionMeshMode === right.interactionMeshMode &&
     left.exportScale === right.exportScale &&
     left.backgroundMode === right.backgroundMode &&
     left.backgroundStrength === right.backgroundStrength &&
