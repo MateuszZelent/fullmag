@@ -92,7 +92,12 @@ import {
 import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import { regionRuntimeBlockerPrefix } from "@/shared/domain/region/regionCapabilityCatalog";
 import { createDefaultHysteresisStage } from "@/shared/domain/study/hysteresisDefaults";
-import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import { findSweepNodeInTree, readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import {
+  buildAddStudyPipelineSweepMergePatch,
+  buildRemoveStudyPipelineNodeMergePatch,
+  hasStudyPipelineNode,
+} from "@/shared/domain/study/sweepLoopPipelinePatch";
 import {
   applyControlRoomUiState,
   exportControlRoomUiState,
@@ -2387,9 +2392,139 @@ function continueHysteresisToNextStageCommand(): CommandContribution {
   };
 }
 
+function selectAuthoredSweepLoop(
+  context: CommandContext,
+  sweepId: string,
+  label: string,
+  index: number,
+): void {
+  const nodeId = `model:study:stages:sweep:${sweepId}`;
+  context.layout?.setActiveTab("study");
+  context.layout?.setPanelVisible("right", true);
+  context.selection?.set(
+    {
+      kind: "study.stage.sweep_loop",
+      label,
+      nodeId,
+      objectId: null,
+      ref: {
+        kind: "study.stage.sweep_loop",
+        nodeId,
+        stageId: sweepId,
+        stageIndex: index,
+        type: "study-stage",
+      },
+    },
+    "ribbon",
+  );
+}
+
+function sweepLoopAuthoringDisabledReason(scene: unknown): string | null {
+  const study =
+    scene && typeof scene === "object"
+      ? (scene as { study?: { study_pipeline?: unknown } }).study
+      : undefined;
+  const source = readStudyStageSource(study);
+  return source.kind === "invalid"
+    ? (source.error ?? "The Study pipeline is invalid.")
+    : null;
+}
+
+function addSweepLoopStageCommand(): CommandContribution {
+  return {
+    id: "study.add-sweep-loop-stage",
+    title: "Add Sweep Loop",
+    category: "Study",
+    group: "study-authoring",
+    scope: "workspace",
+    isEnabled: (context) =>
+      isApiAvailable(context) &&
+      sweepLoopAuthoringDisabledReason(
+        resourceData<SceneResource>(context, MODEL_SCENE_PATH),
+      ) === null,
+    disabledReason: (context) =>
+      disabledWithoutApi(context) ??
+      sweepLoopAuthoringDisabledReason(
+        resourceData<SceneResource>(context, MODEL_SCENE_PATH),
+      ),
+    run: async (context) => {
+      if (!context.api) {
+        return { message: "Control-room API is unavailable.", status: "failed" };
+      }
+      const obsoleteBeforeWrite = obsoleteSessionResult(context);
+      if (obsoleteBeforeWrite) return obsoleteBeforeWrite;
+
+      return runAuthoringMutationWithHistory<CommandResult>(
+        context,
+        "Add Sweep Loop",
+        async (preparation) => {
+          const scene =
+            preparation.before ??
+            await context.api!.model.scene(sessionRequestOptions(context));
+          const obsoleteAfterScene = obsoleteSessionResult(context);
+          if (obsoleteAfterScene) return obsoleteAfterScene;
+          const baseRevision = preparation.baseRevision ?? sceneBaseRevision(scene);
+          if (baseRevision === null) {
+            return {
+              message: "Scene revision is unavailable; refresh the scene and retry.",
+              status: "failed",
+            };
+          }
+          const invalidReason = sweepLoopAuthoringDisabledReason(scene);
+          if (invalidReason) return { message: invalidReason, status: "failed" };
+
+          const { request, sweepId, sweepLabel, sweepIndex } =
+            buildAddStudyPipelineSweepMergePatch(baseRevision, scene);
+          const response = await context.api!.model.commitTransaction(
+            request,
+            sessionRequestOptions(context),
+          );
+          const obsoleteAfterWrite = obsoleteSessionResult(context);
+          if (obsoleteAfterWrite) return obsoleteAfterWrite;
+          const revision = sceneRevision(response);
+          invalidateStudyAuthoringResources(context, revision);
+          selectAuthoredSweepLoop(context, sweepId, sweepLabel, sweepIndex);
+          return { message: "Sweep loop added (study_pipeline.v3).", status: "completed" };
+        },
+        undefined,
+        { captureWorkspaceStateAfter: true },
+      );
+    },
+  };
+}
+
+function selectedPipelineSweepId(context: CommandContext, scene: unknown): string | null {
+  const study =
+    scene && typeof scene === "object"
+      ? (scene as { study?: { study_pipeline?: unknown } }).study
+      : undefined;
+  const source = readStudyStageSource(study);
+  if (source.kind !== "pipeline") return null;
+  if (hasStageCommandInput(context.input)) {
+    const clickedId = commandInputStageId(context.input);
+    if (clickedId && findSweepNodeInTree(source.treeNodes, clickedId)) {
+      return clickedId;
+    }
+    return null;
+  }
+  const selection = context.selection?.get();
+  if (
+    selection?.kind === "study.stage.sweep_loop" &&
+    selection.ref?.type === "study-stage" &&
+    selection.ref.stageId &&
+    findSweepNodeInTree(source.treeNodes, selection.ref.stageId)
+  ) {
+    return selection.ref.stageId;
+  }
+  return null;
+}
+
 function stageRemovalDisabledReason(context: CommandContext): string | null {
   if (!context.api) return "Control Room API is not available.";
   const scene = resourceData<SceneResource>(context, MODEL_SCENE_PATH);
+  if (selectedPipelineSweepId(context, scene) !== null) {
+    return null;
+  }
   const editingReason = flatStageEditingReason(scene);
   if (editingReason) return editingReason;
   if (!hasStageCommandInput(context.input)) {
@@ -2437,6 +2572,27 @@ function removeSelectedStageCommand(): CommandContribution {
               message: "Scene revision is unavailable; refresh the scene and retry.",
               status: "failed",
             };
+          }
+          const pipelineSweepId = selectedPipelineSweepId(context, scene);
+          if (pipelineSweepId && hasStudyPipelineNode(scene, pipelineSweepId)) {
+            const request = buildRemoveStudyPipelineNodeMergePatch(
+              pipelineSweepId,
+              baseRevision,
+              scene,
+            );
+            const response = await context.api!.model.commitTransaction(
+              request,
+              sessionRequestOptions(context),
+            );
+            const obsoleteAfterWrite = obsoleteSessionResult(context);
+            if (obsoleteAfterWrite) return obsoleteAfterWrite;
+            if (selectedStageId(context) === pipelineSweepId) {
+              context.selection?.clear("ribbon");
+              selectionClearedByMutation = true;
+            }
+            const revision = sceneRevision(response);
+            invalidateStudyAuthoringResources(context, revision);
+            return { message: "Sweep loop removed.", status: "completed" };
           }
           const stages = studyStages(scene);
           const editingReason = flatStageEditingReason(scene);
@@ -2799,6 +2955,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
     DEFAULT_SAVE_STATE_STAGE,
     "Save-state stage added.",
   ),
+  addSweepLoopStageCommand(),
   continueHysteresisToNextStageCommand(),
   removeSelectedStageCommand(),
   {

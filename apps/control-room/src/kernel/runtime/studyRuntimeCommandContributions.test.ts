@@ -6294,4 +6294,183 @@ describe("Compute with backend-owned antenna mesh preparation", () => {
     expect(test.submit).not.toHaveBeenCalled();
     expect(test.preparation).not.toHaveBeenCalled();
   });
+
+  it("adds a canonical study_pipeline.v3 sweep loop from flat stages, appends a second loop, and removes a selected loop", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const setSelection = vi.fn();
+    const clearSelection = vi.fn();
+    const setActiveTab = vi.fn();
+    const setPanelVisible = vi.fn();
+
+    // 1. Flat study with an existing relax stage upgrades cleanly to study_pipeline.v3 without losing the relax stage
+    const flatScene = {
+      scene_revision: 5,
+      study: {
+        stages: [
+          {
+            kind: "relax",
+            stage_id: "initial_relax",
+            torque_tolerance_apm: 1e-4,
+          },
+        ],
+      },
+    };
+    const commitFlat = vi.fn(async () => ({ scene_revision: 6 }));
+    const addFirst = await registry.execute("study.add-sweep-loop-stage", {
+      api: {
+        model: {
+          scene: vi.fn(async () => flatScene),
+          commitTransaction: commitFlat,
+        },
+      } as never,
+      layout: { setActiveTab, setPanelVisible } as never,
+      resourceData: { [MODEL_SCENE_PATH]: flatScene },
+      resources,
+      selection: { set: setSelection, clear: clearSelection, get: () => null } as never,
+      source: "test",
+    });
+    expect(addFirst).toEqual({
+      message: "Sweep loop added (study_pipeline.v3).",
+      status: "completed",
+    });
+    const [[firstReq]] = commitFlat.mock.calls as unknown as [
+      [
+        {
+          base_revision: number;
+          merge_patch: {
+            study: {
+              study_pipeline: {
+                version: string;
+                nodes: Array<Record<string, unknown>>;
+              };
+            };
+          };
+        },
+      ],
+    ];
+    expect(firstReq.base_revision).toBe(5);
+    expect(firstReq.merge_patch.study.study_pipeline.version).toBe("study_pipeline.v3");
+    expect(firstReq.merge_patch.study.study_pipeline.nodes).toHaveLength(2);
+    expect(firstReq.merge_patch.study.study_pipeline.nodes[0]).toMatchObject({
+      node_kind: "primitive",
+      id: "initial_relax",
+      stage_kind: "relax",
+    });
+    expect(firstReq.merge_patch.study.study_pipeline.nodes[1]).toMatchObject({
+      node_kind: "sweep",
+      id: "sweep_loop_1",
+      combinator: "product",
+      invalidation_scope: "equilibrium_fixed_mesh",
+    });
+    expect(setSelection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "study.stage.sweep_loop",
+        nodeId: "model:study:stages:sweep:sweep_loop_1",
+      }),
+      "ribbon",
+    );
+
+    // 2. Existing study_pipeline.v3 appends a uniquely named sweep_loop_2
+    const pipelineScene = {
+      scene_revision: 6,
+      study: {
+        study_pipeline: firstReq.merge_patch.study.study_pipeline,
+      },
+    };
+    const commitSecond = vi.fn(async () => ({ scene_revision: 7 }));
+    const addSecond = await registry.execute("study.add-sweep-loop-stage", {
+      api: {
+        model: {
+          scene: vi.fn(async () => pipelineScene),
+          commitTransaction: commitSecond,
+        },
+      } as never,
+      layout: { setActiveTab, setPanelVisible } as never,
+      resourceData: { [MODEL_SCENE_PATH]: pipelineScene },
+      resources,
+      selection: { set: setSelection, clear: clearSelection, get: () => null } as never,
+      source: "test",
+    });
+    expect(addSecond.status).toBe("completed");
+    const [[secondReq]] = commitSecond.mock.calls as unknown as [
+      [
+        {
+          merge_patch: {
+            study: {
+              study_pipeline: {
+                nodes: Array<Record<string, unknown>>;
+              };
+            };
+          };
+        },
+      ],
+    ];
+    expect(secondReq.merge_patch.study.study_pipeline.nodes.map((n) => n.id)).toEqual([
+      "initial_relax",
+      "sweep_loop_1",
+      "sweep_loop_2",
+    ]);
+
+    // 3. Removing a selected study.stage.sweep_loop removes that sweep node from study_pipeline.v3
+    const commitRemove = vi.fn(async () => ({ scene_revision: 8 }));
+    const removeResult = await registry.execute("study.remove-selected-stage", {
+      api: {
+        model: {
+          scene: vi.fn(async () => ({
+            scene_revision: 7,
+            study: { study_pipeline: secondReq.merge_patch.study.study_pipeline },
+          })),
+          commitTransaction: commitRemove,
+        },
+      } as never,
+      resourceData: {
+        [MODEL_SCENE_PATH]: {
+          scene_revision: 7,
+          study: { study_pipeline: secondReq.merge_patch.study.study_pipeline },
+        },
+      },
+      resources,
+      selection: {
+        clear: clearSelection,
+        get: () => ({
+          kind: "study.stage.sweep_loop",
+          label: "Sweep Loop 2",
+          nodeId: "model:study:stages:sweep:sweep_loop_2",
+          objectId: null,
+          ref: {
+            kind: "study.stage.sweep_loop",
+            nodeId: "model:study:stages:sweep:sweep_loop_2",
+            stageId: "sweep_loop_2",
+            stageIndex: 2,
+            type: "study-stage",
+          },
+        }),
+      } as never,
+      source: "test",
+    });
+    expect(removeResult).toEqual({
+      message: "Sweep loop removed.",
+      status: "completed",
+    });
+    const [[removeReq]] = commitRemove.mock.calls as unknown as [
+      [
+        {
+          merge_patch: {
+            study: {
+              study_pipeline: {
+                nodes: Array<Record<string, unknown>>;
+              };
+            };
+          };
+        },
+      ],
+    ];
+    expect(removeReq.merge_patch.study.study_pipeline.nodes.map((n) => n.id)).toEqual([
+      "initial_relax",
+      "sweep_loop_1",
+    ]);
+    expect(clearSelection).toHaveBeenCalledWith("ribbon");
+  });
 });

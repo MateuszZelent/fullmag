@@ -19,6 +19,7 @@ import {
 } from "@/kernel/analysis";
 import type {
   ParametricCubeManifestResource,
+  ParametricCubeRunScope,
   ParametricModeFieldKind,
   ParametricModeFieldQuery,
   ParametricModeFieldView,
@@ -65,6 +66,8 @@ import {
 export interface ParametricModeWorkbenchProps {
   /** Revision-backed parametric cube dataset ID (uses resource hooks when `cube` is omitted). */
   readonly datasetId?: string | null;
+  /** Optional saved-run scope for sessionless Analyze Studio loading (`/v2/analysis/runs/{run_id}/parametric-cubes/*`). */
+  readonly runScope?: ParametricCubeRunScope | null;
   /** Optional pre-decoded cube (deterministic tests or embedded direct preview). */
   readonly cube?: DecodedParametricCube | null;
   /** Optional thin JSON manifest accompanying `cube`. */
@@ -112,6 +115,7 @@ interface ModeFieldMetaSnapshot {
 interface ModeFieldResourceBridgeProps {
   readonly queryKey: string;
   readonly datasetId: string;
+  readonly runScope?: ParametricCubeRunScope | null;
   readonly revision: number;
   readonly primaryQuery: ParametricModeFieldQuery | null;
   readonly secondaryQuery: ParametricModeFieldQuery | null;
@@ -124,6 +128,7 @@ interface ModeFieldResourceBridgeProps {
 function ParametricModeFieldResourceBridge({
   queryKey,
   datasetId,
+  runScope,
   revision,
   primaryQuery,
   secondaryQuery,
@@ -135,10 +140,12 @@ function ParametricModeFieldResourceBridge({
   const primary = useParametricCubeModeFieldResource(datasetId, revision, primaryQuery, {
     enabled,
     cache,
+    runScope,
   });
   const secondary = useParametricCubeModeFieldResource(datasetId, revision, secondaryQuery, {
     enabled: Boolean(enabled && secondaryQuery !== null),
     cache,
+    runScope,
   });
 
   const sliceVersionRef = useRef(0);
@@ -241,6 +248,7 @@ function ParametricModeFieldResourceBridge({
 interface ParametricModeWorkbenchBodyProps {
   readonly cube: DecodedParametricCube;
   readonly manifest: ParametricCubeManifestResource | null;
+  readonly runScope?: ParametricCubeRunScope | null;
   readonly defaultXAxis?: ParametricXAxisChoice;
   readonly analysisContextOverride?: AnalysisContextStore;
   readonly derivedRegistryOverride?: DerivedDatasetRegistry;
@@ -269,6 +277,7 @@ function resolveInitialXAxis(
 function ParametricModeWorkbenchBody({
   cube,
   manifest,
+  runScope = null,
   defaultXAxis,
   analysisContextOverride,
   derivedRegistryOverride,
@@ -905,6 +914,7 @@ function ParametricModeWorkbenchBody({
           primaryQuery={primaryModeFieldQuery}
           queryKey={activeQueryKey}
           revision={cube.revision}
+          runScope={runScope}
           secondaryQuery={secondaryModeFieldQuery}
           sliceStoreRef={modeFieldSliceStoreRef}
           onMetadataChange={handleModeFieldMetadataChange}
@@ -1109,6 +1119,7 @@ function ParametricModeWorkbenchBody({
 
 function ParametricModeWorkbenchFromResources({
   datasetId,
+  runScope,
   defaultXAxis,
   requireKAxis,
   analysisContext,
@@ -1118,6 +1129,7 @@ function ParametricModeWorkbenchFromResources({
   onReselectMesh,
 }: {
   readonly datasetId: string;
+  readonly runScope?: ParametricCubeRunScope | null;
   readonly defaultXAxis?: ParametricXAxisChoice;
   readonly requireKAxis?: boolean;
   readonly analysisContext?: AnalysisContextStore;
@@ -1126,10 +1138,11 @@ function ParametricModeWorkbenchFromResources({
   readonly onMaterializeSingleMode?: (selection: ParametricPointSelection) => void;
   readonly onReselectMesh?: () => void;
 }): JSX.Element | null {
-  const manifestRes = useParametricCubeManifestResource(datasetId);
+  const manifestRes = useParametricCubeManifestResource(datasetId, { runScope });
   const revision = manifestRes.data?.revision ?? null;
   const tensorRes = useParametricCubeTensorResource(datasetId, revision, {
     enabled: revision !== null,
+    runScope,
   });
 
   if (requireKAxis && manifestRes.data && manifestRes.data.k_count <= 1) {
@@ -1175,13 +1188,14 @@ function ParametricModeWorkbenchFromResources({
 
   return (
     <ParametricModeWorkbenchBody
-      key={tensorRes.data.datasetId}
+      key={`${runScope?.runId ?? "session"}:${tensorRes.data.datasetId}`}
       analysisContextOverride={analysisContext}
       cube={tensorRes.data}
       defaultXAxis={defaultXAxis}
       derivedRegistryOverride={derivedRegistry}
       manifest={manifestRes.data ?? null}
       modeFieldCache={modeFieldCache}
+      runScope={runScope}
       onMaterializeSingleMode={onMaterializeSingleMode}
       onReselectMesh={onReselectMesh}
     />
@@ -1195,6 +1209,7 @@ function ParametricModeWorkbenchFromResources({
  */
 export function ParametricModeWorkbench({
   datasetId = null,
+  runScope = null,
   cube = null,
   manifest = null,
   defaultXAxis,
@@ -1213,13 +1228,14 @@ export function ParametricModeWorkbench({
     }
     return (
       <ParametricModeWorkbenchBody
-        key={cube.datasetId}
+        key={`${runScope?.runId ?? "session"}:${cube.datasetId}`}
         analysisContextOverride={analysisContext}
         cube={cube}
         defaultXAxis={defaultXAxis}
         derivedRegistryOverride={derivedRegistry}
         manifest={manifest}
         modeFieldCache={modeFieldCache}
+        runScope={runScope}
         onMaterializeSingleMode={onMaterializeSingleMode}
         onReselectMesh={onReselectMesh}
       />
@@ -1239,6 +1255,7 @@ export function ParametricModeWorkbench({
       derivedRegistry={derivedRegistry}
       modeFieldCache={modeFieldCache}
       requireKAxis={requireKAxis}
+      runScope={runScope}
       onMaterializeSingleMode={onMaterializeSingleMode}
       onReselectMesh={onReselectMesh}
     />

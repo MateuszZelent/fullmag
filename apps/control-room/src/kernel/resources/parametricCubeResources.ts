@@ -5,12 +5,14 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { DecodedParametricCube } from "../../shared/codecs/parametricCubeCodec";
 import {
   ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH,
+  ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH,
 } from "../api/apiPaths";
 import type {
   BinaryResourceResult,
   ModeFieldOmittedByRetentionErrorPayload,
   ParametricCubeManifestResource,
   ParametricCubeModeFieldMetadata,
+  ParametricCubeRunScope,
   ParametricModeFieldQuery,
   StaleEigenModeMeshErrorPayload,
 } from "../api/apiTypes";
@@ -28,6 +30,46 @@ import { useSessionResourceIdentity } from "./useSessionStatus";
 
 export interface ParametricCubeResourceOptions {
   readonly enabled?: boolean;
+  /** Optional saved-run scope for sessionless Analyze Studio loading. */
+  readonly runScope?: ParametricCubeRunScope | null;
+}
+
+function normalizeRunScope(
+  runScope: ParametricCubeRunScope | null | undefined,
+): ParametricCubeRunScope | null {
+  if (!runScope) return null;
+  const runId = runScope.runId.trim();
+  if (!runId) return null;
+  const folderPath = runScope.folderPath?.trim() || undefined;
+  const projectId = runScope.projectId?.trim() || undefined;
+  return {
+    runId,
+    ...(folderPath ? { folderPath } : {}),
+    ...(projectId ? { projectId } : {}),
+  };
+}
+
+function savedRunScopeKey(runScope: ParametricCubeRunScope): string {
+  return `saved-run:${encodeURIComponent(runScope.runId)}:${encodeURIComponent(
+    runScope.projectId ?? "",
+  )}:${encodeURIComponent(runScope.folderPath ?? "")}`;
+}
+
+function savedRunManifestResourceKey(
+  runScope: ParametricCubeRunScope,
+  datasetId: string | null,
+): string {
+  const base = datasetId
+    ? ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH.replace(
+        "{run_id}",
+        encodeURIComponent(runScope.runId),
+      ).replace("{dataset_id}", encodeURIComponent(datasetId))
+    : `${ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH}:none`;
+  const params = new URLSearchParams();
+  if (runScope.projectId) params.set("project_id", runScope.projectId);
+  if (runScope.folderPath) params.set("folder_path", runScope.folderPath);
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 export type ParametricCubeTensorStatus = "idle" | "loading" | "ready" | "error";
@@ -859,13 +901,31 @@ export function useParametricCubeManifestResource(
 ) {
   const { api } = useKernel();
   const normalizedId = normalizeDatasetId(datasetId);
+  const runIdRaw = options.runScope?.runId;
+  const folderPathRaw = options.runScope?.folderPath;
+  const projectIdRaw = options.runScope?.projectId;
+  const normalizedRunScope = useMemo(
+    () =>
+      runIdRaw !== undefined
+        ? normalizeRunScope({
+            runId: runIdRaw,
+            folderPath: folderPathRaw,
+            projectId: projectIdRaw,
+          })
+        : null,
+    [folderPathRaw, projectIdRaw, runIdRaw],
+  );
   const unscopedKey = normalizedId
     ? ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH.replace(
         "{dataset_id}",
         encodeURIComponent(normalizedId),
       )
     : `${ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH}:none`;
-  const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(unscopedKey);
+  const { resourceKey: sessionResourceKey, sessionIdentity } =
+    useSessionScopedResourceKey(unscopedKey);
+  const resourceKey = normalizedRunScope
+    ? savedRunManifestResourceKey(normalizedRunScope, normalizedId)
+    : sessionResourceKey;
 
   const load = useCallback(
     ({
@@ -874,17 +934,25 @@ export function useParametricCubeManifestResource(
     }: {
       sessionScopeKey?: string;
       signal: AbortSignal;
-    }) =>
-      normalizedId
-        ? api.analysis.parametricCubes
-            .manifest(normalizedId, { sessionScopeKey, signal })
-            .catch(ignoreMissingManifest)
-        : Promise.resolve(null),
-    [api, normalizedId],
+    }) => {
+      if (!normalizedId) return Promise.resolve(null);
+      if (normalizedRunScope) {
+        return api.analysis.parametricCubes
+          .runManifest(normalizedRunScope, normalizedId, { signal })
+          .catch(ignoreMissingManifest);
+      }
+      return api.analysis.parametricCubes
+        .manifest(normalizedId, { sessionScopeKey, signal })
+        .catch(ignoreMissingManifest);
+    },
+    [api, normalizedId, normalizedRunScope],
   );
 
   return useResource<ParametricCubeManifestResource | null>({
-    enabled: options.enabled !== false && sessionIdentity !== null && normalizedId !== null,
+    enabled:
+      options.enabled !== false &&
+      normalizedId !== null &&
+      (normalizedRunScope !== null || sessionIdentity !== null),
     load,
     resolveRevision: (data) =>
       data ? `${data.dataset_id}:r${data.revision}:${data.status}` : null,
@@ -908,6 +976,20 @@ export function useParametricCubeTensorResource(
   const sessionIdentity = useSessionResourceIdentity();
   const store = options.store ?? sharedParametricCubeTensorStore;
   const normalizedId = normalizeDatasetId(datasetId);
+  const runIdRaw = options.runScope?.runId;
+  const folderPathRaw = options.runScope?.folderPath;
+  const projectIdRaw = options.runScope?.projectId;
+  const normalizedRunScope = useMemo(
+    () =>
+      runIdRaw !== undefined
+        ? normalizeRunScope({
+            runId: runIdRaw,
+            folderPath: folderPathRaw,
+            projectId: projectIdRaw,
+          })
+        : null,
+    [folderPathRaw, projectIdRaw, runIdRaw],
+  );
   const validRevision =
     typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0
       ? revision
@@ -915,17 +997,20 @@ export function useParametricCubeTensorResource(
   const sessionScopeKey = sessionIdentity
     ? sessionRequestScopeKey(sessionIdentity)
     : null;
+  const effectiveScopeKey = normalizedRunScope
+    ? savedRunScopeKey(normalizedRunScope)
+    : sessionScopeKey;
   const enabled =
     options.enabled !== false &&
     normalizedId !== null &&
     validRevision !== null &&
-    sessionScopeKey !== null;
+    effectiveScopeKey !== null;
 
   const entryKey =
-    enabled && normalizedId !== null && validRevision !== null && sessionScopeKey !== null
+    enabled && normalizedId !== null && validRevision !== null && effectiveScopeKey !== null
       ? tensorEntryKey(
           api.resourceCacheScope,
-          sessionScopeKey,
+          effectiveScopeKey,
           normalizedId,
           validRevision,
         )
@@ -947,57 +1032,67 @@ export function useParametricCubeTensorResource(
   );
 
   useEffect(() => {
-    if (sessionScopeKey === null) {
+    if (normalizedRunScope === null && sessionScopeKey === null) {
       store.invalidateClientSession(api.resourceCacheScope);
     }
-  }, [api.resourceCacheScope, sessionScopeKey, store]);
+  }, [api.resourceCacheScope, normalizedRunScope, sessionScopeKey, store]);
 
   useEffect(() => {
     if (
       !enabled ||
       normalizedId === null ||
       validRevision === null ||
-      sessionScopeKey === null
+      effectiveScopeKey === null
     ) {
       return;
     }
     store.ensureLoaded({
       clientScope: api.resourceCacheScope,
-      sessionScopeKey,
+      sessionScopeKey: effectiveScopeKey,
       datasetId: normalizedId,
       revision: validRevision,
       load: ({ etag, sessionScopeKey: scope, signal }) =>
-        api.analysis.parametricCubes.tensor(normalizedId, {
-          etag,
-          sessionScopeKey: scope,
-          signal,
-        }),
+        normalizedRunScope
+          ? api.analysis.parametricCubes.runTensor(normalizedRunScope, normalizedId, {
+              etag,
+              signal,
+            })
+          : api.analysis.parametricCubes.tensor(normalizedId, {
+              etag,
+              sessionScopeKey: scope,
+              signal,
+            }),
     });
-  }, [api, enabled, normalizedId, sessionScopeKey, store, validRevision]);
+  }, [api, effectiveScopeKey, enabled, normalizedId, normalizedRunScope, store, validRevision]);
 
   const refetch = useCallback(() => {
     if (
       !enabled ||
       normalizedId === null ||
       validRevision === null ||
-      sessionScopeKey === null
+      effectiveScopeKey === null
     ) {
       return;
     }
     store.ensureLoaded({
       clientScope: api.resourceCacheScope,
-      sessionScopeKey,
+      sessionScopeKey: effectiveScopeKey,
       datasetId: normalizedId,
       revision: validRevision,
       force: true,
       load: ({ etag, sessionScopeKey: scope, signal }) =>
-        api.analysis.parametricCubes.tensor(normalizedId, {
-          etag,
-          sessionScopeKey: scope,
-          signal,
-        }),
+        normalizedRunScope
+          ? api.analysis.parametricCubes.runTensor(normalizedRunScope, normalizedId, {
+              etag,
+              signal,
+            })
+          : api.analysis.parametricCubes.tensor(normalizedId, {
+              etag,
+              sessionScopeKey: scope,
+              signal,
+            }),
     });
-  }, [api, enabled, normalizedId, sessionScopeKey, store, validRevision]);
+  }, [api, effectiveScopeKey, enabled, normalizedId, normalizedRunScope, store, validRevision]);
 
   return useMemo(() => ({ ...snapshot, refetch }), [refetch, snapshot]);
 }
@@ -1019,6 +1114,20 @@ export function useParametricCubeModeFieldResource(
   const sessionIdentity = useSessionResourceIdentity();
   const cache = options.cache ?? sharedParametricModeFieldLruCache;
   const normalizedId = normalizeDatasetId(datasetId);
+  const runIdRaw = options.runScope?.runId;
+  const folderPathRaw = options.runScope?.folderPath;
+  const projectIdRaw = options.runScope?.projectId;
+  const normalizedRunScope = useMemo(
+    () =>
+      runIdRaw !== undefined
+        ? normalizeRunScope({
+            runId: runIdRaw,
+            folderPath: folderPathRaw,
+            projectId: projectIdRaw,
+          })
+        : null,
+    [folderPathRaw, projectIdRaw, runIdRaw],
+  );
   const validRevision =
     typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0
       ? revision
@@ -1026,6 +1135,9 @@ export function useParametricCubeModeFieldResource(
   const sessionScopeKey = sessionIdentity
     ? sessionRequestScopeKey(sessionIdentity)
     : null;
+  const effectiveScopeKey = normalizedRunScope
+    ? savedRunScopeKey(normalizedRunScope)
+    : sessionScopeKey;
 
   const caseIndex = query?.case_index;
   const fieldKind = query?.field_kind;
@@ -1063,18 +1175,18 @@ export function useParametricCubeModeFieldResource(
     options.enabled !== false &&
     normalizedId !== null &&
     validRevision !== null &&
-    sessionScopeKey !== null &&
+    effectiveScopeKey !== null &&
     stableQuery !== null;
 
   const entryKey =
     enabled &&
     normalizedId !== null &&
     validRevision !== null &&
-    sessionScopeKey !== null &&
+    effectiveScopeKey !== null &&
     stableQuery !== null
       ? modeFieldCacheKey(
           api.resourceCacheScope,
-          sessionScopeKey,
+          effectiveScopeKey,
           normalizedId,
           validRevision,
           stableQuery,
@@ -1097,64 +1209,96 @@ export function useParametricCubeModeFieldResource(
   );
 
   useEffect(() => {
-    if (sessionScopeKey === null) {
+    if (normalizedRunScope === null && sessionScopeKey === null) {
       cache.invalidateClientSession(api.resourceCacheScope);
     }
-  }, [api.resourceCacheScope, cache, sessionScopeKey]);
+  }, [api.resourceCacheScope, cache, normalizedRunScope, sessionScopeKey]);
 
   useEffect(() => {
     if (
       !enabled ||
       normalizedId === null ||
       validRevision === null ||
-      sessionScopeKey === null ||
+      effectiveScopeKey === null ||
       stableQuery === null
     ) {
       return;
     }
     const key = cache.ensureLoaded({
       clientScope: api.resourceCacheScope,
-      sessionScopeKey,
+      sessionScopeKey: effectiveScopeKey,
       datasetId: normalizedId,
       revision: validRevision,
       query: stableQuery,
       load: ({ etag, sessionScopeKey: scope, signal }) =>
-        api.analysis.parametricCubes.modeField(normalizedId, stableQuery, {
-          etag,
-          sessionScopeKey: scope,
-          signal,
-        }),
+        normalizedRunScope
+          ? api.analysis.parametricCubes.runModeField(
+              normalizedRunScope,
+              normalizedId,
+              stableQuery,
+              { etag, signal },
+            )
+          : api.analysis.parametricCubes.modeField(normalizedId, stableQuery, {
+              etag,
+              sessionScopeKey: scope,
+              signal,
+            }),
     });
     return () => {
       cache.cancelInflight(key);
     };
-  }, [api, cache, enabled, normalizedId, sessionScopeKey, stableQuery, validRevision]);
+  }, [
+    api,
+    cache,
+    effectiveScopeKey,
+    enabled,
+    normalizedId,
+    normalizedRunScope,
+    stableQuery,
+    validRevision,
+  ]);
 
   const refetch = useCallback(() => {
     if (
       !enabled ||
       normalizedId === null ||
       validRevision === null ||
-      sessionScopeKey === null ||
+      effectiveScopeKey === null ||
       stableQuery === null
     ) {
       return;
     }
     cache.ensureLoaded({
       clientScope: api.resourceCacheScope,
-      sessionScopeKey,
+      sessionScopeKey: effectiveScopeKey,
       datasetId: normalizedId,
       revision: validRevision,
       query: stableQuery,
       force: true,
       load: ({ etag, sessionScopeKey: scope, signal }) =>
-        api.analysis.parametricCubes.modeField(normalizedId, stableQuery, {
-          etag,
-          sessionScopeKey: scope,
-          signal,
-        }),
+        normalizedRunScope
+          ? api.analysis.parametricCubes.runModeField(
+              normalizedRunScope,
+              normalizedId,
+              stableQuery,
+              { etag, signal },
+            )
+          : api.analysis.parametricCubes.modeField(normalizedId, stableQuery, {
+              etag,
+              sessionScopeKey: scope,
+              signal,
+            }),
     });
-  }, [api, cache, enabled, normalizedId, sessionScopeKey, stableQuery, validRevision]);
+  }, [
+    api,
+    cache,
+    effectiveScopeKey,
+    enabled,
+    normalizedId,
+    normalizedRunScope,
+    stableQuery,
+    validRevision,
+  ]);
 
   return useMemo(() => ({ ...snapshot, refetch }), [refetch, snapshot]);
 }
