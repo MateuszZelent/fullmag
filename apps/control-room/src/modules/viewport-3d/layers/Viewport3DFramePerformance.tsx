@@ -1,5 +1,5 @@
 import { useFrame, useThree } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, type RefObject } from "react";
 
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import {
@@ -17,42 +17,35 @@ export function Viewport3DFramePerformance({
   mode,
   moveGestureActive,
   showFps,
-  simplified,
+  simplifiedRef,
 }: {
   cameraGesture: Viewport3DCameraGestureRef;
   channel?: Viewport3DFrameRateChannel;
   mode: Viewport3DInteractionMeshMode;
   moveGestureActive: boolean;
   showFps: boolean;
-  simplified: RefObject<boolean>;
+  simplifiedRef: RefObject<boolean>;
 }) {
-  const quality = useMemo(createViewport3DInteractionQuality, []);
-  const sampler = useMemo(createViewport3DFrameRateSampler, []);
+  const quality = useMemo(() => createViewport3DInteractionQuality(), []);
+  const sampler = useMemo(() => createViewport3DFrameRateSampler(), []);
   const invalidate = useBatchedInvalidate("mesh-part-wireframe");
   const ownerDocument = useThree((state) => state.gl.domElement.ownerDocument);
   const objectMotionAt = useRef(-Infinity);
   const sampledMotionAt = useRef(-Infinity);
-  const restoreAfterPause = useMemo(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const restore = () => {
-      timer = undefined;
-      if (!simplified.current) return;
-      const wait = sampledMotionAt.current + VIEWPORT_MOTION_PAUSE_MS - performance.now();
-      if (wait > 0) timer = setTimeout(restore, wait);
-      else invalidate();
-    };
-    return {
-      schedule() {
-        timer ??= setTimeout(restore, VIEWPORT_MOTION_PAUSE_MS);
-      },
-      cancel() {
-        clearTimeout(timer);
-        timer = undefined;
-      },
-    };
-  }, [invalidate, simplified]);
+  const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelRestore = useCallback(() => {
+    clearTimeout(restoreTimerRef.current);
+    restoreTimerRef.current = undefined;
+  }, []);
+  const restore = useCallback(function restore() {
+    restoreTimerRef.current = undefined;
+    if (!simplifiedRef.current) return;
+    const wait = sampledMotionAt.current + VIEWPORT_MOTION_PAUSE_MS - performance.now();
+    if (wait > 0) restoreTimerRef.current = setTimeout(restore, wait);
+    else invalidate();
+  }, [invalidate, simplifiedRef]);
 
-  useEffect(() => restoreAfterPause.cancel, [restoreAfterPause]);
+  useEffect(() => cancelRestore, [cancelRestore, restore]);
 
   useEffect(() => {
     if (!moveGestureActive) return;
@@ -83,9 +76,10 @@ export function Viewport3DFramePerformance({
     const moved = gesture !== null && motionAt !== sampledMotionAt.current;
     if (moved) sampledMotionAt.current = motionAt;
 
-    simplified.current = quality.update(now, gesture, mode, moved);
-    if (simplified.current) restoreAfterPause.schedule();
-    else restoreAfterPause.cancel();
+    simplifiedRef.current = quality.update(now, gesture, mode, moved);
+    if (simplifiedRef.current) {
+      restoreTimerRef.current ??= setTimeout(restore, VIEWPORT_MOTION_PAUSE_MS);
+    } else cancelRestore();
     if (!showFps || !channel) return;
     if (!visible) {
       sampler.reset();
