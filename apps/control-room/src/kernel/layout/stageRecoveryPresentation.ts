@@ -65,14 +65,26 @@ function armijoRecoveryMessage(message: string): string | null {
   return parts.join(" ");
 }
 
+function launchContentionMessage(message: string): string | null {
+  const preparation = message.includes("preparation launch validation deadline elapsed");
+  const count = /\bstore_writer_busy_observations=([1-9]\d*)\b/.exec(message)?.[1];
+  const worker = count && message.includes("timed out waiting for current inventory during accepted worker launch");
+  if (!(preparation || worker) || !/session store writer is busy/i.test(message)) return null;
+
+  // The host ledger and the session store share the same writer error type.
+  // The observed owner may already have released its lock by the time we read it.
+  const ledger = /\bhost resource ledger\b|\broot=`[^\n`]*[\\/]host-ledger[\\/]ledger`/i.test(message);
+  const reason = ledger ? "The last check found the resource ledger busy." : "The session store stayed busy.";
+  const phase = preparation ? "FEM preparation" : "Worker startup";
+  const observations = worker ? ` Fullmag observed a busy store ${count} ${count === "1" ? "time" : "times"}.` : "";
+  return `${phase} timed out during launch validation. ${reason}${observations} The solver did not start. Wait for writes to finish before retrying this stage.`;
+}
+
 export function stageRecoveryMessage(message: string): string {
   const armijo = armijoRecoveryMessage(message);
   if (armijo) return armijo;
-  if (/timed out waiting for current inventory during accepted worker launch/.test(message) &&
-    /store_writer_busy_observations=[1-9]\d*/.test(message) &&
-    /session store writer is busy/i.test(message)) {
-    return "The worker could not start because the session store stayed busy. Wait for other writes to finish before retrying this stage.";
-  }
+  const contention = launchContentionMessage(message);
+  if (contention) return contention;
   if (/\bsession_scoped_gpu_context_identity_unavailable\b/.test(message)) {
     return "Fullmag could not verify the GPU context for this session. Check GPU access before retrying this stage.";
   }

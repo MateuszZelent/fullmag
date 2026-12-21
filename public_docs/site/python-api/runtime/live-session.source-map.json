@@ -63,6 +63,12 @@
       "path": "packages/fullmag-py/src/fullmag/live/jupyter.py",
       "symbol": "monitor",
       "responsibility": "Stream scalar telemetry for live notebook plots and headless capture."
+    },
+    {
+      "id": "command_wait",
+      "path": "packages/fullmag-py/src/fullmag/client/commands.py",
+      "symbol": "class CommandHandle",
+      "responsibility": "Report confirmed native preparation failures for the requested run and stage."
     }
   ],
   "public_api": {

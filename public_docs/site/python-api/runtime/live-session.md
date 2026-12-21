@@ -267,6 +267,16 @@ scene mutations raise `StaleRevisionError` (`409`). Validation errors report the
 timing rule client-side (`ValueError`) or before execution, and unsupported combinations fail closed via
 `LiveModeError` or `UnsupportedCapabilityError` rather than falling back silently.
 
+If FEM preparation stops before the solver starts, the Study can stay
+open for a retry. For an accepted `solve`, `run` or `relax` command,
+`CommandHandle.wait()` raises `CommandFailedError` when it confirms a
+preparation failure for that run and target. Inspect the exception's
+`preparation_failure` for the stage, message and retry availability.
+The server keeps the command status `accepted`. With
+`raise_on_failure=False`, read `handle.preparation_failure` alongside
+the returned command detail. After an operator retries the stage, call
+`wait()` again on the same handle. Waiting never submits another Compute.
+
 (python-api-runtime-live-session-discrete-realization)=
 ## Discrete realization
 
@@ -344,3 +354,4 @@ Frontend source owners: `apps/control-room/src/modules/start/home/ActiveSessions
 | Sweeps | [`packages/fullmag-py/src/fullmag/live/sweep.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/sweep.py) | `sweep` | Dispatch parameter sweep points concurrently across running groups | `test_live_sweep.py` |
 | Jupyter monitor | [`packages/fullmag-py/src/fullmag/live/jupyter.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/live/jupyter.py) | `monitor` | Stream scalar telemetry for live notebook plots and headless capture | `test_live_client_data.py` |
 | Server presence store | [`crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-api/src/router_v2/handlers/sessions/clients.rs) | `SESSION_CLIENT_TTL_MS` | Track live client heartbeats within 30 s TTL and emit `"session-clients"` invalidations | `live` presence API handler |
+| Preparation failures | `packages/fullmag-py/src/fullmag/client/commands.py` | `class CommandHandle` | Match failure notices to the accepted command and stage. | `test_live_command_preparation.py` |

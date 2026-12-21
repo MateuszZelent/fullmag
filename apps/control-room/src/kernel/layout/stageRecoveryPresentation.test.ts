@@ -54,6 +54,36 @@ describe("stage recovery presentation", () => {
     expect(stageRecoveryMessage(failure.replace("3579", "0"))).toContain("timed out");
   });
 
+  it("identifies the affected store without blaming the last observed writer", () => {
+    const busy = "session store writer is busy: root=`/host-ledger/ledger`, conflict=native descriptor, " +
+      "observed_owner_pid=22885, observed_owner_released=true: session store writer is busy";
+    const launch = "timed out waiting for current inventory during accepted worker launch " +
+      "(store_writer_busy_observations=5044, transient_gpu_inventory_observations=0, expired_sample_observations=0): ";
+    const message = stageRecoveryMessage(launch + busy);
+    expect(message).toContain("Worker startup timed out");
+    expect(message).toContain("resource ledger");
+    expect(message).toContain("5044 times");
+    expect(message).toContain("solver did not start");
+    expect(message).not.toMatch(/22885|session store|GPU memory|Armijo/);
+    const session = busy.replace("/host-ledger/ledger", "/state/runs/docker-all/session-store");
+    expect(stageRecoveryMessage(launch + session)).toContain("session store stayed busy");
+    const zero = launch.replace("5044", "0") + busy;
+    expect(stageRecoveryMessage(zero)).toEqual(zero);
+    expect(stageRecoveryMessage(busy)).toEqual(busy);
+  });
+
+  it("reports a preparation timeout before a worker can start, without assuming a retry count", () => {
+    const reason = "FEM preparer exited with code 1\npreparation launch validation deadline elapsed: " +
+      "open host resource ledger for accepted FEM preparation: session store writer is busy";
+    const message = stageRecoveryMessage(reason);
+    expect(message).toContain("FEM preparation timed out");
+    expect(message).toContain("resource ledger");
+    expect(message).toContain("solver did not start");
+    expect(message).not.toMatch(/observed|\d|Worker startup/);
+    const other = reason.replace("session store writer is busy", "invalid lease");
+    expect(stageRecoveryMessage(other)).toBe(other);
+  });
+
   it("distinguishes a missing GPU identity from a memory budget failure", () => {
     const message = stageRecoveryMessage(
       "k0_poisson_airbox_gpu_attestation_unavailable; native solve error: session_scoped_gpu_context_identity_unavailable",
