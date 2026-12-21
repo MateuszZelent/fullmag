@@ -358,7 +358,7 @@ export interface FrequencyResponseStageSpecDraft {
   equilibriumArtifact: string;
   includeDemag: boolean;
   dampingPolicy: "ignore" | "include";
-  lateralBc: "free" | "pinned" | "periodic_1d" | "periodic_2d" | "custom";
+  lateralBc: "free" | "pinned" | "periodic" | "floquet" | "custom";
   customBcText: string;
   magnetostaticBc: "open" | "periodic_airbox_k0" | "floquet_airbox";
   excitationFieldApm: readonly [number, number, number];
@@ -375,10 +375,11 @@ export interface FrequencyResponseStageSpecDraft {
   solverMethod: FrequencyResponseSolverMethod;
   normalization: "unit_l2" | "unit_max_amplitude";
   observable:
-    | "spatial_average_m"
-    | "absorbed_power"
     | "susceptibility_tensor"
-    | "port_impedance"
+    | "m_complex"
+    | "absorbed_power_density"
+    | "response_amplitude"
+    | "response_phase"
     | "custom";
   customObservableKey: string;
   stageMagnetizationAssignments: JsonValue | undefined;
@@ -439,7 +440,7 @@ export function toFrequencyResponseStudyStageDraft(
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"
-        ? draft.customObservableKey || "spatial_average_m"
+        ? draft.customObservableKey || "susceptibility_tensor"
         : draft.observable,
     stageMagnetizationAssignments: draft.stageMagnetizationAssignments,
   };
@@ -485,18 +486,29 @@ export function buildHydratedFrequencyResponseBaseline({
     ).includes(d.solverMethod ?? "")
       ? (d.solverMethod as FrequencyResponseSolverMethod)
       : "auto";
+    const rawBc = d.bc?.trim() ?? "";
+    const migratedBc =
+      rawBc === "periodic_1d" || rawBc === "periodic_2d" ? "periodic" : rawBc;
     const knownBc =
-      d.bc === "free" ||
-      d.bc === "pinned" ||
-      d.bc === "periodic_1d" ||
-      d.bc === "periodic_2d" ||
-      !d.bc?.trim();
+      migratedBc === "free" ||
+      migratedBc === "pinned" ||
+      migratedBc === "periodic" ||
+      migratedBc === "floquet" ||
+      !migratedBc;
+    const rawObs = d.observable?.trim() ?? "";
+    const migratedObs =
+      rawObs === "spatial_average_m"
+        ? "m_complex"
+        : rawObs === "absorbed_power"
+          ? "absorbed_power_density"
+          : rawObs;
     const knownObs =
-      d.observable === "spatial_average_m" ||
-      d.observable === "absorbed_power" ||
-      d.observable === "susceptibility_tensor" ||
-      d.observable === "port_impedance" ||
-      !d.observable?.trim();
+      migratedObs === "susceptibility_tensor" ||
+      migratedObs === "m_complex" ||
+      migratedObs === "absorbed_power_density" ||
+      migratedObs === "response_amplitude" ||
+      migratedObs === "response_phase" ||
+      !migratedObs;
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
@@ -513,7 +525,7 @@ export function buildHydratedFrequencyResponseBaseline({
       includeDemag: d.includeDemag ?? true,
       dampingPolicy: d.dampingPolicy === "ignore" ? "ignore" : "include",
       lateralBc: knownBc
-        ? ((d.bc as FrequencyResponseStageSpecDraft["lateralBc"] | undefined) || "free")
+        ? ((migratedBc as FrequencyResponseStageSpecDraft["lateralBc"] | undefined) || "free")
         : "custom",
       customBcText: knownBc ? "" : d.bc ?? "",
       magnetostaticBc:
@@ -539,8 +551,8 @@ export function buildHydratedFrequencyResponseBaseline({
       normalization:
         d.normalization === "unit_l2" ? "unit_l2" : "unit_max_amplitude",
       observable: knownObs
-        ? ((d.observable as FrequencyResponseStageSpecDraft["observable"] | undefined) ||
-          "spatial_average_m")
+        ? ((migratedObs as FrequencyResponseStageSpecDraft["observable"] | undefined) ||
+          "susceptibility_tensor")
         : "custom",
       customObservableKey: knownObs ? "" : d.observable ?? "",
       stageMagnetizationAssignments: d.stageMagnetizationAssignments,
@@ -578,7 +590,7 @@ export function createFallbackFrequencyResponseBaseline(
       kSamplingJson: "",
       solverMethod: "auto",
       normalization: "unit_max_amplitude",
-      observable: "spatial_average_m",
+      observable: "susceptibility_tensor",
       customObservableKey: "",
       stageMagnetizationAssignments: undefined,
       resolvedDeviceLabel: testSnapshot?.resolvedDeviceLabel ?? "Auto → GPU (CUDA)",
