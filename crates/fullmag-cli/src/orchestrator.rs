@@ -12176,9 +12176,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             && !stage_uses_provided_dispersive_nep_equilibrium(&stage)
             && !matches!(&stage.ir.study, StudyIR::FloquetStability { .. })
         {
-            if let Some(previous_final_magnetization) =
-                scripted_continuation(&stage, continuation_magnetization.as_deref())?
+            let next_continuation =
+                scripted_continuation(&stage, continuation_magnetization.as_deref())?;
+            if next_continuation.is_none()
+                && stage_requires_relaxed_frequency_response_equilibrium(&stage)
             {
+                ensure_frequency_response_relaxed_continuation_is_qualified(&stage, None)?;
+            }
+            if let Some(previous_final_magnetization) = next_continuation {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
                     continuation_completion.as_ref(),
@@ -12236,6 +12241,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         "after-untyped-backend-apply",
                         previous_final_magnetization,
                     );
+                }
+                if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
+                    if matches!(
+                        equilibrium,
+                        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                    ) {
+                        *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                    }
                 }
             }
         }
@@ -14666,10 +14679,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 current_adaptive_runtime_state.as_ref(),
             );
             attach_region_realization_revisions(&mut stage.ir, command.precondition.as_ref());
-            if let Some(previous_final_magnetization) = continuation_magnetization
+            let next_continuation = continuation_magnetization
                 .as_deref()
-                .filter(|_| !uses_authored_waveguide_reference(&stage.ir))
+                .filter(|_| !uses_authored_waveguide_reference(&stage.ir));
+            if next_continuation.is_none()
+                && stage_requires_relaxed_frequency_response_equilibrium(&stage)
             {
+                ensure_frequency_response_relaxed_continuation_is_qualified(&stage, None)?;
+            }
+            if let Some(previous_final_magnetization) = next_continuation {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
                     continuation_completion.as_ref(),
@@ -14714,6 +14732,14 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     }
                 } else {
                     apply_continuation_initial_state(&mut stage.ir, previous_final_magnetization)?;
+                }
+                if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
+                    if matches!(
+                        equilibrium,
+                        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                    ) {
+                        *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                    }
                 }
             }
             let stage_start_time_s = time_offset;

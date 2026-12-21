@@ -9317,6 +9317,77 @@ pub(crate) fn plan_fem_frequency_response(
                 .to_string(),
         );
     }
+    if matches!(operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        errors.push(
+            "FEM frequency response does not implement BDMM dynamic-matrix operators; use operator='full_2x2'; fallback=none"
+                .to_string(),
+        );
+    }
+    if spin_wave_bc
+        .surface_anisotropy_ks()
+        .is_some_and(|ks| !ks.is_finite() || ks.abs() > 1.0e-30)
+    {
+        errors.push(
+            "FEM frequency response does not implement boundary surface_anisotropy_ks yet; fallback=none"
+                .to_string(),
+        );
+    }
+    if let Some(method) = solver_policy.as_ref().and_then(|policy| policy.method) {
+        if matches!(
+            method,
+            fullmag_ir::FrequencyResponseSolverMethodIR::CpuSparseDirect
+                | fullmag_ir::FrequencyResponseSolverMethodIR::FullCoupledFieldSplit
+                | fullmag_ir::FrequencyResponseSolverMethodIR::ModalReduced
+                | fullmag_ir::FrequencyResponseSolverMethodIR::GpuDeviceKrylov
+        ) {
+            errors.push(format!(
+                "FEM frequency response solver_policy.method={method:?} is not implemented in the native runtime; fallback=none"
+            ));
+        }
+    }
+    if !*include_mechanics {
+        if problem
+            .voronoi_fields
+            .iter()
+            .any(|spec| !spec.gb_exchange_scale.is_finite() || (spec.gb_exchange_scale - 1.0).abs() > 1.0e-12)
+        {
+            errors.push(
+                "FEM frequency response does not implement Voronoi grain-boundary exchange scaling yet; fallback=none"
+                    .to_string(),
+            );
+        }
+        if has_prescribed_zeeman_mask_source(problem) {
+            errors.push(
+                "FEM frequency response does not implement spatial prescribed_zeeman masks yet; fallback=none"
+                    .to_string(),
+            );
+        }
+        if problem.material_parameter_fields.iter().any(|field| {
+            matches!(
+                field.parameter,
+                fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                    | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+            )
+        }) {
+            errors.push(
+                "FEM frequency response does not implement spatially varying anisotropy_axis or dmi_interface_normal fields yet; fallback=none"
+                    .to_string(),
+            );
+        }
+        for mat in &problem.materials {
+            if mat
+                .exchange_stiffness_perp
+                .is_some_and(|v| !v.is_finite() || (v - mat.exchange_stiffness).abs() > 1.0e-30)
+                || mat.a_perp_field.is_some()
+            {
+                errors.push(
+                    "FEM frequency response does not implement anisotropic exchange scaling yet; fallback=none"
+                        .to_string(),
+                );
+                break;
+            }
+        }
+    }
     let requested_device = match runtime_device_request(problem) {
         Some("gpu" | "cuda") => fullmag_ir::ExecutionDevice::Gpu,
         Some("cpu") => fullmag_ir::ExecutionDevice::Cpu,
@@ -9467,6 +9538,78 @@ pub(crate) fn plan_fem_frequency_response(
                     .to_string(),
             ],
         });
+    }
+    if !*include_mechanics {
+        let mut post_proxy_errors = Vec::new();
+        if eigen.material.dind_field.is_some() || eigen.material.dbulk_field.is_some() {
+            post_proxy_errors.push(
+                "FEM frequency response does not implement spatially inhomogeneous DMI fields (dind_field / dbulk_field) yet; fallback=none"
+                    .to_string(),
+            );
+        }
+        if eigen
+            .material
+            .uniaxial_anisotropy_k2
+            .is_some_and(|v| !v.is_finite() || v.abs() > 1.0e-30)
+            || eigen
+                .material
+                .cubic_anisotropy_kc1
+                .is_some_and(|v| !v.is_finite() || v.abs() > 1.0e-30)
+            || eigen
+                .material
+                .cubic_anisotropy_kc2
+                .is_some_and(|v| !v.is_finite() || v.abs() > 1.0e-30)
+            || eigen
+                .material
+                .cubic_anisotropy_kc3
+                .is_some_and(|v| !v.is_finite() || v.abs() > 1.0e-30)
+            || eigen.material.ku_field.is_some()
+            || eigen.material.ku2_field.is_some()
+            || eigen.material.kc1_field.is_some()
+            || eigen.material.kc2_field.is_some()
+            || eigen.material.kc3_field.is_some()
+        {
+            post_proxy_errors.push(
+                "FEM frequency response currently implements uniform first-order uniaxial anisotropy (Ku1) only; higher-order, cubic, or spatial anisotropy fields are not supported; fallback=none"
+                    .to_string(),
+            );
+        }
+        // Detect conformal shared-node multi-material Ms/Aex jumps cleared by mixed_v3 element lowering.
+        let mut distinct_ms = Vec::<f64>::new();
+        let mut distinct_aex = Vec::<f64>::new();
+        for magnet in &problem.magnets {
+            if let Some(mat) = problem
+                .materials
+                .iter()
+                .find(|candidate| candidate.name == magnet.material)
+            {
+                if !distinct_ms
+                    .iter()
+                    .any(|&v| (v - mat.saturation_magnetisation).abs() <= 1.0e-12 * v.abs().max(1.0))
+                {
+                    distinct_ms.push(mat.saturation_magnetisation);
+                }
+                if !distinct_aex
+                    .iter()
+                    .any(|&v| (v - mat.exchange_stiffness).abs() <= 1.0e-12 * v.abs().max(1.0e-30))
+                {
+                    distinct_aex.push(mat.exchange_stiffness);
+                }
+            }
+        }
+        if (distinct_ms.len() > 1 && eigen.material.ms_field.is_none())
+            || (distinct_aex.len() > 1 && eigen.material.a_field.is_none())
+        {
+            post_proxy_errors.push(
+                "FEM frequency response does not implement conformal multi-region element-wise Ms/Aex jumps yet; fallback=none"
+                    .to_string(),
+            );
+        }
+        if !post_proxy_errors.is_empty() {
+            return Err(PlanError {
+                reasons: post_proxy_errors,
+            });
+        }
     }
 
     let mechanical_plan = if *include_mechanics {

@@ -32,6 +32,8 @@ pub(crate) struct PreparedFrequencyResponse {
     pub(crate) stage_mesh: StageFemMeshAsset,
     pub(crate) bundle_identity: FrequencyResponseBundleIdentity,
     pub(crate) artifact_identity: fullmag_runner::eigen::FrequencyDomainArtifactIdentity,
+    pub(crate) resolved_device: String,
+    pub(crate) gpu_uuid: Option<String>,
     pub(crate) output_storage_budget: u64,
     pub(crate) required_free_storage_bytes: u64,
     pub(crate) memory_budget: u64,
@@ -60,12 +62,12 @@ pub(crate) enum FrequencyResponseOutcome {
 pub(crate) fn validate_requested_execution(
     request: &fullmag_application::RequestedExecution,
 ) -> Result<()> {
-    if request.backend != "fem"
-        || request.device != "cpu"
+    if !matches!(request.backend.as_str(), "fem" | "auto")
+        || !matches!(request.device.as_str(), "cpu" | "gpu" | "auto")
         || request.precision != "double"
         || request.mode != "strict"
     {
-        bail!("accepted driven response requires an explicit fem/cpu/double/strict request");
+        bail!("accepted driven response requires a strict double FEM request with cpu, gpu, or auto device");
     }
     Ok(())
 }
@@ -76,8 +78,20 @@ fn validate_request(
     gpu_uuid: Option<&str>,
 ) -> Result<()> {
     validate_requested_execution(request)?;
-    if resolved_device != "cpu" || gpu_uuid.is_some() {
-        bail!("accepted driven response requires a CPU runtime and no GPU lease");
+    if !matches!(resolved_device, "cpu" | "gpu") {
+        bail!("accepted driven response requires a resolved cpu or gpu runtime, got `{resolved_device}`");
+    }
+    if request.device != "auto" && request.device != resolved_device {
+        bail!(
+            "accepted driven response requested device `{}` cannot execute on resolved `{resolved_device}` runtime",
+            request.device
+        );
+    }
+    if resolved_device == "cpu" && gpu_uuid.is_some() {
+        bail!("accepted CPU driven response must not hold a GPU lease");
+    }
+    if resolved_device == "gpu" && gpu_uuid.is_none() {
+        bail!("accepted GPU driven response requires a verified GPU lease UUID");
     }
     Ok(())
 }
@@ -163,7 +177,7 @@ pub(crate) fn prepare(
         .read_task_preparation_receipt(store, step.claim.task_id.as_str())
         .context("load exact accepted driven-response preparation")?;
     if PreparationBinding::from_receipt(&preparation)? != step.resolved_input.preparation
-        || preparation.plan.requested_backend != BackendTarget::Fem
+        || !matches!(preparation.plan.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || preparation.plan.resolved_backend != BackendTarget::Fem
     {
         bail!("driven response preparation differs from the durable worker input");
@@ -186,6 +200,9 @@ pub(crate) fn prepare(
     let BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan else {
         bail!("accepted driven response requires its dedicated FEM frequency-response plan");
     };
+    if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided {
+        bail!("accepted driven response requires a materialized equilibrium M0 before execution");
+    }
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;
     validate_declared_outputs(&study_step.outputs, plan.frequencies_hz.values_hz.len())?;
     let descriptor = fullmag_runner::frequency_response_input_descriptor(plan)
@@ -228,7 +245,13 @@ pub(crate) fn prepare(
         "runtime_device_override".into(),
         serde_json::json!({"device": runtime.resolved_device, "source": "managed_launcher"}),
     );
-    validate_native_runtime(&problem, &execution_plan)?;
+    let resolved_runtime_device = validate_native_runtime(&problem, &execution_plan)?;
+    if resolved_runtime_device != runtime.resolved_device {
+        bail!(
+            "driven-response runtime override resolved `{resolved_runtime_device}` instead of leased `{}`",
+            runtime.resolved_device
+        );
+    }
     Ok(PreparedFrequencyResponse {
         case_id: case_id.to_owned(),
         problem,
@@ -236,6 +259,8 @@ pub(crate) fn prepare(
         stage_mesh,
         bundle_identity,
         artifact_identity: artifact_identity.clone(),
+        resolved_device: runtime.resolved_device.clone(),
+        gpu_uuid: runtime.gpu_uuid.clone(),
         output_storage_budget,
         required_free_storage_bytes,
         memory_budget,
@@ -254,20 +279,26 @@ pub(crate) fn storage_reservation_bytes(
 pub(crate) fn validate_native_runtime(
     problem: &fullmag_ir::ProblemIR,
     execution_plan: &fullmag_ir::ExecutionPlanIR,
-) -> Result<()> {
+) -> Result<String> {
     let preflight = fullmag_runner::resolve_session_runtime_for_plan_and_preview(
         problem, execution_plan, u64::MAX,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let expected_engine = RuntimeEngineId::FemFrequencyResponseProductionCpu.as_str();
+    let expected_engine = match preflight.resolved_device.as_str() {
+        "cpu" => RuntimeEngineId::FemFrequencyResponseProductionCpu.as_str(),
+        "gpu" => RuntimeEngineId::FemFrequencyResponseProductionGpu.as_str(),
+        other => {
+            bail!("accepted driven response resolved unsupported device `{other}`");
+        }
+    };
     if preflight.resolved_backend != "fem"
-        || preflight.resolved_device != "cpu"
         || preflight.resolved_precision != "double"
         || preflight.resolved_engine_id.as_deref() != Some(expected_engine)
-        || preflight.resolved_fallback.is_some()
+        || (preflight.requested_device != "auto" && preflight.resolved_fallback.is_some())
     {
         bail!(
-            "accepted driven response expected native FEM/cpu/double engine {expected_engine}; resolved {}/{}/{} engine {:?}, fallback {:?}",
+            "accepted driven response expected native FEM/{}/double engine {expected_engine}; resolved {}/{}/{} engine {:?}, fallback {:?}",
+            preflight.resolved_device,
             preflight.resolved_backend,
             preflight.resolved_device,
             preflight.resolved_precision,
@@ -275,7 +306,7 @@ pub(crate) fn validate_native_runtime(
             preflight.resolved_fallback,
         );
     }
-    Ok(())
+    Ok(preflight.resolved_device)
 }
 
 pub(crate) fn validate_plan_scope(
@@ -287,38 +318,89 @@ pub(crate) fn validate_plan_scope(
         bail!("expected a FEM frequency-response plan");
     };
     fullmag_runner::validate_accepted_frequency_response_physics(plan)?;
-    if problem.backend_policy.requested_backend != BackendTarget::Fem
+    let is_gamma_k0 = match &plan.k_sampling {
+        None => true,
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|v| v.is_finite() && *v == 0.0)
+        }
+        _ => false,
+    };
+    let is_single_finite_k = match &plan.k_sampling {
+        None => true,
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|v| v.is_finite())
+        }
+        _ => false,
+    };
+    let supported_bc = match (plan.spin_wave_bc.kind(), plan.magnetostatic_bc) {
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Free,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open,
+        ) => is_gamma_k0,
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Periodic,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                | fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0,
+        ) => is_gamma_k0 && !plan.mesh.periodic_node_pairs.is_empty(),
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open,
+        ) => {
+            !plan.enable_demag
+                && is_single_finite_k
+                && !plan.mesh.periodic_node_pairs.is_empty()
+                && !plan.mesh.periodic_boundary_pairs.is_empty()
+        }
+        _ => false,
+    };
+    if !matches!(problem.backend_policy.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || problem.backend_policy.execution_precision != ExecutionPrecision::Double
         || problem.validation_profile.execution_mode != ExecutionMode::Strict
-        || execution_plan.common.requested_backend != BackendTarget::Fem
+        || !matches!(execution_plan.common.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || execution_plan.common.resolved_backend != BackendTarget::Fem
         || execution_plan.common.execution_mode != ExecutionMode::Strict
         || plan.precision != ExecutionPrecision::Double
         || plan.fe_order != 1
-        || plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided
-        || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
-        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open
-        || !plan.mesh.periodic_node_pairs.is_empty()
-        || !plan.mesh.periodic_boundary_pairs.is_empty()
-        || !plan.periodic_constraint_sets.is_empty()
-        || !match &plan.k_sampling {
-            None => true,
-            Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
-                k_vector.iter().all(|v| *v == 0.0)
-            }
-            _ => false,
-        }
+        || !matches!(
+            plan.equilibrium,
+            fullmag_ir::EquilibriumSourceIR::Provided
+                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+        )
+        || !supported_bc
     {
-        bail!("accepted driven response supports only provided H1/P1 double/strict free Gamma k=0");
+        bail!(
+            "accepted driven response supports H1/P1 double/strict provided or relaxed equilibrium with free/open (k=0), periodic (open or periodic_airbox_k0 at k=0), or no-demag single-k Floquet boundaries"
+        );
     }
-    if requested_device != "cpu" || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu {
-        bail!("accepted driven response requires an explicit CPU request and CPU plan");
+    match requested_device {
+        "cpu" => {
+            if plan.requested_device == fullmag_ir::ExecutionDevice::Gpu {
+                bail!("accepted CPU driven response cannot execute an explicit GPU plan");
+            }
+        }
+        "gpu" => {
+            if plan.requested_device == fullmag_ir::ExecutionDevice::Cpu {
+                bail!("accepted GPU driven response cannot execute an explicit CPU plan");
+            }
+        }
+        "auto" => {}
+        other => bail!("accepted driven response received unsupported device `{other}`"),
     }
-    if !matches!(
-        plan.solver_policy.as_ref().and_then(|policy| policy.method),
-        None | Some(fullmag_ir::FrequencyResponseSolverMethodIR::Auto)
-    ) {
-        bail!("accepted driven response requires the native CPU Auto solver");
+    let allow_gpu_methods = requested_device != "cpu"
+        && plan.requested_device != fullmag_ir::ExecutionDevice::Cpu;
+    let method_ok = match plan.solver_policy.as_ref().and_then(|policy| policy.method) {
+        None | Some(fullmag_ir::FrequencyResponseSolverMethodIR::Auto) => true,
+        Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
+            plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+        }
+        Some(
+            fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect
+                | fullmag_ir::FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov,
+        ) => allow_gpu_methods,
+        _ => false,
+    };
+    if !method_ok {
+        bail!("accepted driven response received an unsupported solver_policy.method for the resolved execution lane");
     }
     Ok(())
 }
@@ -416,12 +498,29 @@ pub(crate) fn execute(
     if artifacts.points.len() != count {
         bail!("published point count differs from native completion");
     }
+    let executed_realization = artifacts
+        .global_files
+        .iter()
+        .find(|f| f.relative_path == "response/diagnostics/solver.v1.json")
+        .and_then(|f| serde_json::from_slice::<serde_json::Value>(&f.bytes).ok())
+        .and_then(|v| {
+            v.get("resolved_solver_method")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if prepared.resolved_device == "gpu" {
+                "gpu_sparse_direct".to_string()
+            } else {
+                "production_cpu_host_gmres".to_string()
+            }
+        });
     let metadata = serde_json::json!({
         "requested_device": prepared.frequency_plan().requested_device,
-        "resolved_device": "cpu",
-        "executed_realization": "production_cpu_host_gmres",
-        "lease_gpu_uuid": null,
-        "native_execution_uuid_verified": false,
+        "resolved_device": prepared.resolved_device,
+        "executed_realization": executed_realization,
+        "lease_gpu_uuid": prepared.gpu_uuid,
+        "native_execution_uuid_verified": prepared.gpu_uuid.is_some(),
         "alpha": plan.material.damping, "gamma0_m_per_a_s": plan.gyromagnetic_ratio,
         "bias_a_per_m": plan.external_field, "excitation": plan.excitation,
         "equilibrium_verified": false,
@@ -764,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn response_request_requires_explicit_strict_double_fem_cpu_without_gpu_lease() {
+    fn response_request_validates_strict_double_fem_cpu_gpu_and_auto_leases() {
         let mut request = fullmag_application::RequestedExecution {
             backend: "fem".into(),
             device: "cpu".into(),
@@ -775,11 +874,18 @@ mod tests {
         assert!(validate_request(&request, "cpu", None).is_ok());
         assert!(validate_request(&request, "cpu", Some("GPU-exact")).is_err());
         assert!(validate_request(&request, "gpu", Some("GPU-exact")).is_err());
-        for unsupported in ["auto", "gpu"] {
-            request.device = unsupported.into();
-            assert!(validate_request(&request, "cpu", None).is_err());
-            assert!(validate_request(&request, "gpu", Some("GPU-exact")).is_err());
-        }
+
+        request.device = "gpu".into();
+        assert!(validate_request(&request, "gpu", Some("GPU-exact")).is_ok());
+        assert!(validate_request(&request, "gpu", None).is_err());
+        assert!(validate_request(&request, "cpu", None).is_err());
+
+        request.device = "auto".into();
+        assert!(validate_request(&request, "cpu", None).is_ok());
+        assert!(validate_request(&request, "gpu", Some("GPU-exact")).is_ok());
+        assert!(validate_request(&request, "gpu", None).is_err());
+        assert!(validate_request(&request, "cpu", Some("GPU-exact")).is_err());
+
         request.device = "cpu".into();
         request.precision = "single".into();
         assert!(validate_request(&request, "cpu", None).is_err());

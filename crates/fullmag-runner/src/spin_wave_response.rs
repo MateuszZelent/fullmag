@@ -282,16 +282,9 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             "Gamma analysis does not resolve the spatial source of a solved antenna; finite-k analysis requires a supported FEM plan and recorded m and H_drive snapshots",
         ));
     }
-    let component = match request
+    let requested_component = request
         .get("response_component")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("my")
-    {
-        "my" => 1,
-        "mz" => 2,
-        value => return Err(run_error(format!("unsupported Γ response_component '{value}'; expected my or mz so S_Gamma uses both transverse components"))),
-    };
-    let secondary_component = if component == 1 { 2 } else { 1 };
+        .and_then(serde_json::Value::as_str);
     let (drives, time_stage, reference_state, weights) = match &plan.backend_plan {
         BackendPlanIR::Fem(fem) => (
             fem.field_drives.as_slice(),
@@ -309,6 +302,47 @@ pub(crate) fn append_requested_spin_wave_artifacts(
             return Err(run_error(
                 "Γ time-domain analysis requires an FDM or FEM time-evolution plan",
             ))
+        }
+    };
+    let mean_m0 = [
+        moment_weighted_component(reference_state, &weights, 0).map_err(run_error)?,
+        moment_weighted_component(reference_state, &weights, 1).map_err(run_error)?,
+        moment_weighted_component(reference_state, &weights, 2).map_err(run_error)?,
+    ];
+    let (component, secondary_component) = match requested_component {
+        Some("mx") => {
+            let sec = if mean_m0[1].abs() <= mean_m0[2].abs() { 1 } else { 2 };
+            (0usize, sec)
+        }
+        Some("my") => {
+            // Preserve legacy (my, mz) for m0 || x while picking mx when m0 || z.
+            let sec = if mean_m0[2].abs() > 0.8 && mean_m0[0].abs() < 0.5 { 0 } else { 2 };
+            (1usize, sec)
+        }
+        Some("mz") => {
+            let sec = if mean_m0[0].abs() < mean_m0[1].abs() && mean_m0[1].abs() > 0.8 { 0 } else { 1 };
+            (2usize, sec)
+        }
+        None | Some("auto") => {
+            // Default to the two axes most transverse to mean_m0; when m0 || x, this yields (my, mz).
+            let mut axes = [0usize, 1, 2];
+            axes.sort_by(|&a, &b| {
+                mean_m0[a]
+                    .abs()
+                    .partial_cmp(&mean_m0[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // Keep historic ("my", "mz") order when x is the longitudinal axis.
+            if axes[2] == 0 {
+                (1, 2)
+            } else {
+                (axes[0], axes[1])
+            }
+        }
+        Some(value) => {
+            return Err(run_error(format!(
+                "unsupported Γ response_component '{value}'; expected mx, my, mz, or auto so S_Gamma uses both transverse components"
+            )))
         }
     };
     let active_drives = drives
@@ -334,31 +368,32 @@ pub(crate) fn append_requested_spin_wave_artifacts(
     let mut time_s = Vec::new();
     let mut response = Vec::new();
     let mut secondary_response = Vec::new();
-    let mut observe = |time, my, mz| {
-        let moments = [my, mz];
+    let mut observe = |time, mx, my, mz| {
+        let moments = [mx, my, mz];
         time_s.push(time);
-        response.push(moments[component - 1] - reference_m0);
-        secondary_response.push(moments[secondary_component - 1] - reference_m0_secondary);
+        response.push(moments[component] - reference_m0);
+        secondary_response.push(moments[secondary_component] - reference_m0_secondary);
     };
     if let Some(period_s) = crate::physical_table_sample_period_s(problem) {
         let start_s = time_stage.start_time_s;
         let observed_rows = gamma_table_rows(steps, start_s, duration_s, period_s)?;
         let first = steps.iter().find(|row| row.is_physical_observation());
         if let Some(origin) = first.filter(|row| row.time == start_s) {
-            observe(origin.time, origin.my, origin.mz);
+            observe(origin.time, origin.mx, origin.my, origin.mz);
         } else {
             // Native FEM keeps the initialized field separately from its first accepted RK step.
             let initial = &executed.initial_magnetization;
+            let mx = moment_weighted_component(initial, &weights, 0).map_err(run_error)?;
             let my = moment_weighted_component(initial, &weights, 1).map_err(run_error)?;
             let mz = moment_weighted_component(initial, &weights, 2).map_err(run_error)?;
-            observe(start_s, my, mz);
+            observe(start_s, mx, my, mz);
         }
         for row in observed_rows {
-            observe(row.time, row.my, row.mz);
+            observe(row.time, row.mx, row.my, row.mz);
         }
     } else {
         for row in steps {
-            observe(row.time, row.my, row.mz);
+            observe(row.time, row.mx, row.my, row.mz);
         }
     }
     if time_s.len() < 4 {
@@ -372,6 +407,12 @@ pub(crate) fn append_requested_spin_wave_artifacts(
         time_stage,
         component,
     )?;
+    let source_max = source.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !source_max.is_finite() || source_max <= 1.0e-30 {
+        return Err(run_error(
+            "Γ analysis projected source trace vanishes across all sampled times; cannot normalize susceptibility",
+        ));
+    }
     let floor = request
         .get("susceptibility_floor_fraction")
         .and_then(serde_json::Value::as_f64)
@@ -389,14 +430,18 @@ pub(crate) fn append_requested_spin_wave_artifacts(
         detrend,
     )
     .map_err(|message| run_error(format!("Γ response analysis failed: {message}")))?;
+    let axis_name = |idx: usize| match idx {
+        0 => "mx",
+        1 => "my",
+        _ => "mz",
+    };
     artifact.reference_m0 = reference_m0;
     artifact.reference_m0_secondary = reference_m0_secondary;
-    artifact.response_component = if component == 1 { "my" } else { "mz" }.into();
-    artifact.transverse_components = if component == 1 {
-        ["my".into(), "mz".into()]
-    } else {
-        ["mz".into(), "my".into()]
-    };
+    artifact.response_component = axis_name(component).into();
+    artifact.transverse_components = [
+        axis_name(component).into(),
+        axis_name(secondary_component).into(),
+    ];
     let mut bytes = serde_json::to_vec_pretty(&artifact)
         .map_err(|error| run_error(format!("failed to serialize Γ response artifact: {error}")))?;
     bytes.push(b'\n');

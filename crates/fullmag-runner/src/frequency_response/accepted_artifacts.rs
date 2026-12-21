@@ -365,6 +365,17 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         }
         source_paths.insert(periodic_path.to_string());
     }
+    let mut optional_fmr_paths = Vec::new();
+    for (manifest_key, fmr_rel) in [
+        ("fmr_peaks_v1_path", "fmr/peaks.v1.json"),
+        ("fmr_resonance_fits_v1_path", "fmr/resonance_fits.v1.json"),
+        ("fmr_kittel_fit_v1_path", "fmr/kittel_fit.v1.json"),
+    ] {
+        if native_root.join(fmr_rel).is_file() {
+            source_paths.insert(fmr_rel.to_string());
+            optional_fmr_paths.push((manifest_key, fmr_rel));
+        }
+    }
     validate_path_set(source_paths.iter().map(String::as_str))?;
 
     // Inventory every explicit input before reading the sweep. This catches
@@ -494,15 +505,44 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, relative, role, bytes, false)?;
         }
     }
+    let mut resolved_solver_method: Option<String> = None;
+    let mut direct_solver_package: Option<String> = None;
     for relative in &diagnostic_paths {
         let bytes = source_budget.read(&native_root, relative, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
         validate_strict_json(&bytes, "native diagnostics")?;
+        if relative == "response/diagnostics/solver.v1.json" {
+            if let Ok(diag_val) = serde_json::from_slice::<Value>(&bytes) {
+                resolved_solver_method = diag_val
+                    .get("resolved_solver_method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                direct_solver_package = diag_val
+                    .get("direct_solver_package")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
         let role = if relative.contains("diagnostic") {
             AcceptedFrequencyResponseArtifactRole::Diagnostics
         } else {
             AcceptedFrequencyResponseArtifactRole::Diagnostics
         };
         push_output(&mut global_files, &mut output_paths, &mut global_total, &mut output_total, limits, relative, role, bytes, false)?;
+    }
+    for &(_manifest_key, fmr_rel) in &optional_fmr_paths {
+        let bytes = source_budget.read(&native_root, fmr_rel, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
+        validate_strict_json(&bytes, "FMR analysis artifact")?;
+        push_output(
+            &mut global_files,
+            &mut output_paths,
+            &mut global_total,
+            &mut output_total,
+            limits,
+            fmr_rel,
+            AcceptedFrequencyResponseArtifactRole::Table,
+            bytes,
+            false,
+        )?;
     }
     let progress_bytes = source_budget.read(&native_root, progress_path, MAX_NATIVE_SMALL_JSON_BYTES, false)?;
     validate_progress(&progress_bytes, frequency_count)?;
@@ -688,6 +728,9 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         complete: true,
         point_count: frequency_count,
         response_input_descriptor_path: "input/descriptor.v1.json",
+        resolved_solver_method: resolved_solver_method.as_deref(),
+        direct_solver_package: direct_solver_package.as_deref(),
+        excitation_kind: Some(sweep_v1.excitation_kind.as_str()),
         source_native_sweeps: source_provenance,
         points: &compact_points,
     };
@@ -707,7 +750,15 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         compact_sweep_bytes,
         false,
     )?;
-    compact_manifest(&mut manifest, &sweep_v1_sha256, &sweep_v2_sha256, &descriptor)?;
+    compact_manifest(
+        &mut manifest,
+        &sweep_v1_sha256,
+        &sweep_v2_sha256,
+        &descriptor,
+        plan,
+        Some(sweep_v1.excitation_kind.as_str()),
+        &optional_fmr_paths,
+    )?;
     let compact_manifest_bytes = serde_json::to_vec(&manifest).map_err(json_error)?;
     if compact_manifest_bytes.len() as u64 > MAX_NATIVE_MANIFEST_BYTES {
         return Err(invalid("compact frequency-response manifest exceeds its bounded size"));
@@ -800,10 +851,26 @@ fn validate_plan_contract(
     if plan.precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(invalid("accepted frequency-response artifacts require double precision"));
     }
-    if plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
-        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open
-    {
-        return Err(invalid("accepted frequency-response artifact collector supports free/Gamma boundary conditions only"));
+    let supported_bc = match (plan.spin_wave_bc.kind(), plan.magnetostatic_bc) {
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Free,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open,
+        ) => true,
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Periodic,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                | fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0,
+        ) => true,
+        (
+            fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+            fullmag_ir::MagnetostaticBoundaryConditionIR::Open,
+        ) => !plan.enable_demag,
+        _ => false,
+    };
+    if !supported_bc {
+        return Err(invalid(
+            "accepted frequency-response artifact collector supports free/open, periodic (open or periodic_airbox_k0), or no-demag Floquet boundary conditions only",
+        ));
     }
     if !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided) {
         return Err(invalid("accepted frequency-response artifact collector requires a provided equilibrium"));
@@ -1403,6 +1470,12 @@ struct CompactSweep<'a> {
     complete: bool,
     point_count: u64,
     response_input_descriptor_path: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_solver_method: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_solver_package: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excitation_kind: Option<&'a str>,
     source_native_sweeps: NativeSweepProvenance<'a>,
     points: &'a [CompactSweepPoint<'a>],
 }
@@ -2014,12 +2087,17 @@ fn validate_native_manifest(
     {
         return Err(invalid("native response was not produced by the production MFEM solver"));
     }
-    let expected_lane = if plan.requested_device == fullmag_ir::ExecutionDevice::Gpu {
-        "production_gpu"
-    } else {
-        "production_cpu"
+    let actual_lane = resolved
+        .get("resolved_execution_lane")
+        .and_then(Value::as_str);
+    let lane_ok = match plan.requested_device {
+        fullmag_ir::ExecutionDevice::Gpu => actual_lane == Some("production_gpu"),
+        fullmag_ir::ExecutionDevice::Cpu => actual_lane == Some("production_cpu"),
+        fullmag_ir::ExecutionDevice::Auto => {
+            matches!(actual_lane, Some("production_cpu" | "production_gpu"))
+        }
     };
-    if resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some(expected_lane) {
+    if !lane_ok {
         return Err(invalid("native resolved lane differs from the requested device; fallback is forbidden"));
     }
     let diagnostics = object_field(manifest, "diagnostics", "native manifest")?;
@@ -2255,6 +2333,9 @@ fn compact_manifest(
     v1_sha256: &str,
     v2_sha256: &str,
     descriptor: &FrequencyResponseInputDescriptor,
+    plan: &FemFrequencyResponsePlanIR,
+    excitation_kind: Option<&str>,
+    optional_fmr_paths: &[(&str, &str)],
 ) -> Result<(), RunError> {
     let object = manifest
         .as_object_mut()
@@ -2272,6 +2353,26 @@ fn compact_manifest(
     artifacts.insert(
         "response_input_descriptor_v1_path".to_string(),
         Value::String("input/descriptor.v1.json".to_string()),
+    );
+    for &(manifest_key, fmr_rel) in optional_fmr_paths {
+        artifacts.insert(
+            manifest_key.to_string(),
+            Value::String(fmr_rel.to_string()),
+        );
+    }
+    let kind = excitation_kind.unwrap_or(if plan.excitation.spatial_profile.is_some() {
+        "spatial_rf_profile"
+    } else {
+        "uniform_field"
+    });
+    object.insert(
+        "excitation".to_string(),
+        serde_json::json!({
+            "kind": kind,
+            "field_au_per_m": plan.excitation.field_au_per_m,
+            "phase_rad": plan.excitation.phase_rad,
+            "has_spatial_profile": plan.excitation.spatial_profile.is_some(),
+        }),
     );
     object.insert("equilibrium_verified".to_string(), Value::Bool(false));
     object.insert(
