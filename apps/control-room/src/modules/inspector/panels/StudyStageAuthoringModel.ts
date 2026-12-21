@@ -314,6 +314,7 @@ export interface StudyStageDraft {
   protocolKind: string;
   rawStage?: JsonObject;
   preservedMechanics?: JsonObject;
+  preservedFrequencyFields?: JsonObject;
   stageMagnetizationAssignments?: JsonValue;
   scriptMagnetizationAssignments?: JsonValue;
   stageEnabled?: boolean;
@@ -694,7 +695,9 @@ const DEFAULT_EIGENMODES_STAGE_DRAFT: StudyStageDraft = {
 const DEFAULT_FREQUENCY_RESPONSE_STAGE_DRAFT: StudyStageDraft = {
   ...DEFAULT_EIGENMODES_STAGE_DRAFT,
   calculationMode: "fmr_response",
+  dampingPolicy: "include",
   equilibriumSource: "provided",
+  excitationField: "0, 795.77, 0",
   kind: "frequency_response",
 };
 
@@ -1695,7 +1698,10 @@ export function studyStageDraftToSceneStage(
     return stage;
   }
   if (draft.kind === "frequency_response") {
-    const stage = spectralSceneStage(draft, "frequency_response");
+    const stage: JsonObject = {
+      ...(draft.preservedFrequencyFields ?? {}),
+      ...spectralSceneStage(draft, "frequency_response"),
+    };
     stage.frequencies_hz = requiredNumberList(draft.frequenciesHz, "Frequencies", "frequency");
     stage.frequency_values_hz = stage.frequencies_hz;
     stage.excitation_field_au_per_m = requiredVector3(
@@ -2251,6 +2257,53 @@ export function validateStudyStageDraft(
       SUPPORTED_FREQUENCY_SOLVER_METHODS,
       "Solver method",
     );
+    validateSupportedText(
+      issues,
+      draft.magnetostaticBc,
+      SUPPORTED_FREQUENCY_MAGNETOSTATIC_BCS,
+      "Magnetostatic BC",
+    );
+    const trimmedBc = draft.bc.trim();
+    const bcSyntaxValid =
+      !trimmedBc.startsWith("{") ||
+      (() => {
+        try {
+          const parsed = JSON.parse(trimmedBc) as unknown;
+          return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+        } catch {
+          return false;
+        }
+      })();
+    if (bcSyntaxValid) {
+      if (draft.magnetostaticBc === "periodic_airbox_k0") {
+        if (!draft.includeDemag) {
+          issues.push({ severity: "error", message: "periodic_airbox_k0 requires demag." });
+        }
+        if (!isPeriodicSpinWaveBc(draft.bc)) {
+          issues.push({
+            severity: "error",
+            message: "periodic_airbox_k0 requires periodic spin-wave BC.",
+          });
+        }
+      } else if (draft.magnetostaticBc === "floquet_airbox") {
+        if (!draft.includeDemag) {
+          issues.push({ severity: "error", message: "floquet_airbox requires demag." });
+        }
+        if (!isFloquetSpinWaveBc(draft.bc)) {
+          issues.push({
+            severity: "error",
+            message: "floquet_airbox requires Floquet spin-wave BC.",
+          });
+        }
+      }
+      const kVector = optionalVector3(draft.kVector);
+      if (kVector && !isZeroVector3(kVector) && !isFloquetSpinWaveBc(draft.bc)) {
+        issues.push({
+          severity: "error",
+          message: "Non-zero k vector requires Floquet spin-wave BC.",
+        });
+      }
+    }
     return issues;
   }
   if (draft.kind === "save_state") {
@@ -4429,21 +4482,42 @@ function spectralDraft(
       ? "dispersion_modal"
       : base.calculationMode;
   const spinWaveBc =
-    kind === "eigenmodes"
-      ? spectralRecordValue(record, kind, "spin_wave_bc_config") ??
-        spectralRecordValue(record, kind, "spin_wave_bc") ??
-        record?.bc
-      : spectralRecordValue(record, kind, "spin_wave_bc") ?? record?.bc;
+    spectralRecordValue(record, kind, "spin_wave_bc_config") ??
+    spectralRecordValue(record, kind, "spin_wave_bc") ??
+    record?.bc;
   const biasFieldSweep = asRecord(
     kind === "eigenmodes"
       ? spectralRecordValue(record, kind, "bias_field_sweep")
       : undefined,
   );
   const spectralMechanics = preservedStageMechanicsMetadata(record ?? undefined);
+  const preservedFrequencyFields: JsonObject = {};
+  if (kind === "frequency_response" && record) {
+    for (const key of [
+      "frequency_excitation_spatial_profile",
+      "excitation_spatial_profile",
+      "frequency_solver_preconditioner",
+      "solver_preconditioner",
+      "frequency_solver_rtol",
+      "solver_rtol",
+      "frequency_solver_max_iterations",
+      "solver_max_iterations",
+      "frequency_solver_restart_iterations",
+      "solver_restart_iterations",
+    ] as const) {
+      const val = record[key];
+      if (val !== undefined && val !== null && val !== "") {
+        preservedFrequencyFields[key] = val as JsonValue;
+      }
+    }
+  }
   return {
     ...base,
     ...(Object.keys(spectralMechanics).length > 0
       ? { preservedMechanics: spectralMechanics }
+      : {}),
+    ...(Object.keys(preservedFrequencyFields).length > 0
+      ? { preservedFrequencyFields }
       : {}),
     biasFieldContinuationSeed: scalarText(
       biasFieldSweep?.continuation_seed,
@@ -4552,7 +4626,10 @@ function spectralSceneStage(
       draft.calculationMode,
       kind === "eigenmodes" ? "fmr_modal" : "fmr_response",
     ),
-    damping_policy: requiredText(draft.dampingPolicy, "ignore"),
+    damping_policy: requiredText(
+      draft.dampingPolicy,
+      kind === "eigenmodes" ? "ignore" : "include",
+    ),
     equilibrium_source: requiredText(
       draft.equilibriumSource,
       kind === "eigenmodes" ? "relax" : "provided",
@@ -4607,7 +4684,13 @@ function spectralSceneStage(
     stage.frequency_damping_policy = stage.damping_policy;
     if (kVector) stage.frequency_k_vector = kVector;
     if (kSampling) stage.frequency_k_sampling = kSampling;
-    stage.frequency_spin_wave_bc = stage.bc;
+    if (typeof stage.bc === "object" && stage.bc !== null && !Array.isArray(stage.bc)) {
+      stage.frequency_spin_wave_bc = stage.bc;
+      stage.frequency_spin_wave_bc_config = stage.bc;
+    } else {
+      stage.frequency_spin_wave_bc = stage.bc;
+      delete stage.frequency_spin_wave_bc_config;
+    }
   }
   return stage;
 }

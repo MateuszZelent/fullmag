@@ -2036,6 +2036,28 @@ describe("StudyStageAuthoringModel", () => {
     });
   });
 
+  it("defaults frequency-response dampingPolicy to include and validates cross-BC rules", () => {
+    const base = createDefaultStudyStageDraft("frequency_response", 0);
+    expect(base.dampingPolicy).toBe("include");
+
+    expect(
+      validateStudyStageDraft({
+        ...base,
+        bc: "free",
+        kVector: "5e6, 0, 0",
+      }).map((i) => i.message),
+    ).toContain("Non-zero k vector requires Floquet spin-wave BC.");
+
+    expect(
+      validateStudyStageDraft({
+        ...base,
+        bc: "periodic",
+        includeDemag: true,
+        magnetostaticBc: "floquet_airbox",
+      }).map((i) => i.message),
+    ).toContain("floquet_airbox requires Floquet spin-wave BC.");
+  });
+
   it("validates required positive stage fields", () => {
     expect(
       validateStudyStageDraft({

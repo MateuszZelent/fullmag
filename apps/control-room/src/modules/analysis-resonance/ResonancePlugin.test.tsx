@@ -1003,7 +1003,7 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
       fitChannel: "chi_imag",
       cursorWindowGHz: null,
       nativeResponseSweepPayload: {
-        solver_method: "gpu_sparse_direct",
+        direct_solver_package: "cudss",
         points: [
           { frequency_hz: 8e9, chi_real: 1, chi_imag: -1 },
           { frequency_hz: 10e9, chi_real: 0, chi_imag: -5 },
@@ -1011,5 +1011,58 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
       },
     });
     expect(cudssBundle.isCudssProvenance).toBe(true);
+
+    // 3. Separate solver.v1.json diagnostics payload also propagates cuDSS provenance,
+    // and antenna re-weighting inherits exp_plus_i_omega_t sign convention from simulated sweep.
+    const diagCudssBundle = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:diag", runId: "diag", label: "Diag" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      nativeResponseSweepPayload: {
+        phase_convention: "exp_plus_i_omega_t",
+        points: [
+          { frequency_hz: 8e9, chi_real: 1, chi_imag: -1 },
+          { frequency_hz: 10e9, chi_real: 0, chi_imag: -5 },
+        ],
+      },
+      nativeSolverDiagnosticsPayload: {
+        resolved_solver_method: "gpu_sparse_direct",
+        direct_solver_package: "cudss",
+      },
+    });
+    expect(diagCudssBundle.isCudssProvenance).toBe(true);
+
+    const reweightedExpPlus = resolveResonanceBundle({
+      activeSource: { kind: "saved-run", id: "saved-run:diag", runId: "diag", label: "Diag" },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: true,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      simulatedModes: [{ id: 0, frequencyGHz: 10.0, fwhmGHz: 0.4 }],
+      nativeResponseSweepPayload: {
+        phase_convention: "exp_plus_i_omega_t",
+        points: [
+          { frequency_hz: 8e9, chi_real: 1, chi_imag: -1 },
+          { frequency_hz: 10e9, chi_real: 0, chi_imag: -5 },
+        ],
+      },
+    });
+    expect(reweightedExpPlus.spectrum.timeConvention).toBe("exp_plus_i_omega_t");
+    expect(reweightedExpPlus.spectrum.chiImag.some((v) => v < 0)).toBe(true);
+    expect(reweightedExpPlus.spectrum.powerAbs.every((v) => v >= 0)).toBe(true);
   });
 });
