@@ -68,7 +68,20 @@ fn steps(scene: &SceneDocument, policy: &RemoteEnginePolicy) -> Result<Vec<Step>
                     append(&m.id, &m.label, kind.as_str().unwrap_or(""))?;
                 }
                 StudyPipelineNode::Group(g) if g.enabled => pending.extend(g.children.iter().rev()),
-                _ => {}
+                StudyPipelineNode::Sweep(sweep) if sweep.enabled => {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "remote_engine_study_sweep_requires_dag_orchestrator",
+                        format!(
+                            "Active parametric sweep loop '{}' requires the MicroLab Study Sweep DAG orchestrator (/v2/platform/microlab/study-sweeps/plan and /v2/platform/microlab/study-sweeps/runs).",
+                            sweep.id
+                        ),
+                    ));
+                }
+                StudyPipelineNode::Primitive(_)
+                | StudyPipelineNode::Macro(_)
+                | StudyPipelineNode::Group(_)
+                | StudyPipelineNode::Sweep(_) => {}
             }
         }
     } else {
@@ -255,4 +268,173 @@ pub(super) fn export(
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fullmag_authoring::{
+        ModalFieldRetentionPolicy, PrimitiveStageNode, StudyPipelineDocument,
+        StudyPrimitiveStageKind, SweepAxisGenerator, SweepAxisSpec, SweepCombinator,
+        SweepInitialStateSeed, SweepLoopNode, SweepStatePolicy, STUDY_PIPELINE_VERSION_V3,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn active_sweep_loop_in_scene_fails_closed_to_study_dag_orchestrator() {
+        let mut scene: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        let generator = SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1000.0,
+            count: 3,
+        };
+        let values_si = generator.expand_values_si().unwrap();
+        let sweep = SweepLoopNode {
+            id: "sweep_bias".to_string(),
+            label: "Bias Sweep".to_string(),
+            enabled: true,
+            notes: None,
+            source: None,
+            axes: vec![SweepAxisSpec {
+                name: "B_ext_x".to_string(),
+                target_path: "interactions.zeeman.field_a_per_m[0]".to_string(),
+                expression: None,
+                generator,
+                si_unit: "A/m".to_string(),
+                display_unit: Some("T".to_string()),
+                values_si,
+            }],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: BTreeMap::new(),
+            })],
+        };
+        scene.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Sweep(sweep)],
+        });
+
+        let policy = RemoteEnginePolicy::default();
+        let err = steps(&scene, &policy)
+            .expect_err("enabled SweepLoopNode must not be silently ignored by remote_engine");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code.as_deref(),
+            Some("remote_engine_study_sweep_requires_dag_orchestrator")
+        );
+    }
+
+    #[test]
+    fn group_containing_active_sweep_loop_fails_closed_while_disabled_sweep_is_skipped() {
+        use fullmag_authoring::StageGroupNode;
+
+        let generator = SweepAxisGenerator::Linspace {
+            start_si: 0.0,
+            stop_si: 1000.0,
+            count: 2,
+        };
+        let values_si = generator.expand_values_si().unwrap();
+        let make_sweep = |id: &str, enabled: bool| SweepLoopNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            enabled,
+            notes: None,
+            source: None,
+            axes: vec![SweepAxisSpec {
+                name: "B_ext_x".to_string(),
+                target_path: "interactions.zeeman.field_a_per_m[0]".to_string(),
+                expression: None,
+                generator: generator.clone(),
+                si_unit: "A/m".to_string(),
+                display_unit: Some("T".to_string()),
+                values_si: values_si.clone(),
+            }],
+            combinator: SweepCombinator::Product,
+            state_policy: SweepStatePolicy::Independent {
+                seed: SweepInitialStateSeed::AuthoredInitialState,
+            },
+            invalidation_scope: None,
+            field_retention: ModalFieldRetentionPolicy::default(),
+            adaptive_bisection: None,
+            compute_routing: None,
+            children: vec![StudyPipelineNode::Primitive(PrimitiveStageNode {
+                id: "relax".to_string(),
+                label: "Relax".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                stage_kind: StudyPrimitiveStageKind::Relax,
+                payload: BTreeMap::new(),
+            })],
+        };
+
+        // 1. Enabled Group containing an enabled SweepLoopNode must fail closed.
+        let mut scene_grouped: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        scene_grouped.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Group(StageGroupNode {
+                id: "grp_outer".to_string(),
+                label: "Outer Group".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                collapsed: false,
+                children: vec![StudyPipelineNode::Sweep(make_sweep("nested_sweep", true))],
+            })],
+        });
+        let policy = RemoteEnginePolicy::default();
+        let err = steps(&scene_grouped, &policy)
+            .expect_err("enabled Group wrapping enabled SweepLoopNode must fail closed");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code.as_deref(),
+            Some("remote_engine_study_sweep_requires_dag_orchestrator")
+        );
+
+        // 2. Disabled SweepLoopNode inside a Group alongside an enabled Primitive stage is skipped.
+        let mut scene_disabled: SceneDocument =
+            serde_json::from_value(serde_json::json!({"revision": 1})).unwrap();
+        scene_disabled.study.study_pipeline = Some(StudyPipelineDocument {
+            version: STUDY_PIPELINE_VERSION_V3.to_string(),
+            nodes: vec![StudyPipelineNode::Group(StageGroupNode {
+                id: "grp_disabled_sweep".to_string(),
+                label: "Group with disabled sweep".to_string(),
+                enabled: true,
+                notes: None,
+                source: None,
+                collapsed: false,
+                children: vec![
+                    StudyPipelineNode::Sweep(make_sweep("disabled_sweep", false)),
+                    StudyPipelineNode::Primitive(PrimitiveStageNode {
+                        id: "relax_main".to_string(),
+                        label: "Relax".to_string(),
+                        enabled: true,
+                        notes: None,
+                        source: None,
+                        stage_kind: StudyPrimitiveStageKind::Relax,
+                        payload: BTreeMap::new(),
+                    }),
+                ],
+            })],
+        });
+        let resolved = steps(&scene_disabled, &policy)
+            .expect("disabled SweepLoopNode should be skipped cleanly");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "relax_main");
+    }
 }

@@ -69,6 +69,8 @@ const STUDY_STAGE_SELECTION_KINDS = new Set<string>([
   "study.stage.table_autosave",
   "study.stage.change_device",
   "study.stage.save_state",
+  "study.stage.set_field",
+  "study.stage.sweep_loop",
 ]);
 
 const FDM_DOMAIN_SELECTION_KINDS = new Set<FdmDomainSelectionKind>([

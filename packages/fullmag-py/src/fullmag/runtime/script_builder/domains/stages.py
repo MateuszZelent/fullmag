@@ -83,6 +83,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    WithStmt,
     format_float_roundtrip,
     format_literal,
     format_number,
@@ -296,6 +297,8 @@ def _scene_antenna_stage_sequence(builder: Mapping[str, object]) -> list[dict[st
                 if node_kind == "group":
                     if enabled:
                         visit(node.get("children", []))
+                elif node_kind == "sweep":
+                    continue
                 elif node_kind == "primitive":
                     payload = node.get("payload")
                     if not isinstance(payload, Mapping):
@@ -307,7 +310,7 @@ def _scene_antenna_stage_sequence(builder: Mapping[str, object]) -> list[dict[st
                     for key in ("magnetization_assignments", "stage_magnetization_assignments"):
                         if key not in stage:
                             continue
-                        if pipeline.get("version") != "study_pipeline.v2" or not physical:
+                        if pipeline.get("version") not in {"study_pipeline.v2", "study_pipeline.v3"} or not physical:
                             raise ValueError("magnetization assignments require a v2 Run or Relax node")
                         assignments = _study_magnetization_assignments(stage[key])
                         if key == "magnetization_assignments":
@@ -1682,6 +1685,22 @@ def _render_stages(
                     f"equilibrium_policy={_py_repr(sweep.equilibrium_policy)}, "
                     f"continuation_seed={_py_repr(sweep.continuation_seed)})"
                 )
+            tracking_raw = (
+                stage_override.get("mode_tracking")
+                if isinstance(stage_override.get("mode_tracking"), Mapping)
+                else (study.mode_tracking.to_ir() if study.mode_tracking is not None else None)
+            )
+            if isinstance(tracking_raw, Mapping):
+                from fullmag.runtime.script_builder.render import render_expression
+
+                tracking_call = _render_mode_tracking_call(
+                    tracking_raw,
+                    meta=StatementMeta(domain="stages", surface="study" if is_study_surface else "flat"),
+                )
+                tracking_src = "".join(
+                    render_expression(tracking_call, style=DEFAULT_STYLE, indent_level=0)
+                )
+                call_parts.append(f"mode_tracking={tracking_src}")
             call_parts.extend(_spectral_mechanics_args(study, stage_override, "eigen"))
             if is_study_surface:
                 lines.append(f"study.stages.add_eigenmodes({', '.join(call_parts)})")
@@ -3445,7 +3464,22 @@ def _normalize_solver_dict(solver: object) -> dict[str, object]:
             if isinstance(mode, str) and mode.strip():
                 norm_adapt["tolerance_mode"] = mode.strip()
             if norm_adapt:
-                normalized["adaptive_timestep"] = norm_adapt
+                if (
+                    mode == "max_error"
+                    and "atol" in norm_adapt
+                    and norm_adapt.get("rtol", 0.0) == 0.0
+                    and norm_adapt.get("safety", 0.9) == 0.9
+                    and norm_adapt.get("growth_limit", 2.0) == 2.0
+                    and norm_adapt.get("shrink_limit", 0.2) == 0.2
+                    and "max_spin_rotation" not in norm_adapt
+                    and "norm_tolerance" not in norm_adapt
+                ):
+                    normalized["max_err"] = norm_adapt["atol"]
+                    for key in ("dt_initial", "dt_min", "dt_max"):
+                        if key in norm_adapt:
+                            normalized[key] = norm_adapt[key]
+                else:
+                    normalized["adaptive_timestep"] = norm_adapt
     else:
         max_err = _number_or_none(solver.get("max_err", solver.get("max_error")))
         if max_err is not None:
@@ -3601,6 +3635,704 @@ def _stage_constraints_for(
     return matched
 
 
+def _study_pipeline_contains_sweep(pipeline: object) -> bool:
+    if not isinstance(pipeline, Mapping):
+        return False
+    nodes = pipeline.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        if node.get("node_kind") == "sweep":
+            return True
+        if node.get("node_kind") == "group" and _study_pipeline_contains_sweep(
+            {"nodes": node.get("children")}
+        ):
+            return True
+    return False
+
+
+def _render_mode_tracking_call(
+    raw: Mapping[str, object],
+    *,
+    meta: StatementMeta,
+) -> CallStmt:
+    from fullmag.model.sweep import (
+        ParametricModeTracking,
+        is_parametric_mode_tracking_ir,
+    )
+
+    if is_parametric_mode_tracking_ir(raw):
+        tracking = ParametricModeTracking.from_ir(raw)
+        kwargs: list[tuple[str, object]] = []
+        if tracking.method != "overlap_hungarian":
+            kwargs.append(("method", tracking.method))
+        if tracking.track_axes != ("k",):
+            kwargs.append(("track_axes", tracking.track_axes))
+        if tracking.overlap_floor != 0.55:
+            kwargs.append(("overlap_floor", tracking.overlap_floor))
+        if tracking.switching_threshold != 0.35:
+            kwargs.append(("switching_threshold", tracking.switching_threshold))
+        if tracking.antiparallel_eps != 1e-6:
+            kwargs.append(("antiparallel_eps", tracking.antiparallel_eps))
+        if tracking.frequency_window_hz is not None:
+            kwargs.append(("frequency_window_hz", tracking.frequency_window_hz))
+        if tracking.max_branch_gap != 1:
+            kwargs.append(("max_branch_gap", tracking.max_branch_gap))
+        if not tracking.plaquette_holonomy_check:
+            kwargs.append(("plaquette_holonomy_check", False))
+        return CallStmt(callee="fm.ParametricModeTracking", kwargs=tuple(kwargs), meta=meta)
+
+    kwargs = []
+    method = str(raw.get("method", "overlap_hungarian"))
+    if method != "overlap_hungarian":
+        kwargs.append(("method", method))
+    if raw.get("frequency_window_hz") is not None:
+        kwargs.append(("frequency_window_hz", float(raw["frequency_window_hz"])))  # type: ignore[arg-type]
+    overlap = float(raw.get("overlap_floor", 0.50))  # type: ignore[arg-type]
+    if overlap != 0.50:
+        kwargs.append(("overlap_floor", overlap))
+    gap = int(raw.get("max_branch_gap", 1))  # type: ignore[arg-type]
+    if gap != 1:
+        kwargs.append(("max_branch_gap", gap))
+    return CallStmt(callee="fm.ModeTracking", kwargs=tuple(kwargs), meta=meta)
+
+
+def _render_sweep_axis_call(
+    axis_raw: Mapping[str, object],
+    *,
+    meta: StatementMeta,
+) -> CallStmt:
+    from fullmag.model.sweep import (
+        ExplicitListGenerator,
+        LinspaceGenerator,
+        LogspaceGenerator,
+        SweepAxis,
+        SymmetricLoopGenerator,
+        try_si_to_display_roundtrip,
+    )
+
+    axis = SweepAxis.from_ir(axis_raw)
+    gen = axis.generator
+    display_unit = axis.display_unit
+    use_display = False
+    gen_expr: object
+
+    if display_unit is not None:
+        if isinstance(gen, LinspaceGenerator):
+            d_start = try_si_to_display_roundtrip(
+                gen.start, display_unit, expected_si_unit=axis.si_unit
+            )
+            d_stop = try_si_to_display_roundtrip(
+                gen.stop, display_unit, expected_si_unit=axis.si_unit
+            )
+            if d_start is not None and d_stop is not None:
+                use_display = True
+                gen_expr = CallStmt("fm.linspace", args=(d_start, d_stop, gen.count), meta=meta)
+        elif isinstance(gen, LogspaceGenerator):
+            d_start = try_si_to_display_roundtrip(
+                gen.start, display_unit, expected_si_unit=axis.si_unit
+            )
+            d_stop = try_si_to_display_roundtrip(
+                gen.stop, display_unit, expected_si_unit=axis.si_unit
+            )
+            if d_start is not None and d_stop is not None:
+                use_display = True
+                gen_expr = CallStmt("fm.logspace", args=(d_start, d_stop, gen.count), meta=meta)
+        elif isinstance(gen, SymmetricLoopGenerator):
+            d_peak = try_si_to_display_roundtrip(
+                gen.peak, display_unit, expected_si_unit=axis.si_unit
+            )
+            if d_peak is not None:
+                use_display = True
+                gen_expr = CallStmt(
+                    "fm.symmetric_loop", args=(d_peak, gen.points_per_branch), meta=meta
+                )
+        elif isinstance(gen, ExplicitListGenerator):
+            converted = [
+                try_si_to_display_roundtrip(v, display_unit, expected_si_unit=axis.si_unit)
+                for v in gen.values
+            ]
+            if all(item is not None for item in converted):
+                use_display = True
+                gen_expr = [float(item) for item in converted if item is not None]
+
+    if not use_display:
+        if isinstance(gen, LinspaceGenerator):
+            gen_expr = CallStmt("fm.linspace", args=(gen.start, gen.stop, gen.count), meta=meta)
+        elif isinstance(gen, LogspaceGenerator):
+            gen_expr = CallStmt("fm.logspace", args=(gen.start, gen.stop, gen.count), meta=meta)
+        elif isinstance(gen, SymmetricLoopGenerator):
+            gen_expr = CallStmt(
+                "fm.symmetric_loop", args=(gen.peak, gen.points_per_branch), meta=meta
+            )
+        else:
+            gen_expr = list(gen.values)
+
+    kwargs: list[tuple[str, object]] = []
+    if use_display and display_unit is not None:
+        kwargs.append(("unit", display_unit))
+    else:
+        if axis.si_unit != "1":
+            kwargs.append(("unit", axis.si_unit))
+        if display_unit is not None:
+            kwargs.append(("display_unit", display_unit))
+    if axis.target_path is not None:
+        kwargs.append(("target_path", axis.target_path))
+    if axis.expression is not None:
+        kwargs.append(("expression", axis.expression))
+    return CallStmt(
+        callee="fm.SweepAxis",
+        args=(axis.name, gen_expr),
+        kwargs=tuple(kwargs),
+        meta=meta,
+    )
+
+
+def _render_field_retention_call(
+    raw: Mapping[str, object],
+    *,
+    meta: StatementMeta,
+) -> CallStmt | None:
+    from fullmag.model.sweep import FieldRetention
+
+    ret = FieldRetention.from_ir(raw)
+    if ret == FieldRetention.all():
+        return None
+    eq_kw: tuple[tuple[str, object], ...] = (
+        () if ret.store_equilibrium_m else (("store_equilibrium_m", False),)
+    )
+    if ret.policy == "all":
+        return CallStmt("fm.FieldRetention.all", kwargs=eq_kw, meta=meta)
+    if ret.policy == "top_modes":
+        return CallStmt("fm.FieldRetention.top_modes", args=(ret.top_k,), kwargs=eq_kw, meta=meta)
+    if ret.policy == "stride":
+        return CallStmt("fm.FieldRetention.stride", args=(ret.stride,), kwargs=eq_kw, meta=meta)
+    return CallStmt("fm.FieldRetention.spectrum_only", kwargs=eq_kw, meta=meta)
+
+
+def _render_port_carry_rule_call(
+    rule: object,
+    *,
+    meta: StatementMeta,
+) -> CallStmt:
+    kwargs: list[tuple[str, object]] = [
+        ("from_stage_id", rule.from_stage_id),  # type: ignore[attr-defined]
+        ("to_stage_id", rule.to_stage_id),  # type: ignore[attr-defined]
+    ]
+    if rule.from_port != "final_state":  # type: ignore[attr-defined]
+        kwargs.append(("from_port", rule.from_port))  # type: ignore[attr-defined]
+    if rule.to_port != "initial_state":  # type: ignore[attr-defined]
+        kwargs.append(("to_port", rule.to_port))  # type: ignore[attr-defined]
+    return CallStmt("fm.PortCarryRule", kwargs=tuple(kwargs), meta=meta)
+
+
+def _render_state_policy_value(
+    policy_raw: Mapping[str, object],
+    children: Sequence[Mapping[str, object]],
+    *,
+    meta: StatementMeta,
+) -> object:
+    from fullmag.model.sweep import (
+        SweepInitialStateSeed,
+        SweepStatePolicy,
+        infer_pipelined_continuation_split,
+    )
+
+    policy = SweepStatePolicy.from_ir(policy_raw)
+    if policy.kind == "independent":
+        if policy.seed == SweepInitialStateSeed.authored_initial_state():
+            return "independent"
+        assert policy.seed is not None
+        seed_call = CallStmt(
+            "fm.SweepInitialStateSeed.pinned_artifact",
+            args=(policy.seed.artifact_id, policy.seed.content_sha256),
+            meta=meta,
+        )
+        return CallStmt(
+            "fm.SweepStatePolicy.independent",
+            kwargs=(("seed", seed_call),),
+            meta=meta,
+        )
+    if policy.kind == "continuation":
+        if not policy.carry_ports and policy.rollback_supervisor is None:
+            return "continuation"
+        kwargs: list[tuple[str, object]] = []
+        if policy.carry_ports:
+            kwargs.append(
+                (
+                    "carry_ports",
+                    [_render_port_carry_rule_call(r, meta=meta) for r in policy.carry_ports],
+                )
+            )
+        if policy.rollback_supervisor is not None:
+            kwargs.append(("rollback_supervisor", policy.rollback_supervisor))
+        return CallStmt("fm.SweepStatePolicy.continuation", kwargs=tuple(kwargs), meta=meta)
+
+    # pipelined_continuation
+    inferred_match = False
+    if policy.rollback_supervisor is None:
+        try:
+            inferred_prefix, inferred_ports = infer_pipelined_continuation_split(children)
+            if (
+                policy.sequential_prefix_until_stage_id == inferred_prefix
+                and policy.carry_ports == inferred_ports
+            ):
+                inferred_match = True
+        except ValueError:
+            inferred_match = False
+    if inferred_match:
+        return "pipelined_continuation"
+    kwargs = [("sequential_prefix_until_stage_id", policy.sequential_prefix_until_stage_id)]
+    if policy.carry_ports:
+        kwargs.append(
+            (
+                "carry_ports",
+                [_render_port_carry_rule_call(r, meta=meta) for r in policy.carry_ports],
+            )
+        )
+    if policy.rollback_supervisor is not None:
+        kwargs.append(("rollback_supervisor", policy.rollback_supervisor))
+    return CallStmt("fm.SweepStatePolicy.pipelined_continuation", kwargs=tuple(kwargs), meta=meta)
+
+
+def _render_adaptive_bisection_call(
+    raw: Mapping[str, object],
+    *,
+    meta: StatementMeta,
+) -> CallStmt:
+    from fullmag.model.sweep import AdaptiveBisectionPolicy
+
+    policy = AdaptiveBisectionPolicy.from_ir(raw)
+    kwargs: list[tuple[str, object]] = [("enabled", policy.enabled)]
+    if policy.max_depth != 3:
+        kwargs.append(("max_depth", policy.max_depth))
+    if policy.max_additional_cases != 16:
+        kwargs.append(("max_additional_cases", policy.max_additional_cases))
+    if policy.min_step_si is not None:
+        kwargs.append(("min_step_si", policy.min_step_si))
+    if policy.overlap_trigger_threshold != 0.75:
+        kwargs.append(("overlap_trigger_threshold", policy.overlap_trigger_threshold))
+    if policy.equilibrium_jump_trigger != 0.15:
+        kwargs.append(("equilibrium_jump_trigger", policy.equilibrium_jump_trigger))
+    if policy.soft_mode_frequency_hz is not None:
+        kwargs.append(("soft_mode_frequency_hz", policy.soft_mode_frequency_hz))
+    if not policy.holonomy_trigger:
+        kwargs.append(("holonomy_trigger", False))
+    return CallStmt("fm.AdaptiveBisectionPolicy", kwargs=tuple(kwargs), meta=meta)
+
+
+def _render_compute_routing_call(
+    raw: Mapping[str, object],
+    *,
+    meta: StatementMeta,
+) -> CallStmt:
+    from fullmag.model.sweep import SweepComputeRouting
+
+    routing = SweepComputeRouting.from_ir(raw)
+    kwargs: list[tuple[str, object]] = []
+    if routing.default != "local":
+        kwargs.append(("default", routing.default))
+    if routing.stage_kind_routes:
+        kwargs.append(("stage_kind_routes", dict(routing.stage_kind_routes)))
+    if routing.max_workers is not None:
+        kwargs.append(("max_workers", routing.max_workers))
+    return CallStmt("fm.SweepComputeRouting", kwargs=tuple(kwargs), meta=meta)
+
+
+def _render_set_field_call(
+    node: Mapping[str, object],
+    *,
+    axis_scopes: Mapping[str, tuple[str, str | None]],
+    used_node_ids: set[str],
+    meta: StatementMeta,
+) -> CallStmt:
+    from fullmag.model.sweep import (
+        display_unit_is_tesla_like,
+        try_si_to_display_roundtrip,
+    )
+
+    if "set_field" not in used_node_ids:
+        expected_default_id = "set_field"
+    else:
+        seq_idx = 2
+        while f"set_field_{seq_idx}" in used_node_ids:
+            seq_idx += 1
+        expected_default_id = f"set_field_{seq_idx}"
+    node_id = str(node.get("id") or "")
+    stage_id_kw: tuple[tuple[str, object], ...] = (
+        () if not node_id or node_id == expected_default_id else (("stage_id", node_id),)
+    )
+    used_node_ids.add(node_id or expected_default_id)
+    payload = node.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("set_field pipeline node requires payload")
+
+    def _ref_expr(token: str) -> RawExpr:
+        axis_name = token[4:]
+        if axis_name not in axis_scopes:
+            raise ValueError(f"set_field references unknown sweep axis {token!r}")
+        scope_var, _ = axis_scopes[axis_name]
+        return RawExpr(f"{scope_var}.{axis_name}")
+
+    if "h_ext_spherical_si_expr" in payload:
+        sph = payload["h_ext_spherical_si_expr"]
+        if not isinstance(sph, Mapping):
+            raise ValueError("set_field.h_ext_spherical_si_expr must be an object")
+        raw_mag = sph["magnitude_a_per_m"]
+        raw_theta = sph["theta_rad"]
+        raw_phi = sph["phi_rad"]
+
+        exact_b_ext = True
+        if isinstance(raw_mag, str) and raw_mag.startswith("$sw."):
+            mag_b_arg: object = _ref_expr(raw_mag)
+            mag_h_arg: object = mag_b_arg
+        else:
+            mag_si = float(raw_mag)  # type: ignore[arg-type]
+            mag_h_arg = mag_si
+            mag_disp = try_si_to_display_roundtrip(
+                mag_si, "T", expected_si_unit="A/m", clean_only=True
+            )
+            if mag_disp is None:
+                exact_b_ext = False
+                mag_b_arg = mag_si
+            else:
+                mag_b_arg = mag_disp
+
+        if isinstance(raw_theta, str) and raw_theta.startswith("$sw."):
+            theta_b_arg: object = _ref_expr(raw_theta)
+            theta_h_arg: object = theta_b_arg
+        else:
+            t_si = float(raw_theta)  # type: ignore[arg-type]
+            theta_h_arg = t_si
+            t_disp = try_si_to_display_roundtrip(
+                t_si, "deg", expected_si_unit="rad", clean_only=True
+            )
+            if t_disp is None:
+                exact_b_ext = False
+                theta_b_arg = t_si
+            else:
+                theta_b_arg = t_disp
+
+        if isinstance(raw_phi, str) and raw_phi.startswith("$sw."):
+            phi_b_arg: object = _ref_expr(raw_phi)
+            phi_h_arg: object = phi_b_arg
+        else:
+            p_si = float(raw_phi)  # type: ignore[arg-type]
+            phi_h_arg = p_si
+            p_disp = try_si_to_display_roundtrip(
+                p_si, "deg", expected_si_unit="rad", clean_only=True
+            )
+            if p_disp is None:
+                exact_b_ext = False
+                phi_b_arg = p_si
+            else:
+                phi_b_arg = p_disp
+
+        if exact_b_ext:
+            return CallStmt(
+                callee="study.b_ext",
+                args=(mag_b_arg,),
+                kwargs=(("theta", theta_b_arg), ("phi", phi_b_arg), *stage_id_kw),
+                meta=meta,
+            )
+        return CallStmt(
+            callee="study.h_ext",
+            args=(mag_h_arg,),
+            kwargs=(("theta_rad", theta_h_arg), ("phi_rad", phi_h_arg), *stage_id_kw),
+            meta=meta,
+        )
+
+    expr = payload.get("h_ext_a_per_m_expr")
+    if not isinstance(expr, Sequence) or isinstance(expr, (str, bytes)) or len(expr) != 3:
+        raise ValueError("set_field payload requires 3-element h_ext_a_per_m_expr")
+
+    prefer_tesla = False
+    for item in expr:
+        if isinstance(item, str) and item.startswith("$sw."):
+            axis_name = item[4:]
+            if axis_name in axis_scopes and display_unit_is_tesla_like(axis_scopes[axis_name][1]):
+                prefer_tesla = True
+
+    if prefer_tesla:
+        tesla_args: list[object] = []
+        exact_all = True
+        for item in expr:
+            if isinstance(item, str) and item.startswith("$sw."):
+                tesla_args.append(_ref_expr(item))
+            else:
+                val_si = float(item)  # type: ignore[arg-type]
+                val_t = try_si_to_display_roundtrip(val_si, "T", expected_si_unit="A/m")
+                if val_t is None:
+                    exact_all = False
+                    break
+                tesla_args.append(val_t)
+        if exact_all:
+            return CallStmt(
+                callee="study.b_ext",
+                args=tuple(tesla_args),
+                kwargs=stage_id_kw,
+                meta=meta,
+            )
+
+    si_args: list[object] = []
+    for item in expr:
+        if isinstance(item, str) and item.startswith("$sw."):
+            si_args.append(_ref_expr(item))
+        else:
+            si_args.append(float(item))  # type: ignore[arg-type]
+    return CallStmt(
+        callee="study.h_ext",
+        args=tuple(si_args),
+        kwargs=stage_id_kw,
+        meta=meta,
+    )
+
+
+def _choose_sweep_scope_var(depth: int, reserved: set[str]) -> str:
+    candidate = "sw" if depth == 0 else f"sw_{depth}"
+    if candidate not in reserved:
+        return candidate
+    fallback = "sw_loop" if depth == 0 else f"sw_loop_{depth}"
+    if fallback not in reserved:
+        return fallback
+    idx = 1
+    while f"sw_loop_{idx}" in reserved:
+        idx += 1
+    return f"sw_loop_{idx}"
+
+
+def _emit_study_pipeline_tree(
+    pipeline: Mapping[str, object],
+    *,
+    surface: SurfaceKind = "study",
+    base_solver: Mapping[str, object] | None = None,
+    base_field: list[float] | None = None,
+    magnet_vars: Mapping[str, str] | None = None,
+    magnet_vars_by_id: Mapping[str, str] | None = None,
+    region_vars: Mapping[tuple[str, str], str] | None = None,
+    base_alpha_by_id: Mapping[str, float] | None = None,
+    source_root: Path | None = None,
+    source_preparation_assets=None,
+    stage_level_constraints: Sequence[Mapping[str, object]] = (),
+    selections_by_id: Mapping[str, Mapping[str, object]] | None = None,
+) -> list[StatementNode]:
+    """Emit typed StatementIR nodes (including ``WithStmt``) for a ``study_pipeline.v3`` tree."""
+    nodes = pipeline.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("study_pipeline.nodes must be a list")
+
+    effective_solver = _normalize_solver_dict(base_solver)
+    used_node_ids: set[str] = set()
+    base_reserved_vars: set[str] = (
+        set((magnet_vars or {}).values())
+        | set((magnet_vars_by_id or {}).values())
+        | set((region_vars or {}).values())
+        | {"fm", "study"}
+    )
+    serialized_selections = [
+        {"id": str(sid), "expression": dict(expr)}
+        for sid, expr in (selections_by_id or {}).items()
+    ]
+    serialized_stage_constraints = [
+        dict(entry) for entry in stage_level_constraints if isinstance(entry, Mapping)
+    ]
+
+    def _emit_children(
+        raw_nodes: Sequence[object],
+        *,
+        depth: int,
+        axis_scopes: dict[str, tuple[str, str | None]],
+        reserved_vars: set[str],
+        inside_sweep: bool,
+    ) -> list[StatementNode]:
+        out: list[StatementNode] = []
+        for node in raw_nodes:
+            if not isinstance(node, Mapping):
+                raise ValueError("study_pipeline nodes must be objects")
+            node_kind = node.get("node_kind")
+            if node_kind == "macro":
+                if node.get("enabled", True) is not False:
+                    raise ValueError(
+                        "scene_document_macro_requires_shared_study_pipeline_materializer: "
+                        "render the SceneDocument through the shared execution pipeline"
+                    )
+                continue
+            if node_kind == "group":
+                if node.get("enabled", True) is not False:
+                    out.extend(
+                        _emit_children(
+                            node.get("children") or [],  # type: ignore[arg-type]
+                            depth=depth,
+                            axis_scopes=axis_scopes,
+                            reserved_vars=reserved_vars,
+                            inside_sweep=inside_sweep,
+                        )
+                    )
+                continue
+            if node_kind == "sweep":
+                sweep_id = str(node["id"])
+                used_node_ids.add(sweep_id)
+                sweep_meta = StatementMeta(
+                    domain="stages",
+                    stage_id=sweep_id,
+                    field_path="study_pipeline",
+                    surface="study",
+                )
+                as_name = _choose_sweep_scope_var(depth, reserved_vars)
+                axes_raw = node.get("axes") or []
+                axis_calls = [
+                    _render_sweep_axis_call(ax, meta=sweep_meta)
+                    for ax in axes_raw  # type: ignore[union-attr]
+                    if isinstance(ax, Mapping)
+                ]
+                children_raw = [
+                    child
+                    for child in (node.get("children") or [])  # type: ignore[union-attr]
+                    if isinstance(child, Mapping)
+                ]
+                sweep_kwargs: list[tuple[str, object]] = [("axes", axis_calls)]
+                combinator = str(node.get("combinator", "product"))
+                if combinator != "product":
+                    sweep_kwargs.append(("combinator", combinator))
+                policy_val = _render_state_policy_value(
+                    node["state_policy"],  # type: ignore[arg-type]
+                    children_raw,
+                    meta=sweep_meta,
+                )
+                sweep_kwargs.append(("state_policy", policy_val))
+                if node.get("field_retention") is not None:
+                    ret_call = _render_field_retention_call(
+                        node["field_retention"],  # type: ignore[arg-type]
+                        meta=sweep_meta,
+                    )
+                    if ret_call is not None:
+                        sweep_kwargs.append(("field_retention", ret_call))
+                if node.get("adaptive_bisection") is not None:
+                    sweep_kwargs.append(
+                        (
+                            "adaptive_bisection",
+                            _render_adaptive_bisection_call(
+                                node["adaptive_bisection"],  # type: ignore[arg-type]
+                                meta=sweep_meta,
+                            ),
+                        )
+                    )
+                if node.get("compute_routing") is not None:
+                    sweep_kwargs.append(
+                        (
+                            "compute_routing",
+                            _render_compute_routing_call(
+                                node["compute_routing"],  # type: ignore[arg-type]
+                                meta=sweep_meta,
+                            ),
+                        )
+                    )
+                label = str(node.get("label") or sweep_id)
+                if label != sweep_id:
+                    sweep_kwargs.append(("label", label))
+                if node.get("enabled", True) is False:
+                    sweep_kwargs.append(("enabled", False))
+                if node.get("notes") is not None:
+                    sweep_kwargs.append(("notes", str(node["notes"])))
+                if node.get("source") not in (None, "script_imported"):
+                    sweep_kwargs.append(("source", str(node["source"])))
+                if node.get("invalidation_scope") is not None:
+                    sweep_kwargs.append(("invalidation_scope", str(node["invalidation_scope"])))
+
+                sweep_call = CallStmt(
+                    callee="study.sweep",
+                    args=(sweep_id,),
+                    kwargs=tuple(sweep_kwargs),
+                    multiline=True,
+                    meta=sweep_meta,
+                )
+                child_scopes = dict(axis_scopes)
+                for ax in axes_raw:  # type: ignore[union-attr]
+                    if isinstance(ax, Mapping) and isinstance(ax.get("name"), str):
+                        child_scopes[ax["name"]] = (
+                            as_name,
+                            ax.get("display_unit") if isinstance(ax.get("display_unit"), str) else None,
+                        )
+                body_stmts = _emit_children(
+                    children_raw,
+                    depth=depth + 1,
+                    axis_scopes=child_scopes,
+                    reserved_vars=reserved_vars | {as_name},
+                    inside_sweep=True,
+                )
+                out.append(
+                    WithStmt(
+                        context_expr=sweep_call,
+                        as_name=as_name,
+                        body=tuple(body_stmts),
+                        meta=sweep_meta,
+                    )
+                )
+                continue
+            if node_kind == "primitive":
+                if node.get("enabled", True) is False:
+                    continue
+                stage_kind = str(node.get("stage_kind") or "")
+                stage_id = str(node.get("id") or "")
+                stage_meta = StatementMeta(
+                    domain="stages",
+                    stage_id=stage_id or None,
+                    field_path=f"stages.{stage_kind}",
+                    surface="study",
+                )
+                if stage_kind == "set_field":
+                    out.append(
+                        _render_set_field_call(
+                            node,
+                            axis_scopes=axis_scopes,
+                            used_node_ids=used_node_ids,
+                            meta=stage_meta,
+                        )
+                    )
+                    continue
+                if stage_id:
+                    used_node_ids.add(stage_id)
+                payload = dict(node.get("payload") or {})  # type: ignore[arg-type]
+                payload["kind"] = stage_kind
+                if stage_id and stage_kind != "change_device":
+                    payload.setdefault("stage_id", stage_id)
+                child_payload: dict[str, object] = {
+                    "stages": [payload],
+                    "base_solver": effective_solver,
+                    "base_field": None if inside_sweep else base_field,
+                    "magnet_vars": dict(magnet_vars or {}),
+                    "magnet_vars_by_id": dict(magnet_vars_by_id or {}),
+                    "region_vars": dict(region_vars or {}),
+                    "base_alpha_by_id": dict(base_alpha_by_id or {}),
+                    "source_root": str(source_root) if source_root is not None else ".",
+                    "source_preparation_assets": source_preparation_assets,
+                    "selections": serialized_selections,
+                    "magnetization_constraints": serialized_stage_constraints,
+                }
+                emitted = emit_stages(child_payload, surface="study")
+                for stmt in emitted:
+                    if isinstance(stmt, CommentBanner) and stmt.text in {"Stages", "Run"}:
+                        continue
+                    out.append(stmt)
+                continue
+            raise ValueError(f"unsupported study_pipeline node_kind {node_kind!r}")
+        return out
+
+    body = _emit_children(
+        nodes,
+        depth=0,
+        axis_scopes={},
+        reserved_vars=base_reserved_vars,
+        inside_sweep=False,
+    )
+    if not body:
+        return []
+    header_meta = StatementMeta(domain="stages", field_path="stages", surface="study")
+    return [CommentBanner(text="Stages", blank_before=True, meta=header_meta), *body]
+
+
 def emit_stages(
     doc_or_payload: AuthoringDoc | Mapping[str, object],
     surface: SurfaceKind = "study",
@@ -3666,9 +4398,17 @@ def emit_stages(
                         region_vars[(obj_id, rid)] = rvar
         raw_constraints = doc_or_payload.outputs.get("magnetization_constraints")
         if isinstance(raw_constraints, Sequence) and not isinstance(raw_constraints, (str, bytes)):
-            from .outputs_monitors import _constraint_capable_stage_ids, _unwrap_frozen_spins_stage_ids
+            from .outputs_monitors import (
+                _constraint_capable_stage_ids,
+                _pipeline_constraint_capable_stage_ids,
+                _unwrap_frozen_spins_stage_ids,
+            )
 
             emitted_stage_ids = _constraint_capable_stage_ids(stages)
+            if isinstance(doc_or_payload.metadata, Mapping):
+                emitted_stage_ids |= _pipeline_constraint_capable_stage_ids(
+                    doc_or_payload.metadata.get("study_pipeline")
+                )
             for entry in raw_constraints:
                 if not isinstance(entry, Mapping):
                     continue
@@ -3739,6 +4479,31 @@ def emit_stages(
         if isinstance(raw_root, (str, Path)) and str(raw_root).strip():
             source_root = Path(raw_root)
         source_preparation_assets = payload.get("source_preparation_assets")
+
+    pipeline_meta = (
+        doc_or_payload.metadata.get("study_pipeline")
+        if isinstance(doc_or_payload, AuthoringDoc) and isinstance(doc_or_payload.metadata, Mapping)
+        else (
+            doc_or_payload.get("study_pipeline")
+            if isinstance(doc_or_payload, Mapping)
+            else None
+        )
+    )
+    if _study_pipeline_contains_sweep(pipeline_meta):
+        return _emit_study_pipeline_tree(
+            pipeline_meta,  # type: ignore[arg-type]
+            surface="study",
+            base_solver=base_solver,
+            base_field=base_field,
+            magnet_vars=magnet_vars,
+            magnet_vars_by_id=magnet_vars_by_id,
+            region_vars=region_vars,
+            base_alpha_by_id=base_alpha_by_id,
+            source_root=source_root,
+            source_preparation_assets=source_preparation_assets,
+            stage_level_constraints=stage_level_constraints,
+            selections_by_id=selections_by_id,
+        )
 
     if not stages:
         return []
@@ -4145,11 +4910,15 @@ def emit_stages(
                 ("magnetostatic_bc", "eigen_magnetostatic_bc"),
             ):
                 val = stage.get(key) if stage.get(key) is not None else stage.get(alias)
-                if val is not None:
+                if val not in (None, ""):
                     e_kwargs.append((key, str(val)))
             raw_kvec = stage.get("k_vector") if stage.get("k_vector") is not None else stage.get("eigen_k_vector")
             if isinstance(raw_kvec, Sequence) and not isinstance(raw_kvec, (str, bytes)) and len(raw_kvec) == 3:
                 e_kwargs.append(("k_vector", tuple(float(c) for c in raw_kvec)))
+            elif isinstance(raw_kvec, str) and raw_kvec.strip():
+                parts = [p.strip() for p in raw_kvec.split(",")]
+                if len(parts) == 3:
+                    e_kwargs.append(("k_vector", tuple(float(c) for c in parts)))
             raw_ksamp = stage.get("k_sampling")
             if raw_ksamp is not None:
                 ks_expr = _render_k_sampling_expr(raw_ksamp)
@@ -4169,6 +4938,9 @@ def emit_stages(
                     if raw_sweep.get("continuation_seed") is not None:
                         sweep_parts.append(f"continuation_seed={_py_repr(str(raw_sweep['continuation_seed']))}")
                     e_kwargs.append(("bias_field_sweep", RawExpr(f"fm.BiasFieldSweep({', '.join(sweep_parts)})")))
+            raw_tracking = stage.get("mode_tracking")
+            if isinstance(raw_tracking, Mapping) and raw_tracking:
+                e_kwargs.append(("mode_tracking", _render_mode_tracking_call(raw_tracking, meta=meta)))
             raw_bc = (
                 stage.get("bc")
                 if stage.get("bc") is not None

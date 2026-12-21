@@ -2568,6 +2568,7 @@ def builder_overrides_from_scene_document(
                         "auto_field_schedule", "minor_loops", "record_electrical",
                         "per_layer_magnetization", "dc_bias_current", "circuit_id",
                         "bias_field_mT", "supervisor", "hysteresis_torque_tolerance",
+                        "mode_tracking",
                     )
                     if key in stage
                 },

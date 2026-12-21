@@ -42,6 +42,7 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
     router = router.merge(build_visualization_and_workspace_routes());
     router = router.merge(build_session_analysis_frequency_routes());
     router = router.merge(build_session_analysis_result_routes());
+    router = router.merge(build_parametric_cube_routes());
     router = router.merge(build_persistence_core_routes());
     router = router.merge(build_persistence_solution_and_diagnostic_routes());
 
@@ -1853,6 +1854,23 @@ fn build_session_analysis_result_routes() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/hysteresis/:stage_id/supervisor-comparison-variant",
             post(handlers::analysis::launch_supervisor_comparison_variant),
+        )
+}
+
+#[inline(never)]
+fn build_parametric_cube_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id",
+            get(handlers::analysis::get_parametric_cube_manifest),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/tensor.bin",
+            get(handlers::analysis::get_parametric_cube_tensor),
+        )
+        .route(
+            "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/mode-field",
+            get(handlers::analysis::get_parametric_cube_mode_field),
         )
 }
 

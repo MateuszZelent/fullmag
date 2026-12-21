@@ -55,6 +55,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       "fmr_spectrum",
       "fmr_field_map",
       "eigen_spectrum",
+      "parametric_cube",
       "hysteresis_loop",
       "saved_scalar_trace",
       "time_trajectory",
@@ -91,6 +92,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       "dsf_3d",
       "folder_sweep_map",
       "folder_overlay_bundle",
+      "parametric_cube",
     ],
     supportsBatchFolder: true,
     spatialCapabilities: {
@@ -141,7 +143,7 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
     order: 40,
     core: true,
     acceptsSources: ["active-study", "saved-run"],
-    acceptsDatasetKinds: ["eigen_spectrum"],
+    acceptsDatasetKinds: ["eigen_spectrum", "parametric_cube"],
     supportsBatchFolder: false,
     spatialCapabilities: {
       supports2D: true,

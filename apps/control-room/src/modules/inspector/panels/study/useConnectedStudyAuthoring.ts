@@ -82,12 +82,14 @@ import {
 } from "../StudyInspectorPanelModel";
 import {
   buildStudyPipelineStageMergePatch,
+  buildStudyPipelineSweepMergePatch,
   buildStudyStagesMergePatch,
   createDefaultStudyStageDraft,
   createStudyStageDrafts,
   validateStudyStageDraft,
   withDefaultRelaxTimestepPolicy,
   type K0ModalExecutionReadiness,
+  type StudyPipelineSweepPatchInput,
   type StudyStageDraft,
   type StudyStageDraftKind,
 } from "../StudyStageAuthoringModel";
@@ -894,6 +896,33 @@ export function useKernelStudyAuthoring(selection: Selection) {
     ],
   );
 
+  const commitSweepLoopNode = useCallback(
+    async (update: StudyPipelineSweepPatchInput): Promise<boolean> => {
+      const current = await resolveAuthoritativeScene();
+      if (!current?.scene) {
+        setLastAuthoringError("Current scene revision is unavailable.");
+        return false;
+      }
+      let request: AuthoringTransactionRequest;
+      try {
+        request = buildStudyPipelineSweepMergePatch(
+          update,
+          current.revision,
+          current.scene,
+        );
+      } catch (error) {
+        setLastAuthoringError(
+          error instanceof Error
+            ? error.message
+            : "Invalid parametric sweep loop configuration.",
+        );
+        return false;
+      }
+      return submitTransaction("Edit study sweep loop", current.scene, request);
+    },
+    [resolveAuthoritativeScene, submitTransaction],
+  );
+
   return {
     clearAuthoringError: () => setLastAuthoringError(null),
     commitExecutionProfile,
@@ -901,6 +930,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
     commitSelectedStageDraft,
     commitStageDraftList,
     commitStudyMetadata,
+    commitSweepLoopNode,
     executeSelectedStage,
     executeStudyCommand,
     executionProfileBound: scene.data ? hasStudyExecutionProfile(scene.data) : false,

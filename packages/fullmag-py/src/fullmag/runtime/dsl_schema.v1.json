@@ -10239,7 +10239,7 @@
           "validation": "Non-empty finite field list"
         },
         {
-          "annotation": "ModeTracking | None",
+          "annotation": "ModeTracking | ParametricModeTracking | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -33625,7 +33625,7 @@
       ],
       "params": [
         {
-          "annotation": "float",
+          "annotation": "float | SweepParamRef",
           "control": "scientific_number",
           "group": "representation",
           "kind": "positional_or_keyword",
@@ -33636,7 +33636,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -33647,7 +33647,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -33658,7 +33658,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -33669,7 +33669,7 @@
           "unit": "deg"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -33678,9 +33678,18 @@
           "name": "phi",
           "required": false,
           "unit": "deg"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
         }
       ],
-      "summary": "Set uniform external field **B** in Tesla.",
+      "summary": "Set uniform external field **B** in Tesla (or bind symbolic sweep references inside ``study.sweep``).",
       "surface": [
         "flat"
       ]
@@ -34910,6 +34919,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for fm.eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str | dict[str, object]",
           "control": "expression",
           "default": "free",
@@ -35143,6 +35161,15 @@
           "name": "bias_field_sweep",
           "required": false,
           "unit": "A/m"
+        },
+        {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for fm.eigenmodes_stage (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
         },
         {
           "annotation": "str | dict[str, object]",
@@ -46219,7 +46246,7 @@
       ],
       "params": [
         {
-          "annotation": "float",
+          "annotation": "float | SweepParamRef",
           "control": "scientific_number",
           "group": "representation",
           "kind": "positional_or_keyword",
@@ -46230,7 +46257,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -46241,7 +46268,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "scientific_number",
           "default_repr": "None",
           "group": "representation",
@@ -46252,7 +46279,7 @@
           "unit": "T"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -46263,7 +46290,7 @@
           "unit": "deg"
         },
         {
-          "annotation": "float | None",
+          "annotation": "float | SweepParamRef | None",
           "control": "quantity",
           "default_repr": "None",
           "group": "representation",
@@ -46272,9 +46299,18 @@
           "name": "phi",
           "required": false,
           "unit": "deg"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
         }
       ],
-      "summary": "Set uniform external field **B** in Tesla.",
+      "summary": "Set uniform external field **B** in Tesla (or bind symbolic sweep references inside ``study.sweep``).",
       "surface": [
         "study",
         "build_fn"
@@ -47530,6 +47566,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for study.eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str",
           "control": "text",
           "default": "free",
@@ -48378,6 +48423,77 @@
         }
       ],
       "summary": "Configure smart GPU selection and allocation policy in canonical ProblemIR.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.h_ext": {
+      "aliases": [
+        "StudyBuilder.h_ext"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.h_ext",
+      "name": "h_ext",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "float | SweepParamRef",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Hx parameter for study.h_ext (float | SweepParamRef).",
+          "name": "hx",
+          "required": true
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Hy parameter for study.h_ext (float | SweepParamRef | None).",
+          "name": "hy",
+          "required": false
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Hz parameter for study.h_ext (float | SweepParamRef | None).",
+          "name": "hz",
+          "required": false
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Theta rad parameter for study.h_ext (rad).",
+          "name": "theta_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float | SweepParamRef | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phi rad parameter for study.h_ext (rad).",
+          "name": "phi_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        }
+      ],
+      "summary": "Configure or invoke StudyBuilder.h_ext in the Fullmag Python DSL.",
       "surface": [
         "study",
         "build_fn"
@@ -51255,6 +51371,15 @@
           "unit": "A/m"
         },
         {
+          "annotation": "ModeTracking | ParametricModeTracking | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mode tracking parameter for study.stages.add_eigenmodes (ModeTracking | ParametricModeTracking | None).",
+          "name": "mode_tracking",
+          "required": false
+        },
+        {
           "annotation": "str | dict[str, object]",
           "control": "expression",
           "default": "free",
@@ -54090,6 +54215,134 @@
         "build_fn"
       ]
     },
+    "study.sweep": {
+      "aliases": [
+        "StudyBuilder.sweep"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.sweep",
+      "name": "sweep",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[SweepAxis]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Axes parameter for study.sweep (Sequence[SweepAxis]).",
+          "name": "axes",
+          "required": true,
+          "unit": "1"
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "product",
+          "default_repr": "'product'",
+          "kind": "keyword_only",
+          "meaning": "Combinator parameter for study.sweep (str).",
+          "name": "combinator",
+          "required": false
+        },
+        {
+          "annotation": "str | SweepStatePolicy",
+          "control": "expression",
+          "default": "independent",
+          "default_repr": "'independent'",
+          "kind": "keyword_only",
+          "meaning": "State policy parameter for study.sweep (str | SweepStatePolicy).",
+          "name": "state_policy",
+          "required": false
+        },
+        {
+          "annotation": "FieldRetention | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field retention parameter for study.sweep (FieldRetention | None).",
+          "name": "field_retention",
+          "required": false
+        },
+        {
+          "annotation": "AdaptiveBisectionPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Adaptive bisection parameter for study.sweep (AdaptiveBisectionPolicy | None).",
+          "name": "adaptive_bisection",
+          "required": false
+        },
+        {
+          "annotation": "SweepComputeRouting | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Compute routing parameter for study.sweep (SweepComputeRouting | None).",
+          "name": "compute_routing",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Label parameter for study.sweep (str | None).",
+          "name": "label",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "keyword_only",
+          "meaning": "Enable or disable this feature or stage.",
+          "name": "enabled",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Notes parameter for study.sweep (str | None).",
+          "name": "notes",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default": "script_imported",
+          "default_repr": "'script_imported'",
+          "kind": "keyword_only",
+          "meaning": "Source entity, surface, or equilibrium source.",
+          "name": "source",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Invalidation scope parameter for study.sweep (str | None).",
+          "name": "invalidation_scope",
+          "required": false
+        }
+      ],
+      "summary": "Declare a structured parametric study loop (``study_pipeline.v3``).",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.tableadd": {
       "aliases": [
         "StudyBuilder.tableadd"
@@ -54868,7 +55121,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:292",
+      "description": "Promoted choices from fullmag/world.py:306",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -54912,7 +55165,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:289",
+      "description": "Promoted choices from fullmag/world.py:303",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -54990,7 +55243,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:500",
+      "description": "Promoted choices from fullmag/model/study.py:501",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -55004,7 +55257,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:499",
+      "description": "Promoted choices from fullmag/model/study.py:500",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -55016,7 +55269,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3719",
+      "description": "Promoted choices from fullmag/model/study.py:3726",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -55028,7 +55281,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3718",
+      "description": "Promoted choices from fullmag/model/study.py:3725",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -55118,7 +55371,7 @@
       ]
     },
     "SUPPORTED_EIGEN_DAMPING_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:60",
+      "description": "Promoted choices from fullmag/model/study.py:61",
       "id": "SUPPORTED_EIGEN_DAMPING_POLICIES",
       "labels": {
         "ignore": "Ignore Damping (Conservative)",
@@ -55130,7 +55383,7 @@
       ]
     },
     "SUPPORTED_EIGEN_NORMALIZATIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:59",
+      "description": "Promoted choices from fullmag/model/study.py:60",
       "id": "SUPPORTED_EIGEN_NORMALIZATIONS",
       "labels": {
         "unit_l2": "Unit L2 Norm",
@@ -55142,7 +55395,7 @@
       ]
     },
     "SUPPORTED_EIGEN_OPERATORS": {
-      "description": "Promoted choices from fullmag/model/study.py:56",
+      "description": "Promoted choices from fullmag/model/study.py:57",
       "id": "SUPPORTED_EIGEN_OPERATORS",
       "labels": {
         "full_2x2": "Full 2x2 Linearized Operator",
@@ -55154,7 +55407,7 @@
       ]
     },
     "SUPPORTED_EIGEN_TARGETS": {
-      "description": "Promoted choices from fullmag/model/study.py:57",
+      "description": "Promoted choices from fullmag/model/study.py:58",
       "id": "SUPPORTED_EIGEN_TARGETS",
       "labels": {
         "frequency_window": "Frequency Window",
@@ -55168,7 +55421,7 @@
       ]
     },
     "SUPPORTED_ELASTIC_KINEMATICS": {
-      "description": "Promoted choices from fullmag/model/study.py:72",
+      "description": "Promoted choices from fullmag/model/study.py:73",
       "id": "SUPPORTED_ELASTIC_KINEMATICS",
       "labels": {
         "green_lagrange": "Green Lagrange",
@@ -55180,7 +55433,7 @@
       ]
     },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
-      "description": "Promoted choices from fullmag/model/study.py:58",
+      "description": "Promoted choices from fullmag/model/study.py:59",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
       "labels": {
         "artifact": "Artifact",
@@ -55194,7 +55447,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:385",
+      "description": "Promoted choices from fullmag/model/study.py:386",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -55210,7 +55463,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:200",
+      "description": "Promoted choices from fullmag/model/study.py:201",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -55224,7 +55477,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:247",
+      "description": "Promoted choices from fullmag/model/study.py:248",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55242,7 +55495,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:235",
+      "description": "Promoted choices from fullmag/model/study.py:236",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55268,7 +55521,7 @@
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3831",
+      "description": "Promoted choices from fullmag/model/study.py:3838",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -55286,7 +55539,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:403",
+      "description": "Promoted choices from fullmag/model/study.py:404",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -55302,7 +55555,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:396",
+      "description": "Promoted choices from fullmag/model/study.py:397",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -55320,7 +55573,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:391",
+      "description": "Promoted choices from fullmag/model/study.py:392",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -55334,7 +55587,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:409",
+      "description": "Promoted choices from fullmag/model/study.py:410",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -55348,7 +55601,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:414",
+      "description": "Promoted choices from fullmag/model/study.py:415",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -55366,7 +55619,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3817",
+      "description": "Promoted choices from fullmag/model/study.py:3824",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55450,7 +55703,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:197",
+      "description": "Promoted choices from fullmag/model/study.py:198",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -55466,7 +55719,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:73",
+      "description": "Promoted choices from fullmag/model/study.py:74",
       "id": "SUPPORTED_MECHANICAL_LAYOUTS",
       "labels": {
         "lebedev_4grid": "Lebedev 4grid"
@@ -55476,7 +55729,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SCHEMES": {
-      "description": "Promoted choices from fullmag/model/study.py:64",
+      "description": "Promoted choices from fullmag/model/study.py:65",
       "id": "SUPPORTED_MECHANICAL_SCHEMES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55496,7 +55749,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SOLVERS": {
-      "description": "Promoted choices from fullmag/model/study.py:63",
+      "description": "Promoted choices from fullmag/model/study.py:64",
       "id": "SUPPORTED_MECHANICAL_SOLVERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55524,7 +55777,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3838",
+      "description": "Promoted choices from fullmag/model/study.py:3845",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55538,7 +55791,7 @@
       ]
     },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
-      "description": "Promoted choices from fullmag/model/study.py:40",
+      "description": "Promoted choices from fullmag/model/study.py:41",
       "id": "SUPPORTED_RELAXATION_ALGORITHMS",
       "labels": {
         "llg_overdamped": "LLG Overdamped Dynamics",
@@ -55554,7 +55807,7 @@
       ]
     },
     "SUPPORTED_RELAX_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:61",
+      "description": "Promoted choices from fullmag/model/study.py:62",
       "id": "SUPPORTED_RELAX_MECHANICS",
       "labels": {
         "none": "None",
@@ -55568,7 +55821,7 @@
       ]
     },
     "SUPPORTED_RUN_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:62",
+      "description": "Promoted choices from fullmag/model/study.py:63",
       "id": "SUPPORTED_RUN_MECHANICS",
       "labels": {
         "elastodynamics": "Full Elastodynamics",
@@ -55584,7 +55837,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:231",
+      "description": "Promoted choices from fullmag/model/study.py:232",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -55596,7 +55849,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:207",
+      "description": "Promoted choices from fullmag/model/study.py:208",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -55622,7 +55875,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:218",
+      "description": "Promoted choices from fullmag/model/study.py:219",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -55652,7 +55905,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:201",
+      "description": "Promoted choices from fullmag/model/study.py:202",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -55668,7 +55921,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:222",
+      "description": "Promoted choices from fullmag/model/study.py:223",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -55688,7 +55941,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:230",
+      "description": "Promoted choices from fullmag/model/study.py:231",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -55700,7 +55953,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:196",
+      "description": "Promoted choices from fullmag/model/study.py:197",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -55718,7 +55971,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3825",
+      "description": "Promoted choices from fullmag/model/study.py:3832",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -55734,7 +55987,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3824",
+      "description": "Promoted choices from fullmag/model/study.py:3831",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -55748,7 +56001,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:439",
+      "description": "Promoted choices from fullmag/model/study.py:440",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -55852,7 +56105,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:280",
+      "description": "Promoted choices from fullmag/world.py:294",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -55874,7 +56127,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:291",
+      "description": "Promoted choices from fullmag/world.py:305",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -55894,7 +56147,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:290",
+      "description": "Promoted choices from fullmag/world.py:304",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -55910,7 +56163,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:279",
+      "description": "Promoted choices from fullmag/world.py:293",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -56215,6 +56468,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "14f5302f92893352518a602d644b6af4a648cdfa8811d915c158d62f16c47b2e",
+  "schema_sha256": "9f43077fdcc9d5491c253770eab5e40985274ae33d275a25633cd9173776384c",
   "schema_version": "dsl_schema.v1"
 }

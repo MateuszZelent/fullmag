@@ -322,6 +322,29 @@ class FuncDefStmt:
 
 
 @dataclass(frozen=True)
+class WithStmt:
+    """Python ``with <context_expr> [as <as_name>]:`` block containing nested StatementIR nodes."""
+
+    context_expr: object
+    as_name: str | None = None
+    body: tuple[StatementNode, ...] = ()
+    comment: str | None = None
+    meta: StatementMeta = field(
+        default_factory=lambda: StatementMeta(domain="stages")
+    )
+
+    def __post_init__(self) -> None:
+        if self.as_name is not None and (
+            not isinstance(self.as_name, str) or not self.as_name.isidentifier()
+        ):
+            raise ValueError(
+                f"WithStmt.as_name must be a valid identifier or None, got {self.as_name!r}"
+            )
+        if not isinstance(self.body, tuple):
+            object.__setattr__(self, "body", tuple(self.body))
+
+
+@dataclass(frozen=True)
 class CommentBanner:
     """Section banner or explanatory comment line(s)."""
 
@@ -353,6 +376,7 @@ StatementNode = Union[
     CallStmt,
     MethodChainStmt,
     FuncDefStmt,
+    WithStmt,
     CommentBanner,
     MetadataTrailer,
 ]
@@ -553,6 +577,7 @@ __all__ = [
     "StyleHints",
     "SurfaceKind",
     "UNSET",
+    "WithStmt",
     "format_compact_roundtrip",
     "format_float_roundtrip",
     "format_literal",

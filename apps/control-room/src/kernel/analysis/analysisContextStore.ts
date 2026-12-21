@@ -72,6 +72,7 @@ export const DEFAULT_ANALYSIS_CONTEXT_STATE: AnalysisContextState = {
   viewSurface: "charts",
   splitMode: "solo",
   activeDerivedDatasetId: null,
+  parametricCubeDatasetId: null,
   activeResultFieldRef: null,
   secondaryResultFieldRef: null,
   focus: null,
@@ -93,6 +94,7 @@ export interface ApplyOpenTargetInput {
   readonly source: AnalysisSource;
   readonly moduleId: AnalyzeModuleId;
   readonly derivedDatasetId?: string | null;
+  readonly parametricCubeDatasetId?: string | null;
   readonly focus?: AnalysisFocus | null;
   readonly viewSurface?: AnalyzeViewSurface;
   readonly splitMode?: AnalyzeSplitMode;
@@ -227,7 +229,9 @@ export class AnalysisContextStore {
     this.commit({
       ...this.state,
       activeSource: source,
-      ...(sourceChanged && !options.preserveDerived ? { activeDerivedDatasetId: null } : {}),
+      ...(sourceChanged && !options.preserveDerived
+        ? { activeDerivedDatasetId: null, parametricCubeDatasetId: null }
+        : {}),
       ...(sourceChanged && !options.preserveField
         ? {
             activeResultFieldRef: null,
@@ -298,6 +302,12 @@ export class AnalysisContextStore {
   setActiveDerivedDatasetId(activeDerivedDatasetId: string | null): void {
     if (this.state.activeDerivedDatasetId === activeDerivedDatasetId) return;
     this.commit({ ...this.state, activeDerivedDatasetId });
+  }
+
+  setParametricCubeDatasetId(parametricCubeDatasetId: string | null): void {
+    const normalized = parametricCubeDatasetId?.trim() || null;
+    if ((this.state.parametricCubeDatasetId ?? null) === normalized) return;
+    this.commit({ ...this.state, parametricCubeDatasetId: normalized });
   }
 
   setActiveResultFieldRef(activeResultFieldRef: ActiveResultFieldRef | null): void {
@@ -492,6 +502,12 @@ export class AnalysisContextStore {
           : sourceChanged
             ? null
             : this.state.activeDerivedDatasetId,
+      parametricCubeDatasetId:
+        input.parametricCubeDatasetId !== undefined
+          ? input.parametricCubeDatasetId
+          : sourceChanged
+            ? null
+            : (this.state.parametricCubeDatasetId ?? null),
       focus:
         input.focus !== undefined
           ? input.focus

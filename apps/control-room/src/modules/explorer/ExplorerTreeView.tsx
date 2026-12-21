@@ -265,6 +265,7 @@ interface ExplorerTreeRowModel {
   depth: number;
   expanded: boolean;
   hasChildren: boolean;
+  loopRailGuideIndices: readonly number[];
   node: ExplorerNode;
 }
 
@@ -342,16 +343,42 @@ export function flattenVisibleExplorerRows(
   nodes: readonly ExplorerNode[],
   expandedIds: ReadonlySet<string>,
   depth = 0,
+  activeLoopGuides: readonly number[] = [],
 ): ExplorerTreeRowModel[] {
   const rows: ExplorerTreeRowModel[] = [];
 
   for (const node of nodes) {
     const hasChildren = Boolean(node.children?.length);
     const expanded = hasChildren && expandedIds.has(node.id);
-    rows.push({ depth, expanded, hasChildren, node });
+    const isSweepLoop = node.kind === "study.stage.sweep_loop";
+    const rowLoopGuides = isSweepLoop
+      ? activeLoopGuides
+      : activeLoopGuides.length > 0
+        ? activeLoopGuides
+        : typeof node.loopRailDepth === "number" && node.loopRailDepth > 0
+          ? Array.from(
+              { length: Math.min(node.loopRailDepth, 4) },
+              (_, idx) => Math.max(0, depth - Math.min(node.loopRailDepth!, 4) + idx),
+            )
+          : [];
+    const childLoopGuides = isSweepLoop
+      ? [...activeLoopGuides, depth]
+      : activeLoopGuides;
+    rows.push({
+      depth,
+      expanded,
+      hasChildren,
+      loopRailGuideIndices: rowLoopGuides,
+      node,
+    });
     if (expanded && node.children) {
       rows.push(
-        ...flattenVisibleExplorerRows(node.children, expandedIds, depth + 1),
+        ...flattenVisibleExplorerRows(
+          node.children,
+          expandedIds,
+          depth + 1,
+          childLoopGuides,
+        ),
       );
     }
   }
@@ -491,6 +518,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   focusable,
   hasChildren,
   kernel,
+  loopRailGuideIndices,
   moduleId,
   multiSelected,
   node,
@@ -506,6 +534,7 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   focusable: boolean;
   hasChildren: boolean;
   kernel: KernelApi;
+  loopRailGuideIndices: readonly number[];
   moduleId: ModuleId;
   multiSelected: boolean;
   node: ExplorerNode;
@@ -667,14 +696,19 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
   const clickable =
     selectable || (node.kind === "model.results.shortcut" && Boolean(node.stageResultLink));
 
+  const loopRailDepth = Math.min(loopRailGuideIndices.length, 4);
+
   const row = (
     <div
       className={cn(
         "fm-explorer-tree-row",
         node.activeAnalysisField && "fm-explorer-tree-row--active-analysis-field",
+        loopRailDepth > 0 && "fm-explorer-tree-row--loop-rail",
+        node.kind === "study.stage.sweep_loop" && "fm-explorer-tree-row--sweep-loop",
         explorerStatusClassName(node.status),
       )}
       data-active={active}
+      data-loop-rail-depth={loopRailDepth > 0 ? loopRailDepth : undefined}
       data-multi-selected={multiSelected ? "true" : undefined}
       data-active-analysis-field={node.activeAnalysisField ? "true" : undefined}
       data-node-id={node.id}
@@ -733,6 +767,23 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
               aria-hidden="true"
               className="fm-explorer-tree-guide"
               style={{ left: `calc(var(--fm-space-1) + ${i} * var(--fm-tree-indent) + var(--fm-tree-guide-offset))` } as CSSProperties}
+            />
+          ))
+        : null}
+      {loopRailDepth > 0
+        ? loopRailGuideIndices.slice(0, 4).map((guideIndex, railIdx) => (
+            <span
+              key={`loop-rail-${guideIndex}`}
+              aria-hidden="true"
+              className={cn(
+                "fm-explorer-tree-loop-rail",
+                railIdx > 0 && "fm-explorer-tree-loop-rail--nested",
+              )}
+              data-rail-guide-index={guideIndex}
+              data-rail-level={railIdx + 1}
+              style={{
+                left: `calc(var(--fm-space-1) + ${guideIndex} * var(--fm-tree-indent) + var(--fm-tree-guide-offset) - 1px)`,
+              } as CSSProperties}
             />
           ))
         : null}
@@ -1018,7 +1069,7 @@ export function ExplorerTreeView({
             style={{ height: visibleRows.topPadding }}
           />
         ) : null}
-        {visibleRows.rows.map(({ depth, expanded, hasChildren, node }) => {
+        {visibleRows.rows.map(({ depth, expanded, hasChildren, loopRailGuideIndices, node }) => {
           const isObjectRoot = node.kind === "object.root" && Boolean(node.objectId);
           const multiSelected =
             isObjectRoot &&
@@ -1046,6 +1097,7 @@ export function ExplorerTreeView({
               focusable={focusableRowId === node.id}
               hasChildren={hasChildren}
               kernel={kernel}
+              loopRailGuideIndices={loopRailGuideIndices}
               moduleId={moduleId}
               multiSelected={multiSelected}
               node={node}

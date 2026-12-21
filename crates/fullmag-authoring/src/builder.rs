@@ -1,6 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use fullmag_ir::{
+    AdaptiveBisectionPolicyIR, ModalFieldRetentionKind, ModalFieldRetentionPolicy, PortCarryRule,
+    SweepInitialStateSeed, SweepInvalidationScope, SweepStatePolicy,
+};
+
+pub const STUDY_PIPELINE_VERSION_V3: &str = "study_pipeline.v3";
+
+/// Hard upper bound on sample points produced by a single sweep axis generator,
+/// preventing unbounded heap allocation from untrusted JSON counts.
+pub const MAX_SWEEP_AXIS_SAMPLES: usize = 10_000;
+
+/// Canonical SI unit strings permitted on `SweepAxisSpec::si_unit` (spec §2.2).
+/// Display-only units (such as `"T"`, `"mT"`, `"GHz"`, `"deg"`) belong strictly
+/// in `display_unit`.
+pub const CANONICAL_SWEEP_SI_UNITS: &[&str] = &[
+    "A/m", "rad/m", "Hz", "rad", "m", "A/m^2", "J/m^3", "J/m^2", "K", "1",
+];
 
 use crate::scene::{
     MagnetizationMapping, SceneMaterialParameterAssignment, SceneObjectRegion, TextureTransform3D,
@@ -525,11 +543,554 @@ pub struct StageGroupNode {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SweepAxisGenerator {
+    Linspace {
+        start_si: f64,
+        stop_si: f64,
+        count: usize,
+    },
+    Logspace {
+        start_si: f64,
+        stop_si: f64,
+        count: usize,
+    },
+    ExplicitList {
+        values_si: Vec<f64>,
+    },
+    SymmetricLoop {
+        peak_si: f64,
+        points_per_branch: usize,
+    },
+}
+
+impl SweepAxisGenerator {
+    /// Compute the deterministic sample count produced by this generator and
+    /// enforce `1..=MAX_SWEEP_AXIS_SAMPLES` before any allocation occurs.
+    pub fn expected_len(&self) -> Result<usize, String> {
+        let len = match self {
+            Self::Linspace { count, .. } => {
+                if *count == 0 {
+                    return Err("linspace count must be >= 1".to_string());
+                }
+                *count
+            }
+            Self::Logspace { count, .. } => {
+                if *count == 0 {
+                    return Err("logspace count must be >= 1".to_string());
+                }
+                *count
+            }
+            Self::ExplicitList { values_si } => {
+                if values_si.is_empty() {
+                    return Err("explicit_list values_si must not be empty".to_string());
+                }
+                values_si.len()
+            }
+            Self::SymmetricLoop {
+                points_per_branch, ..
+            } => {
+                if *points_per_branch < 2 {
+                    return Err("symmetric_loop points_per_branch must be >= 2".to_string());
+                }
+                points_per_branch
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| "symmetric_loop length overflow".to_string())?
+            }
+        };
+        if len > MAX_SWEEP_AXIS_SAMPLES {
+            return Err(format!(
+                "sweep axis generator sample count {len} exceeds maximum allowed {MAX_SWEEP_AXIS_SAMPLES}"
+            ));
+        }
+        Ok(len)
+    }
+
+    /// Expand this axis generator deterministically into SI sample coordinates,
+    /// preserving declared scan order (including descending scans and single-point scans).
+    pub fn expand_values_si(&self) -> Result<Vec<f64>, String> {
+        let expected_len = self.expected_len()?;
+        match self {
+            Self::Linspace {
+                start_si,
+                stop_si,
+                count,
+            } => {
+                if !start_si.is_finite() || !stop_si.is_finite() {
+                    return Err("linspace start_si and stop_si must be finite".to_string());
+                }
+                if *count == 1 {
+                    return Ok(vec![*start_si]);
+                }
+                let denom = (*count - 1) as f64;
+                let mut out = Vec::with_capacity(expected_len);
+                for i in 0..*count {
+                    let value = if i == 0 {
+                        *start_si
+                    } else if i + 1 == *count {
+                        *stop_si
+                    } else {
+                        *start_si + (*stop_si - *start_si) * (i as f64 / denom)
+                    };
+                    if !value.is_finite() {
+                        return Err(format!("linspace produced non-finite value at index {i}"));
+                    }
+                    out.push(value);
+                }
+                Ok(out)
+            }
+            Self::Logspace {
+                start_si,
+                stop_si,
+                count,
+            } => {
+                if !start_si.is_finite() || !stop_si.is_finite() {
+                    return Err("logspace start_si and stop_si must be finite".to_string());
+                }
+                if *start_si <= 0.0 || *stop_si <= 0.0 {
+                    return Err(
+                        "logspace start_si and stop_si must be strictly positive".to_string()
+                    );
+                }
+                if *count == 1 {
+                    return Ok(vec![*start_si]);
+                }
+                let log_start = start_si.ln();
+                let log_stop = stop_si.ln();
+                let denom = (*count - 1) as f64;
+                let mut out = Vec::with_capacity(expected_len);
+                for i in 0..*count {
+                    let value = if i == 0 {
+                        *start_si
+                    } else if i + 1 == *count {
+                        *stop_si
+                    } else {
+                        (log_start + (log_stop - log_start) * (i as f64 / denom)).exp()
+                    };
+                    if !value.is_finite() {
+                        return Err(format!("logspace produced non-finite value at index {i}"));
+                    }
+                    out.push(value);
+                }
+                Ok(out)
+            }
+            Self::ExplicitList { values_si } => {
+                for (i, value) in values_si.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "explicit_list values_si[{i}] must be finite"
+                        ));
+                    }
+                }
+                Ok(values_si.clone())
+            }
+            Self::SymmetricLoop {
+                peak_si,
+                points_per_branch,
+            } => {
+                if !peak_si.is_finite() || *peak_si <= 0.0 {
+                    return Err(
+                        "symmetric_loop peak_si must be finite and strictly positive".to_string(),
+                    );
+                }
+                let denom = (*points_per_branch - 1) as f64;
+                let mut out = Vec::with_capacity(expected_len);
+                // Descending branch: +peak_si -> -peak_si (factored to avoid 2.0 * peak_si overflow)
+                for i in 0..*points_per_branch {
+                    let value = if i == 0 {
+                        *peak_si
+                    } else if i + 1 == *points_per_branch {
+                        -*peak_si
+                    } else {
+                        *peak_si * (1.0 - 2.0 * (i as f64 / denom))
+                    };
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "symmetric_loop produced non-finite value at descending index {i}"
+                        ));
+                    }
+                    out.push(value);
+                }
+                // Ascending branch: -peak_si -> +peak_si (skipping duplicate turnaround vertex)
+                for i in 1..*points_per_branch {
+                    let value = if i + 1 == *points_per_branch {
+                        *peak_si
+                    } else {
+                        *peak_si * (2.0 * (i as f64 / denom) - 1.0)
+                    };
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "symmetric_loop produced non-finite value at ascending index {i}"
+                        ));
+                    }
+                    out.push(value);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct SweepAxisSpec {
+    pub name: String,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    pub generator: SweepAxisGenerator,
+    pub si_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_unit: Option<String>,
+    #[serde(default)]
+    pub values_si: Vec<f64>,
+}
+
+impl SweepAxisSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut chars = self.name.chars();
+        let valid_name = match chars.next() {
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        };
+        if !valid_name {
+            return Err(format!(
+                "sweep axis name '{}' must be a valid ASCII identifier",
+                self.name
+            ));
+        }
+        if self.target_path.trim().is_empty() {
+            return Err(format!(
+                "sweep axis '{}' target_path must not be empty",
+                self.name
+            ));
+        }
+        if !CANONICAL_SWEEP_SI_UNITS.contains(&self.si_unit.as_str()) {
+            return Err(format!(
+                "sweep axis '{}' si_unit '{}' is not a canonical SI unit (allowed: {}; display-only units belong in display_unit)",
+                self.name,
+                self.si_unit,
+                CANONICAL_SWEEP_SI_UNITS.join(", ")
+            ));
+        }
+        if self.values_si.is_empty() {
+            return Err(format!(
+                "sweep axis '{}' values_si must not be empty",
+                self.name
+            ));
+        }
+        let expected_len = self
+            .generator
+            .expected_len()
+            .map_err(|err| format!("sweep axis '{}' generator error: {err}", self.name))?;
+        if self.values_si.len() != expected_len {
+            return Err(format!(
+                "sweep axis '{}' values_si length {} does not match generator length {}",
+                self.name,
+                self.values_si.len(),
+                expected_len
+            ));
+        }
+        let expected = self
+            .generator
+            .expand_values_si()
+            .map_err(|err| format!("sweep axis '{}' generator error: {err}", self.name))?;
+        for (idx, (actual, exp)) in self.values_si.iter().zip(expected.iter()).enumerate() {
+            if !actual.is_finite() {
+                return Err(format!(
+                    "sweep axis '{}' values_si[{idx}] must be finite",
+                    self.name
+                ));
+            }
+            let tol = 1.0e-12 * 1.0_f64.max(exp.abs());
+            if (actual - exp).abs() > tol {
+                return Err(format!(
+                    "sweep axis '{}' values_si[{idx}] ({actual}) does not match generator sample ({exp}) within tolerance {tol}",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepCombinator {
+    #[default]
+    Product,
+    Zip,
+}
+
+fn default_sweep_compute_routing_target() -> String {
+    "local".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SweepComputeRoutingSpec {
+    #[serde(default = "default_sweep_compute_routing_target")]
+    pub default: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_kind_routes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workers: Option<u32>,
+}
+
+impl Default for SweepComputeRoutingSpec {
+    fn default() -> Self {
+        Self {
+            default: default_sweep_compute_routing_target(),
+            stage_kind_routes: BTreeMap::new(),
+            max_workers: None,
+        }
+    }
+}
+
+impl SweepComputeRoutingSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.default.trim().is_empty() {
+            return Err("compute_routing.default must not be empty".to_string());
+        }
+        for (stage_kind, route) in &self.stage_kind_routes {
+            if stage_kind.trim().is_empty() || route.trim().is_empty() {
+                return Err(
+                    "compute_routing.stage_kind_routes keys and targets must not be empty"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(workers) = self.max_workers {
+            if !(1..=32).contains(&workers) {
+                return Err(format!(
+                    "compute_routing.max_workers must be in 1..=32, got {workers}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct SweepLoopNode {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StudyPipelineNodeSource>,
+    pub axes: Vec<SweepAxisSpec>,
+    #[serde(default)]
+    pub combinator: SweepCombinator,
+    pub state_policy: SweepStatePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidation_scope: Option<SweepInvalidationScope>,
+    #[serde(default)]
+    pub field_retention: ModalFieldRetentionPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_bisection: Option<AdaptiveBisectionPolicyIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_routing: Option<SweepComputeRoutingSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<StudyPipelineNode>,
+}
+
+impl SweepLoopNode {
+    /// Count combinations formed by this loop's own axes and combinator.
+    pub fn axis_case_count(&self) -> Result<usize, String> {
+        if self.axes.is_empty() {
+            return Err(format!("sweep '{}' must declare at least one axis", self.id));
+        }
+        match self.combinator {
+            SweepCombinator::Product => {
+                let mut total = 1_usize;
+                for axis in &self.axes {
+                    let len = axis.values_si.len();
+                    if len == 0 {
+                        return Err(format!(
+                            "sweep '{}' axis '{}' must have at least one sample",
+                            self.id, axis.name
+                        ));
+                    }
+                    total = total.checked_mul(len).ok_or_else(|| {
+                        format!("sweep '{}' case count overflowed usize", self.id)
+                    })?;
+                }
+                Ok(total)
+            }
+            SweepCombinator::Zip => {
+                let expected = self.axes[0].values_si.len();
+                if expected == 0 {
+                    return Err(format!(
+                        "sweep '{}' axis '{}' must have at least one sample",
+                        self.id, self.axes[0].name
+                    ));
+                }
+                for axis in &self.axes[1..] {
+                    if axis.values_si.len() != expected {
+                        return Err(format!(
+                            "sweep '{}' zip combinator requires equal axis lengths: expected {expected}, axis '{}' has {}",
+                            self.id,
+                            axis.name,
+                            axis.values_si.len()
+                        ));
+                    }
+                }
+                Ok(expected)
+            }
+        }
+    }
+
+    fn enabled_nested_sweeps(&self) -> Vec<&SweepLoopNode> {
+        fn collect<'a>(nodes: &'a [StudyPipelineNode], out: &mut Vec<&'a SweepLoopNode>) {
+            for node in nodes {
+                match node {
+                    StudyPipelineNode::Sweep(child) if child.enabled => out.push(child),
+                    StudyPipelineNode::Group(group) if group.enabled => {
+                        collect(&group.children, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.children, &mut out);
+        out
+    }
+
+    /// Count total expanded cases across this loop and any enabled nested sweep child.
+    /// Rejects multiple sibling nested sweeps at the same level consistently with the DAG planner.
+    pub fn total_case_count(&self) -> Result<usize, String> {
+        let local = self.axis_case_count()?;
+        let nested = self.enabled_nested_sweeps();
+        if nested.len() > 1 {
+            return Err(format!(
+                "sweep '{}' contains {} enabled sibling nested sweeps; at most 1 nested sweep per level is supported",
+                self.id,
+                nested.len()
+            ));
+        }
+        let multiplier = match nested.first() {
+            Some(child) => child.total_case_count()?,
+            None => 1,
+        };
+        local
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("sweep '{}' total case count overflowed usize", self.id))
+    }
+
+    /// Structural and parameter-domain validation of a `SweepLoopNode`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty()
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "sweep id '{}' must be non-empty and match [a-zA-Z0-9_-]+",
+                self.id
+            ));
+        }
+        if self.label.trim().is_empty() {
+            return Err(format!("sweep '{}' label must not be empty", self.id));
+        }
+        if self.axes.is_empty() {
+            return Err(format!("sweep '{}' must declare at least one axis", self.id));
+        }
+        let mut seen_axes = BTreeSet::new();
+        for axis in &self.axes {
+            axis.validate()?;
+            if !seen_axes.insert(axis.name.as_str()) {
+                return Err(format!(
+                    "sweep '{}' declares duplicate axis name '{}'",
+                    self.id, axis.name
+                ));
+            }
+        }
+        let _ = self.axis_case_count()?;
+        match &self.state_policy {
+            SweepStatePolicy::Independent { seed } => {
+                seed.validate()?;
+            }
+            SweepStatePolicy::Continuation {
+                carry_ports,
+                rollback_supervisor,
+            } => {
+                for rule in carry_ports {
+                    rule.validate()?;
+                }
+                if let Some(supervisor) = rollback_supervisor {
+                    let mut errs = Vec::new();
+                    supervisor.validate("state_policy.rollback_supervisor", &mut errs);
+                    if !errs.is_empty() {
+                        return Err(errs.join("; "));
+                    }
+                }
+            }
+            SweepStatePolicy::PipelinedContinuation {
+                carry_ports,
+                rollback_supervisor,
+                sequential_prefix_until_stage_id,
+            } => {
+                if sequential_prefix_until_stage_id.trim().is_empty() {
+                    return Err(format!(
+                        "sweep '{}' pipelined_continuation requires non-empty sequential_prefix_until_stage_id",
+                        self.id
+                    ));
+                }
+                for rule in carry_ports {
+                    rule.validate()?;
+                }
+                if let Some(supervisor) = rollback_supervisor {
+                    let mut errs = Vec::new();
+                    supervisor.validate("state_policy.rollback_supervisor", &mut errs);
+                    if !errs.is_empty() {
+                        return Err(errs.join("; "));
+                    }
+                }
+            }
+        }
+        self.field_retention.validate()?;
+        if let Some(bisection) = &self.adaptive_bisection {
+            bisection.validate()?;
+        }
+        if let Some(routing) = &self.compute_routing {
+            routing.validate()?;
+        }
+        if self.children.is_empty() {
+            return Err(format!(
+                "sweep '{}' must contain at least one child node",
+                self.id
+            ));
+        }
+        let nested = self.enabled_nested_sweeps();
+        if nested.len() > 1 {
+            return Err(format!(
+                "sweep '{}' contains {} enabled sibling nested sweeps; at most 1 nested sweep per level is supported",
+                self.id,
+                nested.len()
+            ));
+        }
+        if let Some(child) = nested.first() {
+            child.validate()?;
+        }
+        let _ = self.total_case_count()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "node_kind", rename_all = "snake_case")]
 pub enum StudyPipelineNode {
     Primitive(PrimitiveStageNode),
     Macro(MacroStageNode),
     Group(StageGroupNode),
+    Sweep(SweepLoopNode),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -2005,7 +2566,9 @@ mod tests {
             .iter()
             .map(|node| match node {
                 StudyPipelineNode::Primitive(node) => node.stage_kind,
-                StudyPipelineNode::Macro(_) | StudyPipelineNode::Group(_) => {
+                StudyPipelineNode::Macro(_)
+                | StudyPipelineNode::Group(_)
+                | StudyPipelineNode::Sweep(_) => {
                     panic!("expected primitive stage")
                 }
             })

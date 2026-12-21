@@ -318,3 +318,104 @@
 .fm-compute-engine-chip--warn .fm-compute-engine-chip__dot {
   background: var(--fm-warning);
 }
+
+/* Parametric Study Sweep — PCSS Parallel Pool section */
+.fm-ce__sweep {
+  display: grid;
+  gap: var(--fm-space-3);
+  padding: var(--fm-space-3);
+  border-radius: var(--fm-radius-section);
+  border: 1px solid color-mix(in oklab, var(--fm-hue-study) 36%, var(--fm-border-subtle));
+  background: color-mix(in oklab, var(--fm-hue-study) 5%, var(--fm-section-bg));
+  min-width: 0;
+}
+
+.fm-ce__sweep-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+}
+
+.fm-ce__sweep-title {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fm-space-2);
+  min-width: 0;
+}
+
+.fm-ce__sweep-title > svg {
+  margin-top: 2px;
+  color: var(--fm-hue-study);
+}
+
+.fm-ce__sweep-preview {
+  display: grid;
+  gap: var(--fm-space-1-5);
+  padding: var(--fm-space-2) var(--fm-space-3);
+  border-radius: var(--fm-radius-field);
+  border: 1px solid var(--fm-border-subtle);
+  background: var(--fm-field-bg);
+}
+
+.fm-ce__sweep-preview[data-clamped] {
+  border-color: color-mix(in oklab, var(--fm-warning) 50%, var(--fm-border-subtle));
+  background: color-mix(in oklab, var(--fm-warning) 8%, var(--fm-field-bg));
+}
+
+.fm-ce__sweep-preview-row {
+  display: flex;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-ce__sweep-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--fm-space-1-5);
+}
+
+.fm-ce__sweep-clamp-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fm-space-1-5);
+  color: var(--fm-warning-text);
+}
+
+.fm-ce__sweep-clamp-note > svg {
+  margin-top: 2px;
+  color: var(--fm-warning);
+}
+
+.fm-ce__sweep-resources {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--fm-space-2);
+}
+
+.fm-ce__sweep-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--fm-space-2);
+}
+
+.fm-ce__sweep-sizing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-2);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-field-bg);
+  border: 1px solid var(--fm-border-subtle);
+}
+
+@media (max-width: 500px) {
+  .fm-ce__sweep-resources {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

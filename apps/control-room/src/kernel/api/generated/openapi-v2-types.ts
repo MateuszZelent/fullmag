@@ -1616,6 +1616,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/study-sweeps/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dry-run compile and validate a Study Sweep DAG execution plan for a committed scene without allocating Slurm resources */
+        post: operations["platform_post_platform_microlab_study_sweeps_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compile and launch an autonomous PCSS MicroLab parallel worker pool from a committed Study Sweep DAG */
+        post: operations["platform_post_platform_microlab_study_sweeps_runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect live progress, worker pool status, and Pilot (#0) sizing recommendations for a Study Sweep DAG run */
+        get: operations["platform_get_platform_microlab_study_sweeps_runs_pool_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Selectively retry failed or specified cases in a Study Sweep DAG run while preserving completed outputs and verified upstream artifacts */
+        post: operations["platform_post_platform_microlab_study_sweeps_runs_pool_id_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/workspace": {
         parameters: {
             query?: never;
@@ -2557,6 +2625,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_iv_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_mode_field"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_tensor_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7624,6 +7740,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_iv_sweep_stage_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}/mode-field": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_mode_field"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/parametric-cubes/{dataset_id}/tensor.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_tensor_bin"];
         put?: never;
         post?: never;
         delete?: never;
@@ -15212,6 +15376,8 @@ export interface components {
             base_revision: number;
             resource: components["schemas"]["SceneExternalCircuit"];
         };
+        /** @enum {string} */
+        FailurePolicy: "continue_independent" | "stop_on_first_error";
         FdmCommonTransformLayoutResource: {
             cell_size: number[];
             fft_shape: number[];
@@ -20207,6 +20373,36 @@ export interface components {
             /** Format: double */
             tip_monopole_Am: number;
         };
+        MicroLabPoolDetail: {
+            completed_tasks: number;
+            /** Format: int64 */
+            created_at_ms: number;
+            /** Format: int64 */
+            ended_at_ms?: number | null;
+            failed_tasks: number;
+            failure_policy: components["schemas"]["FailurePolicy"];
+            max_workers: number;
+            /** Format: int32 */
+            memory_gb: number;
+            name: string;
+            /** Format: int32 */
+            num_cpus: number;
+            output_directory: string;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pool_id: string;
+            /** Format: int64 */
+            project_id: number;
+            queued_tasks: number;
+            requested_device: components["schemas"]["RequestedDevice"];
+            running_tasks: number;
+            shards: components["schemas"]["PoolShardStatus"][];
+            status: components["schemas"]["PoolStatus"];
+            time_limit: string;
+            total_tasks: number;
+            /** Format: int64 */
+            updated_at_ms: number;
+            workers: components["schemas"]["PoolWorkerStatus"][];
+        };
         MicroLabRemoteEngineReadPolicy: {
             /** Format: uuid */
             continue_run_id?: string;
@@ -20246,6 +20442,20 @@ export interface components {
         };
         /** @enum {string} */
         MicroLabRunnerPartition: "proxima" | "proxima-cpu" | "standard";
+        /**
+         * @description Retention selector for 3D eigenmode eigenvector chunks (ADR 0093 §4).
+         * @enum {string}
+         */
+        ModalFieldRetentionKind: "all" | "top_modes" | "stride" | "spectrum_only";
+        /** @description Complete modal and equilibrium 3D field retention policy (spec §2.2). */
+        ModalFieldRetentionPolicy: {
+            policy?: components["schemas"]["ModalFieldRetentionKind"];
+            store_equilibrium_m?: boolean;
+            /** Format: int32 */
+            stride?: number | null;
+            /** Format: int32 */
+            top_k?: number | null;
+        };
         ModeCompositionDatasetPatch: {
             artifact_revision: string;
             run_id: string;
@@ -20320,8 +20530,26 @@ export interface components {
         ModeFieldComponent: "vector" | "magnitude" | "x" | "y" | "z";
         /** @enum {string} */
         ModeFieldNormalization: "mode_global_max" | "object_max" | "manual";
+        /**
+         * @description Exact §5.3 `409 Conflict` payload when a requested 3D eigenmode or
+         *     equilibrium field chunk was omitted by `ModalFieldRetentionPolicy`.
+         */
+        ModeFieldOmittedByRetentionError: {
+            /** Format: int32 */
+            case_index: number;
+            dataset_id: string;
+            error_code: string;
+            /** Format: int32 */
+            k_index?: number | null;
+            message: string;
+            /** Format: int32 */
+            mode_index?: number | null;
+            retention_policy: components["schemas"]["ModalFieldRetentionPolicy"];
+        };
         /** @enum {string} */
         ModeFieldRepresentation: "phase_rotated_real" | "real" | "imag" | "abs" | "phase";
+        /** @enum {string} */
+        ModeFieldView: "real" | "imag" | "abs" | "phase";
         ModeLayerAnimation: {
             enabled: boolean;
             /** Format: double */
@@ -20978,6 +21206,81 @@ export interface components {
             unit?: string | null;
             validation?: string | null;
         };
+        ParametricCubeAxisSummary: {
+            components_per_entry: number;
+            display_unit: string;
+            index: number;
+            name: string;
+            ordering: string;
+            shape: number[];
+            si_unit: string;
+        };
+        ParametricCubeCaseExecutionSummary: {
+            case_id?: string | null;
+            /** Format: int32 */
+            case_index: number;
+            /** Format: int64 */
+            committed_at_revision?: number | null;
+            equilibrium_m_retained: boolean;
+            failure_code?: string | null;
+            failure_message?: string | null;
+            requested_execution?: unknown;
+            resolved_execution?: unknown;
+            /** Format: int32 */
+            retained_mode_chunks: number;
+            shard_receipt_sha256?: string | null;
+            status: string;
+        };
+        /**
+         * @description Thin JSON control-plane manifest for a `<stem>.zarr/parametric_cube`
+         *     dataset (spec §5.2). Never embeds dense spectral arrays or 3D fields.
+         */
+        ParametricCubeManifestResponse: {
+            axes: components["schemas"]["ParametricCubeAxisSummary"][];
+            /** Format: int32 */
+            case_count: number;
+            cases: components["schemas"]["ParametricCubeCaseExecutionSummary"][];
+            /** Format: int32 */
+            completed_cases: number;
+            dataset_id: string;
+            etag: string;
+            failed_case_indices: number[];
+            /** Format: int32 */
+            failed_cases: number;
+            field_retention: components["schemas"]["ModalFieldRetentionPolicy"];
+            has_tracking: boolean;
+            invalidation_scope: string;
+            /** Format: int32 */
+            k_count: number;
+            /** Format: int32 */
+            mode_count: number;
+            mode_field_url: string;
+            nominal_mesh?: null | components["schemas"]["ParametricCubeNominalMeshSummary"];
+            /** Format: int32 */
+            pending_cases: number;
+            plaquette_holonomy: components["schemas"]["PlaquetteHolonomyWarningIR"][];
+            /** Format: int32 */
+            retained_mode_field_chunks: number;
+            /** Format: int64 */
+            revision: number;
+            schema: string;
+            state_policy: string;
+            status: string;
+            sweep_node_id: string;
+            switching_boundaries: components["schemas"]["SwitchingBoundaryMarkerIR"][];
+            tensor_url: string;
+            topology_fingerprint?: string | null;
+        };
+        ParametricCubeModeFieldConflictError: components["schemas"]["ModeFieldOmittedByRetentionError"] | components["schemas"]["StaleEigenModeMeshError"];
+        ParametricCubeNominalMeshSummary: {
+            cell_count: number;
+            discretization: string;
+            grid_shape?: number[] | null;
+            node_count: number;
+            topology_fingerprint: string;
+        };
+        /** @enum {string} */
+        ParametricModeFieldKind: "eigenmode_dm" | "equilibrium_m";
         /** @description One parsed positional, keyword, or `**kwargs` argument inside a DSL call. */
         ParsedCallArg: {
             editability: components["schemas"]["EditabilityClass"];
@@ -21093,6 +21396,17 @@ export interface components {
             kind: "unresolved";
             reason: string;
             source_path: string;
+        };
+        PilotSizingEstimate: {
+            /** Format: int64 */
+            estimated_full_sweep_wall_s: number;
+            /** Format: int64 */
+            measured_wall_ms: number;
+            pilot_case_id: string;
+            /** Format: int32 */
+            recommended_memory_gb: number;
+            recommended_time_limit: string;
+            recommended_workers: number;
         };
         /** @enum {string} */
         PlanarAxisPlane: "xy" | "xz" | "yz";
@@ -21703,6 +22017,17 @@ export interface components {
             /** Format: double */
             opacity: number;
         };
+        /**
+         * @description Diagnostic warning for a $2 \times 2$ elementary plaquette on a 2D
+         *     $(B, \mathbf{k})$ parameter sheet (non-trivial permutation holonomy or
+         *     incomplete plaquette boundary).
+         */
+        PlaquetteHolonomyWarningIR: {
+            axis0_index: number;
+            detail: string;
+            k_index: number;
+            kind: string;
+        };
         PlatformGpuDeviceResource: {
             arch_compatibility_reason?: string | null;
             arch_compatible: boolean;
@@ -21749,6 +22074,48 @@ export interface components {
             sample_time_unix_ms: number;
             schema_version: string;
             status: string;
+        };
+        PoolInputFile: {
+            content_base64?: string | null;
+            content_utf8?: string | null;
+            expected_sha256?: string | null;
+            local_path?: string | null;
+            remote_name: string;
+        };
+        PoolOutputFile: {
+            path: string;
+            sha256?: string | null;
+            /** Format: int64 */
+            size: number;
+        };
+        PoolShardStatus: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: int64 */
+            elapsed_ms?: number | null;
+            /** Format: int64 */
+            ended_at_ms?: number | null;
+            error_details?: string | null;
+            error_summary?: string | null;
+            label: string;
+            output_files: components["schemas"]["PoolOutputFile"][];
+            resolved_execution?: unknown;
+            shard_id: string;
+            /** Format: int64 */
+            started_at_ms?: number | null;
+            status: components["schemas"]["ShardStatus"];
+            /** Format: int64 */
+            worker_task_id?: number | null;
+        };
+        /** @enum {string} */
+        PoolStatus: "provisioning" | "running" | "paused" | "completed" | "failed" | "cancelled";
+        PoolWorkerStatus: {
+            current_shard_id?: string | null;
+            last_error?: string | null;
+            slot: number;
+            status: string;
+            /** Format: int64 */
+            task_id?: number | null;
         };
         PositiveThreadCountSchema: number;
         PostprocessComputeTelemetry: {
@@ -23057,6 +23424,8 @@ export interface components {
         };
         /** @enum {string} */
         RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit";
+        /** @enum {string} */
+        RequestedDevice: "auto" | "gpu" | "cpu";
         RequestedExecutionPreviewSchema: {
             backend: components["schemas"]["ExecutionBackendSchema"];
             device: components["schemas"]["ExecutionDeviceSchema"];
@@ -23192,6 +23561,13 @@ export interface components {
             n_elements?: number | null;
             /** Format: int64 */
             n_nodes?: number | null;
+        };
+        RetryStudySweepCasesRequest: {
+            case_ids?: string[] | null;
+            max_workers?: number | null;
+            /** Format: int32 */
+            memory_gb?: number | null;
+            time_limit?: string | null;
         };
         /** @description One output the run produced, relative to the results folder. */
         RunOutput: {
@@ -26178,6 +26554,14 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
         };
+        ShardArtifactCarrySpec: {
+            required?: boolean;
+            source_relative_path: string;
+            source_shard_id: string;
+            target_remote_name: string;
+        };
+        /** @enum {string} */
+        ShardStatus: "queued" | "running" | "completed" | "failed" | "cancelled";
         SimulationPreparationResource: {
             active_stage_id?: null | components["schemas"]["PreparationStageId"];
             /** Format: int64 */
@@ -27278,6 +27662,17 @@ export interface components {
             /** @description Opaque one-time token referencing `<state_root>/tmp/staged-imports/<token>.fms`. */
             staged_import_token: string;
         };
+        /**
+         * @description Exact §5.3 `409 Conflict` payload when a persisted parametric cube mesh
+         *     topology fingerprint disagrees with the active session viewport mesh.
+         */
+        StaleEigenModeMeshError: {
+            active_viewport_topology_fingerprint: string;
+            dataset_id: string;
+            error_code: string;
+            expected_topology_fingerprint: string;
+            message: string;
+        };
         /** @description Strain-dependent Kuz'min/power-law thermodynamic scaling parameters (`StrainThermodynamicLaw`). */
         StrainThermodynamicLawResource: {
             /** @description Permit Ms(r, T) = 0 in paramagnetic subdomains where T >= Tc(r). */
@@ -27616,10 +28011,56 @@ export interface components {
             /** Format: int64 */
             scene_revision?: number | null;
         };
+        StudySweepDagPlanPreview: {
+            clamping_reason?: string | null;
+            dag_effective_max_parallelism?: number;
+            effective_max_workers: number;
+            invalidation_scope: components["schemas"]["SweepInvalidationScope"];
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pilot_only: boolean;
+            requested_device: components["schemas"]["RequestedDevice"];
+            requested_max_workers: number;
+            sequential_prefix_stage_ids?: string[];
+            shared_mesh_pinned: boolean;
+            stages_per_case: number;
+            state_policy: components["schemas"]["SweepStatePolicyKind"];
+            sweep_node_id: string;
+            total_cases: number;
+            total_dag_shards: number;
+        };
+        StudySweepDagRunResponse: {
+            pilot_sizing?: null | components["schemas"]["PilotSizingEstimate"];
+            plan: components["schemas"]["StudySweepDagPlanPreview"];
+            pool: components["schemas"]["MicroLabPoolDetail"];
+            pool_id: string;
+        };
         /** @description Study-level thermodynamic scaling configuration authored on `scene.study.thermodynamics`. */
         StudyThermodynamicsResource: {
             allow_zero_ms?: boolean;
             scaling?: null | components["schemas"]["StrainThermodynamicLawResource"];
+        };
+        SubmitStudySweepDagRequest: {
+            max_workers: number;
+            /** Format: int32 */
+            memory_gb: number;
+            /** Format: int32 */
+            num_cpus: number;
+            output_directory?: string | null;
+            parallel_override?: boolean | null;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            pilot_only?: boolean;
+            /** Format: int64 */
+            project_id: number;
+            /** Format: uuid */
+            request_id: string;
+            requested_device: components["schemas"]["RequestedDevice"];
+            retry_case_ids?: string[] | null;
+            /** Format: int64 */
+            scene_revision: number;
+            session_id: string;
+            shared_mesh_files?: components["schemas"]["PoolInputFile"][];
+            sweep_node_id?: string | null;
+            time_limit: string;
         };
         /** @enum {string} */
         SurfaceColorSource: "solid" | "orientation" | "component_x" | "component_y" | "component_z" | "magnitude" | "colormap";
@@ -27634,6 +28075,30 @@ export interface components {
             rebase_conflicts?: components["schemas"]["RebaseConflict"][];
             rebase_safe: boolean;
             unpatchable?: components["schemas"]["UnpatchableItem"][];
+        };
+        /**
+         * @description Three-level mesh & equilibrium invalidation scope (ADR 0093 §3, spec §2.3).
+         *
+         *     Ordered strictly by invalidation severity:
+         *     `SpectralOnly < EquilibriumFixedMesh < GeometryAndMesh`.
+         * @enum {string}
+         */
+        SweepInvalidationScope: "spectral_only" | "equilibrium_fixed_mesh" | "geometry_and_mesh";
+        /** @enum {string} */
+        SweepStatePolicyKind: "independent" | "continuation" | "pipelined_continuation";
+        /**
+         * @description Discontinuous magnetic switching boundary marker emitted between adjacent
+         *     parameter steps (Note 0835 Eq. `eq-switching-boundary-trigger`).
+         */
+        SwitchingBoundaryMarkerIR: {
+            antiparallel_triggered: boolean;
+            axis_index: number;
+            between_samples: [
+                number,
+                number
+            ];
+            /** Format: double */
+            max_delta_m: number;
         };
         TableColumnMeta: {
             column_id: string;
@@ -34163,6 +34628,8 @@ export interface operations {
                         remote_name: string;
                     }[];
                     tasks: {
+                        carry_artifacts_from?: components["schemas"]["ShardArtifactCarrySpec"][];
+                        depends_on_shards?: string[];
                         input_files?: {
                             content_base64?: string;
                             content_utf8?: string;
@@ -35751,6 +36218,266 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_plan: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitStudySweepDagRequest"];
+            };
+        };
+        responses: {
+            /** @description Compiled Study Sweep DAG plan preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagPlanPreview"];
+                };
+            };
+            /** @description Invalid sweep request, GPU partition mismatch, or causal continuation violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or MicroLab module disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale scene revision or session mismatch */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_runs: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitStudySweepDagRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted and launched Study Sweep DAG worker pool */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Invalid sweep request, GPU partition mismatch, or causal continuation violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or unconfined storage path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale scene revision or session mismatch */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_study_sweeps_runs_pool_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current Study Sweep DAG run status and optional pilot sizing estimate */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or MicroLab module disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_study_sweeps_runs_pool_id_retry: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryStudySweepCasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted selective retry pool for failed Study Sweep DAG cases */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudySweepDagRunResponse"];
+                };
+            };
+            /** @description Invalid retry case IDs or resource overrides */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or MicroLab module disabled */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Study sweep pool is still running or has no failed cases to retry */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -38363,6 +39090,241 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong or weak ETag from a previous parametric cube manifest response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thin JSON control-plane manifest for a parametric study cube */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeManifestResponse"];
+                };
+            };
+            /** @description Not Modified — manifest matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session or parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_mode_field: {
+        parameters: {
+            query: {
+                case_index: number;
+                field_kind?: null | components["schemas"]["ParametricModeFieldKind"];
+                k_index?: number | null;
+                mode_index?: number | null;
+                view?: null | components["schemas"]["ModeFieldView"];
+                phase_rad?: number | null;
+                expected_topology_fingerprint?: string | null;
+            };
+            header?: {
+                /** @description Strong or weak ETag from a previous FMVP mode-field response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) */
+            200: {
+                headers: {
+                    /** @description Strong ETag for this field slice */
+                    ETag?: string;
+                    /** @description Nominal mesh topology fingerprint when present */
+                    "x-fullmag-mesh-topology-hash"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — field slice matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing required eigenmode_dm indices or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session, dataset, or requested (case, k, mode) index not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeModeFieldConflictError"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_parametric_cubes_dataset_id_tensor_bin: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong or weak ETag from a previous FMPC01 tensor response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Complete little-endian FMPC01 columnar parametric hypercube binary tensor */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — tensor matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session or parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };
@@ -59439,6 +60401,247 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong or weak ETag from a previous parametric cube manifest response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thin JSON control-plane manifest for a parametric study cube */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeManifestResponse"];
+                };
+            };
+            /** @description Not Modified — manifest matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session or parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_mode_field: {
+        parameters: {
+            query: {
+                case_index: number;
+                field_kind?: null | components["schemas"]["ParametricModeFieldKind"];
+                k_index?: number | null;
+                mode_index?: number | null;
+                view?: null | components["schemas"]["ModeFieldView"];
+                phase_rad?: number | null;
+                expected_topology_fingerprint?: string | null;
+            };
+            header?: {
+                /** @description Strong or weak ETag from a previous FMVP mode-field response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) */
+            200: {
+                headers: {
+                    /** @description Strong ETag for this field slice */
+                    ETag?: string;
+                    /** @description Nominal mesh topology fingerprint when present */
+                    "x-fullmag-mesh-topology-hash"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — field slice matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing required eigenmode_dm indices or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session, dataset, or requested (case, k, mode) index not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Conflict: mode_field_omitted_by_retention, stale_eigen_mode_mesh (spec §5.3), or stale x-fullmag-session-scope */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeModeFieldConflictError"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_parametric_cubes_dataset_id_tensor_bin: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Strong or weak ETag from a previous FMPC01 tensor response */
+                "If-None-Match"?: string | null;
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Complete little-endian FMPC01 columnar parametric hypercube binary tensor */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — tensor matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Active session or parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale x-fullmag-session-scope or replaced live session */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };

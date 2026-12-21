@@ -1,4 +1,5 @@
 import type { SceneObjectPresentationRole } from "@/shared/domain/physics/objectMagneticModel";
+import type { StudyPipelineTreeNode } from "@/shared/domain/study/studyStageSource";
 import type { AnalysisModuleId } from "@/kernel/analysis-modules/analysisModuleContract";
 import type {
   AnalyzeModuleId,
@@ -191,6 +192,8 @@ export type ExplorerNodeKind =
   | "study.stage.table_autosave"
   | "study.stage.change_device"
   | "study.stage.save_state"
+  | "study.stage.set_field"
+  | "study.stage.sweep_loop"
   | "model.results.shortcuts"
   | "model.results.shortcut"
   | "results.root"
@@ -504,6 +507,10 @@ export interface ExplorerNode {
   wavevectorKf?: readonly [number, number, number];
   stageId?: string;
   stageIndex?: number;
+  loopRailDepth?: number;
+  sweepLoopId?: string;
+  sweepPolicyBadge?: string;
+  sweepCaseCount?: number;
   availability?: ExplorerAvailability;
   executionState?: ExplorerExecutionState;
   resourceState?: ExplorerResourceState;
@@ -714,7 +721,7 @@ export interface ModelTreeCrossSectionSnapshot {
   }[];
 }
 
-interface ModelTreeStudySnapshot {
+export interface ModelTreeStudySnapshot {
   demagRealization?: string | null;
   externalField?: readonly [number, number, number] | null;
   requestedBackend?: string | null;
@@ -722,6 +729,7 @@ interface ModelTreeStudySnapshot {
   requestedMode?: string | null;
   requestedPrecision?: string | null;
   stages: readonly ModelTreeStudyStageSnapshot[];
+  pipelineTree?: readonly StudyPipelineTreeNode[];
 }
 
 export interface ModelTreeStudyStageSnapshot {

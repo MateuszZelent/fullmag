@@ -1403,6 +1403,12 @@ fn normalize_study_pipeline_node_labels(nodes: &mut [StudyPipelineNode]) {
                 }
                 normalize_study_pipeline_node_labels(&mut node.children);
             }
+            StudyPipelineNode::Sweep(node) => {
+                if node.label.trim().is_empty() {
+                    node.label = node.id.clone();
+                }
+                normalize_study_pipeline_node_labels(&mut node.children);
+            }
         }
     }
 }

@@ -199,6 +199,8 @@ def export_study_pipeline_document(loaded: LoadedProblem) -> dict[str, object] |
     authored = loaded.problem.runtime_metadata.get("study_pipeline")
     if isinstance(authored, dict):
         return copy.deepcopy(authored)
+    if isinstance(loaded.study_pipeline, dict):
+        return copy.deepcopy(loaded.study_pipeline)
     stages = _builder_stage_sequence(loaded)
     if not stages:
         return None
@@ -293,6 +295,7 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
         "nonlinear_dispersion",
         "save_state",
         "load_state",
+        "set_field",
         "set_transport_current",
         "set_spin_torque_enabled",
         "export",
@@ -364,6 +367,7 @@ def _study_pipeline_stage_label(
         "rf_frequency_sweep": "RF Frequency Sweep",
         "run": "Run",
         "save_state": "Save State",
+        "set_field": "Set External Field",
         "set_spin_torque_enabled": "Set Spin Torque",
         "set_transport_current": "Set Transport Current",
         "table_autosave": "Table Autosave",
@@ -832,6 +836,8 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 else {}
             ),
         }
+        if study.mode_tracking is not None:
+            payload["mode_tracking"] = study.mode_tracking.to_ir()
         if _has_dispersion_path(study):
             # The pipeline materializer uses this existing authoring field to
             # restore the canonical dispersion output when the workspace IR

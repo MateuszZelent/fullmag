@@ -35,6 +35,7 @@ import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
 import { objectMeshPolicyWireRequest } from "./objectMeshPolicyWire";
 import { safeRandomUuid } from "../../shared/utils/safeRandomUuid";
+import { decodeParametricCubeFmpc01 } from "../../shared/codecs/parametricCubeCodec";
 import { API_INSTANCE_HEADER, isApiInstanceId, resolveApiInstancePin } from "./apiInstancePin";
 import {
   canonicalizeApiDiagnosticPath,
@@ -87,6 +88,9 @@ import {
   ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH,
   ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH,
   ANALYSIS_MTJ_SPATIAL_FFT_PATH,
+  ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH,
+  ANALYSIS_PARAMETRIC_CUBE_MODE_FIELD_PATH,
+  ANALYSIS_PARAMETRIC_CUBE_TENSOR_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_MFM_LIFT_SCAN_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
@@ -345,6 +349,10 @@ import {
   PLATFORM_MICROLAB_POOLS_PATH,
   PLATFORM_MICROLAB_POOL_DETAIL_PATH,
   PLATFORM_MICROLAB_POOL_CONTROL_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH,
+  PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_STATE_PATH,
   PLATFORM_MICROLAB_REMOTE_ENGINE_POLICY_PATH,
@@ -427,6 +435,7 @@ import type {
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
   MicroLabCreatePoolRequest, MicroLabListPoolsResource, MicroLabPoolControlAction, MicroLabPoolDetail,
+  RetryStudySweepCasesRequest, StudySweepDagPlanPreview, StudySweepDagRunResponse, SubmitStudySweepDagRequest,
   ComputeStageRoutingCatalog, CreateHybridRunRequest, CreateReservationRequest,
   HybridExecutionPlan, HybridRunControlAction, HybridRunDetail, PlanDagRequest,
   RemoteEnginePolicy, RemoteEngineStateResource, ReservationControlRequest, ReservedEngineLease,
@@ -705,6 +714,12 @@ import type {
   MtjSpatialFftMetadataResource,
   MtjSpatialFftQuery,
   DecodedSpatialFftField,
+  DecodedParametricCube,
+  ModeFieldOmittedByRetentionErrorPayload,
+  ParametricCubeManifestResource,
+  ParametricCubeModeFieldMetadata,
+  ParametricModeFieldQuery,
+  StaleEigenModeMeshErrorPayload,
   PhysicsGraphResource,
   DslSchemaResource,
   ScriptAnalyzeRequest,
@@ -1213,6 +1228,20 @@ function mtjSpatialFftQueryParams(query: MtjSpatialFftQuery = {}): QueryParams {
     ...(query.frequency_hz !== undefined ? { frequency_hz: query.frequency_hz } : {}),
     ...(query.window_function !== undefined ? { window_function: query.window_function } : {}),
     ...(query.source_component !== undefined ? { source_component: query.source_component } : {}),
+  };
+}
+
+function parametricModeFieldQueryParams(query: ParametricModeFieldQuery): QueryParams {
+  return {
+    case_index: query.case_index,
+    ...(query.field_kind !== undefined ? { field_kind: query.field_kind } : {}),
+    ...(query.k_index !== undefined ? { k_index: query.k_index } : {}),
+    ...(query.mode_index !== undefined ? { mode_index: query.mode_index } : {}),
+    ...(query.view !== undefined ? { view: query.view } : {}),
+    ...(query.phase_rad !== undefined ? { phase_rad: query.phase_rad } : {}),
+    ...(query.expected_topology_fingerprint !== undefined
+      ? { expected_topology_fingerprint: query.expected_topology_fingerprint }
+      : {}),
   };
 }
 
@@ -1750,6 +1779,39 @@ export function isSessionArchiveRequiresImportError(
     error.status === 422 &&
     error.code === "session_archive_requires_import" &&
     error.details !== null
+  );
+}
+
+export function isModeFieldOmittedByRetentionError(
+  error: unknown,
+): error is ControlRoomApiError & {
+  readonly details: ModeFieldOmittedByRetentionErrorPayload;
+} {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "mode_field_omitted_by_retention" &&
+    error.details !== null &&
+    typeof error.details.dataset_id === "string" &&
+    typeof error.details.case_index === "number" &&
+    error.details.retention_policy !== null &&
+    typeof error.details.retention_policy === "object"
+  );
+}
+
+export function isStaleEigenModeMeshError(
+  error: unknown,
+): error is ControlRoomApiError & {
+  readonly details: StaleEigenModeMeshErrorPayload;
+} {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 409 &&
+    error.code === "stale_eigen_mode_mesh" &&
+    error.details !== null &&
+    typeof error.details.dataset_id === "string" &&
+    typeof error.details.expected_topology_fingerprint === "string" &&
+    typeof error.details.active_viewport_topology_fingerprint === "string"
   );
 }
 
@@ -2379,6 +2441,104 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabPoolDetail>(result);
     },
+    planStudySweep: async (
+      handle: string,
+      body: SubmitStudySweepDagRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagPlanPreview> => {
+      this.requireMicroLabTarget();
+      if (body.requested_device === "gpu" && body.partition !== "proxima") {
+        throw new ControlRoomApiError(
+          "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
+          400,
+          null,
+          "microlab_gpu_partition_required",
+        );
+      }
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH,
+        {
+          body,
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        },
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagPlanPreview>(result);
+    },
+    launchStudySweep: async (
+      handle: string,
+      body: SubmitStudySweepDagRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      if (body.requested_device === "gpu" && body.partition !== "proxima") {
+        throw new ControlRoomApiError(
+          "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
+          400,
+          null,
+          "microlab_gpu_partition_required",
+        );
+      }
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH,
+        {
+          body,
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        },
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
+    getStudySweepRun: async (
+      handle: string,
+      poolId: string,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH,
+        {
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        },
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
+    retryStudySweepCases: async (
+      handle: string,
+      poolId: string,
+      body: RetryStudySweepCasesRequest,
+      signal?: AbortSignal,
+    ): Promise<StudySweepDagRunResponse> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(
+        PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH,
+        {
+          body,
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        },
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<StudySweepDagRunResponse>(result);
+    },
     runners: {
       list: async (handle: string, before?: number, signal?: AbortSignal): Promise<RunnerList> => {
         this.requireMicroLabTarget();
@@ -2918,6 +3078,38 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           options,
           { stage_id: stageId },
           mtjSpatialFftQueryParams(query),
+        ),
+    },
+    parametricCubes: {
+      manifest: (datasetId: string, options?: RequestOptions) =>
+        this.requestJson<ParametricCubeManifestResource>(
+          ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH,
+          options,
+          { path: { dataset_id: datasetId } },
+        ),
+      tensor: (datasetId: string, options?: BinaryRequestOptions) =>
+        this.requestBinaryResource<DecodedParametricCube>(
+          ANALYSIS_PARAMETRIC_CUBE_TENSOR_PATH,
+          "raw-bytes",
+          decodeParametricCubeFmpc01,
+          options,
+          { dataset_id: datasetId },
+        ),
+      modeField: (
+        datasetId: string,
+        query: ParametricModeFieldQuery,
+        options?: BinaryRequestOptions,
+      ) =>
+        this.requestBinaryResource<DecodedFieldVector, ParametricCubeModeFieldMetadata>(
+          ANALYSIS_PARAMETRIC_CUBE_MODE_FIELD_PATH,
+          "field-vector",
+          decodeFieldVector,
+          options,
+          { dataset_id: datasetId },
+          parametricModeFieldQueryParams(query),
+          (response) => ({
+            topologyHash: response.headers.get("x-fullmag-mesh-topology-hash"),
+          }),
         ),
     },
     results: {
@@ -7573,14 +7765,19 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         }
 
         if (!response.ok || result.error) {
-          const apiError = parseOpenApiError(result.error, response.status);
+          const parsedError = parseOpenApiError(result.error, response.status);
+          const apiError =
+            parsedError.details === null && !response.bodyUsed
+              ? await parseResponseError(response)
+              : parsedError;
           throw new ControlRoomApiError(
             apiError.message === "Request failed"
-              ? await formatResponseError(response)
+              ? `Request failed with status ${response.status}`
               : apiError.message,
             response.status,
             response.headers.get("x-request-id"),
             apiError.code,
+            apiError.details,
           );
         }
 
@@ -8633,7 +8830,12 @@ function parseOpenApiError(error: unknown, status?: number): ParsedOpenApiError 
 
   if (typeof error === "object" && !Array.isArray(error)) {
     const record = error as Record<string, unknown>;
-    const code = typeof record.code === "string" ? record.code : null;
+    const code =
+      typeof record.code === "string"
+        ? record.code
+        : typeof record.error_code === "string"
+          ? record.error_code
+          : null;
     if (typeof record.message === "string") {
       return { code, details: record, message: record.message };
     }
@@ -8646,24 +8848,32 @@ function parseOpenApiError(error: unknown, status?: number): ParsedOpenApiError 
   return { code: null, details: null, message: "Request failed" };
 }
 
-function formatOpenApiError(error: unknown): string {
-  return parseOpenApiError(error).message;
-}
-
-async function formatResponseError(response: Response): Promise<string> {
+async function parseResponseError(response: Response): Promise<ParsedOpenApiError> {
   try {
     const text = await response.text();
     if (!text) {
-      return `Request failed with status ${response.status}`;
+      return {
+        code: null,
+        details: null,
+        message: `Request failed with status ${response.status}`,
+      };
     }
 
     try {
-      return formatOpenApiError(JSON.parse(text));
+      return parseOpenApiError(JSON.parse(text), response.status);
     } catch {
-      return formatPlainErrorBody(response.status, text);
+      return {
+        code: null,
+        details: null,
+        message: formatPlainErrorBody(response.status, text),
+      };
     }
   } catch {
-    return `Request failed with status ${response.status}`;
+    return {
+      code: null,
+      details: null,
+      message: `Request failed with status ${response.status}`,
+    };
   }
 }
 
