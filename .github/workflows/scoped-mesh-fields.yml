@@ -8,6 +8,7 @@ on:
       - 'packages/fullmag-py/src/fullmag/meshing/**'
       - 'packages/fullmag-py/tests/test_meshing.py'
       - 'packages/fullmag-py/tests/test_cad_entities.py'
+      - 'examples/fem_woodpile_ni_28.py'
       - 'scripts/test_box_layered_airbox_mesh.py'
       - '.github/workflows/scoped-mesh-fields.yml'
   workflow_dispatch:
