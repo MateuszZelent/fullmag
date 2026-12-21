@@ -1221,7 +1221,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [renderDetailsOpen, setRenderDetailsOpen] = useState(false);
-  const frameRateChannel = useMemo(createViewport3DFrameRateChannel, []);
+  const frameRateChannel = useMemo(() => createViewport3DFrameRateChannel(), []);
   const [idleInspection, setIdleInspection] = useState<Viewport3DIdleObservation | null>(null);
   useEffect(() => {
     if (!renderDetailsOpen) return;
