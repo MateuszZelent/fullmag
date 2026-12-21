@@ -1301,17 +1301,29 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.tasks[0].lifecycle, FmsTaskLifecycle::Cancelled);
         store.release_resource_lease(&durable_lease).unwrap();
-        let owner_before = std::fs::read(store.root().join("WRITER.owner.json")).unwrap();
-        let catalog_before = std::fs::read(store.root().join(format!("runs/{}/run_catalog.json", claim.run_id.as_str()))).unwrap();
+
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let run_id = claim.run_id.as_str();
+        let owner = store.root().join("WRITER.owner.json");
+        let catalog_path = store.root().join(format!("runs/{run_id}/run_catalog.json"));
+        let owner_before = std::fs::read(&owner).unwrap();
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
         let transaction = store.read_transaction().unwrap();
-        // The writer getter conflicts with this shared snapshot: cold replay must use the guarded reader.
-        assert!(store.read_coordinator_journal(claim.run_id.as_str()).is_err());
-        let shared = recover_coordinator_with_journal(&store, &current_claim, ||
-            store.read_coordinator_journal_readonly(claim.run_id.as_str(), &transaction)).unwrap();
+        // An independent reader must see the same terminal journal without upgrading SH.
+        let guarded = store.read_coordinator_journal_readonly(run_id, &transaction).unwrap();
+        assert_eq!(peer.read_coordinator_journal(run_id).unwrap(), guarded);
+        let shared = recover_coordinator_readonly(&store, &current_claim, &transaction).unwrap();
         assert_eq!(shared.coordinator.task().lifecycle, TaskLifecycle::Cancelled);
         assert_eq!(shared.coordinator.checkpoint(), stopping.checkpoint());
-        assert_eq!(std::fs::read(store.root().join("WRITER.owner.json")).unwrap(), owner_before);
-        assert_eq!(std::fs::read(store.root().join(format!("runs/{}/run_catalog.json", claim.run_id.as_str()))).unwrap(), catalog_before);
+        let busy = peer.write_transaction().err().unwrap();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
+        assert_eq!(std::fs::read(&owner).unwrap(), owner_before);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        drop(transaction);
+
+        let _writer = peer.write_transaction().unwrap();
+        let busy = store.read_coordinator_journal(run_id).unwrap_err();
+        assert!(busy.is::<fullmag_session::StoreWriterBusy>(), "{busy:#}");
     }
 }
 
