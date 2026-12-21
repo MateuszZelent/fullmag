@@ -1,9 +1,12 @@
 // Playwright probe for the disposable, waiting FEM coupon in this Compose group.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -11,6 +14,12 @@ async function hashes() {
   return {
     runner: sha(await readFile(new URL(import.meta.url))),
     loopback_proxy: sha(await readFile(new URL("./lib/browser-qa-loopback-proxy.mjs", import.meta.url))),
+    inspector: sha(await readFile(new URL("./smoke-inspector.mjs", import.meta.url))),
+    stage_recovery: sha(await readFile(new URL("./lib/stage-recovery-browser.mjs", import.meta.url))),
+    request_budget: sha(await readFile(new URL("./lib/inspector-request-budget.mjs", import.meta.url))),
+    microlab_fixture: sha(await readFile(new URL("./lib/microlab-device-fixture.mjs", import.meta.url))),
+    session_errors: sha(await readFile(new URL("./lib/session-error-history-fixture.mjs", import.meta.url))),
+    commit_trace: sha(await readFile(new URL("./lib/inspector-commit-trace.mjs", import.meta.url))),
   };
 }
 const objectId = "woodpile-coupon";
@@ -220,6 +229,29 @@ async function run() {
   assert.deepEqual(result.source_sha256_before, JSON.parse(env.CONTROL_ROOM_WOODPILE_SOURCE_SHA256));
   assert(Number.isInteger(timeout) && timeout >= 30_000 && timeout <= 900_000);
   proxy = await startBrowserQaLoopbackProxy(result.public_url, result.probe_url);
+  // Reuse the frontend through this proxy. The Inspector fixture owns v2 and
+  // exits with a fresh browser closed before the live coupon gets a page.
+  phase = "isolated FEM preparation recovery";
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("./smoke-inspector.mjs", import.meta.url)),
+  ], {
+    env: {
+      ...env,
+      CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY: "preparation",
+      CONTROL_ROOM_INSPECTOR_REPORT_DIR: "/tmp/woodpile-preparation",
+      CONTROL_ROOM_URL: new URL("/workspace", proxy.origin).href,
+      CONTROL_ROOM_UPSTREAM_URL: "",
+    },
+    timeout: Math.min(budget(), 120_000),
+    maxBuffer: 256 * 1024,
+  });
+  result.preparation_recovery = JSON.parse(stdout);
+  assert.deepEqual(result.preparation_recovery, {
+    phase: "preparation", stage_id: "relax", cause: "host-ledger-busy",
+    automatic_retries: 0, retry_requests: 1, command_requests: 0,
+    scoped: true, stale_kept: true, cleared: true,
+  });
+  phase = "admission";
   const { chromium } = await import("playwright");
   browser = await chromium.launch({ headless: true, args: [
     "--no-sandbox", "--disable-dev-shm-usage", "--enable-unsafe-swiftshader", "--use-angle=swiftshader-webgl",

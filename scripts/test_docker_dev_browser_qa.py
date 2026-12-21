@@ -1520,7 +1520,11 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"fixture")
             initial = qa._woodpile_source_sha256(root)
-            self.assertEqual(set(initial), {"runner", "loopback_proxy"})
+            self.assertEqual(set(initial), {
+                "runner", "loopback_proxy", "inspector", "stage_recovery", "request_budget",
+                "microlab_fixture", "session_errors", "commit_trace",
+            })
+            path = root / "apps/control-room/scripts/lib/stage-recovery-browser.mjs"
             path.write_bytes(b"edited")
             self.assertNotEqual(initial, qa._woodpile_source_sha256(root))
             path.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
@@ -1541,6 +1545,11 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             selection=dict(hit_id="L0:R1/L1:R1", method="canvas-pointer"), rule=dict(id="q", hmax_m=2e-9),
             build=dict(generation=2, applied_hits=1, count=43, median_m=2.2e-9),
             policy=dict(conflict_status=409, draft_preserved=True, readback_after_loss=True, writes=2),
+            preparation_recovery=dict(
+                phase="preparation", stage_id="relax", cause="host-ledger-busy",
+                automatic_retries=0, retry_requests=1, command_requests=0,
+                scoped=True, stale_kept=True, cleared=True,
+            ),
             recovery=dict(submitted=2, command_id="cmd", body_sha256="d"*64, matched_intent=True, identical=True),
             cancelled_before_submit=True, retained_after_invalid_input=True,
             themes={"before":"dark", "draft":"dark", "comparison":"dark", "reopened":"light", "edges":"light"},
@@ -1563,7 +1572,21 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             return qa._parse_woodpile_result(json.dumps(value).encode(), result["public_url"], result["probe_url"], sources)
 
         self.assertEqual(parse(result), result)
+        without_preparation = deepcopy(result)
+        del without_preparation["preparation_recovery"]
+        with self.assertRaisesRegex(qa.BuildControlError, "preparation"):
+            parse(without_preparation)
         for key, fields in [
+            ("preparation_recovery", dict(phase="execution")),
+            ("preparation_recovery", dict(cause="unrelated")),
+            ("preparation_recovery", dict(stage_id="another-stage")),
+            ("preparation_recovery", dict(automatic_retries=1)),
+            ("preparation_recovery", dict(retry_requests=2)),
+            ("preparation_recovery", dict(retry_requests=True)),
+            ("preparation_recovery", dict(command_requests=1)),
+            ("preparation_recovery", dict(scoped=False)),
+            ("preparation_recovery", dict(stale_kept=False)),
+            ("preparation_recovery", dict(cleared=False)),
             ("canvas", dict(visible=False)), ("canvas", dict(width=0)), ("canvas", dict(context_lost=True)),
             ("selection", dict(hit_id="L0:R0/L1:R0")), ("rule", dict(hmax_m=5e-9)),
             ("session_after", dict(session_epoch="different")), ("session", dict(name="unrelated")),

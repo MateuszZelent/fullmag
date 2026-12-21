@@ -71,6 +71,12 @@ AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
 WOODPILE_RESULT_SCHEMA = "fullmag.docker-dev-woodpile-result.v1"
 WOODPILE_SOURCES = {
     "runner": "apps/control-room/scripts/check-woodpile-browser.mjs",
+    "inspector": "apps/control-room/scripts/smoke-inspector.mjs",
+    "stage_recovery": "apps/control-room/scripts/lib/stage-recovery-browser.mjs",
+    "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",
+    "microlab_fixture": "apps/control-room/scripts/lib/microlab-device-fixture.mjs",
+    "session_errors": "apps/control-room/scripts/lib/session-error-history-fixture.mjs",
+    "commit_trace": "apps/control-room/scripts/lib/inspector-commit-trace.mjs",
     "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
 }
 INSPECTOR_ACK_RESULT_SCHEMA = "fullmag.docker-dev-inspector-ack-result.v1"
@@ -3096,6 +3102,12 @@ def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
             or payload.get("source_sha256_before") != expected_sources
             or payload.get("source_sha256_after") != expected_sources):
         raise BuildControlError("Woodpile helper URL, browser or source pins differ")
+    if canonical(payload.get("preparation_recovery")) != canonical({
+        "phase": "preparation", "stage_id": "relax", "cause": "host-ledger-busy",
+        "automatic_retries": 0, "retry_requests": 1, "command_requests": 0,
+        "scoped": True, "stale_kept": True, "cleared": True,
+    }):
+        raise BuildControlError("Woodpile preparation recovery proof is incomplete")
     session = payload.get("session")
     if (not isinstance(session, dict) or session.get("name") != "woodpile_mesh_qa"
             or payload.get("session_after") != session or payload.get("object_id") != "woodpile-coupon"
