@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/modal/floquet_modal_solver.hpp"
+#include "cpu/frequency_domain/modal/bdmm_continuation.hpp"
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "core/petsc_slepc_runtime.hpp"
 #include "cpu/frequency_domain/modal_krylov_tuning.hpp"
@@ -9959,6 +9960,120 @@ const char *floquet_modal_solver_model() noexcept
     return "floquet_real_frequency_slepc";
 }
 
+// The inertia query has just factored D H_sigma D for this wave vector.
+// Applying that inverse to [D B v, 0] yields both trial fields. The omitted
+// scalar i * operator_scale is immaterial after column normalization.
+bool apply_bdmm_shift(
+    FloquetSharedDomainSparseModalSolveContext &context,
+    const std::vector<std::complex<double>> &rhs,
+    std::vector<std::complex<double>> &q,
+    std::vector<std::complex<double>> &phi)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC && defined(PETSC_HAVE_MUMPS) && !defined(PETSC_USE_COMPLEX)
+    const std::lock_guard<std::mutex> lock(
+        fullmag::fem::runtime::petsc_slepc_process_mutex());
+    auto *state = static_cast<ReusableFloquetWindowState *>(context.opaque);
+    if (!state || state->invalidated || state->eps_lifetime_unsafe ||
+        fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) return false;
+    auto *factor = state->reusable_augmented_shift.get();
+    if (!factor || !factor->inertia_valid || !factor->symmetric_ldlt ||
+        !factor->ksp || !factor->rhs || !factor->solution ||
+        factor->split_q_count != static_cast<PetscInt>(2 * rhs.size()) ||
+        factor->phi_count <= 0 || factor->phi_count % 2 != 0 ||
+        factor->dimension != factor->split_q_count + factor->phi_count ||
+        factor->equilibration.size() != static_cast<std::size_t>(factor->dimension)) return false;
+    const auto &d = factor->equilibration;
+    const auto n = rhs.size();
+    q.resize(n);
+    phi.resize(static_cast<std::size_t>(factor->phi_count / 2));
+    PetscScalar *b = nullptr;
+    if (VecGetArray(factor->rhs, &b)) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        b[i] = d[i] * rhs[i].real();
+        b[i + n] = d[i + n] * rhs[i].imag();
+    }
+    std::fill(b + 2 * n, b + d.size(), 0.);
+    if (VecRestoreArray(factor->rhs, &b)) return false;
+    KSPConvergedReason reason = KSP_CONVERGED_ITERATING;
+    if (KSPSolve(factor->ksp, factor->rhs, factor->solution) ||
+        KSPGetConvergedReason(factor->ksp, &reason) || reason <= 0) return false;
+    ++factor->apply_count;
+
+    const PetscScalar *x = nullptr;
+    if (VecGetArrayRead(factor->solution, &x)) return false;
+    const auto unpack = [&](std::size_t start, std::vector<Complex> &field) {
+        for (std::size_t i = 0; i < field.size(); ++i) {
+            const auto r = start + i;
+            const auto im = r + field.size();
+            field[i] = Complex{d[r] * x[r], d[im] * x[im]};
+        }
+    };
+    unpack(0, q);
+    unpack(2 * n, phi);
+    return VecRestoreArrayRead(factor->solution, &x) == 0;
+#else
+    (void)context; (void)rhs; (void)q; (void)phi;
+    return false;
+#endif
+}
+
+bool certify_bdmm_ritz_mode(
+    const FloquetSharedDomainSparseModalOperator &op,
+    std::vector<std::complex<double>> q,
+    std::vector<std::complex<double>> phi,
+    double omega, double tolerance, SLEPcModalAcceptedMode &mode)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    // LAPACK returns an energy-normalized Ritz vector. Scale both fields by
+    // the same number before the descriptor checks and modal publication.
+    const double amplitude = complex_vector_norm(q);
+    if (!(amplitude > 0.) || !std::isfinite(amplitude)) return false;
+    for (auto &value : q) value /= amplitude;
+    for (auto &value : phi) value /= amplitude;
+    const Complex lambda{0., omega};
+    const double magnetic = floquet_magnetic_residual(op, q, phi, lambda);
+    if (!std::isfinite(magnetic) || magnetic > tolerance) return false;
+    const double potential = floquet_potential_residual(op, q, phi);
+    if (!std::isfinite(potential) || potential > tolerance) return false;
+    const auto full = certify_floquet_full_descriptor(op, q, phi, lambda, tolerance);
+    if (!full.full_descriptor_certified || !full.seam_frame_certified ||
+        !full.gauge_policy_satisfied) return false;
+    mode.floquet_descriptor_certified = true;
+    mode.floquet_seam_frame_certified = true;
+    mode.floquet_gauge_policy_satisfied = true;
+    mode.floquet_mode_vector_physical_complex = true;
+    if (op.boundary_kind) {
+        std::snprintf(mode.floquet_poisson_boundary_kind.data(),
+                      mode.floquet_poisson_boundary_kind.size(), "%s", op.boundary_kind);
+    }
+    if (op.gauge_policy) {
+        std::snprintf(mode.floquet_poisson_gauge_policy.data(),
+                      mode.floquet_poisson_gauge_policy.size(), "%s", op.gauge_policy);
+    }
+    mode.floquet_magnetic_residual = magnetic;
+    mode.floquet_potential_residual = potential;
+    mode.floquet_full_magnetic_residual = full.magnetic_relative_residual;
+    mode.floquet_full_potential_residual = full.potential_relative_residual;
+    mode.floquet_scalar_phase_seam_residual = full.scalar_phase_seam_relative_residual;
+    mode.floquet_tangent_frame_seam_residual = full.tangent_frame_seam_relative_residual;
+    mode.floquet_cartesian_seam_residual = full.cartesian_magnetic_seam_relative_residual;
+    mode.floquet_equilibrium_pair_residual = full.equilibrium_pair_relative_residual;
+    mode.relative_residual = std::max({
+        magnetic, potential, full.magnetic_relative_residual, full.potential_relative_residual,
+        full.scalar_phase_seam_relative_residual, full.tangent_frame_seam_relative_residual,
+        full.cartesian_magnetic_seam_relative_residual, full.equilibrium_pair_relative_residual});
+    mode.lambda_imag = omega;
+    mode.frequency_hz = map_eigenvalue(
+        {0., omega}, FrequencyDomainPhaseConvention::exp_i_omega_t).frequency_hz;
+    mode.mode_vector = std::move(q);
+    mode.floquet_potential_real_split = std::move(phi);
+    return std::isfinite(mode.relative_residual) && mode.relative_residual <= tolerance;
+#else
+    (void)op; (void)q; (void)phi; (void)omega; (void)tolerance; (void)mode;
+    return false;
+#endif
+}
+
 bool query_floquet_shared_domain_sylvester_inertia(
     const FloquetSharedDomainSparseModalOperator &operator_view,
     FrequencyDomainPhaseConvention phase_convention,
@@ -9966,9 +10081,11 @@ bool query_floquet_shared_domain_sylvester_inertia(
     FloquetSharedDomainSparseModalSolveContext *reuse_context,
     std::int64_t *out_n_neg_complex,
     std::uint64_t *out_symbolic_count,
-    std::uint64_t *out_numeric_count) noexcept
+    std::uint64_t *out_numeric_count,
+    bool allow_jitter) noexcept
 {
 #if !FULLMAG_FEM_WITH_SLEPC || defined(PETSC_USE_COMPLEX)
+    (void)allow_jitter;
     (void)operator_view;
     (void)phase_convention;
     (void)frequency_hz;
@@ -10071,7 +10188,8 @@ bool query_floquet_shared_domain_sylvester_inertia(
         operator_scale,
         frequency_hz,
         state->reusable_augmented_shift.get(),
-        out_n_neg_complex);
+        out_n_neg_complex,
+        allow_jitter);
     // Invalidate cached SLEPc shift tuple so the next shift-invert solve
     // updates values for its exact normalization scale while keeping the
     // MUMPS METIS symbolic ordering intact.

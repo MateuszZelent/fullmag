@@ -2961,6 +2961,16 @@ void verifies_floquet_sylvester_inertia_and_mumps_symbolic_reuse()
               "Sylvester inertia counts exactly 1 positive Floquet mode in (mid, 1.5*f1)");
         check(n_far - n_above == 0,
               "Sylvester inertia certifies 0 modes in empty high-frequency band");
+        // The first default jitter is wider than this interval. A BDMM
+        // endpoint must be factored exactly once, on its own side of f0.
+        std::int64_t left = 0, right = 0;
+        const auto first_numeric = num;
+        check(fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, f0 * (1. - 5.e-10), &ctx, &left, &sym, &num, false) &&
+              fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, f0 * (1. + 5.e-10), &ctx, &right, &sym, &num, false) &&
+              right - left == 1 && num == first_numeric + 2,
+              "exact BDMM probes count a mode near the boundary without jitter");
         check(ctx.close(), "Floquet inertia reuse context closes cleanly");
     }
     std::printf("PASS: verifies_floquet_sylvester_inertia_and_mumps_symbolic_reuse\n");

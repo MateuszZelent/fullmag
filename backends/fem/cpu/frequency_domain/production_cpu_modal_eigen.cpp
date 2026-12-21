@@ -5,6 +5,7 @@
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "cpu/frequency_domain/mode_deduplication.hpp"
 #include "cpu/frequency_domain/modal/floquet_modal_solver.hpp"
+#include "cpu/frequency_domain/modal/bdmm_continuation.hpp"
 #include "cpu/frequency_domain/slepc_modal_eigen.hpp"
 #include "cpu/frequency_domain/spectral_transform.hpp"
 #include "cpu/frequency_domain/window_partition.hpp"
@@ -4847,7 +4848,10 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
     // and reuse a single METIS symbolic analysis across the entire window.
     bool floquet_inertia_used = false;
     bool floquet_inertia_certified_empty = false;
+    const auto continuation = try_bdmm_continuation(
+        request, floquet_window_context, candidate_modes);
     const bool try_floquet_inertia =
+        !continuation.used &&
         shared_domain_floquet &&
         request.completeness_policy == 0 &&
         request.floquet_shared_domain_operator->q_complex_dof_count > 256u;
@@ -5004,7 +5008,7 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         }
     }
 
-    if (!floquet_inertia_used) {
+    if (!floquet_inertia_used && !continuation.used) {
         for (const FrequencySubwindow &subwindow : partition.subwindows) {
             if (!run_subwindow(subwindow)) {
                 break;
@@ -5465,6 +5469,10 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         std::string(deduplication_mass_matrix_status) +
         "\",";
     result.diagnostics_json += window_diagnostics;
+    if (shared_domain_floquet) {
+        result.diagnostics_json += continuation.diagnostics();
+        if (result.status == FrequencyDomainStatus::ok) remember_bdmm_modes(accepted_modes);
+    }
     result.diagnostics_json += "}";
     result.diagnostics_json =
         with_modal_request_diagnostics(result.diagnostics_json, request, result.status);

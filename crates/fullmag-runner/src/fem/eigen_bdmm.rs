@@ -14,6 +14,21 @@ use crate::types::RunError;
 
 type Vector = [f64; 3];
 
+#[cfg(any(feature = "fem-native", test))]
+pub(super) fn continuation_eligible(plan: &fullmag_ir::FemEigenPlanIR) -> bool {
+    matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_))
+        && matches!(plan.target, fullmag_ir::EigenTargetIR::FrequencyWindow { .. })
+        && plan.bias_field_samples.is_empty()
+        && plan.enable_demag
+        && plan.operator.include_demag
+        && plan.damping_policy == fullmag_ir::EigenDampingPolicyIR::Ignore
+        && plan.mtj_interfaces.is_none()
+        && plan.solver_policy.as_ref().is_none_or(|policy| {
+            policy.max_outer_iterations.is_none() && policy.max_linear_iterations.is_none()
+        })
+        && plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+}
+
 pub(super) struct Spectrum {
     pub header: Value,
     pub weights: BTreeMap<SampleModeId, Value>,
@@ -226,6 +241,30 @@ pub(super) fn project_path(
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn bdmm_continuation_is_scoped_to_conservative_shared_domain_windows() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        plan.enable_demag = true;
+        plan.operator.include_demag = true;
+        plan.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
+        plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 1.0e8,
+            frequency_max_hz: 2.0e10,
+        };
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
+        assert!(!continuation_eligible(&plan));
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+        assert!(continuation_eligible(&plan));
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
+        assert!(!continuation_eligible(&plan));
+        plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
+        plan.enable_demag = false;
+        assert!(!continuation_eligible(&plan));
+        plan.enable_demag = true;
+        plan.target = fullmag_ir::EigenTargetIR::Lowest;
+        assert!(!continuation_eligible(&plan));
+    }
 
     #[test]
     fn bdmm_p1_uses_only_magnetic_cells_and_their_physical_volumes() {

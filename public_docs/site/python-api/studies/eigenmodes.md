@@ -28,6 +28,9 @@ See the {doc}`linearized equations </numerical-methods/eigensolvers/linearized-l
 for the tangent-plane projection and the magnetostatic coupling. For finite
 amplitudes, see {doc}`nonlinear-orbits`.
 
+For periodic spin-wave bands, see
+{doc}`the Bloch dynamic matrix method </numerical-methods/eigensolvers/bloch-dynamic-matrix>`.
+
 (python-api-studies-eigenmodes-governing-equations)=
 ## 2. Governing equations
 
@@ -260,8 +263,8 @@ the modes with a CPU calculation at the same wave vectors.
 | --- | --- | --- | --- |
 | FEM | CPU | `implemented` | Shared-domain $(q,\phi)$ PETSc/SLEPc augmented MUMPS/FGMRES & Schur shift-invert, $k$-pool, and consistent-$P_1$ tracking. |
 | FEM | GPU | `partial` | `cuDSS` checks device memory before the solve. Supported configurations include `open_airbox_k0` and single-vector or path sampling with `floquet_airbox`. |
-| FDM | CPU | `unsupported` | Native linearized modal eigensolve is FEM-only; planner rejects FDM modal requests. |
-| FDM | GPU | `unsupported` | Native linearized modal eigensolve is FEM-only; planner rejects FDM GPU modal requests. |
+| FDM | CPU | `partial` | The default linearized eigensolver is FEM-only. The {doc}`Bloch dynamic matrix method </numerical-methods/eigensolvers/bloch-dynamic-matrix>` supports a bounded layered FDM case. |
+| FDM | GPU | `unsupported` | Neither the default modal solver nor BDMM has an FDM GPU realization. |
 
 (python-api-studies-eigenmodes-validation)=
 ## 10. Validation

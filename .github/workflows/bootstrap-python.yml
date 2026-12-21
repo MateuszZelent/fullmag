@@ -27,7 +27,7 @@ jobs:
       - name: Install Gmsh system dependency
         run: |
           sudo apt-get update
-          sudo apt-get install -y libglu1-mesa
+          sudo apt-get install -y libglu1-mesa liblapack-dev
 
       - name: Install just for recipe dispatch contracts
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
@@ -114,7 +114,12 @@ jobs:
           packages/fullmag-py/tests/test_bdmm_authoring.py
           packages/fullmag-py/tests/test_bdmm_analysis.py
           packages/fullmag-py/tests/test_fem_bdmm_analysis.py
+          packages/fullmag-py/tests/test_compare_bdmm_fem.py
+          scripts/test_nearest_floquet_dynamic_demag_routing_source.py
           examples/validation/check_bdmm_fem_contract.py
+
+      - name: Verify the Floquet window and BDMM continuation guards
+        run: python -B scripts/test_floquet_window_context_reuse_source.py
 
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
@@ -249,6 +254,11 @@ jobs:
 
       - name: Run raw single-k checkpoint inspector contracts
         run: python -B scripts/test_inspect_eigen_sample_checkpoint.py -v
+
+      - name: Check signed BDMM Ritz modes, boundary guards and rank
+        run: |
+          g++ -std=c++17 -UNDEBUG -Ibackends/fem backends/fem/tests/frequency_domain/bdmm_ritz_test.cpp -llapack -lblas -o "$RUNNER_TEMP/fullmag-bdmm-ritz"
+          "$RUNNER_TEMP/fullmag-bdmm-ritz"
 
       - name: Run modal progress elapsed clock regression
         run: |

@@ -168,6 +168,38 @@ projekcje różnych fal płaskich mogą być nieortogonalne. Suma po rzędach
 nie jest wtedy regułą normalizacji. Zwiększenie liczby rzędów obserwacji
 nie zmienia wymiaru układu rozwiązywanego przez FEM.
 
+### Kontynuacja podprzestrzeni na ścieżce FEM
+
+Dla kolejnych punktów tej samej konserwatywnej ścieżki z powietrzem
+można zachować macierze elementowe niezależne od fazy i użyć wcześniejszych
+modów do rozpoczęcia iteracji. W każdym punkcie od nowa narzucamy fazy na
+magnetyzację i potencjał. Dla $e^{i\omega t}$ zapiszmy operator po eliminacji
+potencjału jako $H$ i hermitowską macierz żyroskopową jako $G=iB_{\mathbf q}$.
+Rozwiązując przesunięty układ sprzężony, otrzymujemy naraz kolumnę próbną
+i odpowiadający jej potencjał. Rzut Rayleigha–Ritza w bazie $V$ daje
+
+```{math}
+:label: bdmm-fem-ritz
+w=(H-\sigma G)^{-1}Gv,\qquad
+(V^\dagger H V)c=\omega(V^\dagger G V)c,\qquad
+v_{\rm Ritz}=Vc .
+```
+
+Wybór podprzestrzeni przyspiesza znajdowanie par własnych. O akceptacji
+decydują residua obu równań w oryginalnym układzie, zgodność na szwach
+oraz liczba niezależnych modów w dolnej części okna. Sprawdzamy ją przez
+różnicę liczb ujemnych wartości własnych przesuniętych macierzy sprzężonych
+na końcach tego przedziału. W reprezentacji rzeczywistej każda wartość
+występuje dwukrotnie. Dla stabilnego problemu bez tłumienia każdy mod
+o dodatniej częstości zwiększa tę liczbę zespoloną o jeden. Jeżeli nie można
+potwierdzić wyboru modów, wracamy do pełnego rozwiązania w tym samym punkcie.
+W szczególności nie przesuwamy granicy zliczania przez osobliwy mod.
+W podprzestrzeni rozwiązujemy równoważne zagadnienie z odwrotnością
+częstości. Dodatnia określoność zredukowanej sztywności jest warunkiem
+akceptacji. Wektory o ujemnych częstościach pozostają poza wynikiem.
+W punkcie $\Gamma$ zachowujemy oddzielne rozwiązanie dla zerowej fazy.
+Przy zmianie znaku wektora falowego ponownie rozwiązujemy równania.
+
 (symbols-and-si-units)=
 ## Wielkości
 
@@ -202,6 +234,10 @@ nie zmienia wymiaru układu rozwiązywanego przez FEM.
 | $M$ | Spójna macierz masy P1 na domenie magnetycznej | m³ |
 | $C,f_i,n,a,b$ | Transport z fazą, odniesienie harmoniczne, rzędy i indeksy kartezjańskie | 1 |
 | $A,B,\lambda$ | Para operatorów i wartość własna w konwencji noty 0831 | zgodnie z równaniem modalnym 0831 |
+| $H,G$ | Sztywność po eliminacji potencjału i hermitowska macierz żyroskopowa | J, J s |
+| $\sigma$ | Przesunięcie częstości kołowej | rad/s |
+| $V,c,v_{\rm Ritz}$ | Baza próbna, współrzędne i odtworzony wektor | 1 |
+| $w$ | Wynik działania przesuniętej odwrotności na $Gv$ przed normalizacją | s |
 
 (assumptions-and-validity)=
 ## Zakres
@@ -642,3 +678,9 @@ Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 | `examples/validation/check_bdmm_fem.py` | `check_exchange` | Analityczne pasma pręta przy obu znakach wektora Blocha |
 | `examples/validation/check_bdmm_fem.py` | `check_bulk` | Wymiana przy trzech niezależnych okresach |
 | `examples/validation/check_bdmm_fem.py` | `check_antidot` | Mody i diagnostyka operatora dipolowego w pasku z otworem |
+| `backends/fem/cpu/frequency_domain/modal/bdmm_continuation.cpp` | `try_bdmm_continuation` | Zliczanie modów i rzut Rayleigha–Ritza na ścieżce FEM |
+| `backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp` | `apply_bdmm_shift` | Działanie przesuniętej odwrotności z odzyskaniem potencjału |
+| `backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp` | `certify_bdmm_ritz_mode` | Sprawdzenie obu równań i warunków na granicach periodycznych |
+| `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp` | `class BdmmAssemblyCacheKey` | Warunki ponownego użycia części magnetycznej przed nałożeniem faz |
+| `examples/validation/compare_bdmm_fem.py` | `compare` | Porównanie częstotliwości, wag i podprzestrzeni na tej samej siatce |
+| `backends/fem/cpu/frequency_domain/modal/bdmm_ritz.hpp` | `solve_bdmm_ritz_pencil` | Dodatnie częstości z hermitowskiej pary macierzy w bazie próbnej |

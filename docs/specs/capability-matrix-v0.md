@@ -590,6 +590,15 @@ magnetic saturation are required. The magnetic-only assembly uses dense
 matrices. Extended mode, hybrid execution, grid truncation and device
 fallback are unavailable for FEM BDMM.
 
+Serial FEM CPU airbox paths may reuse the magnetic block before Bloch
+reduction when all assembly inputs agree. In a best-effort frequency window
+with 1–8 requested modes and more than 256 complex magnetic degrees of
+freedom, the undamped real PETSc and MUMPS solver can also use the previous
+modes to build a new trial space. It checks the interval count and full
+equations before accepting the result. The first point, zero phase and
+uncertified samples retain their full solves. This is automatic and leaves
+the requested solver, mesh, number of bands and output contract unchanged.
+
 ## Drive / STNO alignment slice
 
 The following status statements are intentionally explicit because older docs and examples drifted:

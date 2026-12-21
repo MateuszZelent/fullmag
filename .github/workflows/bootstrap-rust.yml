@@ -87,6 +87,7 @@ jobs:
       - name: Verify the BDMM operator, stage and accepted worker
         run: |
           cargo test --locked -p fullmag-ir --test bdmm_contract
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::meshing::mesh::tests::bdmm_periodic_fragments_use_their_own_faces_and_shared_edge_nodes -- --exact
           cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::fem_bdmm_validates_signed_orders_weights_and_exact_lattice -- --exact
