@@ -82,6 +82,7 @@ import {
   StudyRecoveryInspectorPanel,
   StudyRootInspectorPanel,
   StudyStagesInspectorPanel,
+  SweepLoopStageInspectorPanel,
   TableAutosaveStageInspectorPanel,
 } from "../inspectors/study";
 import {
@@ -474,8 +475,14 @@ export const STUDY_RESULTS_START_ROUTES: readonly InspectorRoute[] = [
   defineInspectorRoute({
     component: ActionStageFallbackInspectorPanel,
     id: "study-stage",
-    selectionKinds: ["study.stage.action"],
+    selectionKinds: ["study.stage.action", "study.stage.set_field"],
     title: "Study Stage",
+  }),
+  defineInspectorRoute({
+    component: SweepLoopStageInspectorPanel,
+    id: "study-stage-sweep-loop",
+    selectionKinds: ["study.stage.sweep_loop"],
+    title: "Parametric Sweep Loop",
   }),
   defineInspectorRoute({
     component: MaskFieldDriveStageInspectorPanel,

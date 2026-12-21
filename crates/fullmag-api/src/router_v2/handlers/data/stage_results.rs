@@ -272,6 +272,10 @@ impl AuthoredStudy {
                         ids.insert(stage.id.clone());
                     }
                     StudyPipelineNode::Group(group) => collect_pipeline_ids(&group.children, ids),
+                    StudyPipelineNode::Sweep(sweep) => {
+                        ids.insert(sweep.id.clone());
+                        collect_pipeline_ids(&sweep.children, ids);
+                    }
                 }
             }
         }

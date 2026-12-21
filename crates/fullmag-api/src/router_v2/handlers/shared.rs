@@ -109,14 +109,19 @@ pub(crate) fn insert_mesh_topology_hash_header(response: &mut Response, topology
     }
 }
 
-fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
     headers
         .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == "*" || candidate == etag)
+            raw.split(',').map(str::trim).any(|candidate| {
+                if candidate == "*" {
+                    return true;
+                }
+                let normalized = candidate.strip_prefix("W/").unwrap_or(candidate);
+                normalized == target
+            })
         })
         .unwrap_or(false)
 }

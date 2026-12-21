@@ -149,6 +149,12 @@ fn validate_profile_change_device_pipeline_nodes(
                     &format!("{node_path}.children"),
                 )?;
             }
+            StudyPipelineNode::Sweep(sweep) => {
+                validate_profile_change_device_pipeline_nodes(
+                    &sweep.children,
+                    &format!("{node_path}.children"),
+                )?;
+            }
         }
     }
     Ok(())
@@ -1638,6 +1644,10 @@ fn collect_stage_ids(nodes: &[StudyPipelineNode], ids: &mut BTreeSet<String>) {
                 ids.insert(node.id.clone());
                 collect_stage_ids(&node.children, ids);
             }
+            StudyPipelineNode::Sweep(node) => {
+                ids.insert(node.id.clone());
+                collect_stage_ids(&node.children, ids);
+            }
         }
     }
 }
@@ -1754,6 +1764,9 @@ fn validate_staged_mask_drive_definitions(
                 validate_staged_mask_drive(&format!("stage '{}' drive", node.id), node.payload.get("drive"))?;
             }
             StudyPipelineNode::Group(node) => {
+                validate_staged_mask_drive_definitions(&node.children)?;
+            }
+            StudyPipelineNode::Sweep(node) => {
                 validate_staged_mask_drive_definitions(&node.children)?;
             }
             _ => {}
@@ -4369,19 +4382,23 @@ fn validate_scene_v1_has_no_region_owned_payloads(
 fn validate_study_pipeline_document(
     document: &StudyPipelineDocument,
 ) -> Result<(), SceneDocumentValidationError> {
-    if !matches!(document.version.as_str(), "study_pipeline.v1" | "study_pipeline.v2") {
+    if !matches!(
+        document.version.as_str(),
+        "study_pipeline.v1" | "study_pipeline.v2" | crate::STUDY_PIPELINE_VERSION_V3
+    ) {
         return Err(SceneDocumentValidationError::new(format!(
             "unsupported study pipeline version '{}'",
             document.version
         )));
     }
-    validate_study_pipeline_nodes(&document.nodes, &mut BTreeSet::new())?;
+    validate_study_pipeline_nodes(&document.nodes, &mut BTreeSet::new(), &document.version)?;
     Ok(())
 }
 
 fn validate_study_pipeline_nodes(
     nodes: &[StudyPipelineNode],
     node_ids: &mut BTreeSet<String>,
+    version: &str,
 ) -> Result<(), SceneDocumentValidationError> {
     for node in nodes {
         match node {
@@ -4445,7 +4462,35 @@ fn validate_study_pipeline_nodes(
                         node.id
                     )));
                 }
-                validate_study_pipeline_nodes(&node.children, node_ids)?;
+                validate_study_pipeline_nodes(&node.children, node_ids, version)?;
+            }
+            StudyPipelineNode::Sweep(node) => {
+                if version != crate::STUDY_PIPELINE_VERSION_V3 {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "study pipeline sweep node '{}' requires version '{}', got '{version}'",
+                        node.id,
+                        crate::STUDY_PIPELINE_VERSION_V3
+                    )));
+                }
+                if node.id.trim().is_empty() {
+                    return Err(SceneDocumentValidationError::new(
+                        "study pipeline sweep node ids must not be empty",
+                    ));
+                }
+                if node.label.trim().is_empty() {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "study pipeline sweep node '{}' must have a label",
+                        node.id
+                    )));
+                }
+                if !node_ids.insert(node.id.clone()) {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "duplicate study pipeline node id '{}'",
+                        node.id
+                    )));
+                }
+                node.validate().map_err(SceneDocumentValidationError::new)?;
+                validate_study_pipeline_nodes(&node.children, node_ids, version)?;
             }
         }
     }

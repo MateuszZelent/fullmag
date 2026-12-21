@@ -32,11 +32,12 @@ use crate::error::ApiError;
 
 mod device;
 mod profile;
-mod pools;
-mod queue;
+pub mod pools;
+pub mod queue;
 mod remote_engine;
 mod runners;
 pub(crate) use runners::RunnerApi;
+pub mod study_dag_orchestrator;
 mod workspace;
 
 const MICROLAB_CLI_LOGIN_URL: &str =
@@ -50,7 +51,7 @@ const MAX_SESSIONS: usize = 512;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(8);
 
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -948,11 +949,18 @@ pub(crate) struct MicroLabRoutes<S> {
     pub(crate) remote_engine_run_control: axum::routing::MethodRouter<S>,
 }
 
-pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
+pub(crate) fn routes<
+    S: remote_engine::EngineHost + study_dag_orchestrator::StudySweepHost,
+>() -> MicroLabRoutes<S> {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
-    let (pools, pool_detail, pool_control) = pools::routes(pool_manager);
+    let (pools, pool_detail, pool_control) = pools::routes(pool_manager.clone());
+    let study_orchestrator = Arc::new(study_dag_orchestrator::StudyDagOrchestrator::new(
+        pool_manager,
+    ));
+    let sub_routers = runners::routes(sessions.clone())
+        .merge(study_dag_orchestrator::router(study_orchestrator));
     let remote_coordinator = Arc::new(remote_engine::HybridEngineCoordinator::new(sessions.clone()));
     let remote = remote_engine::routes(remote_coordinator.clone());
     MicroLabRoutes {
@@ -961,7 +969,7 @@ pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
         device: device::routes_with_sessions(sessions.clone()),
         workspace: workspace::routes_with_sessions(sessions.clone()),
         queue: queue::routes(sessions.clone(), false),
-        runners: runners::routes(sessions.clone()),
+        runners: sub_routers,
         chunk: queue::routes(sessions, true),
         pools,
         pool_detail,

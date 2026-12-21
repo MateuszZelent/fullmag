@@ -3467,3 +3467,23 @@ export function tableRowsBinaryResourceKey(
     ? baseResourceKey
     : `${baseResourceKey}#series:${encodeURIComponent(seriesScope)}`;
 }
+
+export {
+  DEFAULT_MODE_FIELD_LRU_CAPACITY,
+  ParametricCubeTensorStore,
+  ParametricModeFieldLruCache,
+  sharedParametricCubeTensorStore,
+  sharedParametricModeFieldLruCache,
+  useParametricCubeManifestResource,
+  useParametricCubeModeFieldResource,
+  useParametricCubeTensorResource,
+  type ParametricCubeResourceOptions,
+  type ParametricCubeTensorResourceResult,
+  type ParametricCubeTensorSnapshot,
+  type ParametricCubeTensorStatus,
+  type ParametricModeFieldConflict,
+  type ParametricModeFieldResourceResult,
+  type ParametricModeFieldSlice,
+  type ParametricModeFieldSnapshot,
+  type ParametricModeFieldStatus,
+} from "./parametricCubeResources";

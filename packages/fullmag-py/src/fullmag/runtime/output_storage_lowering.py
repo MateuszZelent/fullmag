@@ -58,7 +58,7 @@ def configure_study_pipeline_autosaves(
         for node in entries:
             if not isinstance(node, dict):
                 continue
-            if node.get("node_kind") == "group":
+            if node.get("node_kind") in {"group", "sweep"}:
                 children = node.get("children")
                 if isinstance(children, list):
                     visit(children)

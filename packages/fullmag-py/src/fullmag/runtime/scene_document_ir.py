@@ -523,7 +523,7 @@ def _has_enabled_study_pipeline_node(nodes: object) -> bool:
     for node in nodes:
         if not isinstance(node, Mapping) or node.get("enabled", True) is False:
             continue
-        if node.get("node_kind") == "group":
+        if node.get("node_kind") in {"group", "sweep"}:
             if _has_enabled_study_pipeline_node(node.get("children")):
                 return True
         elif node.get("node_kind") in {"primitive", "macro"}:
@@ -586,7 +586,7 @@ def _reject_unlowered_scene_fields(scene: Mapping[str, object]) -> None:
             if not isinstance(pipeline, Mapping):
                 raise ValueError("SceneDocument.study.study_pipeline must be an object")
             if pipeline.get("version", "study_pipeline.v1") not in {
-                "study_pipeline.v1", "study_pipeline.v2"
+                "study_pipeline.v1", "study_pipeline.v2", "study_pipeline.v3"
             }:
                 raise ValueError("scene_document_study_pipeline_version_not_supported")
             if not isinstance(pipeline.get("nodes", []), list):

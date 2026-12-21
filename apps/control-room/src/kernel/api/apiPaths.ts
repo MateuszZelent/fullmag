@@ -91,6 +91,22 @@ export const PLATFORM_MICROLAB_POOL_CONTROL_PATH = openApiV2Path(
   "/v2/platform/microlab/pools/{pool_id}/control",
 );
 
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_PLAN_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/plan",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUNS_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_DETAIL_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+);
+
+export const PLATFORM_MICROLAB_STUDY_SWEEPS_RUN_RETRY_PATH = openApiV2Path(
+  "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+);
+
 export const PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH = openApiV2Path(
   "/v2/platform/microlab/remote-engine/catalog",
 );
@@ -427,6 +443,18 @@ export const ANALYSIS_MTJ_SPATIAL_FFT_PATH = openApiV2Path(
 
 export const ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin",
+);
+
+export const ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}",
+);
+
+export const ANALYSIS_PARAMETRIC_CUBE_TENSOR_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin",
+);
+
+export const ANALYSIS_PARAMETRIC_CUBE_MODE_FIELD_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field",
 );
 
 export const MODEL_TUNNEL_BARRIERS_PATH = openApiV2Path(

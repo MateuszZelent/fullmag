@@ -18,6 +18,10 @@ import {
   deriveModalPublicationUiState,
   ModalPublicationStatusBanner,
 } from "@/modules/inspector/public";
+import {
+  ParametricModeWorkbench,
+  resolveActiveParametricCubeDatasetId,
+} from "@/modules/analysis-parametric/public";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
@@ -48,6 +52,10 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const parametricCubeDatasetId = useAnalysisContextSelector(
+    (s) => s.parametricCubeDatasetId ?? null,
+  );
+  const focus = useAnalysisContextSelector((s) => s.focus);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice);
   const analyticOnlyNoticeMessage = useAnalysisContextSelector((s) => s.analyticOnlyNoticeMessage);
@@ -147,6 +155,26 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     ],
   );
 
+  const resolvedParametricCubeId = useMemo(() => {
+    void registryRev;
+    return resolveActiveParametricCubeDatasetId(
+      {
+        activeSource,
+        activeDerivedDatasetId,
+        parametricCubeDatasetId,
+        focus,
+      },
+      derivedRegistry,
+    );
+  }, [
+    activeDerivedDatasetId,
+    activeSource,
+    derivedRegistry,
+    focus,
+    parametricCubeDatasetId,
+    registryRev,
+  ]);
+
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource, s),
   );
@@ -237,6 +265,14 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         />
       )}
 
+      {resolvedParametricCubeId && (
+        <ParametricModeWorkbench
+          datasetId={resolvedParametricCubeId}
+          defaultXAxis={{ kind: "k_axis" }}
+          requireKAxis
+        />
+      )}
+
       {frequencySlice && (
         <div className="fm-analysis-plots__physical-context">
           <Button
@@ -295,6 +331,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
     "dsf_3d",
     "folder_sweep_map",
     "folder_overlay_bundle",
+    "parametric_cube",
   ],
   supportsBatchFolder: true,
   LeftPanel: DispersionLeftPanel,

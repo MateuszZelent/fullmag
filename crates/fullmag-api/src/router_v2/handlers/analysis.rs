@@ -4,6 +4,7 @@ pub mod extensions;
 pub mod frequency_domain;
 pub mod hysteresis;
 pub mod mtj;
+pub mod parametric_cube;
 pub mod postprocessing;
 pub mod response;
 pub mod results;
@@ -19,6 +20,9 @@ pub use extensions::*;
 pub use frequency_domain::*;
 pub use hysteresis::*;
 pub use mtj::*;
+pub(crate) use parametric_cube::{
+    get_parametric_cube_manifest, get_parametric_cube_mode_field, get_parametric_cube_tensor,
+};
 pub use postprocessing::*;
 pub use response::*;
 pub use results::*;

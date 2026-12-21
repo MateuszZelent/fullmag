@@ -6,6 +6,7 @@
 //! policy, so every entry point can use the same Create/Open/Save/Save As/
 //! Close semantics.
 
+pub mod adaptive_sweep_refinement;
 mod antenna_inspection_bundle;
 mod application;
 mod batch_expansion;
@@ -35,6 +36,7 @@ mod study_frequency_response_artifact;
 pub mod fem_equilibrium_handoff;
 mod modal_eigen_bundle;
 mod modal_eigen_manifest;
+pub mod parametric_cube_writer;
 
 pub use study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
@@ -58,10 +60,24 @@ pub use modal_eigen_manifest::{
     MODAL_EIGEN_MANIFEST_CODEC_VERSION, MODAL_EIGEN_MANIFEST_MAX_MEMBERS,
     MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES, MODAL_EIGEN_MANIFEST_SCHEMA_V2,
 };
+pub use parametric_cube_writer::{
+    equilibrium_m_chunk_rel_path, mode_field_chunk_rel_path, should_retain_mode_field,
+    CaseFailureRecord, CaseSlotStatus, CommittedCubeRevision, CompletedCasePayload,
+    CubeCompleteness, CubeWriteError, EquilibriumScalarsPayload, ModalPointScalarsPayload,
+    ModeField3DPayload, NominalMeshIdentity, ParametricAxisData, ParametricAxisInitSpec,
+    ParametricAxisManifestEntry, ParametricCaseSlotManifest, ParametricCubeInitSpec,
+    ParametricCubeManifest, ParametricCubeSnapshot, ParametricCubeWriter,
+    FULLMAG_STUDY_MANIFEST_SCHEMA_V1, MAX_CHUNK_FILE_BYTES, MAX_CUBE_ARRAY_ELEMENTS,
+    MAX_MANIFEST_JSON_BYTES, PARAMETRIC_CUBE_SCHEMA_V1,
+};
 
 mod study_execution_materialization;
 mod task_execution;
 
+pub use adaptive_sweep_refinement::{
+    propose_bisection_midpoints_1d, propose_bisection_midpoints_2d, AdaptiveBisectionReport,
+    BisectionTriggerReason, ProposedBisectionPoint, PLAQUETTE_HOLONOMY_NONTRIVIAL_KIND,
+};
 pub use antenna_inspection_bundle::{
     decode_antenna_inspection_bundle, encode_antenna_inspection_bundle, AntennaInspectionBundle,
     ANTENNA_INSPECTION_BUNDLE_CODEC_ID, ANTENNA_INSPECTION_BUNDLE_CODEC_VERSION,

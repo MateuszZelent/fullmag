@@ -6686,6 +6686,16 @@ fn cleanup_pipeline_nodes_for_deleted_target(
             );
             true
         }
+        fullmag_authoring::StudyPipelineNode::Sweep(sweep) => {
+            cleanup_pipeline_nodes_for_deleted_target(
+                &mut sweep.children,
+                object_id,
+                object_name,
+                region_id,
+                removed_antenna_stage_ids,
+            );
+            true
+        }
         fullmag_authoring::StudyPipelineNode::Macro(_) => true,
     });
 }

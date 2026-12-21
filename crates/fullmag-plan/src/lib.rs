@@ -59,6 +59,7 @@ mod spin_torque;
 mod spin_transport;
 pub mod study_catalog;
 pub mod study_lowering;
+pub mod sweep_invalidation;
 mod surface_normal;
 mod surface_selectors;
 mod util;
@@ -162,6 +163,11 @@ pub use study_lowering::{
     lower_study_plan, StudyExecutionPlan, StudyLoweringError, StudyStepExecutionPlan,
     StudyStepLoweringStatus, STUDY_EXECUTION_PLAN_SCHEMA, STUDY_EXECUTION_PLAN_SCHEMA_V1,
     STUDY_EXECUTION_PLAN_SCHEMA_V2,
+};
+pub use sweep_invalidation::{
+    classify_sweep_invalidation_scope, expand_sweep_execution_dag, ExpandedSweepCase,
+    ExpandedSweepDag, SweepDagStageNode, SweepPlanError, MAX_SWEEP_NESTING_DEPTH,
+    MAX_SWEEP_TOTAL_CASES, PURE_CONTINUATION_CLAMPING_REASON,
 };
 pub use surface_selectors::{resolve_fem_surface_selector, ResolvedFemSurfaceSelector};
 pub use util::generate_random_unit_vectors;

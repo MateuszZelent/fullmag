@@ -1193,7 +1193,15 @@ th small {
     margin-top: 24px;
   }
   .hero-meta {
-    display: none;
+    margin-top: 8px;
+    flex-wrap: wrap;
+    gap: 0 16px;
+  }
+  .hero-meta a {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-block-size: 44px;
   }
   .model {
     padding: 12px 0 26px;
@@ -1259,17 +1267,12 @@ th small {
   .field-controls {
     gap: 5px;
   }
-  .field-controls > button {
-    width: 39px;
-    height: 39px;
-  }
   .segmented {
     padding: 3px;
   }
   .segmented button {
     padding: 6px 10px;
     font-size: 0.77rem;
-    min-height: 31px;
   }
   .model figcaption {
     font-size: 0.655rem;
@@ -1304,6 +1307,18 @@ th small {
   }
   .rail a:nth-child(even) {
     padding-left: 12px;
+  }
+}
+@media (max-width: 800px), (pointer: coarse) {
+  .field-controls,
+  .segmented {
+    max-inline-size: 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .field-controls button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
   }
 }
 @media (forced-colors: active) {

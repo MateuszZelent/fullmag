@@ -6,6 +6,7 @@ pub(crate) mod diagnostic_artifact;
 pub(crate) mod k_process_pool;
 pub mod orchestrator;
 pub(crate) mod output_selection;
+pub mod parametric_tracking;
 pub mod path;
 pub mod response_block_real;
 pub mod tracking;
@@ -37,6 +38,12 @@ pub use artifacts::{
     ServerArtifactUnits,
 };
 pub use orchestrator::{run_path_or_single, SingleKSolver};
+pub use parametric_tracking::{
+    check_switching_boundary, minimal_rotation_so3, solve_rectangular_hungarian_assignment,
+    squared_mass_weighted_overlap, track_parametric_branches_1d, track_parametric_sheets_2d,
+    transport_mode_vector, ParametricModeSample, ParametricStepSpectrum, ParametricTrackingError,
+    PLAQUETTE_HOLONOMY_NONTRIVIAL_KIND, PLAQUETTE_INCOMPLETE_KIND,
+};
 pub use path::expand_k_sampling;
 pub use response_block_real::{
     build_field_driven_response_sweep_artifact, solve_block_real_harmonic_response,

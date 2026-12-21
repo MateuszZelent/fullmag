@@ -21,6 +21,8 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart10::openapi());
         doc.merge(ApiDocPart11::openapi());
         doc.merge(ApiDocPart12::openapi());
+        doc.merge(ApiDocStudySweeps::openapi());
+        doc.merge(ApiDocParametricCube::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -1705,6 +1707,53 @@ struct ApiDocPart11;
 )]
 struct ApiDocPart12;
 
+#[derive(OpenApi)]
+#[openapi(components(schemas(
+    crate::router_v2::handlers::platform::microlab::pools::RequestedDevice,
+    crate::router_v2::handlers::platform::microlab::pools::FailurePolicy,
+    crate::router_v2::handlers::platform::microlab::pools::PoolStatus,
+    crate::router_v2::handlers::platform::microlab::pools::ShardStatus,
+    crate::router_v2::handlers::platform::microlab::pools::PoolInputFile,
+    crate::router_v2::handlers::platform::microlab::pools::ShardArtifactCarrySpec,
+    crate::router_v2::handlers::platform::microlab::pools::PoolOutputFile,
+    crate::router_v2::handlers::platform::microlab::pools::PoolWorkerStatus,
+    crate::router_v2::handlers::platform::microlab::pools::PoolShardStatus,
+    crate::router_v2::handlers::platform::microlab::pools::MicroLabPoolDetail,
+    fullmag_ir::SweepInvalidationScope,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SweepStatePolicyKind,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::SubmitStudySweepDagRequest,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagPlanPreview,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::PilotSizingEstimate,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::StudySweepDagRunResponse,
+    crate::router_v2::handlers::platform::microlab::study_dag_orchestrator::RetryStudySweepCasesRequest,
+)))]
+struct ApiDocStudySweeps;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_manifest,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_tensor,
+        crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_mode_field,
+    ),
+    components(schemas(
+        fullmag_ir::ModalFieldRetentionKind,
+        fullmag_ir::ModalFieldRetentionPolicy,
+        fullmag_ir::SwitchingBoundaryMarkerIR,
+        fullmag_ir::PlaquetteHolonomyWarningIR,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeAxisSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeNominalMeshSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeCaseExecutionSummary,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeManifestResponse,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricModeFieldKind,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldView,
+        crate::router_v2::handlers::analysis::parametric_cube::ModeFieldOmittedByRetentionError,
+        crate::router_v2::handlers::analysis::parametric_cube::StaleEigenModeMeshError,
+        crate::router_v2::handlers::analysis::parametric_cube::ParametricCubeModeFieldConflictError,
+    ))
+)]
+struct ApiDocParametricCube;
+
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
         .name("fullmag-openapi-schema".to_string())
@@ -1935,6 +1984,7 @@ fn add_platform_document_paths(doc: &mut Value) {
         .expect("MicroLab pool control path must be valid OpenAPI JSON"),
     );
     insert_microlab_remote_engine_paths(paths);
+    insert_microlab_study_sweep_paths(paths);
     paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
@@ -1999,6 +2049,38 @@ fn insert_microlab_remote_engine_paths(paths: &mut serde_json::Map<String, Value
             route.to_string(),
             serde_json::from_str(raw_json)
                 .expect("MicroLab remote engine path must be valid OpenAPI JSON"),
+        );
+    }
+}
+
+#[inline(never)]
+fn insert_microlab_study_sweep_paths(paths: &mut serde_json::Map<String, Value>) {
+    for (route, raw_json) in [
+        (
+            "/v2/platform/microlab/study-sweeps/plan",
+            include_str!("router_v2/handlers/platform/microlab.study_sweeps_plan.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs",
+            include_str!("router_v2/handlers/platform/microlab.study_sweeps_runs.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+            include_str!(
+                "router_v2/handlers/platform/microlab.study_sweeps_run_detail.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+            include_str!(
+                "router_v2/handlers/platform/microlab.study_sweeps_run_retry.openapi.json"
+            ),
+        ),
+    ] {
+        paths.insert(
+            route.to_string(),
+            serde_json::from_str(raw_json)
+                .expect("MicroLab study sweep path must be valid OpenAPI JSON"),
         );
     }
 }
@@ -2387,6 +2469,9 @@ mod tests {
                 "relax",
                 "run",
                 "eigenmodes",
+                "nonlinear_dispersion",
+                "floquet_stability",
+                "dispersive_nep",
                 "frequency_response",
                 "hysteresis",
                 "iv_sweep",
@@ -2898,6 +2983,165 @@ mod tests {
                     "POST {path} session_id path parameter mismatch"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn router_v2_microlab_study_sweeps_document_contracts_without_secrets() {
+        let doc = openapi_json();
+        let json = "application/json";
+
+        // 1. Existing pools POST task spec must declare DAG dependency & artifact-carry fields.
+        let pool_task_props = &doc["paths"]["/v2/platform/microlab/pools"]["post"]["requestBody"]
+            ["content"][json]["schema"]["properties"]["tasks"]["items"]["properties"];
+        assert_eq!(pool_task_props["depends_on_shards"]["type"], "array");
+        assert_eq!(pool_task_props["carry_artifacts_from"]["type"], "array");
+
+        // 2. All 4 study-sweep DAG routes must be registered with required session header.
+        for (path, method, ok_status, schema_name) in [
+            (
+                "/v2/platform/microlab/study-sweeps/plan",
+                "post",
+                "200",
+                "StudySweepDagPlanPreview",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs",
+                "post",
+                "202",
+                "StudySweepDagRunResponse",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs/{pool_id}",
+                "get",
+                "200",
+                "StudySweepDagRunResponse",
+            ),
+            (
+                "/v2/platform/microlab/study-sweeps/runs/{pool_id}/retry",
+                "post",
+                "202",
+                "StudySweepDagRunResponse",
+            ),
+        ] {
+            let op = &doc["paths"][path][method];
+            assert!(op.is_object(), "{method} {path} must be registered in OpenAPI v2");
+            let params = op["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method} {path} must declare parameters"));
+            assert!(
+                params.iter().any(|p| {
+                    p["name"] == "x-fullmag-microlab-session"
+                        && p["in"] == "header"
+                        && p["required"] == true
+                }),
+                "{method} {path} must require x-fullmag-microlab-session header"
+            );
+            assert_eq!(
+                op["responses"][ok_status]["content"][json]["schema"]["$ref"],
+                format!("#/components/schemas/{schema_name}"),
+                "{method} {path} {ok_status} response must reference {schema_name}"
+            );
+            let resp_401 = &op["responses"]["401"];
+            assert_eq!(
+                resp_401["content"][json]["schema"]["$ref"],
+                "#/components/schemas/ApiErrorResponse"
+            );
+            assert!(resp_401["headers"]["WWW-Authenticate"].is_object());
+            assert_eq!(
+                op["responses"]["403"]["content"][json]["schema"]["$ref"],
+                "#/components/schemas/ApiErrorResponse",
+                "{method} {path} must document 403 ApiErrorResponse"
+            );
+        }
+
+        // 3. Registered study sweep schemas must never expose secrets.
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "SubmitStudySweepDagRequest",
+            "StudySweepDagPlanPreview",
+            "PilotSizingEstimate",
+            "StudySweepDagRunResponse",
+            "RetryStudySweepCasesRequest",
+            "ShardArtifactCarrySpec",
+        ] {
+            let schema = &schemas[schema_name];
+            assert!(schema.is_object(), "schema {schema_name} must be exported");
+            let text = schema.to_string();
+            for secret in ["cli_token", "access_token", "session_handle"] {
+                assert!(!text.contains(secret), "{schema_name} must not expose {secret}");
+            }
+        }
+    }
+
+    #[test]
+    fn openapi_exposes_thin_parametric_cube_v2_routes_and_409_schemas() {
+        let doc = openapi_json();
+        let manifest_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}";
+        let tensor_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin";
+        let field_path = "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field";
+
+        let manifest_op = &doc["paths"][manifest_path]["get"];
+        assert_eq!(
+            manifest_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeManifestResponse"
+        );
+        assert!(manifest_op["responses"]["304"].is_object());
+        assert!(manifest_op["responses"]["200"]["headers"]["ETag"].is_object());
+        assert_eq!(
+            manifest_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+
+        let tensor_op = &doc["paths"][tensor_path]["get"];
+        assert!(tensor_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert!(tensor_op["responses"]["304"].is_object());
+        assert_eq!(
+            tensor_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiErrorResponse"
+        );
+
+        let field_op = &doc["paths"][field_path]["get"];
+        assert!(field_op["responses"]["200"]["content"]["application/octet-stream"].is_object());
+        assert_eq!(
+            field_op["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ParametricCubeModeFieldConflictError"
+        );
+
+        for path in [manifest_path, tensor_path, field_path] {
+            let params = doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["$ref"] == "#/components/parameters/FullmagSessionScope"),
+                "{path} must declare FullmagSessionScope"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{path} must declare If-None-Match"
+            );
+            let explicit_path = path.replace("/sessions/current/", "/sessions/{session_id}/");
+            assert!(
+                doc["paths"][&explicit_path]["get"].is_object(),
+                "explicit session path {explicit_path} must be projected"
+            );
+        }
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "ParametricCubeManifestResponse",
+            "ModeFieldOmittedByRetentionError",
+            "StaleEigenModeMeshError",
+            "ParametricCubeModeFieldConflictError",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
         }
     }
 }

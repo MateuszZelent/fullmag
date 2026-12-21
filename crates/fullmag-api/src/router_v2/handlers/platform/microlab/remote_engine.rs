@@ -3119,7 +3119,8 @@ fn write_stage_checkpoint(
 fn format_shard_err(err: ShardExecError) -> String {
     match err {
         ShardExecError::Transient(m) => m,
-        ShardExecError::Deterministic { summary, .. } => summary,
+        ShardExecError::Deterministic { summary, .. }
+        | ShardExecError::ExecutionLaneViolation { summary, .. } => summary,
         ShardExecError::Cancelled => "Hybrid run cancelled.".to_string(),
     }
 }

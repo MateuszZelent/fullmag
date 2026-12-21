@@ -1,0 +1,43 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "summary": "Inspect live progress, worker pool status, and Pilot (#0) sizing recommendations for a Study Sweep DAG run",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "pool_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Current Study Sweep DAG run status and optional pilot sizing estimate",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/StudySweepDagRunResponse" }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": {
+        "description": "Local deployment required or MicroLab module disabled",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Study sweep run not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

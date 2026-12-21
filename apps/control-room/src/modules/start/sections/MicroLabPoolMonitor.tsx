@@ -9,6 +9,7 @@ import {
   Layers,
   Pause,
   Play,
+  RotateCcw,
   Square,
   X,
 } from "lucide-react";
@@ -53,6 +54,8 @@ export interface MicroLabPoolMonitorProps {
   readonly selectedShardKey: string | null;
   readonly onSelectShard: (selection: MicroLabSelectedPoolShard | null) => void;
   readonly onControlPool: (poolId: string, action: MicroLabPoolControlAction) => Promise<unknown>;
+  readonly onRetryPool?: (poolId: string) => Promise<unknown>;
+  readonly retryingPoolId?: string | null;
   readonly onRequestCancelPool: (pool: MicroLabPoolSummary) => void;
 }
 
@@ -62,6 +65,8 @@ export function MicroLabPoolMonitor({
   selectedShardKey,
   onSelectShard,
   onControlPool,
+  onRetryPool,
+  retryingPoolId,
   onRequestCancelPool,
 }: MicroLabPoolMonitorProps) {
   if (pools.length === 0) return null;
@@ -128,39 +133,58 @@ export function MicroLabPoolMonitor({
                   </div>
                 </div>
 
-                {!isTerminal && (
+                {(!isTerminal || (summary.failed_tasks > 0 && Boolean(onRetryPool))) && (
                   <div className="fm-ml-pool-card__actions">
-                    {summary.status === "paused" ? (
+                    {summary.failed_tasks > 0 && onRetryPool && (
                       <Button
-                        onClick={() => void onControlPool(summary.pool_id, "resume")}
+                        aria-label={`Retry failed shards in ${summary.name}`}
+                        disabled={!isTerminal || retryingPoolId === summary.pool_id}
+                        onClick={() => void onRetryPool(summary.pool_id)}
                         size="sm"
                         type="button"
                         variant="secondary"
                       >
-                        <Play aria-hidden="true" data-icon="inline-start" size={12} />
-                        Resume pool
-                      </Button>
-                    ) : (
-                      <Button
-                        onClick={() => void onControlPool(summary.pool_id, "pause")}
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        <Pause aria-hidden="true" data-icon="inline-start" size={12} />
-                        Pause pool
+                        <RotateCcw aria-hidden="true" data-icon="inline-start" size={12} />
+                        {retryingPoolId === summary.pool_id
+                          ? "Retrying…"
+                          : "Retry failed shards"}
                       </Button>
                     )}
-                    <Button
-                      aria-label={`Cancel pool ${summary.name}`}
-                      onClick={() => onRequestCancelPool(summary)}
-                      size="sm"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Square aria-hidden="true" data-icon="inline-start" size={12} />
-                      Cancel pool
-                    </Button>
+                    {!isTerminal && (
+                      <>
+                        {summary.status === "paused" ? (
+                          <Button
+                            onClick={() => void onControlPool(summary.pool_id, "resume")}
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            <Play aria-hidden="true" data-icon="inline-start" size={12} />
+                            Resume pool
+                          </Button>
+                        ) : (
+                          <Button
+                            onClick={() => void onControlPool(summary.pool_id, "pause")}
+                            size="sm"
+                            type="button"
+                            variant="ghost"
+                          >
+                            <Pause aria-hidden="true" data-icon="inline-start" size={12} />
+                            Pause pool
+                          </Button>
+                        )}
+                        <Button
+                          aria-label={`Cancel pool ${summary.name}`}
+                          onClick={() => onRequestCancelPool(summary)}
+                          size="sm"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Square aria-hidden="true" data-icon="inline-start" size={12} />
+                          Cancel pool
+                        </Button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>

@@ -383,6 +383,7 @@ fn authored_closed_loop_field_only_scene(scene: &fullmag_authoring::SceneDocumen
                 !node.enabled || enabled_fields(scene, &node.children, seen)
             }
             fullmag_authoring::StudyPipelineNode::Macro(node) => !node.enabled,
+            fullmag_authoring::StudyPipelineNode::Sweep(node) => !node.enabled,
         })
     }
     let Some(pipeline) = scene.study.study_pipeline.as_ref() else {
@@ -429,6 +430,7 @@ fn prepared_field_only_scene(
             fullmag_authoring::StudyPipelineNode::Group(node) =>
                 !node.enabled || enabled_fields(scene, &node.children, selected, seen),
             fullmag_authoring::StudyPipelineNode::Macro(node) => !node.enabled,
+            fullmag_authoring::StudyPipelineNode::Sweep(node) => !node.enabled,
         })
     }
     let mut selected_enabled = false;

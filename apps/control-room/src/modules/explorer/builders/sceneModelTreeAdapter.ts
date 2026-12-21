@@ -33,7 +33,10 @@ import {
   isVisualizationAirboxIdentity,
 } from "@/kernel/selection/selectionTypes";
 import { apmFromTesla } from "@/shared/domain/physics/torqueUnits";
-import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import {
+  readStudyStageSource,
+  studyPipelineTreeHasSweeps,
+} from "@/shared/domain/study/studyStageSource";
 import { runtimeStagesByOwner } from "@/shared/domain/study/stageExecutionIdentity";
 import { resolveRegionMeshLifecycle } from "@/shared/domain/mesh/regionMeshLifecycle";
 import { manifestCarrierOwnershipAliases } from "@/kernel/visualization/visualizationDisplayResolution";
@@ -959,6 +962,18 @@ function sceneStudySnapshot(value: unknown): ModelTreeSnapshot["study"] {
   const study = value && typeof value === "object"
     ? (value as Record<string, unknown>)
     : {};
+  const source = readStudyStageSource(study);
+  const stages = source.entries.map((entry, index) => ({
+    ...sceneStudyStageSnapshot(entry.payload, index),
+    ...(entry.queueId ? {
+      stageId: entry.queueId,
+      authoredStageId: entry.queueId,
+      pipelineNodeId: entry.queueId,
+      pipelineEnabled: entry.enabled,
+      pipelineLabel: entry.label,
+      kind: entry.stageKind ?? "unsupported",
+    } : {}),
+  }));
 
   return {
     demagRealization: stringValue(study.demag_realization),
@@ -967,17 +982,10 @@ function sceneStudySnapshot(value: unknown): ModelTreeSnapshot["study"] {
     requestedDevice: stringValue(study.requested_device),
     requestedMode: stringValue(study.requested_mode),
     requestedPrecision: stringValue(study.requested_precision),
-    stages: readStudyStageSource(study).entries.map((entry, index) => ({
-      ...sceneStudyStageSnapshot(entry.payload, index),
-      ...(entry.queueId ? {
-        stageId: entry.queueId,
-        authoredStageId: entry.queueId,
-        pipelineNodeId: entry.queueId,
-        pipelineEnabled: entry.enabled,
-        pipelineLabel: entry.label,
-        kind: entry.stageKind ?? "unsupported",
-      } : {}),
-    })),
+    stages,
+    ...(source.kind === "pipeline" && studyPipelineTreeHasSweeps(source.treeNodes)
+      ? { pipelineTree: source.treeNodes }
+      : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Cpu,
   FileUp,
+  GitFork,
   Gpu,
   Layers,
   Sparkles,
@@ -91,6 +92,7 @@ export interface MicroLabPoolLaunchFormProps {
   readonly poolError: string | null;
   readonly onCreatePool: (req: MicroLabCreatePoolRequest) => Promise<MicroLabPoolDetail | null>;
   readonly onCreated: (detail: MicroLabPoolDetail) => void;
+  readonly onOpenComputeEngine?: () => void;
   readonly onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -100,6 +102,7 @@ export function MicroLabPoolLaunchForm({
   poolError,
   onCreatePool,
   onCreated,
+  onOpenComputeEngine,
   onDirtyChange,
 }: MicroLabPoolLaunchFormProps) {
   const projectPickerId = useId();
@@ -232,7 +235,40 @@ export function MicroLabPoolLaunchForm({
   const effectiveWorkers = Math.max(1, Math.min(maxWorkers || 1, points || 1));
 
   return (
-    <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" onSubmit={(e) => void handleSubmit(e)}>
+    <div className="fm-ml-pool-launch-stack">
+      <section aria-label="Study Sweep DAG parallel pool" className="fm-ml-sweep-dag-callout">
+        <div className="fm-ml-sweep-dag-callout__head">
+          <div className="fm-ml-sweep-dag-callout__title">
+            <GitFork aria-hidden="true" size={16} />
+            <strong>Study Sweep DAG (recommended)</strong>
+          </div>
+          <Badge variant="accent">Simulation → Compute Engine</Badge>
+        </div>
+        <p className="fm-ml-hint">
+          Author a Sweep Loop directly in your Study tree, then open{" "}
+          <strong>Simulation → Compute Engine</strong> to preview worker parallelism, run Pilot (#0)
+          sizing, pin a shared mesh once, preserve Pipelined Continuation causality, and stream
+          results into a unified parametric Zarr cube.
+        </p>
+        {onOpenComputeEngine && (
+          <div className="fm-ml-sweep-dag-callout__actions">
+            <Button
+              disabled={pending}
+              onClick={onOpenComputeEngine}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              Open Compute Engine
+              <ArrowRight aria-hidden="true" size={14} />
+            </Button>
+          </div>
+        )}
+      </section>
+
+      <details className="fm-ml-legacy-pool-details">
+        <summary>Advanced manual script template (legacy)</summary>
+        <form aria-busy={pending} className="fm-queue-form fm-ml-pool-form" onSubmit={(e) => void handleSubmit(e)}>
       <fieldset disabled={pending}>
         <div className="fm-ml-line">
           <MicroLabProjectPicker
@@ -514,6 +550,8 @@ export function MicroLabPoolLaunchForm({
           <ArrowRight aria-hidden="true" size={15} />
         </Button>
       </footer>
-    </form>
+        </form>
+      </details>
+    </div>
   );
 }

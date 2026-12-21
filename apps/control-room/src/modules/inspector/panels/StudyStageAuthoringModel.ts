@@ -15,7 +15,19 @@ import {
   type QuantityDimension,
 } from "@/kernel/authoring/object-edit/quantityInput";
 import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
-import { readStudyStageSource } from "@/shared/domain/study/studyStageSource";
+import {
+  normalizeWireDisplayUnit,
+} from "@/shared/domain/study/sweepLoopModel";
+import {
+  readStudyStageSource,
+  type StudyPipelineAdaptiveBisectionPolicy,
+  type StudyPipelineModalFieldRetentionPolicy,
+  type StudyPipelineSweepAxisSnapshot,
+  type StudyPipelineSweepCombinator,
+  type StudyPipelineSweepComputeRouting,
+  type StudyPipelineSweepInvalidationScope,
+  type StudyPipelineSweepStatePolicy,
+} from "@/shared/domain/study/studyStageSource";
 import { validateFieldDriveDraft } from "@/shared/domain/physics/fieldDrive";
 import {
   DEFAULT_HYSTERESIS_BRANCH_MODE,
@@ -2723,19 +2735,228 @@ export function buildStudyPipelineStageMergePatch(
         ? { enabled: draft.stageEnabled } : {}),
       payload,
     };
-    if (node.node_kind === "group" && Array.isArray(node.children)) {
+    if ((node.node_kind === "group" || node.node_kind === "sweep") && Array.isArray(node.children)) {
       return { ...node, children: replacePayload(node.children) };
     }
     return node;
   });
+  const currentVersion = typeof pipeline.version === "string" ? pipeline.version : undefined;
+  const shouldUpgradeToV2 =
+    payload.stage_magnetization_assignments !== undefined &&
+    currentVersion !== "study_pipeline.v3";
   return {
     kind: "merge_patch",
     base_revision: baseRevision,
     merge_patch: { study: { study_pipeline: {
       ...pipeline,
-      ...(payload.stage_magnetization_assignments !== undefined ? { version: "study_pipeline.v2" } : {}),
+      ...(shouldUpgradeToV2 ? { version: "study_pipeline.v2" } : {}),
       nodes: replacePayload(pipeline.nodes as JsonValue[]),
     } } },
+  };
+}
+
+export interface StudyPipelineSweepPatchInput {
+  id: string;
+  label?: string;
+  enabled?: boolean;
+  axes?: readonly StudyPipelineSweepAxisSnapshot[];
+  combinator?: StudyPipelineSweepCombinator;
+  state_policy?: StudyPipelineSweepStatePolicy;
+  invalidation_scope?: StudyPipelineSweepInvalidationScope | null;
+  field_retention?: StudyPipelineModalFieldRetentionPolicy;
+  adaptive_bisection?: StudyPipelineAdaptiveBisectionPolicy | null;
+  compute_routing?: StudyPipelineSweepComputeRouting | null;
+}
+
+function serializeSweepAxisForPipeline(axis: StudyPipelineSweepAxisSnapshot): JsonObject {
+  const generator: JsonObject =
+    axis.generator.kind === "linspace"
+      ? {
+          kind: "linspace",
+          start_si: axis.generator.start_si,
+          stop_si: axis.generator.stop_si,
+          count: axis.generator.count,
+        }
+      : axis.generator.kind === "logspace"
+        ? {
+            kind: "logspace",
+            start_si: axis.generator.start_si,
+            stop_si: axis.generator.stop_si,
+            count: axis.generator.count,
+          }
+        : axis.generator.kind === "symmetric_loop"
+          ? {
+              kind: "symmetric_loop",
+              peak_si: axis.generator.peak_si,
+              points_per_branch: axis.generator.points_per_branch,
+            }
+          : {
+              kind: "explicit_list",
+              values_si: [...axis.generator.values_si],
+            };
+  return {
+    name: axis.name,
+    target_path: axis.target_path,
+    ...(axis.expression ? { expression: axis.expression } : {}),
+    generator,
+    si_unit: axis.si_unit,
+    ...(axis.display_unit
+      ? { display_unit: normalizeWireDisplayUnit(axis.display_unit) }
+      : {}),
+    values_si: [...axis.values_si],
+  };
+}
+
+function serializeSweepStatePolicyForPipeline(
+  policy: StudyPipelineSweepStatePolicy,
+): JsonObject {
+  if (policy.kind === "independent") {
+    return {
+      kind: "independent",
+      seed: policy.seed ?? { kind: "authored_initial_state" },
+    };
+  }
+  if (policy.kind === "continuation") {
+    return {
+      kind: "continuation",
+      carry_ports: (policy.carry_ports ?? []).map((p) => ({ ...p })),
+      ...(policy.rollback_supervisor
+        ? { rollback_supervisor: policy.rollback_supervisor as JsonObject }
+        : {}),
+    };
+  }
+  return {
+    kind: "pipelined_continuation",
+    carry_ports: (policy.carry_ports ?? []).map((p) => ({ ...p })),
+    ...(policy.rollback_supervisor
+      ? { rollback_supervisor: policy.rollback_supervisor as JsonObject }
+      : {}),
+    sequential_prefix_until_stage_id: policy.sequential_prefix_until_stage_id,
+  };
+}
+
+function serializeFieldRetentionForPipeline(
+  retention: StudyPipelineModalFieldRetentionPolicy,
+): JsonObject {
+  const out: JsonObject = {
+    policy: retention.policy,
+    store_equilibrium_m: retention.store_equilibrium_m,
+  };
+  if (retention.policy === "top_modes" && retention.top_k != null) {
+    out.top_k = retention.top_k;
+  }
+  if (retention.policy === "stride" && retention.stride != null) {
+    out.stride = retention.stride;
+  }
+  return out;
+}
+
+function serializeAdaptiveBisectionForPipeline(
+  bisection: StudyPipelineAdaptiveBisectionPolicy,
+): JsonObject {
+  return {
+    enabled: bisection.enabled,
+    max_depth: bisection.max_depth,
+    max_additional_cases: bisection.max_additional_cases,
+    ...(bisection.min_step_si != null ? { min_step_si: bisection.min_step_si } : {}),
+    overlap_trigger_threshold: bisection.overlap_trigger_threshold,
+    equilibrium_jump_trigger: bisection.equilibrium_jump_trigger,
+    ...(bisection.soft_mode_frequency_hz != null
+      ? { soft_mode_frequency_hz: bisection.soft_mode_frequency_hz }
+      : {}),
+    holonomy_trigger: bisection.holonomy_trigger,
+  };
+}
+
+function serializeComputeRoutingForPipeline(
+  routing: StudyPipelineSweepComputeRouting,
+): JsonObject {
+  const routes = routing.stage_kind_routes ?? {};
+  return {
+    default: routing.default,
+    ...(Object.keys(routes).length > 0 ? { stage_kind_routes: { ...routes } } : {}),
+    ...(routing.max_workers != null ? { max_workers: routing.max_workers } : {}),
+  };
+}
+
+/**
+ * Patches a `SweepLoopNode` inside canonical `study.study_pipeline` via
+ * `AuthoringTransactionRequest` (`merge_patch`), always retaining/upgrading
+ * `version: "study_pipeline.v3"`.
+ */
+export function buildStudyPipelineSweepMergePatch(
+  update: StudyPipelineSweepPatchInput,
+  baseRevision: number,
+  scene: unknown,
+): AuthoringTransactionRequest {
+  const study = asRecord(asRecord(scene)?.study);
+  const source = readStudyStageSource(study);
+  if (source.kind !== "pipeline") {
+    throw new Error(source.error ?? "The canonical Study pipeline is unavailable.");
+  }
+  const pipeline = study?.study_pipeline as JsonObject;
+  if (!Array.isArray(pipeline?.nodes)) {
+    throw new Error("The canonical Study pipeline nodes list is unavailable.");
+  }
+
+  let matched = false;
+  const patchNodes = (values: JsonValue[]): JsonValue[] =>
+    values.map((value) => {
+      const node = value as JsonObject;
+      if (node.node_kind === "sweep" && node.id === update.id) {
+        matched = true;
+        const next: JsonObject = {
+          ...node,
+          ...(update.label !== undefined ? { label: update.label } : {}),
+          ...(update.enabled !== undefined ? { enabled: update.enabled } : {}),
+          ...(update.axes !== undefined
+            ? { axes: update.axes.map(serializeSweepAxisForPipeline) }
+            : {}),
+          ...(update.combinator !== undefined ? { combinator: update.combinator } : {}),
+          ...(update.state_policy !== undefined
+            ? { state_policy: serializeSweepStatePolicyForPipeline(update.state_policy) }
+            : {}),
+          ...(update.field_retention !== undefined
+            ? { field_retention: serializeFieldRetentionForPipeline(update.field_retention) }
+            : {}),
+        };
+        if (update.invalidation_scope !== undefined) {
+          if (update.invalidation_scope === null) delete next.invalidation_scope;
+          else next.invalidation_scope = update.invalidation_scope;
+        }
+        if (update.adaptive_bisection !== undefined) {
+          if (update.adaptive_bisection === null) delete next.adaptive_bisection;
+          else next.adaptive_bisection = serializeAdaptiveBisectionForPipeline(update.adaptive_bisection);
+        }
+        if (update.compute_routing !== undefined) {
+          if (update.compute_routing === null) delete next.compute_routing;
+          else next.compute_routing = serializeComputeRoutingForPipeline(update.compute_routing);
+        }
+        return next;
+      }
+      if ((node.node_kind === "group" || node.node_kind === "sweep") && Array.isArray(node.children)) {
+        return { ...node, children: patchNodes(node.children) };
+      }
+      return node;
+    });
+
+  const nextNodes = patchNodes(pipeline.nodes as JsonValue[]);
+  if (!matched) {
+    throw new Error(`Sweep loop node '${update.id}' was not found in study_pipeline.`);
+  }
+
+  return {
+    kind: "merge_patch",
+    base_revision: baseRevision,
+    merge_patch: {
+      study: {
+        study_pipeline: {
+          ...pipeline,
+          version: "study_pipeline.v3",
+          nodes: nextNodes,
+        },
+      },
+    },
   };
 }
 

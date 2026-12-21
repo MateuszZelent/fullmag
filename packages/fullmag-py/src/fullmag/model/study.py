@@ -9,6 +9,7 @@ from fullmag._schema_meta import ParamMeta
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics
 from fullmag.model.eigen import BiasFieldSweep, BlochBasis, ModeTracking, coerce_k_sampling
+from fullmag.model.sweep import ParametricModeTracking
 from fullmag.model.mechanics import EquilibriumMechanicalState
 from fullmag.model.outputs import (
     SaveDispersion,
@@ -1557,7 +1558,7 @@ class Eigenmodes:
     k_sampling: object | None = None
     k_vector: tuple[float, float, float] | None = None
     bias_field_sweep: BiasFieldSweep | None = None
-    mode_tracking: ModeTracking | None = None
+    mode_tracking: ModeTracking | ParametricModeTracking | None = None
     normalization: str = "unit_l2"
     damping_policy: str = "ignore"
     spin_wave_bc: SpinWaveBoundarySpec = "free"
@@ -1734,6 +1735,12 @@ class Eigenmodes:
                 raise ValueError("floquet_airbox requires include_demag=True")
             if bc_kind != "floquet":
                 raise ValueError("floquet_airbox requires spin_wave_bc=FloquetBC(...)")
+        if self.mode_tracking is not None and not isinstance(
+            self.mode_tracking, (ModeTracking, ParametricModeTracking)
+        ):
+            raise TypeError(
+                "mode_tracking must be ModeTracking, ParametricModeTracking, or None"
+            )
         if self.bias_field_sweep is not None:
             if not isinstance(self.bias_field_sweep, BiasFieldSweep):
                 raise TypeError("bias_field_sweep must be a BiasFieldSweep")

@@ -14,14 +14,19 @@ import type {
 } from "./analysisContextTypes";
 import {
   createAnalysisSourceAdapterRegistry,
+  deriveSupportedModules,
   getAnalysisSourceAdapterRegistryForApi,
 } from "./analysisSourceAdapters";
-import { createAnalyzeModuleRegistry } from "./analyzeModuleRegistry";
+import {
+  CORE_ANALYZE_MODULE_MANIFESTS,
+  createAnalyzeModuleRegistry,
+} from "./analyzeModuleRegistry";
 import {
   ANALYZE_VIEWPORT_MODULE_ID,
   createOpenAnalyzeForSourceCommand,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
+  resolveDefaultModuleForSource,
   resolveStageAnalyzeTarget,
 } from "./openAnalyzeForSource";
 
@@ -566,5 +571,53 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(ribbonResult.status).toBe("cancelled");
     expect(ribbonStore.get().activeSource).toBeNull();
     expect(ribbonLayout.setActiveViewportMainModule).not.toHaveBeenCalled();
+  });
+
+  it("forwards parametricCubeDatasetId in openAnalyzeForSource and registers parametric_cube across manifests, adapters, and default-module routing", async () => {
+    // 1. Core manifests advertise parametric_cube for runs, dispersion, and eigensolve
+    const byId = new Map(CORE_ANALYZE_MODULE_MANIFESTS.map((m) => [m.id, m]));
+    expect(byId.get("analysis.runs")?.acceptsDatasetKinds).toContain("parametric_cube");
+    expect(byId.get("analysis.dispersion")?.acceptsDatasetKinds).toContain("parametric_cube");
+    expect(byId.get("analysis.eigensolve")?.acceptsDatasetKinds).toContain("parametric_cube");
+
+    // 2. deriveSupportedModules and resolveDefaultModuleForSource route parametric_cube cleanly
+    const supported = deriveSupportedModules(["parametric_cube"], "saved-run", false);
+    expect(supported).toContain("analysis.eigensolve");
+    expect(supported).toContain("analysis.dispersion");
+
+    const savedSource: AnalysisSource = {
+      kind: "saved-run",
+      id: "saved-run:run-param-7",
+      runId: "run-param-7",
+      folderPath: "/data/runs/run-param-7",
+      label: "Parametric Sweep Run 7",
+      discretization: "fdm",
+    };
+    expect(
+      resolveDefaultModuleForSource(savedSource, {
+        discretization: "fdm",
+        availableDatasets: ["parametric_cube"],
+        supportedModules: supported,
+        supportsSpatial2D: true,
+        supportsSpatial3D: true,
+        supportsComparison: true,
+        isPartial: false,
+        hasMaterialParamsForAnalytic: false,
+      }),
+    ).toBe("analysis.eigensolve");
+
+    // 3. openAnalyzeForSource forwards parametricCubeDatasetId into analysisContextStore
+    const store = createAnalysisContextStore();
+    const outcome = await openAnalyzeForSource(
+      {
+        source: savedSource,
+        moduleId: "analysis.eigensolve",
+        parametricCubeDatasetId: "ds_param_cube_77",
+      },
+      { analysisContext: store },
+    );
+    expect(outcome.cancelled).toBeUndefined();
+    expect(outcome.moduleId).toBe("analysis.eigensolve");
+    expect(store.get().parametricCubeDatasetId).toBe("ds_param_cube_77");
   });
 });
