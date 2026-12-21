@@ -6,6 +6,7 @@ import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } 
 import { Button } from "@/shared/ui/Button";
 import { homeAppearance, useHomeAppearance, type MotionPreference } from "./homeAppearance";
 import { homeView } from "./homeView";
+import { isEmbeddedInstanceTab } from "./instanceTabs";
 import { assemblyPlayer, presentAssembly } from "./sessionAssembly";
 
 const AssemblyHud = memo(function AssemblyHud({ startup }: { readonly startup: boolean }) {
@@ -54,6 +55,10 @@ export function AssemblyModel({
   }, []);
 
   useEffect(() => {
+    if (startup && isEmbeddedInstanceTab()) {
+      onAssemblyChange?.(true);
+      return;
+    }
     const player = canvas.current && assemblyPlayer(canvas.current, motion, motionMode);
     if (!player) {
       // Missing canvas support must never trap the user behind the overlay.
@@ -68,7 +73,7 @@ export function AssemblyModel({
       onAssemblyChange,
       onMotionOverride: handleMotionOverride,
     });
-  }, [failed, handleMotionOverride, motion, motionMode, onAssemblyChange, ready]);
+  }, [failed, handleMotionOverride, motion, motionMode, onAssemblyChange, ready, startup]);
 
   return (
     <div className="fm-assembly__stage">

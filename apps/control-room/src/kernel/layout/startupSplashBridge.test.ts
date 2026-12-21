@@ -72,6 +72,19 @@ describe("startupSplashBridge", () => {
     expect(startupSplashBridge.isExternallyHosted()).toBe(false);
   });
 
+  it("can retire the animation before an embedded instance mounts its shell", () => {
+    const unmount = startupSplashBridge.mountHost();
+    startupSplashBridge.markPresented();
+    const retry = vi.fn();
+    startupSplashBridge.publishFromShell({
+      target: "session", checking: true, collectionReady: false, error: null, onRetry: retry,
+    });
+    expect(startupSplashBridge.getSnapshot()).toMatchObject({ visible: false, presented: true });
+    startupSplashBridge.publishBootstrapError(retry);
+    expect(startupSplashBridge.getSnapshot()).toMatchObject({ visible: false, presented: true, error: "error", onRetry: retry });
+    unmount();
+  });
+
   it("surfaces bootstrap chunk errors with retry action", () => {
     const unmount = startupSplashBridge.mountHost();
     const retry = vi.fn();
