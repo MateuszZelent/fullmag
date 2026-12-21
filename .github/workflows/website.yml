@@ -11,6 +11,7 @@ on:
       - "apps/desktop/src-tauri/icons/icon.png"
       - "apps/control-room/public/brand/fullmag-favicon.svg"
       - "apps/control-room/public/brand/fullmag-logo-vector.svg"
+      - "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
       - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   push:
@@ -24,6 +25,7 @@ on:
       - "apps/desktop/src-tauri/icons/icon.png"
       - "apps/control-room/public/brand/fullmag-favicon.svg"
       - "apps/control-room/public/brand/fullmag-logo-vector.svg"
+      - "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
       - "apps/control-room/public/favicon.ico"
       - ".github/workflows/website.yml"
   workflow_dispatch:
@@ -55,7 +57,7 @@ jobs:
           node --check website/site/privacy-preferences.js
           node --check website/site/intro.mjs
           node --check website/site/intro-model.mjs
-          node --check website/site/intro-renderer.mjs
+          node --check apps/control-room/public/brand/hybrid-assembly-renderer.mjs
           node --check website/site/intro.worker.mjs
           node --test website/tests/*.test.mjs
       - name: Package website preview

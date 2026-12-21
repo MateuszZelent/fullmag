@@ -9,32 +9,35 @@ import {
   resolveMotionMode,
   runAssembly,
   startupFrame,
+  startupPhase,
   startupProgress,
 } from "./sessionAssembly";
 
 describe("session assembly", () => {
-  it("finishes only when the last layer has settled and the interface is ready", () => {
+  it("finishes only when the logotype is ready and the interface is ready", () => {
     expect(startupProgress(startupFrame(0), true)).toBe(0);
     const frames = Array.from({ length: 90 }, (_, n) => startupProgress(startupFrame(n / 10), false));
     expect(frames).toEqual([...frames].sort((a, b) => a - b));
     expect(startupProgress(startupFrame(2), true)).toBeLessThan(100);
     expect(startupProgress(9.99, true)).toBeLessThan(100);
-    expect(startupProgress(10, false)).toBe(90);
+    expect(startupProgress(13.6, false)).toBe(90);
     expect(startupProgress(35, false)).toBe(90);
-    expect(startupProgress(10, true)).toBe(100);
+    expect(startupProgress(13.6, true)).toBe(100);
   });
 
-  it("assembles the whole model from Reference axes through Shaded model and continues orbiting", () => {
-    expect(assemblyPhase(startupFrame(0))).toBe("Reference axes");
-    expect(assemblyPhase(startupFrame(1.2))).toBe("Wireframe");
+  it("assembles both solver meshes, morphs into FullMag, and holds the exact final frame", () => {
+    expect(startupPhase(startupFrame(0))).toBe("Reference frame");
+    expect(startupPhase(startupFrame(1.2))).toBe("FDM | FEM wireframes");
     const middle = startupFrame(3.6);
-    expect(assemblyPhase(middle)).toBe("Layer assembly");
-    expect(pieceProgress(middle, 0, 0)).toBe(1);
-    expect(pieceProgress(middle, 2, 0)).toBe(0);
+    expect(startupPhase(middle)).toBe("Mirrored mesh build");
     expect(startupProgress(middle, false)).toBeGreaterThan(30);
-    expect(assemblyPhase(startupFrame(7.5))).toBe("Shaded model");
-    expect(startupProgress(startupFrame(7.5), false)).toBe(90);
-    expect(startupFrame(60)).toBeGreaterThan(startupFrame(7.5));
+    expect(startupPhase(startupFrame(5))).toBe("Vortex magnetization");
+    expect(startupPhase(startupFrame(6.5))).toBe("Direct solver comparison");
+    expect(startupPhase(startupFrame(7.5))).toBe("Evolving into FullMag");
+    expect(startupProgress(startupFrame(7.5), false)).toBeLessThan(90);
+    expect(startupPhase(startupFrame(9))).toBe("FullMag logotype");
+    expect(startupProgress(startupFrame(9), false)).toBe(90);
+    expect(startupFrame(60)).toBe(startupFrame(9));
   });
 
   it("only advances on presented frames, even if a long task delays a callback", () => {
@@ -45,10 +48,9 @@ describe("session assembly", () => {
     expect(step).toBeCloseTo(0.04);
     const elapsed = 1.2;
     const frame = startupFrame(elapsed + step);
-    expect(assemblyPhase(frame)).toBe("Wireframe");
-    expect(pieceProgress(frame, 0, 0)).toBe(0);
+    expect(startupPhase(frame)).toBe("FDM | FEM wireframes");
     expect(startupProgress(frame, false) - startupProgress(startupFrame(elapsed), false)).toBeLessThanOrEqual(1);
-    expect(startupFrame(10) - startupFrame(9)).toBeCloseTo(1);
+    expect(startupFrame(10)).toBe(startupFrame(9));
   });
 
   it("displays the final tenth progressively once the interface is ready", () => {
@@ -167,10 +169,10 @@ describe("session assembly", () => {
       flushFrame(100);
       // Frame 0 was rendered at t=0, and no follow-up rAF is running while unarmed.
       expect(reports).toHaveLength(1);
-      expect(reports[0]).toMatchObject({ phase: "Reference axes", value: 0, t: 0, seconds: 0, renderedFrames: 1 });
+      expect(reports[0]).toMatchObject({ phase: "Reference frame", value: 0, t: 0, seconds: 0, renderedFrames: 1 });
       expect(callbacks.size).toBe(0);
 
-      // Arm clock and advance 30 frames (30 * 35ms = 1.05s -> t ~= 1.42 -> Wireframe).
+      // Arm clock and advance 30 frames (30 * 35ms = 1.05s -> t ~= 1.58 -> FDM/FEM wireframes).
       playback.update({ ...baseState, clockArmed: true });
       let now = 500;
       for (let i = 0; i < 31; i += 1) {
@@ -180,12 +182,19 @@ describe("session assembly", () => {
       const diag = playback.getDiag();
       expect(diag.renderedFrames).toBe(32);
       expect(Number(diag.seconds)).toBeGreaterThan(1.0);
-      expect(diag.phase).toBe("Wireframe");
+      expect(diag.phase).toBe("FDM | FEM wireframes");
 
       // Incrementing resetToken rewinds cleanly to t=0.
       playback.update({ ...baseState, clockArmed: true, resetToken: 1 });
       flushFrame(now + 16);
-      expect(playback.getDiag()).toMatchObject({ t: 0, seconds: 0, phase: "Reference axes" });
+      expect(playback.getDiag()).toMatchObject({ t: 0, seconds: 0, phase: "Reference frame" });
+
+      // Readiness accelerates the remaining sequence; the worker stops at the
+      // logo while the application can still be waiting for lazy slots.
+      playback.update({ ...baseState, clockArmed: true, ready: true, resetToken: 1 });
+      for (let i = 0; i < 100; i += 1) flushFrame(now + 32 + 35 * i);
+      expect(playback.getDiag()).toMatchObject({ t: 13.6, phase: "FullMag logotype", value: 90, moving: false });
+      expect(callbacks.size).toBe(0);
     } finally {
       playback.dispose();
       vi.unstubAllGlobals();

@@ -57,6 +57,8 @@ class WebsiteBuildTest(unittest.TestCase):
                 self.assertIn("Fullmag", (output / "assets/logo-mark.svg").read_text(encoding="utf-8"))
                 for intro_file in ("intro.css", "intro.mjs", "intro-model.mjs", "intro-renderer.mjs", "intro.worker.mjs"):
                     self.assertTrue((output / intro_file).is_file(), intro_file)
+                renderer = ROOT / "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
+                self.assertEqual((output / "intro-renderer.mjs").read_bytes(), renderer.read_bytes())
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
 
     def test_authors_and_citation_match_the_archived_software(self) -> None:

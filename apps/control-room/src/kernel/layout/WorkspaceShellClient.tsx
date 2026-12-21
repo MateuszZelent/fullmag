@@ -309,7 +309,6 @@ export function WorkspaceShellClient() {
   useEffect(() => {
     if (!externallyHostedSplash) return;
     startupSplashBridge.publishFromShell({
-      connecting,
       target: splashTarget,
       checking: splashChecking,
       collectionReady: splashCollectionReady,
@@ -317,7 +316,6 @@ export function WorkspaceShellClient() {
       onRetry,
     });
   }, [
-    connecting,
     externallyHostedSplash,
     onRetry,
     splashChecking,
@@ -328,7 +326,7 @@ export function WorkspaceShellClient() {
 
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
-      {!externallyHostedSplash && (!presented || connecting) && (
+      {!externallyHostedSplash && !presented && (
         <SessionAssembly
           target={splashTarget}
           collectionReady={splashCollectionReady}
@@ -353,7 +351,10 @@ export function WorkspaceShellClient() {
         <>
           <SlotHost slotId="app-menu" />
           {awaitingSession ? (
-            <RuntimeDegradedBanner compact />
+            <>
+              <RuntimeDegradedBanner compact />
+              <SessionConnectionStatus error={splashError} onRetry={onRetry} />
+            </>
           ) : (
             <HomeShell
               state={homeState}
@@ -624,6 +625,40 @@ function HomeShell({
         <SlotHost slotId="overlay" />
       </div>
     </div>
+  );
+}
+
+function SessionConnectionStatus({
+  error,
+  onRetry,
+}: {
+  readonly error: "error" | "status-error" | "status-inconsistent" | null;
+  readonly onRetry: () => void;
+}) {
+  const detail = error === "status-inconsistent"
+    ? "The session changed while it was opening. Refresh its status or choose another session."
+    : error === "status-error"
+      ? "Fullmag found the session but could not read its status."
+      : error
+        ? "Fullmag could not reach the session service. Check the connection and try again."
+        : "Waiting for Fullmag to confirm the active session.";
+  return (
+    <main
+      className="grid h-full min-h-0 place-content-center gap-3 bg-fm-app p-8 text-center text-fm-primary"
+      data-session-connection-status=""
+      id="fm-main-content"
+    >
+      <div role={error ? "alert" : "status"}>
+        <h1 className="m-0 font-fm-ui text-fm-lg font-semibold">
+          {error ? "Couldn’t open the session" : "Connecting to session"}
+        </h1>
+        <p className="m-0 text-fm-secondary">{detail}</p>
+      </div>
+      <div className="flex justify-center gap-2">
+        <Button type="button" variant="ghost" onClick={() => homeView.open("home")}>Home</Button>
+        {error && <Button type="button" variant="primary" onClick={onRetry}>Retry</Button>}
+      </div>
+    </main>
   );
 }
 

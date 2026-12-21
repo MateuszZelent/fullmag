@@ -9,7 +9,7 @@ const CRITICAL_SPLASH_CSS = `dialog.fm-assembly{position:fixed;inset:0;z-index:2
 
 // The app chunk is deferred until the first splash frame is presented. Begin as
 // soon as the server-rendered canvas exists, independently of Next's hydration.
-const BOOTSTRAP = `import("/brand/session-assembly.mjs?player=4")
+const BOOTSTRAP = `import("/brand/session-assembly.mjs?player=5")
   .then(({ startBeforeHydration }) => startBeforeHydration("fullmag.home.appearance.v1"))
   .catch(() => { /* The bundled player takes over during hydration. */ });`;
 
@@ -27,8 +27,9 @@ export function WorkspaceStartupScript() {
         />
         <link
           rel="modulepreload"
-          href="/brand/session-assembly.mjs?player=4"
+          href="/brand/session-assembly.mjs?player=5"
         />
+        <link rel="modulepreload" href="/brand/hybrid-assembly-renderer.mjs" />
         <script
           id="fm-startup-prepaint"
           suppressHydrationWarning

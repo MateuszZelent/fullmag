@@ -8,12 +8,12 @@ import { homeAppearance, useHomeAppearance, type MotionPreference } from "./home
 import { homeView } from "./homeView";
 import { assemblyPlayer, presentAssembly } from "./sessionAssembly";
 
-const AssemblyHud = memo(function AssemblyHud() {
+const AssemblyHud = memo(function AssemblyHud({ startup }: { readonly startup: boolean }) {
   return (
     <div className="fm-assembly__hud" aria-hidden="true">
       <span>
         <Layers3 size={15} />
-        Sample model · 03 layers
+        {startup ? "FDM | FEM · Mirrored vortex" : "Sample model · 03 layers"}
       </span>
       <span data-assembly-phase="" suppressHydrationWarning />
     </div>
@@ -39,9 +39,11 @@ const StartupProgressMeter = memo(function StartupProgressMeter({
 
 export function AssemblyModel({
   failed,
+  ready = false,
   onAssemblyChange,
 }: {
   readonly failed: boolean;
+  readonly ready?: boolean;
   readonly onAssemblyChange?: (assembled: boolean) => void;
 }) {
   const startup = !!onAssemblyChange;
@@ -62,10 +64,11 @@ export function AssemblyModel({
       motion,
       motionMode,
       failed,
+      ready,
       onAssemblyChange,
       onMotionOverride: handleMotionOverride,
     });
-  }, [failed, handleMotionOverride, motion, motionMode, onAssemblyChange]);
+  }, [failed, handleMotionOverride, motion, motionMode, onAssemblyChange, ready]);
 
   return (
     <div className="fm-assembly__stage">
@@ -101,7 +104,8 @@ export function AssemblyModel({
         </g>
         <path d="M311 180h18M320 171v18M90 173v14m460-14v14M313 83h14m-14 194h14" strokeWidth="1.5" />
       </svg>
-      <AssemblyHud />
+      {startup && <span className="fm-assembly__logo" aria-hidden="true" />}
+      <AssemblyHud startup={startup} />
       <div className="fm-assembly__controls" role="group" aria-label="Sample model">
         <Button
           variant="ghost"
@@ -221,6 +225,7 @@ export function SessionAssembly({
       aria-modal="true"
       data-hydrated={hydrated ? "" : undefined}
       data-state={connecting ? "session-reconnecting" : "application-loading"}
+      suppressHydrationWarning
       aria-labelledby="fm-assembly-title"
       onCancel={(event) => {
         event.preventDefault();
@@ -231,7 +236,7 @@ export function SessionAssembly({
         <span aria-hidden="true" />
         Fullmag
       </div>
-      <AssemblyModel failed={failed} onAssemblyChange={setAssembled} />
+      <AssemblyModel failed={failed} ready={!waiting && !failed} onAssemblyChange={setAssembled} />
       <div className="fm-assembly__copy" role="status">
         <h1 id="fm-assembly-title">
           {error

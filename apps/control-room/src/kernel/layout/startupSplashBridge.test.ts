@@ -7,7 +7,7 @@ afterEach(() => {
 });
 
 describe("startupSplashBridge", () => {
-  it("keeps the splash visible until the shell mounts and presentation completes, then reopens only on reconnect", () => {
+  it("keeps the startup splash visible until presentation completes and never reopens for session changes", () => {
     expect(startupSplashBridge.isExternallyHosted()).toBe(false);
     const unmount = startupSplashBridge.mountHost();
     expect(startupSplashBridge.isExternallyHosted()).toBe(true);
@@ -21,7 +21,6 @@ describe("startupSplashBridge", () => {
 
     const onRetry = vi.fn();
     startupSplashBridge.publishFromShell({
-      connecting: false,
       target: "home",
       checking: false,
       collectionReady: true,
@@ -43,9 +42,8 @@ describe("startupSplashBridge", () => {
       presented: true,
     });
 
-    // Later session reconnect re-shows the splash cleanly.
+    // Reconnecting uses the regular shell and cannot restart the startup intro.
     startupSplashBridge.publishFromShell({
-      connecting: true,
       target: "session",
       checking: false,
       collectionReady: true,
@@ -53,8 +51,21 @@ describe("startupSplashBridge", () => {
       onRetry,
     });
     expect(startupSplashBridge.getSnapshot()).toMatchObject({
-      visible: true,
+      visible: false,
+      presented: true,
       target: "session",
+    });
+    startupSplashBridge.publishFromShell({
+      target: "session",
+      checking: false,
+      collectionReady: true,
+      error: "status-error",
+      onRetry,
+    });
+    expect(startupSplashBridge.getSnapshot()).toMatchObject({
+      visible: false,
+      presented: true,
+      error: "status-error",
     });
 
     unmount();
