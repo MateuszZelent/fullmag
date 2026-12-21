@@ -82,6 +82,7 @@
         </button>
       </div>
       <div class="fm-intro__stage">
+        <div class="fm-intro__stage-grid" aria-hidden="true"></div>
         <canvas id="fm-intro-canvas" aria-hidden="true"></canvas>
         <svg
           class="fm-intro__guide"
@@ -107,7 +108,7 @@
             <svg class="icon" viewBox="0 0 24 24">
               <path d="m12 2 10 5-10 5L2 7l10-5Zm0 10 10-5m-10 5L2 7m10 5v10m10-10-10 5-10-5" />
             </svg>
-            Hybrid mesh · FDM + FEM
+            FDM | FEM · Mirrored vortex
           </span>
           <span id="fm-intro-phase">Reference frame</span>
         </div>
@@ -152,9 +153,9 @@
         </div>
       </div>
       <div class="fm-intro__copy" role="status" aria-live="polite">
-        <p class="fm-intro__title" id="fm-intro-title">Finite differences &amp; finite elements</p>
+        <p class="fm-intro__title" id="fm-intro-title">Finite differences or finite elements</p>
         <p class="fm-intro__detail" id="fm-intro-detail">
-          Structured Cartesian FDM grids and conforming 3D FEM meshes.
+          Discretize the same device on a Cartesian FDM grid or a conforming FEM mesh.
         </p>
       </div>
       <div class="fm-intro__milestones">
@@ -162,10 +163,10 @@
           <progress id="fm-intro-progress" max="100" value="0" aria-label="Intro progress"></progress>
         </div>
         <ol class="fm-intro__steps" aria-label="FullMag highlights">
-          <li data-intro-step="active" aria-current="step"><span aria-hidden="true">1</span>FDM &amp; FEM</li>
+          <li data-intro-step="active" aria-current="step"><span aria-hidden="true">1</span>FDM or FEM</li>
           <li data-intro-step="pending"><span aria-hidden="true">2</span>One environment</li>
           <li data-intro-step="pending"><span aria-hidden="true">3</span>GPU &amp; MPI</li>
-          <li data-intro-step="pending"><span aria-hidden="true">4</span>Unified object</li>
+          <li data-intro-step="pending"><span aria-hidden="true">4</span>Compare solvers</li>
         </ol>
       </div>
       <div class="fm-intro__premiere" id="fm-intro-premiere" aria-hidden="true">
@@ -175,7 +176,7 @@
         <p class="fm-intro__premiere-eyebrow">We are pleased to introduce</p>
         <p class="fm-intro__premiere-brand">FullMag</p>
         <p class="fm-intro__premiere-tagline">
-          Hybrid FDM &amp; FEM GPU-Accelerated Micromagnetics
+          Finite-Difference &amp; Finite-Element GPU Micromagnetics
         </p>
         <div class="fm-intro__credits">
           <span class="fm-intro__credits-rule" aria-hidden="true"></span>
@@ -267,8 +268,8 @@
               <button
                 type="button"
                 id="motion"
-                aria-label="Play motion"
-                title="Play motion"
+                aria-label="Pause motion"
+                title="Pause motion"
               >
                 <svg class="icon play" aria-hidden="true">
                   <use href="#icon-play"></use></svg

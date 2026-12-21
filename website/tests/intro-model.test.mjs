@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 
 import {
   INTRO_BUILD_MS,
+  INTRO_CANVAS_END_MS,
   INTRO_CREDITS,
   INTRO_CREDITS_DELAY_MS,
   INTRO_DURATION_MS,
   INTRO_FADE_MS,
   INTRO_GEOMETRY_END,
+  INTRO_MORPH_MS,
+  INTRO_MORPH_START_T,
   INTRO_PREMIERE_MS,
   INTRO_STAGES,
   INTRO_STORAGE_KEY,
@@ -20,21 +23,25 @@ import {
 } from "../site/intro-model.mjs";
 import { hybridAssemblyPhase } from "../site/intro-renderer.mjs";
 
-test("intro choreography spans hybrid FDM+FEM build, cinema premiere and credits", () => {
-  assert.equal(INTRO_BUILD_MS, 7600);
-  assert.equal(INTRO_PREMIERE_MS, 4500);
+test("intro choreography spans mirrored FDM|FEM comparison, disk-to-logo morph, and premiere credits", () => {
+  assert.equal(INTRO_BUILD_MS, 6800);
+  assert.equal(INTRO_MORPH_MS, 2200);
+  assert.equal(INTRO_CANVAS_END_MS, INTRO_BUILD_MS + INTRO_MORPH_MS);
+  assert.equal(INTRO_PREMIERE_MS, 4200);
   assert.equal(INTRO_FADE_MS, 800);
-  assert.equal(INTRO_DURATION_MS, INTRO_BUILD_MS + INTRO_PREMIERE_MS + INTRO_FADE_MS);
+  assert.equal(
+    INTRO_DURATION_MS,
+    INTRO_BUILD_MS + INTRO_MORPH_MS + INTRO_PREMIERE_MS + INTRO_FADE_MS,
+  );
   assert.ok(INTRO_CREDITS_DELAY_MS > 0 && INTRO_CREDITS_DELAY_MS < INTRO_PREMIERE_MS);
   assert.equal(INTRO_STAGES.length, 4);
   assert.equal(INTRO_STORAGE_KEY, "fullmag-intro-seen");
 
-  assert.match(INTRO_STAGES[0].title, /finite differences/i);
-  assert.match(INTRO_STAGES[0].title, /finite elements/i);
+  assert.match(INTRO_STAGES[0].title, /finite differences or finite elements/i);
   assert.match(INTRO_STAGES[1].title, /one .*environment/i);
   assert.match(INTRO_STAGES[2].title, /multiprocessing/i);
-  assert.match(INTRO_STAGES[3].title, /one coherent object/i);
-  assert.equal(INTRO_STAGES[3].unified, true);
+  assert.match(INTRO_STAGES[3].title, /compare directly/i);
+  assert.equal(INTRO_STAGES[3].highlight, true);
 
   assert.equal(INTRO_CREDITS.eyebrow, "We are pleased to introduce");
   assert.equal(INTRO_CREDITS.brand, "FullMag");
@@ -103,22 +110,26 @@ test("shouldShowIntro shows only on first visit unless explicitly replayed", () 
   });
 });
 
-test("geometry timeline, hybrid phases, acts, and progress advance monotonically", () => {
+test("geometry timeline, morph phases, acts, and progress advance monotonically", () => {
   assert.equal(introGeometryTime(-50), 0);
   assert.equal(introGeometryTime(0), 0);
-  assert.equal(introGeometryTime(INTRO_BUILD_MS), INTRO_GEOMETRY_END);
-  assert.ok(introGeometryTime(INTRO_BUILD_MS + 1000) > INTRO_GEOMETRY_END);
+  assert.equal(introGeometryTime(INTRO_BUILD_MS), INTRO_MORPH_START_T);
+  assert.equal(introGeometryTime(INTRO_CANVAS_END_MS), INTRO_GEOMETRY_END);
+  assert.equal(introGeometryTime(INTRO_CANVAS_END_MS + 1000), INTRO_GEOMETRY_END);
 
   assert.equal(hybridAssemblyPhase(0.2), "Reference frame");
-  assert.equal(hybridAssemblyPhase(2.0), "FDM & FEM wireframes");
-  assert.equal(hybridAssemblyPhase(5.5), "Hybrid mesh assembly");
-  assert.equal(hybridAssemblyPhase(9.4), "Coupling FDM ↔ FEM");
-  assert.equal(hybridAssemblyPhase(11.8), "Unified object");
+  assert.equal(hybridAssemblyPhase(2.2), "FDM | FEM wireframes");
+  assert.equal(hybridAssemblyPhase(4.8), "Mirrored mesh build");
+  assert.equal(hybridAssemblyPhase(7.4), "Vortex magnetization");
+  assert.equal(hybridAssemblyPhase(9.4), "Direct solver comparison");
+  assert.equal(hybridAssemblyPhase(11.4), "Evolving into FullMag");
 
   assert.equal(introAct(0), "build");
   assert.equal(introAct(INTRO_BUILD_MS - 1), "build");
-  assert.equal(introAct(INTRO_BUILD_MS), "premiere");
-  assert.equal(introAct(INTRO_BUILD_MS + INTRO_PREMIERE_MS), "closing");
+  assert.equal(introAct(INTRO_BUILD_MS), "morph");
+  assert.equal(introAct(INTRO_CANVAS_END_MS - 1), "morph");
+  assert.equal(introAct(INTRO_CANVAS_END_MS), "premiere");
+  assert.equal(introAct(INTRO_CANVAS_END_MS + INTRO_PREMIERE_MS), "closing");
 
   let prevProgress = -1;
   let prevStage = -1;

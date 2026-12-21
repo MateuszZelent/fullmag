@@ -4,6 +4,8 @@ import {
 } from "./intro-renderer.mjs";
 import {
   INTRO_BUILD_MS,
+  INTRO_CANVAS_END_MS,
+  INTRO_GEOMETRY_END,
   introGeometryTime,
   introProgress,
   introStageIndex,
@@ -43,7 +45,8 @@ function createIntroPlayback(canvas, report) {
   let lastPercent = -1;
   let lastStage = -1;
   let lastPhase = "";
-  let lastBuildDone = false;
+  let lastMorphStarted = false;
+  let lastMorphDone = false;
   let lastReportAt = -Infinity;
 
   function isAdvancing(current) {
@@ -66,10 +69,10 @@ function createIntroPlayback(canvas, report) {
       paused,
       dragging,
       azimuth,
+      target = null,
       clockArmed = true,
     } = state;
     const advancing = !paused && clockArmed !== false;
-    if (advancing) frame = requestAnimationFrame(render);
     if (advancing) {
       const dtMs = introStepMs(previous, now);
       if (!dragging) {
@@ -78,19 +81,22 @@ function createIntroPlayback(canvas, report) {
     }
     previous = advancing ? now : null;
 
-    const t = introGeometryTime(elapsedMs);
+    const morphStarted = elapsedMs >= INTRO_BUILD_MS && !paused && !dragging;
+    const morphDone = elapsedMs >= INTRO_CANVAS_END_MS && !paused && !dragging;
+    if (advancing && !morphDone) frame = requestAnimationFrame(render);
+
+    const t = morphDone ? INTRO_GEOMETRY_END : introGeometryTime(elapsedMs);
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
 
-    draw(t, width, height, light, azimuth + Math.max(0, t - 10.6) * 0.16);
+    draw(t, width, height, light, azimuth, target);
     renderedFrames += 1;
 
     const phase = hybridAssemblyPhase(t);
     const percent = introProgress(elapsedMs);
     const stageIndex = introStageIndex(elapsedMs);
-    const buildDone = elapsedMs >= INTRO_BUILD_MS && !paused && !dragging;
     const heartbeatDue = now - lastReportAt >= 120;
 
     if (
@@ -98,13 +104,15 @@ function createIntroPlayback(canvas, report) {
       percent !== lastPercent ||
       stageIndex !== lastStage ||
       phase !== lastPhase ||
-      buildDone !== lastBuildDone ||
+      morphStarted !== lastMorphStarted ||
+      morphDone !== lastMorphDone ||
       heartbeatDue
     ) {
       lastPercent = percent;
       lastStage = stageIndex;
       lastPhase = phase;
-      lastBuildDone = buildDone;
+      lastMorphStarted = morphStarted;
+      lastMorphDone = morphDone;
       lastReportAt = now;
       report({
         type: "frame",
@@ -113,7 +121,8 @@ function createIntroPlayback(canvas, report) {
         stageIndex,
         elapsedMs,
         t,
-        buildDone,
+        morphStarted,
+        morphDone,
         renderedFrames,
       });
     }
@@ -150,7 +159,10 @@ self.onmessage = ({ data }) => {
       return;
     }
     if (data.surface) {
-      playback = createIntroPlayback(data.surface, (message) => self.postMessage(message));
+      playback?.dispose();
+      playback = createIntroPlayback(data.surface, (message) =>
+        self.postMessage(message),
+      );
     }
     if (data.state && playback) {
       playback.update(data.state);
@@ -160,14 +172,6 @@ self.onmessage = ({ data }) => {
   }
 };
 
-let supported = false;
-try {
-  supported =
-    typeof self.requestAnimationFrame === "function" &&
-    typeof OffscreenCanvas !== "undefined" &&
-    Boolean(new OffscreenCanvas(1, 1).getContext("2d"));
-} catch {
-  supported = false;
-}
-
-self.postMessage(supported ? "ready" : "unsupported");
+self.postMessage(
+  typeof OffscreenCanvas === "function" ? "ready" : "unsupported",
+);

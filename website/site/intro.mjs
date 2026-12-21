@@ -4,9 +4,11 @@ import {
 } from "./intro-renderer.mjs";
 import {
   INTRO_BUILD_MS,
+  INTRO_CANVAS_END_MS,
   INTRO_CREDITS_DELAY_MS,
   INTRO_DURATION_MS,
   INTRO_FADE_MS,
+  INTRO_GEOMETRY_END,
   INTRO_PREMIERE_MS,
   INTRO_STAGES,
   INTRO_STORAGE_KEY,
@@ -76,7 +78,8 @@ function createMainThreadSurface(canvas, onFrame, onUnavailable) {
   let lastPercent = -1;
   let lastStage = -1;
   let lastPhase = "";
-  let lastBuildDone = false;
+  let lastMorphStarted = false;
+  let lastMorphDone = false;
 
   function render(now) {
     frame = 0;
@@ -89,40 +92,45 @@ function createMainThreadSurface(canvas, onFrame, onUnavailable) {
       paused,
       dragging,
       azimuth,
+      target = null,
       clockArmed = true,
     } = state;
     const advancing = !paused && clockArmed !== false;
-    if (advancing) frame = requestAnimationFrame(render);
     if (advancing && !dragging) {
       elapsedMs += introStepMs(previous, now);
     }
     previous = advancing ? now : null;
 
-    const t = introGeometryTime(elapsedMs);
+    const morphStarted = elapsedMs >= INTRO_BUILD_MS && !paused && !dragging;
+    const morphDone = elapsedMs >= INTRO_CANVAS_END_MS && !paused && !dragging;
+    if (advancing && !morphDone) frame = requestAnimationFrame(render);
+
+    const t = morphDone ? INTRO_GEOMETRY_END : introGeometryTime(elapsedMs);
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
 
-    draw(t, width, height, light, azimuth + Math.max(0, t - 10.6) * 0.16);
+    draw(t, width, height, light, azimuth, target);
     renderedFrames += 1;
 
     const phase = hybridAssemblyPhase(t);
     const percent = introProgress(elapsedMs);
     const stageIndex = introStageIndex(elapsedMs);
-    const buildDone = elapsedMs >= INTRO_BUILD_MS && !paused && !dragging;
 
     if (
       renderedFrames === 1 ||
       percent !== lastPercent ||
       stageIndex !== lastStage ||
       phase !== lastPhase ||
-      buildDone !== lastBuildDone
+      morphStarted !== lastMorphStarted ||
+      morphDone !== lastMorphDone
     ) {
       lastPercent = percent;
       lastStage = stageIndex;
       lastPhase = phase;
-      lastBuildDone = buildDone;
+      lastMorphStarted = morphStarted;
+      lastMorphDone = morphDone;
       onFrame({
         type: "frame",
         phase,
@@ -130,7 +138,8 @@ function createMainThreadSurface(canvas, onFrame, onUnavailable) {
         stageIndex,
         elapsedMs,
         t,
-        buildDone,
+        morphStarted,
+        morphDone,
         renderedFrames,
       });
     }
@@ -275,6 +284,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
   const meterEl = overlay.querySelector("#fm-intro-meter");
   const progressEl = overlay.querySelector("#fm-intro-progress");
   const premiereEl = overlay.querySelector("#fm-intro-premiere");
+  const premiereLogoEl = overlay.querySelector(".fm-intro__premiere-logo");
   const skipButton = overlay.querySelector("#fm-intro-skip");
   const controlsEl = overlay.querySelector(".fm-intro__controls");
   const stepItems = [...overlay.querySelectorAll(".fm-intro__steps li")];
@@ -285,6 +295,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
 
   let width = 0;
   let height = 0;
+  let logoTarget = null;
   let azimuth = 0;
   let paused = false;
   let dragging = false;
@@ -316,7 +327,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
     if (titleEl) titleEl.textContent = stage.title;
     if (detailEl) detailEl.textContent = stage.detail;
     if (copyEl) {
-      copyEl.toggleAttribute("data-unified", Boolean(stage.unified));
+      copyEl.toggleAttribute("data-unified", Boolean(stage.highlight));
       if (animateSwap) {
         copyEl.removeAttribute("data-swap");
         void copyEl.offsetWidth;
@@ -351,6 +362,18 @@ function startIntroSession(overlay, { forced = false } = {}) {
     }
   }
 
+  function measurePremiereLogoTarget() {
+    if (!canvas || !premiereLogoEl) return null;
+    const cRect = canvas.getBoundingClientRect();
+    const lRect = premiereLogoEl.getBoundingClientRect();
+    if (!cRect.width || !cRect.height || !lRect.width) return null;
+    return {
+      cx: lRect.left + lRect.width / 2 - cRect.left,
+      cy: lRect.top + lRect.height / 2 - cRect.top,
+      scale: lRect.width / 640,
+    };
+  }
+
   function pushSurfaceState() {
     if (!surface || closed) return;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
@@ -362,7 +385,8 @@ function startIntroSession(overlay, { forced = false } = {}) {
       paused,
       dragging,
       azimuth,
-      hidden: document.hidden || act !== "build",
+      target: logoTarget,
+      hidden: document.hidden || (act !== "build" && act !== "morph"),
       clockArmed,
     });
   }
@@ -398,12 +422,29 @@ function startIntroSession(overlay, { forced = false } = {}) {
   }
 
   /**
-   * Act 2: Dim the screen into cinema obsidian, reveal the large hybrid
-   * FullMag logo + "We are pleased to introduce FullMag", then bring in
-   * the canonical authors and affiliations before smoothly dissolving to the site.
+   * Act 1B: Dim the stage into cinema obsidian while the two mirrored vortex
+   * disks evolve vertex-for-vertex into the FullMag infinity logotype.
+   */
+  function enterMorphAct() {
+    if (closed || closing || act !== "build") return;
+    act = "morph";
+    pointerId = null;
+    dragging = false;
+    paintMeter(100);
+    applyStage(INTRO_STAGES.length - 1, false);
+    overlay.dataset.act = "morph";
+    logoTarget = measurePremiereLogoTarget() ?? logoTarget;
+    syncAttributes();
+    pushSurfaceState();
+  }
+
+  /**
+   * Act 2: Cross-dissolve the crisp vector FullMag logo right over the completed
+   * morphed canvas infinity mark, then reveal "We are pleased to introduce FullMag",
+   * authors, and affiliations before dissolving into the website.
    */
   function enterPremiereAct() {
-    if (closed || closing || act !== "build") return;
+    if (closed || closing || (act !== "build" && act !== "morph")) return;
     act = "premiere";
     clearInterval(fallbackTickTimer);
     paintMeter(100);
@@ -411,7 +452,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
     overlay.setAttribute("data-complete", "");
     overlay.dataset.act = "premiere";
     if (premiereEl) premiereEl.setAttribute("aria-hidden", "false");
-    // Pause background canvas rAF so GPU focuses entirely on the cinema reveal.
+    // Freeze the completed morph=1.0 infinity frame on canvas while CSS dissolves to SVG.
     pushSurfaceState();
 
     creditsTimer = setTimeout(() => {
@@ -490,7 +531,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
     ? createIntroSurface(
         canvas,
         (frame) => {
-          if (closed || act !== "build") return;
+          if (closed || (act !== "build" && act !== "morph")) return;
           lastRenderedFrames = frame.renderedFrames;
           lastElapsedMs = frame.elapsedMs;
           lastT = frame.t;
@@ -503,11 +544,16 @@ function startIntroSession(overlay, { forced = false } = {}) {
             lastPhase = frame.phase;
             if (phaseEl) phaseEl.textContent = frame.phase;
           }
-          if (typeof frame.percent === "number") paintMeter(frame.percent);
-          if (typeof frame.stageIndex === "number") {
-            applyStage(frame.stageIndex, true);
+          if (act === "build") {
+            if (typeof frame.percent === "number") paintMeter(frame.percent);
+            if (typeof frame.stageIndex === "number") {
+              applyStage(frame.stageIndex, true);
+            }
+            if (frame.morphStarted && !closing && !paused && !dragging) {
+              enterMorphAct();
+            }
           }
-          if (frame.buildDone && !closing && !paused && !dragging) {
+          if (frame.morphDone && !closing && !paused && !dragging) {
             enterPremiereAct();
           }
         },
@@ -524,12 +570,14 @@ function startIntroSession(overlay, { forced = false } = {}) {
     resizeObserver = new ResizeObserver(([entry]) => {
       width = entry.contentRect.width;
       height = entry.contentRect.height;
+      logoTarget = measurePremiereLogoTarget() ?? logoTarget;
       pushSurfaceState();
     });
     resizeObserver.observe(canvas);
     const rect = canvas.getBoundingClientRect();
     width = rect.width;
     height = rect.height;
+    logoTarget = measurePremiereLogoTarget();
     pushSurfaceState();
   }
 
@@ -537,7 +585,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
     canvas.addEventListener(
       "pointerdown",
       (event) => {
-        if (!event.isPrimary || event.button !== 0 || pointerId !== null) return;
+        if (act !== "build" || !event.isPrimary || event.button !== 0 || pointerId !== null) return;
         pointerId = event.pointerId;
         pointerX = event.clientX;
         dragging = true;
@@ -625,7 +673,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
   document.addEventListener(
     "visibilitychange",
     () => {
-      if (!document.hidden && !clockArmed && lastRenderedFrames > 0 && act === "build") {
+      if (!document.hidden && !clockArmed && lastRenderedFrames > 0 && (act === "build" || act === "morph")) {
         armClockAfterPresentation();
       }
       pushSurfaceState();
@@ -642,7 +690,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
         scheduleFailsafe();
         return;
       }
-      if (act === "build") {
+      if (act === "build" || act === "morph") {
         enterPremiereAct();
         scheduleFailsafe();
         return;

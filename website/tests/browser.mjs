@@ -49,8 +49,15 @@ try {
   );
   assert.equal(
     await page.locator("#motion").getAttribute("aria-label"),
+    "Pause motion",
+  );
+  await page.waitForFunction(() => phase > 0.05);
+  await page.getByRole("button", { name: "Pause motion" }).click();
+  assert.equal(
+    await page.locator("#motion").getAttribute("aria-label"),
     "Play motion",
   );
+  await page.getByRole("button", { name: "Reset view" }).click();
   const canvas = page.locator("#field");
   const initial = await canvas.evaluate((element) => element.toDataURL());
   assert.ok(initial.length > 10000, "canvas has visible content");
@@ -228,7 +235,7 @@ try {
   );
   assert.equal(
     await autoplay.locator("#fm-intro-title").innerText(),
-    "Finite differences & finite elements",
+    "Finite differences or finite elements",
   );
   await autoplay.waitForFunction(
     () => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 2,
@@ -241,8 +248,13 @@ try {
   assert.ok(earlyState.renderedFrames >= 2);
   await autoplay.waitForFunction(
     () =>
+      document.querySelector("#fm-intro")?.dataset.act === "morph",
+    { timeout: 14000 },
+  );
+  await autoplay.waitForFunction(
+    () =>
       document.querySelector("#fm-intro")?.dataset.act === "premiere",
-    { timeout: 18000 },
+    { timeout: 14000 },
   );
   assert.equal(
     await autoplay.locator(".fm-intro__premiere-eyebrow").innerText(),
@@ -497,6 +509,8 @@ try {
   await themed.waitForFunction(
     () => document.querySelector("#field").width > 300,
   );
+  await themed.getByRole("button", { name: "Pause motion" }).click();
+  await themed.getByRole("button", { name: "Reset view" }).click();
   const beforeTheme = await model.evaluate((element) => element.toDataURL());
   await themed.getByRole("button", { name: "Switch to dark theme" }).click();
   assert.equal(await background(themed), "rgb(13, 21, 35)");
