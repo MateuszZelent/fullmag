@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_at": "2026-12-06",
+    "reviewed_at": "2026-12-22",
     "path": "docs/physics/0406-thermal-noise.md",
     "title": "Thermal Brown noise",
     "interaction": "thermal noise"
@@ -117,17 +117,45 @@
       "evidence_status": "source_implemented"
     },
     {
+      "id": "fdm-gpu-interval-key",
+      "path": "backends/fdm/gpu/cuda/runtime/thermal_stream.cuh",
+      "symbol": "thermal_interval_key",
+      "responsibility": "SplitMix64 Philox key of one accepted interval, shared by all FDM CUDA lanes.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-gpu-single-fp64-sampler",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "generate_thermal_noise_fp64_kernel",
+      "responsibility": "Single-grid FDM GPU FP64 cuRAND Philox thermal field sampling.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "fdm-gpu-single-fp32-sampler",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp32.cu",
+      "symbol": "generate_thermal_noise_fp32_kernel",
+      "responsibility": "Single-grid FDM GPU FP32 cuRAND Philox thermal field sampling.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "validation-fdm-gpu-impulse",
+      "path": "examples/validation/fdm_gpu_thermal_noise_stream.py",
+      "symbol": "evaluate",
+      "responsibility": "Transverse variance, correlation and drift of the accumulated impulse on the executed CUDA lane.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "fdm-gpu-single-fp64",
       "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
       "symbol": "combine_effective_field_fp64_kernel",
-      "responsibility": "Single-grid FDM GPU FP64 cuRAND Philox thermal field composition.",
+      "responsibility": "Adds the cached single-grid FP64 thermal field to H_eff.",
       "evidence_status": "source_implemented"
     },
     {
       "id": "fdm-gpu-single-fp32",
       "path": "backends/fdm/gpu/cuda/interactions/demag_fp32.cu",
       "symbol": "combine_effective_field_fp32_kernel",
-      "responsibility": "Single-grid FDM GPU FP32 cuRAND Philox thermal field composition.",
+      "responsibility": "Adds the cached single-grid FP32 thermal field to H_eff.",
       "evidence_status": "source_implemented"
     },
     {
@@ -233,6 +261,19 @@
     {"id": "Wi", "latex": "$W_i$", "meaning": "variational DG0 $M_s$-weighted nodal magnetic moment integral", "si_unit": "$\\mathrm{A\\,m^2}$"},
     {"id": "dt_n", "latex": "$\\Delta t_n$", "meaning": "timestep used for the sampled accepted interval", "si_unit": "$\\mathrm{s}$"},
     {"id": "E_therm", "latex": "$E_{\\mathrm{therm}}$", "meaning": "deliberately absent standalone deterministic thermal energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "idx_i", "latex": "$i$", "meaning": "FDM cell or FEM node index", "si_unit": "$1$"},
+    {"id": "idx_j", "latex": "$j$", "meaning": "second FDM cell or FEM node index", "si_unit": "$1$"},
+    {"id": "idx_k", "latex": "$k$", "meaning": "Cartesian component index", "si_unit": "$1$"},
+    {"id": "idx_l", "latex": "$l$", "meaning": "second Cartesian component index in a covariance; layer index in $\\Delta z_l$", "si_unit": "$1$"},
+    {"id": "idx_n", "latex": "$n$", "meaning": "accepted stochastic interval index", "si_unit": "$1$"},
+    {"id": "idx_m", "latex": "$m$", "meaning": "second accepted interval index", "si_unit": "$1$"},
+    {"id": "delta", "latex": "$\\delta_{ij}$", "meaning": "Kronecker delta, also used for component and interval indices", "si_unit": "$1$"},
+    {"id": "N", "latex": "$N$", "meaning": "number of accumulated accepted intervals", "si_unit": "$1$"},
+    {"id": "J", "latex": "$\\mathbf J_i$", "meaning": "thermal field impulse accumulated over $N$ intervals", "si_unit": "$\\mathrm{A\\,s\\,m^{-1}}$"},
+    {"id": "seed_s", "latex": "$s$", "meaning": "resolved nonzero 64-bit thermal seed", "si_unit": "$1$"},
+    {"id": "K_n", "latex": "$K_n$", "meaning": "64-bit Philox key of accepted interval $n$", "si_unit": "$1$"},
+    {"id": "S_mix", "latex": "$\\mathcal S$", "meaning": "SplitMix64 finalizer on 64-bit integers", "si_unit": "$1$"},
+    {"id": "phi64", "latex": "$\\varphi_{64}$", "meaning": "odd 64-bit SplitMix64 increment", "si_unit": "$1$"},
     {"id": "s_c", "latex": "$s_c$", "meaning": "cross-section average of reduced magnetization", "si_unit": "$1$"},
     {"id": "m_c", "latex": "$m_c$", "meaning": "local reduced magnetization component", "si_unit": "$1$"},
     {"id": "A_x", "latex": "$A_x$", "meaning": "magnetic cross-section at coordinate $x$", "si_unit": "$\\mathrm{m^2}$"},
@@ -245,12 +286,12 @@
     {
       "id": "eq-thermal-field",
       "symbols": ["H_therm", "sigma", "xi"],
-      "sources": ["fdm-cpu-thermal-soa", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
+      "sources": ["fdm-cpu-thermal-soa", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64-sampler", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
     },
     {
       "id": "eq-thermal-sigma",
       "symbols": ["sigma", "alpha", "kB", "T", "gamma_mu0", "mu0", "Ms", "Vi", "dt_n"],
-      "sources": ["fem-cpu-thermal-sigma", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel", "test-m33b-multilayer-fdt"]
+      "sources": ["fem-cpu-thermal-sigma", "fdm-cpu-thermal-step", "fdm-gpu-single-fp64-sampler", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel", "test-m33b-multilayer-fdt"]
     },
     {
       "id": "eq-thermal-effective-field",
@@ -276,6 +317,21 @@
       "id": "eq-thermal-variance",
       "symbols": ["H_therm", "sigma", "alpha", "kB", "T", "gamma_mu0", "mu0", "Ms", "Vi", "dt_n"],
       "sources": ["test-m33b-multilayer-fdt", "test-m33c-boltzmann-fdt", "fdm-gpu-multilayer-fp64", "fem-gpu-thermal-kernel"]
+    },
+    {
+      "id": "eq-thermal-independence",
+      "symbols": ["xi", "delta", "idx_i", "idx_j", "idx_k", "idx_l", "idx_n", "idx_m"],
+      "sources": ["fdm-cpu-thermal-step", "fdm-gpu-interval-key", "fdm-gpu-single-fp64-sampler", "fdm-gpu-single-fp32-sampler", "fdm-gpu-multilayer-fp64", "fem-cpu-thermal-sampler", "fem-gpu-thermal-kernel"]
+    },
+    {
+      "id": "eq-thermal-impulse",
+      "symbols": ["J", "H_therm", "sigma", "dt_n", "delta", "N"],
+      "sources": ["validation-fdm-gpu-impulse", "fdm-gpu-single-fp64-sampler", "fdm-gpu-single-fp32-sampler"]
+    },
+    {
+      "id": "eq-thermal-stream-key",
+      "symbols": ["K_n", "S_mix", "seed_s", "phi64", "idx_n"],
+      "sources": ["fdm-gpu-interval-key", "fdm-gpu-single-fp64-sampler", "fdm-gpu-single-fp32-sampler", "fdm-gpu-multilayer-fp64"]
     },
     {
       "id": "eq-thermal-no-energy",
