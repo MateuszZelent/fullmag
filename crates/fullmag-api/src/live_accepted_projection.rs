@@ -398,6 +398,7 @@ struct DurableProjection {
     accepted_runtime_mode: Option<fullmag_ir::ExecutionMode>,
     command_id: Option<String>,
     recovered_compute: Option<crate::types::TrackedCommandRecord>,
+    pending_failure: Option<(String, String)>,
     preclaim_cancellations: Vec<(String, String)>,
     /// Runtime capabilities of the finished step, including the resolved
     /// quantity registry that admits its published fields for reading.
@@ -1976,6 +1977,24 @@ fn load_durable_projection_with_journal_and_revision(
         .as_ref()
         .and_then(|modal| modal.recovery_solution_set_id.clone())
         .or(current_recovery_id);
+    let recovered_compute = crate::live_compute_request::accepted_command_readback(&store, &intent, status)?;
+    // The catalog can publish Failed just before the supervisor releases its
+    // lease. An unavailable journal then leaves a placeholder on the exact
+    // Compute. Never carry it to another attempt, command or live session.
+    let pending_failure = previous_cursor.filter(|cursor| {
+        status == "failed" && cursor.status == "failed" && cursor.stage_journal_pending
+            && cursor_matches_context(cursor, context)
+            && cursor.stage_journal_identity == stage_journal_identity
+    }).and_then(|cursor| {
+        let failed = cursor.stage_execution.stages.iter().find(|stage|
+            stage.status == crate::types::StageLifecycleState::Failed)?;
+        if failed.state_transition_reason.is_some() {
+            return None;
+        }
+        let id = recovered_compute.as_ref().map(|record| &record.command.command_id)
+            .or(command_id.as_ref())?;
+        Some((id.clone(), accepted_command_failure_message(Some(&cursor.stage_execution))))
+    });
     Ok(Some(DurableProjection {
         preparation_key,
         previous_preparation_key,
@@ -1995,7 +2014,8 @@ fn load_durable_projection_with_journal_and_revision(
         accepted_runtime_capabilities: None,
         accepted_runtime_mode: None,
         command_id,
-        recovered_compute: crate::live_compute_request::accepted_command_readback(&store, &intent, status)?,
+        recovered_compute,
+        pending_failure,
         preclaim_cancellations,
         resolved_capabilities,
         latest_state,
@@ -6332,6 +6352,7 @@ async fn apply_projection(
             projection.command_id.as_deref(),
             &projection.preclaim_cancellations,
             projection.status,
+            projection.pending_failure.as_ref(),
         )
         .await?;
     }
@@ -6557,6 +6578,7 @@ async fn complete_bound_command(
     command_id: Option<&str>,
     preclaim_cancellations: &[(String, String)],
     status: &str,
+    pending_failure: Option<&(String, String)>,
 ) -> Result<(), ApiError> {
     let run_id = snapshot.run.as_ref().map(|run| run.run_id.as_str());
     let completion = match status {
@@ -6566,7 +6588,7 @@ async fn complete_bound_command(
         _ => return Ok(()),
     };
     let failure_message = (completion == crate::types::CommandCompletionState::Failed)
-        .then(|| accepted_command_failure_message(snapshot));
+        .then(|| accepted_command_failure_message(snapshot.stage_execution.as_ref()));
     let completed_at = unix_time_millis_now();
     crate::live_command_journal::mutate(state, snapshot, |records| {
         let mut changed = false;
@@ -6598,8 +6620,21 @@ async fn complete_bound_command(
             let stops_this_run = targets_this_run
                 && record.command.kind == "stop"
                 && matches!(status, "cancelled" | "failed");
-            if (!bound_execution && !bound_stop && !releases_this_run && !stops_this_run)
-                || matches!(
+            if !bound_execution && !bound_stop && !releases_this_run && !stops_this_run {
+                continue;
+            }
+            if record.status == crate::types::CommandLifecycleState::Failed
+                && record.completion_status == Some(crate::types::CommandCompletionState::Failed)
+                && failure_message.is_some() && record.error != failure_message
+                && pending_failure.is_some_and(|(id, prior)| {
+                    id == &record.command.command_id && record.error.as_ref() == Some(prior)
+                })
+            {
+                // Enrich the message only. Completion and its timestamp are final.
+                record.error = failure_message.clone();
+                changed = true;
+            }
+            if matches!(
                     record.status,
                     crate::types::CommandLifecycleState::Completed
                         | crate::types::CommandLifecycleState::Failed
@@ -6628,8 +6663,8 @@ async fn complete_bound_command(
     .await
 }
 
-fn accepted_command_failure_message(snapshot: &SessionStateResponse) -> String {
-    let failed_stage = snapshot.stage_execution.as_ref().and_then(|execution| {
+fn accepted_command_failure_message(execution: Option<&crate::types::StageExecutionState>) -> String {
+    let failed_stage = execution.and_then(|execution| {
         execution.stages.iter().enumerate().find(|(_, stage)| {
             stage.status == crate::types::StageLifecycleState::Failed
         })
@@ -9592,11 +9627,12 @@ mod tests {
             std::fs::write(exits.join(format!("{}.json", receipt.receipt_id)),
                 serde_json::to_vec(receipt).unwrap()).unwrap();
         };
-        let load = || load_durable_projection_with_journal(store.root(), &context, None, &mut None,
-            &mut |store, expected, previous| {
+        let load_with_cursor = |cursor: Option<&ProjectionCursor>| load_durable_projection_with_journal(
+            store.root(), &context, cursor, &mut None, &mut |store, expected, previous| {
                 let _writer = store.write_transaction().unwrap();
                 load_stage_journal_details(store, expected, previous)
             }).unwrap().unwrap();
+        let load = || load_with_cursor(None);
         for change in 0..5 {
             let mut foreign = exit.clone();
             match change {
@@ -9621,6 +9657,41 @@ mod tests {
         apply_projection(&state, &context, projection).await.unwrap();
         assert_eq!(state.current_command_ledger.lock().await[0].error.as_deref(),
             Some("Stage step:run failed: Poisson demag operator dependencies changed ([redacted lease token])"));
+        // The supervisor writes Failed and releases the lease separately.
+        // Capture the first snapshot between those transactions.
+        let mut active = lease.clone();
+        active.state = FmsResourceLeaseState::Active;
+        active.released_at = None;
+        let path = leases.join("private-lease.json");
+        std::fs::write(&path, serde_json::to_vec(&active).unwrap()).unwrap();
+        let pending = load();
+        let mut cursor = pending_cursor(&context, &pending);
+        cursor.stage_journal_retry_after = None;
+        let state = projection_workspace(&context).await;
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"live-preparation-mesh-command","kind":"solve",
+                "created_at_unix_ms":1}, "status":"running"
+        })).unwrap());
+        apply_projection(&state, &context, pending).await.unwrap();
+        let completed = {
+            let ledger = state.current_command_ledger.lock().await;
+            assert_eq!(ledger[0].error.as_deref(),
+                Some("Stage step:run failed: no failure detail was published"));
+            ledger[0].completed_at_unix_ms.unwrap()
+        };
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        let mut other = cursor.clone();
+        other.stage_journal_identity = "another-attempt".into();
+        assert!(load_with_cursor(Some(&other)).pending_failure.is_none());
+        let enriched = load_with_cursor(Some(&cursor));
+        apply_projection(&state, &context, enriched).await.unwrap();
+        {
+            let ledger = state.current_command_ledger.lock().await;
+            assert_eq!(ledger[0].error.as_deref(),
+                Some("Stage step:run failed: Poisson demag operator dependencies changed ([redacted lease token])"));
+            assert_eq!(ledger[0].completed_at_unix_ms, Some(completed));
+            assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
+        }
         let mut duplicate = exit;
         duplicate.receipt_id = "worker-process-exit-duplicate".into();
         save(&duplicate);
@@ -9957,7 +10028,7 @@ mod tests {
             })).unwrap());
         }
 
-        complete_bound_command(&state, &snapshot, None, &[], "failed").await.unwrap();
+        complete_bound_command(&state, &snapshot, None, &[], "failed", None).await.unwrap();
 
         let ledger = state.current_command_ledger.lock().await;
         assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
@@ -9982,12 +10053,12 @@ mod tests {
             vec![proof(&snapshot.session.run_id, "task-a"), proof("other-run", "task-b")],
         ] {
             complete_bound_command(&state, &snapshot, Some("live-preparation-mesh-command"),
-                &proofs, "cancelled").await.unwrap();
+                &proofs, "cancelled", None).await.unwrap();
             assert_eq!(state.current_command_ledger.lock().await[0].status,
                 crate::types::CommandLifecycleState::Accepted);
         }
         complete_bound_command(&state, &snapshot, Some("live-preparation-mesh-command"),
-            &[proof(&snapshot.session.run_id, "task-a")], "cancelled").await.unwrap();
+            &[proof(&snapshot.session.run_id, "task-a")], "cancelled", None).await.unwrap();
         assert_eq!(state.current_command_ledger.lock().await[0].completion_status,
             Some(crate::types::CommandCompletionState::Cancelled));
     }
