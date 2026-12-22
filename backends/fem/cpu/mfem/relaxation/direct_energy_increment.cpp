@@ -366,7 +366,7 @@ relaxation::EnergyDifference direct_energy_difference(
             // ctx holds the trial solve here. A missing norm is not finite
             // and fails the evaluation below instead of passing unbounded.
             result.poisson_error_bound_joules = poisson_increment_error(
-                correction, base_error_norm, ctx.poisson_demag.last_residual_dual_norm);
+                correction, base_error_norm, published_demag_poisson_error_norm(ctx));
             result.roundoff_bound_joules += result.poisson_error_bound_joules;
         }
     } else {
@@ -444,7 +444,7 @@ void evaluate_refined_armijo(
         previous_m, refined_current_stats, "Armijo refinement current");
     if (current_status == FULLMAG_FEM_OK) {
         refined_previous_h_demag = ctx.demag.h_xyz;
-        refined_previous_error_norm = ctx.poisson_demag.last_residual_dual_norm;
+        refined_previous_error_norm = published_demag_poisson_error_norm(ctx);
     }
     if (current_status != FULLMAG_FEM_OK) {
         result.outcome = DirectMinimizerArmijoOutcome::SnapshotFailure;
@@ -524,7 +524,7 @@ CpuArmijoChordModel cpu_minimizer_chord(
         }
     }
     return {CpuArmijoChord::UnitSphere,
-            ctx.demag.enabled ? ctx.poisson_demag.last_residual_dual_norm : 0.0};
+            ctx.demag.enabled ? published_demag_poisson_error_norm(ctx) : 0.0};
 }
 
 DirectMinimizerArmijoResult direct_minimizer_armijo_evaluate(

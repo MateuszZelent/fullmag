@@ -89,6 +89,9 @@ double demag_poisson_error_norm(
     const double *rhs,
     const double *solution);
 
+/* Residual norm of the published field, or NaN when unavailable. */
+double published_demag_poisson_error_norm(const Context &ctx);
+
 /* True when the published demag field carries a finite residual norm. */
 bool demag_poisson_error_norm_available(const Context &ctx);
 

@@ -169,15 +169,21 @@ double demag_poisson_error_norm(
 #endif
 }
 
-bool demag_poisson_error_norm_available(const Context &ctx)
+double published_demag_poisson_error_norm(const Context &ctx)
 {
 #if FULLMAG_HAS_MFEM_STACK
-    return !ctx.poisson_demag.error_inverse_diagonal.empty() &&
-        std::isfinite(ctx.poisson_demag.last_residual_dual_norm);
+    if (!ctx.poisson_demag.error_inverse_diagonal.empty()) {
+        return ctx.poisson_demag.last_residual_dual_norm;
+    }
 #else
     (void)ctx;
-    return false;
 #endif
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+bool demag_poisson_error_norm_available(const Context &ctx)
+{
+    return std::isfinite(published_demag_poisson_error_norm(ctx));
 }
 
 } // namespace fullmag::fem
