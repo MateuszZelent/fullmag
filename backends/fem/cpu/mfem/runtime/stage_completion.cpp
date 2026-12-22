@@ -224,7 +224,6 @@ bool relaxation_torque_confirmation_pending(
     const auto &relax_stop = stage.relax_stop;
     return stage.snapshot.has_reason == 0 &&
         relax_stop.has_torque_tolerance_apm != 0 &&
-        relax_stop.has_energy_tolerance_j == 0 &&
         stage.relax_torque_confirmation_count < RELAX_TORQUE_CONFIRMATION_STEPS &&
         std::isfinite(max_torque_apm) &&
         std::isfinite(relax_stop.torque_tolerance_apm) &&
@@ -249,8 +248,11 @@ bool relaxation_degenerate_gradient_requires_stagnation(
     double max_torque_apm)
 {
     const auto &relax_stop = ctx.stage_completion.relax_stop;
-    return relax_stop.has_energy_tolerance_j != 0 ||
-        relaxation_torque_above_tolerance(ctx, max_torque_apm);
+    if (relax_stop.has_torque_tolerance_apm == 0) {
+        // Without accepted steps an energy-only stage has no plateau evidence.
+        return relax_stop.has_energy_tolerance_j != 0;
+    }
+    return relaxation_torque_above_tolerance(ctx, max_torque_apm);
 }
 
 void set_stage_completion(

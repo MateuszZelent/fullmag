@@ -432,7 +432,7 @@ void current_snapshot_completion_reports_non_plateau_stop_criteria() {
     }
 }
 
-void torque_confirmation_pending_is_torque_only_and_bounded() {
+void torque_confirmation_pending_is_independent_of_energy_and_bounded() {
     fullmag::fem::Context ctx;
     ctx.stage_completion.relax_stop.has_torque_tolerance_apm = 1;
     ctx.stage_completion.relax_stop.torque_tolerance_apm = 2.0;
@@ -485,10 +485,35 @@ void torque_confirmation_pending_is_torque_only_and_bounded() {
         "non-finite torque is not pending");
 
     ctx.stage_completion.relax_stop.has_energy_tolerance_j = 1;
-    ctx.stage_completion.relax_stop.energy_tolerance_j = 0.0;
+    ctx.stage_completion.relax_stop.energy_tolerance_j = 1.0e-20;
     check(
-        !fullmag::fem::relaxation_torque_confirmation_pending(ctx, 1.5),
-        "energy-plus-torque completion keeps accepted-step semantics");
+        fullmag::fem::relaxation_torque_confirmation_pending(ctx, 1.5),
+        "an energy tolerance does not veto torque confirmation");
+    check(
+        !fullmag::fem::relaxation_torque_confirmation_pending(ctx, 2.5),
+        "an energy tolerance does not promote above-tolerance torque");
+
+    fullmag::fem::Context both;
+    both.stage_completion.relax_stop.has_torque_tolerance_apm = 1;
+    both.stage_completion.relax_stop.torque_tolerance_apm = 2.0;
+    both.stage_completion.relax_stop.has_energy_tolerance_j = 1;
+    both.stage_completion.relax_stop.energy_tolerance_j = 1.0e-20;
+    fullmag_fem_step_stats unchanged{};
+    unchanged.total_energy_joules = 10.0;
+    unchanged.max_torque_Apm = 1.5;
+    for (uint32_t sample = 0;
+         sample < fullmag::fem::RELAX_TORQUE_CONFIRMATION_STEPS;
+         ++sample) {
+        check(
+            both.stage_completion.snapshot.has_reason == 0,
+            "torque completion needs every confirmation sample");
+        fullmag::fem::update_stage_completion_from_stats(both, unchanged);
+    }
+    check(
+        both.stage_completion.snapshot.has_reason != 0 &&
+            both.stage_completion.snapshot.reason ==
+                FULLMAG_FEM_STAGE_STOP_REASON_TORQUE,
+        "zero-dt confirmations complete by torque with an energy tolerance set");
 
     ctx.stage_completion.relax_stop.has_energy_tolerance_j = 0;
     ctx.stage_completion.snapshot.has_reason = 1;
@@ -581,24 +606,50 @@ void zero_gradient_with_high_torque_is_numerical_stagnation() {
         std::strcmp(accepted.stage_completion.snapshot.metric_name, "numerical_stagnation") == 0,
         "accepted zero-gradient high-torque state cannot publish gradient equilibrium");
 
-    fullmag::fem::Context energy_limited;
-    energy_limited.stage_completion.relax_stop.has_energy_tolerance_j = 1;
-    energy_limited.stage_completion.relax_stop.energy_tolerance_j = 0.25;
-    energy_limited.stage_completion.relax_stop.has_torque_tolerance_apm = 1;
-    energy_limited.stage_completion.relax_stop.torque_tolerance_apm = 2.0;
+    fullmag::fem::Context both;
+    both.stage_completion.relax_stop.has_energy_tolerance_j = 1;
+    both.stage_completion.relax_stop.energy_tolerance_j = 0.25;
+    both.stage_completion.relax_stop.has_torque_tolerance_apm = 1;
+    both.stage_completion.relax_stop.torque_tolerance_apm = 2.0;
     fullmag_fem_step_stats low_torque{};
     low_torque.max_torque_Apm = 1.0;
+    fullmag_fem_step_stats both_out{};
+    fullmag::fem::relaxation::finish_degenerate_gradient_relaxation_step(
+        both,
+        low_torque,
+        both_out,
+        0.0);
+    check(
+        both.stage_completion.snapshot.has_reason == 0,
+        "satisfied torque at zero gradient stays open for its confirmation samples");
+    both.relaxation.cached_current_stats.max_torque_Apm = 1.0;
+    fullmag::fem::relaxation::publish_accepted_gradient_completion(both, 0.0);
+    check(
+        both.stage_completion.snapshot.has_reason == 0,
+        "an accepted zero-gradient state with satisfied torque is not stagnation");
+    fullmag::fem::relaxation::finish_degenerate_gradient_relaxation_step(
+        both,
+        current,
+        both_out,
+        0.0);
+    check(
+        std::strcmp(both.stage_completion.snapshot.metric_name, "numerical_stagnation") == 0,
+        "high torque at zero gradient stays stagnation with an energy tolerance set");
+
+    fullmag::fem::Context energy_only;
+    energy_only.stage_completion.relax_stop.has_energy_tolerance_j = 1;
+    energy_only.stage_completion.relax_stop.energy_tolerance_j = 0.25;
     fullmag_fem_step_stats energy_out{};
     fullmag::fem::relaxation::finish_degenerate_gradient_relaxation_step(
-        energy_limited,
+        energy_only,
         low_torque,
         energy_out,
         0.0);
     check(
         std::strcmp(
-            energy_limited.stage_completion.snapshot.metric_name,
+            energy_only.stage_completion.snapshot.metric_name,
             "numerical_stagnation") == 0,
-        "energy-plus-torque zero-gradient state must fail closed");
+        "an energy-only zero-gradient state has no plateau evidence");
 }
 
 void stage_completion_snapshot_returns_public_state() {
@@ -649,7 +700,7 @@ int main() {
     torque_has_reporting_priority_when_both_criteria_hold();
     energy_plateau_independently_reports_energy_convergence();
     current_snapshot_completion_reports_non_plateau_stop_criteria();
-    torque_confirmation_pending_is_torque_only_and_bounded();
+    torque_confirmation_pending_is_independent_of_energy_and_bounded();
     torque_physical_time_pseudotime_and_step_stops_are_reported();
     zero_gradient_with_high_torque_is_numerical_stagnation();
     stage_completion_snapshot_returns_public_state();

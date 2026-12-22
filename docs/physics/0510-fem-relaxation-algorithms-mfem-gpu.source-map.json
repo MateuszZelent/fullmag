@@ -1,0 +1,218 @@
+{
+  "document": {
+    "path": "docs/physics/0510-fem-relaxation-algorithms-mfem-gpu.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "stop-rule-runtime-verified"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "stop-rule-runtime-verified"
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented-in-0500"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented-in-0500"
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-relax-stop",
+      "symbols": [
+        "tau",
+        "eps-tau",
+        "dE50",
+        "eps-E",
+        "CT",
+        "CE",
+        "Cstop"
+      ],
+      "sources": [
+        "stop-update",
+        "torque-pending",
+        "degenerate"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "tau",
+      "latex": "\\tau_{\\max}",
+      "meaning": "maximum torque residual over magnetic points",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "eps-tau",
+      "latex": "\\varepsilon_\\tau",
+      "meaning": "torque tolerance",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "dE50",
+      "latex": "\\Delta E_{50}",
+      "meaning": "energy range over the last 50 accepted states",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "eps-E",
+      "latex": "\\varepsilon_E",
+      "meaning": "energy tolerance",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "CT",
+      "latex": "\\mathcal C_{\\mathrm T}",
+      "meaning": "torque criterion holds",
+      "si_unit": "1"
+    },
+    {
+      "id": "CE",
+      "latex": "\\mathcal C_{\\mathrm E}",
+      "meaning": "energy criterion holds",
+      "si_unit": "1"
+    },
+    {
+      "id": "Cstop",
+      "latex": "\\mathcal C_{\\mathrm{stop}}",
+      "meaning": "stage converged",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "stop-update",
+      "path": "backends/fem/cpu/mfem/runtime/stage_completion.hpp",
+      "symbol": "update_stage_completion_from_stats",
+      "responsibility": "native torque confirmation and energy plateau, in that priority order"
+    },
+    {
+      "id": "torque-pending",
+      "path": "backends/fem/cpu/mfem/runtime/stage_completion.cpp",
+      "symbol": "relaxation_torque_confirmation_pending",
+      "responsibility": "requests fresh samples of an unchanged state that already satisfies the torque tolerance"
+    },
+    {
+      "id": "degenerate",
+      "path": "backends/fem/cpu/mfem/runtime/stage_completion.cpp",
+      "symbol": "relaxation_degenerate_gradient_requires_stagnation",
+      "responsibility": "zero gradient with torque above its tolerance, or without a torque criterion, is stagnation"
+    },
+    {
+      "id": "degenerate-step",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "finish_degenerate_gradient_relaxation_step",
+      "responsibility": "FEM CPU zero-gradient exit"
+    },
+    {
+      "id": "cpu-bb",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "FEM CPU PG-BB step"
+    },
+    {
+      "id": "cpu-ncg",
+      "path": "backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp",
+      "symbol": "run_nonlinear_cg_step",
+      "responsibility": "FEM CPU NCG step"
+    },
+    {
+      "id": "gpu-bb",
+      "path": "backends/fem/gpu/cuda/relaxation/pgbb.cpp",
+      "symbol": "gpu_relax_projected_gradient_bb_step",
+      "responsibility": "FEM CUDA PG-BB step"
+    },
+    {
+      "id": "gpu-ncg",
+      "path": "backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp",
+      "symbol": "gpu_relax_nonlinear_cg_step",
+      "responsibility": "FEM CUDA NCG step"
+    },
+    {
+      "id": "python-stop",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class RelaxStop",
+      "responsibility": "stop validation and ProblemIR serialization"
+    },
+    {
+      "id": "ir-stop",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "RelaxStopIR",
+      "responsibility": "typed stop record"
+    },
+    {
+      "id": "stop-contract-test",
+      "path": "backends/fem/tests/stage_completion_contract.cpp",
+      "symbol": "main",
+      "responsibility": "native stop contract, including torque confirmation with and without an energy tolerance"
+    },
+    {
+      "id": "stop-runtime-check",
+      "path": "examples/validation/fem_relax_stop_independence.py",
+      "symbol": "film_ir",
+      "responsibility": "managed FEM CPU and GPU check of both criteria"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.stages.add_relax(algorithm=...)",
+        "type": "str",
+        "default": "llg_overdamped",
+        "si_unit": "$1$",
+        "validation": "one of the four algorithm names; strict mode and forced GPU reject tangent_plane_implicit",
+        "meaning": "relaxation algorithm",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "study.algorithm"
+      },
+      {
+        "python": "fm.RelaxStop(torque_tolerance_apm=...)",
+        "type": "float or None",
+        "default": "$10^{-6}\\,\\mathrm{T}/\\mu_0$",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "finite and positive; None disables the criterion",
+        "meaning": "torque threshold",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "study.stop.torque_tolerance_apm"
+      },
+      {
+        "python": "fm.RelaxStop(energy_tolerance_j=...)",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J}$",
+        "validation": "finite and positive; None disables the criterion",
+        "meaning": "threshold for the energy range over 50 accepted states",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "study.stop.energy_tolerance_j"
+      },
+      {
+        "python": "fm.RelaxStop(max_steps=...)",
+        "type": "int or None",
+        "default": "50000",
+        "si_unit": "$1$",
+        "validation": "positive integer; None removes the budget",
+        "meaning": "accepted-step budget",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "study.stop.max_steps"
+      },
+      {
+        "python": "fm.RelaxStop(max_relaxation_time_s=...)",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "finite and positive; llg_overdamped only",
+        "meaning": "stage-local relaxation clock budget",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "study.stop.max_relaxation_time_s"
+      }
+    ]
+  }
+}
