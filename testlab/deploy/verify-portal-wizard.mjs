@@ -73,8 +73,8 @@ async function verifyMx3Draft(page, origin, show) {
   await requestTranslation("def-analyze-mx3-btn", mx3);
   await expect(summary).toContainText("Odczyty statyczne · 3");
   await expect(summary).toContainText("Porównywalne kryteria · 9 z 9");
-  await expect(summary).toContainText("Kryteria w szkicu · 1");
-  await expect(summary).toContainText("W zapisanej wersji · 1");
+  await expect(summary).toContainText("Kryteria w szkicu · 4");
+  await expect(summary).toContainText("W zapisanej wersji · 4");
   await expect(id("def-undo-translation-btn")).toHaveCount(0);
   await expect(script).toContainText("manual_metric");
   const details = id("def-translation-diagnostics").locator("summary");
@@ -92,21 +92,21 @@ async function verifyMx3Draft(page, origin, show) {
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(script).toContainText("manual_metric");
-  await expect(summary).toContainText("Kryteria w szkicu · 1");
+  await expect(summary).toContainText("Kryteria w szkicu · 4");
 
   await id("def-translate-mx3-btn").click();
   await dialog.getByTestId("confirm-dialog-confirm").click();
   await expect(script).toContainText("add_static_probe");
   await expect(script).not.toContainText("manual_metric");
-  await expect(summary).toContainText("Kryteria w szkicu · 10");
+  await expect(summary).toContainText("Kryteria w szkicu · 13");
   page.off("request", track);
   assert.deepEqual(sources, [bad, mx3], "Apply the reviewed script without repeated translation after cancellation");
-  await expect(summary).toContainText("W zapisanej wersji · 1");
+  await expect(summary).toContainText("W zapisanej wersji · 4");
   await id("def-undo-translation-btn").click();
   await expect(script).toContainText("manual_metric");
   await expect(id("def-mx3-textarea")).toContainText("kxx");
   await id("scenario-subtab-criteria").click();
-  await expect(page.locator('[data-testid^="def-atol-"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid^="def-atol-"]')).toHaveCount(4);
   await expect(tolerance).toHaveValue("9.876e-6");
 }
 
