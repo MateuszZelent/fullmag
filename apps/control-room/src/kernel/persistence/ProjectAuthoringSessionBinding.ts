@@ -17,16 +17,25 @@ export function createProjectAuthoringSessionBinding(
   api: Pick<ControlRoomApi, "sessions" | "model" | "resourceCacheScope">,
   projectId: string,
   acceptedSessionId: string,
+  options?: { readonly routeExplicitSessionId?: boolean },
 ): ProjectAuthoringSessionBinding {
   if (!projectId || !acceptedSessionId) throw new Error("A confirmed project and workspace are required.");
   const apiScope = api.resourceCacheScope;
+  const routeExplicitSessionId = options?.routeExplicitSessionId === true;
   let pinned: SessionResourceIdentity | null = null;
   const verifyCurrent = async () => {
     if (api.resourceCacheScope !== apiScope) throw new Error("The API connection changed. Save was stopped.");
     const scope = sessionRequestScopeKey(pinned);
+    const statusOptions =
+      scope || routeExplicitSessionId
+        ? {
+            ...(scope ? { sessionScopeKey: scope } : {}),
+            ...(routeExplicitSessionId ? { sessionId: acceptedSessionId } : {}),
+          }
+        : undefined;
     const [collection, status] = await Promise.all([
       api.sessions.list(),
-      api.sessions.current.status(scope ? { sessionScopeKey: scope } : undefined),
+      api.sessions.current.status(statusOptions),
     ]);
     const current = confirmedSessionResourceIdentity(
       sessionResourceIdentityFromStatus(status),
@@ -46,7 +55,10 @@ export function createProjectAuthoringSessionBinding(
       await verifyCurrent();
       const scope = sessionRequestScopeKey(pinned);
       if (!scope) throw new Error("The project's workspace scope is unavailable.");
-      const scene = await api.model.scene({ sessionScopeKey: scope });
+      const scene = await api.model.scene({
+        sessionScopeKey: scope,
+        ...(routeExplicitSessionId ? { sessionId: acceptedSessionId } : {}),
+      });
       await verifyCurrent();
       return sceneDocumentPayload(scene);
     },

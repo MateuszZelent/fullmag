@@ -1,3 +1,14 @@
+import type { SolverKind } from "../model/types";
+
+export interface LessonStepVariant {
+  readonly title?: string;
+  readonly body?: string;
+  readonly question?: string;
+  readonly choices?: readonly string[];
+  readonly correct?: string;
+  readonly explanation?: string;
+}
+
 export interface LessonStep {
   readonly title: string;
   readonly body: string;
@@ -5,6 +16,8 @@ export interface LessonStep {
   readonly choices: readonly string[];
   readonly correct: string;
   readonly explanation: string;
+  /** Solver-specific adjustments so every lesson stays accurate in both FDM and FEM. */
+  readonly bySolver?: Readonly<Partial<Record<SolverKind, LessonStepVariant>>>;
 }
 
 export interface Lesson {
@@ -14,7 +27,14 @@ export interface Lesson {
   readonly minutes: number;
   readonly studyId: string;
   readonly summary: string;
+  readonly solverNotes: Readonly<Record<SolverKind, string>>;
   readonly steps: readonly LessonStep[];
+}
+
+export function resolveLessonStep(step: LessonStep, solver: SolverKind): LessonStep {
+  const override = step.bySolver?.[solver];
+  if (!override) return step;
+  return { ...step, ...override };
 }
 
 export const LESSONS: readonly Lesson[] = [
@@ -24,15 +44,28 @@ export const LESSONS: readonly Lesson[] = [
     level: "Beginner",
     minutes: 6,
     studyId: "umag-sp4",
-    summary: "Start with a Permalloy strip and review a switching study.",
+    summary: "Start with a Permalloy strip and review a switching study in FDM or FEM.",
+    solverNotes: {
+      FDM: "FDM discretizes the 500 × 125 × 3 nm strip into regular 2.5 × 2.5 × 3 nm cells with FFT demagnetization.",
+      FEM: "FEM discretizes the 500 × 125 × 3 nm strip with a 2.5–5 nm tetrahedral mesh inside a Poisson-Robin open airbox.",
+    },
     steps: [
       {
         title: "Inspect the model",
-        body: "Open the study template and check its geometry. A 500 × 125 × 3 nm Permalloy strip is divided into regular cells. Each cell measures 2.5 × 2.5 × 3 nm.",
-        question: "Which method does this template use?",
+        body: "Open the study template and check its geometry. In FDM, the 500 × 125 × 3 nm Permalloy strip is divided into regular 2.5 × 2.5 × 3 nm cells.",
+        question: "Which method uses regular grid cells with study.cell()?",
         choices: ["FDM", "FEM"],
         correct: "FDM",
-        explanation: "The study selects finite differences with study.engine(\"fdm\") and sets the grid spacing with study.cell().",
+        explanation: "The FDM variant selects finite differences with study.engine(\"fdm\") and sets the grid spacing with study.cell().",
+        bySolver: {
+          FEM: {
+            body: "Open the study template in FEM mode and check its geometry. The 500 × 125 × 3 nm Permalloy strip is meshed with 2.5–5 nm tetrahedra inside a Poisson-Robin airbox.",
+            question: "Which method uses a tetrahedral mesh with study.build_domain_mesh()?",
+            choices: ["FDM", "FEM"],
+            correct: "FEM",
+            explanation: "The FEM variant selects finite elements with study.engine(\"fem\") and builds the strip-plus-airbox tetrahedral mesh via study.build_domain_mesh().",
+          },
+        },
       },
       {
         title: "Choose the device",
@@ -58,15 +91,28 @@ export const LESSONS: readonly Lesson[] = [
     level: "Beginner",
     minutes: 8,
     studyId: "vortex-gyration",
-    summary: "Follow a disc from relaxation to a short field pulse.",
+    summary: "Follow a disc from relaxation to a short field pulse in FEM or FDM.",
+    solverNotes: {
+      FEM: "FEM meshes the 200 nm Permalloy disc conformally with 3–8 nm tetrahedra and an open Poisson-Robin airbox.",
+      FDM: "FDM samples the 200 nm Permalloy disc onto a regular 2.5 × 2.5 × 5 nm finite-difference grid with FFT demag.",
+    },
     steps: [
       {
         title: "Identify the geometry",
-        body: "The vortex gyration template uses a Permalloy disc 200 nm across and 20 nm thick. The script sets the tetrahedral mesh size for the disc and the surrounding domain.",
-        question: "Which method uses this mesh?",
+        body: "The vortex gyration template uses a Permalloy disc 200 nm across and 20 nm thick. In FEM mode, the script sets the tetrahedral mesh size for the disc and the surrounding airbox.",
+        question: "Which method builds a conformal tetrahedral mesh with study.build_domain_mesh()?",
         choices: ["FDM", "FEM"],
         correct: "FEM",
-        explanation: "The script selects finite elements and calls study.build_domain_mesh().",
+        explanation: "The FEM variant selects finite elements with study.engine(\"fem\") and calls study.build_domain_mesh().",
+        bySolver: {
+          FDM: {
+            body: "The vortex gyration template uses a Permalloy disc 200 nm across and 20 nm thick. In FDM mode, the cylinder is sampled onto a regular 2.5 × 2.5 × 5 nm cell grid.",
+            question: "Which method discretizes the disc on a regular cell grid with study.cell()?",
+            choices: ["FDM", "FEM"],
+            correct: "FDM",
+            explanation: "The FDM variant selects finite differences with study.engine(\"fdm\") and defines the regular cell spacing via study.cell().",
+          },
+        },
       },
       {
         title: "Read the sequence",
@@ -92,11 +138,15 @@ export const LESSONS: readonly Lesson[] = [
     level: "Intermediate",
     minutes: 5,
     studyId: "spin-wave-dispersion",
-    summary: "Align traces, check units and inspect a saved frame.",
+    summary: "Align traces, check units and inspect a saved frame across FDM or FEM runs.",
+    solverNotes: {
+      FDM: "FDM runs the YIG waveguide on a 5 × 5 × 10 nm grid with absorbing ends and FFT demag.",
+      FEM: "FEM runs the YIG waveguide on an 8–15 nm conformal tetrahedral mesh with a conformal source strip and Poisson-Robin airbox.",
+    },
     steps: [
       {
         title: "Select a result",
-        body: "Open a saved time trace and choose a quantity shared by both runs. Check that the time axis and measured values use compatible units.",
+        body: "Open a saved time trace and choose a quantity shared by both runs (for example an FDM and an FEM run of the same waveguide). Check that the time axis and measured values use compatible units.",
         question: "What should you match first?",
         choices: ["File size", "Quantity and units"],
         correct: "Quantity and units",
@@ -118,7 +168,11 @@ export const LESSONS: readonly Lesson[] = [
     level: "Intermediate",
     minutes: 9,
     studyId: "domain-wall-motion",
-    summary: "Inspect device intent and stage order before you run a script.",
+    summary: "Inspect discretization, device intent and stage order before you run a script.",
+    solverNotes: {
+      FDM: "FDM uses a 2 × 2 × 2 nm nanostrip grid with Zhang-Li STT and absorbing boundary damping.",
+      FEM: "FEM uses a 2–5 nm tetrahedral strip mesh with canonical FEM Zhang-Li STT (zhang_li.fullmag.v2) and an open airbox.",
+    },
     steps: [
       {
         title: "Verify the source",

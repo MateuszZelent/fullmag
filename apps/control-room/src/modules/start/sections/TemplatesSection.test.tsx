@@ -55,11 +55,17 @@ describe("TemplatesSection", () => {
     return found!;
   }
 
-  it("filters by method, material and favorites and restores the gallery after a preview", async () => {
+  it("switches all templates between FDM and FEM, filters by material and favorites, and restores the gallery", async () => {
     await act(async () => root.render(<TemplatesSection compute={null} />));
     expect(container.querySelectorAll("article")).toHaveLength(8);
-    await act(async () => button("FEM").click());
-    expect(container.querySelectorAll("article")).toHaveLength(2);
+
+    const toolbar = container.querySelector('[aria-label="Template discretization method"]')!;
+    const femMode = [...toolbar.querySelectorAll("button")].find((el) => el.textContent === "FEM")!;
+    await act(async () => femMode.click());
+    // Every study supports FEM, so switching to FEM keeps all 8 templates visible in FEM mode.
+    expect(container.querySelectorAll("article")).toHaveLength(8);
+    expect([...container.querySelectorAll('[data-slot="solver-badge"]')].every((el) => el.textContent === "FEM")).toBe(true);
+
     const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Py disc");
@@ -74,10 +80,18 @@ describe("TemplatesSection", () => {
     expect(container.querySelectorAll("article")).toHaveLength(1);
     await act(async () => button("Vortex gyration").click());
     expect(startScreenStore.getSnapshot().selectedTemplateId).toBe("vortex-gyration");
+    expect(startScreenStore.getSnapshot().selectedTemplateSolver).toBe("FEM");
     await act(async () => button("View full script").click());
     const selected = STUDY_TEMPLATES.find((study) => study.id === "vortex-gyration")!;
     expect(container.querySelector('[aria-label="Full Python script"] code')?.textContent)
-      .toBe(templateScript(selected));
+      .toBe(templateScript(selected, "FEM"));
+    // Switch Vortex gyration to FDM directly inside StudyDetails.
+    const detailSolver = container.querySelector('[aria-label="Study discretization"]')!;
+    const detailFdm = [...detailSolver.querySelectorAll("button")].find((el) => el.textContent === "FDM")!;
+    await act(async () => detailFdm.click());
+    expect(container.querySelector('[aria-label="Full Python script"] code')?.textContent)
+      .toBe(templateScript(selected, "FDM"));
+
     await act(async () => button("All templates").click());
     expect(button("Favorites").getAttribute("aria-pressed")).toBe("true");
     expect(document.activeElement).toBe(button("Vortex gyration"));
@@ -95,7 +109,7 @@ describe("TemplatesSection", () => {
       .toBe("validation/mumag-standard-problems.html?guide=umag-sp4");
   });
 
-  it("moves by keyboard without opening a preview or executing a script", async () => {
+  it("moves by keyboard without executing a script and opens the full template configuration dialog", async () => {
     const create = vi.fn();
     await act(async () => root.render(<TemplatesSection compute={null} projectCreator={create} />));
     const first = button("Vortex gyration");
@@ -108,7 +122,10 @@ describe("TemplatesSection", () => {
     await act(async () => button("Broadband FMR").click());
     expect(container.textContent).toContain("Study setup");
     await act(async () => button("Use template").click());
-    expect(document.body.textContent).toContain("Run this script to create a project?");
+    expect(document.body.textContent).toContain("Configure Broadband FMR");
+    expect(document.body.textContent).toContain("Results directory");
+    expect(document.body.textContent).toContain("Project folder");
+    expect(document.body.textContent).toContain("Temporary directory");
     expect(document.body.textContent).toContain("broadband-fmr.py");
     expect(create).not.toHaveBeenCalled();
   });

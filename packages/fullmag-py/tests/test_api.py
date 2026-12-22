@@ -5285,9 +5285,41 @@ class ProblemApiTests(unittest.TestCase):
         self.assertIn("base", ir["geometry"]["entries"][0])
         self.assertIn("by", ir["geometry"]["entries"][0])
 
-    def test_from_function_is_deferred_stub(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            fm.init.from_function(lambda point: point)
+    def test_from_function_samples_and_normalizes_magnetization(self) -> None:
+        sampled = fm.init.from_function(
+            lambda point: (point[0] + 3.0, 4.0, 0.0),
+            sample_points=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+        )
+        self.assertIsInstance(sampled, fm.init.SampledMagnetization)
+        self.assertEqual(sampled.source_format, "callable")
+        self.assertAlmostEqual(sampled.values[0][0], 0.6)
+        self.assertAlmostEqual(sampled.values[0][1], 0.8)
+        self.assertAlmostEqual(sampled.values[0][2], 0.0)
+        self.assertEqual(sampled.to_ir()["kind"], "sampled_field")
+        self.assertEqual(len(sampled.to_ir()["values"]), 2)
+
+        xyz_sampled = fm.init.from_function(
+            lambda x, y, z: (x, y, z),
+            sample_points=[(0.0, 3.0, 4.0)],
+        )
+        self.assertAlmostEqual(xyz_sampled.values[0][1], 0.6)
+        self.assertAlmostEqual(xyz_sampled.values[0][2], 0.8)
+
+        unnormalized = fm.init.from_function(
+            lambda point: (2.0, 0.0, 0.0),
+            sample_points=[(0.0, 0.0, 0.0)],
+            normalize=False,
+        )
+        self.assertEqual(unnormalized.values, [(2.0, 0.0, 0.0)])
+
+        with self.assertRaises(TypeError):
+            fm.init.from_function("not-callable", sample_points=[(0.0, 0.0, 0.0)])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            fm.init.from_function(lambda point: (1.0, 0.0, 0.0))
+        with self.assertRaises(ValueError):
+            fm.init.from_function(lambda point: (1.0, 0.0, 0.0), sample_points=[])
+        with self.assertRaises(ValueError):
+            fm.init.from_function(lambda point: (0.0, 0.0, 0.0), sample_points=[(0.0, 0.0, 0.0)])
 
     def test_fdm_per_magnet_round_trip_preserves_missing_default(self) -> None:
         hints = fm.FDM(
@@ -5501,6 +5533,35 @@ class ProblemApiTests(unittest.TestCase):
         self.assertEqual(len(assets), 1)
         self.assertEqual(assets[0]["cells"], [67, 67, 23])
         self.assertEqual(len(assets[0]["active_mask"]), 67 * 67 * 23)
+
+    @unittest.skipIf(importlib.util.find_spec("trimesh") is None, "trimesh is not installed")
+    def test_imported_nanoflower_supports_anisotropic_fdm_cell_size(self) -> None:
+        geometry = fm.ImportedGeometry(source="examples/nanoflower.stl", name="flower", units="nm")
+        material = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.01)
+        magnet = fm.Ferromagnet(name="flower", geometry=geometry, material=material)
+        problem = fm.Problem(
+            name="flower_problem_anisotropic_cell",
+            magnets=[magnet],
+            energy=[fm.Exchange()],
+            study=fm.TimeEvolution(
+                dynamics=fm.LLG(),
+                outputs=[fm.SaveField("m", every=1e-12)],
+            ),
+            discretization=fm.DiscretizationHints(fdm=fm.FDM(cell=(5e-9, 5e-9, 2.5e-9))),
+        )
+
+        ir = problem.to_ir(requested_backend=fm.BackendTarget.FDM)
+
+        assets = ir["geometry_assets"]["fdm_grid_assets"]
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0]["cell_size"], [5e-9, 5e-9, 2.5e-9])
+        nx, ny, nz = assets[0]["cells"]
+        self.assertEqual((nx, ny), (67, 67))
+        self.assertGreaterEqual(nz, 40)
+        self.assertEqual(len(assets[0]["active_mask"]), nx * ny * nz)
+        active_count = sum(assets[0]["active_mask"])
+        self.assertGreater(active_count, 0)
+        self.assertLess(active_count, nx * ny * nz)
 
     def test_imported_geometry_supports_anisotropic_scale_in_ir(self) -> None:
         geometry = fm.ImportedGeometry(

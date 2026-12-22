@@ -15,7 +15,7 @@ import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResour
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
 import { ControlRoomApiError, isSessionArchiveRequiresImportError } from "@/kernel/api/ControlRoomApi";
 import type { ProjectFromScriptLimitGateResource } from "@/kernel/api/apiTypes";
-import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import { PLATFORM_OUTPUT_STORAGE_PATH, SESSIONS_PATH } from "@/kernel/api/apiPaths";
 import type { ScriptImportLimitDecision } from "@/kernel/persistence/ImportLimitConsent";
 import {
   submitWithImportLimitConsent,
@@ -61,6 +61,7 @@ import { useWorkspaceSource } from "./model/useWorkspaceSource";
 import { registerMicroLabNavigation, startActionDisabledReason } from "./model/startCommands";
 import { startScreenStore, type StartScreenHost } from "./model/startScreenState";
 import { startSettings } from "./model/startSettings";
+import { toast } from "@/shared/ui/toastStore";
 import type { RecentEntry } from "./model/types";
 import type { WorkspaceItem } from "./model/workspaceItems";
 import { ComputeDock } from "./rail/ComputeDock";
@@ -111,7 +112,7 @@ function selectApiItem(item: ApiWorkspaceItem): void {
 }
 
 function renderToolSection(
-  section: "analyze" | "microlab" | "docs" | "learn",
+  section: "analyze" | "microlab" | "docs",
   kernel: ModuleProps["kernel"],
   onSettings: () => void,
 ) {
@@ -119,7 +120,6 @@ function renderToolSection(
     case "analyze": return <AnalyzeSection kernel={kernel} />;
     case "microlab": return <MicroLabSection client={kernel.api.microLab} onSettings={onSettings} />;
     case "docs": return <DocsSection />;
-    case "learn": return <LearnSection />;
   }
 }
 
@@ -563,13 +563,35 @@ export function StartScreen({ kernel }: ModuleProps) {
   // fidelity banner reports whether the exported scene matches the script.
   const projectDocument = kernel.projectDocument;
   const projectCreator: ProjectCreator | null = projectDocument
-    ? async (script) => {
+    ? async (script, options) => {
         try {
           const response = await createAndActivateScriptProject(
             kernel,
-            buildFromScriptRequest(script),
+            buildFromScriptRequest(script, options),
             confirmScriptImportLimits,
+            options
+              ? {
+                  outputStorage: options.outputStorage,
+                  createNewSlot: options.createNewSlot,
+                  requestedDevice: options.requestedDevice,
+                  requestedPrecision: options.requestedPrecision,
+                }
+              : undefined,
           );
+          if (options?.rememberStorageDefaults && options.storageDefaultsToSave) {
+            try {
+              await kernel.api.platform.saveOutputStorageDefaults(options.storageDefaultsToSave);
+              kernel.resources.invalidate(
+                PLATFORM_OUTPUT_STORAGE_PATH,
+                `saved:${response.project_id}`,
+              );
+            } catch (cause) {
+              toast.warning(
+                "Storage defaults not saved",
+                cause instanceof Error ? cause.message : "Project was created using your selected directories.",
+              );
+            }
+          }
           homeView.close();
           return {
             kind: "created",
@@ -983,6 +1005,8 @@ export function StartScreen({ kernel }: ModuleProps) {
               recent={recent}
               workspace={workspaceApi}
             />
+          ) : section === "learn" ? (
+            <LearnSection compute={compute} projectCreator={projectCreator} />
           ) : section === "about" ? (
             <AboutSection compute={compute} index={recent.state} apiBuild={apiBuild} onBuildDetails={() => setBuildOpen(true)} />
           ) : renderToolSection(section, kernel, () => openSettingsPage("microlab"))}

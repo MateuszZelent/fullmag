@@ -97,6 +97,94 @@ describe("script project activation", () => {
     const f = fixture(); delete (f.response as { scene_document?: unknown }).scene_document;
     await expect(createAndActivateScriptProject(f.kernel, request)).rejects.toThrow("did not return"); expect(f.create).not.toHaveBeenCalled();
   });
+  it("defers session invalidation until after replace_scene and finalize so mounting forms cannot race pendingForms", async () => {
+    const f = fixture();
+    const registry = new PendingFormRegistry();
+    const events: string[] = [];
+    const invalidate = vi.fn((path: string) => {
+      events.push(`invalidate:${path}`);
+      // Simulate WorkspaceShellClient mounting ScriptAuthoringSessionBridge / InspectorModule
+      // when SESSIONS_PATH invalidates — registering a clean form on pendingForms.
+      if (path === "/v2/sessions") {
+        registry.register(Symbol("mounted-workspace-form"), {
+          mode: "scriptBuffer",
+          dirty: false,
+          applying: false,
+          valid: true,
+          apply: () => true,
+          reset: () => undefined,
+        });
+      }
+    });
+    const setActiveSessionId = vi.fn((id: string) => { events.push(`setActive:${id}`); });
+    const commit = vi.fn(async () => {
+      events.push("commit:replace_scene");
+      return { transaction_kind: "replace_scene", scene_revision: 1 };
+    });
+    const kernel = {
+      ...f.kernel,
+      api: { ...f.kernel.api, setActiveSessionId, model: { ...f.kernel.api.model, commitTransaction: commit } },
+      pendingForms: registry,
+      resources: { invalidate, invalidatePrefix: vi.fn((p: string) => { events.push(`invalidatePrefix:${p}`); }) },
+    } as unknown as KernelApi;
+
+    await expect(createAndActivateScriptProject(kernel, request)).resolves.toBe(f.response);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(setActiveSessionId).toHaveBeenCalledWith("owned");
+    expect(events.indexOf("commit:replace_scene")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("invalidate:/v2/sessions")).toBeGreaterThan(events.indexOf("commit:replace_scene"));
+  });
+  it("applies explicit outputStorage, device/precision, and createNewSlot for configured template projects", async () => {
+    const f = fixture(true);
+    const setActiveSessionId = vi.fn();
+    const list = vi.fn(async () => ({
+      sessions: [
+        { current: true, session_id: "foreign" },
+        { current: false, session_id: "owned" },
+      ],
+    }));
+    const kernel = {
+      ...f.kernel,
+      api: {
+        ...f.kernel.api,
+        getActiveSessionId: () => "foreign",
+        setActiveSessionId,
+        sessions: { ...f.kernel.api.sessions, list },
+      },
+    } as unknown as KernelApi;
+    const customStorage = {
+      output_dir: "/state/runs/custom/sp4/results.zarr",
+      temp_dir: "/state/runs/custom/.fullmag-tmp",
+      data_format: "zarr" as const,
+      cleanup: "on_success" as const,
+      existing_output: "timestamp" as const,
+    };
+    await createAndActivateScriptProject(kernel, request, undefined, {
+      outputStorage: customStorage,
+      createNewSlot: true,
+      requestedDevice: "gpu",
+      requestedPrecision: "single",
+    });
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({
+      create_new_slot: true,
+      replace_current: false,
+      output_storage: customStorage,
+    }));
+    expect(f.commit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "replace_scene",
+        scene: expect.objectContaining({
+          study: expect.objectContaining({
+            requested_device: "gpu",
+            requested_precision: "single",
+            output_storage: customStorage,
+          }),
+        }),
+      }),
+      expect.objectContaining({ sessionId: "owned" }),
+    );
+    expect(setActiveSessionId).toHaveBeenCalledWith("owned");
+  });
 });
 
 describe("runtime-free project archive activation", () => {

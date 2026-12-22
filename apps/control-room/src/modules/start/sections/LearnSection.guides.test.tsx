@@ -43,10 +43,18 @@ describe("Home study guides", () => {
       await click("Close");
       await click("Start lesson");
       expect(action("Next step").disabled).toBe(true);
-      await click("FEM");
+      const quizGroup = host.querySelector('[role="group"]')!;
+      const quizChoice = (label: string) => {
+        const button = [...quizGroup.querySelectorAll("button")].find(
+          (element) => element.textContent === label,
+        );
+        expect(button, `quiz choice ${label}`).toBeDefined();
+        return button!;
+      };
+      await act(async () => quizChoice("FEM").click());
       expect(host.textContent).toContain("Try again");
       expect(action("Next step").disabled).toBe(true);
-      await click("FDM");
+      await act(async () => quizChoice("FDM").click());
       await click("Next step");
       expect(host.textContent).toContain("Step 2 of 3");
       await act(async () => root.render(null));
