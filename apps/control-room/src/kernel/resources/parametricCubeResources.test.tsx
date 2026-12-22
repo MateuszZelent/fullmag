@@ -674,6 +674,7 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
           status: 200,
           headers: {
             "content-type": "application/octet-stream",
+            "x-api-contract-version": "1.0.0",
             etag: '"parametric-cube:ds_xlang_01:r3:fmpc01"',
           },
         });
@@ -683,6 +684,7 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
           status: 200,
           headers: {
             "content-type": "application/octet-stream",
+            "x-api-contract-version": "1.0.0",
             etag: '"parametric-cube-field:ds_xlang_01:r3:eigenmode_dm:c0:k0:m0:real:p0"',
             "x-fullmag-mesh-topology-hash": "sha256:saved",
           },
@@ -716,7 +718,13 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
             tensor_url: "/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/tensor.bin",
             mode_field_url: "/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/mode-field",
           }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-api-contract-version": "1.0.0",
+            },
+          },
         );
       }
       return new Response(null, { status: 404 });

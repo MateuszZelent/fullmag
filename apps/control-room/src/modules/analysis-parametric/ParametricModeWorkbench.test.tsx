@@ -380,42 +380,45 @@ function makeTestKernel(options: {
   readonly api: ControlRoomApi;
   readonly analysisContext?: ReturnType<typeof createAnalysisContextStore>;
   readonly derivedDatasets?: ReturnType<typeof createDerivedDatasetRegistry>;
+  readonly seedSession?: boolean;
 }): KernelApi {
   const bus = new EventBus<KernelEventMap>();
   const resources = new ResourceInvalidationController(bus);
   const diagnosticRecorder = new DiagnosticRecorderController({ config: { enabled: false } });
   const scope = options.api.resourceCacheScope;
 
-  sharedResourceRuntimeStore.updateData(
-    resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, scope),
-    {
-      session: {
-        session_id: "sess-param-1",
-        session_epoch: "sess-param-1@1",
-        request_scope_epoch: "inst-1:1",
-      },
-      domain: { discretization: "fdm" },
-      capabilities: { binary_fields: true, explicit_topology: false },
-      resources: {},
-      run: null,
-    },
-    1,
-  );
-  sharedResourceRuntimeStore.updateData(
-    resourceRuntimeKeyForClientScope(SESSIONS_PATH, scope),
-    {
-      schema_version: "2.0.0",
-      sessions: [
-        {
-          current: true,
-          name: "parametric-test",
+  if (options.seedSession !== false) {
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, scope),
+      {
+        session: {
           session_id: "sess-param-1",
-          status: "running",
+          session_epoch: "sess-param-1@1",
+          request_scope_epoch: "inst-1:1",
         },
-      ],
-    },
-    1,
-  );
+        domain: { discretization: "fdm" },
+        capabilities: { binary_fields: true, explicit_topology: false },
+        resources: {},
+        run: null,
+      },
+      1,
+    );
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSIONS_PATH, scope),
+      {
+        schema_version: "2.0.0",
+        sessions: [
+          {
+            current: true,
+            name: "parametric-test",
+            session_id: "sess-param-1",
+            status: "running",
+          },
+        ],
+      },
+      1,
+    );
+  }
 
   return {
     api: options.api,
@@ -2040,7 +2043,22 @@ describe("ParametricModeWorkbench UI, 60 FPS local pivoting, and live 3D WebGL s
             },
           );
         }
-        return new Response(null, { status: 404 });
+        if (url.endsWith("/v2/sessions")) {
+          return new Response(
+            JSON.stringify({ schema_version: "2.0.0", sessions: [] }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-api-contract-version": "1.0.0",
+              },
+            },
+          );
+        }
+        return new Response(null, {
+          status: 404,
+          headers: { "x-api-contract-version": "1.0.0" },
+        });
       },
     });
 
@@ -2056,11 +2074,13 @@ describe("ParametricModeWorkbench UI, 60 FPS local pivoting, and live 3D WebGL s
       parametricCubeDatasetId: "ds_xlang_01",
     });
     const derivedDatasets = createDerivedDatasetRegistry();
-    const kernel = makeTestKernel({ api, analysisContext, derivedDatasets });
-    // Explicitly remove live session status so sessionIdentity === null
-    sharedResourceRuntimeStore.invalidate(
-      resourceRuntimeKeyForClientScope(api.resourceCacheScope, SESSION_STATUS_RESOURCE_KEY),
-    );
+    // Explicitly omit seeded live session so sessionIdentity === null
+    const kernel = makeTestKernel({
+      api,
+      analysisContext,
+      derivedDatasets,
+      seedSession: false,
+    });
 
     const container = dom.document.createElement("div");
     dom.document.body.appendChild(container);
