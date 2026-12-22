@@ -21,7 +21,7 @@
         <div class="shell">
           <h1>Privacy, cookies &amp; website terms</h1>
           <p>How the FullMag public website and documentation handle your information and how you can control your preferences.</p>
-          <p>Last updated <time datetime="2026-12-21">21 December 2026</time></p>
+          <p>Last updated <time datetime="2026-12-22">22 December 2026</time></p>
         </div>
       </div>
       <div class="shell legal-layout">
@@ -79,11 +79,11 @@
           </section>
           <section id="cookies">
             <h2>6. Cookie policy</h2>
-            <p>Cookies are small values stored by your browser and sent with matching web requests. Local storage holds values in your browser for a given origin. We use these technologies to remember your choices, subject to Article 5(3) of the ePrivacy Directive and Article 399 of the Polish Electronic Communications Law (Prawo komunikacji elektronicznej).</p>
+            <p>Cookies are small values stored by your browser and sent with matching web requests. Local storage holds values in your browser for a given origin. We use these technologies to remember your choices, subject to Article 5(3) of the ePrivacy Directive and Articles 399 and 400 of the Polish Electronic Communications Law (Prawo komunikacji elektronicznej).</p>
             <h3>Necessary storage for requested preferences</h3>
             <dl>
               <dt><code>fullmag-cookie-choice-v1</code> (cookie)</dt>
-              <dd>Main website only, stored for 180 days after your choice. Records whether you allowed the daily intro, chose full motion despite the system setting, or selected essential only. This is needed to remember and respect your consent decision.</dd>
+              <dd>Main website only, stored for 180 days after your choice. Records whether you accepted all cookies or rejected optional cookies. If you have accepted optional cookies, it also records your explicitly selected animation preference. The consent record is needed to remember and respect your decision.</dd>
               <dt><code>__Secure-fullmag-theme</code> (cookie)</dt>
               <dd>Shared by the website and documentation, stored for up to one year. Remembers the light, dark or system theme you explicitly select, so the appearance follows you between the two sites.</dd>
               <dt><code>fullmag-color-scheme</code> and <code>theme</code> (local storage)</dt>
@@ -92,7 +92,7 @@
             <h3>Optional storage</h3>
             <dl>
               <dt><code>fullmag-intro-day</code> (cookie)</dt>
-              <dd>Main website only, stored for up to 24 hours from the time the intro is shown or skipped. It contains a fixed marker, not a unique identifier. When you allow this preference, the intro appears automatically no more than once in that period. By default, reduced-motion settings receive a static welcome; you can explicitly opt in to the full animation instead. When you refuse optional storage, automatic intros are disabled after your choice and manual replay remains available.</dd>
+              <dd>Main website only, stored for up to 24 hours from the time the intro is shown or skipped. It contains a fixed marker, not a unique identifier. If you accept optional cookies, the welcome animation appears automatically no more than once in that period. If you reject optional cookies, automatic playback stops after your choice and manual replay remains available.</dd>
             </dl>
             <h3>Infrastructure cookies</h3>
             <p>Cloudflare may set security cookies when a bot check or security challenge is needed. Their lifetimes depend on the security feature and configuration (for example, <code>__cf_bm</code> expires after 30 minutes of inactivity). See its <a href="https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/">cookie inventory</a> for purposes and durations. These are used for network and site security, where applicable.</p>
@@ -100,9 +100,18 @@
           </section>
           <section id="cookie-settings">
             <h2>7. Manage your choices</h2>
-            <p>Optional storage is off until you allow it. You can choose essential only, allow the daily intro, or change your mind later using Cookie settings in the footer. Refusing optional storage does not restrict access to the site, documentation, downloads or manual intro replay.</p>
+            <p>Optional cookies are disabled until you consent. Select <strong>Accept all</strong> to allow them or <strong>Reject optional</strong> to continue with essential cookies only. You can change your decision or withdraw consent at any time using Cookie settings in the footer. Withdrawing deletes the optional cookie. All site content, documentation, downloads and manual animation replay remain available regardless of your choice.</p>
             <p>You can also configure your browser to block or remove cookies and local storage. Doing so may reset your theme or consent choice. If cookies are blocked, the site may be unable to remember your choices across visits.</p>
             <button type="button" class="privacy-settings-button" data-cookie-settings hidden>Open cookie settings</button>
+            <div id="animation-preferences">
+              <h3>Animation preferences</h3>
+              <p>Automatic playback respects your device's reduced-motion setting by default. If you accept optional cookies, you can separately choose to remember a full-motion preference.</p>
+              <label class="animation-motion-choice">
+                <input type="checkbox" data-full-motion-choice disabled />
+                <span>Always play the full welcome animation, even if my device requests reduced motion.</span>
+              </label>
+              <p>You can replay the full animation anytime from the <a href="./?intro=1">main website</a>.</p>
+            </div>
           </section>
           <section id="website-terms">
             <h2>8. Website terms and legal information</h2>
