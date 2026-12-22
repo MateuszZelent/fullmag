@@ -1940,6 +1940,35 @@ impl PersistentCudaFdmSession {
         Ok(())
     }
 
+    /// Replace the resident magnetization between settles.
+    pub(crate) fn supervisor_upload_magnetization(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<(), RunError> {
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_upload_magnetization called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.upload_magnetization(magnetization)?;
+        self.resident_magnetization = None;
+        Ok(())
+    }
+
+    /// `H_eff` [A/m] of a trial state at the field of the last settle. Leaves the
+    /// trial state resident; the caller restores its ring slot afterwards.
+    pub(crate) fn supervisor_effective_field(
+        &mut self,
+        magnetization: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, RunError> {
+        self.supervisor_upload_magnetization(magnetization)?;
+        let backend = self.backend.as_mut().ok_or_else(|| RunError {
+            message: "CUDA FDM supervisor_effective_field called without active persistent backend"
+                .to_string(),
+        })?;
+        backend.refresh_observables()?;
+        backend.copy_h_eff(magnetization.len())
+    }
+
     pub(crate) fn supervisor_set_thermal(
         &mut self,
         temperature_k: f64,

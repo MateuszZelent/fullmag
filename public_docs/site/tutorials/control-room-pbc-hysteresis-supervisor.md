@@ -26,8 +26,8 @@ the **easy axis** ($\mathbf{H} \parallel \hat{\mathbf{x}}$) and the **hard axis*
 1. **`supervisor="off"`** — baseline unsupervised sweep demonstrating exact saddle lock-in on both
    axes.
 2. **`supervisor="auto"`** — online adaptive field stepping, bounded ring-buffer rollback,
-   variational $T = 0$ saddle-escape probing (Stage A coherent $k = 0$ + periodic $k = 2\pi/L$
-   perturbation and Stage B thermal kick + $T = 0$ quench), recovering both the sharp
+   a $T = 0$ stability test of suspected saddles (smallest eigenvalue of the energy Hessian) with
+   descent along the unstable mode, recovering both the sharp
    Stoner–Wohlfarth easy-axis switch and the reversible linear hard-axis slope $m_y = H_y / H_K$
    without mutating the sample Hamiltonian.
 3. **`supervisor="pbc_realistic"`** — preflight Voronoi polycrystalline disorder (`25 nm` grains,
@@ -128,28 +128,36 @@ on **both** axes whenever $\mathbf{m}$ starts parallel to $\mathbf{H}$:
    automatically (Detector 4a for anti-aligned saddles and Detector 4b for co-aligned uniaxial
    hard-axis unloading saddles).
 
-When a saddle is suspected, `supervisor="auto"` executes a strict two-stage **variational $T = 0$
-escape probe** without altering the permanent sample Hamiltonian:
+When a saddle is suspected, `supervisor="auto"` first tests whether the state is a minimum at all.
+On single-grid FP64 FDM (CPU and GPU) it computes the **smallest eigenvalue $\lambda_{\min}$ of the
+energy Hessian** for rotations of $\mathbf{m}$ at fixed $|\mathbf{m}| = 1$:
 
-- **Stage A (deterministic transverse perturbation + $T = 0$ re-settle):** applies a small
-  transverse rotation ($\theta_{\mathrm{probe}} = 0.02\ \mathrm{rad} \approx 1.15^\circ$) combining
-  a coherent **$k = 0$ uniform tilt** ($60\%$ weight) with a periodic **$k_1 = 2\pi / L$ low-$k$
-  mode** ($40\%$ weight) plus deterministic Philox-4x32-10 cell noise. Including the coherent
-  $k = 0$ component is essential on small periodic unit cells: at $L = 160\ \mathrm{nm}$, the
-  lowest nonzero wavevector $k_1 = 2\pi / L$ carries an exchange stiffness penalty of:
+$$\lambda_{\min} = H_K - |H| \quad \text{(easy axis, anti-aligned)}, \qquad
+\lambda_{\min} = |H| - H_K \quad \text{(hard axis, aligned)}.$$
 
-  $$\mu_0 H_{\mathrm{ex}}(k_1) = \frac{2 A_{\mathrm{ex}}}{M_s} \left(\frac{2\pi}{L}\right)^2 \approx 50.1\ \mathrm{mT},$$
+- **$\lambda_{\min} > 0$:** the state is a local minimum. It is kept and logged as
+  `minimum_certified`. No perturbation and no thermal kick is applied.
+- **$\lambda_{\min} \le 0$, Stage A (descent along the unstable mode + $T = 0$ re-settle):** the
+  magnetization is rotated along the eigenvector of $\lambda_{\min}$ to the first energy minimum on
+  that path and settled again.
+- **Stage B (lane-gated thermal kick + $T = 0$ quench):** only if $\lambda_{\min} \le 0$ and Stage A
+  found no lower state, the supervisor runs a short stochastic Brown-field kick
+  ($T_{\mathrm{kick}} = 150\ \mathrm{K}$ for $50\ \mathrm{ps}$) followed by a strict $T = 0$ quench.
 
-  which would stabilize a pure zero-mean spatial mode until $50\ \mathrm{mT}$ past $H_K$. With
-  the blended $k = 0 + k_1$ probe, coherent Stoner–Wohlfarth instabilities escape immediately in
-  Stage A while larger cells can still nucleate non-uniform domain patterns.
-- **Stage B (lane-gated thermal kick + $T = 0$ quench):** on thermal-qualified FP64 lanes, if
-  Stage A returns to the starting state, the supervisor runs a short stochastic Brown-field kick
-  ($T_{\mathrm{kick}} = 150\ \mathrm{K}$ for $50\ \mathrm{ps}$) followed by a strict $T = 0$
-  quench. The candidate state is accepted **only** if
-  $E_{\mathrm{tot}}(\mathbf{m}_{\mathrm{probe}}) < E_{\mathrm{tot}}(\mathbf{m}_{\mathrm{base}}) - \Delta E_{\mathrm{accept}}$;
-  otherwise the exact pre-probe magnetization $\mathbf{m}_{\mathrm{base}}$ is restored from the
-  device-resident ring buffer and logged as `minimum_certified`.
+A new state is accepted **only** if its energy is strictly lower; otherwise the exact pre-probe
+magnetization $\mathbf{m}_{\mathrm{base}}$ is restored from the device-resident ring buffer.
+
+The coherent $k = 0$ mode goes unstable first on this cell. At $L = 160\ \mathrm{nm}$ the lowest
+nonzero wavevector $k_1 = 2\pi / L$ carries an exchange penalty of
+
+$$\mu_0 H_{\mathrm{ex}}(k_1) = \frac{2 A_{\mathrm{ex}}}{M_s} \left(\frac{2\pi}{L}\right)^2 \approx 50.1\ \mathrm{mT},$$
+
+so non-uniform modes become unstable only about $50\ \mathrm{mT}$ past $H_K$. On larger cells this gap
+closes and the lowest mode can be non-uniform.
+
+FEM, FP32 and multilayer FDM have no $\lambda_{\min}$ test. There the supervisor applies a small
+random and periodic tilt ($\theta_{\mathrm{probe}} = 0.02\ \mathrm{rad}$) to search for a lower state.
+If it finds none it logs `no_escape_found`, which is not a certificate.
 
 ```{admonition} Numerical convergence note: energy tolerance on nanoscale cells
 :class: tip
@@ -303,8 +311,8 @@ $\Delta / l_{\mathrm{ex}} = 0.70$.
      - **`Off`** — disables online adaptive stepping, rollback, and saddle probes (reproducing the
        naive PBC saddle lock-in).
      - **`Auto`** — enables adaptive step + rollback (`depth 2`), in-place `PG-BB → LLG` solver
-       escalation, Stage A saddle perturbation probe, and lane-gated Stage B thermal kick + $T = 0$
-       quench while keeping Voronoi grains and nucleation spots in `Advise` mode (Hamiltonian
+       escalation, the $\lambda_{\min}$ stability test with Stage A descent, and lane-gated Stage B
+       thermal kick + $T = 0$ quench while keeping Voronoi grains and nucleation spots in `Advise` mode (Hamiltonian
        untouched).
      - **`PBC Realistic`** — keeps all online supervision controls active and switches **Consider
        Voronoi grains** to **`Preflight Auto (PBC)`**, automatically applying reproducible
@@ -352,6 +360,26 @@ Open **Analyze Studio → Hysteresis** (or open the completed Zarr result folder
 source → Trajectory or folder**) to inspect each loop, its synchronized **Hysteresis Supervisor**
 decision log, and multi-run overlays.
 
+```{admonition} These runs predate the current stability test
+:class: important
+
+The screenshots, datasets and event counts in sections 6–8 were recorded before the supervisor
+computed $\lambda_{\min}$. That version searched for saddles with a small random tilt, called every
+state it could not leave `minimum_certified`, and applied the $150\ \mathrm{K}$ kick to true
+metastable minima as well. The current version was run on the same cell (FDM GPU FP64, three seeds,
+`examples/validation/hysteresis_stability_certificate.py`):
+
+| Quantity | Theory | Runs shown below | Current supervisor |
+|---|---:|---:|---:|
+| $H_c^-$ | $-100\ \mathrm{mT}$ | $-99.0625\ \mathrm{mT}$ | between $-99.375$ and $-100.0\ \mathrm{mT}$ |
+| $H_c^+$ | $+100\ \mathrm{mT}$ | $+97.8125\ \mathrm{mT}$ | between $+99.375$ and $+100.0\ \mathrm{mT}$ |
+| Thermal kicks, easy axis | $0$ | $25$ | $0$ |
+| Hard axis, largest $\lvert m_y - H_y/H_K\rvert$ | $0$ | $< 0.004$ for $\lvert H_y\rvert \le 95\ \mathrm{mT}$ | $0.005$ over the whole loop |
+
+The interval is the last field step, $\Delta H_{\min} = 0.625\ \mathrm{mT}$. The switch does not depend
+on the seed.
+```
+
 ### 6.1 `Auto` mode: variational saddle escape and exact Stoner–Wohlfarth square loop
 
 Without supervision (`pbc_easy_off`), all $65$ field points settle in $3.3\ \mathrm{s}$—yet the
@@ -367,7 +395,7 @@ $13$ points saved via plateau acceleration):
    a one-click advisory card in the right-hand **Hysteresis Supervisor** panel.
 2. **Metastable barrier certification ($-40, -60, -80\ \mathrm{mT}$):** While $|H| < H_K$, the
    anti-aligned state $\mathbf{m} = +\hat{\mathbf{x}}$ is still a true local minimum separated by
-   the Stoner–Wohlfarth barrier $E_b(H) = K_{u1} V (1 - |H|/H_K)^2$. Each probe re-settles back to
+   the Stoner–Wohlfarth barrier $E_b(H) = K_{u1} V (1 - |H|/H_K)^2$. Each random tilt re-settles back to
    $+\hat{\mathbf{x}}$ with $|\Delta E| < 10^{-23}\ \mathrm{J}$, restores the exact pre-probe
    state, and records `minimum_certified` ($13$ total certifications).
 3. **Saddle escape (#6 at $-120\ \mathrm{mT}$):** As soon as the coarse step crosses $-H_K$,
@@ -381,15 +409,17 @@ $13$ points saved via plateau acceleration):
    ($|H_c| = 98.44\ \mathrm{mT}$, $M_r^{\pm} = \pm 1.0000$, loop area $393.75\ \mathrm{mT}$ vs.
    ideal $400.0\ \mathrm{mT}$).
 
-Why is $|H_c| = 98.44\ \mathrm{mT}$ ($1.56\%$ below $100.0\ \mathrm{mT}$) instead of $100.0\ \mathrm{mT}$?
+Why did these runs give $|H_c| = 98.44\ \mathrm{mT}$ ($1.56\%$ below $100.0\ \mathrm{mT}$) instead of $100.0\ \mathrm{mT}$?
 At $|H| = 98.5\ \mathrm{mT}$, the Stoner–Wohlfarth nucleation barrier shrinks to:
 
 $$E_b(98.5\ \mathrm{mT}) = K_{u1} V \left(1 - \frac{98.5}{100.0}\right)^2 = 5.12\ \mathrm{aJ} \times (0.015)^2 = 1.15 \times 10^{-21}\ \mathrm{J} \approx 0.56\,k_B T_{\mathrm{kick}},$$
 
 where $k_B T_{\mathrm{kick}} = 2.07 \times 10^{-21}\ \mathrm{J}$ at $T_{\mathrm{kick}} = 150\ \mathrm{K}$.
-Once the barrier falls below $1\,k_B T_{\mathrm{kick}}$, Stage B's thermal kick activates the cell
-over the vanishing barrier right at $98\text{–}99\ \mathrm{mT}$ and the subsequent $T = 0$ quench
-accepts the lower-energy reversed state.
+Once the barrier falls below $1\,k_B T_{\mathrm{kick}}$, the thermal kick can carry the cell over
+it at $98\text{–}99\ \mathrm{mT}$, and the $T = 0$ quench accepts the lower-energy reversed state.
+This is thermal activation of a true minimum, not a saddle escape, so it does not belong in a $T = 0$
+loop. The current supervisor applies the kick only when $\lambda_{\min} \le 0$, which removes this
+shift and the asymmetry between $H_c^-$ and $H_c^+$.
 
 ```{figure} /_static/images/tutorials/control-room-pbc-hysteresis-supervisor/09-analyze-easy-auto-supervisor.png
 :alt: Control Room Analyze Studio showing pbc_easy_auto rectangular Stoner-Wohlfarth loop (Hc 98.4 mT, |Mr| 1.000, Area 393.7 mT) alongside the right-hand Hysteresis Supervisor panel displaying 12 rollbacks, 14 saddle escapes, 13 minima certified, 25 thermal kicks, and the live Decision Log

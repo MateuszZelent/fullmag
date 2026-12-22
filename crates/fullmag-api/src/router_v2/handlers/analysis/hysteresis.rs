@@ -2621,6 +2621,8 @@ fn synthesize_live_supervisor_summary(
         energy_lyapunov_disabled_reason: None,
         thermal_kick_qualified: false,
         thermal_kick_unavailable_reason: None,
+        stability_test_qualified: false,
+        stability_test_unavailable_reason: None,
         preflight_symmetry_risk: false,
         preflight_realism_applied: Vec::new(),
         rollbacks: 0,
@@ -2630,6 +2632,9 @@ fn synthesize_live_supervisor_summary(
         saddle_probes: 0,
         saddle_escapes: 0,
         minima_certified: 0,
+        stability_tests: 0,
+        saddles_detected: 0,
+        stability_undetermined: 0,
         thermal_kicks: 0,
         advisories: 0,
         estimated_points_saved: 0,
@@ -2661,7 +2666,7 @@ fn synthesize_live_supervisor_summary(
             "escalate_solver" => {
                 summary.solver_escalations += 1;
             }
-            "perturbation_probe" => {
+            "perturbation_probe" | "stability_test" | "hessian_mode_descent" => {
                 summary.saddle_probes += 1;
             }
             "thermal_kick_quench" => {
@@ -2678,6 +2683,15 @@ fn synthesize_live_supervisor_summary(
                 summary.budget_caps_hit += 1;
             }
             _ => {}
+        }
+        if let Some(verdict) = event.metrics.stability_verdict.as_deref() {
+            summary.stability_test_qualified = true;
+            summary.stability_tests += 1;
+            match verdict {
+                "saddle" => summary.saddles_detected += 1,
+                "undetermined" => summary.stability_undetermined += 1,
+                _ => {}
+            }
         }
         match event.outcome.as_str() {
             "accepted" => summary.accepted_points += 1,
