@@ -279,10 +279,9 @@ impl Writer {
                     WriterBusyConflict::InProcessOtherThread,
                 ));
             }
-            let mut record = active.record.clone();
-            record.heartbeat_at = chrono::Utc::now();
-            write_owner_record(&self.root, &record)?;
-            active.record = record;
+            // The same thread is pinning the already published owner and native
+            // lock. Only the first acquire and final release change ownership.
+            // Data publications and resource lease heartbeats keep their own barriers.
             active.depth += 1;
             return Ok(WriteTransaction {
                 writer: self.clone(),
@@ -599,6 +598,36 @@ mod tests {
         assert_eq!(uncertain.destination(), owner.as_path());
         let lock = File::open(root.join(LOCK_DESCRIPTOR_PATH)).unwrap();
         lock.try_lock_shared().expect("owner failure leaked the writer lock");
+    }
+
+    #[test]
+    fn nested_writers_pin_one_owner_and_preserve_data_and_release_barriers() {
+        use crate::durability::{atomic_write, DIRECTORY_BARRIER_CALLS};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let peer = Writer::new(root.to_owned());
+        let mut outer = writer.acquire().unwrap();
+        let owner = fs::read(root.join(OWNER_RECORD_PATH)).unwrap();
+        let before = DIRECTORY_BARRIER_CALLS.get();
+
+        let mut inner = writer.acquire().unwrap();
+        let leaf = writer.acquire().unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get(), before);
+        assert_eq!(fs::read(root.join(OWNER_RECORD_PATH)).unwrap(), owner);
+        atomic_write(&root.join("payload"), b"durable").unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 1);
+
+        drop(leaf);
+        assert!(!outer.finish().unwrap());
+        assert_eq!(fs::read(root.join(OWNER_RECORD_PATH)).unwrap(), owner);
+        assert!(peer.acquire().err().unwrap().is::<StoreWriterBusy>());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 1);
+        assert!(inner.finish().unwrap());
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert!(read_owner_record(root).unwrap().unwrap().released);
+        drop(peer.acquire().unwrap());
     }
 
     #[test]

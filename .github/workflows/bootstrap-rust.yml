@@ -135,6 +135,7 @@ jobs:
           failed=0
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::read_transaction_tests::journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::publication_barriers_for_writer_acquisition_and_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::nested_writers_pin_one_owner_and_preserve_data_and_release_barriers -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer -- --exact || failed=1

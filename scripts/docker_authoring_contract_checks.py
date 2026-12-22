@@ -224,6 +224,7 @@ def _woodpile_commands():
              'accepted_stage_receipt_rejects_fifo_and_symlink_task_sources',
              'journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat',
              'writer::tests::publication_barriers_for_writer_acquisition_and_release',
+             'writer::tests::nested_writers_pin_one_owner_and_preserve_data_and_release_barriers',
              'host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs',
              'host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot',
              'coordinator_journal_is_contiguous_idempotent_and_terminal_fenced',

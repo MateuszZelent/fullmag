@@ -805,6 +805,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             ("fullmag-session", "accepted_stage_"),
             ("fullmag-session", "journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat"),
             ("fullmag-session", "writer::tests::publication_barriers_for_writer_acquisition_and_release"),
+            ("fullmag-session", "writer::tests::nested_writers_pin_one_owner_and_preserve_data_and_release_barriers"),
             ("fullmag-session", "host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs"),
             ("fullmag-session", "host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot"),
             ("fullmag-runtime-control", "shared_frontier_rechecks_completion_after_the_producer_finishes"),
