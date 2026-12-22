@@ -453,9 +453,7 @@ fn fem_relaxation_producer_provenance_artifact(
         Ok(artifact.bytes.as_slice())
     };
     const UNAVAILABLE_PATH: &str = "equilibrium/certification_unavailable.v1.json";
-    if let Err(unavailable) =
-        crate::fem::equilibrium_identity::validate_supported_relax_source(source_plan)
-    {
+    if let Err(unavailable) = crate::validate_fem_relaxation_producer_source_scope(source_plan) {
         // Ordinary accepted-state publication has a wider physics scope than
         // certified modal replay. Preserve that explicit distinction instead
         // of requiring nonexistent modal certificates for a legal endpoint.
@@ -10012,6 +10010,81 @@ mod tests {
             auxiliary_artifacts: Vec::new(),
             provenance,
         }
+    }
+
+    #[test]
+    fn p2_magnetization_relaxation_export_requires_exact_nonmodal_marker() {
+        let mut problem = fem_execution_problem("cpu", ExecutionMode::Strict);
+        for (key, value) in [
+            ("producer_run_id", "run-p2"),
+            ("producer_stage_id", "stage-001"),
+            ("producer_stage_kind", "relaxation"),
+        ] {
+            problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!(value));
+        }
+        let mut plan = test_fem_execution_plan();
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.relaxation = Some(fullmag_ir::RelaxationControlIR {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(0.003),
+                energy_tolerance_j: None,
+                max_steps: Some(500),
+                max_relaxation_time_s: None,
+            },
+        });
+        let mut run = final_execution_test_run(ExecutionProvenance::default());
+        let marker = serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.",
+            "accepted_step": 1,
+            "time_seconds": 0.0,
+            "state_role": "time_domain_observation_only",
+        });
+        let path = "equilibrium/certification_unavailable.v1.json";
+        let encode = |value: &serde_json::Value| crate::types::AuxiliaryArtifact {
+            relative_path: path.into(),
+            bytes: serde_json::to_vec(value).unwrap(),
+        };
+        let check = |plan: &ExecutionPlanIR, run: &ExecutedRun| {
+            fem_relaxation_producer_provenance_artifact(&problem, plan, run)
+        };
+        // A passive P1 relaxation still needs its modal certificates.
+        crate::validate_fem_relaxation_producer_source_scope(fem).unwrap();
+        run.auxiliary_artifacts.push(encode(&marker));
+        assert!(check(&plan, &run).is_err());
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.fe_order = 2;
+        let controls = fem.mesh.p2_tet4_dof_count().unwrap();
+        assert_eq!(controls, 10);
+        run.initial_magnetization.resize(controls, [1.0, 0.0, 0.0]);
+        run.result.final_magnetization = run.initial_magnetization.clone();
+        let reason = crate::validate_fem_relaxation_producer_source_scope(fem).unwrap_err();
+        assert_eq!(marker["reason"], reason.message);
+        // Static identity is also used by the signed driven response.
+        crate::fem_relax_equilibrium_identity_signatures(fem).unwrap();
+        let accepted = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
+            &fem.material, fem.mtj_interfaces.as_ref(),
+        );
+        assert!(check(&plan, &run).unwrap().is_none());
+        for (field, wrong) in [
+            ("accepted_step", serde_json::json!(2)),
+            ("time_seconds", serde_json::json!(1.0e-12)),
+            ("reason", serde_json::json!("unrelated")),
+            ("state_role", serde_json::json!("modal")),
+        ] {
+            let mut bad = marker.clone();
+            bad[field] = wrong;
+            run.auxiliary_artifacts = vec![encode(&bad)];
+            assert!(check(&plan, &run).is_err(), "accepted invalid {field}");
+        }
+        run.auxiliary_artifacts.clear();
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts = vec![encode(&marker), encode(&marker)];
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts[1].relative_path = accepted.into();
+        assert!(check(&plan, &run).is_err());
     }
 
     fn test_fem_eigen_execution_plan() -> ExecutionPlanIR {

@@ -164,6 +164,24 @@
       "responsibility": "Explain a rejected FEM trial without changing the acceptance rule."
     },
     {
+      "id": "relaxProducerScope",
+      "path": "crates/fullmag-runner/src/fem_eigen.rs",
+      "symbol": "validate_fem_relaxation_producer_source_scope",
+      "responsibility": "Decide whether an endpoint can supply a modal equilibrium certificate."
+    },
+    {
+      "id": "relaxMarkerWriter",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_relaxation_producer_provenance_artifact",
+      "responsibility": "Validate the exact marker against the accepted endpoint and exclude conflicting modal artifacts."
+    },
+    {
+      "id": "relaxP2PublicationTest",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "p2_magnetization_relaxation_export_requires_exact_nonmodal_marker",
+      "responsibility": "Check producer-bound P1 and P2 publication with positive and negative controls."
+    },
+    {
       "id": "stationaryFemCpuEndpoint",
       "path": "crates/fullmag-api/src/accepted_fem_study_worker.rs",
       "symbol": "cpu_endpoint_snapshot",

@@ -698,6 +698,24 @@ modal eligibility. The modal handoff retains its own field and provenance
 requirements. This CPU admission rule does not authorize an ordinary
 time evolution, static probe or GPU endpoint under a zero clock.
 
+For FEM CPU P2 on Tet4, a completed Relax result carries Bernstein
+coefficients on vertices and edges. The runner must preserve this layout
+when the execution owner provides a producer identity. The finalizer,
+artifact writer and modal preflight share one decision on certificate
+availability. A P2 endpoint records
+`equilibrium/certification_unavailable.v1.json` with its exact step, time
+in seconds, reason and observation role. Missing, duplicate, inconsistent
+or conflicting certificate payloads prevent publication. A prescribed
+static field observation also lacks an independently recomputed equilibrium.
+
+This decision leaves the static physics signatures available to the
+separate driven-response path. A converged torque alone cannot admit a P2
+endpoint to the P1 modal handoff. The regression
+`p2_magnetization_relaxation_export_requires_exact_nonmodal_marker` checks
+both ownership paths, including a conflicting P1 marker. Runtime evidence
+also requires a completed command and a readable final state in the
+producer's Zarr store.
+
 ### 3.5 Same-tolerance CPU/GPU equilibrium parity
 
 Execution coverage and equilibrium parity are separate claims. A fixed-budget
@@ -1166,6 +1184,9 @@ from the current runs.
 | `crates/fullmag-runner/src/native_fem/runtime_info.rs` | `stage_completion_from_ffi` | Maps the native typed completion reason and metric into public runner completion provenance. |
 | `crates/fullmag-runner/src/types.rs` | `CertifiedFemEquilibriumFields::from_fields` | Freezes the accepted FEM field snapshot as `CertifiedFemEquilibriumFields.v1` and computes its exact content digest. |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation` | Writes the certified field bundle only from the final accepted native FEM state. |
+| `crates/fullmag-runner/src/fem_eigen.rs` | `validate_fem_relaxation_producer_source_scope` | Decide whether an endpoint can supply a modal equilibrium certificate. |
+| `crates/fullmag-runner/src/artifacts.rs` | `fem_relaxation_producer_provenance_artifact` | Validate the exact marker against the accepted endpoint and exclude conflicting modal artifacts. |
+| `crates/fullmag-runner/src/artifacts.rs` | `p2_magnetization_relaxation_export_requires_exact_nonmodal_marker` | Check producer-bound P1 and P2 publication with positive and negative controls. |
 | `crates/fullmag-runner/src/fem_eigen.rs` | `AcceptedFemRelaxStageHandoff::from_completed_relax` | Current source owner of the handoff; it must migrate from the incompatible expanded v2 label to v3 and bind source-equilibrium signatures. |
 
 (scientific-bibliography)=

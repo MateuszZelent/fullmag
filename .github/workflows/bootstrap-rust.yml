@@ -151,6 +151,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_rejected_final_fence_preserves_the_current_snapshot_and_receipt -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_commit_ignores_busy_live_journal_and_legacy_commit_still_uses_it -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib artifacts::tests::p2_magnetization_relaxation_export_requires_exact_nonmodal_marker -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock -- --exact || failed=1
