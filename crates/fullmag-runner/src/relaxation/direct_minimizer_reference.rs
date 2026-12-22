@@ -2291,7 +2291,12 @@ mod tests {
                 || (result.final_magnetization[0][2] - initial[0][2]).abs() > 1e-8,
             "macrospin magnetization should change after an accepted BB step"
         );
-        assert_eq!(result.field_evaluations, result.steps_taken + 1);
+        // The line search ends at the energy precision floor with the torque
+        // already below its tolerance: two fresh fields confirm convergence.
+        assert!(result.converged);
+        assert!(!result.numerical_stagnation);
+        assert!(result.final_max_torque <= 5e-4);
+        assert_eq!(result.field_evaluations, result.steps_taken + 3);
         assert_eq!(result.rhs_evaluations, 0);
         // An exhausted line search evaluates its final rejected trial after
         // the last permitted backtrack; that probe is an energy evaluation
