@@ -197,18 +197,23 @@ def assess(case, device, asset, metadata, result):
         raise ValueError("expected an exchange-only P1 FEM plan")
     mesh = plan["mesh"]
     identity = match_mesh(asset["mesh"], mesh)
+    backgrounds = {}
     for index, report in enumerate((asset["build_report"], plan["mesh_build_report"])):
         # FemSharedDomainBuildReportIR omits an empty Vec on serialization.
         # Only accept this for a plan corroborated by an explicit empty source list.
         default_rows = [] if index and asset["build_report"].get("size_fields_realized") == [] else None
         coverage = field_coverage(case, report.get("size_fields_realized", default_rows))
+        targets = report.get("effective_per_object_targets") or {}
+        air = report.get("effective_airbox_target") or {}
+        if set(targets) != {"sample"}:
+            raise ValueError("the background target must belong to the coupon")
+        body_size, air_size = _maximum_size(targets["sample"]), _maximum_size(air)
+        if not math.isclose(body_size, case.hmax) or not math.isclose(air_size, 30 * NM):
+            raise ValueError("the global material or Airbox size differs from the requested level")
+        backgrounds["solver" if index else "asset"] = dict(body_hmax_m=body_size, airbox_hmax_m=air_size)
         if case == CASES["E"]:
-            targets = report.get("effective_per_object_targets") or {}
-            air = report.get("effective_airbox_target") or {}
-            if (not coverage["complete"] or coverage["fields"] or len(targets) != 1
-                    or not math.isclose(_maximum_size(next(iter(targets.values()))), case.hmax)
-                    or not math.isclose(_maximum_size(air), 30 * NM)):
-                raise ValueError("the global control must use 2 nm in the body and 30 nm in air without local rules")
+            if not coverage["complete"] or coverage["fields"]:
+                raise ValueError("the global control must not have local rules")
             zone, params = None, {"body_hmax_m": case.hmax, "airbox_hmax_m": _maximum_size(air)}
             continue
         if not coverage["complete"] or coverage["applied"] != 1:
@@ -250,7 +255,8 @@ def assess(case, device, asset, metadata, result):
             or abs(energy - measures["energy_p1_j"]) > 1e-24 + 1e-5 * measures["energy_p1_j"]):
         raise ValueError(f"exchange energy {energy} J disagrees with Tet4 integral {measures['energy_p1_j']} J")
     return dict(status="measured", run_id=storage["run_id"], native=native, h_ex_a_m=field,
-                applied_target=zone, size_parameters=params, energy_j=energy, **measures,
+                applied_target=zone, size_parameters=params, background_targets=backgrounds,
+                energy_j=energy, **measures,
                 continuum_j=AEX * (2 * np.pi / WAVELENGTH)**2 * volume,
                 nodes=len(nodes), magnetic_tets=len(cells), air_tets=len(markers) - len(cells), **identity)
 

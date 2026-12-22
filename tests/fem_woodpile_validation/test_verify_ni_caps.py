@@ -136,6 +136,41 @@ class CapAuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.cap_catalog(saved(entities), known)
 
+    def test_receipt_binds_each_measured_hit_to_the_resolved_cad_entity(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        catalog = {s.key: dict(inner=s.key+"i", outer=s.key+"o") for s in audit.sites()}
+        def hit(key, edge):
+            return dict(rule_id="ni-crossing-2-3" if edge else "ni-56-caps", hit_id=key,
+                        status="applied", owner_object_id="woodpile-ni", coverage=dict(complete=True),
+                        measurement=dict(status="measured", air_count=1, magnetic_count=1, invalid_count=0),
+                        params=dict(SizeMin=12e-9 if edge else 30e-9, Transition=120e-9 if edge else 100e-9),
+                        resolved_target=dict(kind="cad", level="edge" if edge else "boundary",
+                            entity_id=key, intersection=edge, scope="both", thickness=20e-9,
+                            transition_by_side=dict(material=136e-9, air=576e-9) if edge
+                            else dict(material=100e-9, air=450e-9)))
+        rows = [hit(str(i), True) for i in range(4)]
+        rows += [hit(key, False) for pair in catalog.values() for key in pair.values()]
+        meta = dict(sha256="mesh", manifest=dict(generation_id="1", topology_counts=dict(element_count=2),
+                    mesh_parts=[dict(role="magnetic_object", object_id="woodpile-ni", element_start=0, element_count=1)]),
+                    fields=dict(mesh_generation_id="1", realized_size_fields=dict(fields=rows)))
+        with TemporaryDirectory() as name:
+            path = Path(name)/"mesh.fmmt"
+            def check():
+                path.with_suffix(".json").write_text(json.dumps(meta))
+                return audit.receipt(path, "mesh", [0, 0], np.array([1, 0]), catalog, True)
+            self.assertEqual(check()["cap_hits"], 112)
+            for target, change in ((rows[0]["resolved_target"], dict(level="domain")),
+                                   (rows[1]["resolved_target"], dict(intersection=False)),
+                                   (rows[2]["params"], dict(SizeMin=80e-9)),
+                                   (rows[4]["resolved_target"], dict(entity_id=rows[5]["hit_id"])),
+                                   (rows[5]["coverage"], dict(complete=False))):
+                with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                    check()
+
     def test_reader_recovers_both_markers_and_refuses_trailing_bytes(self):
         buf = bytearray(b'FMMT\x02\x01\0\0'+struct.pack('<10I',5,2,1,8,3,2,0,64,0,0))
         buf.extend(bytes(64-len(buf)))

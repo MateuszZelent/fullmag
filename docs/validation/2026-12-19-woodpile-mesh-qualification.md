@@ -838,7 +838,8 @@ potwierdzono to samo początkowe residuum bezwzględne co poprzednio
 (5,1265627033 × 10¹⁰ w normie układu liniowego) i względne 1.
 
 GMRES zakończył 20 iteracji z residuum względnym 0,000473313749.
-Żądany próg wynosił 0,001, próg do porównania w R3 wynosi 0,0001.
+Żądany próg wynosił 0,001. Wynik przekracza próg porównania R3 równy
+0,0001 oraz tolerancję 0,00001 wymaganą w bieżącej próbie R3.
 Szczyt RSS procesu wyniósł 2,023 GiB w 1599 próbkach. Zachowany
 manifest obejmuje jeden ukończony punkt w trybie `production_cpu`,
 bez przejścia na inny solver. Sesja ma status niepowodzenia.

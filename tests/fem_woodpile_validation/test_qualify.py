@@ -114,6 +114,26 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "topology changed"):
                 _build_field_stack([shape], default_hmax=case.hmax, per_geometry=workflow["per_geometry"])
 
+    def test_shell_hits_must_keep_the_requested_targets_and_sizes(self):
+        from fullmag.meshing._size_field_plan import _build_field_stack
+
+        for name in ("R1", "R2-both"):
+            case = CASES[name]
+            shape, workflow, _ = author(case)
+            stack = _build_field_stack([shape], default_hmax=case.hmax, per_geometry=workflow["per_geometry"])
+            rows = [dict(field, status="applied", coverage={"complete": True},
+                         measurement={"status": "measured", "count": 1})
+                    for field in stack if field.get("rule_id")]
+            self.assertTrue(field_coverage(case, rows)["complete"])
+            for hit in (rows[0], rows[-1]):
+                for target, change in ((hit["params"], dict(SizeMin=case.hmax)),
+                                       (hit["params"], dict(Transition=1e-9)),
+                                       (hit["resolved_target"], dict(center=[1., 0., 0.])),
+                                       (hit["resolved_target"], dict(radius=1e-9)),
+                                       (hit, dict(owner_object_id="another"))):
+                    with self.subTest(name=name, hit=hit["hit_id"], change=change), patch.dict(target, change):
+                        self.assertFalse(field_coverage(case, rows)["complete"])
+
     def test_counts_only_realized_hits_and_reports_missing(self):
         case = CASES["D8"]
         rows = [dict(rule_id="joints", hit_id=hit, status="applied", coverage={"complete": True},

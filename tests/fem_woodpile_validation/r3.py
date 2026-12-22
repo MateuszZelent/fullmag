@@ -13,6 +13,7 @@ import time
 import numpy as np
 
 from convergence import execute_native, match_mesh, require_native_package, verify_device
+from native_comparison import MAX_STEPS, validate_completion
 from qualify import CASES, analyze, bounded_trial, field_coverage, mesh_violations
 from reference import MU0, r3_script, response_signal
 
@@ -57,11 +58,14 @@ def bind_response(relax, response, m):
     response["magnets"][0]["initial_magnetization"] = SampledMagnetization(m.tolist()).to_ir()
 
 
-def equilibrium_evidence(done, certificate, m, topology):
-    if (done.get("converged") is not True or done.get("reason") != "torque"
-            or done.get("metric") != "max_torque_apm" or done.get("threshold") != .003
-            or not 0 <= done.get("metric_value", math.inf) <= .003):
-        raise ValueError("relaxation did not converge by torque")
+def equilibrium_evidence(done, certificate, m, topology, last, accepted_steps):
+    # A PG-BB confirmation need not advance the step. Bind the latest scalar
+    # observation to this cold-start endpoint and apply the same check as P1/P2.
+    if (type(accepted_steps) is not int or not 0 <= accepted_steps <= MAX_STEPS
+            or last["step"] != accepted_steps):
+        raise ValueError("the final scalar does not match the accepted-step count")
+    torque = last["max_torque_T"] / MU0
+    validate_completion(done, accepted_steps, torque, diagnostic=False)
     # crates/fullmag-runner/src/types.rs::recomputed_fem_equilibrium_content_sha256
     h = hashlib.sha256(b"RecomputedFemLinearizationCertificate.m0.v1\0")
     h.update(len(m).to_bytes(8, "little"))
@@ -72,7 +76,7 @@ def equilibrium_evidence(done, certificate, m, topology):
             or certificate.get("mesh_topology_sha256") != topology
             or certificate.get("equilibrium_content_sha256") != state):
         raise ValueError("no matching native recomputation of the accepted endpoint")
-    return dict(torque_a_m=done["metric_value"], equilibrium_sha256=state,
+    return dict(torque_a_m=done["metric_value"], torque_step_a_m=torque, equilibrium_sha256=state,
                 refresh_sha256=certificate["content_sha256"], mesh_fingerprint_v3=topology)
 
 
@@ -188,14 +192,12 @@ def run_trial(case, *, key, directory):
     certificate = root / "equilibrium/recomputed_fem_linearization_certificate.v1.json"
     if not certificate.is_file():
         return dict(**info, status="uncertified")
-    info.update(equilibrium_evidence(result["completion"], json.loads(certificate.read_text()), m,
-                                     mesh.topology_fingerprint_v3()))
     if not result["steps"] or not math.isfinite(result["steps"][-1]["e_total"]):
         raise ValueError("missing scalar record for equilibrium")
     info["energy_j"] = result["steps"][-1]["e_total"]
     info["accepted_steps"] = metadata["accepted_solver_steps"]
-    if not 0 <= info["accepted_steps"] <= 500:
-        raise ValueError("relaxation exceeded the accepted-step budget")
+    info.update(equilibrium_evidence(result["completion"], json.loads(certificate.read_text()), m,
+                                     mesh.topology_fingerprint_v3(), result["steps"][-1], info["accepted_steps"]))
     # Integrate the reduced magnetization over Ni only.
     volume, moment = 0., np.zeros(3)
     for i in range(0, len(magnetic), 32768):

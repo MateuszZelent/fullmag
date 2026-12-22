@@ -482,8 +482,11 @@ pola, progi i budżety R2. Przed rozwiązaniem
 wymagamy testów geometrii oraz grubości z R1 i R2 na użytej siatce.
 Dla statyki wymagamy potwierdzonego maksimum normy iloczynu wektorowego
 zredukowanej magnetyzacji i pola efektywnego do 0,003 A/m w najwyżej
-500 iteracjach. Jest to robocza tolerancja solvera. Niespełnienie kryterium
-blokuje obliczenia RF. Sprawdzamy także zgodność certyfikatu ponownego
+500 przyjętych krokach. Wymagamy zakończenia przez moment siły oraz
+zgodnego pomiaru w ostatnim kroku. Po przeliczeniu z T na A/m obie wartości
+muszą spełniać próg i różnić się o najwyżej $10^{-7}$ A/m, tak jak w
+[kontroli porównawczej P1 i P2](../validation/2026-12-21-woodpile-native-comparison.md).
+Niespełnienie kryterium blokuje obliczenia RF. Sprawdzamy także zgodność certyfikatu ponownego
 wyznaczenia pól z końcowym stanem i topologią. Ten certyfikat sam w sobie
 nie dowodzi zbieżności.
 
@@ -499,8 +502,10 @@ i pozostaje poza zakresem tej kwalifikacji CPU.
 
 Kolejne próby RF wyznaczają najwyżej 512 iteracji z restartem co 128
 i żądają tolerancji względnej $10^{-5}$. Rozdzielenie rozmiaru bazy
-GMRES od limitu iteracji ogranicza zużycie pamięci. Próg porównania
-pozostaje bez zmian. Wymagamy zgodnego residuum w manifeście i punkcie
+GMRES od limitu iteracji ogranicza zużycie pamięci. Oprócz progu porównania
+$10^{-4}$ sprawdzamy, czy residuum mieści się w tolerancji solvera.
+Dlatego w bieżącym R3 obowiązuje ostrzejsza granica $10^{-5}$ lub niższa
+przy mniejszej tolerancji. Wymagamy zgodnego residuum w manifeście i punkcie
 oraz pola stycznego do magnetyzacji. Dla każdej rzeczywistej i urojonej
 części sprawdzamy prostopadłość z tolerancją względną $10^{-8}$ względem
 maksymalnej normy odpowiedzi węzłowej. Pozwala to odrzucić np. pomieszanie

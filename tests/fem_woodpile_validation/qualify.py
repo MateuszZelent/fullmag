@@ -138,17 +138,42 @@ def author(case):
     return _geometry_from_ir(ir["geometry"]["entries"][0]), meta["mesh_workflow"], meta["study_universe"]
 
 
+def _shell_targets(case):
+    # R1 and R2 use the analytical Woodpile rules, distinct from Ni-28 CAD hits.
+    for joint in case.spec.crossings():
+        yield joint.id, (joint.center, case.radius)
+    for rod in case.spec.rods():
+        for sign in (-1, 1):
+            center = list(rod.center)
+            center[0 if rod.axis == "x" else 1] += sign * case.spec.straight_half_length
+            yield f"{rod.id}/{sign}", (center, case.spec.half_height)
+
+
+def _matches_shell_target(case, row, expected):
+    target, params = row["resolved_target"], row["params"]
+    center, radius = expected
+    return (row.get("owner_object_id") == "sample" and target["kind"] == "ball"
+            and len(target["center"]) == 3 and np.allclose(target["center"], center, rtol=1e-12, atol=1e-21)
+            and math.isclose(target["radius"], radius)
+            and (row["rule_id"] == "caps" or target["state"] == target["inner_state"] == "overlap")
+            and math.isclose(params["SizeMin"], case.local) and math.isclose(params["SizeMax"], case.hmax)
+            and math.isclose(params["Transition"], 100 * NM))
+
+
 def field_coverage(case, rows):
     fields = [row for row in rows or [] if row.get("rule_id")]
     active = {f.get("hit_id") for f in fields if f["status"] == "applied"}
     excluded = {f.get("hit_id") for f in fields if f["status"] == "skipped" and f.get("reason") == "excluded"}
     expected = case.active()
+    shell = dict(_shell_targets(case)) if case.spec.shell_thickness else {}
     measured = set()
     for row in fields:
         hit = row.get("hit_id")
         if (row.get("coverage") or {}).get("complete") is not True:
             continue
         if row.get("rule_id") != ("caps" if hit and hit.endswith(("/1", "/-1")) else "joints"):
+            continue
+        if hit in active and hit in shell and not _matches_shell_target(case, row, shell[hit]):
             continue
         sample = row.get("measurement") or {}
         if ((hit in excluded and sample.get("status") == "excluded") or

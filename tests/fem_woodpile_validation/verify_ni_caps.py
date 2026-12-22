@@ -361,10 +361,20 @@ def receipt(path, fingerprint, cells, markers, catalog, refined):
             'Ni ownership mismatch')
     rows = [r for r in f['realized_size_fields']['fields'] if r.get('rule_id')]
     require(all(r['status']=='applied' and r['measurement']['status']=='measured' and
+                r['coverage']['complete'] is True and r['resolved_target']['kind']=='cad' and
+                r['resolved_target']['entity_id']==r['hit_id'] and
                 r['resolved_target']['scope']=='both' and r['owner_object_id']=='woodpile-ni' and
                 r['measurement']['air_count'] > 0 and r['measurement']['magnetic_count'] > 0
                 and r['measurement']['invalid_count']==0 for r in rows), 'incomplete CAD measurement')
-    joints = [r['hit_id'] for r in rows if r['rule_id']=='ni-crossing-2-3']
+    arcs = [r for r in rows if r['rule_id']=='ni-crossing-2-3']
+    require(all(r['resolved_target']['level']=='edge' and r['resolved_target']['intersection'] is True
+                and math.isclose(r['params']['SizeMin'],12e-9)
+                and math.isclose(r['params']['Transition'],120e-9)
+                and math.isclose(r['resolved_target']['thickness'],20e-9)
+                and math.isclose(r['resolved_target']['transition_by_side']['material'],136e-9)
+                and math.isclose(r['resolved_target']['transition_by_side']['air'],576e-9) for r in arcs),
+            'unexpected crossing curves or sizes')
+    joints = [r['hit_id'] for r in arcs]
     caps = [r for r in rows if r['rule_id']=='ni-56-caps']
     require(len(joints)==len(set(joints))==4 and len(rows)==len(joints)+len(caps), 'unexpected joint selections')
     expected = {v[side] for v in catalog.values() for side in ('inner','outer')}

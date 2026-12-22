@@ -75,17 +75,27 @@ class R3Tests(unittest.TestCase):
         cert = dict(schema_version="RecomputedFemLinearizationCertificate.v1", status="matched",
                     node_count=3, equilibrium_content_sha256="sha256:" + digest,
                     mesh_topology_sha256="mesh", content_sha256="sha256:" + "d"*64)
-        done = dict(converged=True, reason="torque", metric="max_torque_apm",
+        done = dict(status="completed", converged=True, reason="torque", metric="max_torque_apm",
                     metric_value=.002, threshold=.003)
-        self.assertEqual(equilibrium_evidence(done, cert, m, "mesh")["torque_a_m"], .002)
+        from r3 import MU0
+        row = dict(step=14, max_torque_T=.002*MU0)
+        def evidence(completion=done, refresh=cert, last=row):
+            return equilibrium_evidence(completion, refresh, m, "mesh", last, 14)
+        self.assertEqual(evidence()["torque_a_m"], .002)
+        for mutation in (dict(status="failed"), dict(metric_name="unrelated"), dict(metric_value=False)):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                evidence({**done, **mutation})
+        for change in (dict(step=13), dict(max_torque_T=.004*MU0), dict(max_torque_T=.001*MU0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                evidence(last={**row, **change})
         for mutation in (dict(converged=False), dict(reason="max_steps"), dict(metric_value=.004),
                          dict(metric_value=float("nan")), dict(threshold=1)):
             with self.assertRaises(ValueError):
-                equilibrium_evidence({**done, **mutation}, cert, m, "mesh")
+                evidence({**done, **mutation})
         for changed in (dict(mesh_topology_sha256="other"), dict(status="not_matched"),
                         dict(equilibrium_content_sha256="other")):
             with self.assertRaises(ValueError):
-                equilibrium_evidence(done, {**cert, **changed}, m, "mesh")
+                evidence(refresh={**cert, **changed})
 
     def test_complex_field_uses_only_the_pinned_magnetic_node_order(self):
         with tempfile.TemporaryDirectory() as name:

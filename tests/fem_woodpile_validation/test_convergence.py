@@ -120,7 +120,9 @@ class ConvergenceTests(unittest.TestCase):
                     facets=dict(nodes=[], offsets=[0], roles=[], types=[], global_ordinals=[]), element_markers=[1, 0], boundary_markers=[])
         theta = 2*np.pi*xyz[:, 0] / WAVELENGTH
         m = np.stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)), axis=1)
-        report = {"size_fields_realized": [{"rule_id": "joints", "hit_id": "L0:R1/L1:R1",
+        report = {"effective_per_object_targets": {"sample": {"hmax": 5e-9}},
+                  "effective_airbox_target": {"hmax": 30e-9},
+                  "size_fields_realized": [{"rule_id": "joints", "hit_id": "L0:R1/L1:R1",
                                             "status": "applied", "owner_object_id": "sample",
                                             "measurement": {"status": "measured", "count": 1},
                                             "coverage": {"complete": True},
@@ -140,7 +142,17 @@ class ConvergenceTests(unittest.TestCase):
         expected = AEX * 1e-9 / 6 * (2 - 2*np.cos(theta[1]))
         result = dict(status="completed", final_magnetization=m.tolist(), resolved_output_storage=storage,
                       steps=[dict(step=0, time=0., dt=0., e_ex=expected)])
-        self.assertEqual(assess(CASES["B"], "cpu", asset, meta, result)["run_id"], "test-run")
+        measured = assess(CASES["B"], "cpu", asset, meta, result)
+        self.assertEqual(measured["run_id"], "test-run")
+        expected_background = dict(body_hmax_m=5e-9, airbox_hmax_m=30e-9)
+        self.assertEqual(measured["background_targets"], dict(asset=expected_background, solver=expected_background))
+        for override in (dict(effective_per_object_targets={"wrong": {"hmax": 5e-9}}),
+                         dict(effective_airbox_target={"maximum_element_size": 300e-9}),
+                         dict(effective_per_object_targets={"sample": {"maximum_element_size": 50e-9}})):
+            changed = copy.deepcopy(meta)
+            changed["execution_plan"]["backend_plan"]["mesh_build_report"].update(override)
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                assess(CASES["B"], "cpu", asset, changed, result)
         with self.assertRaises(ValueError):
             assess(CASES["E"], "cpu", asset, meta, result)
         global_asset = dict(asset, build_report={
