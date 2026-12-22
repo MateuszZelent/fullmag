@@ -1281,7 +1281,7 @@ fn publish_accepted_step_output_initial_state(
     let mut fields = crate::types::LatestFields::default();
     fields.insert("m".into(), field);
     let session_id = snapshot.session.session_id.clone();
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         snapshot,
         crate::types::CurrentLiveFieldFrameRequest {
             session_id,
@@ -1291,7 +1291,7 @@ fn publish_accepted_step_output_initial_state(
             preview_fields: None,
             clear_preview_cache: false,
         },
-        frame,
+        Some(&frame),
     )
 }
 
@@ -3765,7 +3765,7 @@ async fn publish_accepted_task_preparation_with_mode(
         // reconstruct a large inline FEM plan while there is no receipt to
         // publish. Existing envelopes still require the complete immutable
         // snapshot, plan, and native evidence validation below.
-        let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+        let mut accepted = fullmag_runtime_control::load_accepted_study_snapshot(
             &store,
             &typed_run_id,
             &specification.snapshot.project_id,
@@ -3778,18 +3778,15 @@ async fn publish_accepted_task_preparation_with_mode(
                 "accepted_preparation_snapshot_invalid",
             )
         })?;
-        let execution_plan = accepted
-            .lowered
-            .steps
-            .iter()
-            .find(|step| step.step_id == step_id_for_worker)
-            .and_then(|step| step.execution_plan.clone())
-            .ok_or_else(|| {
-                ApiError::conflict_with_code(
-                    "accepted_preparation_plan_missing",
-                    "accepted preparation step has no canonical execution plan",
-                )
-            })?;
+        let missing_plan = || ApiError::conflict_with_code(
+            "accepted_preparation_plan_missing",
+            "accepted preparation step has no canonical execution plan",
+        );
+        let step_index = accepted.lowered.steps.iter()
+            .position(|step| step.step_id == step_id_for_worker)
+            .ok_or_else(missing_plan)?;
+        let execution_plan = accepted.lowered.steps[step_index].execution_plan.as_ref()
+            .ok_or_else(missing_plan)?;
         let receipt = accepted
             .read_task_preparation(&store, &task_id)
             .map_err(|error| accepted_preparation_store_read_error(
@@ -3819,14 +3816,18 @@ async fn publish_accepted_task_preparation_with_mode(
                 &accepted,
                 &task_id,
                 &step_id_for_worker,
-                &execution_plan,
+                execution_plan,
                 &receipt,
                 mode_for_worker.target_attempt().as_ref(),
             )?
         };
         let entry = accepted.catalog.entries().iter().find(|entry| entry.step_id() == step_id_for_worker)
             .ok_or_else(|| ApiError::conflict("accepted preparation has no pinned ProblemIR"))?;
-        let antenna_sampling_mesh = antenna_domain::pinned_sampling_mesh(entry.problem(), &execution_plan)?;
+        let antenna_sampling_mesh = antenna_domain::pinned_sampling_mesh(entry.problem(), execution_plan)?;
+        // Validation above needs the complete accepted study. Only now move
+        // the plan out of this worker's private copy, including its FEM arrays.
+        let execution_plan = accepted.lowered.steps[step_index].execution_plan.take()
+            .ok_or_else(missing_plan)?;
         Ok::<_, ApiError>((
             receipt,
             execution_plan,
@@ -8399,7 +8400,11 @@ mod tests {
         publication.metadata = Some(metadata.into());
         publication.fem_mesh = fem_mesh;
         crate::session::apply_current_live_snapshot(&mut snapshot, publication).unwrap();
+        // A field-only change must retain the private candidate's allocation.
+        assert!(!snapshot.session.session_id.is_empty());
+        let session_id_storage = snapshot.session.session_id.as_ptr();
         publish_accepted_step_output_initial_state(&mut snapshot, &read_model, effective).unwrap();
+        assert_eq!(snapshot.session.session_id.as_ptr(), session_id_storage);
 
         let field = snapshot.latest_fields.get("m").expect("accepted M0 carrier");
         assert_eq!(field["values"], json!(predecessor_values));

@@ -6,8 +6,7 @@ use crate::quantities::{build_quantities, extract_fem_mesh_from_metadata};
 use crate::router_v2::handlers::data::field_resolution::{
     field_values_hash, field_values_match_current_domain, flatten_json_field_values,
     is_fdm_snapshot, json_field_grid, json_field_matches_current_domain,
-    json_field_payload_signature,
-    live_magnetization_values_ref,
+    json_field_payload_signature, json_field_value_count, live_magnetization_values_ref,
 };
 use crate::router_v2::handlers::data::fields::{
     load_fdm_multilayer_airbox_carrier_for_quantity,
@@ -2171,13 +2170,18 @@ fn expand_uniform_material_latest_fields(latest_fields: &mut LatestFields, sampl
         return;
     }
     for quantity in ["mat_ms", "mat_aex", "mat_alpha", "mat_dind", "mat_dbulk"] {
-        let Some(value) = latest_fields.get(quantity) else {
+        let Some(value) = latest_fields.get_shared(quantity) else {
             continue;
         };
         // A binary accepted field is immutable and its descriptor must remain
         // paired with its registered reader. Uniform expansion is reserved
         // for the legacy inline scalar representation.
         if value.get("accepted_binary_field").is_some() {
+            continue;
+        }
+        // Scalar ticks and field frames revisit the same FEM material arrays.
+        // Count on the shared payload before allocating a flattened buffer.
+        if value.memoized_count(json_field_value_count) != 1 {
             continue;
         }
         let values = flatten_json_field_values(value);
@@ -5840,6 +5844,32 @@ mod tests {
         assert!(current.latest_fields.get("mat_dbulk").is_some());
         assert!(current.latest_fields.get("Ms").is_none());
         assert!(current.latest_fields.get("Aex").is_none());
+    }
+
+    #[test]
+    fn fem_material_expansion_reuses_dense_counts_and_only_expands_inline_singletons() {
+        let mut fields = LatestFields::default();
+        fields.insert("mat_ms".into(), json!({"values": [[1.0, 2.0], 3.0]}));
+        fields.insert("mat_alpha".into(), json!({"values": [[0.02]], "sample_location": "node"}));
+        fields.insert("mat_aex".into(), json!({"accepted_binary_field": {}, "values": [4.0]}));
+        fields.insert("mat_dind".into(), json!({"values": [null, []]}));
+        let original = fields.clone();
+
+        expand_uniform_material_latest_fields(&mut fields, 3);
+
+        // A subsequent snapshot must reuse this count, even for nested values.
+        let dense = original.get_shared("mat_ms").unwrap();
+        assert_eq!(dense.memoized_count(|_| panic!("dense field count was not cached")), 3);
+        for id in ["mat_ms", "mat_aex", "mat_dind"] {
+            assert!(std::ptr::eq(original.get(id).unwrap(), fields.get(id).unwrap()));
+        }
+        assert_eq!(fields.get("mat_alpha").unwrap(), &json!({
+            "values": [0.02, 0.02, 0.02], "sample_location": "node"
+        }));
+
+        fields.insert("mat_ms".into(), json!({"values": [7.0]}));
+        expand_uniform_material_latest_fields(&mut fields, 3);
+        assert_eq!(fields.get("mat_ms").unwrap()["values"], json!([7.0, 7.0, 7.0]));
     }
 
     #[test]

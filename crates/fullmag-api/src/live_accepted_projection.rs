@@ -5798,6 +5798,7 @@ pub(crate) fn display_trace(layout: &Value, count: usize) -> Result<(usize, std:
     Ok((v, std::borrow::Cow::Owned(trace)))
 }
 
+// Each caller owns an unpublished candidate and must discard it on error.
 fn publish_accepted_live_observation_fields(
     next: &mut crate::types::SessionStateResponse,
     context: &ProjectionContext,
@@ -5879,7 +5880,7 @@ fn publish_accepted_live_observation_fields(
         .copied()
         .unwrap_or_default()
         .saturating_add(1);
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         next,
         CurrentLiveFieldFrameRequest {
             session_id: context.session_id.clone(),
@@ -5892,7 +5893,7 @@ fn publish_accepted_live_observation_fields(
             preview_fields: None,
             clear_preview_cache: false,
         },
-        frame,
+        Some(&frame),
     )?;
     Ok(crate::router_v2::handlers::sessions::status::field_revision(next) != field_revision)
 }
@@ -6314,7 +6315,7 @@ async fn apply_projection(
                 .copied()
                 .unwrap_or_default()
                 .saturating_add(1);
-            crate::session::apply_current_live_field_frame(
+            crate::session::apply_current_live_field_frame_to_candidate(
                 &mut next,
                 CurrentLiveFieldFrameRequest {
                     session_id: context.session_id.clone(),
@@ -6327,6 +6328,7 @@ async fn apply_projection(
                     preview_fields: None,
                     clear_preview_cache: true,
                 },
+                None,
             )?;
             changed |= crate::router_v2::handlers::sessions::status::field_revision(&next) != field_revision;
         }
@@ -6547,6 +6549,7 @@ async fn apply_projection(
     ).await
 }
 
+// Both callers propagate failure before swapping their private snapshot.
 fn install_verified_output_m(
     snapshot: &mut SessionStateResponse,
     context: &ProjectionContext,
@@ -6575,7 +6578,7 @@ fn install_verified_output_m(
     );
     let final_generation = snapshot.terminal_field_generations.get(&context.run_id)
         .copied().unwrap_or_default().saturating_add(1);
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         snapshot,
         CurrentLiveFieldFrameRequest {
             session_id: context.session_id.clone(),
@@ -6591,7 +6594,7 @@ fn install_verified_output_m(
             preview_fields: None,
             clear_preview_cache: true,
         },
-        frame,
+        Some(&frame),
     )?;
     Ok(())
 }
@@ -8061,6 +8064,24 @@ mod tests {
             assert_eq!(snapshot.latest_scalar_source.as_ref().unwrap().series.as_ref().unwrap().identity, previous);
         }
         assert!(projection.preferred_live_observation().is_some());
+        {
+            // The private candidate already owns this String. A second snapshot
+            // clone would allocate a different buffer while the first is live.
+            let mut candidate = state.current_live_state.read().await.as_ref().unwrap().clone();
+            assert!(!candidate.session.session_id.is_empty());
+            let session_id_storage = candidate.session.session_id.as_ptr();
+            for (observation, include_m) in [
+                (projection.preferred_live_observation().unwrap(), true),
+                (projection.retained_live_fields.as_ref().unwrap(), false),
+            ] {
+                publish_accepted_live_observation_fields(
+                    &mut candidate, &context, observation, include_m,
+                ).unwrap();
+                assert_eq!(candidate.session.session_id.as_ptr(), session_id_storage);
+            }
+            assert_eq!(candidate.latest_fields.get("m").unwrap()["source_step"], 1);
+            assert_eq!(candidate.latest_fields.get("H_demag").unwrap()["source_step"], 0);
+        }
 
         // A scalar-only ordinary header can be the first observation the API
         // reads after the worker has retained a field-bearing frame. Keep the
