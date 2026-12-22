@@ -3495,6 +3495,13 @@ fn observation_commit_pin(
                     .is_some_and(|binding| binding.run_id == target.run_id)
         });
         let owner = owners.next()?;
+        let binding = owner.command.execution_binding.as_ref()?;
+        if binding.step_id.as_ref().is_some_and(|step| step != &target.step_id)
+            || fullmag_session::task_id_for_study_step(&target.run_id, &target.step_id).ok()?
+                != target.task_id
+        {
+            return None;
+        }
         if owners.next().is_some() || !matches!(owner.status,
             crate::types::CommandLifecycleState::Accepted
                 | crate::types::CommandLifecycleState::Dispatched
@@ -7262,6 +7269,30 @@ mod tests {
             error: None,
         });
         (state, context, fence)
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_requires_the_selected_step_and_its_task() {
+        let (state, _, mut fence) = observation_publication_fixture().await;
+        assert!(observation_commit_pin(&state, &fence.mode).is_some());
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command = &mut ledger.back_mut().unwrap().command;
+            command.execution_binding.as_mut().unwrap().step_id = Some("step-b".into());
+        }
+        assert!(observation_commit_pin(&state, &fence.mode).is_none());
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command = &mut ledger.back_mut().unwrap().command;
+            command.execution_binding.as_mut().unwrap().step_id = None;
+        }
+        // A whole-study command can own more than one step.
+        assert!(observation_commit_pin(&state, &fence.mode).is_some());
+        let AcceptedPreparationPublicationMode::ActiveObservation(target) = &mut fence.mode else {
+            unreachable!()
+        };
+        target.task_id = fullmag_session::task_id_for_study_step(&target.run_id, "step-b").unwrap();
+        assert!(observation_commit_pin(&state, &fence.mode).is_none());
     }
 
     #[tokio::test]
