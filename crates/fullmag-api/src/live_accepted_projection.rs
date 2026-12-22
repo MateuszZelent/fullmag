@@ -3408,8 +3408,9 @@ fn stage_failure_summary(reason: &str, lease_token: &str) -> String {
         let diagnostic = word.split_once('=').is_some_and(|(key, value)| match key {
             "armijo_device" => matches!(value, "cpu" | "gpu"),
             "armijo_reason" => matches!(value, "non_descent" | "unchanged" | "uncertain"
-                | "zero_threshold" | "insufficient_decrease"),
-            "accepted_step" | "raw_gradient_restart" | "rejected_attempts" => value.parse::<u64>().is_ok(),
+                | "zero_threshold" | "nonfinite" | "insufficient" | "insufficient_decrease"),
+            "accepted_step" | "raw_gradient_restart" | "rejected_attempts" | "renormalized_nodes" =>
+                value.parse::<u64>().is_ok(),
             "current_torque_apm" | "torque_tolerance_apm" =>
                 value.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0),
             _ => false,
@@ -9493,12 +9494,22 @@ mod tests {
     }
 
     #[test]
+    fn task_failure_preserves_each_native_armijo_reason_and_hides_unknown_values() {
+        // Keep this vocabulary aligned with backends/fem/src/armijo_failure.hpp.
+        for reason in ["unchanged", "nonfinite", "zero_threshold", "non_descent", "uncertain", "insufficient"] {
+            let code = format!("armijo_reason={reason}");
+            assert_eq!(stage_failure_summary(&code, "private-lease"), code);
+        }
+        assert_eq!(stage_failure_summary("armijo_reason=secret", "private-lease"), "[redacted]");
+    }
+
+    #[test]
     fn task_failure_keeps_numeric_armijo_evidence_but_hides_unrelated_parameters() {
         let message = stage_failure_summary(
-            "worker: RunError: PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 secret=value file=/private",
+            "worker: RunError: PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 renormalized_nodes=13454 renormalized_nodes=private secret=value file=/private",
             "lease-current",
         );
-        assert_eq!(message, "PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 [redacted] [redacted]");
+        assert_eq!(message, "PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 renormalized_nodes=13454 [redacted] [redacted] [redacted]");
     }
 
     #[test]
