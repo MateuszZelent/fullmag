@@ -407,6 +407,33 @@
       "lane": "Python test",
       "evidence_status": "required_test",
       "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_api.py#L11664"
+    },
+    {
+      "id": "cpu-armijo-poisson",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp",
+      "symbol": "void evaluate_refined_armijo",
+      "responsibility": "Scopes the internal tolerance to the two fresh endpoint solves.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp#L169"
+    },
+    {
+      "id": "cpu-armijo-controls",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "set_relaxation_magnetization_state",
+      "responsibility": "Validates P2 coefficients for the exact state used by the increment.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L83"
+    },
+    {
+      "id": "cpu-armijo-poisson-test",
+      "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
+      "symbol": "void direct_armijo_refinement_transaction_returns_the_accepted_snapshot",
+      "responsibility": "Exercises refinement and rollback with the same CPU Robin operator for P1 and P2.",
+      "lane": "FEM CPU test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/relaxation_energy_derivative_contract.cpp#L1305"
     }
   ],
   "public_api": {
@@ -531,6 +558,19 @@
       ],
       "status": "required_not_run",
       "boundary": "Only the HYPRE zero-iteration certificate changes. The serial branch and CUDA policy are outside this change."
+    },
+    "cpu_armijo_poisson": {
+      "sources": [
+        "cpu-poisson-solve",
+        "cpu-armijo-poisson",
+        "cpu-armijo-controls",
+        "shared-linear-validation"
+      ],
+      "tests": [
+        "cpu-armijo-poisson-test"
+      ],
+      "required_native_target": "fem_relaxation_energy_derivative_contract",
+      "status": "required_not_run"
     }
   }
 }

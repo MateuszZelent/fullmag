@@ -180,8 +180,7 @@ void evaluate_refined_armijo(
     if (!ctx.demag.enabled) {
         return;
     }
-    const fullmag_fem_solver_config ordinary_solver = ctx.demag.solver;
-    const double ordinary_rtol = ordinary_solver.relative_tolerance;
+    const double ordinary_rtol = ctx.demag.solver.relative_tolerance;
     const double refinement_floor = 16.0 * std::numeric_limits<double>::epsilon();
     const double refined_rtol = std::max(refinement_floor, ordinary_rtol * 0.1);
     if (!std::isfinite(ordinary_rtol) || !std::isfinite(refined_rtol) ||
@@ -189,42 +188,47 @@ void evaluate_refined_armijo(
         return;
     }
 
-    ctx.demag.solver.relative_tolerance = refined_rtol;
+    const bool airbox = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN ||
+        ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+    if (airbox && (ctx.poisson_demag.periodic_reduced_ready || ctx.poisson_demag.tie_reduced_ready)) {
+        // Reduced solvers do not consume the full operator's local target.
+        // Leave the interval unresolved and let the line search backtrack.
+        return;
+    }
+    const auto refined_snapshot = [&](const std::vector<double> &m,
+                                      fullmag_fem_step_stats &stats,
+                                      const char *label) {
+        // Never change a published Airbox dependency, even for one snapshot.
+        double &target = airbox ? ctx.poisson_demag.armijo_relative_tolerance
+                                 : ctx.demag.solver.relative_tolerance;
+        struct RestoreTarget {
+            double &slot;
+            double saved;
+            ~RestoreTarget() { slot = saved; }
+        } restore{target, target};
+        target = refined_rtol;
+        return relaxation::upload_and_snapshot(ctx, m, stats, algorithm_name, label, error);
+    };
     fullmag_fem_step_stats refined_current_stats{};
     fullmag_fem_step_stats refined_trial_stats{};
     std::vector<double> refined_previous_h_demag;
-    const int current_status = relaxation::upload_and_snapshot(
-        ctx,
-        previous_m,
-        refined_current_stats,
-        algorithm_name,
-        "Armijo refinement current",
-        error);
+    const int current_status = refined_snapshot(
+        previous_m, refined_current_stats, "Armijo refinement current");
     if (current_status == FULLMAG_FEM_OK) {
         refined_previous_h_demag = ctx.demag.h_xyz;
     }
     if (current_status != FULLMAG_FEM_OK) {
-        ctx.demag.solver = ordinary_solver;
         result.outcome = DirectMinimizerArmijoOutcome::SnapshotFailure;
         return;
     }
     relaxation::accumulate_relaxation_profile_sample(
         profile_stats, refined_current_stats);
     if (ctx.interrupt.step_interrupted) {
-        ctx.demag.solver = ordinary_solver;
         result.outcome = DirectMinimizerArmijoOutcome::Interrupted;
         return;
     }
-    const int trial_status = current_status == FULLMAG_FEM_OK
-        ? relaxation::upload_and_snapshot(
-              ctx,
-              trial_m,
-              refined_trial_stats,
-              algorithm_name,
-              "Armijo refinement trial",
-              error)
-        : current_status;
-    ctx.demag.solver = ordinary_solver;
+    const int trial_status = refined_snapshot(
+        trial_m, refined_trial_stats, "Armijo refinement trial");
     if (trial_status != FULLMAG_FEM_OK) {
         result.outcome = DirectMinimizerArmijoOutcome::SnapshotFailure;
         return;

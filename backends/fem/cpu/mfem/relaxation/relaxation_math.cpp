@@ -91,7 +91,12 @@ int set_relaxation_magnetization_state(
         error = prefix + ": periodic projection failed: " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!normalize_active_magnetization_aos(ctx, uploaded_m, error)) {
+    // An endpoint replay must evaluate the exact validated P2 controls used
+    // by the energy increment, including an admissible off-sphere handoff.
+    const bool valid = ctx.base_plan.fe_order == 2u
+        ? validate_p2_magnetization_input(ctx, uploaded_m, error)
+        : normalize_active_magnetization_aos(ctx, uploaded_m, error);
+    if (!valid) {
         error = prefix + ": " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }

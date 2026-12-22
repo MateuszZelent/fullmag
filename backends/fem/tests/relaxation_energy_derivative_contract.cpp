@@ -838,18 +838,32 @@ private:
 
 class DirectArmijoTransactionFixture {
 public:
-    DirectArmijoTransactionFixture()
+    explicit DirectArmijoTransactionFixture(uint32_t robin_order = 0u, bool gmres = false)
     {
-        current_m_.reserve(kFieldLength);
-        trial_m_.reserve(kFieldLength);
+        const size_t controls = robin_order == 2u ? kNodeCount + 6u : kNodeCount;
+        current_m_.reserve(3u * controls);
+        trial_m_.reserve(3u * controls);
         constexpr double transverse = 1.0e-6;
         const double longitudinal = 1.0 / std::sqrt(1.0 + transverse * transverse);
         const double rotated = transverse * longitudinal;
-        for (size_t node = 0; node < kNodeCount; ++node) {
+        for (size_t node = 0; node < controls; ++node) {
             current_m_.insert(current_m_.end(), {1.0, 0.0, 0.0});
             trial_m_.insert(trial_m_.end(), {longitudinal, rotated, 0.0});
         }
+        if (robin_order == 2u) {
+            // A valid P2 handoff can be close to the sphere without lying on it.
+            current_m_[3u * kNodeCount] += 3.e-9;
+        }
         fullmag_fem_plan_desc plan = plan_for(Interaction::Demag, current_m_);
+        if (robin_order != 0u) {
+            plan.fe_order = robin_order;
+            plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+            plan.demag_solver.solver = gmres
+                ? FULLMAG_FEM_LINEAR_SOLVER_GMRES : FULLMAG_FEM_LINEAR_SOLVER_CG;
+            plan.demag_solver.relative_tolerance = 1.e-12;
+            plan.demag_solver.has_absolute_tolerance = 0;
+            plan.demag_solver.absolute_tolerance = 0.;
+        }
         plan.has_external_field = 1;
         plan.external_field_am[0] = 0.0;
         plan.external_field_am[1] = 5.0e5;
@@ -860,6 +874,7 @@ public:
         check(initialized, "direct Armijo transaction fixture initialization failed: " + error_);
         original_demag_rtol_ = ctx_.demag.solver.relative_tolerance;
         current_stats_ = snapshot(current_m_, "ordinary current");
+        check(ctx_.state.m_xyz == current_m_, "the ordinary snapshot changed its base controls");
         previous_h_demag_ = ctx_.demag.h_xyz;
         trial_stats_ = snapshot(trial_m_, "ordinary trial");
     }
@@ -1302,11 +1317,16 @@ void exhausted_armijo_rolls_back_before_reporting_diagnostics()
 
 #endif
 
-void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
+void direct_armijo_refinement_transaction_returns_the_accepted_snapshot(
+    uint32_t robin_order = 0u, bool gmres = false)
 {
     using fullmag::fem::DirectMinimizerArmijoOutcome;
 
-    DirectArmijoTransactionFixture fixture;
+    DirectArmijoTransactionFixture fixture(robin_order, gmres);
+    const auto &poisson = fixture.ctx_.poisson_demag;
+    const auto initial_lifecycle = poisson.operator_lifecycle;
+    const auto *const initial_solver = poisson.cached_hypre_solver;
+    const auto initial_zero_guesses = poisson.fresh_zero_guess_count;
     const auto baseline = fixture.evaluate(
         fixture.current_stats_, fixture.trial_stats_, 1.0);
     check(
@@ -1356,11 +1376,22 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
                 fixture.original_demag_rtol_,
         "refined Armijo acceptance must return refined trial stats matching the trial snapshot retained in Context");
 
+    if (robin_order != 0u) {
+        check(poisson.armijo_relative_tolerance == 0.0 &&
+                  poisson.ready && poisson.operator_lifecycle.setup_complete &&
+                  poisson.operator_lifecycle.apply_count == initial_lifecycle.apply_count + 2u &&
+                  poisson.fresh_zero_guess_count >= initial_zero_guesses + 2u &&
+                  poisson.last_residual <= 0.1 * fixture.original_demag_rtol_ &&
+                  poisson.last_solver_setup_reused,
+              "Robin refinement must certify two fresh endpoints on the cached operator");
+    }
+
     fixture.snapshot(fixture.trial_m_, "pre-refined rejection trial");
     const auto refined_reject = fixture.evaluate(
         ambiguous_current, ambiguous_trial, 1.5 * direct_delta);
     check(
         refined_reject.outcome == DirectMinimizerArmijoOutcome::Rejected &&
+            poisson.armijo_relative_tolerance == 0.0 &&
             fixture.ctx_.state.m_xyz == fixture.trial_m_,
         "a resolved refinement rejection must not report accepted stats and must leave restoration to the line-search transaction owner");
     fixture.error_.clear();
@@ -1383,6 +1414,7 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
         ambiguous_current, ambiguous_trial, refined_accept_rhs);
     check(
         interrupted.outcome == DirectMinimizerArmijoOutcome::Interrupted &&
+            poisson.armijo_relative_tolerance == 0.0 &&
             fixture.ctx_.interrupt.step_interrupted &&
             fixture.ctx_.state.m_xyz == fixture.current_m_,
         "an interrupted real refinement snapshot must return no accepted stats and stop on the current-state snapshot");
@@ -1400,6 +1432,17 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
             fixture.ctx_.state.m_xyz == fixture.current_m_,
         "a failed real refinement snapshot must return no accepted stats and preserve the last successfully uploaded current state");
     fixture.ctx_.mfem_context.ready = true;
+    if (robin_order != 0u) {
+        fixture.snapshot(fixture.current_m_, "ordinary Robin solve after failed refinement");
+        check(fixture.ctx_.state.m_xyz == fixture.current_m_ &&
+                  fixture.ctx_.demag.solver.relative_tolerance == fixture.original_demag_rtol_ &&
+                  poisson.armijo_relative_tolerance == 0.0 &&
+                  poisson.ready && initial_solver && poisson.cached_hypre_solver == initial_solver &&
+                  poisson.operator_lifecycle.active_key == initial_lifecycle.active_key &&
+                  poisson.operator_lifecycle.setup_count == initial_lifecycle.setup_count &&
+                  poisson.operator_lifecycle.invalidation_count == initial_lifecycle.invalidation_count,
+              "Robin refinement must leave the ordinary policy, solver and base state reusable");
+    }
 }
 
 void polarized_demag_energy_difference_uses_endpoint_fields()
@@ -3863,6 +3906,10 @@ int main()
     exhausted_armijo_rolls_back_before_reporting_diagnostics();
 #endif
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot();
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u, true);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u, true);
     polarized_demag_energy_difference_uses_endpoint_fields();
     polarized_robin_boundary_energy_difference_uses_endpoint_potentials();
     direct_zeeman_energy_difference_avoids_endpoint_total_subtraction();

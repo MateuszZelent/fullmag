@@ -70,6 +70,40 @@ struct PoissonHypreWorkspace {
 namespace {
 
 #ifdef MFEM_USE_MPI
+// SetTol belongs to the cached Krylov object, so restore it on every exit,
+// including failed solves. The matrix and preconditioner remain reusable.
+class ScopedArmijoHypreTolerance {
+public:
+    ScopedArmijoHypreTolerance(mfem::HypreSolver &solver, int kind,
+                               double ordinary, double requested)
+        : solver_(solver), kind_(kind), ordinary_(ordinary),
+          active_(requested > 0.0 && requested < ordinary)
+    {
+        if (active_) set(requested);
+    }
+
+    ~ScopedArmijoHypreTolerance()
+    {
+        if (active_) set(ordinary_);
+    }
+
+private:
+    void set(double target)
+    {
+        const double internal = certification_solver_tolerance(target);
+        if (kind_ == FULLMAG_FEM_LINEAR_SOLVER_CG) {
+            static_cast<mfem::HyprePCG &>(solver_).SetTol(internal);
+        } else {
+            static_cast<mfem::HypreGMRES &>(solver_).SetTol(internal);
+        }
+    }
+
+    mfem::HypreSolver &solver_;
+    int kind_;
+    double ordinary_;
+    bool active_;
+};
+
 void configure_demag_amg(mfem::HypreBoomerAMG &amg, const Context &ctx)
 {
     const auto &policy = ctx.demag.amg_policy;
@@ -461,6 +495,11 @@ bool solve_demag_poisson_hypre(
         return false;
     }
 
+    const double configured = ctx.demag.solver.relative_tolerance;
+    const double requested = ctx.poisson_demag.armijo_relative_tolerance;
+    const double rel_tol = requested > 0.0 && requested < configured ? requested : configured;
+    const ScopedArmijoHypreTolerance tolerance(
+        *solver, ctx.demag.solver.solver, configured, rel_tol);
     constexpr int kMaxResidualReplacementRestarts = 2;
     const int max_total_iterations = static_cast<int>(ctx.demag.solver.max_iterations);
     for (int attempt = 0; attempt <= kMaxResidualReplacementRestarts; ++attempt) {
@@ -554,7 +593,7 @@ bool solve_demag_poisson_hypre(
             attempt < kMaxResidualReplacementRestarts &&
             solver_reported_converged &&
             residual_independently_certified &&
-            static_cast<double>(final_residual) > ctx.demag.solver.relative_tolerance &&
+            static_cast<double>(final_residual) > rel_tol &&
             iterations < max_total_iterations &&
             attempt_iterations > 0;
         if (!needs_restart) {
@@ -577,7 +616,7 @@ bool solve_demag_poisson_hypre(
             ? absolute_residual
             : result.relative_residual * rhs_norm)
         : 0.0;
-    result.relative_tolerance = ctx.demag.solver.relative_tolerance;
+    result.relative_tolerance = rel_tol;
     result.has_absolute_tolerance = ctx.demag.solver.has_absolute_tolerance != 0;
     result.absolute_tolerance = ctx.demag.solver.absolute_tolerance;
     result.max_iterations = ctx.demag.solver.max_iterations;

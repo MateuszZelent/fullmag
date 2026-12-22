@@ -438,6 +438,28 @@ buffer intact. The profile requires the post-assertion marker
 These are required checks. This source review supplies no new run or
 device evidence.
 
+#### Local Armijo refinement on the full CPU Poisson operator
+
+CPU PG-BB (P1 and P2) and CPU nonlinear CG (P1) share the Armijo
+decision in [the equilibrium contract](0580-canonical-relaxation-equilibrium-contract.md).
+If the ordinary energy interval overlaps the threshold, a second evaluation
+can tighten the dimensionless relative tolerance for both endpoint solves.
+For the full Robin or Dirichlet operator use the larger of one tenth of the
+configured relative tolerance and sixteen times binary64 machine epsilon.
+Skip refinement when this would give no improvement. The independently
+recomputed residual and the residual-replacement restart use this local
+threshold. HYPRE uses its usual internal factor of 0.1, including on cache
+hits. The configured absolute tolerance and iteration cap still apply.
+
+Keep the authored policy in the operator dependency key. A temporary solve
+target belongs to the two fresh endpoint evaluations. Restore it on success,
+rejection, cancellation and error. The snapshots use the same validated P2
+coefficients as the energy increment, including edge controls. Periodic
+and tied reductions have separate solvers. An unresolved interval there
+rejects the trial without changing the operator. Genuine policy changes
+still invalidate setup. The Armijo bound, torque confirmations, Python and
+ProblemIR settings, Fredkin–Koehler, FEM GPU and both FDM lanes are unchanged.
+
 #### Independent GPU residual check and qualification boundary
 
 At source revision `53a5d5171e06db3c4950511d4523f872f58317f1`, a reported
@@ -493,6 +515,12 @@ separate qualification gates.
 - Explicit non-default policies must serialize and lower reproducibly
 
 ### 6.3 Regression tests
+
+The native target `fem_relaxation_energy_derivative_contract` must force
+refinement on a single Robin operator for each of P1 and P2. Exercise CG and GMRES. Check both
+endpoint solves, shared setup, strict acceptance and rejection, rollback,
+interruption, snapshot failure and a subsequent ordinary solve. This is a
+required CPU/MPI regression pending managed execution.
 
 - Python:
   - `FemLinearSolverPolicy.to_ir()`
@@ -1132,6 +1160,9 @@ managed-runtime qualification.
 | mfem-element-parallel-policy | `backends/fem/cpu/mfem/runtime/element_parallel_policy.hpp` | `mfem_shared_element_evaluation_parallel_safe` | Require thread-safe MFEM scratch before parallel element evaluation. | FEM CPU host element kernels | Provider flags inspected; runtime parity pending. | Unpublished task candidate. |
 | fk-solves | `backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp` | `context_compute_demag_fem_bem` | Routes both the gauged Neumann solve and the Dirichlet correction through the shared sparse solver. | FEM CPU | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp#L30) |
 | fk-candidate | `backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp` | `solve_demag_fem_bem_sparse_system` | Recomputes the host residual after HYPRE, marks eligible zero-iteration candidates and validates before publication. | FEM CPU | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp#L187) |
+| cpu-armijo-poisson | `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `void evaluate_refined_armijo` | Scopes the internal tolerance to the two fresh endpoint solves. | FEM CPU | Base symbol linked, revision under test pending | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp#L169) |
+| cpu-armijo-controls | `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `set_relaxation_magnetization_state` | Validates P2 coefficients for the exact state used by the increment. | FEM CPU | Base symbol linked, revision under test pending | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L83) |
+| cpu-armijo-poisson-test | `backends/fem/tests/relaxation_energy_derivative_contract.cpp` | `void direct_armijo_refinement_transaction_returns_the_accepted_snapshot` | Exercises refinement and rollback with the same CPU Robin operator for P1 and P2. | FEM CPU test | Base symbol linked, revision under test pending | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/relaxation_energy_derivative_contract.cpp#L1305) |
 | fk-test | `backends/fem/tests/demag_fem_bem_contract.cpp` | `main` | Runs the exact nonzero Dirichlet case with MPI and the one-iteration rejection without publishing a failed solution. | FEM CPU test | Required test, not run here | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/demag_fem_bem_contract.cpp#L1269) |
 | fk-gate | `scripts/ci/run_fem_positive_mass_contract.py` | `_execute_contract` | Checks native test results against the selected contract profile and required markers. | CI | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/scripts/ci/run_fem_positive_mass_contract.py#L1117) |
 | solver-policy-ir | `crates/fullmag-ir/src/study.rs` | `FemLinearSolverPolicy` | Stores the GPU strategy and defaults omitted legacy values to auto. | IR | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L1199) |

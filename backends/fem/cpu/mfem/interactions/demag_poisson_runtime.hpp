@@ -169,6 +169,8 @@ struct PoissonDemagRuntimeState {
     std::uint32_t cpu_transfer_test_finalized_matrices = 0;
     std::uint64_t cpu_transfer_test_peak_live_matrices = 0;
 
+    // Temporary, solve-only tightening. The configured policy stays in the operator key.
+    double armijo_relative_tolerance = 0.0;
     int last_iterations = 0;
     double last_residual = 0.0;
     uint64_t last_setup_wall_time_ns = 0;
