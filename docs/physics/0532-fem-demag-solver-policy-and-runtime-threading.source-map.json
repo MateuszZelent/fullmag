@@ -249,7 +249,7 @@
     },
     {
       "id": "script-policy-export",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py",
       "symbol": "_export_fem_demag_solver_policy",
       "responsibility": "Exports an authored solver policy for Python script round-trip."
     },
