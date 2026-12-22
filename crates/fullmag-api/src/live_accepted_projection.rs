@@ -254,6 +254,8 @@ struct StageJournalDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedStageJournalDetails {
     run_id: String,
+    resource_id: Option<String>,
+    genesis_digest: Option<String>,
     input_fingerprint: String,
     attempt_id: Option<String>,
     ownership_epoch: Option<u64>,
@@ -265,6 +267,8 @@ struct CachedStageJournalDetails {
 impl CachedStageJournalDetails {
     fn matches(&self, run_id: &str, task: &fullmag_session::FmsTaskCatalogEntry) -> bool {
         self.run_id == run_id
+            && self.resource_id == task.resource_id
+            && self.genesis_digest.as_ref() == task.coordinator_genesis.as_ref().map(|g| &g.checkpoint_sha256)
             && self.input_fingerprint == task.input_fingerprint
             && self.attempt_id == task.attempt_id
             && self.ownership_epoch == task.ownership_epoch
@@ -292,7 +296,8 @@ fn matching_journal_cache(
 fn journal_identity(catalog: &fullmag_session::FmsRunCatalog) -> String {
     fullmag_session::canonical_json_sha256(&json!({"run": catalog.run_id,
         "tasks": catalog.tasks.iter().map(|task| json!([task.task_id, task.input_fingerprint,
-            task.attempt_id, task.ownership_epoch, task.lifecycle, task.coordinator_watermark]))
+            task.attempt_id, task.ownership_epoch, task.lifecycle, task.coordinator_watermark,
+            task.resource_id, task.coordinator_genesis.as_ref().map(|g| &g.checkpoint_sha256)]))
             .collect::<Vec<_>>() }))
 }
 
@@ -2239,6 +2244,8 @@ pub(crate) fn build_terminal_observation_stage_execution(
     let mut details = StageJournalDetailsCache::new();
     for task in &catalog.tasks {
         details.insert(task.task_id.clone(), CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -3559,6 +3566,8 @@ fn load_stage_journal_details(
             }
         }
         details.insert(task.task_id.clone(), CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(), input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(), ownership_epoch: task.ownership_epoch,
             lifecycle: task.lifecycle, watermark: task.coordinator_watermark,
@@ -3608,6 +3617,8 @@ fn stage_journal_details_for_task(
             || claim.attempt_id.as_str() != attempt_id
             || claim.ownership_epoch.value() != epoch
             || entry.lease_token != claim.lease.lease_token.as_str()
+            || task.resource_id.as_ref().is_some_and(|id| id != &claim.lease.resource_id)
+            || task.coordinator_genesis.as_ref().is_some_and(|g| g.lease_token != entry.lease_token)
             || transition.schema_version != fullmag_application::COORDINATOR_TRANSITION_SCHEMA
             || checkpoint.schema_version != fullmag_application::COORDINATOR_CHECKPOINT_SCHEMA
             || checkpoint.task.run_id != claim.run_id
@@ -7714,6 +7725,8 @@ mod tests {
         let enriched = load_durable_projection_with_journal(store.root(), &context, Some(&cursor), &mut cache,
             &mut |_, catalog, _| Ok(StageJournalCapture { pending: false,
                 details: catalog.tasks.iter().map(|task| (task.task_id.clone(), CachedStageJournalDetails {
+                    resource_id: task.resource_id.clone(),
+                    genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
                     run_id: catalog.run_id.clone(), input_fingerprint: task.input_fingerprint.clone(),
                     attempt_id: task.attempt_id.clone(), ownership_epoch: task.ownership_epoch,
                     lifecycle: task.lifecycle, watermark: task.coordinator_watermark,
@@ -8868,6 +8881,8 @@ mod tests {
         task.attempt_id = Some("attempt-timing".into());
         task.ownership_epoch = Some(1);
         let cached = CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -9115,6 +9130,34 @@ mod tests {
     }
 
     #[test]
+    fn accepted_stage_rejects_a_self_consistent_event_from_another_resource_or_genesis() {
+        let (application, mut task) = timing_task(fullmag_session::FmsTaskLifecycle::Failed);
+        let entry = timing_event(&application, fullmag_application::WorkerEvent::Failed {
+            retryable: false, reason: "worker: RunError: solver error".into(),
+        }, 3, 4000);
+        let parse = |task: &fullmag_session::FmsTaskCatalogEntry| {
+            stage_journal_details_for_task("run-timing", task, std::slice::from_ref(&entry))
+        };
+        task.resource_id = Some("cpu-timing".into());
+        assert_eq!(parse(&task).unwrap().reason.as_deref(), Some("solver error"));
+        task.resource_id = Some("foreign-resource".into());
+        assert!(parse(&task).is_err());
+        task.resource_id = Some("cpu-timing".into());
+        let owner = json!({
+            "run_id": "run-timing", "task_id": task.task_id,
+            "attempt_id": entry.attempt_id, "ownership_epoch": entry.ownership_epoch,
+            "lease": {"lease_token": "foreign-lease", "heartbeat_sequence": 0}
+        });
+        task.coordinator_genesis = Some(fullmag_session::FmsCoordinatorGenesis::new(
+            "run-timing", &task.task_id, &entry.attempt_id, entry.ownership_epoch,
+            "foreign-lease", 0,
+            json!({"schema_version":"coordinator_checkpoint.v1", "command_sequence":0,
+                "event_sequence":0, "claim":owner, "task":owner}),
+        ).unwrap());
+        assert!(parse(&task).is_err());
+    }
+
+    #[test]
     fn accepted_stage_times_reject_crossed_envelope_checkpoint_and_journal_fences() {
         let (application, task) = timing_task(fullmag_session::FmsTaskLifecycle::Running);
         let entry = timing_event(
@@ -9224,6 +9267,8 @@ mod tests {
         task.attempt_id = Some("attempt-timing".into());
         task.ownership_epoch = Some(1);
         let cached = CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -9247,13 +9292,14 @@ mod tests {
         );
         let pending = load_stage_journal_details(&store, &catalog, None).unwrap();
         assert!(pending.pending && pending.details.is_empty());
-        for key in ["run", "fingerprint", "attempt", "epoch", "lifecycle", "watermark"] {
+        for key in ["run", "fingerprint", "attempt", "epoch", "resource", "lifecycle", "watermark"] {
             let mut changed = catalog.clone();
             match key {
                 "run" => changed.run_id = "different-run".into(),
                 "fingerprint" => changed.tasks[0].input_fingerprint = "b".repeat(64),
                 "attempt" => changed.tasks[0].attempt_id = Some("next-attempt".into()),
                 "epoch" => changed.tasks[0].ownership_epoch = Some(2),
+                "resource" => changed.tasks[0].resource_id = Some("foreign-resource".into()),
                 "watermark" => changed.tasks[0].coordinator_watermark = Some(fullmag_session::FmsCoordinatorWatermark {
                     command_sequence: 1, event_sequence: 1 }),
                 _ => changed.tasks[0].lifecycle = fullmag_session::FmsTaskLifecycle::Succeeded,
