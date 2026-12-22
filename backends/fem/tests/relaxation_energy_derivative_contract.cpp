@@ -1315,8 +1315,6 @@ void exhausted_armijo_rolls_back_before_reporting_diagnostics()
     }
 }
 
-#endif
-
 void direct_armijo_refinement_transaction_returns_the_accepted_snapshot(
     uint32_t robin_order = 0u, bool gmres = false)
 {
@@ -1444,6 +1442,8 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot(
               "Robin refinement must leave the ordinary policy, solver and base state reusable");
     }
 }
+
+#endif
 
 void polarized_demag_energy_difference_uses_endpoint_fields()
 {
@@ -3904,12 +3904,12 @@ int main()
     endpoint_total_armijo_can_accept_a_sub_ulp_energy_increase();
 #if FULLMAG_HAS_MFEM_STACK
     exhausted_armijo_rolls_back_before_reporting_diagnostics();
-#endif
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot();
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u);
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u);
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u, true);
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u, true);
+#endif
     polarized_demag_energy_difference_uses_endpoint_fields();
     polarized_robin_boundary_energy_difference_uses_endpoint_potentials();
     direct_zeeman_energy_difference_avoids_endpoint_total_subtraction();

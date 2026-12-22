@@ -190,17 +190,24 @@ void evaluate_refined_armijo(
 
     const bool airbox = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN ||
         ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
-    if (airbox && (ctx.poisson_demag.periodic_reduced_ready || ctx.poisson_demag.tie_reduced_ready)) {
-        // Reduced solvers do not consume the full operator's local target.
-        // Leave the interval unresolved and let the line search backtrack.
+    double *target_rtol = &ctx.demag.solver.relative_tolerance;
+    if (airbox) {
+#if FULLMAG_HAS_MFEM_STACK
+        if (ctx.poisson_demag.periodic_reduced_ready || ctx.poisson_demag.tie_reduced_ready) {
+            // Reduced solvers cannot honor a temporary full-operator target.
+            return;
+        }
+        target_rtol = &ctx.poisson_demag.armijo_relative_tolerance;
+#else
+        // The dependency-free facade has no Poisson operator to refine.
         return;
+#endif
     }
     const auto refined_snapshot = [&](const std::vector<double> &m,
                                       fullmag_fem_step_stats &stats,
                                       const char *label) {
         // Never change a published Airbox dependency, even for one snapshot.
-        double &target = airbox ? ctx.poisson_demag.armijo_relative_tolerance
-                                 : ctx.demag.solver.relative_tolerance;
+        double &target = *target_rtol;
         struct RestoreTarget {
             double &slot;
             double saved;
