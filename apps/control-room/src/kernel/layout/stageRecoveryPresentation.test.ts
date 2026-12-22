@@ -3,6 +3,21 @@ import { describe, expect, it } from "vitest";
 import { stageDescription, stageRecoveryMessage } from "./stageRecoveryPresentation";
 
 describe("stage recovery presentation", () => {
+  it("distinguishes a failed Poisson rollback from a setup change", () => {
+    const changed = "Poisson demag operator dependencies changed; setup must be rebuilt before apply";
+    const failed = stageRecoveryMessage(
+      "Stage relax failed: projected-gradient BB relaxation failed to restore previous state after direct trial energy-difference failure: " +
+      "upload_magnetization: H_eff refresh failed: Poisson demag operator is unavailable after dependency invalidation; original error: " + changed,
+    );
+    expect(failed).toContain("Poisson");
+    expect(failed).toContain("could not restore the previous state");
+    expect(failed).toContain("verified saved state");
+    expect(failed).toContain("FMR");
+    expect(stageRecoveryMessage(changed)).toContain("needs a new setup");
+    expect(stageRecoveryMessage(changed)).not.toContain("could not restore");
+    expect(stageRecoveryMessage("unknown Poisson error")).toBe("unknown Poisson error");
+  });
+
   it("explains Armijo failures without asserting mesh defects or convergence", () => {
     const message = stageRecoveryMessage(
       "RunError: projected-gradient BB relaxation failed Armijo line search after 20 backtracks; previous state restored; " +
