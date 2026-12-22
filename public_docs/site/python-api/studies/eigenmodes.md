@@ -77,6 +77,14 @@ For $N_m$ magnetic degrees of freedom, `operator="linearized_llg"` uses an $N_m\
   before choosing the latter. The {doc}`mode output example <../outputs/modes-and-spectra>`
   uses a free boundary.
 
+* The defaults `target="lowest"` and `operator="linearized_llg"` select the
+  reference solver, which has no gyrotropic coupling. It rejects dynamic
+  demagnetization, DMI, and anisotropy that is not isotropic around the
+  equilibrium. For those terms use `operator="full_2x2"`,
+  `damping_policy="ignore"`, and `target="nearest"` or `"frequency_window"`.
+* A $k=0$ calculation without demagnetization on the GPU returns only the
+  uniform mode, so it requires `count=1`.
+
 (python-api-studies-eigenmodes-python-api)=
 ## 5. Python API and complete parameter reference
 

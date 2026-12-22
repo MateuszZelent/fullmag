@@ -2861,8 +2861,12 @@ class ProblemApiTests(unittest.TestCase):
         problem = loaded.stages[1].problem
         study = problem.study.to_ir()
         self.assertEqual(study["kind"], "eigenmodes")
-        self.assertEqual(study["operator"]["include_demag"], True)
-        self.assertIsNone(study["k_sampling"])
+        self.assertEqual(study["operator"], {"kind": "full_2x2", "include_demag": True})
+        self.assertEqual(study["target"], {"kind": "nearest", "frequency_hz": 5.0e9})
+        self.assertEqual(
+            study["k_sampling"], {"kind": "single", "k_vector": [0.0, 0.0, 0.0]}
+        )
+        self.assertEqual(study["magnetostatic_bc"], "open_airbox_k0")
         self.assertEqual(study["spin_wave_bc"], "free")
         self.assertEqual(
             study["sampling"]["outputs"],
