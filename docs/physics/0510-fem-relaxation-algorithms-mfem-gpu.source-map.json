@@ -1,0 +1,1716 @@
+{
+  "document": {
+    "path": "docs/physics/0510-fem-relaxation-algorithms-mfem-gpu.md",
+    "reviewed_revision": "8f3fde86799335948c086cbbfa1c41a690ad7428"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "scope": "MFEM direct minimizers. The new moment load applies to the lumped exchange preconditioner. The consistent branch is unchanged.",
+      "qualification": "Native regression required. No runtime qualification in this source review."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented",
+      "scope": "CUDA has its own directions, reductions and Armijo decisions. TPI and the Tet4 Bernstein magnetization option are unavailable.",
+      "qualification": "Device and transfer evidence required separately."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Cell discretization uses its own relaxation metric and no MFEM mass solve."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "The CUDA FDM loop uses cell weights and separate precision-dependent decisions."
+    }
+  ],
+  "equations": [
+    {
+      "id": "fem-relax-minimum",
+      "symbols": [
+        "m",
+        "mh",
+        "Vh",
+        "energy",
+        "i",
+        "mi"
+      ],
+      "sources": [
+        "pg",
+        "ncg",
+        "tpi",
+        "gpu-pg",
+        "gpu-ncg"
+      ],
+      "tests": [
+        "prism-test"
+      ]
+    },
+    {
+      "id": "fem-relax-derivative",
+      "symbols": [
+        "F",
+        "mu",
+        "W",
+        "H",
+        "i"
+      ],
+      "sources": [
+        "mass",
+        "metric",
+        "gradient"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-projection",
+      "symbols": [
+        "P",
+        "m",
+        "v"
+      ],
+      "sources": [
+        "gradient",
+        "gpu-pg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-retraction",
+      "symbols": [
+        "R",
+        "lambda",
+        "p",
+        "m"
+      ],
+      "sources": [
+        "retract",
+        "gpu-pg",
+        "gpu-ncg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-retraction-derivative",
+      "symbols": [
+        "R",
+        "lambda",
+        "p",
+        "m",
+        "P"
+      ],
+      "sources": [
+        "gradient",
+        "retract"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-chord",
+      "symbols": [
+        "s",
+        "R",
+        "mi",
+        "i",
+        "lambda",
+        "p"
+      ],
+      "sources": [
+        "chord",
+        "gpu-chord"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-linear",
+      "symbols": [
+        "lin",
+        "mu",
+        "Ms",
+        "Vi",
+        "H",
+        "s",
+        "i"
+      ],
+      "sources": [
+        "chord",
+        "gpu-chord"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-lumped-gradient",
+      "symbols": [
+        "W",
+        "gi",
+        "mu",
+        "P",
+        "F",
+        "i"
+      ],
+      "sources": [
+        "weights",
+        "gradient"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-raw-step",
+      "symbols": [
+        "m",
+        "lambda",
+        "g",
+        "R"
+      ],
+      "sources": [
+        "retract",
+        "pg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-metric",
+      "symbols": [
+        "metric",
+        "mu",
+        "Ms",
+        "Vi",
+        "a",
+        "b",
+        "i"
+      ],
+      "sources": [
+        "metric",
+        "weights",
+        "gpu-pg",
+        "gpu-ncg"
+      ],
+      "tests": [
+        "operator-test",
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-secant",
+      "symbols": [
+        "transport",
+        "change",
+        "P",
+        "m",
+        "g",
+        "k"
+      ],
+      "sources": [
+        "secant",
+        "pg",
+        "gpu-pg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-roundoff",
+      "symbols": [
+        "gamma",
+        "N",
+        "eps"
+      ],
+      "sources": [
+        "curvature",
+        "pg",
+        "gpu-pg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-tangent",
+      "symbols": [
+        "pn",
+        "T",
+        "m",
+        "n"
+      ],
+      "sources": [
+        "tpi"
+      ],
+      "tests": [
+        "operator-test"
+      ]
+    },
+    {
+      "id": "fem-relax-tangent-update",
+      "symbols": [
+        "m",
+        "R",
+        "pn",
+        "n",
+        "lambda"
+      ],
+      "sources": [
+        "tpi",
+        "retract"
+      ],
+      "tests": [
+        "operator-test"
+      ]
+    },
+    {
+      "id": "fem-relax-load",
+      "symbols": [
+        "W",
+        "Ms",
+        "Ms-field",
+        "Vi",
+        "i",
+        "omega",
+        "basis",
+        "dv"
+      ],
+      "sources": [
+        "mass",
+        "weights",
+        "metric",
+        "direction"
+      ],
+      "tests": [
+        "operator-test"
+      ]
+    },
+    {
+      "id": "fem-relax-preconditioner",
+      "symbols": [
+        "A",
+        "u",
+        "W",
+        "g",
+        "MC",
+        "alpha",
+        "mup",
+        "KA",
+        "d",
+        "P",
+        "m"
+      ],
+      "sources": [
+        "mass",
+        "direction",
+        "scale",
+        "pg",
+        "ncg"
+      ],
+      "tests": [
+        "operator-test",
+        "prism-test"
+      ]
+    },
+    {
+      "id": "fem-relax-descent",
+      "symbols": [
+        "W",
+        "g",
+        "d",
+        "A"
+      ],
+      "sources": [
+        "metric",
+        "direction",
+        "pg",
+        "ncg"
+      ],
+      "tests": [
+        "operator-test"
+      ]
+    },
+    {
+      "id": "fem-relax-exchange",
+      "symbols": [
+        "exchange",
+        "m",
+        "KA"
+      ],
+      "sources": [
+        "exchange",
+        "gpu-increment"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-upper",
+      "symbols": [
+        "upper",
+        "delta",
+        "bound"
+      ],
+      "sources": [
+        "increment",
+        "accept",
+        "gpu-increment",
+        "proof",
+        "reader"
+      ],
+      "tests": [
+        "derivative-test",
+        "prism-test"
+      ]
+    },
+    {
+      "id": "fem-relax-armijo",
+      "symbols": [
+        "upper",
+        "c",
+        "lin"
+      ],
+      "sources": [
+        "chord",
+        "gpu-chord",
+        "increment",
+        "accept",
+        "proof",
+        "reader"
+      ],
+      "tests": [
+        "derivative-test",
+        "prism-test"
+      ]
+    },
+    {
+      "id": "fem-relax-uniaxial",
+      "symbols": [
+        "ani",
+        "Vi",
+        "axial",
+        "ku1",
+        "ku2",
+        "axis",
+        "k",
+        "i"
+      ],
+      "sources": [
+        "uniaxial",
+        "gpu-increment"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-demag",
+      "symbols": [
+        "demag",
+        "mu",
+        "Ms",
+        "Vi",
+        "m",
+        "Hd",
+        "i"
+      ],
+      "sources": [
+        "demag",
+        "gpu-increment"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-gradient",
+      "symbols": [
+        "gi",
+        "P",
+        "mi",
+        "H",
+        "i"
+      ],
+      "sources": [
+        "gradient",
+        "gpu-pg",
+        "gpu-ncg"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-slope",
+      "symbols": [
+        "energy",
+        "R",
+        "m",
+        "lambda",
+        "p",
+        "mu",
+        "Ms",
+        "Vi",
+        "H",
+        "gi",
+        "i"
+      ],
+      "sources": [
+        "metric",
+        "gradient",
+        "retract"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-stored-chord",
+      "symbols": [
+        "lin",
+        "mu",
+        "Ms",
+        "Vi",
+        "H",
+        "R",
+        "m",
+        "lambda",
+        "p",
+        "i"
+      ],
+      "sources": [
+        "chord",
+        "gpu-chord"
+      ],
+      "tests": [
+        "derivative-test"
+      ]
+    },
+    {
+      "id": "fem-relax-torque",
+      "symbols": [
+        "tau",
+        "mi",
+        "H",
+        "i"
+      ],
+      "sources": [
+        "completion"
+      ],
+      "tests": [
+        "stop-test",
+        "prism-test"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "m",
+      "meaning": "Stored vector of reduced magnetic controls",
+      "si_unit": "1"
+    },
+    {
+      "id": "mi",
+      "latex": "m_i",
+      "meaning": "Reduced magnetization at active control i",
+      "si_unit": "1"
+    },
+    {
+      "id": "mh",
+      "latex": "m_h",
+      "meaning": "Finite-element interpolation of the controls",
+      "si_unit": "1"
+    },
+    {
+      "id": "Vh",
+      "latex": "V_h",
+      "meaning": "Scalar approximation space for a reduced component",
+      "si_unit": "1"
+    },
+    {
+      "id": "i",
+      "latex": "i",
+      "meaning": "Magnetic control index",
+      "si_unit": "1"
+    },
+    {
+      "id": "k",
+      "latex": "k",
+      "meaning": "Accepted iteration or endpoint index, as specified locally",
+      "si_unit": "1"
+    },
+    {
+      "id": "n",
+      "latex": "n",
+      "meaning": "Tangent-plane iteration index",
+      "si_unit": "1"
+    },
+    {
+      "id": "omega",
+      "latex": "\\Omega_m",
+      "meaning": "Magnetic domain, measured by volume",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "dv",
+      "latex": "dV",
+      "meaning": "Volume measure",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "basis",
+      "latex": "B_i",
+      "meaning": "Magnetic shape function for control i",
+      "si_unit": "1"
+    },
+    {
+      "id": "energy",
+      "latex": "E",
+      "meaning": "Conservative magnetic energy",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_{s,i}",
+      "meaning": "Saturation magnetization at a control",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Ms-field",
+      "latex": "M_s",
+      "meaning": "Saturation magnetization inside magnetic elements",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Vi",
+      "latex": "V_i",
+      "meaning": "Nodal magnetic integration volume",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "W",
+      "latex": "W",
+      "meaning": "Diagonal matrix of magnetic moments",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu_0",
+      "meaning": "Vacuum permeability in the energy metric",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "mup",
+      "latex": "\\mu_{0,p}",
+      "meaning": "Permeability constant in the preconditioner scale",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "H",
+      "latex": "H_{\\mathrm{eff},i}",
+      "meaning": "Conservative effective field at the base state",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hd",
+      "latex": "H_{d,k,i}",
+      "meaning": "Demagnetizing field at endpoint k and control i",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "F",
+      "latex": "F_i",
+      "meaning": "Energy derivative with respect to the ambient control",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "P",
+      "latex": "P_m",
+      "meaning": "Orthogonal projector onto the control tangent plane",
+      "si_unit": "1"
+    },
+    {
+      "id": "v",
+      "latex": "v",
+      "meaning": "Vector projected to the tangent plane, here a field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "g",
+      "latex": "g",
+      "meaning": "Tangent field gradient for the full state",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "gi",
+      "latex": "g_i",
+      "meaning": "Tangent field gradient at a control",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "p",
+      "latex": "p",
+      "meaning": "Search direction in the line search",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "q",
+      "latex": "q",
+      "meaning": "Tangent perturbation for the derivative oracle",
+      "si_unit": "1"
+    },
+    {
+      "id": "lambda",
+      "latex": "\\lambda",
+      "meaning": "Line-search step",
+      "si_unit": "\\mathrm{m\\,A^{-1}}"
+    },
+    {
+      "id": "R",
+      "latex": "R_m",
+      "meaning": "Normalization retraction of a control increment",
+      "si_unit": "1"
+    },
+    {
+      "id": "pn",
+      "latex": "p_n",
+      "meaning": "Tangent-plane direction at iteration n",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "T",
+      "latex": "\\mathcal{T}_{m_n}",
+      "meaning": "Tangent space of admissible field directions at iteration n",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "tau",
+      "latex": "\\tau",
+      "meaning": "Maximum field torque over active controls",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "s",
+      "latex": "s_i",
+      "meaning": "Representable normalized chord for control i",
+      "si_unit": "1"
+    },
+    {
+      "id": "lin",
+      "latex": "\\Delta E_{\\mathrm{lin,fp}}",
+      "meaning": "Ambient linear increment on the stored chord",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "metric",
+      "latex": "\\langle a,b\\rangle_E",
+      "meaning": "Energy-weighted inner product of two field vectors",
+      "si_unit": "\\mathrm{J\\,A\\,m^{-1}}"
+    },
+    {
+      "id": "a",
+      "latex": "a",
+      "meaning": "First field argument of the metric",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "b",
+      "latex": "b",
+      "meaning": "Second field argument of the metric",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "transport",
+      "latex": "\\widetilde{s}_k",
+      "meaning": "Transported control displacement",
+      "si_unit": "1"
+    },
+    {
+      "id": "change",
+      "latex": "\\widetilde{y}_k",
+      "meaning": "Transported gradient change",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_N",
+      "meaning": "Relative floating-point reduction bound for N terms",
+      "si_unit": "1"
+    },
+    {
+      "id": "N",
+      "latex": "N",
+      "meaning": "Number of scalar terms in the bound",
+      "si_unit": "1"
+    },
+    {
+      "id": "eps",
+      "latex": "\\epsilon_{64}",
+      "meaning": "Binary64 machine epsilon",
+      "si_unit": "1"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Exchange-plus-mass operator on one Cartesian component",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "MC",
+      "latex": "M_C",
+      "meaning": "Consistent magnetic mass matrix",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "KA",
+      "latex": "K_A",
+      "meaning": "Stiffness matrix including exchange stiffness",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "alpha",
+      "latex": "\\alpha_b",
+      "meaning": "Bounded step used to construct the preconditioner",
+      "si_unit": "\\mathrm{m\\,A^{-1}}"
+    },
+    {
+      "id": "u",
+      "latex": "u",
+      "meaning": "Solution before tangent projection",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "d",
+      "latex": "d",
+      "meaning": "Negative projected preconditioned gradient",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "exchange",
+      "latex": "\\Delta E_{\\mathrm{ex}}",
+      "meaning": "Polarized exchange increment",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "delta",
+      "latex": "\\widehat{\\Delta E}",
+      "meaning": "Computed direct increment used in the decision",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "bound",
+      "latex": "B_{\\Delta E}",
+      "meaning": "Nonnegative arithmetic allowance for the decision",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "upper",
+      "latex": "\\Delta E_{\\mathrm{upper}}",
+      "meaning": "Upper endpoint of the energy increment interval",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "c",
+      "latex": "c_1",
+      "meaning": "Armijo sufficient-decrease factor",
+      "si_unit": "1"
+    },
+    {
+      "id": "ani",
+      "latex": "\\Delta E_{\\mathrm{ani}}",
+      "meaning": "Uniaxial anisotropy increment",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "axis",
+      "latex": "\\hat a_i",
+      "meaning": "Unit anisotropy axis at a control",
+      "si_unit": "1"
+    },
+    {
+      "id": "axial",
+      "latex": "s_{k,i}",
+      "meaning": "Axial component at endpoint k, distinct from the vector chord",
+      "si_unit": "1"
+    },
+    {
+      "id": "ku1",
+      "latex": "K_{u1,i}",
+      "meaning": "First uniaxial energy density coefficient",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "ku2",
+      "latex": "K_{u2,i}",
+      "meaning": "Second uniaxial energy density coefficient",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "demag",
+      "latex": "\\Delta E_d",
+      "meaning": "Polarized demagnetization increment",
+      "si_unit": "\\mathrm{J}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "dsl",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_relax",
+      "responsibility": "Registers an ordered stage and its identifier before lowering.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/world.py#L6835"
+    },
+    {
+      "id": "units",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "_resolve_flat_relax_stop",
+      "responsibility": "Converts tesla to A/m, checks aliases and validates stopping budgets.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/world.py#L5298"
+    },
+    {
+      "id": "stop",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class RelaxStop",
+      "responsibility": "Validates enabled criteria and serializes canonical stop fields.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/model/study.py#L1140"
+    },
+    {
+      "id": "study",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class Relaxation",
+      "responsibility": "Checks algorithm and dynamics compatibility and writes the study fragment.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/model/study.py#L1210"
+    },
+    {
+      "id": "input",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "class Problem",
+      "responsibility": "Combines runtime selection, geometry, material, terms and study in ProblemIR.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/model/problem.py#L3181"
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "StudyIR",
+      "responsibility": "Distinguishes relaxation, its algorithm, optional dynamics, stop and sampling.",
+      "lane": "IR",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L2471"
+    },
+    {
+      "id": "legality",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "validate_conservative_relaxation",
+      "responsibility": "Rejects nonconservative and time-dependent inputs for equilibrium search.",
+      "lane": "Planner",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-plan/src/validate.rs#L685"
+    },
+    {
+      "id": "p2",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_request",
+      "responsibility": "Restricts Bernstein relaxation on linear geometry to eligible CPU PG-BB requests.",
+      "lane": "Planner",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-plan/src/fem/p2.rs#L18"
+    },
+    {
+      "id": "abi",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_relax_step",
+      "responsibility": "Checks the active native context and routes a relaxation step.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/src/api.cpp#L7700"
+    },
+    {
+      "id": "proof",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_backend_take_accepted_energy_proof_v1",
+      "responsibility": "Exposes the original single-use stored-chord decision record.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/src/api.cpp#L9125"
+    },
+    {
+      "id": "completion",
+      "path": "backends/fem/cpu/mfem/runtime/stage_completion.cpp",
+      "symbol": "context_update_stage_completion_from_stats",
+      "responsibility": "Delegates to the completion rule for torque confirmations, the energy window and budgets in priority order.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/runtime/stage_completion.cpp#L441"
+    },
+    {
+      "id": "dispatch",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_step.cpp",
+      "symbol": "run_native_relaxation_step",
+      "responsibility": "Dispatches the three native CPU minimizers and clears the old proof.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_step.cpp#L18"
+    },
+    {
+      "id": "pg",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "Owns PG-BB trials, fallback to the raw tangent gradient and state restoration.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp#L195"
+    },
+    {
+      "id": "ncg",
+      "path": "backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp",
+      "symbol": "run_nonlinear_cg_step",
+      "responsibility": "Owns conjugate directions, restarts and accepted NCG state.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp#L419"
+    },
+    {
+      "id": "tpi",
+      "path": "backends/fem/cpu/mfem/relaxation/tangent_plane_implicit.cpp",
+      "symbol": "run_tangent_plane_implicit_step",
+      "responsibility": "Computes the development-only tangent-plane direction and retraction.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/tangent_plane_implicit.cpp#L1349"
+    },
+    {
+      "id": "mass",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_operator.cpp",
+      "symbol": "initialize_exchange_operator_mfem",
+      "responsibility": "Assembles magnetic mass, exchange and nodal integration weights.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/exchange_operator.cpp#L527"
+    },
+    {
+      "id": "weights",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "for_each_magnetic_moment_weight",
+      "responsibility": "Uses the magnetic mask and the nodal or element-integrated moment weight.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L638"
+    },
+    {
+      "id": "metric",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "energy_weighted_dot_fields_with_absolute_term_sum",
+      "responsibility": "Uses the same moment weights with permeability in the scalar product.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L687"
+    },
+    {
+      "id": "direction",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "exchange_mass_preconditioned_gradient",
+      "responsibility": "Loads the lumped or consistent right-hand side, solves per component and projects.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L901"
+    },
+    {
+      "id": "scale",
+      "path": "backends/fem/src/relaxation_operator_units.hpp",
+      "symbol": "exchange_hessian_scale_from_step_m_per_a",
+      "responsibility": "Converts the bounded step to the coefficient of the exchange stiffness.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/src/relaxation_operator_units.hpp#L7"
+    },
+    {
+      "id": "gradient",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "tangent_gradient_from_field",
+      "responsibility": "Forms the negative tangential effective field at magnetic controls.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L773"
+    },
+    {
+      "id": "retract",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "retracted_step",
+      "responsibility": "Forms the normalized trial, respecting constraints and inactive controls.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L1200"
+    },
+    {
+      "id": "secant",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "transported_bb_secant",
+      "responsibility": "Transports the displacement and previous gradient to the current tangent space.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L852"
+    },
+    {
+      "id": "chord",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "representable_chord_energy_linear_increment",
+      "responsibility": "Contracts the actual stored displacement with the accepted field.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L720"
+    },
+    {
+      "id": "exchange",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_energy_difference.cpp",
+      "symbol": "exchange_energy_difference",
+      "responsibility": "Computes the polarized exchange increment and operand scale.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/exchange_energy_difference.cpp#L78"
+    },
+    {
+      "id": "uniaxial",
+      "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
+      "symbol": "uniaxial_anisotropy_energy_difference",
+      "responsibility": "Factors quadratic and quartic endpoint differences.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp#L372"
+    },
+    {
+      "id": "demag",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_energy.cpp",
+      "symbol": "demag_poisson_energy_difference_from_endpoint_fields",
+      "responsibility": "Contracts the endpoint demagnetizing fields with the magnetic displacement.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_poisson_energy.cpp#L101"
+    },
+    {
+      "id": "increment",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp",
+      "symbol": "direct_minimizer_armijo_evaluate",
+      "responsibility": "Evaluates the energy interval and any eligible refinement.",
+      "lane": "CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp#L264"
+    },
+    {
+      "id": "curvature",
+      "path": "backends/fem/src/relaxation_numerics.hpp",
+      "symbol": "positive_bb_curvature_resolved",
+      "responsibility": "Checks the dimensional roundoff threshold for BB curvature.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/src/relaxation_numerics.hpp#L47"
+    },
+    {
+      "id": "accept",
+      "path": "backends/fem/src/relaxation_numerics.hpp",
+      "symbol": "strict_armijo_difference_refinement_accepts",
+      "responsibility": "Reuses the strict interval test after checking the ordinary increment against the same threshold.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/src/relaxation_numerics.hpp#L169"
+    },
+    {
+      "id": "gpu-pg",
+      "path": "backends/fem/gpu/cuda/relaxation/pgbb.cpp",
+      "symbol": "gpu_relax_projected_gradient_bb_step",
+      "responsibility": "Owns the CUDA PG-BB trial sequence and accepted-state updates.",
+      "lane": "GPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/gpu/cuda/relaxation/pgbb.cpp#L941"
+    },
+    {
+      "id": "gpu-ncg",
+      "path": "backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp",
+      "symbol": "gpu_relax_nonlinear_cg_step",
+      "responsibility": "Owns the CUDA NCG trial sequence and PR+ updates.",
+      "lane": "GPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp#L1603"
+    },
+    {
+      "id": "gpu-direction",
+      "path": "backends/fem/gpu/cuda/relaxation/bb_exchange_mass.cpp",
+      "symbol": "gpu_bb_exchange_mass_enabled",
+      "responsibility": "Queries the separate device exchange-mass policy and eligibility.",
+      "lane": "GPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/gpu/cuda/relaxation/bb_exchange_mass.cpp#L88"
+    },
+    {
+      "id": "gpu-increment",
+      "path": "backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp",
+      "symbol": "gpu_compose_term_complete_energy_difference",
+      "responsibility": "Combines direct contributions and explicitly classified endpoint residuals.",
+      "lane": "GPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp#L699"
+    },
+    {
+      "id": "gpu-chord",
+      "path": "backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp",
+      "symbol": "gpu_direct_minimizer_precompute_representable_chord_increment",
+      "responsibility": "Reduces the representable chord against accepted-state device data.",
+      "lane": "GPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp#L934"
+    },
+    {
+      "id": "python-test",
+      "path": "packages/fullmag-py/tests/test_relaxation_contract.py",
+      "symbol": "test_torque_tolerance_round_trips_at_object_boundary_in_both_units",
+      "responsibility": "Checks round-trip of both public tolerance units.",
+      "lane": "Python test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_relaxation_contract.py#L51"
+    },
+    {
+      "id": "planner-test",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "p2_magnetization_accepts_one_uniform_tet4_cpu_relaxation_only_in_scope",
+      "responsibility": "Checks both admission and rejection of quadratic magnetic controls.",
+      "lane": "Planner test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-plan/src/tests.rs#L16034"
+    },
+    {
+      "id": "operator-test",
+      "path": "backends/fem/tests/relaxation_operator_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Invokes the nonconstant lumped-load, positivity and reciprocity check and operator cache regressions.",
+      "lane": "CPU test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/relaxation_operator_contract.cpp#L561"
+    },
+    {
+      "id": "derivative-test",
+      "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Runs the derivative and line-search oracle matrix with CUDA cases conditional on device support.",
+      "lane": "FEM test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/relaxation_energy_derivative_contract.cpp#L3690"
+    },
+    {
+      "id": "prism-test",
+      "path": "backends/fem/tests/ni_prism_pgbb_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Runs the archived Ni shell regression at both magnetic orders unless one is explicitly selected.",
+      "lane": "CPU test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/ni_prism_pgbb_contract.cpp#L476"
+    },
+    {
+      "id": "stop-test",
+      "path": "backends/fem/tests/stage_completion_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Exercises the native completion reasons and stopping criteria.",
+      "lane": "FEM test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/stage_completion_contract.cpp#L642"
+    },
+    {
+      "id": "ci",
+      "path": "scripts/ci/run_fem_positive_mass_contract.py",
+      "symbol": "_execute_contract",
+      "responsibility": "Runs the managed profile and checks native contract results and expected markers.",
+      "lane": "CI",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/scripts/ci/run_fem_positive_mass_contract.py#L1117"
+    },
+    {
+      "id": "ci-profile",
+      "path": "scripts/ci/run_fem_positive_mass_contract.py",
+      "symbol": "CONTRACT_PROFILES",
+      "responsibility": "Defines required native targets and success markers for the accepted-control-cpu profile.",
+      "lane": "CI",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/scripts/ci/run_fem_positive_mass_contract.py#L53"
+    },
+    {
+      "id": "builder",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyBuilder",
+      "responsibility": "Captures runtime choice, interaction switches and the selected stage for inspection.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/world.py#L9569"
+    },
+    {
+      "id": "universe",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyUniverseConfig",
+      "responsibility": "Stores the explicit domain and its mesh metadata.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/world.py#L4046"
+    },
+    {
+      "id": "geometry",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class Box",
+      "responsibility": "Checks and serializes the film dimensions.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/model/geometry.py#L2047"
+    },
+    {
+      "id": "material",
+      "path": "packages/fullmag-py/src/fullmag/model/structure.py",
+      "symbol": "class Material",
+      "responsibility": "Validates saturation, exchange stiffness and damping in SI.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/model/structure.py#L21"
+    },
+    {
+      "id": "uniform",
+      "path": "packages/fullmag-py/src/fullmag/init/magnetization.py",
+      "symbol": "class UniformMagnetization",
+      "responsibility": "Serializes the three-component initial state.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/init/magnetization.py#L14"
+    },
+    {
+      "id": "defaults-test",
+      "path": "packages/fullmag-py/tests/test_relaxation_contract.py",
+      "symbol": "test_direct_minimizer_facade_rejects_every_llg_control",
+      "responsibility": "Requires rejection of integration controls for direct minimizers.",
+      "lane": "Python test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_relaxation_contract.py#L150"
+    },
+    {
+      "id": "reader",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "take_accepted_energy_proof",
+      "responsibility": "Consumes the native record at the accepted-step boundary.",
+      "lane": "Runner",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-runner/src/native_fem.rs#L9468"
+    },
+    {
+      "id": "pipeline",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_stages.py",
+      "symbol": "_export_study_pipeline_node",
+      "responsibility": "Preserves stage identity in the exported pipeline.",
+      "lane": "Python",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_stages.py#L263"
+    },
+    {
+      "id": "stopping-defaults",
+      "path": "packages/fullmag-py/tests/test_relaxation_contract.py",
+      "symbol": "test_canonical_defaults_are_shared",
+      "responsibility": "Checks the tesla conversion and step budget at the object boundary.",
+      "lane": "Python test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_relaxation_contract.py#L12"
+    },
+    {
+      "id": "native-dispatch",
+      "path": "backends/fem/cpu/mfem/runtime/backend_step.cpp",
+      "symbol": "run_backend_relaxation_step",
+      "responsibility": "Routes requested algorithms to the eligible native lane or rejects the request.",
+      "lane": "FEM",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/runtime/backend_step.cpp#L486"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.study.problem_name",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Nonempty when given",
+        "meaning": "Study name",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "problem_meta.name",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.engine.backend",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "1",
+        "validation": "Use fem for this example",
+        "meaning": "Requested discretization",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "backend_policy.requested_backend",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.device.spec",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "1",
+        "validation": "Use cpu here or a supported device selector",
+        "meaning": "Requested device",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "problem_meta.runtime_metadata.runtime_selection.device",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.device.precision",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Use double for magnetic P2",
+        "meaning": "Floating-point precision",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "backend_policy.execution_precision",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.mode.execution_mode",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "strict, extended or hybrid",
+        "meaning": "Resolution policy",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "validation_profile.execution_mode",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.universe.mode",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "auto or manual when set",
+        "meaning": "Domain construction mode",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "problem_meta.runtime_metadata.study_universe.mode",
+        "sources": [
+          "universe"
+        ]
+      },
+      {
+        "python": "study.universe.size",
+        "type": "sequence or None",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Three finite positive lengths when set",
+        "meaning": "Domain side lengths",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "problem_meta.runtime_metadata.study_universe.size",
+        "sources": [
+          "universe"
+        ]
+      },
+      {
+        "python": "fm.Box.size",
+        "type": "sequence",
+        "default": "required in this form",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Three finite positive lengths",
+        "meaning": "Magnetic box dimensions",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "geometry.entries[].size",
+        "sources": [
+          "geometry"
+        ]
+      },
+      {
+        "python": "study.geometry.name",
+        "type": "str",
+        "default": "body",
+        "si_unit": "1",
+        "validation": "Use a distinct nonempty name",
+        "meaning": "Magnet display name",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "magnets[].name",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "film.Ms",
+        "type": "float",
+        "default": "None before assignment",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Finite and positive for this magnet",
+        "meaning": "Saturation magnetization",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "materials[].saturation_magnetisation",
+        "sources": [
+          "material"
+        ]
+      },
+      {
+        "python": "film.Aex",
+        "type": "float",
+        "default": "None before assignment",
+        "si_unit": "\\mathrm{J\\,m^{-1}}",
+        "validation": "Finite and positive for this material",
+        "meaning": "Exchange stiffness",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "materials[].exchange_stiffness",
+        "sources": [
+          "material"
+        ]
+      },
+      {
+        "python": "film.alpha",
+        "type": "float",
+        "default": "0.01",
+        "si_unit": "1",
+        "validation": "Finite and nonnegative",
+        "meaning": "Gilbert damping, unused in PG-BB",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "materials[].damping",
+        "sources": [
+          "material"
+        ]
+      },
+      {
+        "python": "fm.init.UniformMagnetization.value",
+        "type": "sequence",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Three floats, use a unit direction for relaxation",
+        "meaning": "Initial reduced direction",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "magnets[].initial_magnetization.value",
+        "sources": [
+          "uniform"
+        ]
+      },
+      {
+        "python": "study.exchange.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "Enable exchange explicitly",
+        "meaning": "Include exchange in the energy",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "energy_terms[].kind = exchange",
+        "sources": [
+          "builder"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.stage_id",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Nonempty and unique when given",
+        "meaning": "Pipeline stage identity",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study_pipeline.nodes[].id when exported as a pipeline",
+        "sources": [
+          "dsl",
+          "pipeline"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.algorithm",
+        "type": "str",
+        "default": "llg_overdamped",
+        "si_unit": "1",
+        "validation": "llg_overdamped, projected_gradient_bb, nonlinear_cg or tangent_plane_implicit",
+        "meaning": "Minimization method",
+        "backend_support": "FEM P1 CPU/GPU except TPI on extended CPU only. Magnetic P2 uses CPU PG-BB.",
+        "problem_ir": "study.algorithm",
+        "sources": [
+          "dsl",
+          "study",
+          "p2"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.tolA",
+        "type": "float",
+        "default": "omitted",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Finite, positive and exclusive with tolT",
+        "meaning": "Direct field torque threshold",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study.stop.torque_tolerance_apm",
+        "sources": [
+          "units",
+          "stop"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.tolT",
+        "type": "float",
+        "default": "1e-6 if neither unit supplied",
+        "si_unit": "\\mathrm{T}",
+        "validation": "Finite, positive and exclusive with tolA",
+        "meaning": "Induction threshold divided by permeability",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study.stop.torque_tolerance_apm",
+        "sources": [
+          "units",
+          "stop"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.energy_tolerance",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "\\mathrm{J}",
+        "validation": "Finite and positive when enabled",
+        "meaning": "Energy range over a complete plateau window",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study.stop.energy_tolerance_j",
+        "sources": [
+          "units",
+          "stop"
+        ]
+      },
+      {
+        "python": "study.stages.add_relax.max_steps",
+        "type": "int or None",
+        "default": "50000",
+        "si_unit": "1",
+        "validation": "Positive integer excluding bool, or None to remove the budget",
+        "meaning": "Maximum accepted steps",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study.stop.max_steps",
+        "sources": [
+          "units",
+          "stop"
+        ]
+      },
+      {
+        "python": "study.to_ir.stage_index",
+        "type": "int or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Index an existing stage from zero",
+        "meaning": "Select the stage to inspect",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "study selected by index, index is not serialized",
+        "sources": [
+          "builder",
+          "input"
+        ]
+      },
+      {
+        "python": "study.to_ir.include_geometry_assets",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "False for this inspection",
+        "meaning": "Control generation of geometry payloads",
+        "backend_support": "FEM CPU/GPU for P1",
+        "problem_ir": "geometry_assets",
+        "sources": [
+          "input"
+        ]
+      }
+    ]
+  },
+  "validation": {
+    "authoring": {
+      "scope": "Stage lowering only, with include_geometry_assets=False. No mesh generation, integration or native execution.",
+      "test_sources": [
+        "python-test",
+        "defaults-test",
+        "planner-test",
+        "stopping-defaults"
+      ],
+      "example": "Evaluated the copyable Python example and matched the serialized study fragment."
+    },
+    "preconditioner": {
+      "scope": "Lumped CPU exchange preconditioning at positive control weights. No change to CUDA or consistent mass.",
+      "sources": [
+        "weights",
+        "metric",
+        "direction",
+        "mass",
+        "scale",
+        "pg",
+        "ncg"
+      ],
+      "fixture": "lumped_preconditioner_uses_the_energy_metric_on_the_right",
+      "criteria": "Independent operator multiplication, positive weighted forms and relative cross-product reciprocity at 1e-8.",
+      "tests": [
+        "operator-test",
+        "prism-test"
+      ]
+    },
+    "native": {
+      "profile": "accepted-control-cpu",
+      "sources": [
+        "ci-profile",
+        "ci"
+      ],
+      "guard": "FULLMAG_HAS_MFEM_STACK=1",
+      "required": [
+        {
+          "target": "fem_relaxation_operator_contract",
+          "source": "operator-test",
+          "marker": "PASS: fem_relaxation_operator_contract",
+          "status": "required_not_run"
+        },
+        {
+          "target": "fem_relaxation_energy_derivative_contract",
+          "source": "derivative-test",
+          "marker": "PASS: FEM relaxation energy derivative matrix",
+          "status": "required_not_run"
+        },
+        {
+          "target": "fem_ni_prism_pgbb_contract",
+          "source": "prism-test",
+          "marker": "PASS: fem_ni_prism_pgbb_contract",
+          "status": "required_not_run"
+        },
+        {
+          "target": "fem_stage_completion_contract",
+          "source": "stop-test",
+          "marker": "PASS: fem_stage_completion_contract",
+          "status": "required_not_run"
+        }
+      ]
+    },
+    "qualification": "Native runtime, GPU device parity, long-run convergence and mesh-refinement evidence are not established by this map."
+  }
+}

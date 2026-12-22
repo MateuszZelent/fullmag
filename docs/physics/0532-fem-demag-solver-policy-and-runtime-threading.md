@@ -2,7 +2,7 @@
 
 - Status: implemented
 - Owners: Fullmag FEM/runtime
-- Last updated: 2026-11-07
+- Last reviewed: 2026-12-22
 - Related ADRs: `docs/adr/` (execution-selection + canonical IR contract)
 - Related specs: `docs/specs/capability-matrix-v0.md`
 
@@ -126,6 +126,7 @@ Native FEM Poisson demag may now carry an explicit linear-solver policy:
 - optional `atol`
 - `max_iterations`
 - `print_level`
+- `gpu_strategy`
 
 When omitted, the canonical default remains:
 
@@ -135,6 +136,7 @@ When omitted, the canonical default remains:
 - `atol = None`
 - `max_iterations = 500`
 - `print_level = 0`
+- `gpu_strategy = "auto"`
 
 For strict native FEM GPU Poisson demag, an omitted solver policy resolves to the
 public `CG/AMG` default with the same tolerance and iteration defaults as
@@ -174,7 +176,7 @@ Canonical Python authoring surfaces:
   - `study.fem_demag_solver(...)`
 
 The public dataclass defaults and validation come from
-`fullmag.model.discretization.FemLinearSolverPolicy`. Its six policy fields are
+`fullmag.model.discretization.FemLinearSolverPolicy`. Its seven policy fields are
 the complete authored solver policy:
 
 | Python parameter | Type | Default | SI unit | Validation and rejection | Meaning | Backend support |
@@ -185,6 +187,7 @@ the complete authored solver policy:
 | `FemLinearSolverPolicy.atol` | `float or None` | `None` | $\mathrm{A\,m}$ | `None` or converts with `float` to a finite value greater than zero; nonfinite/nonpositive values raise `ValueError`, conversion can raise `TypeError`, `ValueError`, or `OverflowError`. The dataclass retains the original value. | Optional absolute residual threshold for the unscaled Poisson system. | Native FEM CPU/GPU; backend applies it only when present and positive. |
 | `FemLinearSolverPolicy.max_iterations` | `int` | `500` | `1` | Only checks `< 1`; values below 1 raise `ValueError`, incomparable values raise `TypeError`. The annotation is not enforced; a non-int comparable value can pass and is serialized unchanged. The IR field is unsigned 32-bit. | Maximum outer solver iterations. | Native FEM CPU/GPU; IR representation uses an unsigned 32-bit field. |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | `1` | Only checks `< 0`; negative values raise `ValueError`, incomparable values raise `TypeError`. The annotation is not enforced; a non-int comparable value can pass and is serialized unchanged. The IR field is unsigned 32-bit. | Native linear-solver diagnostic verbosity. | Native FEM CPU/GPU; IR representation uses an unsigned 32-bit field. |
+| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | Other strategy names raise `ValueError`. | Requested GPU solver strategy. | FEM GPU subject to planner and runtime checks. |
 
 The containing FEM hint is optional:
 
@@ -192,7 +195,7 @@ The containing FEM hint is optional:
 |---|---|---|---|---|---|---|---|
 | `FEM.demag_solver_policy` | `FemLinearSolverPolicy or None` | `None` | `1` | Type annotation is optional; constructor stores the value without an `isinstance` check, so a wrong non-None object raises `AttributeError` when `to_ir()` is called. | Explicit FEM Poisson solver request. | Native FEM CPU/GPU only; not an FDM setting. | `backend_policy.discretization_hints.fem.demag_solver_policy` |
 
-The flat and study calls use the same six keyword names, types, defaults, and
+The flat and study calls use the same seven keyword names, types, defaults, and
 validation as the dataclass. They construct the same policy and place it at the
 same FEM `ProblemIR` destination; they do not create a second policy schema.
 
@@ -220,9 +223,9 @@ The Python-to-IR boundary is:
 
 | Python surface | Canonical serialized value | ProblemIR / plan destination |
 |---|---|---|
-| `FemLinearSolverPolicy.to_ir()` | Mapping with `solver`, `preconditioner`, `rtol`, `max_iterations`, and `print_level`; includes `atol` only when non-`None`. | Policy fragment; not a complete `ProblemIR`. |
+| `FemLinearSolverPolicy.to_ir()` | Mapping with `solver`, `preconditioner`, `rtol`, `max_iterations`, `print_level` and `gpu_strategy`. Includes `atol` only when non-`None`. | Policy fragment; not a complete `ProblemIR`. |
 | `FEM.demag_solver_policy` | The `to_ir()` mapping nested under the FEM hint. | `backend_policy.discretization_hints.fem.demag_solver_policy` → `FemHintsIR.demag_solver_policy` → `FemPlanIR.demag_solver_policy` |
-| `fm.fem_demag_solver(...)` / `study.fem_demag_solver(...)` | Same six fields and normalization as `FemLinearSolverPolicy`. | Same FEM hint path above. |
+| `fm.fem_demag_solver(...)` / `study.fem_demag_solver(...)` | Same seven fields and normalization as `FemLinearSolverPolicy`. | Same FEM hint path above. |
 | `fm.threads(cpu_threads)` / `study.threads(cpu_threads)` | Requested count in runtime selection metadata. | `problem_meta.runtime_metadata.runtime_selection.cpu_threads`; runner provenance separately reports resolved CPU and observed native FEM OpenMP counts when available. |
 
 Each policy field maps to the corresponding nested IR key:
@@ -235,6 +238,11 @@ Each policy field maps to the corresponding nested IR key:
 | `FemLinearSolverPolicy.atol` | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.max_iterations` | `backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations` |
 | `FemLinearSolverPolicy.print_level` | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
+| `FemLinearSolverPolicy.gpu_strategy` | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
+
+Legacy policy JSON without `gpu_strategy` is read as `"auto"`. An explicit
+strategy remains a request until resolution. This field does not select
+a GPU or certify device execution.
 
 ### 4.3 Planner and capability-matrix impact
 
@@ -262,16 +270,18 @@ policy = fm.FemLinearSolverPolicy(
     atol=None,
     max_iterations=500,
     print_level=0,
+    gpu_strategy="auto",
 )
 
 # %% Inspect this object's canonical IR fragment; no solver is run
-print(policy.to_ir())
+import json
+print(json.dumps(policy.to_ir()))
 ```
 
 The output is the actual policy fragment produced by the example above:
 
 ```json
-{"solver": "CG", "preconditioner": "AMG", "rtol": 1e-08, "max_iterations": 500, "print_level": 0}
+{"solver": "CG", "preconditioner": "AMG", "rtol": 1e-08, "max_iterations": 500, "print_level": 0, "gpu_strategy": "auto"}
 ```
 
 `atol=None` is omitted by `to_ir()`. A positive value is serialized under
@@ -377,9 +387,8 @@ only when all of the following hold:
 - convergence is established by a concrete solver report or by an independent
   residual certificate; termination alone is insufficient,
 - the reported residual is finite and non-negative,
-- the reported residual satisfies the configured relative tolerance, or the
-  solver explicitly reports convergence through the configured positive
-  absolute tolerance,
+- a valid relative residual meets the configured relative tolerance, or a
+  valid absolute residual meets the enabled positive absolute tolerance,
 - the iteration count is non-negative and does not exceed `max_iterations`.
 
 An independent certificate must also satisfy the configured residual threshold
@@ -394,17 +403,40 @@ solver kind, iteration count, residual, relative/absolute tolerance, and
 maximum iterations. Last-attempt iteration/residual telemetry remains
 available for diagnosis, but the failed field is never current solver state.
 
+The CPU Fredkin–Koehler (FK) implementation calls the same sparse solver
+for the gauged Neumann system and the Dirichlet correction. The HYPRE
+branch recomputes the Euclidean residual on the host for both systems.
+For the modified algebraic rows it uses the matrix and load passed to
+the solve. The sign of the residual is immaterial to its norm. When the
+load norm is nonzero, the relative residual is the residual norm divided
+by that norm. At zero load the implementation uses the absolute norm
+directly in that comparison. This convention is specific to the solver.
+The units of the unscaled Poisson system in section 2.2 do not transfer
+unchanged to identity rows that impose a potential.
+
 For the CPU Fredkin–Koehler Dirichlet correction, a mesh with all nodes
 on the boundary can start at the exact imposed solution. When HYPRE returns
-zero iterations, recompute the residual using the original host matrix,
-the candidate and the right-hand side. Check that the norms are finite and
-apply the same residual thresholds and iteration cap before publication.
+zero iterations and the norms of the load, candidate and residual are
+finite, the CPU solver marks the residual as independently checked.
+The shared validator still applies the configured residual thresholds
+and iteration cap before publication.
 A solver flag left unset in this case cannot by itself invalidate an
 independent residual check. The regression in
 `backends/fem/tests/demag_fem_bem_contract.cpp` uses nonzero Dirichlet data
 and a unit matrix, alongside a failed iteration with no publication.
 This preserves the existing field model and the Python and ProblemIR solver
 settings. It has no effect on a CUDA execution decision.
+
+The native gate is `fem_demag_fem_bem_contract` in the
+`accepted-control-cpu` profile. Require `FULLMAG_HAS_MFEM_STACK` and
+`MFEM_USE_MPI` for the exact-initial-guess case. Its GMRES/Jacobi
+fixture uses four nonzero prescribed values, checks zero iterations,
+zero residual and an unchanged solution. The separate CG/Jacobi
+fixture requires rejection after one iteration and leaves the caller's
+buffer intact. The profile requires the post-assertion marker
+`PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual`.
+These are required checks. This source review supplies no new run or
+device evidence.
 
 #### Independent GPU residual check and qualification boundary
 
@@ -1065,7 +1097,7 @@ managed-runtime qualification.
 
 | Claim | Repository path | Symbol | Responsibility | Lane | Test or evidence status | Immutable source |
 |---|---|---|---|---|---|---|
-| Public policy defaults, validation, and object IR | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class FemLinearSolverPolicy` | Defines the six policy fields and omits `atol` when `None`. | FEM CPU/GPU API | Source and object lowering checked for this page. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/src/fullmag/model/discretization.py#L160) |
+| Public policy defaults, validation, and object IR | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class FemLinearSolverPolicy` | Defines the seven policy fields and omits `atol` when `None`. | FEM CPU/GPU API | Source and object lowering checked for this page. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/src/fullmag/model/discretization.py#L160) |
 | Positive tolerance validation | `packages/fullmag-py/src/fullmag/_validation.py` | `require_positive` | Converts a numeric value and rejects nonfinite or nonpositive tolerances. | FEM CPU/GPU API | Source-visible. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/src/fullmag/_validation.py#L261) |
 | FEM policy container | `packages/fullmag-py/src/fullmag/model/discretization.py` | `class FEM` | Places the optional policy in FEM discretization hints. | FEM CPU/GPU API | Source-visible; no runtime claim. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/src/fullmag/model/discretization.py#L476) |
 | Study-level authoring | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Provides `study.threads(...)` and `study.fem_demag_solver(...)` wrappers. | FEM authoring/runtime intent | Source-visible; no run is constructed by the policy example. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/src/fullmag/world.py#L5989) |
@@ -1098,3 +1130,10 @@ managed-runtime qualification.
 | native-linear-iteration-work | `backends/fem/cpu/mfem/interactions/demag_poisson_runtime.hpp` | `note_successful_demag_linear_iterations` | Saturating sum of successfully certified/recovered linear work. | FEM CPU/GPU | Numeric and rollback regressions added; execution pending. | Unpublished task candidate. |
 | native-openmp-runtime | `backends/fem/tests/cpu_threads_contract.cpp` | `class ScopedOpenMpRuntimeState` | Probe the library runtime setters after seeding distinct OpenMP control values. | FEM CPU/GPU host control | Existing package defect confirmed; corrected runtime test pending. | Unpublished task candidate. |
 | mfem-element-parallel-policy | `backends/fem/cpu/mfem/runtime/element_parallel_policy.hpp` | `mfem_shared_element_evaluation_parallel_safe` | Require thread-safe MFEM scratch before parallel element evaluation. | FEM CPU host element kernels | Provider flags inspected; runtime parity pending. | Unpublished task candidate. |
+| fk-solves | `backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp` | `context_compute_demag_fem_bem` | Routes both the gauged Neumann solve and the Dirichlet correction through the shared sparse solver. | FEM CPU | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp#L30) |
+| fk-candidate | `backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp` | `solve_demag_fem_bem_sparse_system` | Recomputes the host residual after HYPRE, marks eligible zero-iteration candidates and validates before publication. | FEM CPU | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp#L187) |
+| fk-test | `backends/fem/tests/demag_fem_bem_contract.cpp` | `main` | Runs the exact nonzero Dirichlet case with MPI and the one-iteration rejection without publishing a failed solution. | FEM CPU test | Required test, not run here | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/demag_fem_bem_contract.cpp#L1269) |
+| fk-gate | `scripts/ci/run_fem_positive_mass_contract.py` | `_execute_contract` | Checks native test results against the selected contract profile and required markers. | CI | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/scripts/ci/run_fem_positive_mass_contract.py#L1117) |
+| solver-policy-ir | `crates/fullmag-ir/src/study.rs` | `FemLinearSolverPolicy` | Stores the GPU strategy and defaults omitted legacy values to auto. | IR | Source reviewed | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L1199) |
+| solver-policy-legacy-test | `crates/fullmag-ir/src/study.rs` | `legacy_fem_linear_solver_policy_json_defaults_gpu_strategy_to_auto` | Requires legacy policy JSON to load with the automatic GPU strategy. | IR test | Required test, not run here | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L3655) |
+| solver-policy-python-test | `packages/fullmag-py/tests/test_api.py` | `test_fem_linear_solver_policy_gpu_strategy_roundtrip_and_validation` | Covers the four GPU strategy names, script round-trip, invalid values and canonical lowering. | Python test | Required test, not run here | [source](https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_api.py#L11664) |
