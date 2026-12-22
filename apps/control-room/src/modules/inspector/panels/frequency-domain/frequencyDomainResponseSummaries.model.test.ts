@@ -29,6 +29,26 @@ describe("buildFrequencyResponseSolverDiagnosticsSummary", () => {
     expect(summary.maxRelativeResidual).toContain("2.5");
   });
 
+  it("parses real native solver.v1.json field names and treats gpu_direct_policy_auto_selected_cudss as non-fallback", () => {
+    const summary = buildFrequencyResponseSolverDiagnosticsSummary(
+      {
+        resolved_solver_method: "gpu_sparse_direct",
+        direct_solver_package: "cudss",
+        validation_fallback_used: false,
+        solver_fallback_reason: "gpu_direct_policy_auto_selected_cudss",
+        completed_frequency_point_count: 5,
+        requested_frequency_point_count: 5,
+        max_magnetic_relative_residual_l2: 1.2e-10,
+      },
+      [],
+    );
+
+    expect(summary.solverAlgorithm).toBe("gpu_sparse_direct (cudss)");
+    expect(summary.fallbackStatus).toBe("none");
+    expect(summary.convergenceStatus).toBe("5/5 converged");
+    expect(summary.maxRelativeResidual).toContain("1.2");
+  });
+
   it("defaults cleanly when diagnostics payload is absent", () => {
     const summary = buildFrequencyResponseSolverDiagnosticsSummary(null, []);
     expect(summary).toEqual({

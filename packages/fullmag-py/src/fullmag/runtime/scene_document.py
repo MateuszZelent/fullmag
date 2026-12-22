@@ -1717,7 +1717,7 @@ def _fdm_default_cell_from_grid_shape(
         counts.append(count)
 
     from fullmag.model.domain_frame import geometry_bounds
-    from fullmag.runtime.script_builder.direct_problem import _build_shape
+    from fullmag.runtime.script_builder.authoring_doc import build_shape_from_scene_object
 
     root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
 
@@ -1749,7 +1749,7 @@ def _fdm_default_cell_from_grid_shape(
             magnetic_bounds.append((bounds_min, bounds_max))
             continue
         try:
-            shape = _build_shape(entry, source_root=root)
+            shape = build_shape_from_scene_object(entry, source_root=root)
             shape_bounds = geometry_bounds(shape, source_root=root)
         except Exception as exc:
             raise ValueError(
@@ -2519,6 +2519,94 @@ def builder_overrides_from_scene_document(
                 "eigen_equilibrium_artifact": stage.get("eigen_equilibrium_artifact") or stage.get("equilibrium_artifact") or None,
                 "frequency_equilibrium_source": stage.get("frequency_equilibrium_source") or stage.get("equilibrium_source") or None,
                 "frequency_equilibrium_artifact": stage.get("frequency_equilibrium_artifact") or stage.get("equilibrium_artifact") or None,
+                "frequency_values_hz": (
+                    copy.deepcopy(stage.get("frequency_values_hz"))
+                    if stage.get("frequency_values_hz") not in (None, "")
+                    else copy.deepcopy(stage.get("frequencies_hz"))
+                ),
+                "frequency_excitation_field_au_per_m": (
+                    copy.deepcopy(stage.get("frequency_excitation_field_au_per_m"))
+                    if stage.get("frequency_excitation_field_au_per_m") not in (None, "")
+                    else copy.deepcopy(stage.get("excitation_field_au_per_m"))
+                ),
+                "frequency_excitation_phase_rad": _number_or_none(
+                    stage.get("frequency_excitation_phase_rad")
+                    if stage.get("frequency_excitation_phase_rad") not in (None, "")
+                    else stage.get("excitation_phase_rad")
+                ),
+                "frequency_excitation_spatial_profile": (
+                    copy.deepcopy(stage.get("frequency_excitation_spatial_profile"))
+                    if isinstance(stage.get("frequency_excitation_spatial_profile"), dict)
+                    else (
+                        copy.deepcopy(stage.get("excitation_spatial_profile"))
+                        if isinstance(stage.get("excitation_spatial_profile"), dict)
+                        else None
+                    )
+                ),
+                "frequency_include_demag": (
+                    bool(stage.get("frequency_include_demag"))
+                    if isinstance(stage.get("frequency_include_demag"), bool)
+                    else (
+                        bool(stage.get("include_demag"))
+                        if isinstance(stage.get("include_demag"), bool)
+                        else None
+                    )
+                ),
+                "frequency_observable": stage.get("frequency_observable") or stage.get("observable") or None,
+                "frequency_normalization": stage.get("frequency_normalization") or stage.get("normalization") or None,
+                "frequency_magnetostatic_bc": stage.get("frequency_magnetostatic_bc") or stage.get("magnetostatic_bc") or None,
+                "frequency_solver_method": stage.get("frequency_solver_method") or stage.get("solver_method") or None,
+                "frequency_solver_preconditioner": stage.get("frequency_solver_preconditioner") or stage.get("solver_preconditioner") or None,
+                "frequency_solver_rtol": _number_or_none(
+                    stage.get("frequency_solver_rtol")
+                    if stage.get("frequency_solver_rtol") not in (None, "")
+                    else stage.get("solver_rtol")
+                ),
+                "frequency_solver_max_iterations": _int_or_none(
+                    stage.get("frequency_solver_max_iterations")
+                    if stage.get("frequency_solver_max_iterations") not in (None, "")
+                    else stage.get("solver_max_iterations")
+                ),
+                "frequency_solver_restart_iterations": _int_or_none(
+                    stage.get("frequency_solver_restart_iterations")
+                    if stage.get("frequency_solver_restart_iterations") not in (None, "")
+                    else stage.get("solver_restart_iterations")
+                ),
+                "frequency_k_vector": (
+                    copy.deepcopy(stage.get("frequency_k_vector"))
+                    if stage.get("frequency_k_vector") not in (None, "")
+                    else copy.deepcopy(stage.get("k_vector"))
+                ),
+                "frequency_k_sampling": (
+                    copy.deepcopy(stage.get("frequency_k_sampling"))
+                    if isinstance(stage.get("frequency_k_sampling"), dict)
+                    else (
+                        copy.deepcopy(stage.get("k_sampling"))
+                        if isinstance(stage.get("k_sampling"), dict)
+                        else None
+                    )
+                ),
+                "frequency_k_path": stage.get("frequency_k_path") or stage.get("k_path") or None,
+                "frequency_spin_wave_bc": (
+                    stage.get("frequency_spin_wave_bc")
+                    or stage.get("spin_wave_bc")
+                    or (stage.get("bc") if isinstance(stage.get("bc"), str) else None)
+                    or None
+                ),
+                "frequency_spin_wave_bc_config": (
+                    copy.deepcopy(stage.get("frequency_spin_wave_bc_config"))
+                    if isinstance(stage.get("frequency_spin_wave_bc_config"), dict)
+                    else (
+                        copy.deepcopy(stage.get("spin_wave_bc_config"))
+                        if isinstance(stage.get("spin_wave_bc_config"), dict)
+                        else (
+                            copy.deepcopy(stage.get("bc"))
+                            if isinstance(stage.get("bc"), dict)
+                            else None
+                        )
+                    )
+                ),
+                "frequency_calculation_mode": stage.get("frequency_calculation_mode") or stage.get("calculation_mode") or None,
                 "eigen_normalization": stage.get("eigen_normalization") or None,
                 "eigen_target_frequency": _number_or_none(stage.get("eigen_target_frequency")),
                 "eigen_frequency_min": _number_or_none(stage.get("eigen_frequency_min")),
@@ -2558,6 +2646,7 @@ def builder_overrides_from_scene_document(
                         "eigen_equilibrium_mechanics", "eigen_mechanical_damping_policy",
                         "frequency_include_mechanics", "frequency_equilibrium_mechanics",
                         "frequency_mechanical_damping_policy", "frequency_damping_policy",
+                        "damping_policy",
                         "stage_id", "enabled",
                         "field_min_mT", "field_max_mT", "field_step_mT", "field_values_mT",
                         "field_unit_provenance", "direction", "orientation",

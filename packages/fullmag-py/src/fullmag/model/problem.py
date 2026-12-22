@@ -3478,13 +3478,11 @@ class Problem:
             }
             _ELASTIC_ONLY_RESPONSE_OBS = {
                 "u_complex",
-                "phi_e_complex",
                 "strain_complex",
                 "stress_complex",
                 "absorbed_power_density",
                 "response_amplitude",
                 "response_phase",
-                "mode_hybridization_index",
             }
             _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma", "phi_e"}
             for out in getattr(self.study, "outputs", ()):

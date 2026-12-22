@@ -4889,7 +4889,7 @@ class EigenmodesStageSpec:
     equilibrium_source: str = "relax"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "ignore"
+    damping_policy: str = "include"
     k_vector: tuple[float, float, float] | None = None
     k_sampling: object | None = None
     bias_field_sweep: BiasFieldSweep | None = None
@@ -4983,7 +4983,7 @@ class FrequencyResponseStageSpec:
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "ignore"
+    damping_policy: str = "include"
     k_vector: tuple[float, float, float] | None = None
     k_sampling: object | None = None
     bc: str | dict[str, object] = "free"
@@ -5530,7 +5530,7 @@ def frequency_response_stage(
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
-    damping_policy: str = "ignore",
+    damping_policy: str = "include",
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bc: str | dict[str, object] = "free",
@@ -7943,6 +7943,7 @@ class StudyStagesBuilder:
         self,
         *,
         frequencies_hz: Sequence[float],
+        stage_id: str | None = None,
         excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
         excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
@@ -7952,7 +7953,7 @@ class StudyStagesBuilder:
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
-        damping_policy: str = "ignore",
+        damping_policy: str = "include",
         k_vector: tuple[float, float, float] | None = None,
         k_sampling: object | None = None,
         bc: str | dict[str, object] = "free",
@@ -7993,7 +7994,12 @@ class StudyStagesBuilder:
                 include_mechanics=include_mechanics,
                 equilibrium_mechanics=equilibrium_mechanics,
                 mechanical_damping_policy=mechanical_damping_policy,
-            )
+            ),
+            **(
+                {"stage_id": stage_id}
+                if stage_id is not None
+                else {}
+            ),
         )
 
     def add_frequency_response_stage(self, **kwargs: object) -> "StudyStagesBuilder":
@@ -10919,7 +10925,7 @@ def frequency_response(
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
-    damping_policy: str = "ignore",
+    damping_policy: str = "include",
     k_vector: tuple[float, float, float] | None = None,
     k_sampling: object | None = None,
     bc: str | dict[str, object] = "free",

@@ -2493,13 +2493,14 @@ class ProblemApiTests(unittest.TestCase):
     def test_frequency_response_lowers_to_first_class_study_ir(self) -> None:
         problem = replace(
             self._build_problem(),
-            energy=[fm.Exchange()],
+            energy=[fm.Exchange(), fm.Demag()],
             study=fm.FrequencyResponse(
                 outputs=[fm.SaveResponse("susceptibility_tensor")],
                 frequencies_hz=[1.0e9, 2.0e9],
                 excitation_field_au_per_m=(0.0, 0.0, 2.5),
                 excitation_phase_rad=0.125,
-                include_demag=False,
+                include_demag=True,
+                spin_wave_bc="periodic",
                 magnetostatic_bc="periodic_airbox_k0",
                 k_sampling=fm.KPoint("Gamma", (0.0, 0.0, 0.0)),
                 damping_policy="include",
@@ -2510,7 +2511,7 @@ class ProblemApiTests(unittest.TestCase):
         self.assertEqual(ir["study"]["kind"], "frequency_response")
         self.assertEqual(ir["study"]["operator"], {
             "kind": "linearized_llg",
-            "include_demag": False,
+            "include_demag": True,
         })
         self.assertEqual(ir["study"]["equilibrium"], {"kind": "provided"})
         self.assertEqual(ir["study"]["magnetostatic_bc"], "periodic_airbox_k0")
@@ -6530,14 +6531,14 @@ class ProblemApiTests(unittest.TestCase):
     def test_builder_rewrite_preserves_frequency_response_stage_and_output(self) -> None:
         problem = replace(
             self._build_problem(),
-            energy=[fm.Exchange()],
+            energy=[fm.Exchange(), fm.Demag()],
             discretization=None,
             study=fm.FrequencyResponse(
                 outputs=[fm.SaveResponse("susceptibility_tensor")],
                 frequencies_hz=[1.0e9, 2.0e9],
                 excitation_field_au_per_m=(0.0, 0.0, 2.5),
                 excitation_phase_rad=0.25,
-                include_demag=False,
+                include_demag=True,
                 magnetostatic_bc="periodic_airbox_k0",
                 k_vector=(0.0, 0.0, 0.0),
                 damping_policy="include",

@@ -3590,14 +3590,22 @@ fn prepare_live_accepted_with_session_dir(
                 "gpu" => Some("gpu"),
                 _ => None,
             };
-            crate::accepted_fem_frequency_response_worker::validate_native_runtime(
-                problem,
-                execution_plan,
-                expected_native_device,
-            )
-            .map_err(|error| unsupported(error.to_string()))?;
+            let resolved_fr_device =
+                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
+                    problem,
+                    execution_plan,
+                    expected_native_device,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
+            if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                && step.inputs.is_empty()
+            {
+                return Err(unsupported(
+                    "accepted driven response with equilibrium='relax' requires a preceding Relax step input in the Study".into(),
+                ));
+            }
             if !matches!(step.acceptance, fullmag_authoring::StudyAcceptancePolicy::Any)
                 || initial_state.is_some()
                 || solver_profile.is_some()
@@ -3608,13 +3616,23 @@ fn prepare_live_accepted_with_session_dir(
                     "accepted driven response requires Any acceptance and its captured equilibrium M0 (provided or from a preceding Relax stage), without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
-            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(plan, Default::default())
+            let preflight_plan_cow = if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState {
+                let mut cloned = plan.clone();
+                cloned.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(plan)
+            };
+            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(&preflight_plan_cow, Default::default())
                 .map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
             spectral_outputs_derived |= step.outputs.is_empty();
             bind_live_frequency_response_outputs(step, count)
                 .map_err(|error| unsupported(error.to_string()))?;
             let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing response resource budget"))?;
+            if resolved_fr_device == "gpu" {
+                budget.gpu_memory_bytes = budget.gpu_memory_bytes.max(1);
+            }
             let multiply = |value: u64, factor| value.checked_mul(factor)
                 .ok_or_else(|| unsupported("frequency response reserve overflow".into()));
             budget.memory_bytes = budget.memory_bytes.max(multiply(estimate.peak_working_bytes_upper_bound, 2)?)
