@@ -18278,8 +18278,20 @@ export interface components {
             e_tot_j?: number | null;
             /** Format: double */
             e_zeeman_j?: number | null;
+            /** Format: int32 */
+            hessian_applications?: number | null;
+            /**
+             * Format: double
+             * @description Smallest eigenvalue of the tangent-space energy Hessian, in field units.
+             */
+            lambda_min_apm?: number | null;
+            /** Format: double */
+            lambda_residual_apm?: number | null;
+            /** Format: double */
+            lambda_tolerance_apm?: number | null;
             /** Format: double */
             max_torque?: number | null;
+            stability_verdict?: string | null;
         };
         HysteresisSupervisorEventSchema: {
             action: string;
@@ -18347,9 +18359,17 @@ export interface components {
             saddle_escapes?: number;
             /** Format: int64 */
             saddle_probes?: number;
+            /** Format: int64 */
+            saddles_detected?: number;
             schema_version?: string;
             /** Format: int64 */
             solver_escalations?: number;
+            stability_test_qualified?: boolean;
+            stability_test_unavailable_reason?: string | null;
+            /** Format: int64 */
+            stability_tests?: number;
+            /** Format: int64 */
+            stability_undetermined?: number;
             /** Format: int64 */
             step_grows?: number;
             /** Format: int64 */
