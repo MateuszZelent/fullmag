@@ -98,7 +98,7 @@ The driven-response solver tree is:
 
 | Engine | Role |
 |---|---|
-| `dense_reference` | Reserved for a tiny oracle for signs, scaling, residuals and Schur equivalence. The runner has no dense assembly of the linearized LLG operator, so an explicit request is rejected. |
+| `dense_reference` | Tiny oracle for signs, scaling, residuals, Schur equivalence, and CI fixtures. It is not production execution. |
 | `cpu_sparse_direct` | CPU assembled sparse real-split or complex direct solve per frequency. This is the first missing production fallback and diagnostic baseline after the layout split. |
 | `full_coupled_field_split` | Full block solve for coupled `delta_m` and auxiliary fields such as `delta_phi`; preferred core path for robust periodic-airbox demag. |
 | `schur_reduced` | Matrix-free reduced system used only after full-vs-Schur certification passes. It is a fast path, not the single source of truth. |

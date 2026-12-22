@@ -9077,6 +9077,8 @@ fn with_cpu_parallelism<T>(
 where
     T: Send,
 {
+    #[cfg(test)]
+    let f = frequency_response::lifecycle_test_oscillator::inherit_on_worker(f);
     use std::sync::Mutex;
     static CACHED_POOL: Mutex<Option<(usize, rayon::ThreadPool)>> = Mutex::new(None);
 

@@ -29,18 +29,32 @@ thread_local! {
 
 /// Routes `solver_method=dense_reference` on this thread to the oscillator
 /// until the guard is dropped.
-pub(crate) struct LifecycleTestOscillatorGuard(());
+pub(crate) struct LifecycleTestOscillatorGuard {
+    previous: bool,
+}
 
 impl LifecycleTestOscillatorGuard {
     pub(crate) fn enable() -> Self {
-        ENABLED.with(|enabled| enabled.set(true));
-        Self(())
+        Self {
+            previous: ENABLED.with(|enabled| enabled.replace(true)),
+        }
     }
 }
 
 impl Drop for LifecycleTestOscillatorGuard {
     fn drop(&mut self) {
-        ENABLED.with(|enabled| enabled.set(false));
+        ENABLED.with(|enabled| enabled.set(self.previous));
+    }
+}
+
+/// Carries the calling thread's opt-in to the worker thread that runs `work`.
+pub(crate) fn inherit_on_worker<T>(
+    work: impl FnOnce() -> T + Send,
+) -> impl FnOnce() -> T + Send {
+    let enabled = ENABLED.with(Cell::get);
+    move || {
+        let _guard = enabled.then(LifecycleTestOscillatorGuard::enable);
+        work()
     }
 }
 
