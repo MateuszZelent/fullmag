@@ -33,6 +33,20 @@ describe("stage recovery presentation", () => {
       .not.toContain("unpreconditioned gradient");
   });
 
+  it("keeps a restored but unconverged state distinct from an equilibrium for FMR", () => {
+    const message = stageRecoveryMessage(
+      "projected-gradient BB relaxation failed Armijo line search after 40 backtracks; previous state restored; " +
+      "armijo_device=cpu accepted_step=177 armijo_reason=non_descent raw_gradient_restart=1 " +
+      "rejected_attempts=42 current_torque_apm=0.20456350234731094 torque_tolerance_apm=0.003",
+    );
+    expect(message).toContain("step was 177");
+    expect(message).toContain("0.20456 A/m");
+    expect(message).toContain("0.003 A/m");
+    expect(message).toContain("restored the previous state");
+    expect(message).toContain("Do not use this state as the equilibrium for FMR");
+    expect(stageRecoveryMessage("session store writer is busy")).not.toContain("FMR");
+  });
+
   it("distinguishes unchanged trials, energy bounds and unsuccessful rollback", () => {
     const gpu = "GPU nonlinear-CG failed Armijo line search after 90 backtracks; ";
     expect(stageRecoveryMessage(gpu + "armijo_reason=uncertain")).toContain("overlaps");

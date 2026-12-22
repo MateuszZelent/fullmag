@@ -68,7 +68,7 @@ function armijoRecoveryMessage(message: string): string | null {
   if (/\bprevious (?:device )?state restored\b/i.test(diagnostic)) {
     parts.push("The solver restored the previous state.");
   }
-  parts.push("Equilibrium is unconfirmed. Review the torque history and solver settings before retrying.");
+  parts.push("Equilibrium is unconfirmed. Do not use this state as the equilibrium for FMR. Review the torque history and field accuracy before retrying.");
   return parts.join(" ");
 }
 
