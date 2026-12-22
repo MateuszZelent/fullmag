@@ -1,7 +1,7 @@
 # Thermal Brown noise
 
 - Status: canonical interaction note for the public four-lane stochastic thermal-field contract
-- Last updated: 2026-12-06
+- Last updated: 2026-12-22
 - Public owner: `public_docs/site/physics/interactions/thermal-noise/index.md`
 - Python owner: `public_docs/site/python-api/interactions/thermal-noise.md`
 
@@ -122,6 +122,49 @@ fixed-step Heun integration, reusing the same draw $\mathbf H_{\mathrm{therm},i}
 across predictor and corrector stages yields the Stratonovich equilibrium
 interpretation tested against Boltzmann equipartition across all four lanes.
 
+The draws are independent between Cartesian components, degrees of freedom and
+accepted intervals:
+
+```{math}
+:label: eq-thermal-independence
+\left\langle \xi_{i,k}^{\,n}\,\xi_{j,l}^{\,m}\right\rangle
+=\delta_{ij}\,\delta_{kl}\,\delta_{nm}.
+```
+
+The factor $\delta_{nm}$ is a condition on the random streams. The variance of
+one step does not test it. Its observable consequence is the covariance of the
+impulse accumulated over $N$ accepted intervals,
+
+```{math}
+:label: eq-thermal-impulse
+\mathbf J_i=\sum_{n=0}^{N-1}\mathbf H_{\mathrm{therm},i}^{\,n}\,\Delta t_n,
+\qquad
+\left\langle J_{i,k}\,J_{i,l}\right\rangle
+=\delta_{kl}\sum_{n=0}^{N-1}\left(\sigma_i^{\,n}\right)^2\Delta t_n^2 .
+```
+
+The FDM CUDA lanes draw from cuRAND `Philox4x32-10`. The offset argument of
+`curand_init` counts single 32-bit outputs, and one three-component FP64 draw
+consumes several of them. Using the accepted-interval index as that offset
+therefore makes consecutive intervals reuse the same words. Each interval
+instead receives its own 64-bit generator key,
+
+```{math}
+:label: eq-thermal-stream-key
+K_n=\mathcal S\!\left(s\oplus(n+1)\,\varphi_{64}\right),
+\qquad
+\varphi_{64}=\mathtt{0x9E3779B97F4A7C15},
+```
+
+with the cell index as the Philox subsequence and offset zero. The product is
+taken modulo $2^{64}$. $\mathcal S$ is the SplitMix64 finalizer, which is
+bijective, and $\varphi_{64}$ is odd, so different intervals of one seed have
+different keys. The single exception is the zero key, which is replaced by
+$\varphi_{64}$. When a stream needs a second index, such as a layer or a
+half-kick of the mechanical Langevin bath, that index is mixed first and its
+result replaces $s$. Combining both products in one exclusive-or would give
+equal keys to different index pairs.
+
 There is no current deterministic thermal energy term:
 
 ```{math}
@@ -155,6 +198,16 @@ E_{\mathrm{therm}}\ \text{is not defined by the public interaction contract};
 | $i$ | FDM cell or FEM node index | $1$ |
 | $n$ | accepted stochastic interval index | $1$ |
 | $k$ | Cartesian component index | $1$ |
+| $j$ | second FDM cell or FEM node index | $1$ |
+| $l$ | second Cartesian component index in a covariance; layer index in $\Delta z_l$ | $1$ |
+| $m$ | second accepted interval index | $1$ |
+| $\delta_{ij}$ | Kronecker delta, also used for component and interval indices | $1$ |
+| $N$ | number of accumulated accepted intervals | $1$ |
+| $\mathbf J_i$ | thermal field impulse accumulated over $N$ intervals | $\mathrm{A\,s\,m^{-1}}$ |
+| $s$ | resolved nonzero 64-bit thermal seed | $1$ |
+| $K_n$ | 64-bit Philox key of accepted interval $n$ | $1$ |
+| $\mathcal S$ | SplitMix64 finalizer on 64-bit integers | $1$ |
+| $\varphi_{64}$ | odd 64-bit SplitMix64 increment | $1$ |
 | $\mathcal A$ | active magnetic FDM-cell set or FEM magnetic-node mask | $1$ |
 | $\Delta x,\Delta y,\Delta z_l$ | FDM cell lateral dimensions and layer-$l$ thickness | $\mathrm{m}$ |
 | $E_{\mathrm{therm}}$ | deliberately absent standalone deterministic thermal energy | $\mathrm{J}$ |
@@ -193,7 +246,7 @@ paths.
 | Solver family | Execution backend | Status | Implemented realization and qualification boundary |
 |---|---|---|---|
 | FDM | CPU | partial | FP64 counter-based `splitmix64` + Box–Muller field across single-grid and variable-$\Delta z_l$ multilayer stacks (`three_d` and `dense`) with fixed-step Heun and per-cell `ms_field`/`alpha_field`; Boltzmann equipartition FDT and B5 300 K Voronoi vortex tests pass in development builds; `validation_state` remains `unvalidated` pending managed release receipts. |
-| FDM | GPU | partial | CUDA FP64 (`demag_fp64.cu` single-grid and `multilayer_heun.cu` cuRAND Philox with SplitMix64 layer/step key isolation) executes fixed-step Heun thermal sLLG with per-cell `ms_field`/`alpha_field` and zero warm-step H2D/D2H transfers; multilayer FP32, `RK4`, `ABM3`, adaptive stepping, and `Relaxation` fail closed; `validation_state` remains `unvalidated`. |
+| FDM | GPU | partial | CUDA FP64 (`demag_fp64.cu` single-grid and `multilayer_heun.cu` cuRAND Philox, both with one SplitMix64 key per accepted interval) executes fixed-step Heun thermal sLLG with per-cell `ms_field`/`alpha_field` and zero warm-step H2D/D2H transfers; multilayer FP32, `RK4`, `ABM3`, adaptive stepping, and `Relaxation` fail closed; `validation_state` remains `unvalidated`. |
 | FEM | CPU | partial | Native MFEM CPU nodal Brown sampler (`std::mt19937_64`) consumes lumped/variational DG0 $W_i$ across Tet4, Prism6 (`mixed_certificate_v3`), and mixed P1 topologies in FP64 dynamics; accepts `H_therm` output; `Relaxation`/`Eigenmodes` reject fail-closed; `validation_state` remains `unvalidated`. |
 | FEM | GPU | partial | `CAP-THERM-GPU-001` lifted for **dynamic FP64 fixed-step Heun** on Tet4 and `mixed_certificate_v3` Prism6 MTJ stacks via deterministic `splitmix64` Box–Muller (`thermal_kernels.cu`) using uploaded `ms_weighted_node_volumes` with zero hot-loop host transfers and zero CPU fallback; FP32, GPU adaptive thermal, and `Relaxation`/`Eigenmodes` fail closed; `validation_state` remains `unvalidated`. |
 
@@ -377,7 +430,7 @@ units or volume definitions:
 - **Python & `ProblemIR`**: `packages/fullmag-py/src/fullmag/model/energy.py` (`class ThermalNoise`) and `packages/fullmag-py/src/fullmag/model/problem.py` (`class Problem`) validate temperature and seed constraints and lower into `crates/fullmag-ir/src/study.rs` (`EnergyTermIR`, `ThermalSeedConfig`).
 - **Planners & runtime scope**: `crates/fullmag-plan/src/fdm.rs` (`plan_fdm`, `plan_fdm_multilayer`) and `crates/fullmag-plan/src/fem.rs` (`plan_fem`) resolve `ThermalSeedConfig` and enforce fixed-step FP64 / GPU / adaptive / relaxation legality; `crates/fullmag-plan/src/mesh.rs` (`mixed_p1_v3_scope_failed_predicates`) and `crates/fullmag-runner/src/lib.rs` (`validate_and_check_mixed_v3_runtime_scope`) enforce identical dynamic fixed-step rules for `mixed_certificate_v3` MTJ stacks, paired with `backends/fem/core/fem_mesh.cpp` (`validate_supported_physics_topology`).
 - **Provenance**: `crates/fullmag-runner/src/artifacts.rs` (`thermal_execution_provenance`) records `requested_seed_policy`, `resolved_seed_policy`, `resolved_seed`, and `accepted_interval_index`.
-- **FDM solvers**: `crates/fullmag-engine/src/fdm/cpu/fields.rs` (`thermal_field_add_into_step`, `thermal_field_add_into_soa`) implements counter-based SplitMix64 + Box–Muller across cell volumes; `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` (`combine_effective_field_fp64_kernel`) and `demag_fp32.cu` (`combine_effective_field_fp32_kernel`) execute single-grid CUDA; `backends/fdm/gpu/cuda/integrators/multilayer_heun.cu` (`generate_multilayer_thermal_noise_fp64_kernel`) executes variable-$\Delta z_l$ multilayer FP64 Philox thermal Heun with SplitMix64 per-layer/step keys and per-cell `ms_field`/`alpha_field`.
+- **FDM solvers**: `crates/fullmag-engine/src/fdm/cpu/fields.rs` (`thermal_field_add_into_step`, `thermal_field_add_into_soa`) implements counter-based SplitMix64 + Box–Muller across cell volumes; `backends/fdm/gpu/cuda/runtime/thermal_stream.cuh` (`thermal_interval_key`) derives the Philox key of each accepted interval for every CUDA lane; `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` (`generate_thermal_noise_fp64_kernel`) and `demag_fp32.cu` (`generate_thermal_noise_fp32_kernel`) sample the single-grid field, which `combine_effective_field_fp64_kernel` and `combine_effective_field_fp32_kernel` add to the effective field; `backends/fdm/gpu/cuda/integrators/multilayer_heun.cu` (`generate_multilayer_thermal_noise_fp64_kernel`) executes variable-$\Delta z_l$ multilayer FP64 Philox thermal Heun with SplitMix64 per-layer/step keys and per-cell `ms_field`/`alpha_field`.
 - **FEM solvers**: `backends/fem/core/fem_element_quadrature_material.cpp` (`ms_weighted_nodal_mass`) computes variational DG0 $W_i$; CPU sampling uses `backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp` (`thermal_brown_sigma`), `thermal_brown_sampler.cpp` (`refresh_thermal_brown_field`), and `thermal_brown_field.cpp` (`add_thermal_brown_field`); GPU sampling uses `backends/fem/gpu/cuda/interactions/thermal/thermal_kernels.cu` (`fullmag_cuda_thermal_field_blocks`) dispatched via `backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu` (`gpu_rk_compute_thermal_field_contribution`).
 
 (validation)=
@@ -390,6 +443,19 @@ Development-build evidence in Milestone 3.3 spans five verification layers:
 3. **B5 300 K Voronoi vortex & Prism6 split-interface MTJ parity (`mtj_m3_3c_four_lane_thermal_fdt_b5.rs`):** Test `four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity` validates `Voronoi` + `ThermalNoise(300 K)` + `VortexCoreLocalEnergy` coexistence on multilayer FDM CPU/GPU and FEM Tet4 CPU/GPU plus 2-layer swept-prism (`mixed_certificate_v3`) `BrokenH1Robin` + `InterfaceCppSTT` + `ExternalCircuit` + `ThermalNoise(300 K)` on FEM CPU/GPU with zero CPU fallback.
 4. **C++ / CUDA native contracts:** `fem_mesh_contract` (positive + fail-closed `mixed_certificate_v3` thermal gates) and `thermal_brown_contract` (`PASS`) verify native invariants.
 5. **Fail-closed contract tests:** `m3_3b_multilayer_thermal_fail_closed_guards` and `four_lane_thermal_fail_closed_contract_guards` prove planner/runtime rejection for FP32, `RK4`/`ABM3`/adaptive multilayer & GPU thermal, `Relaxation`, `seed=0`, duplicate terms, and temperature conflicts.
+
+6. **Accumulated impulse of the single-grid CUDA lane (`examples/validation/fdm_gpu_thermal_noise_stream.py`):** The script integrates 4096 uncoupled macrospins for 200 fixed Heun steps on the executed CUDA lane, in FP64 and FP32, with the magnetization along each axis. It compares both transverse variances with {eq}`eq-thermal-impulse`, requires zero transverse correlation and zero mean drift within five standard errors, and checks bit-exact replay of a fixed seed.
+
+   | Executed lane, magnetization along $y$ | Correlation, step index as offset | Correlation, one key per interval | Acceptance bound |
+   |---|---|---|---|
+   | FDM CUDA FP64, RTX 4080 SUPER | $-0.974$ | $-0.010$ | $0.078$ |
+   | FDM CUDA FP32, RTX 4080 SUPER | $-0.985$ | $-0.035$ | $0.078$ |
+
+   In an exchange-coupled periodic $80\times80\times2\;\mathrm{nm}$ film at $300\;\mathrm{K}$ and zero field, six seeds with the overlapping streams rotated the mean magnetization by $-0.461\pm0.009\;\mathrm{rad}$ in $50\;\mathrm{ps}$. With one key per interval the rotation was $+0.012\pm0.012\;\mathrm{rad}$.
+
+Layers 1 and 2 do not detect overlapping streams. A single step contains no
+pair of intervals, and the equilibrium energy depends only weakly on the
+correlation between intervals.
 
 These development-build suites qualify the `implemented` FP64 fixed-step Heun
 execution capability (`CAP-THERM-GPU-001` resolved for dynamic fixed-step FP64),
@@ -405,6 +471,7 @@ receipts and full B5 $P_{\mathrm{rf}}^t$ RF sweep workflows in Control Room API 
 - `LLG+Brown` assumes constant $|M_s|$ and does not model longitudinal relaxation near the Curie temperature (requiring a separate LLB model).
 - Multilayer FDM FP32 thermal noise, `RK4`/`ABM3` multilayer thermal integration, FEM GPU adaptive thermal stepping, FEM GPU `FP32` thermal noise, and thermal `Relaxation`/`Eigenmodes` remain fail-closed.
 - CPU, CUDA FP64, CUDA FP32, and FEM lanes do not promise trajectory-wise bitwise equality for the same fixed seed; cross-lane parity is statistical (Boltzmann FDT and ensemble observables).
+- Single-grid FDM CUDA results at $T>0$ computed before 2026-12-22 used the accepted-interval index as the Philox offset. Consecutive intervals shared random words, the impulse covariance was anisotropic, and the magnetization drifted. Those results do not satisfy {eq}`eq-thermal-independence` and must be recomputed. Fixed-seed trajectories of this lane differ from the earlier ones. The multilayer FDM CUDA, FDM CPU and FEM lanes were not affected.
 - Formal source-bound managed release qualification receipts remain pending (`validation_state = "unvalidated"`).
 
 (scientific-bibliography)=
@@ -444,8 +511,11 @@ and verified code/test symbols.
 | Runtime thermal provenance | `crates/fullmag-runner/src/artifacts.rs` | `thermal_execution_provenance` | records `requested_seed_policy`, `resolved_seed_policy`, `resolved_seed`, `accepted_interval_index` |
 | FDM CPU SoA amplitude/RNG | `crates/fullmag-engine/src/fdm/cpu/fields.rs` | `thermal_field_add_into_soa` | cell-volume SplitMix64 + Box–Muller thermal field (SoA) |
 | FDM CPU step amplitude/RNG | `crates/fullmag-engine/src/fdm/cpu/fields.rs` | `thermal_field_add_into_step` | cell-volume SplitMix64 + Box–Muller thermal field (step-indexed AoS) |
-| FDM GPU single-grid FP64 | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `combine_effective_field_fp64_kernel` | CUDA FP64 Philox thermal composition (single-grid) |
-| FDM GPU single-grid FP32 | `backends/fdm/gpu/cuda/interactions/demag_fp32.cu` | `combine_effective_field_fp32_kernel` | CUDA FP32 Philox thermal composition (single-grid) |
+| FDM GPU interval key | `backends/fdm/gpu/cuda/runtime/thermal_stream.cuh` | `thermal_interval_key` | SplitMix64 key of one accepted interval, shared by all CUDA lanes |
+| FDM GPU single-grid FP64 sampling | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `generate_thermal_noise_fp64_kernel` | CUDA FP64 Philox thermal field (single-grid) |
+| FDM GPU single-grid FP64 addition | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `combine_effective_field_fp64_kernel` | adds the cached thermal field to `H_eff` |
+| FDM GPU single-grid FP32 sampling | `backends/fdm/gpu/cuda/interactions/demag_fp32.cu` | `generate_thermal_noise_fp32_kernel` | CUDA FP32 Philox thermal field (single-grid) |
+| FDM GPU single-grid FP32 addition | `backends/fdm/gpu/cuda/interactions/demag_fp32.cu` | `combine_effective_field_fp32_kernel` | adds the cached thermal field to `H_eff` |
 | FDM GPU multilayer FP64 | `backends/fdm/gpu/cuda/integrators/multilayer_heun.cu` | `generate_multilayer_thermal_noise_fp64_kernel` | CUDA FP64 multilayer Philox + SplitMix64 layer/step key generator |
 | FEM variational DG0 moment | `backends/fem/core/fem_element_quadrature_material.cpp` | `ms_weighted_nodal_mass` | assembles $W_i = \sum_e M_{s,e}\int_e N_i\,\mathrm dV$ |
 | FEM CPU sigma | `backends/fem/cpu/mfem/interactions/thermal_brown_sigma.cpp` | `thermal_brown_sigma` | nodal Brown standard deviation using bare $\gamma_{\mu0}$ |
@@ -458,4 +528,5 @@ and verified code/test symbols.
 | B5 300 K & Prism6 MTJ test | `crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs` | `four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity` | 4-lane 300 K Voronoi vortex & Prism6 MTJ thermal parity gate |
 | Compact thermal spectrum | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `ThermalSpectrumCapture` | samples a finite mesh on the physical time clock and publishes projected power |
 | Thermal interpolation | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `build_p1_x_cross_section_operator` | integrates P1 magnetization with the saturation weights of each section |
+| Accumulated impulse check | `examples/validation/fdm_gpu_thermal_noise_stream.py` | `evaluate` | transverse variance, correlation and drift on the executed CUDA lane |
 | FEM contract tests | `backends/fem/tests/thermal_brown_contract.cpp` | `thermal_brown_gamma_convention_is_documented` | source and physical contract regression |

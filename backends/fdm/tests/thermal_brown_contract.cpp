@@ -51,8 +51,12 @@ int main() {
               "Brown variance does not apply mu0 to gamma_mu0 twice");
         check(source->find("ctx.gamma * MU0 * ctx.Ms") != std::string::npos,
               "Brown variance uses gamma_mu0 * mu0 * Ms");
-        check(source->find("curand_init(thermal_seed, idx, thermal_step") != std::string::npos,
-              "Brown RNG key includes seed, accepted step, and cell");
+        check(source->find("thermal_interval_key(ctx.thermal_seed, ctx.accepted_step_index)") !=
+                  std::string::npos,
+              "Brown RNG key includes seed and accepted step");
+        // The curand offset counts 32-bit outputs; a step index there overlaps streams.
+        check(source->find("curand_init(interval_key, idx, 0ULL, &state)") != std::string::npos,
+              "Brown RNG draws one cell subsequence at offset zero of the interval key");
     }
     for (const auto *source : {&rk23, &dp45}) {
         check(source->find("ctx.trial_dt = dt;") != std::string::npos,
