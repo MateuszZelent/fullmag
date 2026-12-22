@@ -610,7 +610,10 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
    whereas the variance of each independent velocity half-kick before the
    Crank–Nicolson denominator is $k_BT\Delta t\,\gamma_f^T/M_f$, with
    $\gamma_f^T=\sum b_i m_i\alpha_i/M_f$ and $M_f=\sum m_i$. A boundary face
-   has one contributing material. Impedance and numerical absorption dissipate
+   has one contributing material. Every substep and half-kick uses its own
+   random stream. On CUDA, `implicit_hht` follows the key contract in
+   `0406-thermal-noise.md`, section 2, while `verlet` and `imex_z` encode the
+   substep and half-kick in the Philox subsequence. Impedance and numerical absorption dissipate
    energy through their own deterministic terms.
    Each axis-aligned ADE-CFS-PML face retains its authored width, reflection and CFS
    frequency. For a qualified face, $\xi=\max(0,1-s/w)$ uses inward distance $s$

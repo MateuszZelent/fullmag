@@ -9,6 +9,7 @@
  */
 
 #include "elastodynamics_gpu.hpp"
+#include "../runtime/thermal_stream.cuh"
 
 #include <curand_kernel.h>
 
@@ -35,8 +36,8 @@ __device__ inline double hht_philox_impulse(
         return 0.0;
     }
     curandStatePhilox4_32_10_t st;
-    curand_init(seed ^ (static_cast<uint64_t>(kick_id) * 0x9e3779b97f4a7c15ULL),
-                face_global_id, static_cast<unsigned long long>(step_id), &st);
+    curand_init(thermal_interval_key(thermal_interval_key(seed, kick_id), step_id),
+                face_global_id, 0ULL, &st);
     const double z = curand_normal_double(&st);
     return sqrt(rayleigh_damping * kBoltzmann * temperature_k * dt_sub / mass) * z;
 }
