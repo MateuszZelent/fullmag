@@ -1498,7 +1498,7 @@ mod tests {
         for (backend, is_multilayer) in [(BackendTarget::Fem, false), (BackendTarget::Fdm, true)] {
             assert!(assess_stability_test_qualification(&ir, backend, is_multilayer).is_some());
         }
-        ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+        force_gpu(&mut ir, ExecutionPrecision::Single);
         set_supervisor(&mut ir, Some(HysteresisSupervisorIR::auto()));
         let exec = plan(&ir).expect("auto preset on FP32 plans");
         let supervisor = exec.hysteresis_supervisor().unwrap();

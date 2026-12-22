@@ -4,7 +4,7 @@
 - Status: executable implementation paths for LLG/PG-BB/NCG; qualification
   remains unvalidated; TPI under development
 - Owners: Fullmag core
-- Last updated: 2026-07-27
+- Last updated: 2026-12-22
 - Related ADRs:
   - `docs/adr/0001-physics-first-python-api.md`
 - Related specs:
@@ -23,6 +23,7 @@ The cross-layer equilibrium, legality, observable, and completion contract is
 canonical in `0580`. This note retains FEM implementation and qualification
 detail; any conflicting historical statement here is superseded by `0580`.
 
+(fem-relax-problem-statement)=
 ## 1. Problem statement
 
 This note defines the current FEM relaxation / energy-minimization algorithms
@@ -103,6 +104,7 @@ Recommended algorithm families:
 4. tangent-plane linearly implicit relaxation on CPU/MFEM,
 5. later: manifold L-BFGS or Newton-like methods.
 
+(fem-relax-governing-equations)=
 ## 2. Physical model
 
 ### 2.1 Constrained minimization
@@ -126,7 +128,7 @@ where `G(u)` is the assembled energy residual and `M` is the vector mass operato
 The tangent projection at nodal/DOF level must remain exact for the
 representable state stored by the solver. Although nodal retraction targets a
 unit vector, binary64 normalization can leave
-\(m_i\mathbin{\cdot}m_i\ne 1\) by one or more ulps. Therefore the canonical
+$m_i\mathbin{\cdot}m_i\ne 1$ by one or more ulps. Therefore the canonical
 projector is
 
 \[
@@ -154,7 +156,7 @@ the actual derivative at the representable base state is
 \]
 
 Consequently a line-search directional derivative must use this retraction
-derivative, including the per-node \(1/\lVert m_i\rVert\) factor; it must not
+derivative, including the per-node $1/\lVert m_i\rVert$ factor; it must not
 silently substitute the ambient direction. Zero-norm magnetic states remain
 invalid input and are not repaired by a tolerance or projector fallback.
 The binary64 projector evaluates the denominator explicitly and applies one
@@ -179,11 +181,11 @@ and the current ambient energy gradient:
 \]
 
 The strict Armijo threshold is
-\(c_1\Delta E_{\mathrm{lin,fp}}\), and a trial is eligible only when this
+$c_1\Delta E_{\mathrm{lin,fp}}$, and a trial is eligible only when this
 quantity is finite and strictly negative. A zero/non-descent chord is rejected;
 an unchanged chord is never accepted. For a unit state and tangent direction
-in exact arithmetic, \(s=\lambda p+O(\lambda^2)\), so the rule recovers the
-classical \(c_1\lambda\phi'(0)\) threshold. The representable form is required
+in exact arithmetic, $s=\lambda p+O(\lambda^2)$, so the rule recovers the
+classical $c_1\lambda\phi'(0)$ threshold. The representable form is required
 because binary64 normalization can leave one component bitwise fixed even when
 the analytic retraction derivative has a nonzero component. No norm, energy,
 or component tolerance is introduced.
@@ -193,16 +195,41 @@ or component tolerance is introduced.
 Use physically meaningful stopping criteria:
 
 - max torque norm,
-- total-energy plateau range over a sufficiently long accepted-step window,
-- norm defect,
-- optionally projected residual norm.
+- total-energy plateau range over a sufficiently long accepted-step window.
 
-Do **not** treat one small step-to-step energy delta as relaxation. The native
-FEM energy stop uses the shared 50 accepted-step plateau rule from
-`0530-shared-relaxation-stop-and-field-refresh-semantics.md`: stop with
-`reason=energy` only when `max(E)-min(E)` across the last 50 accepted relax
-steps is below `energy_tolerance_j`, and when any configured torque tolerance is
-also satisfied.
+The norm defect and the projected residual norm are diagnostics, not stop
+criteria.
+
+The two criteria are independent, as section 3.4 of `0580` requires. Either
+enabled criterion completes the stage, and a criterion that is not set counts
+as false:
+
+```{math}
+:label: eq-fem-relax-stop
+\mathcal C_{\mathrm{stop}}=\mathcal C_{\mathrm T}\lor\mathcal C_{\mathrm E},
+\qquad
+\mathcal C_{\mathrm T}=\left(\tau_{\max}\leq\varepsilon_\tau\right)_{3\ \mathrm{consecutive\ samples}},
+\qquad
+\mathcal C_{\mathrm E}=\left(\Delta E_{50}\leq\varepsilon_E\right).
+```
+
+Do **not** treat one small step-to-step energy delta as relaxation. The energy
+criterion needs 50 accepted steps and reports `reason=energy`, also when a
+configured torque tolerance is not satisfied. When both criteria hold on the
+same sample, the reason is `torque`.
+
+**No further step possible.** A state that already satisfies the torque
+tolerance can have an exactly zero gradient, or no trial with a representable
+lower energy. PG-BB, NCG and TPI therefore check the torque before they search
+for a step. They return the unchanged state as a zero-`dt` sample until three
+consecutive samples confirm the torque, and the stage converges with
+`reason=torque`. A configured energy tolerance does not change this.
+
+A state above the torque tolerance is never promoted this way. A zero gradient
+ends as `numerical_stagnation`, and an exhausted line search ends as
+`representability_stationary` or with a line-search error. An energy-only stage
+at zero gradient also ends as `numerical_stagnation`, because a state without
+accepted steps has no energy plateau.
 
 For shared product semantics with the current FDM runner, the public
 `torque_tolerance` control is expressed in `A/m` as
@@ -215,6 +242,7 @@ induction residual in `T`, not mechanical torque. `max_rhs_norm_per_s` is the
 separate `max |dm/dt|` dynamic observable in `1/s`; no stop path reconstructs
 field torque from it.
 
+(fem-relax-symbols-and-si-units)=
 ### 2.3 Symbols and SI units
 
 | Symbol | Meaning | Unit |
@@ -227,7 +255,15 @@ field torque from it.
 | `q` | dimensionless tangent direction used by the derivative oracle | 1 |
 | `\lambda` | production line-search step in `R(m + \lambda p)` | m/A |
 | `\tau` | torque residual `m x H_eff` | A/m |
+| $\tau_{\max}$ | maximum torque residual over magnetic points | $\mathrm{A\,m^{-1}}$ |
+| $\varepsilon_\tau$ | torque tolerance | $\mathrm{A\,m^{-1}}$ |
+| $\Delta E_{50}$ | energy range over the last 50 accepted states | $\mathrm{J}$ |
+| $\varepsilon_E$ | energy tolerance | $\mathrm{J}$ |
+| $\mathcal C_{\mathrm T}$ | torque criterion holds | $1$ |
+| $\mathcal C_{\mathrm E}$ | energy criterion holds | $1$ |
+| $\mathcal C_{\mathrm{stop}}$ | stage converged | $1$ |
 
+(fem-relax-assumptions-and-validity)=
 ### 2.4 Assumptions and approximations
 
 This note targets deterministic equilibrium search only.
@@ -238,6 +274,7 @@ Deferred:
 - saddle search,
 - full Newton methods with exact Hessians.
 
+(fem-relax-discrete-realization)=
 ## 3. Numerical interpretation
 
 ### 3.1 FDM
@@ -259,7 +296,8 @@ accepted line-search step is in `m/A`. Direct minimizers report zero stage time
 and no synthetic `dt`.
 
 Canonical authoring defaults must also remain aligned across Python and UI.
-For `Relaxation`, the public defaults are `torque_tolerance=1e-4 A/m` and
+For `Relaxation`, the public defaults are a `torque_tolerance_apm` of
+`1e-6 T/mu0`, stored in `A/m` (it replaced the earlier `1e-4 A/m`), and
 `max_steps=50000`; Python, generated API, UI, and script export share them.
 The `dynamics` payload is algorithm-specific: `llg_overdamped` requires it,
 while the direct minimizers `projected_gradient_bb` and `nonlinear_cg` must
@@ -423,19 +461,53 @@ Deferred.
 
 ## 4. API, IR, and planner impact
 
+(fem-relax-python-api)=
 ### 4.1 Python API surface
 
-Recommended study object shared with FDM:
+The stage-first study API is shared with FDM. This example sets both stop
+criteria; the stage completes as soon as one of them holds.
 
 ```python
-fm.Relaxation(
-    algorithm="tangent_plane_implicit",   # or "llg_overdamped", "projected_gradient_bb", "nonlinear_cg"
-    torque_tolerance=1e-4,
-    energy_tolerance=1e-10,
-    max_steps=50000,
-    outputs=[...],
+# %%
+import fullmag as fm
+
+nm = 1.0e-9
+study = fm.study("fem_relax_both_criteria")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+
+# %%
+study.universe(mode="manual", size=(700 * nm, 250 * nm, 250 * nm))
+film = study.geometry(
+    fm.Box(size=(500 * nm, 125 * nm, 3 * nm), name="film"),
+    name="film",
+)
+film.Ms = 8.0e5
+film.Aex = 1.3e-11
+film.alpha = 0.02
+film.m = fm.texture.uniform(1.0, 0.1, 0.0)
+study.exchange()
+
+# %%
+study.stages.add_relax(
+    stage_id="relax",
+    algorithm="projected_gradient_bb",
+    stop=fm.RelaxStop(
+        torque_tolerance_apm=1.0,
+        energy_tolerance_j=1.0e-20,
+        max_steps=50_000,
+    ),
 )
 ```
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| study.stages.add_relax(algorithm=...) | str | llg_overdamped | $1$ | one of the four algorithm names; strict mode and forced GPU reject tangent_plane_implicit | relaxation algorithm | FDM and FEM, CPU and GPU | study.algorithm |
+| fm.RelaxStop(torque_tolerance_apm=...) | float or None | $10^{-6}\,\mathrm{T}/\mu_0$ | $\mathrm{A\,m^{-1}}$ | finite and positive; None disables the criterion | torque threshold | FDM and FEM, CPU and GPU | study.stop.torque_tolerance_apm |
+| fm.RelaxStop(energy_tolerance_j=...) | float or None | None | $\mathrm{J}$ | finite and positive; None disables the criterion | threshold for the energy range over 50 accepted states | FDM and FEM, CPU and GPU | study.stop.energy_tolerance_j |
+| fm.RelaxStop(max_steps=...) | int or None | 50000 | $1$ | positive integer; None removes the budget | accepted-step budget | FDM and FEM, CPU and GPU | study.stop.max_steps |
+| fm.RelaxStop(max_relaxation_time_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | stage-local relaxation clock budget | FDM and FEM, CPU and GPU | study.stop.max_relaxation_time_s |
 
 Backend-neutral user API; FE-specific solver/preconditioner knobs belong in
 execution hints or backend policy, not in the top-level public object.
@@ -576,9 +648,9 @@ Every accepted CPU/MFEM or CUDA PG-BB or NCG line-search step must export
 `accepted_energy_proof_available=true` and the exact decision quantities
 produced by its native direct-increment owner. For an accepted trial, let
 `accepted_energy_delta_j` be the computed direct
-increment \(\widehat{\Delta E}\), let
+increment $\widehat{\Delta E}$, let
 `accepted_energy_roundoff_bound_j` be its nonnegative forward-error bound
-\(B_{\Delta E}\), and define
+$B_{\Delta E}$, and define
 
 \[
 \Delta E_{\mathrm{upper}}
@@ -587,7 +659,7 @@ increment \(\widehat{\Delta E}\), let
 
 The artifact field `accepted_energy_delta_upper_j` records this upper endpoint,
 and `armijo_increment_rhs_j` records the accepted representable-chord Armijo
-threshold \(c_1\Delta E_{\mathrm{lin,fp}}\). All four fields have SI unit `J`. An ordinary accepted
+threshold $c_1\Delta E_{\mathrm{lin,fp}}$. All four fields have SI unit `J`. An ordinary accepted
 step proves
 
 \[
@@ -670,9 +742,9 @@ live field.
 
 #### 3.2.4 Cancellation-resistant uniaxial increment
 
-For uniaxial anisotropy with unit axis \(a_i\), nodal coefficient-volume
-weights \(K_{u1,i}V_i\) and \(K_{u2,i}V_i\) in joules, and
-\(s_{k,i}=m_{k,i}\cdot a_i\), the direct accepted trial increment must use the
+For uniaxial anisotropy with unit axis $a_i$, nodal coefficient-volume
+weights $K_{u1,i}V_i$ and $K_{u2,i}V_i$ in joules, and
+$s_{k,i}=m_{k,i}\cdot a_i$, the direct accepted trial increment must use the
 factored identity
 
 \[
@@ -682,10 +754,10 @@ factored identity
 \]
 
 which is algebraically identical to subtracting the canonical endpoint energy
-\(V_i[K_{u1,i}(1-s_{k,i}^2)+K_{u2,i}(1-s_{k,i}^4)]\) but does not first form
+$V_i[K_{u1,i}(1-s_{k,i}^2)+K_{u2,i}(1-s_{k,i}^4)]$ but does not first form
 two nearly equal powers. Equivalently, the quadratic owner uses
-\((s_1-s_0)(s_1+s_0)\), and the quartic owner multiplies that factor by
-\((s_1^2+s_0^2)\). The sign, joule unit, per-node material semantics, magnetic
+$(s_1-s_0)(s_1+s_0)$, and the quartic owner multiplies that factor by
+$(s_1^2+s_0^2)$. The sign, joule unit, per-node material semantics, magnetic
 masking, and CPU/GPU reduction domain remain unchanged. The forward-error
 owner must also accumulate an absolute component scale from the two factored
 products; it must not use the already-cancelled increment as its roundoff
@@ -708,10 +780,10 @@ direct increment uses the polarized quadratic identity
 \]
 
 For an airbox Robin realization, the same identity remains complete: each
-endpoint field is recovered from \((K+\beta M_\Gamma)u=b(M)\), so the Robin
-condition is already part of \(H_d\). Adding
-\(\mu_0\beta u^TM_\Gamma u/2\) separately double-counts the boundary form
-and breaks the variational identity \(\delta E/\delta m=-\mu_0M_sH_d\).
+endpoint field is recovered from $(K+\beta M_\Gamma)u=b(M)$, so the Robin
+condition is already part of $H_d$. Adding
+$\mu_0\beta u^TM_\Gamma u/2$ separately double-counts the boundary form
+and breaks the variational identity $\delta E/\delta m=-\mu_0M_sH_d$.
 Local and exchange terms are reduced as local energy-density differences. If
 the direct floating-point interval overlaps
 the Armijo threshold, the native lane repeats current and trial demag snapshots
@@ -721,8 +793,8 @@ unchanged strict inequality; unresolved ambiguity fails closed and restores
 the accepted state. No user-visible noise tolerance, algorithm substitution,
 or device fallback is permitted.
 
-For an accepted CUDA NCG endpoint \(m_{k+1}\), the already evaluated tuple
-\((m_{k+1}, H_d(m_{k+1}), H_\mathrm{eff}(m_{k+1}), E(m_{k+1}))\) may seed
+For an accepted CUDA NCG endpoint $m_{k+1}$, the already evaluated tuple
+$(m_{k+1}, H_d(m_{k+1}), H_\mathrm{eff}(m_{k+1}), E(m_{k+1}))$ may seed
 exactly one next-step current evaluation. Reuse is legal only when the state,
 drive, material, enabled-interaction, linear-solver policy, tolerance,
 direct-increment refinement, device-residency, and workspace signatures all
@@ -866,6 +938,7 @@ resolved provenance is required.
 Public final-state and total-energy meanings remain unchanged. This is valid for nodal material fields. Discontinuous
 element `Ms` requires the separate material-interface qualification work.
 
+(fem-relax-problem-ir)=
 ### 4.2 ProblemIR representation
 
 Use a shared `StudyIR::Relaxation` shape across backends.
@@ -876,6 +949,34 @@ Backend-specific items such as:
 - tangent-plane linear solver options,
 
 belong in `ExecutionPlanIR`.
+
+The example lowers to this `study` record:
+
+```json
+{
+  "kind": "relaxation",
+  "algorithm": "projected_gradient_bb",
+  "stop": {
+    "torque_tolerance_apm": 1.0,
+    "energy_tolerance_j": 1e-20,
+    "max_steps": 50000
+  }
+}
+```
+
+(fem-relax-round-trip-and-failure-semantics)=
+#### Round trip and failure semantics
+
+- The requested intent (backend, device, mode, algorithm and stop record) is
+  stored separately from the resolved execution (lane, engine and
+  `energy_minimizer_realization`). A criterion that is not set is omitted from
+  the record and stays absent after a round trip.
+- Validation errors: a non-positive tolerance or budget, or a `RelaxStop`
+  without any criterion, raises `ValueError` before `ProblemIR` is built.
+- Unsupported combinations: strict mode and forced GPU reject
+  `tangent_plane_implicit`; direct minimizers reject `dynamics` and
+  `max_relaxation_time_s`.
+- `gradient` always means `converged=false`.
 
 ### 4.3 Planner and capability-matrix impact
 
@@ -890,6 +991,7 @@ Planner must:
 
 Capability matrix should separate explicit relaxation support from tangent-plane implicit support.
 
+(fem-relax-validation)=
 ## 5. Validation strategy
 
 ### 5.1 Analytical checks
@@ -911,7 +1013,32 @@ Capability matrix should separate explicit relaxation support from tangent-plane
 - tangent-plane linear solve convergence benchmark,
 - CPU fallback vs GPU partial-assembly parity.
 
-### 5.4 GPU/libCEED implementation entry point
+### 5.4 Stop-criteria check
+
+`examples/validation/fem_relax_stop_independence.py` runs both minimizers in
+the managed runtime from a film magnetized along its field, with a torque
+tolerance alone and together with an energy tolerance. It also runs controls
+above the torque tolerance and with an energy tolerance only.
+
+Result of 2026-12-22 on the managed DEV runtime (GPU: RTX 4080 SUPER), 20 cases
+per device:
+
+| Lane | Failed before the correction | Failed after |
+|---|---|---|
+| FEM CPU | 8 | 0 |
+| FEM GPU | 6 | 0 |
+
+Every failure was a start with satisfied torque and an energy tolerance. FEM CPU
+ended it as `numerical_stagnation`, `representability_stationary` or a
+line-search error. Strict FEM GPU rejected the execution receipt, because no
+step was committed. Controls above the torque tolerance did not converge before
+or after the correction.
+
+This is a check of the stop rule on one small film. It does not qualify the
+lanes, and the native contract test was not compiled for it.
+
+(fem-relax-implementation-mapping)=
+### 5.5 GPU/libCEED implementation entry point
 
 GPU/libCEED relaxation production units belong under
 `backends/fem/gpu/cuda/relaxation/`, not in a Rust-side solver. The executable
@@ -957,6 +1084,7 @@ lane with explicit provenance; forced GPU rejects with a clear diagnostic.
 - [ ] Extended benchmark campaign across mesh refinements, adaptive timesteps, and publication-scale physics cases
 - [x] Documentation (this note + `0500-fdm-relaxation-algorithms.md`)
 
+(fem-relax-limitations)=
 ## 7. Known limits and deferred work
 
 - no full Newton/Hessian methods,
@@ -965,9 +1093,38 @@ lane with explicit provenance; forced GPU rejects with a clear diagnostic.
 - explicit relaxation can still be stiff on fine meshes,
 - tangent-plane implicit design needs careful linear algebra ownership.
 
+(fem-relax-scientific-bibliography)=
 ## 8. References
 
 Internal references:
 
 - `docs/physics/0490-fem-higher-order-and-adaptive-time-integrators-mfem-gpu.md`
 - `docs/physics/0500-fdm-relaxation-algorithms.md`
+- `docs/physics/0580-canonical-relaxation-equilibrium-contract.md`
+
+External references:
+
+- W. F. Brown, Jr., *Micromagnetics*, Wiley, 1963.
+- J. Nocedal and S. J. Wright, *Numerical Optimization*, 2nd ed., Springer,
+  2006, DOI: [10.1007/978-0-387-40065-5](https://doi.org/10.1007/978-0-387-40065-5).
+
+(fem-relax-source-code-index)=
+## 9. Source-code index
+
+This index covers the stop rule of section 2.2. The FEM GPU preconditioner has
+its own index in `0581`.
+
+| Repository path | Stable symbol | Responsibility |
+|---|---|---|
+| `backends/fem/cpu/mfem/runtime/stage_completion.hpp` | `update_stage_completion_from_stats` | native torque confirmation and energy plateau, in that priority order |
+| `backends/fem/cpu/mfem/runtime/stage_completion.cpp` | `relaxation_torque_confirmation_pending` | requests fresh samples of an unchanged state that already satisfies the torque tolerance |
+| `backends/fem/cpu/mfem/runtime/stage_completion.cpp` | `relaxation_degenerate_gradient_requires_stagnation` | zero gradient with torque above its tolerance, or without a torque criterion, is stagnation |
+| `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `finish_degenerate_gradient_relaxation_step` | FEM CPU zero-gradient exit |
+| `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `run_projected_gradient_bb_step` | FEM CPU PG-BB step |
+| `backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp` | `run_nonlinear_cg_step` | FEM CPU NCG step |
+| `backends/fem/gpu/cuda/relaxation/pgbb.cpp` | `gpu_relax_projected_gradient_bb_step` | FEM CUDA PG-BB step |
+| `backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp` | `gpu_relax_nonlinear_cg_step` | FEM CUDA NCG step |
+| `packages/fullmag-py/src/fullmag/model/study.py` | `class RelaxStop` | stop validation and ProblemIR serialization |
+| `crates/fullmag-ir/src/study.rs` | `RelaxStopIR` | typed stop record |
+| `backends/fem/tests/stage_completion_contract.cpp` | `main` | native stop contract, including torque confirmation with and without an energy tolerance |
+| `examples/validation/fem_relax_stop_independence.py` | `film_ir` | managed FEM CPU and GPU check of both criteria |
