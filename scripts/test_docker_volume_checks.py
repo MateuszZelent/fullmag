@@ -859,7 +859,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         python = authoring.WOODPILE_COMMANDS['woodpile-meshing-contracts']
         self.assertTrue(any('test_woodpile_geometry.py' in cmd for cmd in python))
         self.assertTrue(any('test_live_command_preparation.py' in cmd for cmd in python))
-        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py',
+        for module in ('test_qualify.py', 'test_convergence.py', 'test_r3.py', 'test_native_comparison.py', 'test_verify_ni_caps.py',
                        'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py', 'test_mesh_section.py',
                        'test_stl_inspection.py', 'test_cad_entities.py', 'test_cad_measurements.py'):
             self.assertTrue(any(module in cmd for cmd in python))

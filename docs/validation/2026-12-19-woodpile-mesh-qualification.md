@@ -466,6 +466,33 @@ Dla Aₑₓ = 8 pJ/m i Mₛ = 400 kA/m długość wymiany
 O zbieżności odpowiedzi z końców mogą rozstrzygnąć dopiero niezależne
 zagęszczenia w tym obszarze i porównanie pól oraz sygnałów.
 
+### Lokalna zmiana siatki na wszystkich 56 końcach
+
+[Pomiar topologii](../../tests/fem_woodpile_validation/verify_ni_caps.py)
+porównuje zapis B z generacją `16695582946129694991`. Odczyt próbek CAD
+rozróżnia 56 zewnętrznych i 56 wewnętrznych powierzchni. Obie generacje
+zachowują te same cztery łuki skrzyżowania. Dla każdej końcówki mierzymy
+najdłuższą krawędź każdego Tet4 Ni od 2000 nm wzdłuż osi pręta,
+a na powierzchni każdą unikatową krawędź tylko raz. Przedziały w tabeli
+to najmniejszy i największy iloraz median h30/h80 spośród 56 końcówek.
+
+| Miejsce | Iloraz median długości |
+|---|---:|
+| Ni na końcu pręta | 0,482–0,489 |
+| Ni w środkowej części grubości powłoki | 0,496–0,507 |
+| Powierzchnia wewnętrzna | 0,377–0,381 |
+| Powierzchnia zewnętrzna | 0,373–0,378 |
+| Tło na tym samym pręcie od 1700 do 1800 nm | 0,977–1,050 |
+
+Mediany daleko od celu zmieniły się o +0,89% w niklu i +0,72% w powietrzu.
+Sprawdzono zgodność trójkątów na granicach Ni z powietrzem.
+W obu generacjach **żaden z 56 końców nie ma wewnętrznego wierzchołka Ni**
+w strefie pomiarowej. W h30 aż 126 704 ze 126 706 elementów rdzenia
+końców łączą obie powierzchnie powłoki. Zwiększenie liczby stopni
+swobody P2 na krawędziach nie zapewnia drugiej warstwy Tet4.
+Próba spełnia robocze kryteria rozmiaru i zasięgu. Ocenę zbieżności
+przez grubość 30 nm i zgodności FMR należy przeprowadzić osobno.
+
 ### Próba Compute na modelu 28 prętów
 
 Dla generacji B przyjęto polecenie `fm-1548b5c6-91ff-4fd9-8d24-55b2a4881834`

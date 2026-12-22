@@ -310,3 +310,24 @@ Dopiero zgodność z równaniami obu elips kwalifikuje punkty. Każda próba
 porównuje dwie siatki przy stałej geometrii i wymaga kompletu 172 pętli CAD.
 [Raport](../../docs/validation/2026-12-19-woodpile-mesh-qualification.md) rozdziela wyniki pomiaru geometrii,
 siatkowania i obliczeń.
+
+### Pomiar 56 końców prętów Ni
+
+Dla geometrii 410 nm zachowaj B jako `Ni-B.fmmt` z `Ni-B.json`.
+Po dodaniu powierzchni obu stron 56 końców do tych samych czterech
+łuków zapisz `h30/build.fmmt` z `h30/build.json`. Użyj tego samego katalogu
+CAD i uruchom z tego katalogu danych poniższe polecenie. Zmienna
+`FULLMAG_ROOT` wskazuje checkout.
+
+```bash
+python3 -B "$FULLMAG_ROOT/tests/fem_woodpile_validation/verify_ni_caps.py" \
+  Ni-B.fmmt h30/build.fmmt --fmce Ni-28.fmce --check > konce.json
+```
+
+Skrypt odtwarza pary powierzchni z próbek CAD i porównuje je z raportami
+generatora. Każdy koniec powinien osiągnąć co najwyżej 80% pierwotnej
+mediany w obszarze celu i od 85% do 115% w tle. Opcja `--check` zwraca
+kod 1 po niespełnieniu tych roboczych progów, a nieprawidłowe wejście
+zwraca kod 2. Osobno odczytaj liczbę wierzchołków wewnątrz powłoki
+i Tet4 łączących obie jej strony. Same progi długości krawędzi nie
+rozstrzygają o rozdzielczości przez grubość ani o zbieżności fizyki.

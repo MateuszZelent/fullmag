@@ -212,7 +212,8 @@ def _woodpile_commands():
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py'),
-                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_native_comparison.py')),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_native_comparison.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_verify_ni_caps.py')),
         'woodpile-relaxation-contracts': ((*native, 'tests/fem_woodpile_validation/relaxation_contracts.py'),),
         'woodpile-ledger-contracts': (
             (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
