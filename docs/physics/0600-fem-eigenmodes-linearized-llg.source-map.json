@@ -125,6 +125,18 @@
         "source-tiny-slepc-reference-metric",
         "source-tiny-validation-dispatch-regression"
       ]
+    },
+    {
+      "id": "eq-0600-reference-rotation-invariance",
+      "symbols": [
+        "omega",
+        "gamma0_reference_gate",
+        "h_tangent_reference_gate"
+      ],
+      "sources": [
+        "source-reference-gate-anisotropy",
+        "source-reference-gate-demag"
+      ]
     }
   ],
   "symbols": [
@@ -283,6 +295,18 @@
       "latex": "$I_2$",
       "meaning": "macierz jednostkowa o wymiarze dwa",
       "si_unit": "$1$"
+    },
+    {
+      "id": "gamma0_reference_gate",
+      "latex": "$\\gamma_0$",
+      "meaning": "internal LLG constant",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "h_tangent_reference_gate",
+      "latex": "$h$",
+      "meaning": "nodal tangent stiffness of the uniform mode",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     }
   ],
   "sources": [
@@ -669,6 +693,18 @@
       "path": "crates/fullmag-runner/src/fem/eigen_path_artifacts.rs",
       "symbol": "tracking_unwinds_spatial_bloch_phase_in_selected_node_order",
       "responsibility": "Check that a synthetic exp(-i k dot r) physical field returns the known periodic envelope in selected-node order; a source fixture, not runtime or physical qualification."
+    },
+    {
+      "id": "source-reference-gate-anisotropy",
+      "path": "crates/fullmag-runner/src/fem/eigen_reference_gate.rs",
+      "symbol": "reject_reference_anisotropic_stiffness",
+      "responsibility": "Refuse anisotropy that the reference pencil cannot represent."
+    },
+    {
+      "id": "source-reference-gate-demag",
+      "path": "crates/fullmag-runner/src/fem/eigen_reference_gate.rs",
+      "symbol": "reject_unassembled_dynamic_demag",
+      "responsibility": "Refuse dynamic demag on a route that does not assemble it."
     }
   ],
   "public_api": {

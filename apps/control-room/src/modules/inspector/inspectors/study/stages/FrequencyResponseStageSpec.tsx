@@ -732,7 +732,7 @@ function FrequencyResponseStageInspectorPanelView({
                 { value: "gpu_sparse_direct", label: "GPU Sparse Direct (cuDSS)" },
                 { value: "schur_reduced", label: "Schur-complement reduced" },
                 { value: "gpu_operator_host_krylov", label: "GPU operator + host GMRES" },
-                { value: "dense_reference", label: "Dense direct reference (CPU)" },
+                { value: "dense_reference", label: "Dense reference (unavailable)" },
               ],
             },
             {

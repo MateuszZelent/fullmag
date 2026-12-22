@@ -38,7 +38,7 @@ geometry representations (`SpatialRepresentationIR`), and four magnetostatic bou
 
 | Selector | Value | Discrete structure | Intended physical regime |
 |---|---|---|---|
-| `operator` | `"linearized_llg"` | $N_m \times N_m$ scalar projected stiffness-mass pencil along $\mathbf e_1$ | Approximately uniform equilibrium and collinear internal field |
+| `operator` | `"linearized_llg"` | $N_m \times N_m$ scalar projected stiffness-mass pencil along $\mathbf e_1$ | Uniform equilibrium with exchange, Zeeman, and uniaxial anisotropy along the magnetization; requests with dynamic demag, DMI, or other anisotropy are rejected |
 | `operator` | `"full_2x2"` | $2N_m \times 2N_m$ coupled Herring–Kittel tangent-plane block pencil in $(\mathbf e_1, \mathbf e_2)$ with gyrotropic $J$ | Non-collinear textures, elliptical precession, coupled Poisson-airbox demagnetization, and Floquet $\mathbf k \neq \mathbf 0$ |
 | `magnetostatic_bc` | `"open_airbox_k0"` | Identity equivalence classes ($\kappa_\phi(i)=i$, $\kappa_m(i)=i$), Robin closure on $\partial\Omega$, zero periodic pairs | Isolated 3D bodies (spheres, patterned elements, STL shells) with $\mathbf k = \mathbf 0$ dynamic demag |
 | `magnetostatic_bc` | `"periodic_airbox_k0"` | Periodic equivalence classes at $\mathbf k = \mathbf 0$ (2D films resolve to pure Neumann $\beta = 0$ + `mean_zero_augmented`) | Infinite periodic thin films and periodic arrays at $\Gamma$ |

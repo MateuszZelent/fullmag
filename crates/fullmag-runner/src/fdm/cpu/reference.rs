@@ -3247,6 +3247,10 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 report.dt_used,
             )?;
 
+            // Record accepted-step physics execution before streaming scheduled
+            // field artifacts so step-1 snapshots carry exact executed module IDs.
+            artifacts.observe_physics_execution();
+
             if !default_scalar_trace || !field_schedules.is_empty() {
                 let due_output_metrics = record_due_outputs_with_extra_fields_and_vortex(
                     &problem,

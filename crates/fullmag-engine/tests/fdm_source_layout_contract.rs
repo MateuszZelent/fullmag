@@ -411,8 +411,8 @@ fn fdm_cpu_magnetoelastic_has_one_realization_owner() {
         "FDM fields owner must include its dedicated magnetoelastic module"
     );
     assert!(
-        fields.contains("use crate::magnetoelastic;"),
-        "the parent magnetoelastic namespace import must remain available"
+        owner.contains("config.strain.field_at(") && owner.contains("config.strain.energy_at("),
+        "magnetoelastic owner must delegate field and energy evaluation to MagnetoelasticTermConfig"
     );
 
     for declaration in [

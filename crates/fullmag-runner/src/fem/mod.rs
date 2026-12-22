@@ -66,6 +66,7 @@ pub(crate) mod eigen_progress;
 pub(crate) mod single_k_checkpoint;
 pub(crate) mod eigen_projection;
 pub(crate) mod eigen_reduction;
+mod eigen_reference_gate;
 pub(crate) mod eigen_shared_domain;
 pub(crate) mod eigen_shared_domain_geometry;
 pub(crate) mod eigen_solve;

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
+import math
 import numbers
 from typing import TYPE_CHECKING, Callable, Sequence, TypeAlias
 
@@ -93,11 +95,63 @@ def random(seed: int) -> RandomMagnetization:
     return RandomMagnetization(seed=seed)
 
 
-def from_function(
-    fn: Callable[[tuple[float, float, float]], Sequence[float]],
-    sample_points: Sequence[Sequence[float]] | None = None,
-) -> SampledMagnetization:
-    del fn, sample_points
-    raise NotImplementedError(
-        "fm.init.from_function is deferred to a later phase once canonical sample-point lowering is defined"
+def _callable_takes_xyz_components(fn: Callable[..., Sequence[float]]) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        param
+        for param in signature.parameters.values()
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    required = [param for param in positional if param.default is inspect.Parameter.empty]
+    has_varargs = any(
+        param.kind is inspect.Parameter.VAR_POSITIONAL
+        for param in signature.parameters.values()
     )
+    if len(required) == 3:
+        return True
+    return len(positional) == 3 and not has_varargs and len(required) > 1
+
+
+def from_function(
+    fn: Callable[..., Sequence[float]],
+    sample_points: Sequence[Sequence[float]] | None = None,
+    *,
+    normalize: bool = True,
+) -> SampledMagnetization:
+    """Evaluate a Python callable over explicit 3D sample points into a SampledMagnetization.
+
+    Supports both ``fn((x, y, z)) -> (mx, my, mz)`` and ``fn(x, y, z) -> (mx, my, mz)``.
+    When ``normalize=True`` (default), each returned vector is normalized to unit length.
+    """
+    if not callable(fn):
+        raise TypeError("fn must be callable")
+    if sample_points is None:
+        raise ValueError(
+            "sample_points must be provided as a non-empty sequence of 3D coordinates"
+        )
+    points = [as_vector3(point, "sample_points") for point in sample_points]
+    if not points:
+        raise ValueError("sample_points must not be empty")
+
+    unpack_xyz = _callable_takes_xyz_components(fn)
+    sampled_values: list[tuple[float, float, float]] = []
+    for index, point in enumerate(points):
+        raw_vector = fn(*point) if unpack_xyz else fn(point)
+        mx, my, mz = as_vector3(raw_vector, "values")
+        if normalize:
+            norm = math.sqrt(mx * mx + my * my + mz * mz)
+            if norm == 0.0:
+                raise ValueError(
+                    f"from_function returned a zero-length magnetization vector at sample_points[{index}]={point}"
+                )
+            sampled_values.append((mx / norm, my / norm, mz / norm))
+        else:
+            sampled_values.append((mx, my, mz))
+
+    return SampledMagnetization(sampled_values, source_format="callable")
