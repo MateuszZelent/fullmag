@@ -18,6 +18,19 @@ describe("stage recovery presentation", () => {
     expect(stageRecoveryMessage("unknown Poisson error")).toBe("unknown Poisson error");
   });
 
+  it.each([
+    "dependencies changed", "is unavailable after dependency invalidation", "lifecycle is incomplete",
+  ])("keeps the CPU rollback warning when the Poisson operator %s", (reason) => {
+    const cause = "Poisson demag operator " + reason + "; setup must be rebuilt";
+    const failed = stageRecoveryMessage(
+      "nonlinear-CG relaxation failed to restore state after exhausted Armijo line search: " +
+      "upload_magnetization: H_eff refresh failed: " + cause,
+    );
+    expect(failed).toContain("could not restore the previous state");
+    expect(failed).toContain("FMR");
+    expect(stageRecoveryMessage(cause)).not.toContain("could not restore");
+  });
+
   it("explains Armijo failures without asserting mesh defects or convergence", () => {
     const message = stageRecoveryMessage(
       "RunError: projected-gradient BB relaxation failed Armijo line search after 20 backtracks; previous state restored; " +

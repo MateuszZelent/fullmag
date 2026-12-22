@@ -88,8 +88,8 @@ function launchContentionMessage(message: string): string | null {
 }
 
 export function stageRecoveryMessage(message: string): string {
-  if (/Poisson demag operator (?:dependencies changed|is unavailable after dependency invalidation)/i.test(message)) {
-    if (/failed to restore (?:the )?previous (?:device )?state/i.test(message)) {
+  if (/Poisson demag operator (?:dependencies changed|is unavailable after dependency invalidation|lifecycle is incomplete)/i.test(message)) {
+    if (/failed to restore (?:the )?(?:previous )?(?:device )?state\b/i.test(message)) {
       return "Relaxation stopped because the Poisson solver for the demagnetizing field lost its setup. Fullmag could not restore the previous state. Restart from a verified saved state. Do not use this result as the equilibrium for FMR.";
     }
     return "The Poisson solver for the demagnetizing field needs a new setup. Review the technical details and restart the stage from a verified saved state.";
