@@ -216,10 +216,11 @@ resolved completion reason (`torque`, `energy`, `max_steps`, `max_physical_time`
   plateau), `max_steps`, `max_physical_time`, `gradient` (stagnation), `backend_error`,
   `user_cancelled`, or unset while incomplete. Only `torque` and `energy` mean convergence.
 - **No further step possible**: A start that already satisfies the torque threshold, such as a
-  saturated film along its field, can leave the line search without a representable lower energy. FDM
-  CUDA minimizers then evaluate fresh fields of the unchanged state and report `torque` after zero
-  accepted steps, whether or not an energy tolerance is set. A state above the torque threshold is
-  never promoted this way: it ends as `gradient` with `converged=false`, or with a line-search error.
+  saturated film along its field, can leave the line search without a representable lower energy.
+  FDM and native FEM direct minimizers, on CPU and GPU, then confirm the torque on the unchanged
+  state and report `torque` after zero accepted steps, whether or not an energy tolerance is set. A
+  state above the torque threshold is never promoted this way: it ends as `gradient` with
+  `converged=false`, or with a line-search error.
 
 (numerical-methods-relaxation-stopping-validation)=
 ## Validation
@@ -234,10 +235,9 @@ rejection, `equilibrium_acceptance="force"` handoff certificates, and round-trip
 The stop contract certifies local stationarity within the discrete tolerance budget; it does not
 prove global energy optimality, uniqueness of equilibrium, or cross-mesh trajectory identity.
 
-On the FDM CPU lane and on both native FEM lanes, a direct minimizer that cannot take any further
-step still ends as `gradient` with `converged=false` when an energy tolerance is set, even if the
-torque threshold is already satisfied. Leave `energy_tolerance_j` unset there for starts that may
-already be in equilibrium.
+A direct minimizer that has only an energy tolerance cannot converge from a start with zero
+gradient: without accepted steps there is no 50-sample energy plateau. Set `torque_tolerance_apm` as
+well for starts that may already be in equilibrium.
 
 (numerical-methods-relaxation-stopping-scientific-bibliography)=
 ## Scientific bibliography
