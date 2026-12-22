@@ -59,6 +59,9 @@ use super::eigen_projection::{
     project_complex_mode_to_tangent_basis, project_real_mode_to_tangent_basis, tangent_bases,
 };
 use super::eigen_reduction::build_reduction_map;
+use super::eigen_reference_gate::{
+    reject_reference_anisotropic_stiffness, reject_reference_dmi, reject_unassembled_dynamic_demag,
+};
 use super::eigen_shared_domain::{
     native_shared_domain_magnetic_assembly_available, native_shared_domain_magnetic_assembly_error,
     shared_domain_k0_runtime_unavailable_error, validate_eigen_equilibrium_certificate,
@@ -98,6 +101,8 @@ use num_complex::Complex64;
 use std::collections::BTreeSet;
 
 use crate::dispatch::FemEngine;
+
+const GPU_UNIFORM_MODE_RESIDUAL_TOLERANCE: f64 = 1.0e-8;
 
 pub(super) fn validate_modal_solver_policy_admission(
     plan: &FemEigenPlanIR,
@@ -1569,6 +1574,7 @@ fn execute_native_gpu_k0_kittel_modal(
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     validate_eigen_equilibrium_certificate(plan, expected_handoff, None)?;
+    reject_incomplete_gpu_uniform_mode_request(plan)?;
     let initial_magnetization = plan.equilibrium_magnetization.clone();
     let requested_modes = plan.count as usize;
     let action = emit_native_gpu_k0_kittel_progress(
@@ -1716,6 +1722,12 @@ fn execute_native_gpu_k0_kittel_modal(
             lambda,
             &mode_vector,
         );
+    validate_gpu_uniform_mode(
+        plan,
+        &gpu_result.eigenvalues,
+        field_eigenvalue,
+        residual_relative_l2,
+    )?;
     let modes = vec![NativeModalEigenpair {
         cluster_id: 0,
         frequency_hz,
@@ -1881,6 +1893,75 @@ fn select_k0_kittel_gpu_field_eigenvalue(
     Ok(selected)
 }
 
+/// The dense GPU K0 route publishes exactly one mode: the spatially uniform one.
+pub(super) fn reject_incomplete_gpu_uniform_mode_request(
+    plan: &FemEigenPlanIR,
+) -> Result<(), RunError> {
+    if plan.count == 1 {
+        return Ok(());
+    }
+    Err(RunError {
+        message: format!(
+            "fem_eigen_gpu_k0_uniform_mode_only: the GPU k=0 route without demagnetization computes only the uniform mode, but count={} was requested. Use count=1 or request the CPU device.",
+            plan.count
+        ),
+    })
+}
+
+/// Publish the uniform vector only when it solves the assembled gyrotropic
+/// pencil and is the mode the target asks for.
+/// Comparisons are written to reject NaN.
+pub(super) fn validate_gpu_uniform_mode(
+    plan: &FemEigenPlanIR,
+    field_eigenvalues: &[f64],
+    selected: f64,
+    residual_relative_l2: f64,
+) -> Result<(), RunError> {
+    if !(residual_relative_l2 <= GPU_UNIFORM_MODE_RESIDUAL_TOLERANCE) {
+        return Err(RunError {
+            message: format!(
+                "fem_eigen_gpu_k0_uniform_mode_residual_too_large: the uniform mode does not solve the assembled operator (relative residual {residual_relative_l2:.3e}, limit {GPU_UNIFORM_MODE_RESIDUAL_TOLERANCE:.1e}); request the CPU device for a non-uniform spectrum"
+            ),
+        });
+    }
+    let to_hz = plan.gyromagnetic_ratio / std::f64::consts::TAU;
+    let distance = |field: f64| match plan.target {
+        fullmag_ir::EigenTargetIR::Lowest => field,
+        fullmag_ir::EigenTargetIR::Nearest { frequency_hz } => (field * to_hz - frequency_hz).abs(),
+        fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz,
+            frequency_max_hz,
+        } => {
+            let frequency_hz = field * to_hz;
+            if (frequency_min_hz..=frequency_max_hz).contains(&frequency_hz) {
+                field
+            } else {
+                f64::INFINITY
+            }
+        }
+    };
+    let selected_distance = distance(selected);
+    let best_distance = field_eigenvalues
+        .iter()
+        .copied()
+        .filter(|field| field.is_finite() && *field > 0.0)
+        .map(distance)
+        .fold(f64::INFINITY, f64::min);
+    let scale = match plan.target {
+        fullmag_ir::EigenTargetIR::Nearest { .. } => selected * to_hz,
+        _ => selected,
+    };
+    if selected_distance.is_finite() && selected_distance <= best_distance + 1.0e-9 * scale {
+        return Ok(());
+    }
+    Err(RunError {
+        message: format!(
+            "fem_eigen_gpu_k0_uniform_mode_not_requested_target: the uniform mode at {:.6e} Hz is not the mode selected by the requested target; request the CPU device",
+            selected * to_hz
+        ),
+    })
+}
+
 fn k0_macrospin_modal_vector(active_nodes: usize) -> Vec<Complex64> {
     let mut vector = Vec::with_capacity(2 * active_nodes);
     vector.extend((0..active_nodes).map(|_| Complex64::new(1.0, 0.0)));
@@ -2043,6 +2124,17 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
     {
         reject_unsupported_floquet_dynamic_demag(&plan.spin_wave_bc, plan.operator.include_demag)?;
     }
+    reject_unassembled_dynamic_demag(
+        plan,
+        native_nonzero_k_shared_domain_provider_requested
+            || native_gpu_nonzero_k_shared_domain_provider_requested
+            || (use_native_modal_production
+                && plan.operator.kind.is_fem_full_tangent()
+                && shared_domain_k0_modal_requested(plan)),
+    )?;
+    if !use_native_modal_production {
+        reject_reference_dmi(plan)?;
+    }
     let num_modes = plan.count as usize;
     let initial_magnetization = initial_magnetization_override
         .map(<[Vector3]>::to_vec)
@@ -2197,6 +2289,15 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
     }
 
     let bases = tangent_bases(&equilibrium);
+    if !use_native_modal_production {
+        reject_reference_anisotropic_stiffness(
+            plan,
+            &reduction.active_nodes,
+            &observables,
+            &equilibrium,
+            &bases,
+        )?;
+    }
     let mut dense_orthogonality = None;
 
     if native_nonzero_k_shared_domain_provider_requested

@@ -241,9 +241,14 @@ study.stages.add_relax(
 study.stages.add_eigenmodes(
     stage_id="eigen_qual",
     count=4,
+    target="nearest",
+    target_frequency=5.0e9,
     operator="full_2x2",
     include_demag=True,
     equilibrium_source="relax",
+    damping_policy="ignore",
+    k_vector=(0.0, 0.0, 0.0),
+    magnetostatic_bc="open_airbox_k0",
 )
 ```
 

@@ -84,7 +84,8 @@ study.stages.add_relax(stage_id="relax", algorithm="nonlinear_cg", max_steps=100
 study.save("spectrum")
 study.save("mode", indices=[0, 1, 2])
 study.stages.add_eigenmodes(
-    count=8, target="lowest", equilibrium_source="relax",
+    count=8, target="nearest", target_frequency=8.0e9,
+    equilibrium_source="relax", damping_policy="ignore",
     operator="full_2x2", include_demag=True, bc="free",
     k_vector=(0.0, 0.0, 0.0), magnetostatic_bc="open_airbox_k0",
 )
