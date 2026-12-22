@@ -178,8 +178,8 @@ int main() {
     fullmag_fem_plan_desc_v2 rotated_open = {};
     rotated_open.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
     rotated_open.struct_size = sizeof(rotated_open);
+    rotated_open.base = make_plan(m0);
     rotated_open.base.enable_exchange = 0;
-    rotated_open.base.mesh.periodic_node_pairs_len = 0;
     rotated_open.has_rotated_interfacial_dmi = 1;
     rotated_open.rotated_interfacial_dmi_constant = 3.0e-3;
     expect_create_v3_error(
@@ -191,8 +191,7 @@ int main() {
     rotated_abi.struct_size = sizeof(rotated_abi);
     // Keep this fixture away from the independent open-boundary gate so each
     // case below exercises the rDMI ABI/composition validation itself.
-    rotated_abi.base.enable_exchange = 1;
-    rotated_abi.base.mesh.periodic_node_pairs_len = 0;
+    rotated_abi.base = make_plan(m0);
 
     rotated_abi.has_rotated_interfacial_dmi = 2;
     rotated_abi.rotated_interfacial_dmi_constant = 3.0e-3;
@@ -234,26 +233,22 @@ int main() {
         "fullmag_fem_backend_create_v3 rotated-interfacial DMI cannot be combined with interfacial or bulk DMI");
 
     rotated_abi.base.has_bulk_dmi = 0;
-    rotated_abi.base.mesh.periodic_node_pairs_len = 1;
+    const uint32_t periodic_pair[] = {0u, 1u};
+    rotated_abi.base.mesh.periodic_node_pairs = periodic_pair;
+    rotated_abi.base.mesh.periodic_node_pairs_len = 2u;
     expect_create_v3_error(
         rotated_abi,
         "FEM RotatedInterfacialDmi with periodic node pairs is unsupported until the weak residual and mass projection are reduced over periodic node classes");
 
-    // A zero coefficient retains the requested term but contributes no natural
-    // boundary or periodic residual. Both signs of zero must reach the later
-    // order validation without requiring Exchange or a periodic DMI operator.
+    // Reuse the open (no exchange) and periodic (with exchange) plans above.
+    // Both signs of zero must pass the rDMI gates and reach order validation.
     for (double d : {0.0, -0.0}) {
-        fullmag_fem_plan_desc_v2 rotated_zero = {};
-        rotated_zero.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
-        rotated_zero.struct_size = sizeof(rotated_zero);
-        rotated_zero.base = make_plan(m0);
-        rotated_zero.base.fe_order = 3;
-        rotated_zero.base.enable_exchange = 0;
-        rotated_zero.has_rotated_interfacial_dmi = 1;
-        rotated_zero.rotated_interfacial_dmi_constant = d;
-        expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
-        rotated_zero.base.mesh.periodic_node_pairs_len = 1;
-        expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
+        for (const auto *fixture : {&rotated_open, &rotated_abi}) {
+            auto rotated_zero = *fixture;
+            rotated_zero.base.fe_order = 3;
+            rotated_zero.rotated_interfacial_dmi_constant = d;
+            expect_create_v3_error(rotated_zero, "fe_order = 1 or 2");
+        }
     }
 
     std::puts("PASS: fem_contract_validation");
