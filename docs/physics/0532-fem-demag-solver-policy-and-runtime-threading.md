@@ -418,6 +418,22 @@ the packed-field GPU runtime check. The mixed-P1 audit requires exactly four
 scalar readbacks (32 bytes) across two solves and excludes full-vector hot-loop
 transfers.
 
+Hot RK stages (`IntermediateRkStage`) later stopped repeating this check when
+the Krylov solver reports convergence with an in-tolerance Euclidean residual
+and no absolute tolerance is set. Every other report still fails closed into the
+independent certificate. A zero right-hand side is one such case: HYPRE 3.1 PCG
+returns the exact solution `x = 0` without setting its converged flag, so the
+stage performs one certification fence, and the certificate accepts it because
+`||Ax-b||2 = 0`. This costs one host synchronization and does not change the
+field.
+
+The mixed-P1 regression covers both outcomes. Every vertex of its unrefined
+eight-node fixture lies on the outer boundary, so the homogeneous Dirichlet
+problem on it has no free unknown and a zero right-hand side. That fixture is
+kept as the explicit zero-RHS case with exactly one fence. Dirichlet CPU/GPU
+parity and the zero-fence requirement use the fixture after two uniform
+refinements, which has interior unknowns and a nonzero demagnetizing energy.
+
 This native proof is scoped to source snapshot
 `53ca91e871dea24376153412b2dbe7c8b7e70647e20cc71db5887893c45cc8ea`,
 FEM library `62a74c4969ac6d6e0971e9d4eacd3c4c7ab4e146e8c48aaa2d5cedb1e5778f59`,
