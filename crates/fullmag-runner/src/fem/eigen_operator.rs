@@ -1399,6 +1399,311 @@ fn triangle_surface_matrix_scalar(
     local
 }
 
+/// Single-frequency output from the pure-Rust reference FEM linearized-LLG
+/// harmonic operator solver (`FD18` physics validation reference).
+#[derive(Debug, Clone)]
+pub struct ReferenceFemFrequencyResponsePoint {
+    pub frequency_hz: f64,
+    pub delta_m_xyz: Vec<[Complex64; 3]>,
+    pub mean_delta_m_xyz: [Complex64; 3],
+    /// Drive-projected normalized susceptibility `delta_m / h_drive` in `m/A`.
+    pub chi_drive_norm_m_per_a: Complex64,
+    /// Drive-projected dimensionless SI susceptibility `Ms * delta_m / h_drive`.
+    pub chi_drive_si: Complex64,
+    pub relative_residual_l2: f64,
+    pub tangent_leakage_max: f64,
+}
+
+/// Complete sweep result from [`solve_fem_frequency_response_reference_operator`].
+#[derive(Debug, Clone)]
+pub struct ReferenceFemFrequencyResponseSweep {
+    pub active_node_count: usize,
+    pub total_magnetic_volume_m3: f64,
+    pub points: Vec<ReferenceFemFrequencyResponsePoint>,
+}
+
+/// Solve the exact linearized damped LLG harmonic system
+///
+/// `[i * omega * M * (I - alpha * J) - gamma0 * J * H] q(omega) = b(omega)`
+///
+/// on a P1 tetrahedral FEM mesh using the same `assemble_full_2x2_operator_real`
+/// tangent restoring operator `H` and consistent mass matrix `M` used by the
+/// FEM eigenmode reference solver, with consistent weak-form RF torque RHS
+/// `b = M * [-gamma0 * T^T (m0 x h_omega)]`.
+///
+/// Intended exclusively for first-principles physics validation (`FD18`);
+/// never used as a silent fallback for production native solvers.
+pub fn solve_fem_frequency_response_reference_operator(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<ReferenceFemFrequencyResponseSweep, crate::types::RunError> {
+    use crate::types::RunError;
+    use nalgebra::DVector;
+
+    if plan.fe_order != 1 {
+        return Err(RunError {
+            message: "FD18 reference FEM frequency response requires P1 magnetization".into(),
+        });
+    }
+    if plan.frequencies_hz.values_hz.is_empty() {
+        return Err(RunError {
+            message: "reference FEM frequency-response solver requires at least one frequency".into(),
+        });
+    }
+    if plan
+        .frequencies_hz
+        .values_hz
+        .iter()
+        .any(|f| !f.is_finite() || *f < 0.0)
+    {
+        return Err(RunError {
+            message: "reference FEM frequency-response frequencies must be finite and non-negative"
+                .into(),
+        });
+    }
+    let alpha = plan.material.damping;
+    if !alpha.is_finite() || alpha < 0.0 {
+        return Err(RunError {
+            message: "reference FEM frequency-response damping alpha must be finite and non-negative"
+                .into(),
+        });
+    }
+    let gamma0 = plan.gyromagnetic_ratio;
+    if !gamma0.is_finite() || gamma0 <= 0.0 {
+        return Err(RunError {
+            message: "reference FEM frequency-response gyromagnetic ratio must be finite and positive"
+                .into(),
+        });
+    }
+
+    let eigen_plan = FemEigenPlanIR {
+        mesh_name: plan.mesh_name.clone(),
+        mesh_source: plan.mesh_source.clone(),
+        mesh: plan.mesh.clone(),
+        object_segments: plan.object_segments.clone(),
+        mesh_parts: plan.mesh_parts.clone(),
+        mesh_build_report: plan.mesh_build_report.clone(),
+        domain_mesh_mode: plan.domain_mesh_mode,
+        domain_frame: plan.domain_frame.clone(),
+        fe_order: plan.fe_order,
+        hmax: plan.hmax,
+        equilibrium_magnetization: plan.equilibrium_magnetization.clone(),
+        material: plan.material.clone(),
+        operator: plan.operator.clone(),
+        count: 1,
+        target: fullmag_ir::EigenTargetIR::Lowest,
+        equilibrium: fullmag_ir::EquilibriumSourceIR::Provided,
+        k_sampling: plan.k_sampling.clone(),
+        bias_field_samples: Vec::new(),
+        normalization: fullmag_ir::EigenNormalizationIR::UnitL2,
+        damping_policy: plan.damping_policy,
+        enable_exchange: plan.enable_exchange,
+        enable_demag: plan.enable_demag,
+        interfacial_dmi: plan.interfacial_dmi,
+        bulk_dmi: plan.bulk_dmi,
+        external_field: plan.external_field,
+        gyromagnetic_ratio: plan.gyromagnetic_ratio,
+        precision: plan.precision,
+        exchange_bc: plan.exchange_bc,
+        spin_wave_bc: plan.spin_wave_bc.clone(),
+        demag_realization: plan.demag_realization,
+        air_box_config: plan.air_box_config.clone(),
+        dmi_interface_normal: plan.dmi_interface_normal,
+        mode_tracking: None,
+        dispersion_validation: None,
+        k0_kittel_validation: None,
+        solver_policy: None,
+        magnetostatic_bc: plan.magnetostatic_bc,
+        mtj_interfaces: None,
+        include_mechanics: false,
+        mechanical_plan: None,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
+    };
+
+    let materialized = super::eigen_equilibrium::materialize_equilibrium_shared(
+        &eigen_plan,
+        &plan.equilibrium_magnetization,
+        None,
+    )?;
+    let reduction = super::eigen_reduction::build_reduction_map(
+        &materialized.problem.topology,
+        &plan.spin_wave_bc,
+        plan.k_sampling.as_ref(),
+    )?;
+    if reduction.active_nodes.is_empty() {
+        return Err(RunError {
+            message: "reference FEM frequency-response solver found no active magnetic nodes".into(),
+        });
+    }
+    if reduction.complex_reduction {
+        return Err(RunError {
+            message: "reference FEM frequency-response solver currently supports real k=0 tangent reductions only".into(),
+        });
+    }
+
+    let bases = super::eigen_projection::tangent_bases(&materialized.equilibrium);
+    let (stiffness, mass) = assemble_full_2x2_operator_real(
+        &eigen_plan,
+        &materialized.problem.topology,
+        &reduction,
+        &materialized.observables,
+        &materialized.equilibrium,
+        &bases,
+    );
+
+    let n = reduction.active_nodes.len();
+    let dim = 2 * n;
+    let total_nodes = plan.mesh.nodes.len();
+    let h_omega = crate::frequency_response::evaluate_localized_rf_source_field(
+        &plan.mesh.nodes,
+        &plan.excitation,
+    );
+
+    // Nodal torque in tangent coordinates: t_i = -gamma0 * T_i^T (m0_i x h_omega_i)
+    let mut t1 = vec![Complex64::new(0.0, 0.0); n];
+    let mut t2 = vec![Complex64::new(0.0, 0.0); n];
+    let mut nodal_volumes = vec![0.0_f64; n];
+    for row in 0..n {
+        let node_idx = reduction.active_nodes[row];
+        let m0 = materialized.equilibrium[node_idx];
+        let (e1, e2) = bases[node_idx];
+        let h = h_omega[node_idx];
+        let cross_mh = [
+            m0[1] * h[2] - m0[2] * h[1],
+            m0[2] * h[0] - m0[0] * h[2],
+            m0[0] * h[1] - m0[1] * h[0],
+        ];
+        t1[row] = -(cross_mh[0] * e1[0] + cross_mh[1] * e1[1] + cross_mh[2] * e1[2]) * gamma0;
+        t2[row] = -(cross_mh[0] * e2[0] + cross_mh[1] * e2[1] + cross_mh[2] * e2[2]) * gamma0;
+        let mut vol = 0.0;
+        for col in 0..n {
+            vol += mass[(row, col)];
+        }
+        nodal_volumes[row] = vol;
+    }
+    let total_magnetic_volume_m3: f64 = nodal_volumes.iter().sum();
+
+    // Weak-form consistent mass RHS: b = M * t (stored in block-real layout [re; im])
+    let mut rhs_real = DVector::<f64>::zeros(2 * dim);
+    for row in 0..n {
+        let mut sum1 = Complex64::new(0.0, 0.0);
+        let mut sum2 = Complex64::new(0.0, 0.0);
+        for col in 0..n {
+            let m_rc = mass[(row, col)];
+            sum1 += t1[col] * m_rc;
+            sum2 += t2[col] * m_rc;
+        }
+        rhs_real[row] = sum1.re;
+        rhs_real[row + n] = sum2.re;
+        rhs_real[dim + row] = sum1.im;
+        rhs_real[dim + row + n] = sum2.im;
+    }
+    let rhs_norm = rhs_real.norm();
+
+    let mut h_drive_l2_weighted = 0.0_f64;
+    for row in 0..n {
+        let h = h_omega[reduction.active_nodes[row]];
+        let h_sq = h[0].norm_sqr() + h[1].norm_sqr() + h[2].norm_sqr();
+        h_drive_l2_weighted += nodal_volumes[row] * h_sq;
+    }
+    if h_drive_l2_weighted <= 0.0 {
+        return Err(RunError {
+            message: "reference FEM frequency-response excitation has zero weight on magnetic nodes"
+                .into(),
+        });
+    }
+
+    let ms = plan.material.saturation_magnetisation;
+    let mut points = Vec::with_capacity(plan.frequencies_hz.values_hz.len());
+
+    for &frequency_hz in &plan.frequencies_hz.values_hz {
+        let omega = std::f64::consts::TAU * frequency_hz;
+        // Assemble [A_re, -A_im; A_im, A_re] for [i*omega*M*(I - alpha*J) - gamma0*J*H]
+        let mut block = DMatrix::<f64>::zeros(2 * dim, 2 * dim);
+        for r in 0..n {
+            for c in 0..n {
+                let m_rc = mass[(r, c)];
+                let entries = [
+                    (r, c, gamma0 * stiffness[(r + n, c)], omega * m_rc),
+                    (r, c + n, gamma0 * stiffness[(r + n, c + n)], omega * alpha * m_rc),
+                    (r + n, c, -gamma0 * stiffness[(r, c)], -omega * alpha * m_rc),
+                    (r + n, c + n, -gamma0 * stiffness[(r, c + n)], omega * m_rc),
+                ];
+                for (br, bc, re, im) in entries {
+                    block[(br, bc)] = re;
+                    block[(br, bc + dim)] = -im;
+                    block[(br + dim, bc)] = im;
+                    block[(br + dim, bc + dim)] = re;
+                }
+            }
+        }
+
+        let solution_real = block.clone().lu().solve(&rhs_real).ok_or_else(|| RunError {
+            message: format!(
+                "reference FEM frequency-response linear system is singular at f={frequency_hz:.6e} Hz"
+            ),
+        })?;
+        let residual = &block * &solution_real - &rhs_real;
+        let relative_residual_l2 = if rhs_norm > 0.0 {
+            residual.norm() / rhs_norm
+        } else {
+            residual.norm()
+        };
+
+        let mut delta_m_xyz = vec![[Complex64::new(0.0, 0.0); 3]; total_nodes];
+        let mut mean_delta_m_xyz = [Complex64::new(0.0, 0.0); 3];
+        let mut chi_num = Complex64::new(0.0, 0.0);
+        let mut tangent_leakage_max = 0.0_f64;
+
+        for row in 0..n {
+            let node_idx = reduction.active_nodes[row];
+            let (e1, e2) = bases[node_idx];
+            let m0 = materialized.equilibrium[node_idx];
+            let q1 = Complex64::new(solution_real[row], solution_real[dim + row]);
+            let q2 = Complex64::new(solution_real[row + n], solution_real[dim + row + n]);
+            let dm = [
+                q1 * e1[0] + q2 * e2[0],
+                q1 * e1[1] + q2 * e2[1],
+                q1 * e1[2] + q2 * e2[2],
+            ];
+            let leakage = (dm[0] * m0[0] + dm[1] * m0[1] + dm[2] * m0[2]).norm();
+            if leakage > tangent_leakage_max {
+                tangent_leakage_max = leakage;
+            }
+            delta_m_xyz[node_idx] = dm;
+            let vol = nodal_volumes[row];
+            let h = h_omega[node_idx];
+            for axis in 0..3 {
+                mean_delta_m_xyz[axis] += dm[axis] * vol;
+                chi_num += dm[axis] * h[axis].conj() * vol;
+            }
+        }
+        if total_magnetic_volume_m3 > 0.0 {
+            for axis in 0..3 {
+                mean_delta_m_xyz[axis] /= total_magnetic_volume_m3;
+            }
+        }
+        let chi_drive_norm_m_per_a = chi_num / h_drive_l2_weighted;
+        let chi_drive_si = chi_drive_norm_m_per_a * ms;
+
+        points.push(ReferenceFemFrequencyResponsePoint {
+            frequency_hz,
+            delta_m_xyz,
+            mean_delta_m_xyz,
+            chi_drive_norm_m_per_a,
+            chi_drive_si,
+            relative_residual_l2,
+            tangent_leakage_max,
+        });
+    }
+
+    Ok(ReferenceFemFrequencyResponseSweep {
+        active_node_count: n,
+        total_magnetic_volume_m3,
+        points,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

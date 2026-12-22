@@ -2989,6 +2989,16 @@ impl FemEigenPlanIR {
 }
 
 impl FemFrequencyResponsePlanIR {
+    /// Accepted P2 stages receive all coefficients through the Provided
+    /// port. Only P1 supports the relaxed-equilibrium certificate path.
+    pub fn supports_accepted_equilibrium(&self) -> bool {
+        matches!(
+            (self.fe_order, &self.equilibrium),
+            (1 | 2, EquilibriumSourceIR::Provided)
+                | (1, EquilibriumSourceIR::RelaxedInitialState)
+        )
+    }
+
     /// Match the magnetic tangent layout, retaining original mesh indices.
     pub fn magnetic_response_nodes(&self) -> impl Iterator<Item = usize> + '_ {
         let with_air = self.domain_mesh_mode == FemDomainMeshModeIR::SharedDomainMeshWithAir;

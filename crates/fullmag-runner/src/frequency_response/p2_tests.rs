@@ -17,6 +17,19 @@ fn one_tet() -> fullmag_ir::FemFrequencyResponsePlanIR {
 }
 
 #[test]
+fn p2_accepted_response_requires_a_provided_state_even_with_all_coefficients() {
+    let mut plan = one_tet();
+    plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+    assert!(plan.supports_accepted_equilibrium());
+    plan.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+    assert!(!plan.supports_accepted_equilibrium());
+    let error = frequency_response_input_descriptor(&plan).unwrap_err();
+    assert!(error.to_string().contains("P2 requires Provided"));
+    plan.fe_order = 1;
+    assert!(plan.supports_accepted_equilibrium());
+}
+
+#[test]
 fn p2_rejects_vertex_only_equilibrium_gpu_and_nonuniform_exchange() {
     let mut p = one_tet();
     assert!(super::production_gpu_frequency_response_rejection_reason(&p).is_some());

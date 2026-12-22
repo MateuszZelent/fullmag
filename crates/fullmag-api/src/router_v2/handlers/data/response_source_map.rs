@@ -35,6 +35,7 @@ pub(crate) struct ResponsePointBinding {
 
 pub(crate) fn validate_source_map(
     envelope: &ResponseInputEnvelope,
+    manifest: &serde_json::Value,
     current_topology: &str,
     current_generation: Option<&str>,
     current_node_count: usize,
@@ -58,8 +59,24 @@ pub(crate) fn validate_source_map(
             && source.node_count == descriptor.full_node_count
             && source.p2_map_sha256.is_none()
     };
+    // FD18 can publish a verified RelaxedInitialState for P1. Only a
+    // provided equilibrium is admitted for P2. Older unverified inputs
+    // may lack both redundant manifest fields.
+    let verified = envelope.equilibrium_verified;
+    if verified || manifest.get("equilibrium_verified").is_some()
+        || manifest.get("input_provenance").is_some()
+    {
+        if (p2 && verified)
+            || manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
+            || manifest.pointer("/input_provenance/equilibrium_verified").and_then(serde_json::Value::as_bool)
+                != Some(verified)
+            || manifest.pointer("/input_provenance/equilibrium_sha256").and_then(serde_json::Value::as_str)
+                != Some(descriptor.equilibrium_sha256.as_str())
+        {
+            return Err(invalid("equilibrium binding differs from the accepted input"));
+        }
+    }
     if envelope.schema_version != "fullmag.fem.driven_response_input.v1"
-        || envelope.equilibrium_verified
         || !valid_indexing || point.p2_map_sha256 != source.p2_map_sha256
         || source.topology_fingerprint != current_topology
         || current_generation != Some(source.mesh_generation_id.as_str())
@@ -186,8 +203,18 @@ mod tests {
         p: &ResponsePointBinding,
         bytes: Option<&[u8]>,
     ) -> Result<Vec<u32>, ApiError> {
+        checked_with_manifest(e, p, bytes, &serde_json::json!({}))
+    }
+
+    fn checked_with_manifest(
+        e: &ResponseInputEnvelope,
+        p: &ResponsePointBinding,
+        bytes: Option<&[u8]>,
+        manifest: &serde_json::Value,
+    ) -> Result<Vec<u32>, ApiError> {
         validate_source_map(
             e,
+            manifest,
             "payload-topology-exact",
             Some("mesh-exact"),
             5,
@@ -201,6 +228,36 @@ mod tests {
     fn response_map_accepts_exact_nonprefix_native_order() {
         let (e, p, b) = fixture();
         assert_eq!(checked(&e, &p, Some(&b)).unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn response_map_binds_verified_p1_equilibrium_to_both_manifest_declarations() {
+        use serde_json::json;
+
+        let (mut e, p, b) = fixture();
+        let manifest = json!({
+            "equilibrium_verified": true,
+            "input_provenance": {
+                "equilibrium_verified": true,
+                "equilibrium_sha256": e.descriptor.equilibrium_sha256,
+            }
+        });
+        assert!(checked_with_manifest(&e, &p, Some(&b), &manifest).is_err());
+        e.equilibrium_verified = true;
+        assert!(checked(&e, &p, Some(&b)).is_err());
+        assert_eq!(checked_with_manifest(&e, &p, Some(&b), &manifest).unwrap(), [1, 3]);
+        for (path, value) in [
+            ("/equilibrium_verified", json!(false)),
+            ("/input_provenance/equilibrium_verified", json!("true")),
+            ("/input_provenance/equilibrium_sha256", json!("c".repeat(64))),
+        ] {
+            let mut altered = manifest.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(checked_with_manifest(&e, &p, Some(&b), &altered).is_err());
+        }
+        let mut corrupt = b;
+        corrupt[0] ^= 1;
+        assert!(checked_with_manifest(&e, &p, Some(&corrupt), &manifest).is_err());
     }
 
     #[test]
@@ -219,6 +276,16 @@ mod tests {
         assert!(checked(&e, &p, Some(&bytes)).is_err());
         p.p2_map_sha256 = e.source_mesh_identity.p2_map_sha256.clone();
         assert_eq!(checked(&e, &p, Some(&bytes)).unwrap(), vec![3]);
+        e.equilibrium_verified = true;
+        let manifest = serde_json::json!({
+            "equilibrium_verified": true,
+            "input_provenance": {
+                "equilibrium_verified": true,
+                "equilibrium_sha256": e.descriptor.equilibrium_sha256,
+            }
+        });
+        assert!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).is_err());
+        e.equilibrium_verified = false;
         bytes[8] ^= 1;
         assert!(checked(&e, &p, Some(&bytes)).is_err());
     }
@@ -397,6 +464,7 @@ pub(crate) fn resolve_source_map(
     })?;
     validate_source_map(
         &envelope,
+        &manifest,
         topology,
         mesh.generation_id.as_deref(),
         mesh.nodes.len(),

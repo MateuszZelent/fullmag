@@ -117,6 +117,22 @@ pub struct AcceptedFrequencyResponseArtifacts {
     pub artifact_generation: GenerationCommit,
     pub published_generation_root: PathBuf,
     pub resource_estimate: AcceptedFrequencyResponseResourceEstimate,
+    pub resolved_execution_lane: String,
+    pub executed_realization: String,
+    pub native_execution_gpu_uuid: Option<String>,
+    pub equilibrium_verified: bool,
+}
+
+/// Whether the frequency-response plan carries an independently accepted
+/// relaxed equilibrium provenance certificate.
+pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR) -> bool {
+    matches!(
+        plan.equilibrium,
+        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+    ) && plan
+        .equilibrium_provenance
+        .as_ref()
+        .is_some_and(|provenance| provenance.accepted)
 }
 
 /// Estimate the full native-writer and collection working sets before Solve.
@@ -296,7 +312,8 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let mut source_budget = SourceBudget::new(limits);
     let manifest_bytes = source_budget.read(&native_root, manifest_path, MAX_NATIVE_MANIFEST_BYTES, false)?;
     let mut manifest = parse_unique_json(&manifest_bytes, "native manifest")?;
-    validate_native_manifest(&manifest, identity, plan)?;
+    let native_exec = validate_native_manifest(&manifest, identity, plan)?;
+    let equilibrium_verified = frequency_response_equilibrium_verified(plan);
 
     let descriptor = frequency_response_input_descriptor(plan)?;
     let frequencies = &plan.frequencies_hz.values_hz;
@@ -464,7 +481,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
     let input_descriptor_bytes = serde_json::to_vec(&InputDescriptorEnvelope {
         schema_version: "fullmag.fem.driven_response_input.v1",
         descriptor: &descriptor,
-        equilibrium_verified: false,
+        equilibrium_verified,
         plan_sha256: &plan_sha256,
         mesh_sha256: &mesh_sha256,
         equilibrium_magnetization_path: "input/equilibrium_magnetization.f64le",
@@ -709,7 +726,13 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         compact_sweep_bytes,
         false,
     )?;
-    compact_manifest(&mut manifest, &sweep_v1_sha256, &sweep_v2_sha256, &descriptor)?;
+    compact_manifest(
+        &mut manifest,
+        &sweep_v1_sha256,
+        &sweep_v2_sha256,
+        &descriptor,
+        equilibrium_verified,
+    )?;
     let compact_manifest_bytes = serde_json::to_vec(&manifest).map_err(json_error)?;
     if compact_manifest_bytes.len() as u64 > MAX_NATIVE_MANIFEST_BYTES {
         return Err(invalid("compact frequency-response manifest exceeds its bounded size"));
@@ -762,6 +785,10 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         artifact_generation,
         published_generation_root,
         resource_estimate,
+        resolved_execution_lane: native_exec.resolved_execution_lane,
+        executed_realization: native_exec.executed_realization,
+        native_execution_gpu_uuid: native_exec.gpu_uuid,
+        equilibrium_verified,
     })
 }
 
@@ -806,13 +833,11 @@ fn validate_plan_contract(
     if plan.precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(invalid("accepted frequency-response artifacts require double precision"));
     }
-    if plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
-        || plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open
-    {
-        return Err(invalid("accepted frequency-response artifact collector supports free/Gamma boundary conditions only"));
-    }
-    if !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided) {
-        return Err(invalid("accepted frequency-response artifact collector requires a provided equilibrium"));
+    validate_boundary_and_k_contract(plan)?;
+    if !plan.supports_accepted_equilibrium() {
+        return Err(invalid(
+            "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.",
+        ));
     }
     if plan.frequencies_hz.values_hz.is_empty()
         || plan.frequencies_hz.values_hz.iter().any(|frequency| !frequency.is_finite() || *frequency <= 0.0)
@@ -2042,11 +2067,122 @@ fn validate_path_set<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(),
     Ok(())
 }
 
+struct NativeManifestExecutionSummary {
+    resolved_execution_lane: String,
+    executed_realization: String,
+    gpu_uuid: Option<String>,
+}
+
+fn validate_boundary_and_k_contract(plan: &FemFrequencyResponsePlanIR) -> Result<(), RunError> {
+    let is_gamma = plan
+        .k_sampling
+        .as_ref()
+        .is_none_or(fullmag_ir::KSamplingIR::is_single_gamma);
+    match plan.spin_wave_bc.kind() {
+        fullmag_ir::SpinWaveBoundaryKindIR::Free => {
+            if !is_gamma {
+                return Err(invalid(
+                    "free spin-wave boundary condition requires Gamma (k=0) sampling",
+                ));
+            }
+            if plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::Open {
+                return Err(invalid(
+                    "free spin-wave boundary condition requires open magnetostatic boundary conditions",
+                ));
+            }
+            if !plan.mesh.periodic_node_pairs.is_empty()
+                || !plan.mesh.periodic_boundary_pairs.is_empty()
+                || !plan.periodic_constraint_sets.is_empty()
+            {
+                return Err(invalid(
+                    "free spin-wave boundary condition cannot carry periodic mesh constraints",
+                ));
+            }
+        }
+        fullmag_ir::SpinWaveBoundaryKindIR::Periodic => {
+            if !is_gamma {
+                return Err(invalid(
+                    "periodic spin-wave boundary condition requires Gamma (k=0) sampling",
+                ));
+            }
+            if !matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+            ) {
+                return Err(invalid(
+                    "periodic spin-wave boundary condition requires open or periodic_airbox_k0 magnetostatic boundary conditions",
+                ));
+            }
+            if plan.mesh.periodic_node_pairs.is_empty() {
+                return Err(invalid(
+                    "periodic frequency-response plan requires mesh.periodic_node_pairs metadata",
+                ));
+            }
+            if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+                && plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+            {
+                return Err(invalid(
+                    "magnetostatic_bc=periodic_airbox_k0 requires a shared-domain airbox mesh",
+                ));
+            }
+        }
+        fullmag_ir::SpinWaveBoundaryKindIR::Floquet => {
+            if !matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::Open
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+            ) {
+                return Err(invalid(
+                    "floquet spin-wave boundary condition requires open or floquet_airbox magnetostatic boundary conditions",
+                ));
+            }
+            if plan.mesh.periodic_node_pairs.is_empty()
+                || plan.mesh.periodic_boundary_pairs.is_empty()
+                || plan.mesh.periodic_boundary_pairs.iter().any(|pair| {
+                    pair.translation.is_none_or(|t| !t.iter().all(|v| v.is_finite()))
+                })
+            {
+                return Err(invalid(
+                    "floquet frequency-response plan requires finite periodic_boundary_pairs translations and periodic_node_pairs",
+                ));
+            }
+            if !matches!(
+                plan.k_sampling,
+                Some(fullmag_ir::KSamplingIR::Single { k_vector })
+                    if k_vector.iter().all(|v| v.is_finite())
+            ) {
+                return Err(invalid(
+                    "floquet frequency-response plan requires a finite single k-vector",
+                ));
+            }
+            if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
+                if is_gamma {
+                    return Err(invalid(
+                        "magnetostatic_bc=floquet_airbox requires a nonzero wavevector k",
+                    ));
+                }
+                if plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir {
+                    return Err(invalid(
+                        "magnetostatic_bc=floquet_airbox requires a shared-domain airbox mesh",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "accepted frequency-response artifact collector supports free, periodic, or floquet spin-wave boundary conditions only",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_native_manifest(
     manifest: &Value,
     identity: &FrequencyDomainArtifactIdentity,
     plan: &FemFrequencyResponsePlanIR,
-) -> Result<(), RunError> {
+) -> Result<NativeManifestExecutionSummary, RunError> {
     if required_string(manifest.as_object().ok_or_else(|| invalid("native manifest root is not an object"))?, "schema_version", "native manifest")? != "frequency_domain_manifest.v1" {
         return Err(invalid("native frequency-domain manifest schema is unsupported"));
     }
@@ -2080,19 +2216,65 @@ fn validate_native_manifest(
     {
         return Err(invalid("native response was not produced by the production MFEM solver"));
     }
-    let expected_lane = if plan.requested_device == fullmag_ir::ExecutionDevice::Gpu {
-        "production_gpu"
-    } else {
-        "production_cpu"
+    let resolved_lane = resolved
+        .get("resolved_execution_lane")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("native manifest omits resolved_execution_lane"))?;
+    let lane_valid = match plan.requested_device {
+        fullmag_ir::ExecutionDevice::Gpu => resolved_lane == "production_gpu",
+        fullmag_ir::ExecutionDevice::Cpu => resolved_lane == "production_cpu",
+        fullmag_ir::ExecutionDevice::Auto => {
+            matches!(resolved_lane, "production_gpu" | "production_cpu")
+        }
     };
-    if resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some(expected_lane) {
+    if !lane_valid {
         return Err(invalid("native resolved lane differs from the requested device; fallback is forbidden"));
     }
     let diagnostics = object_field(manifest, "diagnostics", "native manifest")?;
     if diagnostics.get("validation_fallback_used").and_then(Value::as_bool) == Some(true) {
         return Err(invalid("native manifest reports a validation fallback"));
     }
-    Ok(())
+    let executed_realization = resolved
+        .get("solver_method")
+        .or_else(|| resolved.get("resolved_solver_method"))
+        .or_else(|| resolved.get("executed_realization"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if resolved_lane == "production_gpu" {
+                match plan.solver_policy.as_ref().and_then(|policy| policy.method) {
+                    Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect) => {
+                        "gpu_sparse_direct".to_string()
+                    }
+                    Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced) => {
+                        "schur_reduced".to_string()
+                    }
+                    _ => "gpu_operator_host_krylov".to_string(),
+                }
+            } else if matches!(
+                plan.magnetostatic_bc,
+                fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+                    | fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+            ) {
+                "schur_reduced".to_string()
+            } else {
+                "production_cpu_host_gmres".to_string()
+            }
+        });
+    let gpu_uuid = resolved
+        .get("gpu_uuid")
+        .or_else(|| resolved.get("device_uuid"))
+        .or_else(|| diagnostics.get("gpu_uuid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(NativeManifestExecutionSummary {
+        resolved_execution_lane: resolved_lane.to_string(),
+        executed_realization,
+        gpu_uuid,
+    })
 }
 
 fn validate_point_resource_list(
@@ -2321,6 +2503,7 @@ fn compact_manifest(
     v1_sha256: &str,
     v2_sha256: &str,
     descriptor: &FrequencyResponseInputDescriptor,
+    equilibrium_verified: bool,
 ) -> Result<(), RunError> {
     let object = manifest
         .as_object_mut()
@@ -2339,12 +2522,12 @@ fn compact_manifest(
         "response_input_descriptor_v1_path".to_string(),
         Value::String("input/descriptor.v1.json".to_string()),
     );
-    object.insert("equilibrium_verified".to_string(), Value::Bool(false));
+    object.insert("equilibrium_verified".to_string(), Value::Bool(equilibrium_verified));
     object.insert(
         "input_provenance".to_string(),
         serde_json::json!({
             "schema_version": "fullmag.fem.driven_response_input.v1",
-            "equilibrium_verified": false,
+            "equilibrium_verified": equilibrium_verified,
             "topology_fingerprint": descriptor.topology_fingerprint,
             "equilibrium_sha256": descriptor.equilibrium_sha256,
             "magnetic_node_indices_sha256": descriptor.magnetic_node_indices_sha256,
@@ -2980,5 +3163,73 @@ mod output_publication_tests {
         let mut limits = default_limits();
         limits.max_total_output_bytes = 1;
         expect_error_contains(&native, &published, "aggregate", limits);
+    }
+
+    #[test]
+    fn accepts_gpu_cudss_auto_pbc_and_relaxed_equilibrium_while_rejecting_gpu_to_cpu_fallback() {
+        let (_temp, native, published) = temp_roots();
+        let mut plan = fixture_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
+            preconditioner: None,
+            rtol: Some(1.0e-8),
+            max_iterations: None,
+            restart_iterations: None,
+        });
+        plan.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        plan.equilibrium_provenance = Some(fullmag_ir::FemFrequencyDomainEquilibriumProvenanceIR {
+            schema_version: "fem_frequency_domain_equilibrium_provenance.v1".to_string(),
+            acceptance_gate: "relax_converged".to_string(),
+            accepted: true,
+            source_kind: "relax".to_string(),
+            source_artifact_root: "stages/relax".to_string(),
+            equilibrium_field_path: "m0.bin".to_string(),
+            seam_diagnostics_path: "seam.json".to_string(),
+            z_padding_report_path: "zpad.json".to_string(),
+            supercell_report_path: "supercell.json".to_string(),
+            magnetostatic_bc: "open".to_string(),
+            pbc_axes: Vec::new(),
+        });
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &plan,
+            &fixture_identity(),
+            &native,
+            &published,
+            default_limits(),
+        )
+        .expect("GPU cuDSS relaxed-equilibrium fixture should publish");
+        assert_eq!(artifacts.resolved_execution_lane, "production_gpu");
+        assert_eq!(artifacts.executed_realization, "gpu_sparse_direct");
+        assert!(artifacts.equilibrium_verified);
+
+        // Forced GPU must never accept a production_cpu manifest (no silent fallback)
+        let (_temp_fb, native_fb, published_fb) = temp_roots();
+        rewrite_json(&native_fb.join("frequency_domain/manifest.v1.json"), |manifest| {
+            manifest["resolved_execution"]["resolved_execution_lane"] = json!("production_cpu");
+        });
+        let err = collect_publish_accepted_frequency_response_artifacts(
+            &plan,
+            &fixture_identity(),
+            &native_fb,
+            &published_fb,
+            default_limits(),
+        )
+        .expect_err("forced GPU must reject production_cpu manifest");
+        assert!(err.message.contains("fallback is forbidden"));
+
+        // Auto device accepts production_cpu when resolved to CPU
+        let mut auto_plan = plan.clone();
+        auto_plan.requested_device = fullmag_ir::ExecutionDevice::Auto;
+        auto_plan.solver_policy = None;
+        let auto_artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &auto_plan,
+            &fixture_identity(),
+            &native_fb,
+            &published_fb,
+            default_limits(),
+        )
+        .expect("Auto device should accept production_cpu lane");
+        assert_eq!(auto_artifacts.resolved_execution_lane, "production_cpu");
+        assert_eq!(auto_artifacts.executed_realization, "production_cpu_host_gmres");
     }
 }

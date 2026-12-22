@@ -364,6 +364,13 @@ jobs:
       - name: Verify dense FEM response metadata against its preflight budget
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::accepted_artifacts::output_publication_tests::patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound -- --exact
 
+      - name: Verify FD18 frequency-response physics gates and accepted worker contracts
+        run: |
+          cargo test --locked -p fullmag-runner --test physics_validation frequency_domain::
+          cargo test --locked -p fullmag-runner --lib frequency_response::accepted_
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib frequency_response::p2_tests::p2_accepted_response_requires_a_provided_state_even_with_all_coefficients -- --exact
+          cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_frequency_response_worker::tests::
+
       - name: Check FDM CUDA runner contracts
         # cargo check type-checks the CUDA Rust path without linking a native
         # library. The actual cuFFT operator is qualified on the managed GPU.
