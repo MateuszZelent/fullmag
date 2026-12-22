@@ -30,7 +30,7 @@ stage** as the equilibrium source for the eigenmodes.
 |---|---|
 | `relax` | Relaxation algorithm, torque/energy tolerance, stage initial state, convergence readout |
 | `run` | Integration duration, time step / solver scheme, wall-clock runtime |
-| `hysteresis` | Field sweep schedule, min/max $B$, step count, per-branch relaxation threshold, snapshot history |
+| `hysteresis` | Field sweep schedule, min/max $B$, step count, per-branch relaxation threshold, `Supervisor & Nucleation Control` mode (`Off` / `Auto` / `PBC Realistic` / `Custom`), snapshot history |
 | `eigenmodes` | Mode count, target, equilibrium, damping, boundary conditions and wave vectors |
 | `frequency_response` | Driven harmonic frequency sweep bounds, damping/excitation binding, FMR response curve |
 | `fft_response` | Sampling rate, window/detrending, excitation source reference |
@@ -82,8 +82,10 @@ Use **Recovery** to inspect available checkpoints. A stage imported from
 a Python script may have a fixed identifier or read-only settings. Edit
 the original script for options without a dedicated editor.
 
-See {doc}`/tutorials/eigensolve` for a periodic strip and
-{doc}`analysis-and-frequency-domain` for the resulting spectrum.
+See {doc}`/tutorials/control-room-pbc-hysteresis-supervisor` for a worked
+2D-PBC hysteresis and supervisor walkthrough, {doc}`/tutorials/eigensolve` for
+a periodic strip, and {doc}`analysis-and-frequency-domain` for the resulting
+spectrum.
 
 ## Source-code index
 

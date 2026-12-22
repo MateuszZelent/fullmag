@@ -1,6 +1,6 @@
 //! Shared orientation color mapping for magnetization-like vectors.
 //!
-//! This mirrors `apps/web/components/preview/magnetizationColor.ts`.
+//! Mirrors the Control Room orientation color mapping convention.
 
 fn positive_modulo(value: f64, modulus: f64) -> f64 {
     let mut result = value % modulus;

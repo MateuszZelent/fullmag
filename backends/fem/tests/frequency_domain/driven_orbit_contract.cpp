@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/nonlinear/driven_orbit.hpp"
+#include "src/frequency_domain/driven_branch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -835,6 +836,195 @@ bool small_volume_cannot_hide_local_fourfold_error()
                  "a tiny magnetic volume hid a local fourfold Gilbert defect");
 }
 
+bool plateau_step_still_brackets_palc_frequency_fold()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {1.0};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    const auto seed = equilibrium_seed(8u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    problem.phase_samples = 8u;
+    problem.validation_samples = 17u;
+    problem.output_phase_count = 8u;
+
+    DrivenOrbitBranchPolicy policy{};
+    policy.first_frequency_rad_s = 10.0;
+    policy.second_frequency_rad_s = 9.0;
+    policy.drive_ramp_steps = 1u;
+    policy.initial_arc_step = 0.1;
+    policy.min_arc_step = 0.01;
+    policy.max_arc_step = 0.2;
+    policy.max_steps = 5u;
+
+    std::size_t palc_calls = 0u;
+    const std::array<double, 2> palc_frequencies{9.0, 9.5};
+    std::vector<DrivenOrbitBranchPoint> published;
+    DrivenOrbitBranchCallbacks callbacks{};
+    callbacks.user_context = &published;
+    callbacks.on_certified_point = [](
+        void *ctx, const DrivenOrbitBranchPoint &point, const DrivenOrbitResult &,
+        char *, std::size_t) noexcept {
+        auto *out = static_cast<std::vector<DrivenOrbitBranchPoint> *>(ctx);
+        out->push_back(point);
+        return point.point_index == 3u
+            ? DrivenOrbitBranchDecision::complete_at_point
+            : DrivenOrbitBranchDecision::continue_branch;
+    };
+
+    const auto make_orbit = [&](double omega, double drive_scale) {
+        DrivenOrbitResult orbit{};
+        orbit.certified = true;
+        orbit.spin_count = 1u;
+        orbit.harmonics = 1u;
+        orbit.phase_samples = 8u;
+        orbit.validation_samples = 17u;
+        orbit.output_phase_count = 8u;
+        orbit.angular_frequency_rad_s = omega;
+        orbit.frequency_scale_rad_s = 10.0;
+        orbit.drive_scale = drive_scale;
+        orbit.q_coefficients_aos.assign(6u, 0.0);
+        orbit.sampled_m_aos = seed;
+        return orbit;
+    };
+
+    const auto branch = driven_branch::run(
+        problem, policy, callbacks,
+        [](const DrivenOrbitProblem &in, DrivenOrbitProblem *out, char *, std::size_t) noexcept {
+            *out = in;
+            return true;
+        },
+        [&](const DrivenOrbitProblem &, double omega, double drive_scale,
+            DrivenOrbitResult *out, char *, std::size_t) noexcept {
+            *out = make_orbit(omega, drive_scale);
+            return DrivenOrbitStatus::success;
+        },
+        [&](const DrivenOrbitProblem &, const DrivenOrbitResult &, const DrivenOrbitResult &,
+            double, DrivenOrbitResult *out, char *, std::size_t) noexcept {
+            const double omega = palc_calls < palc_frequencies.size()
+                ? palc_frequencies[palc_calls] : 9.5;
+            ++palc_calls;
+            *out = make_orbit(omega, 1.0);
+            return DrivenOrbitStatus::success;
+        });
+
+    bool ok = check(branch.status == DrivenOrbitBranchStatus::completed,
+                    "plateau fold test branch must complete cleanly");
+    ok &= check(branch.frequency_fold_brackets.size() == 1u,
+                "an exact zero-delta plateau step must not suppress the frequency fold bracket");
+    if (branch.frequency_fold_brackets.size() == 1u) {
+        const auto &fold = branch.frequency_fold_brackets.front();
+        ok &= check(fold.kind == DrivenOrbitFoldKind::local_minimum,
+                    "descending-plateau-ascending turn must report a local minimum");
+        ok &= check(fold.left_point_index == 0u &&
+                        fold.turning_point_index == 2u &&
+                        fold.right_point_index == 3u,
+                    "plateau fold bracket must span from the pre-plateau point to the post-turn point");
+        ok &= check(fold.frequency_lower_rad_s == 9.0 && fold.frequency_upper_rad_s == 10.0,
+                    "plateau fold frequency envelope must enclose pre-plateau, plateau, and post-turn frequencies");
+    }
+    return ok;
+}
+
+bool rf_startup_ramp_supports_adaptive_halving_and_abi_limit()
+{
+    using namespace fullmag::fem::fd;
+    constexpr double weight[] = {1.0};
+    constexpr double alpha[] = {kAlpha};
+    constexpr double reference[] = {0.0, 0.0, 1.0};
+    const auto seed = equilibrium_seed(8u);
+    MacrospinField field{};
+    auto problem = make_problem(seed, reference, weight, alpha, &field);
+    problem.phase_samples = 8u;
+    problem.validation_samples = 17u;
+    problem.output_phase_count = 8u;
+
+    const auto make_orbit = [&](double omega, double drive_scale) {
+        DrivenOrbitResult orbit{};
+        orbit.certified = true;
+        orbit.spin_count = 1u;
+        orbit.harmonics = 1u;
+        orbit.phase_samples = 8u;
+        orbit.validation_samples = 17u;
+        orbit.output_phase_count = 8u;
+        orbit.angular_frequency_rad_s = omega;
+        orbit.frequency_scale_rad_s = 10.0;
+        orbit.drive_scale = drive_scale;
+        orbit.q_coefficients_aos.assign(6u, 0.0);
+        orbit.sampled_m_aos = seed;
+        return orbit;
+    };
+
+    DrivenOrbitBranchCallbacks callbacks{};
+    callbacks.on_certified_point = [](
+        void *, const DrivenOrbitBranchPoint &point, const DrivenOrbitResult &,
+        char *, std::size_t) noexcept {
+        return point.point_index == 1u
+            ? DrivenOrbitBranchDecision::complete_at_point
+            : DrivenOrbitBranchDecision::continue_branch;
+    };
+
+    // 1. Align drive_ramp_steps limit with C ABI (allow > 200 up to 10000).
+    DrivenOrbitBranchPolicy large_ramp{};
+    large_ramp.first_frequency_rad_s = 10.0;
+    large_ramp.second_frequency_rad_s = 9.0;
+    large_ramp.drive_ramp_steps = 250u;
+    large_ramp.initial_arc_step = 0.1;
+    large_ramp.min_arc_step = 0.01;
+    large_ramp.max_arc_step = 0.2;
+    large_ramp.max_steps = 2u;
+    const auto large_branch = driven_branch::run(
+        problem, large_ramp, callbacks,
+        [](const DrivenOrbitProblem &in, DrivenOrbitProblem *out, char *, std::size_t) noexcept {
+            *out = in;
+            return true;
+        },
+        [&](const DrivenOrbitProblem &, double omega, double drive_scale,
+            DrivenOrbitResult *out, char *, std::size_t) noexcept {
+            *out = make_orbit(omega, drive_scale);
+            return DrivenOrbitStatus::success;
+        },
+        [&](const DrivenOrbitProblem &, const DrivenOrbitResult &, const DrivenOrbitResult &,
+            double, DrivenOrbitResult *out, char *, std::size_t) noexcept {
+            *out = make_orbit(8.5, 1.0);
+            return DrivenOrbitStatus::success;
+        });
+    bool ok = check(large_branch.status == DrivenOrbitBranchStatus::completed,
+                    "drive_ramp_steps between 201 and 10000 must be accepted consistently with C ABI");
+
+    // 2. Adaptive step-halving when a full ramp increment fails retryably.
+    DrivenOrbitBranchPolicy adaptive_ramp = large_ramp;
+    adaptive_ramp.drive_ramp_steps = 2u;
+    double last_accepted_scale = 0.0;
+    const auto adaptive_branch = driven_branch::run(
+        problem, adaptive_ramp, callbacks,
+        [](const DrivenOrbitProblem &in, DrivenOrbitProblem *out, char *, std::size_t) noexcept {
+            *out = in;
+            return true;
+        },
+        [&](const DrivenOrbitProblem &, double omega, double drive_scale,
+            DrivenOrbitResult *out, char *err, std::size_t cap) noexcept {
+            if (omega == 10.0 && drive_scale - last_accepted_scale > 0.20 + 1e-12) {
+                std::snprintf(err, cap, "synthetic large RF ramp jump failed Newton");
+                return DrivenOrbitStatus::nonlinear_solve_failed;
+            }
+            if (omega == 10.0) last_accepted_scale = drive_scale;
+            *out = make_orbit(omega, drive_scale);
+            return DrivenOrbitStatus::success;
+        },
+        [&](const DrivenOrbitProblem &, const DrivenOrbitResult &, const DrivenOrbitResult &,
+            double, DrivenOrbitResult *out, char *, std::size_t) noexcept {
+            *out = make_orbit(8.5, 1.0);
+            return DrivenOrbitStatus::success;
+        });
+    ok &= check(adaptive_branch.status == DrivenOrbitBranchStatus::completed &&
+                adaptive_branch.retry_count > 0u &&
+                std::abs(last_accepted_scale - 1.0) <= 1e-12,
+                "RF startup ramp must locally halve step size on retryable failure until drive_scale=1");
+    return ok;
+}
+
 bool nonpositive_damping_is_rejected()
 {
     using namespace fullmag::fem::fd;
@@ -869,6 +1059,8 @@ int main()
     passed &= phase_local_jacobian_matches_full_differences();
     passed &= small_volume_cannot_hide_local_fourfold_error();
     passed &= nonpositive_damping_is_rejected();
+    passed &= plateau_step_still_brackets_palc_frequency_fold();
+    passed &= rf_startup_ramp_supports_adaptive_halving_and_abi_limit();
     passed &= branch_crosses_both_exact_frequency_folds();
     if (!passed) return 1;
     std::puts("driven_orbit_contract: 2B Gilbert macrospin and two PALC folds passed");

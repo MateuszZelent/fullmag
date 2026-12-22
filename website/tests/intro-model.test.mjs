@@ -13,7 +13,6 @@ import {
   INTRO_MORPH_START_T,
   INTRO_PREMIERE_MS,
   INTRO_STAGES,
-  INTRO_STORAGE_KEY,
   introAct,
   introGeometryTime,
   introProgress,
@@ -21,7 +20,8 @@ import {
   introStepMs,
   shouldShowIntro,
 } from "../site/intro-model.mjs";
-import { hybridAssemblyPhase } from "../site/intro-renderer.mjs";
+import { hybridAssemblyPhase } from "../../apps/control-room/public/brand/hybrid-assembly-renderer.mjs";
+import { startupFrame } from "../../apps/control-room/public/brand/session-assembly.mjs";
 
 test("intro choreography spans mirrored FDM|FEM comparison, disk-to-logo morph, and premiere credits", () => {
   assert.equal(INTRO_BUILD_MS, 6800);
@@ -35,7 +35,6 @@ test("intro choreography spans mirrored FDM|FEM comparison, disk-to-logo morph, 
   );
   assert.ok(INTRO_CREDITS_DELAY_MS > 0 && INTRO_CREDITS_DELAY_MS < INTRO_PREMIERE_MS);
   assert.equal(INTRO_STAGES.length, 4);
-  assert.equal(INTRO_STORAGE_KEY, "fullmag-intro-seen");
 
   assert.match(INTRO_STAGES[0].title, /finite differences or finite elements/i);
   assert.match(INTRO_STAGES[1].title, /one .*environment/i);
@@ -59,7 +58,7 @@ test("intro choreography spans mirrored FDM|FEM comparison, disk-to-logo morph, 
   }
 });
 
-test("shouldShowIntro shows only on first visit unless explicitly replayed", () => {
+test("shouldShowIntro respects daily marker, choice and explicit replay", () => {
   assert.deepEqual(shouldShowIntro({}), {
     show: true,
     forced: false,
@@ -70,7 +69,7 @@ test("shouldShowIntro shows only on first visit unless explicitly replayed", () 
     forced: false,
     reason: "first-visit",
   });
-  assert.deepEqual(shouldShowIntro({ seen: "1" }), {
+  assert.deepEqual(shouldShowIntro({ seen: true }), {
     show: false,
     forced: false,
     reason: "already-seen",
@@ -81,9 +80,24 @@ test("shouldShowIntro shows only on first visit unless explicitly replayed", () 
     reason: "hash-navigation",
   });
   assert.deepEqual(shouldShowIntro({ reducedMotion: true }), {
-    show: false,
+    show: true,
     forced: false,
     reason: "reduced-motion",
+  });
+  assert.deepEqual(shouldShowIntro({ choice: "essential-only" }), {
+    show: false,
+    forced: false,
+    reason: "preferences-disabled",
+  });
+  assert.deepEqual(shouldShowIntro({ choice: "daily-intro", seen: false }), {
+    show: true,
+    forced: false,
+    reason: "first-visit",
+  });
+  assert.deepEqual(shouldShowIntro({ choice: "daily-full", reducedMotion: true }), {
+    show: true,
+    forced: false,
+    reason: "first-visit",
   });
   assert.deepEqual(shouldShowIntro({ forcedColors: true }), {
     show: false,
@@ -92,7 +106,7 @@ test("shouldShowIntro shows only on first visit unless explicitly replayed", () 
   });
   assert.deepEqual(
     shouldShowIntro({
-      seen: "1",
+      seen: true,
       hash: "#engines",
       reducedMotion: true,
       search: "?intro=1",
@@ -108,6 +122,12 @@ test("shouldShowIntro shows only on first visit unless explicitly replayed", () 
     forced: false,
     reason: "query-disabled",
   });
+});
+
+test("the public intro and application startup use the same geometry timeline", () => {
+  for (const ms of [-50, 0, 1000, 3500, 6800, 7500, 9000, 14000, NaN, Infinity]) {
+    assert.ok(Math.abs(startupFrame(ms / 1000) - introGeometryTime(ms)) < 1e-10);
+  }
 });
 
 test("geometry timeline, morph phases, acts, and progress advance monotonically", () => {

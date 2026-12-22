@@ -2501,6 +2501,12 @@ export type StaleEigenModeMeshErrorPayload =
 export type ParametricCubeModeFieldConflictErrorPayload =
   components["schemas"]["ParametricCubeModeFieldConflictError"];
 
+export interface ParametricCubeRunScope {
+  readonly runId: string;
+  readonly folderPath?: string;
+  readonly projectId?: string;
+}
+
 export interface ParametricModeFieldQuery {
   readonly case_index: number;
   readonly field_kind?: ParametricModeFieldKind;

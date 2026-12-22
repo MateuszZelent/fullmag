@@ -61,9 +61,7 @@
   "documentation": [
     "public_docs/site/**",
     "public_docs/site/python-api/**",
-    "public_docs/fullmag_profesjonalna_dokumentacja_architektura.md",
     "docs/physics/**",
-    "docs/audits/**",
     "packages/fullmag-py/**",
     "crates/fullmag-plan/src/magnetization_textures_v2.rs",
     "external_solvers/3",

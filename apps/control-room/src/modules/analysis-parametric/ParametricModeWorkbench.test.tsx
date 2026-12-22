@@ -380,42 +380,45 @@ function makeTestKernel(options: {
   readonly api: ControlRoomApi;
   readonly analysisContext?: ReturnType<typeof createAnalysisContextStore>;
   readonly derivedDatasets?: ReturnType<typeof createDerivedDatasetRegistry>;
+  readonly seedSession?: boolean;
 }): KernelApi {
   const bus = new EventBus<KernelEventMap>();
   const resources = new ResourceInvalidationController(bus);
   const diagnosticRecorder = new DiagnosticRecorderController({ config: { enabled: false } });
   const scope = options.api.resourceCacheScope;
 
-  sharedResourceRuntimeStore.updateData(
-    resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, scope),
-    {
-      session: {
-        session_id: "sess-param-1",
-        session_epoch: "sess-param-1@1",
-        request_scope_epoch: "inst-1:1",
-      },
-      domain: { discretization: "fdm" },
-      capabilities: { binary_fields: true, explicit_topology: false },
-      resources: {},
-      run: null,
-    },
-    1,
-  );
-  sharedResourceRuntimeStore.updateData(
-    resourceRuntimeKeyForClientScope(SESSIONS_PATH, scope),
-    {
-      schema_version: "2.0.0",
-      sessions: [
-        {
-          current: true,
-          name: "parametric-test",
+  if (options.seedSession !== false) {
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSION_STATUS_RESOURCE_KEY, scope),
+      {
+        session: {
           session_id: "sess-param-1",
-          status: "running",
+          session_epoch: "sess-param-1@1",
+          request_scope_epoch: "inst-1:1",
         },
-      ],
-    },
-    1,
-  );
+        domain: { discretization: "fdm" },
+        capabilities: { binary_fields: true, explicit_topology: false },
+        resources: {},
+        run: null,
+      },
+      1,
+    );
+    sharedResourceRuntimeStore.updateData(
+      resourceRuntimeKeyForClientScope(SESSIONS_PATH, scope),
+      {
+        schema_version: "2.0.0",
+        sessions: [
+          {
+            current: true,
+            name: "parametric-test",
+            session_id: "sess-param-1",
+            status: "running",
+          },
+        ],
+      },
+      1,
+    );
+  }
 
   return {
     api: options.api,
@@ -1989,6 +1992,120 @@ describe("ParametricModeWorkbench UI, 60 FPS local pivoting, and live 3D WebGL s
       });
       expect(container.textContent).toContain("3D retained");
       expect(container.textContent).toContain("complete · r2");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("loads saved-run parametric cubes sessionlessly via /v2/analysis/runs/{run_id}/parametric-cubes/* without an active live session", async () => {
+    const rustFmpc01Base64 =
+      "Rk1QQzAxAQAPAAEAEQAAAAIAAAACAAAAAgAAAKUGAACoBgAA6AYAAAgJAAAAAAAAEAsAAAAAAAAAAAAAAAAAAHsiZGF0YXNldF9pZCI6ImRzX3hsYW5nXzAxIiwicmV2aXNpb24iOjMsInN0YXR1cyI6ImNvbXBsZXRlIiwidG9wb2xvZ3lfZmluZ2VycHJpbnQiOiJzaGEyNTY6YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OSIsImludmFsaWRhdGlvbl9zY29wZSI6ImVxdWlsaWJyaXVtX2ZpeGVkX21lc2giLCJmaWVsZF9yZXRlbnRpb24iOnsicG9saWN5IjoidG9wX21vZGVzIiwidG9wX2siOjEsInN0b3JlX2VxdWlsaWJyaXVtX20iOnRydWV9LCJheGVzIjpbeyJuYW1lIjoiQl9leHRfeCIsInNpX3VuaXQiOiJBL20iLCJkaXNwbGF5X3VuaXQiOiJUIiwic2hhcGUiOlsyXX1dLCJjb2x1bW5zIjpbeyJpbmRleCI6MCwibmFtZSI6IkJfZXh0X3giLCJzZW1hbnRpY19pZCI6MSwic2lfdW5pdCI6IkEvbSJ9LHsiaW5kZXgiOjEsIm5hbWUiOiJrX3ZlYyIsInNlbWFudGljX2lkIjoyLCJzaV91bml0IjoicmFkL20ifSx7ImluZGV4IjoyLCJuYW1lIjoia19wYXRoX3MiLCJzZW1hbnRpY19pZCI6Mywic2lfdW5pdCI6InJhZC9tIn0seyJpbmRleCI6MywibmFtZSI6Im1fYXZnIiwic2VtYW50aWNfaWQiOjEwLCJzaV91bml0IjoiMSJ9LHsiaW5kZXgiOjQsIm5hbWUiOiJlX3RvdGFsX2oiLCJzZW1hbnRpY19pZCI6MTEsInNpX3VuaXQiOiJKIn0seyJpbmRleCI6NSwibmFtZSI6Im1heF90b3JxdWVfYV9wZXJfbSIsInNlbWFudGljX2lkIjoxMiwic2lfdW5pdCI6IkEvbSJ9LHsiaW5kZXgiOjYsIm5hbWUiOiJmcmVxX2h6Iiwic2VtYW50aWNfaWQiOjIwLCJzaV91bml0IjoiSHoifSx7ImluZGV4Ijo3LCJuYW1lIjoibGluZXdpZHRoX2h6Iiwic2VtYW50aWNfaWQiOjIxLCJzaV91bml0IjoiSHoifSx7ImluZGV4Ijo4LCJuYW1lIjoiZXRhX2ZtciIsInNlbWFudGljX2lkIjoyMiwic2lfdW5pdCI6IjEifSx7ImluZGV4Ijo5LCJuYW1lIjoiYmxzX2ludGVuc2l0eSIsInNlbWFudGljX2lkIjoyMywic2lfdW5pdCI6IjEifSx7ImluZGV4IjoxMCwibmFtZSI6ImlwciIsInNlbWFudGljX2lkIjoyNCwic2lfdW5pdCI6IjEifSx7ImluZGV4IjoxMSwibmFtZSI6InZfZ3JvdXBfbV9wZXJfcyIsInNlbWFudGljX2lkIjoyNSwic2lfdW5pdCI6Im0vcyJ9LHsiaW5kZXgiOjEyLCJuYW1lIjoiZWxsaXB0aWNpdHkiLCJzZW1hbnRpY19pZCI6MjYsInNpX3VuaXQiOiIxIn0seyJpbmRleCI6MTMsIm5hbWUiOiJicmFuY2hfaWQiLCJzZW1hbnRpY19pZCI6MzAsInNpX3VuaXQiOiIxIn0seyJpbmRleCI6MTQsIm5hbWUiOiJvdmVybGFwX3ByZXZfYXhpczAiLCJzZW1hbnRpY19pZCI6MzEsInNpX3VuaXQiOiIxIn0seyJpbmRleCI6MTUsIm5hbWUiOiJvdmVybGFwX3ByZXZfayIsInNlbWFudGljX2lkIjozMiwic2lfdW5pdCI6IjEifSx7ImluZGV4IjoxNiwibmFtZSI6ImZpZWxkX3JldGFpbmVkX21hc2siLCJzZW1hbnRpY19pZCI6MzMsInNpX3VuaXQiOiIxIn1dLCJzd2l0Y2hpbmdfYm91bmRhcmllcyI6W3siYXhpc19pbmRleCI6MCwiYmV0d2Vlbl9zYW1wbGVzIjpbMCwxXSwibWF4X2RlbHRhX20iOjAuNzUsImFudGlwYXJhbGxlbF90cmlnZ2VyZWQiOmZhbHNlfV0sInBsYXF1ZXR0ZV9ob2xvbm9teSI6W3siYXhpczBfaW5kZXgiOjAsImtfaW5kZXgiOjAsImtpbmQiOiJub250cml2aWFsX3Blcm11dGF0aW9uX2hvbG9ub215IiwiZGV0YWlsIjoic3dhcCgwLDEpIn1dfQAAAAEAAQABAAAAAAAAAAAAAAAQAAAAAAAAAAIAAAAAAAAAAgABBgMAAAAQAAAAAAAAADAAAAAAAAAAAgAAAAAAAAADAAEGAQAAAEAAAAAAAAAAEAAAAAAAAAACAAAAAAAAAAoAAQEDAAAAUAAAAAAAAAAwAAAAAAAAAAIAAAAAAAAACwABAQEAAACAAAAAAAAAABAAAAAAAAAAAgAAAAAAAAAMAAEBAQAAAJAAAAAAAAAAEAAAAAAAAAACAAAAAAAAABQAAQMBAAAAoAAAAAAAAABAAAAAAAAAAAgAAAAAAAAAFQABAwEAAADgAAAAAAAAAEAAAAAAAAAACAAAAAAAAAAWAAIDAQAAACABAAAAAAAAIAAAAAAAAAAIAAAAAAAAABcAAgMBAAAAQAEAAAAAAAAgAAAAAAAAAAgAAAAAAAAAGAACAwEAAABgAQAAAAAAACAAAAAAAAAACAAAAAAAAAAZAAIDAQAAAIABAAAAAAAAIAAAAAAAAAAIAAAAAAAAABoAAgMBAAAAoAEAAAAAAAAgAAAAAAAAAAgAAAAAAAAAHgADAwEAAADAAQAAAAAAACAAAAAAAAAACAAAAAAAAAAfAAIEAQAAAOABAAAAAAAAEAAAAAAAAAAEAAAAAAAAACAAAgUBAAAA8AEAAAAAAAAQAAAAAAAAAAQAAAAAAAAAIQAFAwEAAAAAAgAAAAAAAAgAAAAAAAAACAAAAAAAAAAAAAAAAECPQAAAAAAAQJ9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADicbEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOJxsQWZmZmZmZu4/AAAAAAAAAAAAAAAAAAAAADMzMzMzM+s/mpmZmZmZqT8AAAAAAAAAAH/3r2fAyqG8f/evZ8DKsbwtQxzr4jbqPi1DHOviNvo+rvkBIF+g8kGu+QG0lBfzQa75Aeh2SPdBrvkBfKy/90FrfgA8U0wQQmt+AKEgahBCa34ALll2EUJrfgCTJpQRQjzdmh84nGxBPN2aHwzNbEE83ZofgIRuQTzdmh9UtW5Bnm7ND4TXd0Gebs0P7u93QZ5uzQ+oy3hBnm7NDxLkeEGamVk/zcxMP5qZWT/NzEw/mplZP83MTD+amVk/zcxMPz0K1z49Ctc+ZmbmPmZm5j49Ctc+PQrXPmZm5j5mZuY+AAAAPnE9Cj4AAAA+cT0KPgAAAD5xPQo+AAAAPnE9Cj4AEJZEABCWRAA4mUQAOJlEABCWRAAQlkQAOJlEADiZRDMzsz6kcL0+MzOzPqRwvT4zM7M+pHC9PjMzsz6kcL0+CgAAAAsAAAAKAAAACwAAAAoAAAALAAAACgAAAAsAAABI4Xo/w/VoP4/CdT8K12M/MzNzP2ZmZj/Xo3A/rkdhPwEAAQABAAEA";
+    const buf = Buffer.from(rustFmpc01Base64, "base64");
+    const fmpcBytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    const requestedUrls: string[] = [];
+
+    const dom = installSimulationPreparationTestDom();
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      binaryDecodeScheduler: async ({ buffer, decodeInline }) => decodeInline(buffer),
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+        requestedUrls.push(url);
+        if (url.includes("/v2/analysis/runs/run-saved-42/parametric-cubes/ds_xlang_01/tensor.bin")) {
+          return new Response(fmpcBytes, {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-api-contract-version": "1.0.0",
+              etag: '"ds_xlang_01:r3"',
+            },
+          });
+        }
+        if (url.includes("/v2/analysis/runs/run-saved-42/parametric-cubes/ds_xlang_01")) {
+          const sampleManifest = makeManifestForCube(makeDescendingHysteresisCube({ kCount: 2 }));
+          return new Response(
+            JSON.stringify({
+              ...sampleManifest,
+              dataset_id: "ds_xlang_01",
+              revision: 3,
+              case_count: 2,
+              completed_cases: 2,
+              k_count: 2,
+              mode_count: 2,
+            }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-api-contract-version": "1.0.0",
+              },
+            },
+          );
+        }
+        if (url.endsWith("/v2/sessions")) {
+          return new Response(
+            JSON.stringify({ schema_version: "2.0.0", sessions: [] }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "x-api-contract-version": "1.0.0",
+              },
+            },
+          );
+        }
+        return new Response(null, {
+          status: 404,
+          headers: { "x-api-contract-version": "1.0.0" },
+        });
+      },
+    });
+
+    resetSharedResourceRuntimeStoreForTests();
+    const analysisContext = createAnalysisContextStore({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved:run-saved-42",
+        runId: "run-saved-42",
+        projectId: "proj-1",
+        label: "Saved Sweep Run",
+      },
+      parametricCubeDatasetId: "ds_xlang_01",
+    });
+    const derivedDatasets = createDerivedDatasetRegistry();
+    // Explicitly omit seeded live session so sessionIdentity === null
+    const kernel = makeTestKernel({
+      api,
+      analysisContext,
+      derivedDatasets,
+      seedSession: false,
+    });
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <ParametricModeWorkbench
+              datasetId="ds_xlang_01"
+              runScope={{ runId: "run-saved-42", projectId: "proj-1" }}
+              analysisContext={analysisContext}
+              derivedRegistry={derivedDatasets}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-slot="parametric-mode-workbench"]')).not.toBeNull();
+      });
+      expect(requestedUrls.some((u) => u.includes("/v2/analysis/runs/run-saved-42/parametric-cubes/ds_xlang_01?project_id=proj-1"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/v2/analysis/runs/run-saved-42/parametric-cubes/ds_xlang_01/tensor.bin?project_id=proj-1"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("/v2/sessions/current/analysis/parametric-cubes/"))).toBe(false);
     } finally {
       await act(async () => root.unmount());
       dom.restore();

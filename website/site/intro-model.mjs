@@ -16,7 +16,6 @@
 //   "We are pleased to introduce FullMag" and canonical authors & affiliations.
 // Finale (13.2s -> 14.0s): Smooth compositor crossfade revealing the website.
 
-export const INTRO_STORAGE_KEY = "fullmag-intro-seen";
 export const INTRO_BUILD_MS = 6800;
 export const INTRO_MORPH_MS = 2200;
 export const INTRO_CANVAS_END_MS = INTRO_BUILD_MS + INTRO_MORPH_MS;
@@ -82,12 +81,13 @@ export const INTRO_CREDITS = Object.freeze({
 
 /**
  * Determine whether the startup intro should play for the current page load.
- * Plays automatically only on the first visit to the homepage (no hash deep
- * link, no reduced-motion/forced-colors preference), or whenever `?intro=1`
- * explicitly requests a replay.
+ * Plays once per 24 hours with permission to remember the intro. A fresh
+ * visitor sees it without storage; a visitor who declines can replay manually.
+ * Reduced motion uses a static welcome card; the query can request full motion.
  *
  * @param {{
- *   seen?: string | null,
+ *   seen?: boolean,
+ *   choice?: "daily-intro" | "daily-full" | "essential-only" | null,
  *   search?: string,
  *   hash?: string,
  *   reducedMotion?: boolean,
@@ -96,7 +96,8 @@ export const INTRO_CREDITS = Object.freeze({
  * @returns {{ show: boolean, forced: boolean, reason: string }}
  */
 export function shouldShowIntro({
-  seen = null,
+  seen = false,
+  choice = null,
   search = "",
   hash = "",
   reducedMotion = false,
@@ -113,14 +114,17 @@ export function shouldShowIntro({
   if (hash && hash !== "#top") {
     return { show: false, forced: false, reason: "hash-navigation" };
   }
-  if (seen === "1") {
+  if (choice === "essential-only") {
+    return { show: false, forced: false, reason: "preferences-disabled" };
+  }
+  if (seen) {
     return { show: false, forced: false, reason: "already-seen" };
   }
   if (forcedColors) {
     return { show: false, forced: false, reason: "forced-colors" };
   }
-  if (reducedMotion) {
-    return { show: false, forced: false, reason: "reduced-motion" };
+  if (reducedMotion && choice !== "daily-full") {
+    return { show: true, forced: false, reason: "reduced-motion" };
   }
   return { show: true, forced: false, reason: "first-visit" };
 }

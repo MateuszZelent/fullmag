@@ -1055,10 +1055,11 @@ impl PreparationMaterialization {
         };
         if !matches!(
             &response.equilibrium,
-            &fullmag_ir::EquilibriumSourceIR::Provided
+            fullmag_ir::EquilibriumSourceIR::Provided
+                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
         ) {
             return Err(PreparationPlanError::Contract(
-                "accepted FEM frequency-response preparation currently requires an explicit provided equilibrium M0".into(),
+                "accepted FEM frequency-response preparation requires an explicit provided or relaxed-initial-state equilibrium M0".into(),
             ));
         }
         Self::from_native_fem_mesh_with_identity(

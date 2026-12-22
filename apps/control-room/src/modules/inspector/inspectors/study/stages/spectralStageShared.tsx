@@ -27,6 +27,7 @@ export const SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS = [
   "auto",
   "dense_reference",
   "cpu_sparse_direct",
+  "gpu_sparse_direct",
   "full_coupled_field_split",
   "schur_reduced",
   "modal_reduced",

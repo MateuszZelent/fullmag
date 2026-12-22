@@ -51,12 +51,14 @@ class WebsiteBuildTest(unittest.TestCase):
                         self.assertTrue(path.endswith(".html"), link)
                         self.assertTrue((DOCS / Path(path).with_suffix(".md")).is_file(), link)
                     elif not urlsplit(link).scheme:
-                        self.assertTrue((output / link).is_file(), link)
+                        self.assertTrue((output / urlsplit(link).path).is_file(), link)
                 for asset, source in ASSETS.items():
                     self.assertEqual((output / "assets" / asset).read_bytes(), source.read_bytes())
                 self.assertIn("Fullmag", (output / "assets/logo-mark.svg").read_text(encoding="utf-8"))
                 for intro_file in ("intro.css", "intro.mjs", "intro-model.mjs", "intro-renderer.mjs", "intro.worker.mjs"):
                     self.assertTrue((output / intro_file).is_file(), intro_file)
+                renderer = ROOT / "apps/control-room/public/brand/hybrid-assembly-renderer.mjs"
+                self.assertEqual((output / "intro-renderer.mjs").read_bytes(), renderer.read_bytes())
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
 
     def test_authors_and_citation_match_the_archived_software(self) -> None:
@@ -79,7 +81,7 @@ class WebsiteBuildTest(unittest.TestCase):
                 elif link.startswith("#"):
                     self.assertIn(link[1:], parsed.ids)
                 elif not urlsplit(link).scheme:
-                    self.assertTrue((output / link).is_file(), link)
+                    self.assertTrue((output / urlsplit(link).path).is_file(), link)
             record = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
             names = [" ".join(reversed(entry["name"].split(", "))) for entry in record["creators"]]
             self.assertEqual(re.findall(r"<li>\s*<div>\s*<h2>(.*?)</h2>", authors), names)
@@ -92,6 +94,30 @@ class WebsiteBuildTest(unittest.TestCase):
             self.assertIn("https://doi.org/10.5281/zenodo.24697660", parsed.links)
             profiles = {link for link in parsed.links if link.startswith("https://orcid.org/")}
             self.assertEqual(len(profiles), len(names))
+
+    def test_privacy_page_and_contact_are_reachable(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            build(output, CURRENT_DOCS)
+            legal = SiteLinks()
+            legal.feed((output / "privacy.html").read_text(encoding="utf-8"))
+            for anchor in ("operator", "personal-data", "providers", "retention", "your-rights", "cookies", "cookie-settings", "website-terms"):
+                self.assertIn(anchor, legal.ids)
+            self.assertIn("mailto:mateusz.zelent@amu.edu.pl", legal.links)
+            self.assertIn("https://orcid.org/0000-0001-7843-611X", legal.links)
+            for name in ("index.html", "authors.html", "privacy.html"):
+                page = SiteLinks()
+                page.feed((output / name).read_text(encoding="utf-8"))
+                self.assertIn("privacy.html", page.links)
+                self.assertIn("privacy.html#cookies", page.links)
+                self.assertIn("privacy.html#website-terms", page.links)
+                self.assertIn("privacy-preferences.js", page.links)
+                self.assertIn("privacy.css", page.links)
+                self.assertIn("cookie-notice", page.ids)
+                for link in page.links:
+                    parsed = urlsplit(link)
+                    if not parsed.scheme and parsed.path == "privacy.html" and parsed.fragment:
+                        self.assertIn(parsed.fragment, legal.ids)
 
     def test_default_preview_links_use_the_documentation_subdomain(self) -> None:
         with TemporaryDirectory() as directory:

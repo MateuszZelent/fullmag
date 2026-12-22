@@ -1,6 +1,6 @@
 # FullMagValid — zdalny runner na stacji roboczej zespołu
 
-Ten zestaw pozwala podłączyć dowolną stację roboczą z sieci uczelnianej (`150.254.0.0/16`) do centralnego Hubu **FullMagValid** (`https://valid.fullmag.mzelent.pl:8443`) bez uruchamiania lokalnego portalu i bez dostępu sieciowego do bazy SQLite.
+Ten zestaw pozwala podłączyć dowolną stację roboczą z sieci uczelnianej (`<CAMPUS_CIDR>`) do centralnego Hubu **FullMagValid** (`https://valid.fullmag.mzelent.pl:8443`) bez uruchamiania lokalnego portalu i bez dostępu sieciowego do bazy SQLite.
 
 ## Podłączenie nowej stacji w 3 krokach
 

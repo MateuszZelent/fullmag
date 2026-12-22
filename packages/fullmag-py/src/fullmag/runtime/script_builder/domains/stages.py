@@ -3019,6 +3019,40 @@ def _render_stage_k_path_expr(value: str | None) -> str | None:
     )
 
 
+def _render_spatial_rf_profile_expr(raw: Mapping[str, object]) -> str | None:
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind == "uniform":
+        return "fm.SpatialRfProfile.uniform()"
+    if kind == "gaussian_spot":
+        center = raw.get("center_m")
+        sigma = raw.get("sigma_m")
+        if (
+            not isinstance(center, Sequence)
+            or isinstance(center, (str, bytes))
+            or len(center) != 3
+            or sigma is None
+        ):
+            return None
+        sp_parts = [
+            f"center_m={_py_tuple3(tuple(float(c) for c in center))}",
+            f"sigma_m={_py_number(float(sigma))}",
+        ]
+        k_src = raw.get("k_src_rad_per_m")
+        if (
+            isinstance(k_src, Sequence)
+            and not isinstance(k_src, (str, bytes))
+            and len(k_src) == 3
+        ):
+            k_tuple = tuple(float(c) for c in k_src)
+            if k_tuple != (0.0, 0.0, 0.0):
+                sp_parts.append(f"k_src_rad_per_m={_py_tuple3(k_tuple)}")
+        region_id = raw.get("region_id")
+        if isinstance(region_id, str) and region_id.strip():
+            sp_parts.append(f"region_id={_py_repr(region_id.strip())}")
+        return f"fm.SpatialRfProfile.gaussian_spot({', '.join(sp_parts)})"
+    return None
+
+
 def _render_k_sampling_expr(value: object | None) -> str | None:
     if value is None:
         return None
@@ -4982,6 +5016,15 @@ def emit_stages(
             exc_phase = _number_or_none(stage.get("excitation_phase_rad", stage.get("frequency_excitation_phase_rad")))
             if exc_phase is not None:
                 fr_kwargs.append(("excitation_phase_rad", exc_phase))
+            raw_spatial_profile = (
+                stage.get("excitation_spatial_profile")
+                if stage.get("excitation_spatial_profile") is not None
+                else stage.get("frequency_excitation_spatial_profile")
+            )
+            if isinstance(raw_spatial_profile, Mapping):
+                sp_expr = _render_spatial_rf_profile_expr(raw_spatial_profile)
+                if sp_expr is not None:
+                    fr_kwargs.append(("excitation_spatial_profile", RawExpr(sp_expr)))
             obs = _text_value(stage.get("observable") or stage.get("frequency_observable"))
             if obs:
                 fr_kwargs.append(("observable", obs))
@@ -5894,6 +5937,7 @@ def _render_scene_stage_bootstrap(
                 "integrator", "fixed_timestep", "demag_interval_s", "gamma", "g",
                 "frequency_values_hz", "frequencies_hz",
                 "frequency_excitation_field_au_per_m", "frequency_excitation_phase_rad",
+                "frequency_excitation_spatial_profile", "excitation_spatial_profile",
                 "frequency_solver_rtol", "frequency_include_demag", "frequency_observable",
                 "frequency_equilibrium_source", "frequency_equilibrium_artifact",
                 "frequency_normalization", "frequency_damping_policy",
@@ -5918,6 +5962,15 @@ def _render_scene_stage_bootstrap(
         )
         if excitation is not None:
             kwargs["excitation_field_au_per_m"] = excitation
+        raw_spatial_profile = (
+            stage.get("frequency_excitation_spatial_profile")
+            if stage.get("frequency_excitation_spatial_profile") is not None
+            else stage.get("excitation_spatial_profile")
+        )
+        if isinstance(raw_spatial_profile, Mapping):
+            sp_expr = _render_spatial_rf_profile_expr(raw_spatial_profile)
+            if sp_expr is not None:
+                kwargs["excitation_spatial_profile"] = _RawExpression(sp_expr)
         for target, source in (
             ("excitation_phase_rad", "frequency_excitation_phase_rad"),
             ("solver_rtol", "frequency_solver_rtol"),

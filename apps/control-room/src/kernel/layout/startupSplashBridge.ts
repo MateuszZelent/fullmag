@@ -71,14 +71,13 @@ class StartupSplashBridge {
   };
 
   publishFromShell(update: {
-    readonly connecting: boolean;
     readonly target: StartupSplashTarget;
     readonly checking: boolean;
     readonly collectionReady: boolean;
     readonly error: StartupSplashError;
     readonly onRetry: () => void;
   }): void {
-    const visible = !this.snapshot.presented || update.connecting;
+    const visible = !this.snapshot.presented;
     if (
       this.snapshot.appMounted &&
       this.snapshot.visible === visible &&
@@ -106,7 +105,7 @@ class StartupSplashBridge {
   publishBootstrapError(onRetry: () => void): void {
     this.snapshot = {
       ...this.snapshot,
-      visible: true,
+      visible: !this.snapshot.presented,
       target: "session",
       checking: false,
       collectionReady: false,
@@ -117,12 +116,11 @@ class StartupSplashBridge {
   }
 
   markPresented = (): void => {
-    if (this.snapshot.presented && !this.snapshot.visible) return;
-    const stillConnecting = this.snapshot.appMounted && this.snapshot.target === "session";
+    if (this.snapshot.presented) return;
     this.snapshot = {
       ...this.snapshot,
       presented: true,
-      visible: stillConnecting,
+      visible: false,
     };
     this.emit();
   };

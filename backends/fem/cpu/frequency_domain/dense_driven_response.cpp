@@ -153,6 +153,8 @@ FrequencyDomainStatus solve_dense_driven_response_validation_problem(
     }
 
     constexpr double two_pi = 6.28318530717958647692;
+    const double omega_sign =
+        (problem.angular_frequency_sign == -1.0) ? -1.0 : 1.0;
     const std::uint64_t block_size = tangent_dof_count * 2;
     for (std::uint64_t frequency_index = 0; frequency_index < problem.frequency_count; ++frequency_index) {
         if (problem.cancel_requested != nullptr &&
@@ -161,7 +163,7 @@ FrequencyDomainStatus solve_dense_driven_response_validation_problem(
             return FrequencyDomainStatus::interrupted;
         }
         const double frequency_hz = problem.frequencies_hz[frequency_index];
-        const double omega = two_pi * frequency_hz;
+        const double omega = omega_sign * two_pi * frequency_hz;
         if (!(frequency_hz > 0.0) || !std::isfinite(frequency_hz)) {
             copy_error(out_result->error_message, "dense driven response validation problem has invalid frequency");
             return FrequencyDomainStatus::validation_error;

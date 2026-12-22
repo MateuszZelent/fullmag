@@ -2923,7 +2923,7 @@ export function Viewport3DScene({
         mode={appearance.interactionMeshMode}
         moveGestureActive={moveGestureActive}
         showFps={appearance.showFps}
-        simplified={simplifiedMesh}
+        simplifiedRef={simplifiedMesh}
       />
     <VectorGlyphDerivedBufferCacheProvider tracker={tracker}>
       <ArtifactFieldLayer adoptionRegistry={adoptionRegistry} model={artifactFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />

@@ -10,7 +10,6 @@ const governingDocuments = [
   "docs/specs/frontend-v2/01-module-kernel-architecture.md",
   "docs/specs/frontend-v2/02-module-catalog.md",
   "docs/specs/frontend-v2/16-charts-analysis-module.md",
-  "docs/analysis-tab-refactoring-plan.md",
 ] as const;
 const migrationStrategyPath = "docs/specs/frontend-v2/07-migration-strategy.md";
 

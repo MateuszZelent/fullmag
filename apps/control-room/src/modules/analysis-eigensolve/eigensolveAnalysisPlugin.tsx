@@ -214,6 +214,15 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         <ParametricModeWorkbench
           datasetId={resolvedParametricCubeId}
           defaultXAxis={{ kind: "sweep_axis", axisIndex: 0 }}
+          runScope={
+            activeSource?.kind === "saved-run"
+              ? {
+                  runId: activeSource.runId,
+                  folderPath: activeSource.folderPath,
+                  projectId: activeSource.projectId,
+                }
+              : null
+          }
         />
       )}
 

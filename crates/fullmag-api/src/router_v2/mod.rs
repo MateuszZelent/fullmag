@@ -1872,6 +1872,18 @@ fn build_parametric_cube_routes() -> Router<Arc<AppState>> {
             "/v2/sessions/current/analysis/parametric-cubes/:dataset_id/mode-field",
             get(handlers::analysis::get_parametric_cube_mode_field),
         )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id",
+            get(handlers::analysis::get_saved_run_parametric_cube_manifest),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id/tensor.bin",
+            get(handlers::analysis::get_saved_run_parametric_cube_tensor),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/parametric-cubes/:dataset_id/mode-field",
+            get(handlers::analysis::get_saved_run_parametric_cube_mode_field),
+        )
 }
 
 fn build_persistence_core_routes() -> Router<Arc<AppState>> {

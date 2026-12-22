@@ -6,7 +6,7 @@
   height: 100%;
   min-height: 0;
 }
-/* Keep standalone inline SessionAssembly (e.g. session reconnect / tests) above tab strips. */
+/* Keep the initial inline SessionAssembly above tab strips. */
 .fm-instance-stage:has(dialog.fm-assembly) {
   z-index: 3;
 }
@@ -330,4 +330,41 @@ dialog.fm-assembly::backdrop {
   .fm-assembly__meter progress {
     appearance: auto;
   }
+}
+
+/* The vertex morph and final logo use the same geometry as the public site. */
+.fm-assembly__logo {
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  width: min(44%, 310px);
+  aspect-ratio: 16 / 10;
+  transform: translate(-50%, -50%);
+  background: url("/brand/fullmag-logo-vector.svg") center / 100% auto no-repeat;
+  opacity: 0;
+  pointer-events: none;
+}
+.fm-assembly[data-startup-act="morph"],
+.fm-assembly[data-startup-act="logo"] {
+  --fm-text-primary: #eef4ff;
+  --fm-text-secondary: #b4c5e2;
+  --fm-accent: #8ab8ff;
+  --fm-accent-strong: #569eff;
+  --fm-bg-app: #080d1a;
+  background: radial-gradient(ellipse at 38% 42%, #0ea5e919, transparent 54%),
+    radial-gradient(ellipse at 62% 42%, #d946ef18, transparent 54%), #080d1a;
+}
+.fm-assembly[data-startup-act="morph"] .fm-assembly__stage,
+.fm-assembly[data-startup-act="logo"] .fm-assembly__stage { background-image: none; }
+.fm-assembly[data-startup-act="morph"] .fm-assembly__stage::before,
+.fm-assembly[data-startup-act="morph"] .fm-assembly__stage::after,
+.fm-assembly[data-startup-act="logo"] .fm-assembly__stage::before,
+.fm-assembly[data-startup-act="logo"] .fm-assembly__stage::after { opacity: 0; }
+.fm-assembly[data-startup-act="logo"] .fm-assembly__logo { opacity: 1; }
+.fm-assembly[data-startup-act="logo"] .fm-assembly__stage canvas { opacity: 0; }
+.fm-assembly[data-motion-active] .fm-assembly__logo,
+.fm-assembly[data-motion-active] .fm-assembly__stage canvas { transition: opacity 420ms ease-out; }
+.fm-assembly[data-startup-act="logo"] .fm-assembly__controls button:not([data-assembly-action="play-anyway"]) { display: none; }
+@media (forced-colors: active) {
+  .fm-assembly[data-startup-act="morph"], .fm-assembly[data-startup-act="logo"] { background: Canvas; color: CanvasText; --fm-text-primary: CanvasText; --fm-text-secondary: CanvasText; }
 }

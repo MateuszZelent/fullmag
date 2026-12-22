@@ -31,7 +31,7 @@ use crate::spin_torque::{
 };
 use crate::spin_transport::resolve_fem_charge_only_transport;
 use crate::util::{
-    mesh_workflow_metadata, problem_domain_frame, runtime_requests_cuda,
+    mesh_workflow_metadata, problem_domain_frame, runtime_device_request, runtime_requests_cuda,
     shared_domain_mesh_requested, MU0,
 };
 use crate::validate::{
@@ -9276,10 +9276,57 @@ pub(crate) fn plan_fem_frequency_response(
 
     let mut errors = Vec::new();
     validate_frequency_response_outputs(&sampling.outputs, &mut errors);
-    let requested_device = if runtime_requests_cuda(problem) {
-        fullmag_ir::ExecutionDevice::Gpu
-    } else {
-        fullmag_ir::ExecutionDevice::Cpu
+    if problem.field_drives.iter().any(|drive| drive.enabled) {
+        errors.push(
+            "FEM frequency response does not apply time-domain field_drives; configure the harmonic RF excitation via study.excitation"
+                .to_string(),
+        );
+    }
+    if !problem.mask_field_drives.is_empty() {
+        errors.push(
+            "FEM frequency response does not apply mask_field_drives; configure the harmonic RF excitation via study.excitation"
+                .to_string(),
+        );
+    }
+    if !problem.current_modules.is_empty() {
+        errors.push(
+            "FEM frequency response does not apply current_modules (STT/SOT/Oersted/antenna current drives)"
+                .to_string(),
+        );
+    }
+    if !problem.antenna_field_solve_stages.is_empty()
+        || !problem.antenna_target_projections.is_empty()
+    {
+        errors.push(
+            "FEM frequency response does not bridge solved antenna field projections yet; configure study.excitation directly"
+                .to_string(),
+        );
+    }
+    if !problem.magnetization_constraints.is_empty() {
+        errors.push(
+            "FEM frequency response does not apply magnetization_constraints (e.g. frozen_spins)"
+                .to_string(),
+        );
+    }
+    if problem
+        .temperature
+        .is_some_and(|temp| !temp.is_finite() || temp > 0.0)
+    {
+        errors.push(
+            "FEM frequency response is a zero-temperature linearized harmonic study and does not apply finite temperature thermal noise"
+                .to_string(),
+        );
+    }
+    let requested_device = match runtime_device_request(problem) {
+        Some("gpu" | "cuda") => fullmag_ir::ExecutionDevice::Gpu,
+        Some("cpu") => fullmag_ir::ExecutionDevice::Cpu,
+        None | Some("auto") => fullmag_ir::ExecutionDevice::Auto,
+        Some(other) => {
+            errors.push(format!(
+                "FEM frequency response received unsupported runtime device '{other}'; expected auto, cpu, gpu, or cuda"
+            ));
+            fullmag_ir::ExecutionDevice::Auto
+        }
     };
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double {
         errors.push(fem_single_precision_rejection(
@@ -9413,6 +9460,14 @@ pub(crate) fn plan_fem_frequency_response(
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
+    if eigen.mtj_interfaces.is_some() {
+        return Err(PlanError {
+            reasons: vec![
+                "FEM frequency response does not implement MTJ interface couplings (IEC/SAF); fallback=none"
+                    .to_string(),
+            ],
+        });
+    }
 
     let mechanical_plan = if *include_mechanics {
         let lowered = crate::mechanics::lower_fem_v2_mechanics(

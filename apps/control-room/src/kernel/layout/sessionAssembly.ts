@@ -10,6 +10,7 @@ export {
   resolveMotionMode,
   runAssembly,
   startupFrame,
+  startupPhase,
   startupProgress,
   paintStartupProgress,
 } from "../../../public/brand/session-assembly.mjs";

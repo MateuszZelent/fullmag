@@ -2884,11 +2884,20 @@ FloquetHillStatus solve_floquet_hill(
                 return FloquetHillStatus::convergence_rejected;
             }
             refined_candidate_used[refined_index] = true;
-            const EigenCandidate &refined =
-                refined_spectrum.unique_candidates[refined_index];
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
                 refined_matching[index].refinement_error);
+        }
+        if (std::find(refined_candidate_used.begin(), refined_candidate_used.end(), false) !=
+            refined_candidate_used.end()) {
+            write_error(error_message, error_capacity,
+                        "Floquet-Hill K+1 leading spectrum contains an unmatched candidate");
+            return FloquetHillStatus::convergence_rejected;
+        }
+        // Publish in canonical sorted refined K+1 order (matching the GPU lane).
+        for (std::size_t index = 0u; index < problem.num_exponents; ++index) {
+            const EigenCandidate &refined =
+                refined_spectrum.unique_candidates[index];
             result.maximum_hill_relative_residual = std::max(
                 result.maximum_hill_relative_residual, refined.relative_residual);
             result.maximum_outer_harmonic_fraction = std::max(
@@ -2913,12 +2922,6 @@ FloquetHillStatus solve_floquet_hill(
             }
             result.exponents_s_inv.push_back(output_mu);
             result.multipliers.push_back(multiplier);
-        }
-        if (std::find(refined_candidate_used.begin(), refined_candidate_used.end(), false) !=
-            refined_candidate_used.end()) {
-            write_error(error_message, error_capacity,
-                        "Floquet-Hill K+1 leading spectrum contains an unmatched candidate");
-            return FloquetHillStatus::convergence_rejected;
         }
         result.hill_residual_valid =
             std::isfinite(result.maximum_hill_relative_residual) &&

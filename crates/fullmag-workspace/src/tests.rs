@@ -827,8 +827,7 @@ fn legacy_import_edge_cases() {
 
 #[test]
 fn shipped_example_index_is_understood() {
-    let example =
-        include_str!("../../../docs/design/start-screen/schema/examples/recent-index.json");
+    let example = include_str!("../tests/fixtures/recent-index.json");
     let entries = serde_json::from_str::<Value>(example).unwrap()["entries"]
         .as_array()
         .unwrap()

@@ -584,11 +584,12 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
     expect(parsed.error).toBeNull();
     expect(parsed.frequenciesHz).toEqual([2.5e9, 1e10]);
 
-    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(8);
+    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(9);
     expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toEqual([
       "auto",
       "dense_reference",
       "cpu_sparse_direct",
+      "gpu_sparse_direct",
       "full_coupled_field_split",
       "schur_reduced",
       "modal_reduced",
@@ -618,7 +619,7 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
     expect(container.textContent ?? "").toContain("Auto → GPU");
     expect(container.textContent ?? "").not.toContain("StudyIR::");
 
-    // Switch to Solver & Outputs tab and verify all 8 solver methods are rendered as options
+    // Switch to Solver & Outputs tab and verify all 9 solver methods and canonical ResponseObservableIR options are rendered
     const solverTab = tabs.find((tab) => (tab.textContent ?? "").includes("Solver"));
     await act(async () => {
       solverTab?.dispatchEvent(new TestEvent("click", { bubbles: true }));
@@ -630,6 +631,42 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
         (el) => el.getAttribute("data-select-value") === method,
       );
       expect(opt, `Expected solver method option ${method}`).not.toBeNull();
+    }
+    for (const obs of [
+      "susceptibility_tensor",
+      "m_complex",
+      "absorbed_power_density",
+      "response_amplitude",
+      "response_phase",
+    ]) {
+      expect(
+        findElement(container, (el) => el.getAttribute("data-select-value") === obs),
+        `Expected canonical observable option ${obs}`,
+      ).not.toBeNull();
+    }
+    for (const legacyObs of ["spatial_average_m", "absorbed_power", "port_impedance"]) {
+      expect(
+        findElements(container, (el) => el.getAttribute("data-select-value") === legacyObs),
+        `Illegal observable option ${legacyObs} must not be exposed`,
+      ).toHaveLength(0);
+    }
+
+    // Switch to Excitation & Sweep tab and verify canonical lateralBc options (periodic, floquet)
+    const excitationTab = tabs.find((tab) => (tab.textContent ?? "").includes("Excitation"));
+    await act(async () => {
+      excitationTab?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    for (const bc of ["free", "pinned", "periodic", "floquet", "custom"]) {
+      expect(
+        findElement(container, (el) => el.getAttribute("data-select-value") === bc),
+        `Expected canonical lateralBc option ${bc}`,
+      ).not.toBeNull();
+    }
+    for (const legacyBc of ["periodic_1d", "periodic_2d"]) {
+      expect(
+        findElements(container, (el) => el.getAttribute("data-select-value") === legacyBc),
+        `Illegal lateralBc option ${legacyBc} must not be exposed`,
+      ).toHaveLength(0);
     }
 
     await act(async () => {

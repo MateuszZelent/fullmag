@@ -1,4 +1,4 @@
-import { runAssembly } from "./session-assembly.mjs?player=4";
+import { runAssembly } from "./session-assembly.mjs?player=5";
 
 // The browser owns presentation of the transferred OffscreenCanvas.
 // Geometry renders on this dedicated thread without blocking or waiting on React.

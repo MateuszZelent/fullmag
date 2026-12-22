@@ -24,6 +24,7 @@ struct ModalResponseDiagonalValidationProblem {
     std::uint64_t response_capacity = 0;
     const double *sparse_direct_sample_frequencies_hz = nullptr;
     std::uint64_t sparse_direct_sample_frequency_count = 0;
+    double angular_frequency_sign = 1.0;
 };
 
 struct ModalResponseValidationResult {

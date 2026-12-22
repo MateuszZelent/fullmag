@@ -11,7 +11,6 @@ import {
   INTRO_GEOMETRY_END,
   INTRO_PREMIERE_MS,
   INTRO_STAGES,
-  INTRO_STORAGE_KEY,
   introGeometryTime,
   introProgress,
   introStageIndex,
@@ -28,22 +27,6 @@ const replayButton = document.getElementById("fm-intro-replay");
 const overlayTemplate = initialOverlay ? initialOverlay.cloneNode(true) : null;
 /** @type {ReturnType<typeof startIntroSession> | null} */
 let activeSession = null;
-
-function readSeen() {
-  try {
-    return localStorage.getItem(INTRO_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function markSeen() {
-  try {
-    localStorage.setItem(INTRO_STORAGE_KEY, "1");
-  } catch {
-    /* Storage may be disabled in privacy modes. */
-  }
-}
 
 function isLightScheme() {
   if (typeof window.siteTheme !== "undefined" && window.siteTheme?.scheme) {
@@ -269,8 +252,8 @@ function createIntroSurface(canvas, onFrame, onUnavailable) {
   };
 }
 
-function startIntroSession(overlay, { forced = false } = {}) {
-  markSeen();
+function startIntroSession(overlay, { forced = false, reduced = false } = {}) {
+  overlay.toggleAttribute("data-reduced", reduced);
   root.dataset.intro = "active";
   overlay.dataset.act = "build";
   setBackgroundInert(true);
@@ -286,6 +269,8 @@ function startIntroSession(overlay, { forced = false } = {}) {
   const premiereEl = overlay.querySelector("#fm-intro-premiere");
   const premiereLogoEl = overlay.querySelector(".fm-intro__premiere-logo");
   const skipButton = overlay.querySelector("#fm-intro-skip");
+  const playFullButton = overlay.querySelector("#fm-intro-play-full");
+  if (playFullButton) playFullButton.hidden = !reduced;
   const controlsEl = overlay.querySelector(".fm-intro__controls");
   const stepItems = [...overlay.querySelectorAll(".fm-intro__steps li")];
   const pauseButton = overlay.querySelector('[data-intro-action="pause"]');
@@ -416,6 +401,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
         armingPending = false;
         if (closed || document.hidden || clockArmed) return;
         clockArmed = true;
+        window.FullMagPrivacy.recordIntroPresentation();
         pushSurfaceState();
       });
     });
@@ -455,15 +441,19 @@ function startIntroSession(overlay, { forced = false } = {}) {
     // Freeze the completed morph=1.0 infinity frame on canvas while CSS dissolves to SVG.
     pushSurfaceState();
 
-    creditsTimer = setTimeout(() => {
+    const revealCredits = () => {
       if (closed || closing) return;
       creditsVisible = true;
       overlay.setAttribute("data-credits-visible", "");
-    }, INTRO_CREDITS_DELAY_MS);
+    };
+    if (reduced) revealCredits();
+    else creditsTimer = setTimeout(revealCredits, INTRO_CREDITS_DELAY_MS);
+    overlay.setAttribute("aria-labelledby", "fm-intro-premiere-brand");
+    armClockAfterPresentation();
 
     premiereCloseTimer = setTimeout(() => {
       if (closed || closing) return;
-      void closeIntro();
+      void closeIntro({ immediate: reduced });
     }, INTRO_PREMIERE_MS);
   }
 
@@ -511,6 +501,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
       }
       const now = performance.now();
       if (!paused && !document.hidden) {
+        armClockAfterPresentation();
         fakeElapsed += Math.min(120, now - lastTick);
       }
       lastTick = now;
@@ -527,7 +518,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
   applyStage(0, false);
   paintMeter(0);
 
-  const surface = canvas
+  const surface = canvas && !reduced
     ? createIntroSurface(
         canvas,
         (frame) => {
@@ -563,10 +554,10 @@ function startIntroSession(overlay, { forced = false } = {}) {
       )
     : null;
 
-  if (!surface) startTextOnlyFallback();
+  if (!surface && !reduced) startTextOnlyFallback();
 
   let resizeObserver = null;
-  if (canvas && typeof ResizeObserver === "function") {
+  if (canvas && !reduced && typeof ResizeObserver === "function") {
     resizeObserver = new ResizeObserver(([entry]) => {
       width = entry.contentRect.width;
       height = entry.contentRect.height;
@@ -644,20 +635,20 @@ function startIntroSession(overlay, { forced = false } = {}) {
     { signal },
   );
 
-  skipButton?.addEventListener(
-    "click",
-    () => {
-      void closeIntro({ immediate: true });
-    },
-    { signal },
-  );
+  function skipIntro() {
+    window.FullMagPrivacy.recordIntroPresentation();
+    return closeIntro({ immediate: true });
+  }
+
+  skipButton?.addEventListener("click", skipIntro, { signal });
+  playFullButton?.addEventListener("click", replayIntro, { signal });
 
   window.addEventListener(
     "keydown",
     (event) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      void closeIntro({ immediate: true });
+      void skipIntro();
     },
     { signal },
   );
@@ -673,7 +664,7 @@ function startIntroSession(overlay, { forced = false } = {}) {
   document.addEventListener(
     "visibilitychange",
     () => {
-      if (!document.hidden && !clockArmed && lastRenderedFrames > 0 && (act === "build" || act === "morph")) {
+      if (!document.hidden && !clockArmed && (lastRenderedFrames > 0 || act === "premiere")) {
         armClockAfterPresentation();
       }
       pushSurfaceState();
@@ -698,18 +689,20 @@ function startIntroSession(overlay, { forced = false } = {}) {
       void closeIntro();
     }, INTRO_DURATION_MS + 4000);
   };
-  scheduleFailsafe();
+  if (reduced) enterPremiereAct();
+  else scheduleFailsafe();
 
   syncAttributes();
 
   return {
-    skip: () => closeIntro({ immediate: true }),
+    skip: skipIntro,
     getState: () => ({
       active: !closed,
       act,
       creditsVisible,
       closing,
       forced,
+      reduced,
       backend: surface?.getBackend?.() ?? "text-fallback",
       clockArmed,
       paused,
@@ -755,13 +748,14 @@ window.__FULLMAG_SITE_INTRO__ = {
       ? activeSession.getState()
       : {
           active: false,
-          seen: readSeen() === "1",
+          seen: window.FullMagPrivacy.hasDailyIntro(),
           durationMs: INTRO_DURATION_MS,
         },
 };
 
 const decision = shouldShowIntro({
-  seen: readSeen(),
+  seen: window.FullMagPrivacy.hasDailyIntro(),
+  choice: window.FullMagPrivacy.choice(),
   search: window.location.search,
   hash: window.location.hash,
   reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -769,7 +763,10 @@ const decision = shouldShowIntro({
 });
 
 if (decision.show && initialOverlay) {
-  activeSession = startIntroSession(initialOverlay, { forced: decision.forced });
+  activeSession = startIntroSession(initialOverlay, {
+    forced: decision.forced,
+    reduced: decision.reason === "reduced-motion",
+  });
 } else {
   if (initialOverlay) initialOverlay.remove();
   delete root.dataset.intro;

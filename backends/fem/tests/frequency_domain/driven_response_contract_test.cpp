@@ -3,6 +3,8 @@
 #include "cpu/frequency_domain/engines/sparse_direct/cpu_sparse_direct_engine.hpp"
 #include "cpu/frequency_domain/mfem_operator_context.hpp"
 #include "cpu/frequency_domain/production_cpu_driven_response.hpp"
+#include "frequency_domain/driven_response_solver.hpp"
+#include "frequency_domain/operator_terms.hpp"
 
 #include <cmath>
 #include <complex>
@@ -292,6 +294,565 @@ void test_explicit_c_abi_contract_flags_encoding()
           "gpu_demag_mode bitfield must round-trip cleanly");
 }
 
+void test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu()
+{
+    using namespace fullmag::fem::frequency_domain;
+    constexpr double kGamma0 = 2.2127614886e5;
+    constexpr double kTwoPi = 6.283185307179586476925286766559005768;
+    constexpr double kH0 = 8.0e4;
+    constexpr double kAlpha = 0.05;
+    constexpr double kMs = 8.0e5;
+    constexpr double kHrf = 100.0;
+    const double f0 = (kGamma0 * kH0) / kTwoPi;
+
+    TangentFrameNode node{};
+    node.m[0] = 0.0; node.m[1] = 0.0; node.m[2] = 1.0;
+    node.e1[0] = 1.0; node.e1[1] = 0.0; node.e1[2] = 0.0;
+    node.e2[0] = 0.0; node.e2[1] = 1.0; node.e2[2] = 0.0;
+
+    // h_rf = (kHrf, 0, 0) in tangent basis => b = (+gamma0 * h2, -gamma0 * h1) = (0, -gamma0 * kHrf)
+    const double h_ext[3] = {0.0, 0.0, kH0};
+    const double drive_re[2] = {0.0, -kGamma0 * kHrf};
+    const double drive_im[2] = {0.0, 0.0};
+
+    auto read_first_q1_from_sweep = [](const char *dir, double &out_re, double &out_im) -> bool {
+        char sweep_path[512]{};
+        std::snprintf(sweep_path, sizeof(sweep_path), "%s/response/magnetic_response_sweep.v1.json", dir);
+        FILE *f = std::fopen(sweep_path, "rb");
+        if (f == nullptr) {
+            return false;
+        }
+        std::string content;
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+            content.append(buf, n);
+        }
+        std::fclose(f);
+        const char *pos = std::strstr(content.c_str(), "\"m_complex\":[[");
+        if (pos == nullptr) {
+            return false;
+        }
+        return std::sscanf(pos + 14, "%lf,%lf", &out_re, &out_im) == 2;
+    };
+    const char *tmp_dir = "/tmp/fullmag_stage2_phys_test";
+    if (std::system("rm -rf /tmp/fullmag_stage2_phys_test && mkdir -p /tmp/fullmag_stage2_phys_test") != 0) {
+        check(false, "failed to prepare temp dir for stage 2 physics test");
+    }
+
+    auto run_macrospin = [&](
+                             double freq_hz,
+                             FrequencyDomainPhaseConvention conv,
+                             bool enable_aniso,
+                             double hk_a_per_m,
+                             double &out_q1_re,
+                             double &out_q1_im) {
+        if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+        DrivenFrequencyResponseSolveRequest req{};
+        req.output_directory = tmp_dir;
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.phase_convention = conv;
+        req.solve_request.phase_convention = conv;
+        req.solve_request.operator_request.node_count = 1u;
+        req.solve_request.operator_request.tangent_dof_count = 2u;
+        req.solve_request.operator_request.alpha = kAlpha;
+        req.solve_request.operator_request.gamma0 = kGamma0;
+        req.solve_request.frequencies_hz = &freq_hz;
+        req.solve_request.frequency_count = 1u;
+        req.solve_request.write_response_fields = true;
+        req.solver_options.relative_tolerance = 1.0e-12;
+        req.solver_options.max_iterations = 64u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 1u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 3u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 2u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled = enable_aniso;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = 1u;
+        req.mfem_validation_problem.layout.full_dof_count = 3u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 2u;
+        req.mfem_validation_problem.nodes = &node;
+        req.mfem_validation_problem.node_count = 1u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        const double axis[3] = {0.0, 0.0, 1.0};
+        if (enable_aniso) {
+            req.mfem_validation_problem.uniaxial_anisotropy_axis = axis;
+            req.mfem_validation_problem.uniaxial_anisotropy_axis_value_count = 3u;
+            req.mfem_validation_problem.uniaxial_anisotropy_field_a_per_m = hk_a_per_m;
+        }
+        req.mfem_validation_problem.observable_uniform_ms = kMs;
+        req.mfem_validation_problem.drive_real = drive_re;
+        req.mfem_validation_problem.drive_real_value_count = 2u;
+        req.mfem_validation_problem.drive_imag = drive_im;
+        req.mfem_validation_problem.drive_imag_value_count = 2u;
+
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        check(st == FrequencyDomainStatus::ok, "CPU macrospin driven response solve failed");
+        check(read_first_q1_from_sweep(tmp_dir, out_q1_re, out_q1_im),
+              "CPU macrospin sweep json missing m_complex");
+        release_driven_frequency_response_result(&res);
+    };
+
+    // 1. Near-DC paramagnetic alignment: q1(omega -> 0) = +h_rf / H0 > 0
+    double q1_re = 0.0, q1_im = 0.0;
+    run_macrospin(1.0, FrequencyDomainPhaseConvention::exp_i_omega_t, false, 0.0, q1_re, q1_im);
+    const double expected_dc = kHrf / kH0;
+    check(std::abs(q1_re - expected_dc) < 1.0e-5 * expected_dc,
+          "CPU macrospin near-DC q1 must equal +h_rf / H0 (paramagnetic alignment)");
+
+    // 2. Resonance causal sign under exp(+i*omega*t): Im(q1) < 0, and under exp(-i*omega*t): Im(q1) > 0
+    run_macrospin(f0, FrequencyDomainPhaseConvention::exp_i_omega_t, false, 0.0, q1_re, q1_im);
+    check(q1_im < -0.5 * kHrf / (2.0 * kAlpha * kH0),
+          "CPU macrospin at Kittel resonance under exp(+i*omega*t) must have Im(q1) < 0");
+    double q1_re_minus = 0.0, q1_im_minus = 0.0;
+    run_macrospin(f0, FrequencyDomainPhaseConvention::exp_minus_i_omega_t, false, 0.0, q1_re_minus, q1_im_minus);
+    check(q1_im_minus > 0.5 * kHrf / (2.0 * kAlpha * kH0),
+          "CPU macrospin at Kittel resonance under exp(-i*omega*t) must have Im(q1) > 0");
+    check(std::abs(q1_im + q1_im_minus) < 1.0e-9 * std::abs(q1_im),
+          "CPU macrospin Im(q1) must flip sign exactly between exp(+i*omega*t) and exp(-i*omega*t)");
+
+    // 3. Uniaxial easy-axis anisotropy u || m0 shifts effective restoring field to H0 + Hk
+    constexpr double kHk = 4.0e4;
+    run_macrospin(1.0, FrequencyDomainPhaseConvention::exp_i_omega_t, true, kHk, q1_re, q1_im);
+    const double expected_aniso_dc = kHrf / (kH0 + kHk);
+    check(std::abs(q1_re - expected_aniso_dc) < 1.0e-5 * expected_aniso_dc,
+          "CPU uniaxial easy-axis anisotropy u || m0 must shift restoring field to H0 + Hk");
+
+    // 4. Two-node exchange restoring sign: antisymmetric drive with positive edge stiffness s > 0
+    //    must increase restoring field from H0 to H0 + 2*s.
+    {
+        const TangentFrameNode two_nodes[2] = {node, node};
+        constexpr double kEdgeS = 2.0e4;
+        const TangentOperatorEdgeBlock edge{
+            FrequencyDomainOperatorTermKind::exchange, 0u, 1u, kEdgeS};
+        const double anti_drive_re[4] = {0.0, -kGamma0 * kHrf, 0.0, +kGamma0 * kHrf};
+        const double anti_drive_im[4] = {0.0, 0.0, 0.0, 0.0};
+        const double freq_dc = 1.0;
+        if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+        DrivenFrequencyResponseSolveRequest req{};
+        req.output_directory = tmp_dir;
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.operator_request.node_count = 2u;
+        req.solve_request.operator_request.tangent_dof_count = 4u;
+        req.solve_request.operator_request.alpha = kAlpha;
+        req.solve_request.operator_request.gamma0 = kGamma0;
+        req.solve_request.frequencies_hz = &freq_dc;
+        req.solve_request.frequency_count = 1u;
+        req.solve_request.write_response_fields = true;
+        req.solver_options.relative_tolerance = 1.0e-12;
+        req.solver_options.max_iterations = 64u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 2u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 6u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 4u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.exchange_enabled = true;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = 2u;
+        req.mfem_validation_problem.layout.full_dof_count = 6u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 4u;
+        req.mfem_validation_problem.nodes = two_nodes;
+        req.mfem_validation_problem.node_count = 2u;
+        req.mfem_validation_problem.exchange_edges = &edge;
+        req.mfem_validation_problem.exchange_edge_count = 1u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.observable_uniform_ms = kMs;
+        req.mfem_validation_problem.drive_real = anti_drive_re;
+        req.mfem_validation_problem.drive_real_value_count = 4u;
+        req.mfem_validation_problem.drive_imag = anti_drive_im;
+        req.mfem_validation_problem.drive_imag_value_count = 4u;
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        check(st == FrequencyDomainStatus::ok, "CPU exchange restoring sign solve failed");
+        double ex_q1_re = 0.0, ex_q1_im = 0.0;
+        check(read_first_q1_from_sweep(tmp_dir, ex_q1_re, ex_q1_im),
+              "CPU exchange sweep json missing m_complex");
+        release_driven_frequency_response_result(&res);
+        const double expected_ex_dc = kHrf / (kH0 + 2.0 * kEdgeS);
+        check(std::abs(ex_q1_re - expected_ex_dc) < 1.0e-4 * expected_ex_dc,
+              "CPU exchange edge stiffness must act as restoring field H0 + 2*s (not destabilizing H0 - 2*s)");
+    }
+
+    // 5. DMI with spatially varying dmi_ms_field and dmi_uniform_ms == 0 must be accepted
+    {
+        const TangentFrameNode four_nodes[4] = {node, node, node, node};
+        MfemDmiElementTangentData elem{};
+        elem.kind = MfemDmiInteractionKind::bulk;
+        elem.node_indices[0] = 0u; elem.node_indices[1] = 1u;
+        elem.node_indices[2] = 2u; elem.node_indices[3] = 3u;
+        elem.weight = 1.0e-27;
+        elem.d = 1.0e-3;
+        elem.shape[0] = elem.shape[1] = elem.shape[2] = elem.shape[3] = 0.25;
+        elem.grad_shape[0][0] = -1.0e8; elem.grad_shape[1][0] = 1.0e8;
+        elem.grad_shape[2][1] = 1.0e8; elem.grad_shape[3][2] = 1.0e8;
+        const double mass[4] = {1.0e-27, 1.0e-27, 1.0e-27, 1.0e-27};
+        const double ms_field[4] = {8.0e5, 8.0e5, 6.0e5, 6.0e5};
+        const double d_re[8] = {0.0, -kGamma0 * kHrf, 0.0, -kGamma0 * kHrf, 0.0, -kGamma0 * kHrf, 0.0, -kGamma0 * kHrf};
+        const double d_im[8] = {};
+        const double freq = 1.0e9;
+        DrivenFrequencyResponseSolveRequest req{};
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.operator_request.node_count = 4u;
+        req.solve_request.operator_request.tangent_dof_count = 8u;
+        req.solve_request.operator_request.alpha = kAlpha;
+        req.solve_request.operator_request.gamma0 = kGamma0;
+        req.solve_request.frequencies_hz = &freq;
+        req.solve_request.frequency_count = 1u;
+        req.solver_options.relative_tolerance = 1.0e-10;
+        req.solver_options.max_iterations = 128u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 4u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 12u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 8u;
+        req.mfem_validation_problem.descriptor.element_node_count = 4u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.dmi_enabled = true;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = 4u;
+        req.mfem_validation_problem.layout.full_dof_count = 12u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 8u;
+        req.mfem_validation_problem.nodes = four_nodes;
+        req.mfem_validation_problem.node_count = 4u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.dmi_elements = &elem;
+        req.mfem_validation_problem.dmi_element_count = 1u;
+        req.mfem_validation_problem.dmi_lumped_mass = mass;
+        req.mfem_validation_problem.dmi_lumped_mass_value_count = 4u;
+        req.mfem_validation_problem.dmi_ms_field = ms_field;
+        req.mfem_validation_problem.dmi_ms_field_value_count = 4u;
+        req.mfem_validation_problem.dmi_uniform_ms = 0.0;
+        req.mfem_validation_problem.observable_ms_field = ms_field;
+        req.mfem_validation_problem.observable_ms_field_len = 4u;
+        req.mfem_validation_problem.drive_real = d_re;
+        req.mfem_validation_problem.drive_real_value_count = 8u;
+        req.mfem_validation_problem.drive_imag = d_im;
+        req.mfem_validation_problem.drive_imag_value_count = 8u;
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        if (st != FrequencyDomainStatus::ok) {
+            std::fprintf(stderr, "CPU DMI status=%u error=%s\n",
+                         static_cast<unsigned>(st),
+                         res.error_message != nullptr ? res.error_message : "(null)");
+        }
+        check(st == FrequencyDomainStatus::ok,
+              "CPU DMI with spatially varying dmi_ms_field and dmi_uniform_ms==0 must succeed");
+        release_driven_frequency_response_result(&res);
+    }
+
+    // 6. ABI v15 linearization_physics: static_h_eff_parallel, exchange_inv_mu0_ms_volume,
+    //    and physical absorbed power density (W/m^3) positive under both phase conventions.
+    {
+        auto read_sweep_text = [](const char *dir) -> std::string {
+            char sweep_path[512]{};
+            std::snprintf(sweep_path, sizeof(sweep_path), "%s/response/magnetic_response_sweep.v1.json", dir);
+            FILE *f = std::fopen(sweep_path, "rb");
+            if (f == nullptr) {
+                return "";
+            }
+            std::string content;
+            char buf[4096];
+            std::size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+                content.append(buf, n);
+            }
+            std::fclose(f);
+            return content;
+        };
+        auto read_double_field = [](const std::string &json, const char *key, double &out_val) -> bool {
+            const std::size_t pos = json.find(key);
+            if (pos == std::string::npos) {
+                return false;
+            }
+            return std::sscanf(json.c_str() + pos + std::strlen(key), "%lf", &out_val) == 1;
+        };
+
+        // 6a. static_h_eff_parallel shifts effective restoring field H0 -> H0 + H_static_par
+        constexpr double kStaticPar = -3.0e4; // e.g., static perpendicular demag shift
+        const double static_par_arr[1] = {kStaticPar};
+        const double node_vol[1] = {2.5e-24};
+        const double h_tan_re[2] = {kHrf, 0.0};
+        const double h_tan_im[2] = {0.0, 0.0};
+        DrivenFrequencyResponseLinearizationPhysics lin_phys{};
+        lin_phys.static_h_eff_parallel_a_per_m = static_par_arr;
+        lin_phys.static_h_eff_parallel_a_per_m_len = 1u;
+        lin_phys.h_drive_tangent_real = h_tan_re;
+        lin_phys.h_drive_tangent_real_len = 2u;
+        lin_phys.h_drive_tangent_imag = h_tan_im;
+        lin_phys.h_drive_tangent_imag_len = 2u;
+        lin_phys.observable_node_volumes_m3 = node_vol;
+        lin_phys.observable_node_volumes_m3_len = 1u;
+        lin_phys.excitation_kind = "spatial_rf_profile";
+
+        const double f_shifted = (kGamma0 * (kH0 + kStaticPar)) / kTwoPi;
+        constexpr double kMu0 = 1.2566370614359172954e-6;
+        // Analytical absorbed power density at shifted Kittel resonance:
+        // p_abs = (1 / (4 * alpha)) * mu0 * Ms * gamma0 * |h_rf|^2 (for small alpha).
+        const double expected_p_abs =
+            (kMu0 * kMs * kGamma0 * kHrf * kHrf) / (4.0 * kAlpha);
+        for (FrequencyDomainPhaseConvention conv : {
+                 FrequencyDomainPhaseConvention::exp_i_omega_t,
+                 FrequencyDomainPhaseConvention::exp_minus_i_omega_t}) {
+            if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+            const double freqs[2] = {1.0, f_shifted};
+            DrivenFrequencyResponseSolveRequest req{};
+            req.output_directory = tmp_dir;
+            req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+            req.phase_convention = conv;
+            req.solve_request.phase_convention = conv;
+            req.solve_request.operator_request.node_count = 1u;
+            req.solve_request.operator_request.tangent_dof_count = 2u;
+            req.solve_request.operator_request.alpha = kAlpha;
+            req.solve_request.operator_request.gamma0 = kGamma0;
+            req.solve_request.frequencies_hz = freqs;
+            req.solve_request.frequency_count = 2u;
+            req.solve_request.write_response_fields = false;
+            req.solver_options.relative_tolerance = 1.0e-12;
+            req.solver_options.max_iterations = 64u;
+            req.mfem_validation_problem.enabled = true;
+            req.mfem_validation_problem.descriptor.node_count = 1u;
+            req.mfem_validation_problem.descriptor.full_dof_count = 3u;
+            req.mfem_validation_problem.descriptor.tangent_dof_count = 2u;
+            req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+            req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+            req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+            req.mfem_validation_problem.layout.node_count = 1u;
+            req.mfem_validation_problem.layout.full_dof_count = 3u;
+            req.mfem_validation_problem.layout.tangent_dof_count = 2u;
+            req.mfem_validation_problem.nodes = &node;
+            req.mfem_validation_problem.node_count = 1u;
+            req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+            req.mfem_validation_problem.h_ext_value_count = 3u;
+            req.mfem_validation_problem.observable_uniform_ms = kMs;
+            req.mfem_validation_problem.drive_real = drive_re;
+            req.mfem_validation_problem.drive_real_value_count = 2u;
+            req.mfem_validation_problem.drive_imag = drive_im;
+            req.mfem_validation_problem.drive_imag_value_count = 2u;
+            req.linearization_physics = &lin_phys;
+
+            DrivenFrequencyResponseSolveResult res{};
+            const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+            check(st == FrequencyDomainStatus::ok, "ABI v15 linearization_physics solve failed");
+            release_driven_frequency_response_result(&res);
+
+            const std::string sweep = read_sweep_text(tmp_dir);
+            check(contains(sweep.c_str(), "\"kind\":\"physical_absorbed_power_density\""),
+                  "ABI v15 must emit physical_absorbed_power_density provenance");
+            check(contains(sweep.c_str(), "\"units\":\"W/m^3\""),
+                  "ABI v15 must emit W/m^3 units");
+            check(contains(sweep.c_str(), "\"volume_weighted\":true"),
+                  "ABI v15 must report volume_weighted=true when node volumes are provided");
+            check(contains(sweep.c_str(), "\"excitation_provenance\":{\"kind\":\"spatial_rf_profile\""),
+                  "ABI v15 must forward excitation_kind into excitation_provenance");
+
+            double dc_q1_re = 0.0, dc_q1_im = 0.0;
+            check(read_first_q1_from_sweep(tmp_dir, dc_q1_re, dc_q1_im),
+                  "ABI v15 sweep missing DC m_complex");
+            const double expected_shifted_dc = kHrf / (kH0 + kStaticPar);
+            check(std::abs(dc_q1_re - expected_shifted_dc) < 1.0e-5 * expected_shifted_dc,
+                  "ABI v15 static_h_eff_parallel must shift DC restoring field to H0 + H_static_par");
+
+            // Read second frequency point (at shifted resonance) absorbed_power_density
+            const std::size_t second_pt = sweep.find("\"frequency_index\":1");
+            check(second_pt != std::string::npos, "ABI v15 sweep missing second frequency point");
+            double p_abs_res = 0.0;
+            check(read_double_field(sweep.substr(second_pt), "\"absorbed_power_density\":", p_abs_res),
+                  "ABI v15 sweep missing absorbed_power_density");
+            check(p_abs_res > 0.0,
+                  "ABI v15 physical absorbed_power_density must be positive under both phase conventions");
+            check(std::abs(p_abs_res - expected_p_abs) / expected_p_abs < 2.0e-2,
+                  "ABI v15 physical absorbed_power_density at resonance must match analytical W/m^3");
+        }
+
+        // 6b. exchange_inv_mu0_ms_volume scales 2-node exchange stiffness to H0 + 2*w*s
+        {
+            const TangentFrameNode two_nodes[2] = {node, node};
+            constexpr double kEdgeS = 1.0e4;
+            constexpr double kInvW = 3.5;
+            const double inv_w_arr[2] = {kInvW, kInvW};
+            const TangentOperatorEdgeBlock edge{
+                FrequencyDomainOperatorTermKind::exchange, 0u, 1u, kEdgeS};
+            const double anti_drive_re[4] = {0.0, -kGamma0 * kHrf, 0.0, +kGamma0 * kHrf};
+            const double anti_drive_im[4] = {0.0, 0.0, 0.0, 0.0};
+            const double freq_dc = 1.0;
+            DrivenFrequencyResponseLinearizationPhysics ex_phys{};
+            ex_phys.exchange_inv_mu0_ms_volume = inv_w_arr;
+            ex_phys.exchange_inv_mu0_ms_volume_len = 2u;
+            if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+            DrivenFrequencyResponseSolveRequest req{};
+            req.output_directory = tmp_dir;
+            req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+            req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+            req.solve_request.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+            req.solve_request.operator_request.node_count = 2u;
+            req.solve_request.operator_request.tangent_dof_count = 4u;
+            req.solve_request.operator_request.alpha = kAlpha;
+            req.solve_request.operator_request.gamma0 = kGamma0;
+            req.solve_request.frequencies_hz = &freq_dc;
+            req.solve_request.frequency_count = 1u;
+            req.solver_options.relative_tolerance = 1.0e-12;
+            req.solver_options.max_iterations = 64u;
+            req.mfem_validation_problem.enabled = true;
+            req.mfem_validation_problem.descriptor.node_count = 2u;
+            req.mfem_validation_problem.descriptor.full_dof_count = 6u;
+            req.mfem_validation_problem.descriptor.tangent_dof_count = 4u;
+            req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+            req.mfem_validation_problem.descriptor.exchange_enabled = true;
+            req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::open_boundary;
+            req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+            req.mfem_validation_problem.layout.node_count = 2u;
+            req.mfem_validation_problem.layout.full_dof_count = 6u;
+            req.mfem_validation_problem.layout.tangent_dof_count = 4u;
+            req.mfem_validation_problem.nodes = two_nodes;
+            req.mfem_validation_problem.node_count = 2u;
+            req.mfem_validation_problem.exchange_edges = &edge;
+            req.mfem_validation_problem.exchange_edge_count = 1u;
+            req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+            req.mfem_validation_problem.h_ext_value_count = 3u;
+            req.mfem_validation_problem.drive_real = anti_drive_re;
+            req.mfem_validation_problem.drive_real_value_count = 4u;
+            req.mfem_validation_problem.drive_imag = anti_drive_im;
+            req.mfem_validation_problem.drive_imag_value_count = 4u;
+            req.linearization_physics = &ex_phys;
+            DrivenFrequencyResponseSolveResult res{};
+            const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+            check(st == FrequencyDomainStatus::ok, "ABI v15 exchange_inv_mu0_ms_volume solve failed");
+            release_driven_frequency_response_result(&res);
+            double ex_w_re = 0.0, ex_w_im = 0.0;
+            check(read_first_q1_from_sweep(tmp_dir, ex_w_re, ex_w_im),
+                  "ABI v15 weighted exchange sweep missing m_complex");
+            const double expected_w_dc = kHrf / (kH0 + 2.0 * kInvW * kEdgeS);
+            check(std::abs(ex_w_re - expected_w_dc) < 1.0e-4 * expected_w_dc,
+                  "ABI v15 exchange_inv_mu0_ms_volume must scale restoring field to H0 + 2*w*s");
+        }
+    }
+
+    // 7. 4-node 2D periodic corner Floquet BFS projection must be exact and idempotent
+    {
+        const TangentFrameNode four_nodes[4] = {node, node, node, node};
+        constexpr double kKx = 3.0e6;
+        constexpr double kKy = 5.0e6;
+        constexpr double kLx = 1.0e-7;
+        constexpr double kLy = 1.0e-7;
+        const double phi_x = -kKx * kLx;
+        const double phi_y = -kKy * kLy;
+        const FrequencyDomainFloquetPeriodicPair pairs[4] = {
+            {"x_01", 0u, 1u, true, {kLx, 0.0, 0.0}, true, phi_x},
+            {"x_23", 2u, 3u, true, {kLx, 0.0, 0.0}, true, phi_x},
+            {"y_02", 0u, 2u, true, {0.0, kLy, 0.0}, true, phi_y},
+            {"y_13", 1u, 3u, true, {0.0, kLy, 0.0}, true, phi_y},
+        };
+        const std::complex<double> p0(1.0, 0.0);
+        const std::complex<double> p1(std::cos(phi_x), std::sin(phi_x));
+        const std::complex<double> p2(std::cos(phi_y), std::sin(phi_y));
+        const std::complex<double> p3(std::cos(phi_x + phi_y), std::sin(phi_x + phi_y));
+        const std::complex<double> phases[4] = {p0, p1, p2, p3};
+        double f_re[8]{};
+        double f_im[8]{};
+        for (int u = 0; u < 4; ++u) {
+            const std::complex<double> b1 = phases[u] * std::complex<double>(0.0, 0.0);
+            const std::complex<double> b2 = phases[u] * std::complex<double>(-kGamma0 * kHrf, 0.0);
+            f_re[2 * u] = b1.real();
+            f_im[2 * u] = b1.imag();
+            f_re[2 * u + 1] = b2.real();
+            f_im[2 * u + 1] = b2.imag();
+        }
+        if (std::system("rm -rf /tmp/fullmag_stage2_phys_test/*") != 0) {}
+        const double freq = f0;
+        DrivenFrequencyResponseSolveRequest req{};
+        req.output_directory = tmp_dir;
+        req.execution_lane = DrivenFrequencyResponseExecutionLane::production_cpu;
+        req.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.solve_request.phase_convention = FrequencyDomainPhaseConvention::exp_i_omega_t;
+        req.has_floquet_k_vector = true;
+        req.floquet_k_vector_rad_per_m[0] = kKx;
+        req.floquet_k_vector_rad_per_m[1] = kKy;
+        req.floquet_k_vector_rad_per_m[2] = 0.0;
+        req.floquet_periodic_pairs = pairs;
+        req.floquet_periodic_pair_count = 4u;
+        req.solve_request.operator_request.node_count = 4u;
+        req.solve_request.operator_request.tangent_dof_count = 8u;
+        req.solve_request.operator_request.alpha = kAlpha;
+        req.solve_request.operator_request.gamma0 = kGamma0;
+        req.solve_request.frequencies_hz = &freq;
+        req.solve_request.frequency_count = 1u;
+        req.solver_options.relative_tolerance = 1.0e-12;
+        req.solver_options.max_iterations = 64u;
+        req.mfem_validation_problem.enabled = true;
+        req.mfem_validation_problem.descriptor.node_count = 4u;
+        req.mfem_validation_problem.descriptor.full_dof_count = 12u;
+        req.mfem_validation_problem.descriptor.tangent_dof_count = 8u;
+        req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+        req.mfem_validation_problem.descriptor.boundary_kind = FrequencyDomainBoundaryKind::floquet_bloch;
+        req.mfem_validation_problem.descriptor.demag_kind = FrequencyDomainDemagKind::none;
+        req.mfem_validation_problem.layout.node_count = 4u;
+        req.mfem_validation_problem.layout.full_dof_count = 12u;
+        req.mfem_validation_problem.layout.tangent_dof_count = 8u;
+        req.mfem_validation_problem.nodes = four_nodes;
+        req.mfem_validation_problem.node_count = 4u;
+        req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+        req.mfem_validation_problem.h_ext_value_count = 3u;
+        req.mfem_validation_problem.drive_real = f_re;
+        req.mfem_validation_problem.drive_real_value_count = 8u;
+        req.mfem_validation_problem.drive_imag = f_im;
+        req.mfem_validation_problem.drive_imag_value_count = 8u;
+
+        DrivenFrequencyResponseSolveResult res{};
+        const FrequencyDomainStatus st = solve_driven_frequency_response(req, &res);
+        if (st != FrequencyDomainStatus::ok) {
+            std::fprintf(stderr, "Floquet 2D corner status=%u error=%s\n",
+                         static_cast<unsigned>(st),
+                         res.error_message != nullptr ? res.error_message : "(null)");
+        }
+        check(st == FrequencyDomainStatus::ok, "4-node 2D periodic corner Floquet CPU solve failed");
+        release_driven_frequency_response_result(&res);
+
+        // Parse all 8 complex components from m_complex and verify Bloch corner phases
+        char sweep_path[512]{};
+        std::snprintf(sweep_path, sizeof(sweep_path), "%s/response/magnetic_response_sweep.v1.json", tmp_dir);
+        FILE *fp = std::fopen(sweep_path, "rb");
+        check(fp != nullptr, "Floquet 2D corner sweep json missing");
+        std::string sweep;
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+            sweep.append(buf, n);
+        }
+        std::fclose(fp);
+        const char *pos = std::strstr(sweep.c_str(), "\"m_complex\":[");
+        check(pos != nullptr, "Floquet 2D corner sweep missing m_complex");
+        pos += 13;
+        std::complex<double> q[8]{};
+        for (int idx = 0; idx < 8; ++idx) {
+            double re = 0.0, im = 0.0;
+            const char *lbr = std::strchr(pos, '[');
+            check(lbr != nullptr && std::sscanf(lbr + 1, "%lf,%lf", &re, &im) == 2,
+                  "Floquet 2D corner m_complex parse error");
+            q[idx] = std::complex<double>(re, im);
+            pos = std::strchr(lbr, ']');
+            check(pos != nullptr, "Floquet 2D corner m_complex bracket error");
+            ++pos;
+        }
+        for (int u = 1; u < 4; ++u) {
+            for (int c = 0; c < 2; ++c) {
+                const std::complex<double> expected = phases[u] * q[c];
+                check(std::abs(q[2 * u + c] - expected) <= 1.0e-11 * std::max(1.0, std::abs(expected)),
+                      "Floquet 2D corner BFS projection must satisfy exact Bloch phase on all 4 corners");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -338,6 +899,7 @@ int main()
     test_mfem_operator_context_multi_k_cache_reuse();
     test_cpu_krylov_workspace_and_sparse_direct_symbolic_reuse();
     test_explicit_c_abi_contract_flags_encoding();
+    test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu();
 
     return 0;
 }

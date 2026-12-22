@@ -154,6 +154,11 @@ bool FemOrbitField::prepare_driven_impl(std::string &error, bool allow_static_cu
         error = "Driven FEM orbit accepts only the request RF drive; extra drives, torques, and magnetomechanics are unavailable";
         return false;
     }
+    if (ctx.interfacial_anisotropy.enabled &&
+        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        error = "Driven FEM orbit requires a variational interfacial anisotropy";
+        return false;
+    }
     if (ctx.frozen_spins.enabled()) {
         error = "Driven FEM orbit constraints for frozen spins are unavailable";
         return false;
@@ -216,6 +221,41 @@ bool FemOrbitField::prepare_driven_impl(std::string &error, bool allow_static_cu
             return false;
         }
     }
+    if (has_periodic_pairs) {
+        const auto check_field_size = [&](const std::vector<double> &field, const char *label) {
+            if (!field.empty() && field.size() != nodes) {
+                error = std::string("Driven FEM periodic orbit ") + label + " does not match the mesh";
+                return false;
+            }
+            return true;
+        };
+        if (!check_field_size(ctx.material_fields.Ms_field, "Ms_field") ||
+            (anisotropy.uniaxial_enabled &&
+             (!check_field_size(ctx.material_fields.Ku_field, "Ku_field") ||
+              !check_field_size(ctx.material_fields.Ku2_field, "Ku2_field"))) ||
+            (anisotropy.cubic_enabled &&
+             (!check_field_size(ctx.material_fields.Kc1_field, "Kc1_field") ||
+              !check_field_size(ctx.material_fields.Kc2_field, "Kc2_field") ||
+              !check_field_size(ctx.material_fields.Kc3_field, "Kc3_field")))) {
+            return false;
+        }
+    }
+    const auto periodic_scalar_consistent = [&](const std::vector<double> &field,
+                                                std::size_t node_index,
+                                                std::size_t rep_index,
+                                                const char *label) -> bool {
+        if (field.empty() || node_index == rep_index) return true;
+        const double val = field[node_index];
+        const double ref = field[rep_index];
+        const double scale = std::max({1.0, std::abs(val), std::abs(ref)});
+        if (!std::isfinite(val) || !std::isfinite(ref) ||
+            std::abs(val - ref) > 256.0 * std::numeric_limits<double>::epsilon() * scale) {
+            error = std::string("Driven FEM periodic orbit has inconsistent ") + label +
+                " within a node class";
+            return false;
+        }
+        return true;
+    };
     for (std::size_t i = 0; i < nodes; ++i) {
         std::size_t c = i;
         if (has_periodic_pairs) {
@@ -227,6 +267,19 @@ bool FemOrbitField::prepare_driven_impl(std::string &error, bool allow_static_cu
         }
         const bool active = ctx.mesh.magnetic_node_mask[i] != 0u;
         if (active) {
+            if (has_periodic_pairs) {
+                const std::size_t rep = class_representative[c];
+                if (!periodic_scalar_consistent(ctx.material_fields.Ms_field, i, rep, "Ms_field") ||
+                    (anisotropy.uniaxial_enabled &&
+                     (!periodic_scalar_consistent(ctx.material_fields.Ku_field, i, rep, "Ku_field") ||
+                      !periodic_scalar_consistent(ctx.material_fields.Ku2_field, i, rep, "Ku2_field"))) ||
+                    (anisotropy.cubic_enabled &&
+                     (!periodic_scalar_consistent(ctx.material_fields.Kc1_field, i, rep, "Kc1_field") ||
+                      !periodic_scalar_consistent(ctx.material_fields.Kc2_field, i, rep, "Kc2_field") ||
+                      !periodic_scalar_consistent(ctx.material_fields.Kc3_field, i, rep, "Kc3_field")))) {
+                    return false;
+                }
+            }
             if (check_easy_axes && i != class_representative[c] &&
                 (scalar_field_value(ctx.material_fields.Ku_field, i, anisotropy.uniaxial_Ku) != 0.0 ||
                  scalar_field_value(ctx.material_fields.Ku2_field, i, anisotropy.uniaxial_Ku2) != 0.0)) {

@@ -114,6 +114,9 @@ FrequencyDomainStatus solve_mfem_driven_response_validation_problem(
                 dmi_delta_xyz,
                 dmi_residual_xyz,
                 dmi_field_xyz,
+                nullptr,
+                problem.exchange_inv_mu0_ms_volume,
+                problem.static_h_eff_parallel_a_per_m,
             },
             basis,
             stiffness_column,
@@ -125,7 +128,9 @@ FrequencyDomainStatus solve_mfem_driven_response_validation_problem(
         }
 
         for (std::uint64_t row = 0; row < tangent_dof_count; ++row) {
-            const double stiffness_value = stiffness_column[row];
+            // Physical linearized LLG driven equation under exp(+i*sigma*omega*t):
+            //   (i*sigma*omega*M - K) q = +b  <=>  ((-K) - i*(-sigma)*omega*M) q = +b
+            const double stiffness_value = -stiffness_column[row];
             const double mass_value = mass_column[row];
             stiffness_matrix[row * tangent_dof_count + column] = stiffness_value;
             mass_matrix[row * tangent_dof_count + column] = mass_value;
@@ -138,6 +143,8 @@ FrequencyDomainStatus solve_mfem_driven_response_validation_problem(
         }
     }
 
+    const double phase_omega_sign =
+        (problem.angular_frequency_sign == -1.0) ? -1.0 : 1.0;
     DenseDrivenResponseValidationResult dense_result{};
     const FrequencyDomainStatus dense_status = solve_dense_driven_response_validation_problem(
         DenseDrivenResponseValidationProblem{
@@ -158,6 +165,7 @@ FrequencyDomainStatus solve_mfem_driven_response_validation_problem(
             problem.cancel_requested,
             problem.cancel_user_data,
             problem.drive_imag,
+            -phase_omega_sign,
         },
         &dense_result);
     if (dense_status != FrequencyDomainStatus::ok &&

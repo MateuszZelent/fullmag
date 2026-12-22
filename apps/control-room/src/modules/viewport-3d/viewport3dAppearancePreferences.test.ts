@@ -17,6 +17,8 @@ describe("viewport3dAppearancePreferences", () => {
       materialRoughness: 0.35,
       materialMetalness: 0.5,
       softShadows: true,
+      showFps: false,
+      interactionMeshMode: "auto",
       exportScale: 2,
       backgroundMode: "gradient",
       backgroundStrength: 0.65,
@@ -34,6 +36,13 @@ describe("viewport3dAppearancePreferences", () => {
       exportOrientationWidgets: false,
       exportAlignToAxis: false,
     });
+  });
+
+  it("migrates existing appearance settings to the FPS and mesh interaction defaults", () => {
+    const previous = normalizeViewport3DAppearancePreferences({ exportScale: 4 });
+    expect(previous).toMatchObject({ showFps: false, interactionMeshMode: "auto", exportScale: 4 });
+    const updated = applyViewport3DAppearancePatch(previous, { showFps: true, interactionMeshMode: "off" });
+    expect(normalizeViewport3DAppearancePreferences(updated)).toMatchObject({ showFps: true, interactionMeshMode: "off" });
   });
 
   it("keeps existing PNG preferences and makes both new choices opt-in", () => {
