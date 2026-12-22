@@ -19,6 +19,10 @@ def _slow_teardown(case):
     raise ValueError("native probe diagnostic")
 
 
+def _unverified_budget(case):
+    return {"status": "budget_exceeded"}
+
+
 class QualificationTests(unittest.TestCase):
     def test_ni_edges_cover_full_moving_intersection_and_all_controls(self):
         from verify_ni_edges import loops
@@ -294,11 +298,29 @@ class QualificationTests(unittest.TestCase):
         self.assertAlmostEqual(selected["p95_ratios"]["L0:R0/L1:R0"], .4)
         self.assertEqual(selected["transition_median_ratios"]["L0:R1/L1:R1"], 1.)
 
+    def test_worker_cannot_claim_a_limit_to_skip_the_global_check(self):
+        from qualify import bounded_trial
+
+        report = bounded_trial("E", 15, 4096 * 1024**2, measurement=_unverified_budget)
+        self.assertEqual(report["status"], "error")
+        self.assertIn("without exceeding", report["reason"])
+
+    def test_elapsed_limit_distinguishes_timeout_from_memory_pressure(self):
+        from qualify import bounded_trial
+
+        report = bounded_trial("A", .02, 4096 * 1024**2, measurement=_slow_teardown)
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertEqual(report["limits_exceeded"], ["elapsed_s"])
+        self.assertEqual(report["budget"]["elapsed_s"], .02)
+        self.assertGreaterEqual(report["elapsed_s"], .02)
+
     def test_rss_limit_is_not_a_measurement(self):
         from qualify import bounded_trial
 
         report = bounded_trial("A", 15, 1, measurement=_slow_teardown)
         self.assertEqual(report["status"], "budget_exceeded")
+        self.assertEqual(report["limits_exceeded"], ["peak_rss_bytes"])
+        self.assertEqual(report["budget"]["peak_rss_bytes"], 1)
         self.assertGreater(report["peak_rss_bytes"], 1)
         self.assertGreater(report["elapsed_s"], 0.)
 

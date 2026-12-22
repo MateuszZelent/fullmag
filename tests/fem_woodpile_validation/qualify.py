@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import multiprocessing
+import os
 from pathlib import Path
 import resource
 import sys
@@ -535,6 +536,10 @@ def _worker(connection, name, measurement, kwargs):
     try:
         try:
             faulthandler.dump_traceback_later(120, repeat=True)
+            if measurement is run_case:
+                # The parent can terminate Gmsh before it returns a mesh report.
+                # Preserve actual OCC algorithm attempts in the isolated worker log.
+                os.environ["FULLMAG_PROGRESS"] = "1"
             result = measurement(CASES[name], **kwargs)
         except Exception as exc:
             result = dict(status="error", reason=f"{type(exc).__name__}: {exc}")
@@ -595,9 +600,18 @@ def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs
             worker.join()
     duration = time.monotonic() - started
     peak = max(sampled_peak, result.get("peak_rss_bytes", 0))
-    if duration > seconds or peak > memory_bytes:
+    # Only the supervisor can attest that a control exceeded its declared budget.
+    # An unverified budget exemption would silently skip the global reference.
+    budget = {"elapsed_s": seconds, "peak_rss_bytes": memory_bytes}
+    observed = {"elapsed_s": duration, "peak_rss_bytes": peak}
+    exceeded = [key for key, limit in budget.items() if observed[key] > limit]
+    if exceeded:
         result["status"] = "budget_exceeded"
-    elif worker.exitcode != 0 and result["status"] != "budget_exceeded":
+        result["limits_exceeded"] = exceeded
+        result["budget"] = budget
+    elif result.get("status") == "budget_exceeded":
+        result = dict(status="error", reason="trial stopped without exceeding the measured budget")
+    elif worker.exitcode != 0:
         result["status"] = "error"
         result.setdefault("reason", f"worker exited with code {worker.exitcode}")
     case = CASES[name]

@@ -98,6 +98,15 @@ Próby mierzą różne dyskretyzacje tej samej geometrii. Z porównania
 samych median nie wynika równoważność fizyczna. W tych siatkach nie
 stwierdzono żadnego odwróconego ani zdegenerowanego Tet4.
 
+W kolejnych seriach tylko proces nadzorujący może stwierdzić
+`budget_exceeded`. Dołącza limity oraz `limits_exceeded` wskazujące
+czas (`elapsed_s`), szczyt pamięci procesu (`peak_rss_bytes`) lub oba
+pomiary. Niepotwierdzona deklaracja procesu pomiarowego ma status błędu
+i nie może zwolnić z porównania globalnego. Dla prób samej siatki log
+stderr rejestruje również początek każdej próby OCC. Algorytm żądany
+w konfiguracji nie dowodzi, który algorytm pracował w chwili przerwania.
+Budżet podstawowy pozostaje równy 600 s i 4096 MiB na przypadek.
+
 W pierwszej serii C przy 0,5 nm proces przekroczył 4096 MiB po 226 s.
 To pomiar przerwanego procesu, bez wyniku dla siatki. W F przy przejściu
 do szczeliny lub styczności próba ponownego użycia poprzedniej reguły
