@@ -766,19 +766,51 @@ fn accepted_store_read_is_transient(error: &anyhow::Error) -> bool {
         })
 }
 
+/// Keep the typed collision distinct from general 503 errors. In particular,
+/// an uncertain publication must never trigger immediate local replay.
+#[derive(Debug)]
+enum PreparationCommitFailure {
+    WriterBusy(ApiError),
+    Other(ApiError),
+}
+
+impl From<ApiError> for PreparationCommitFailure {
+    fn from(error: ApiError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl PreparationCommitFailure {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::WriterBusy(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 // An observation already has a bounded outer poll and a pinned source.
 // Waiting for a writer here would stall a Tokio thread under the session
 // transition. One-shot callers still need the existing short retry.
 fn commit_preparation_publication<T>(
     has_outer_poll: bool,
     mut publish: impl FnMut() -> anyhow::Result<T>,
-) -> Result<T, ApiError> {
+) -> Result<T, PreparationCommitFailure> {
     if has_outer_poll {
         publish()
     } else {
         fullmag_runtime_control::retry_store_writer_busy(publish)
     }
-    .map_err(preparation_publication_error)
+    .map_err(|error| {
+        let retry = has_outer_poll
+            && !error.chain().any(|cause| cause.is::<fullmag_session::PublicationUncertain>())
+            && error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>());
+        let error = preparation_publication_error(error);
+        if retry {
+            PreparationCommitFailure::WriterBusy(error)
+        } else {
+            PreparationCommitFailure::Other(error)
+        }
+    })
 }
 
 pub(crate) fn preparation_publication_error(error: anyhow::Error) -> ApiError {
@@ -3438,6 +3470,121 @@ pub(crate) async fn restore_terminal_task_domain_for_output<'a>(
     .await
 }
 
+/// Only a live command with one unambiguous owner may reuse its candidate.
+/// A changed journal, display or previous receipt also invalidates the reuse.
+#[derive(PartialEq)]
+struct ObservationCommitPin {
+    command: Value,
+    journal_revision: u64,
+    display_revision: u64,
+    previous_receipt: Option<fullmag_session::FmsPreparationReceipt>,
+}
+
+fn observation_commit_pin(
+    state: &AppState,
+    mode: &AcceptedPreparationPublicationMode,
+) -> Option<ObservationCommitPin> {
+    let AcceptedPreparationPublicationMode::ActiveObservation(target) = mode else {
+        return None;
+    };
+    let command = {
+        let ledger = state.current_command_ledger.try_lock().ok()?;
+        let mut owners = ledger.iter().filter(|record| {
+            matches!(record.command.kind.as_str(), "run" | "relax" | "solve")
+                && record.command.execution_binding.as_ref()
+                    .is_some_and(|binding| binding.run_id == target.run_id)
+        });
+        let owner = owners.next()?;
+        if owners.next().is_some() || !matches!(owner.status,
+            crate::types::CommandLifecycleState::Accepted
+                | crate::types::CommandLifecycleState::Dispatched
+                | crate::types::CommandLifecycleState::Running
+        ) {
+            return None;
+        }
+        serde_json::to_value(owner).ok()?
+    };
+    let journal_revision = state.current_command_journal_revision
+        .load(std::sync::atomic::Ordering::Acquire);
+    let display_revision = state.current_display_selection.try_read().ok()?.revision;
+    let previous_receipt = state.current_live_preparation_receipt.try_read().ok()?.clone();
+    Some(ObservationCommitPin { command, journal_revision, display_revision, previous_receipt })
+}
+
+/// Keep the prepared candidate in the caller, outside this loop. Each pass
+/// reacquires the transition, validates its pins and attempts one commit.
+/// The successful guard stays held through the caller's final attempt fence
+/// and atomic pointer swap. No file or session lock survives the delay.
+async fn commit_prepared_candidate<'a, T, F, Fut>(
+    state: &'a Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    fence: &AcceptedPreparationPublicationFence,
+    mesh_command_id: Option<&str>,
+    mut persist: F,
+) -> Result<(tokio::sync::MutexGuard<'a, ()>, T), ApiError>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<T, PreparationCommitFailure>>,
+{
+    let mut delays_ms = [25, 50, 100, 200, 400, 800, 1000].into_iter();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut retry = None;
+    loop {
+        let transition = state.current_live_session_transition.lock().await;
+        {
+            let current = state.current_live_state.read().await;
+            let snapshot = current
+                .as_ref()
+                .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+            fence.validate(
+                snapshot,
+                context,
+                state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire),
+            ).map_err(|error| {
+                if retry.is_some() { task_attempt_changed() } else { error }
+            })?;
+        }
+        if let Some(command_id) = mesh_command_id {
+            let ledger = state.current_command_ledger.lock().await;
+            if !ledger.iter().any(|record| {
+                record.command.command_id == command_id
+                    && record.status == crate::types::CommandLifecycleState::Accepted
+            }) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_preparation_run_stopped",
+                    "the command that requested this domain is no longer active",
+                ));
+            }
+        }
+        let current_pin = observation_commit_pin(state, &fence.mode);
+        let reusing_candidate = retry.is_some();
+        if let Some((previous_pin, deferred)) = retry.take() {
+            if current_pin.as_ref() != Some(&previous_pin) {
+                return Err(task_attempt_changed());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(deferred);
+            }
+        }
+        match persist(reusing_candidate).await {
+            Ok(committed) => return Ok((transition, committed)),
+            Err(PreparationCommitFailure::Other(error)) => return Err(error),
+            Err(PreparationCommitFailure::WriterBusy(error)) => {
+                drop(transition);
+                let (Some(pin), Some(ms)) = (current_pin, delays_ms.next()) else {
+                    return Err(error);
+                };
+                let wait = std::time::Duration::from_millis(ms);
+                if tokio::time::Instant::now() + wait >= deadline {
+                    return Err(error);
+                }
+                retry = Some((pin, error));
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
 async fn publish_accepted_task_preparation_with_mode(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
@@ -3908,46 +4055,20 @@ async fn publish_accepted_task_preparation_with_mode(
         crate::current_live_realtime_state_from_snapshot(state, &prepared_snapshot, display_revision)
             .await;
 
-    // Reacquire the transition only for the final compare, immutable receipt
-    // commit, and pointer swap. The commit remains serialized with Stop and
-    // session replacement; catalog/plan/receipt materialization above does
-    // not hold this fence.
-    let transition = state.current_live_session_transition.lock().await;
-    {
-        let current = state.current_live_state.read().await;
-        let snapshot = current
-            .as_ref()
-            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-        fence.validate(
-            snapshot,
-            context,
-            state
-                .current_live_session_epoch
-                .load(std::sync::atomic::Ordering::Acquire),
-        )?;
-    }
-    if let Some(command_id) = mesh_command_id {
-        let ledger = state.current_command_ledger.lock().await;
-        if !ledger.iter().any(|record| {
-            record.command.command_id == command_id
-                && record.status == crate::types::CommandLifecycleState::Accepted
-        }) {
-            return Err(ApiError::conflict_with_code(
-                "accepted_preparation_run_stopped",
-                "the command that requested this domain is no longer active",
-            ));
-        }
-    }
-    let committed_receipt = persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
-        state,
-        context,
-        receipt,
-        Some(scene_revision),
-        None,
-        Some(run_id),
-        Some(&validated_source),
-    )
-    .await?;
+    let (transition, committed_receipt) = commit_prepared_candidate(
+        state, context, &fence, mesh_command_id, |reusing_candidate| {
+            persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
+                state,
+                context,
+                &receipt,
+                Some(scene_revision),
+                None,
+                Some(run_id),
+                Some(&validated_source),
+                reusing_candidate,
+            )
+        },
+    ).await?;
     let output_attempt_fence = match (&mode, verified_output_identity.as_ref()) {
         (AcceptedPreparationPublicationMode::ActiveObservation(identity), _) => {
             Some(hold_current_accepted_attempt_fence_async(
@@ -4106,13 +4227,15 @@ async fn commit_live_preparation_receipt_for_context_under_transition_with_sourc
     let committed = persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
         state,
         context,
-        receipt,
+        &receipt,
         expected_scene_revision,
         expected_preparation_id,
         expected_run_id,
         validated_source,
+        false,
     )
-    .await?;
+    .await
+    .map_err(PreparationCommitFailure::into_api_error)?;
     *state.current_live_preparation_receipt.write().await = Some(committed.receipt);
     Ok(committed.disposition)
 }
@@ -4151,12 +4274,13 @@ struct CommittedLivePreparationReceipt {
 async fn persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
-    receipt: AcceptedPreparationReceipt,
+    receipt: &AcceptedPreparationReceipt,
     expected_scene_revision: Option<u64>,
     expected_preparation_id: Option<&str>,
     expected_run_id: Option<&str>,
     validated_source: Option<&ValidatedAcceptedPreparationSource>,
-) -> Result<CommittedLivePreparationReceipt, ApiError> {
+    reusing_candidate: bool,
+) -> Result<CommittedLivePreparationReceipt, PreparationCommitFailure> {
     let session_epoch = state
         .current_live_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
@@ -4170,7 +4294,7 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     }) {
         return Err(ApiError::conflict(
             "current_live_preparation_materialization_scene_revision_mismatch",
-        ));
+        ).into());
     }
     if let Some(expected_preparation_id) = expected_preparation_id {
         ensure_current_preparation_id(snapshot, expected_preparation_id)?;
@@ -4204,9 +4328,9 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     if expected_run_id.is_some_and(|expected| expected != current_run_id.as_str()) {
         return Err(ApiError::conflict(
             "current_live_preparation_materialization_run_id_mismatch",
-        ));
+        ).into());
     }
-    match &receipt {
+    match receipt {
         AcceptedPreparationReceipt::Solver(receipt) => receipt.validate(),
         AcceptedPreparationReceipt::ClosedLoop(receipt) => receipt.validate(),
         AcceptedPreparationReceipt::RetainedCurrent(receipt) => receipt.validate(),
@@ -4218,12 +4342,12 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
         .is_some_and(|preparation_id| preparation_id != receipt.preparation_id());
     drop(current);
 
-    let accepted_source = live_preparation_accepted_source(&receipt);
+    let accepted_source = live_preparation_accepted_source(receipt);
     if let Some(source) = accepted_source {
         if let Some(validated_source) = validated_source {
-            validated_source.validate_receipt(&current_run_id, &receipt)?;
+            validated_source.validate_receipt(&current_run_id, receipt)?;
         } else {
-        match &receipt {
+        match receipt {
             AcceptedPreparationReceipt::Solver(receipt) => {
                 validate_live_accepted_run_source(state, &current_run_id, receipt, source)?;
             }
@@ -4260,7 +4384,7 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     } else if preparation_id_differs {
         return Err(ApiError::conflict(
             "current_live_preparation_receipt_id_mismatch",
-        ));
+        ).into());
     }
 
     let accepted_source_step = accepted_source.map(|source| source.step_id.clone());
@@ -4351,11 +4475,12 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
         })?;
         if stage_receipt.preparation_id != durable_receipt.preparation_id
             || stage_receipt.plan_fingerprint != durable_receipt.plan_fingerprint
+            || (reusing_candidate && task_receipt.payload != durable_receipt.payload)
         {
             return Err(ApiError::conflict_with_code(
                 "accepted_preparation_stage_receipt_mismatch",
                 "accepted stage receipt differs from the immutable task preparation receipt",
-            ));
+            ).into());
         }
 
         let stale_accepted_replacement = match previous_live_receipt.as_ref() {
@@ -4439,7 +4564,7 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
             if !previous_receipt_verified {
                 return Err(ApiError::conflict(
                     "current_live_preparation_receipt_id_mismatch",
-                ));
+                ).into());
             }
         }
 
@@ -7100,6 +7225,169 @@ mod tests {
                 .is_ok()
         );
         assert!(validate_requested_device_value("cpu", Some("gpu")).is_err());
+    }
+
+    async fn observation_publication_fixture() -> (
+        Arc<AppState>,
+        CurrentLiveRequestContext,
+        AcceptedPreparationPublicationFence,
+    ) {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        state.current_live_state.write().await.as_mut().unwrap().scene_document =
+            Some(fullmag_authoring::SceneDocument::default());
+        let context = crate::capture_current_live_request_context(&state).await.unwrap();
+        let run_id = "test-run";
+        let target = AcceptedTaskAttemptIdentity {
+            run_id: run_id.into(),
+            task_id: fullmag_session::task_id_for_study_step(run_id, "step-a").unwrap(),
+            step_id: "step-a".into(),
+            attempt_id: "attempt-live".into(),
+            ownership_epoch: 1,
+        };
+        let fence = AcceptedPreparationPublicationFence::capture_with_mode(
+            state.current_live_state.read().await.as_ref().unwrap(),
+            &context,
+            context.session_epoch,
+            AcceptedPreparationPublicationMode::ActiveObservation(target),
+        ).unwrap();
+        let mut command = crate::router_v2::handlers::simulation::commands::new_session_command(
+            "compute-live".into(), "relax", 1,
+        );
+        command.execution_binding = Some(crate::schemas::commands::CommandExecutionBinding {
+            requested_target: None, run_id: run_id.into(), step_id: Some("step-a".into()),
+        });
+        state.current_command_ledger.lock().await.push_back(crate::types::TrackedCommandRecord {
+            command, request_id: None, status: crate::types::CommandLifecycleState::Accepted,
+            dispatched_at_unix_ms: None, completed_at_unix_ms: None, completion_status: None,
+            error: None,
+        });
+        (state, context, fence)
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_retains_candidate_without_holding_transition() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(temp.path().join("store")).unwrap();
+        let prepared = Arc::new(vec![1_u8, 2, 3]);
+        let calls = std::cell::Cell::new(0);
+        let mut publish = Box::pin(commit_prepared_candidate(
+            &state, &context, &fence, None, |reusing_candidate| {
+                assert_eq!(reusing_candidate, calls.get() != 0);
+                assert!(state.current_live_session_transition.try_lock().is_err());
+                // Force exactly one native SH/EX collision. No guard survives this call.
+                let _reader = (calls.get() == 0).then(|| store.read_transaction().unwrap());
+                let result = commit_preparation_publication(true, || {
+                    calls.set(calls.get() + 1);
+                    let _transaction = store.write_transaction()?;
+                    Ok(Arc::clone(&prepared))
+                });
+                std::future::ready(result)
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut publish => panic!("a definite writer collision must yield before retry"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+        assert!(store.write_transaction().is_ok());
+        let (transition, committed) = publish.await.unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(Arc::ptr_eq(&prepared, &committed));
+        assert!(state.current_live_session_transition.try_lock().is_err());
+        drop(transition);
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_rechecks_stop_snapshot_and_command() {
+        for change in ["stop", "revision", "command", "receipt"] {
+            let (state, context, fence) = observation_publication_fixture().await;
+            let calls = std::cell::Cell::new(0);
+            let mut publish = Box::pin(commit_prepared_candidate(
+                &state, &context, &fence, None, |_| {
+                    calls.set(calls.get() + 1);
+                    std::future::ready(commit_preparation_publication(true, || {
+                        Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+                    }))
+                },
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut publish => panic!("expected a retry boundary"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(calls.get(), 1);
+            let transition = state.current_live_session_transition.try_lock().unwrap();
+            match change {
+                "stop" => state.current_live_state.try_write().unwrap().as_mut().unwrap()
+                    .session.status = "stopping".into(),
+                "revision" => state.current_live_state.try_write().unwrap().as_mut().unwrap()
+                    .state_version += 1,
+                "command" => state.current_command_ledger.try_lock().unwrap().back_mut().unwrap()
+                    .status = crate::types::CommandLifecycleState::Failed,
+                _ => *state.current_live_preparation_receipt.try_write().unwrap() =
+                    Some(fullmag_session::FmsPreparationReceipt::new(
+                        "other", "test-run", digest('a'), json!({"changed": true}),
+                    )),
+            }
+            drop(transition);
+            let error = publish.await.err().unwrap();
+            assert!(matches!(error.code.as_deref(),
+                Some("accepted_preparation_current_state_changed" | "accepted_preparation_run_stopped")
+            ), "{change}: {error}");
+            assert_eq!(calls.get(), 1, "{change} must prevent the next write");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_is_bounded_and_defers_to_the_projector() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        let calls = std::cell::Cell::new(0);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8),
+            commit_prepared_candidate(&state, &context, &fence, None, |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(commit_preparation_publication(true, || {
+                    Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+                }))
+            }),
+        ).await.expect("persistent contention must return to the outer projector");
+        assert_eq!(result.err().unwrap().code.as_deref(), Some("accepted_projection_store_pending"));
+        assert!((2..=8).contains(&calls.get()));
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_local_retry_requires_a_typed_writer_collision() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        for reason in ["io", "corrupt", "untyped"] {
+            let calls = std::cell::Cell::new(0);
+            let result = commit_prepared_candidate(&state, &context, &fence, None, |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(commit_preparation_publication(true, || {
+                    Err::<(), _>(match reason {
+                        "io" => anyhow::Error::new(std::io::Error::from_raw_os_error(12)),
+                        "corrupt" => anyhow::anyhow!("invalid immutable task receipt"),
+                        _ => anyhow::anyhow!("session store writer is busy"),
+                    })
+                }))
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 1, "{reason}");
+        }
+        // Without positive command ownership, keep the original outer-poll behavior.
+        state.current_command_ledger.lock().await.clear();
+        let calls = std::cell::Cell::new(0);
+        let result = commit_prepared_candidate(&state, &context, &fence, None, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(commit_preparation_publication(true, || {
+                Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+            }))
+        }).await;
+        assert_eq!(result.err().unwrap().code.as_deref(), Some("accepted_projection_store_pending"));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
