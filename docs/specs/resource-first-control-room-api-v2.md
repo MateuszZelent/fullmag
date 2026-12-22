@@ -1040,6 +1040,17 @@ admitted transition keeps the original session target and both epochs
 until its update or rollback finishes, including blocking ledger work.
 After a lost response, read the session reservation before retrying.
 
+For a same-GPU `PUT` in the same session generation, the old deadline stays
+in effect while the scene is published. A scene failure returns its original
+error without a lease rollback. After publication, or if no scene write is
+needed, the registry renews only an exact match for the active record it
+observed before publication. A separate read must confirm exactly one active
+record in scope, equal to the full result including heartbeat and expiry.
+A missing or changed lease returns HTTP 409 (`gpu_reservation_conflict`).
+The message distinguishes a saved scene from an unchanged or absent scene.
+The API does not retry another device after publication. Read the current
+reservation before issuing a new request.
+
 `status.capabilities.active_lane` is the planner-owned operation snapshot for
 the current session. It carries authored ProblemIR intent, the effective
 execution request after managed-launcher/environment overrides, an optional

@@ -72,6 +72,16 @@ do zakończenia zapisu, wycofania lub oznaczenia zaległej operacji.
 Kolejna rezerwacja tej samej sesji czeka, aż poprzedni zapis zostanie
 rozstrzygnięty. Utrata odpowiedzi wymaga odczytu bieżącego stanu.
 
+Przy `PUT` na tę samą kartę w tej samej generacji sesji rejestr zachowuje
+dotychczasowy termin ważności podczas zapisu sceny. Błąd zapisu kończy
+żądanie z pierwotnym błędem bez wycofywania odnowienia. Po zatwierdzeniu
+sceny lub gdy zapis jest zbędny, rejestr pod blokadą porównuje cały aktywny
+rekord z wpisem sprzed zapisu i dopiero wtedy ustawia nowy TTL. Przed
+potwierdzeniem API osobno odczytuje aktywne rekordy w zakresie tej sesji
+i wymaga dokładnie jednego zgodnego wpisu. Utrata lub zmiana rezerwacji,
+także przez odnowienie tego samego identyfikatora, skutkuje HTTP 409.
+Komunikat wskazuje, czy zapisano scenę. API nie wybiera wtedy innej karty.
+
 Przy `DELETE /v2/sessions/current/gpu-reservation` ze stanem na dysku
 rejestr najpierw identyfikuje dokładne rezerwacje przypisane do danej
 generacji oraz jawnie przejęte starsze wpisy. Błąd na tym etapie zachowuje

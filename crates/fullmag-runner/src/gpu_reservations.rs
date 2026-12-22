@@ -165,6 +165,33 @@ pub struct GpuReservationHandoffOutcome {
     pub replaced_records: Vec<GpuReservationRecord>,
 }
 
+/// A session PUT can abandon this value on scene failure. No lock is held
+/// and the existing lease, including its original deadline, remains intact.
+#[derive(Debug)]
+pub struct DeferredSessionRenewal {
+    observed: GpuReservationRecord,
+    request: GpuReservationRequest,
+    ttl_ms: u64,
+}
+
+fn renew_in_place(
+    existing: &mut GpuReservationRecord,
+    request: &GpuReservationRequest,
+    now: u64,
+    ttl_ms: u64,
+) {
+    existing.gpu_name = request.gpu_name.clone();
+    existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
+    existing.owner_label = request.owner_label.clone();
+    existing.api_instance_id = request.api_instance_id.clone();
+    existing.owner_generation = request.owner_generation.clone();
+    existing.heartbeat_at_unix_ms = now;
+    existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
+    existing.host_pid = Some(std::process::id());
+    existing.boot_id = current_boot_id();
+    existing.pid_namespace_id = current_pid_namespace_id();
+}
+
 fn effective_owner_generation<'a>(
     owner_generation: Option<&'a str>,
     api_instance_id: Option<&'a str>,
@@ -1684,6 +1711,80 @@ impl GpuReservationRegistry {
         replaced_extra_target: Option<&PendingReservationTarget>,
         expected_prior_reservation: Option<&PendingReservationTarget>,
     ) -> Result<GpuReservationHandoffOutcome, GpuReservationError> {
+        self.reserve_inner(
+            request,
+            replaced_owner,
+            replaced_extra_target,
+            expected_prior_reservation,
+            false,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// Acquire a new lease normally, but defer an in-place session renewal
+    /// until scene validation and publication succeed. Only the locked
+    /// transaction can tell which path applies to this request.
+    pub fn reserve_for_session_scene(
+        &self,
+        request: GpuReservationRequest,
+        expected_prior_reservation: Option<&PendingReservationTarget>,
+    ) -> Result<(GpuReservationHandoffOutcome, Option<DeferredSessionRenewal>), GpuReservationError> {
+        if request.owner_kind != GpuReservationOwnerKind::Session
+            || request.replace_owner_reservations
+        {
+            return Err(GpuReservationError::Invalid(
+                "scene acquisition must preserve prior session leases".into(),
+            ));
+        }
+        self.reserve_inner(request, None, None, expected_prior_reservation, true)
+    }
+
+    /// Change the exact still-active record observed before scene publication.
+    /// A concurrent heartbeat can change the deadline without changing the ID.
+    pub fn commit_session_renewal(
+        &self,
+        renewal: DeferredSessionRenewal,
+    ) -> Result<GpuReservationRecord, GpuReservationError> {
+        self.with_locked_doc(true, |doc| {
+            let now = now_unix_ms();
+            prune_stale_records(doc, now);
+            let prior = &renewal.observed;
+            if self.handoff_pending_for_record(doc, prior)
+                || self.release_pending_for_record(doc, prior)
+            {
+                return Err(GpuReservationError::Storage(
+                    "GPU reservation release or handoff rollback is pending".into(),
+                ));
+            }
+            let mut matching = doc
+                .reservations
+                .iter_mut()
+                .filter(|r| r.gpu_uuid == prior.gpu_uuid);
+            let Some(current) = matching.next() else {
+                return Err(GpuReservationError::NotFound {
+                    reservation_id: prior.reservation_id.clone(),
+                });
+            };
+            if &*current != prior || matching.next().is_some() {
+                return Err(GpuReservationError::Conflict {
+                    gpu_uuid: prior.gpu_uuid.clone(),
+                    held_by: Box::new(current.clone()),
+                });
+            }
+            renew_in_place(current, &renewal.request, now, renewal.ttl_ms);
+            doc.updated_at_unix_ms = now;
+            Ok((current.clone(), true))
+        })
+    }
+
+    fn reserve_inner(
+        &self,
+        request: GpuReservationRequest,
+        replaced_owner: Option<(GpuReservationOwnerKind, &str, OwnerReleaseScope<'_>)>,
+        replaced_extra_target: Option<&PendingReservationTarget>,
+        expected_prior_reservation: Option<&PendingReservationTarget>,
+        defer_session_renewal: bool,
+    ) -> Result<(GpuReservationHandoffOutcome, Option<DeferredSessionRenewal>), GpuReservationError> {
         let gpu_uuid = normalize_gpu_uuid(&request.gpu_uuid)
             .ok_or_else(|| GpuReservationError::Invalid(format!("invalid GPU UUID '{}'", request.gpu_uuid)))?;
         if request.owner_id.trim().is_empty() {
@@ -1701,7 +1802,7 @@ impl GpuReservationRegistry {
             .ttl_ms
             .unwrap_or(default_ttl)
             .clamp(5_000, MAX_GPU_RESERVATION_TTL_MS);
-        let now = now_unix_ms();
+        let mut deferred = None;
 
         // Reconcile any durable pending releases / rollbacks and acquire/renew the
         // new lease inside ONE atomic locked transaction so a concurrent reconciler
@@ -1709,6 +1810,7 @@ impl GpuReservationRegistry {
         let (outcome, _applied_ids, _applied_rollback_ids) = self.with_locked_doc_with_commit(
             true,
             |doc| {
+                let now = now_unix_ms();
                 let mem_snapshot: Vec<PendingOwnerRelease> = {
                     let mem = self
                         .pending_releases_mem
@@ -1723,11 +1825,11 @@ impl GpuReservationRegistry {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     mem.clone()
                 };
-                let (applied_ids, applied_rollback_ids) = if !mem_snapshot.is_empty()
+                let has_pending = !mem_snapshot.is_empty()
                     || !doc.pending_owner_releases.is_empty()
                     || !mem_rollback_snapshot.is_empty()
-                    || !doc.pending_handoff_rollbacks.is_empty()
-                {
+                    || !doc.pending_handoff_rollbacks.is_empty();
+                let (applied_ids, applied_rollback_ids) = if has_pending {
                     self.consume_injected_release_failure()?;
                     let ids: Vec<String> = mem_snapshot
                         .iter()
@@ -1752,7 +1854,7 @@ impl GpuReservationRegistry {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                prune_stale_records(doc, now);
+                let pruned = prune_stale_records(doc, now);
 
                 let req_gen = effective_owner_generation(
                     request.owner_generation.as_deref(),
@@ -1807,18 +1909,28 @@ impl GpuReservationRegistry {
                     .iter()
                     .position(|r| r.gpu_uuid == gpu_uuid && is_same_caller_generation(r))
                 {
+                    if defer_session_renewal {
+                        let record = doc.reservations[idx].clone();
+                        deferred = Some(DeferredSessionRenewal {
+                            observed: record.clone(),
+                            request: request.clone(),
+                            ttl_ms,
+                        });
+                        return Ok((
+                            (
+                                GpuReservationHandoffOutcome {
+                                    record,
+                                    replaced_records: Vec::new(),
+                                },
+                                applied_ids,
+                                applied_rollback_ids,
+                            ),
+                            has_pending || pruned,
+                        ));
+                    }
                     let renewed = {
                         let existing = &mut doc.reservations[idx];
-                        existing.gpu_name = request.gpu_name.clone();
-                        existing.gpu_ordinal_hint = request.gpu_ordinal_hint;
-                        existing.owner_label = request.owner_label.clone();
-                        existing.api_instance_id = request.api_instance_id.clone();
-                        existing.owner_generation = request.owner_generation.clone();
-                        existing.heartbeat_at_unix_ms = now;
-                        existing.expires_at_unix_ms = now.saturating_add(ttl_ms);
-                        existing.host_pid = Some(std::process::id());
-                        existing.boot_id = current_boot_id();
-                        existing.pid_namespace_id = current_pid_namespace_id();
+                        renew_in_place(existing, &request, now, ttl_ms);
                         existing.clone()
                     };
                     let mut replaced_records = Vec::new();
@@ -1950,7 +2062,7 @@ impl GpuReservationRegistry {
                 }
             },
         )?;
-        Ok(outcome)
+        Ok((outcome, deferred))
     }
 
     /// Atomically roll back a completed owner handoff in ONE locked transaction:
@@ -3095,6 +3207,142 @@ mod tests {
 
     const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
     const GPU_B: &str = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+
+    fn scene_session_request(ttl_ms: u64) -> GpuReservationRequest {
+        GpuReservationRequest {
+            gpu_uuid: GPU_A.into(),
+            gpu_name: "test".into(),
+            gpu_ordinal_hint: Some(0),
+            owner_kind: GpuReservationOwnerKind::Session,
+            owner_id: "session".into(),
+            owner_label: "study".into(),
+            api_instance_id: Some("instance".into()),
+            owner_generation: Some("instance:4".into()),
+            ttl_ms: Some(ttl_ms),
+            replace_owner_reservations: false,
+        }
+    }
+
+    #[test]
+    fn session_scene_renewal_preserves_old_lease_on_abort_or_busy_and_commits_shorter_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let registry = GpuReservationRegistry::open(&path)
+            .with_file_lock_timeout(Duration::from_millis(250));
+        let (first, deferred) = registry
+            .reserve_for_session_scene(scene_session_request(900_000), None)
+            .unwrap();
+        assert!(deferred.is_none());
+        let before = fs::read(&path).unwrap();
+        let stage = || {
+            let mut request = scene_session_request(5_000);
+            request.owner_label = "edited".into();
+            let (outcome, deferred) = registry.reserve_for_session_scene(request, None).unwrap();
+            assert_eq!(outcome.record, first.record);
+            assert!(outcome.replaced_records.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            deferred.unwrap()
+        };
+        let aborted = stage();
+        let blocked = stage();
+        let lock = open_registry_file(&dir.path().join("gpu.json.lock"), true).unwrap();
+        lock.try_lock().unwrap();
+        drop(aborted); // Failed scene commit: no rollback I/O is required.
+        assert!(matches!(
+            registry.commit_session_renewal(blocked),
+            Err(GpuReservationError::Storage(message)) if message.contains("file lock timeout")
+        ));
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let renewed = registry.commit_session_renewal(stage()).unwrap();
+        assert_eq!(renewed.reservation_id, first.record.reservation_id);
+        assert_eq!(renewed.created_at_unix_ms, first.record.created_at_unix_ms);
+        assert_eq!(renewed.owner_label, "edited");
+        assert_eq!(renewed.expires_at_unix_ms - renewed.heartbeat_at_unix_ms, 5_000);
+        assert_eq!(GpuReservationRegistry::open(path).list_active().unwrap(), vec![renewed]);
+    }
+
+    #[test]
+    fn session_scene_renewal_rejects_changed_same_id_or_replaced_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let registry = GpuReservationRegistry::open(&path);
+        let other = GpuReservationRegistry::open(&path);
+        let first = registry.reserve(scene_session_request(900_000)).unwrap();
+        let stage = || {
+            let (_, deferred) = registry
+                .reserve_for_session_scene(scene_session_request(5_000), None)
+                .unwrap();
+            deferred.unwrap()
+        };
+        let stale = stage();
+        let changed = other.reserve(scene_session_request(600_000)).unwrap();
+        assert_eq!(changed.reservation_id, first.reservation_id);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            registry.commit_session_renewal(stale),
+            Err(GpuReservationError::Conflict { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let missing = stage();
+        let replaced = stage();
+        other
+            .release(&first.reservation_id, Some("session"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            registry.commit_session_renewal(missing),
+            Err(GpuReservationError::NotFound { .. })
+        ));
+        assert!(other.list_active().unwrap().is_empty());
+        let mut next = scene_session_request(600_000);
+        next.owner_generation = Some("instance:5".into());
+        let new_owner = other.reserve(next).unwrap();
+        assert!(matches!(
+            registry.commit_session_renewal(replaced),
+            Err(GpuReservationError::Conflict { .. })
+        ));
+        assert_eq!(other.list_active().unwrap(), vec![new_owner]);
+    }
+
+    #[test]
+    fn session_scene_renewal_does_not_revive_expired_or_pending_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let registry = GpuReservationRegistry::open(&path);
+        registry.reserve(scene_session_request(900_000)).unwrap();
+        let stage = || {
+            let (_, deferred) = registry
+                .reserve_for_session_scene(scene_session_request(5_000), None)
+                .unwrap();
+            deferred.unwrap()
+        };
+        let expired = stage();
+        let mut doc = read_doc_or_default(&path).unwrap();
+        doc.reservations[0].expires_at_unix_ms = 0;
+        write_doc_atomic(&path, &doc).unwrap();
+        assert!(matches!(
+            registry.commit_session_renewal(expired),
+            Err(GpuReservationError::NotFound { .. })
+        ));
+        assert!(registry.list_active().unwrap().is_empty());
+
+        let current = registry.reserve(scene_session_request(900_000)).unwrap();
+        let pending = stage();
+        registry
+            .mark_targets_release_pending(
+                GpuReservationOwnerKind::Session,
+                "session",
+                vec![PendingReservationTarget::from_record(&current)],
+                None,
+            )
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(registry.commit_session_renewal(pending).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(registry.has_pending_owner_release(GpuReservationOwnerKind::Session, "session"));
+    }
 
     #[cfg(unix)]
     #[test]
