@@ -223,6 +223,7 @@ pub use fem::eigen_operator::{
 };
 pub mod frames_index;
 pub mod hysteresis;
+pub(crate) mod hysteresis_stability;
 pub mod hysteresis_supervisor;
 pub mod mtj_sweeps;
 pub mod interactive;

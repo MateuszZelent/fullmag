@@ -103,6 +103,14 @@ export interface HysteresisSupervisorInspectorProps {
   readonly comparisonPollIntervalMs?: number;
 }
 
+/** Saddle probes that ended without a lower state and without a certificate. */
+const UNCERTIFIED_PROBE_LABELS: Readonly<Record<string, string>> = {
+  saddle_not_escaped: "Unstable, Not Escaped",
+  stability_marginal: "Marginal Stability",
+  stability_undetermined: "Stability Undetermined",
+  no_escape_found: "No Escape Found (Uncertified)",
+};
+
 interface EventCategoryStyle {
   readonly label: string;
   readonly borderClass: string;
@@ -145,6 +153,17 @@ export function classifySupervisorEvent(
       badgeClass:
         "bg-[var(--fm-ok-surface,var(--fm-bg-surface))] text-[var(--fm-ok-text,var(--fm-success-text))]",
       accentColor: "var(--fm-ok-text, var(--fm-success-text))",
+      category: "saddle",
+    };
+  }
+  const uncertifiedLabel = UNCERTIFIED_PROBE_LABELS[event.outcome];
+  if (uncertifiedLabel) {
+    return {
+      label: uncertifiedLabel,
+      borderClass: "border-l-[var(--fm-warn-border,var(--fm-warning-text))]",
+      badgeClass:
+        "bg-[var(--fm-warn-surface,var(--fm-bg-surface))] text-[var(--fm-warn-text,var(--fm-warning-text))]",
+      accentColor: "var(--fm-warn-text, var(--fm-warning-text))",
       category: "saddle",
     };
   }
@@ -719,7 +738,9 @@ function HysteresisSupervisorInspectorBody({
               Minima certified
             </span>
             <span className="font-mono font-medium text-[var(--fm-text-primary)]">
-              {summary.minima_certified}
+              {summary.stability_test_qualified === false
+                ? "Not available"
+                : summary.minima_certified}
             </span>
           </div>
           <div>
@@ -950,6 +971,11 @@ function HysteresisSupervisorInspectorBody({
                     ) : null}
                     {typeof metrics.max_torque === "number" ? (
                       <span>τ_max = {metrics.max_torque.toExponential(2)} A/m</span>
+                    ) : null}
+                    {typeof metrics.lambda_min_apm === "number" ? (
+                      <span>
+                        λ_min = {metrics.lambda_min_apm.toExponential(2)} A/m
+                      </span>
                     ) : null}
                     {typeof metrics.e_base_j === "number" &&
                     typeof metrics.e_probe_j === "number" ? (
