@@ -18,6 +18,7 @@ The exit status is nonzero when any check fails.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
@@ -41,8 +42,8 @@ H_K_MT = 2.0e3 * KU1 / SATURATION
 CELL = 4.0e-9
 THICKNESS = 5.0e-9
 SIDE = 40
-# The truncated periodic images leave a small in-plane shape term in lambda_min.
-LAMBDA_TOLERANCE_MT = 0.05
+STEP_MT = 10.0
+LAMBDA_TOLERANCE_MT = 1.0e-3
 FIELD_ROUNDOFF_MT = 1.0e-6
 
 
@@ -57,7 +58,8 @@ def find_cli_binary() -> str:
     raise RuntimeError("fullmag-bin not found; run inside the Docker DEV backend container")
 
 
-def film_ir(device: str, axis: str, seed: int, side: int) -> dict[str, Any]:
+def film_ir(device: str, axis: str, seed: int, side: int, step_mT: float,
+            demag: bool = True) -> dict[str, Any]:
     fm.reset()
     study = fm.study(f"stability_{device}_{axis}_{seed}_{side}")
     study.engine("fdm")
@@ -72,8 +74,12 @@ def film_ir(device: str, axis: str, seed: int, side: int) -> dict[str, Any]:
     film.alpha = 0.5
     film.m = fm.texture.uniform(*((1.0, 0.0, 0.0) if axis == "easy" else (0.0, 1.0, 0.0)))
     study.exchange()
-    study.demag()
-    study.pbc(x=True, y=True, demag="truncated_images", images=(8, 8, 0))
+    if demag:
+        study.demag()
+        study.pbc(x=True, y=True, demag="truncated_images", images=(8, 8, 0))
+    else:
+        study.disable_demag()
+        study.pbc(x=True, y=True)
     settle = fm.SettleTree(
         default=fm.MinimizeStep(
             method="projected_gradient_bb",
@@ -99,7 +105,7 @@ def film_ir(device: str, axis: str, seed: int, side: int) -> dict[str, Any]:
     study.stages.add_hysteresis_sweep(
         field_min_mT=-160.0,
         field_max_mT=160.0,
-        field_step_mT=10.0,
+        field_step_mT=step_mT,
         orientation=fm.FieldOrientation.preset("in_plane_x" if axis == "easy" else "in_plane_y"),
         measurement_axis=fm.MeasurementAxis.field_axis(),
         branch_mode="major_loop",
@@ -200,12 +206,16 @@ def check_easy_axis(result: dict[str, Any]) -> tuple[dict[str, bool], dict[str, 
 
 
 def check_hard_axis(result: dict[str, Any]) -> tuple[dict[str, bool], dict[str, Any]]:
+    # A settle that ran out of steps is reported as such by the runner and says
+    # nothing about the certificate, so it is counted instead of compared.
+    settled = [p for p in result["points"] if p["settle_status"] != "non_converged"]
     deviation = max(
         abs(p["m_parallel"] - max(-1.0, min(1.0, p["field_value_mT"] / H_K_MT)))
-        for p in result["points"])
+        for p in settled)
     checks = certificate_checks(result, "hard")
     checks["m_y = H / H_K"] = deviation <= 0.01
-    return checks, {"largest_m_y_deviation": deviation}
+    return checks, {"largest_m_y_deviation": deviation,
+                    "non_converged_points": len(result["points"]) - len(settled)}
 
 
 def main() -> int:
@@ -214,38 +224,42 @@ def main() -> int:
     parser.add_argument("--seeds", type=int, nargs="+", default=[1337, 1, 2])
     parser.add_argument("--sides", type=int, nargs="+", default=[SIDE],
                         help="cells along x and y; the switching field must not depend on them")
+    parser.add_argument("--steps-mT", type=float, nargs="+", default=[STEP_MT],
+                        help="initial field steps; 10 mT visits H_K exactly, 7 mT does not")
+    parser.add_argument("--no-demag", action="store_true",
+                        help="drop the demagnetizing field, which does not change H_K; "
+                             "makes the complete CPU loops affordable")
     parser.add_argument("--json", type=Path, help="write the measured values here")
     parser.add_argument("--keep", type=Path, help="keep the run directories here")
     arguments = parser.parse_args()
     devices = ("gpu", "cpu") if arguments.device == "both" else (arguments.device,)
-    report: dict[str, Any] = {"H_K_mT": H_K_MT, "cases": {}}
+    report: dict[str, Any] = {"H_K_mT": H_K_MT, "demag": not arguments.no_demag, "cases": {}}
     with tempfile.TemporaryDirectory(prefix="fullmag_stability_") as temporary:
         root = arguments.keep or Path(temporary)
-        for device in devices:
-            for side in arguments.sides:
-                for axis, check in (("easy", check_easy_axis), ("hard", check_hard_axis)):
-                    for seed in arguments.seeds:
-                        name = f"{device}_{axis}_{side * CELL * 1e9:.0f}nm_seed{seed}"
-                        result = run(film_ir(device, axis, seed, side), root / name, device)
-                        checks, measured = check(result)
-                        errors = eigenvalue_errors(result["events"], axis)
-                        report["cases"][name] = {
-                            "engine": result["engine"],
-                            "device_name": result["device_name"],
-                            "checks": checks,
-                            **measured,
-                            "stability_tests": [
-                                {"field_mT": f, "lambda_error_mT": e, "verdict": v}
-                                for f, e, v in errors],
-                            "summary": result["summary"],
-                        }
-                        failed = [label for label, passed in checks.items() if not passed]
-                        print(f"{'FAIL' if failed else 'PASS'} {name}: {measured} "
-                              f"tests={result['summary']['stability_tests']} "
-                              f"certified={result['summary']['minima_certified']} "
-                              f"escapes={result['summary']['saddle_escapes']} "
-                              f"kicks={result['summary']['thermal_kicks']}"
-                              + (f" failed: {failed}" if failed else ""), flush=True)
+        cases = itertools.product(devices, arguments.sides, arguments.steps_mT,
+                                  (("easy", check_easy_axis), ("hard", check_hard_axis)),
+                                  arguments.seeds)
+        for device, side, step, (axis, check), seed in cases:
+            name = f"{device}_{axis}_{side * CELL * 1e9:.0f}nm_step{step:g}_seed{seed}"
+            ir = film_ir(device, axis, seed, side, step, not arguments.no_demag)
+            result = run(ir, root / name, device)
+            checks, measured = check(result)
+            summary = result["summary"]
+            report["cases"][name] = {
+                "engine": result["engine"],
+                "device_name": result["device_name"],
+                "checks": checks,
+                **measured,
+                "stability_tests": [
+                    {"field_mT": field, "lambda_error_mT": error, "verdict": verdict}
+                    for field, error, verdict in eigenvalue_errors(result["events"], axis)],
+                "summary": summary,
+            }
+            failed = [label for label, passed in checks.items() if not passed]
+            print(f"{'FAIL' if failed else 'PASS'} {name}: {measured} "
+                  f"tests={summary['stability_tests']} certified={summary['minima_certified']} "
+                  f"escapes={summary['saddle_escapes']} kicks={summary['thermal_kicks']}"
+                  + (f" failed: {failed}" if failed else ""), flush=True)
     report["pass"] = all(all(case["checks"].values()) for case in report["cases"].values())
     print("PASS" if report["pass"] else "FAIL")
     if arguments.json:

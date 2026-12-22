@@ -151,7 +151,7 @@
         "runner-stability-test",
         "runner-gpu-field"
       ],
-      "evidence_status": "implemented_pending_docker_test"
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
     },
     {
       "id": "supervisor-stability-verdict",
@@ -165,7 +165,7 @@
       "sources": [
         "runner-stability-test"
       ],
-      "evidence_status": "implemented_pending_docker_test"
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
     },
     {
       "id": "supervisor-mode-descent",
@@ -181,7 +181,7 @@
       "sources": [
         "runner-mode-descent"
       ],
-      "evidence_status": "implemented_pending_docker_test"
+      "evidence_status": "managed_runtime_verified_fdm_fp64_2026-12-22"
     },
     {
       "id": "supervisor-perturbation-field",
