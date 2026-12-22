@@ -21,6 +21,8 @@ import {
   expectedEntrypointForMode,
   hasEnergyRatioAssertion,
   hasOracleParityAssertions,
+  resolveAssertionLimits,
+  resolveCampaignSweep,
   isEvidenceTier,
   isExecutionAdapter,
   isExecutionLane,
@@ -8104,7 +8106,10 @@ export class TestLabStore {
 
       if (version) {
         const handledIds = new Set<string>();
-        for (const assertion of version.manifest.assertions) {
+        const evidenceDiscretization =
+          req.resolved_solver_spec?.discretization ?? attemptReqSpecForAssertions?.discretization;
+        for (const declared of version.manifest.assertions) {
+          const assertion = resolveAssertionLimits(declared, evidenceDiscretization);
           if (assertion.kind === "numeric.close") {
             if (req.status === "completed") {
               handledIds.add(assertion.assertion_id);
@@ -18827,14 +18832,18 @@ export class TestLabStore {
           const version = this.getVersion(String(attempt.version_id));
           if (!version) continue;
 
-          const assertionsById = new Map<string, ScenarioAssertion>(
-            version.manifest.assertions.map((a) => [a.assertion_id, a]),
-          );
           const sibReqSpec = parseJsonObjectSafe<SolverExecutionSpec>(
             attempt.requested_solver_spec_json,
           );
           const sibResolvedSpec = parseJsonObjectSafe<ResolvedSolverSpec>(
             attempt.resolved_solver_spec_json,
+          );
+          const sibDiscretization = sibResolvedSpec?.discretization ?? sibReqSpec?.discretization;
+          const assertionsById = new Map<string, ScenarioAssertion>(
+            version.manifest.assertions.map((a) => [
+              a.assertion_id,
+              resolveAssertionLimits(a, sibDiscretization),
+            ]),
           );
           const sibSweepValue =
             typeof attempt.sweep_param_value === "string" && attempt.sweep_param_value.trim()
@@ -19171,7 +19180,14 @@ export class TestLabStore {
         const convAssertionsById = new Map<string, ConvergenceOrderAssertion>();
         for (const a of version.manifest.assertions) {
           if (a.kind === "convergence.order") {
-            convAssertionsById.set(a.assertion_id, a);
+            convAssertionsById.set(
+              a.assertion_id,
+              resolveAssertionLimits(
+                a,
+                sibResolvedSpec?.discretization ??
+                  parseJsonObjectSafe<SolverExecutionSpec>(attempt.requested_solver_spec_json)?.discretization,
+              ),
+            );
           }
         }
         if (convAssertionsById.size === 0) continue;
@@ -19727,6 +19743,7 @@ export class TestLabStore {
       ? (input.include_mumax3_oracle ?? true)
       : Boolean(input.include_mumax3_oracle);
 
+    input = { ...input, ...resolveCampaignSweep(version.manifest, input) };
     const plan = renderVariantPlan(
       {
         study_py: studyPyFile?.content ?? "",
@@ -21326,6 +21343,7 @@ export class TestLabStore {
         profile: entry.profile,
         timeout_s: entry.timeout_s ?? 300,
         steps: entry.steps,
+        default_sweep: entry.default_sweep,
         assertions: entry.assertions,
         entrypoint_source: resolvedEntrypointSource,
         package_files: entry.package_files,
@@ -21462,7 +21480,7 @@ export class TestLabStore {
         v.package_sha256 === digest;
     };
     if (!isFlowerGate(original, "c5724cc588cb1e2a8692e1d614efd8e2a56306d0d34e08f729fce4435703b85b") ||
-        !isFlowerGate(replacement, "831d9423beb205e2df5d4d124af4d2ba1b791b751fa44d0353717e8f0c190238")) return;
+        !isFlowerGate(replacement, "e8a05ed3840346ccde4efe6bd9e8106ce755b96713102c5b49d1c867d457a31b")) return;
 
     const [gate, imported] = original.versions;
     if (!gate || !imported || imported.source_kind !== "mx3" ||
@@ -21485,7 +21503,8 @@ export class TestLabStore {
     const next = replacement.latest_version;
     const files = this.verifiedSnapshotFiles(next);
     if (!files || !this.verifiedSnapshotFiles(gate) ||
-        JSON.stringify(gate.default_variants) !== JSON.stringify(next.default_variants)) return;
+        gate.default_variants?.map((v) => v.variant_id).join() !==
+          next.default_variants?.map((v) => v.variant_id).join()) return;
     const plan = renderVariantPlan({
       study_py: files[next.entrypoint] ?? "",
       reference_mx3: files["reference.mx3"],

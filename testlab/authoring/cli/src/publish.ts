@@ -120,6 +120,7 @@ export async function publishScenarioDirectory(
     profile: manifest.profile,
     timeout_s: manifest.timeout_s,
     inputs: manifest.inputs,
+    ...(manifest.default_sweep ? { default_sweep: manifest.default_sweep } : {}),
     steps: manifest.steps,
     assertions: manifest.assertions,
     source_commit: sourceCommit,

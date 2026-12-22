@@ -1491,8 +1491,58 @@ i wynosi <=0,005. Defekt normy <=1e-10, względny przyrost energii między
 krokami <=1e-10. To kryteria kwalifikacji, a nie deklaracja uzyskanego wyniku;
 zmierzone wartości i ewentualne odmowy należą do raportu audytu.
 
-Wariant FullMagValid z publicznego DSL zachowuje geometrię, parametry i rozwiązanie
-analityczne powyżej. W FDM `realization_policy="inherit"` wyznacza materiał
+Powyższy problem mierzy zbieżność operatora w każdym materiale osobno. Nie sprawdza
+sprzężenia przez interfejs: z symetrii $\partial_x\theta(L/2)=0$, więc strumień wymiany
+$A\,\partial_x\theta$ znika tam dla każdej wartości współczynnika na ścianie, a równy stosunek
+$A/M_s$ ukrywa zamianę materiałów. Dlatego wariant FullMagValid używa innego rozwiązania.
+
+#### Mod własny pręta z obciążonym interfejsem (FullMagValid)
+
+Wariant FullMagValid z publicznego DSL zachowuje geometrię pręta, $\alpha=0{,}5$
+i $\gamma=2{,}211\times10^5\,\mathrm{m/(A\,s)}$. Lewa połowa ma
+$A_1=26\,\mathrm{pJ/m}$, $M_{s1}=0{,}8\,\mathrm{MA/m}$, a prawa $A_2=13\,\mathrm{pJ/m}$,
+$M_{s2}=1{,}2\,\mathrm{MA/m}$. Dla $\mathbf m=(\cos\theta,\sin\theta,0)$ czyste tłumienie daje
+ścisłe równanie liniowe w każdej połowie:
+
+$$
+\partial_t\theta=D_i\,\partial_{xx}\theta,\qquad
+D_i=\frac{\alpha\gamma}{1+\alpha^2}\,\frac{2A_i}{\mu_0M_{s,i}}.
+$$
+
+Na końcach $\partial_x\theta=0$, a w $x=L/2$ ciągłe są $\theta$ oraz $A\,\partial_x\theta$.
+Mod o wspólnym tempie zaniku $\lambda$ ma postać
+
+$$
+\theta(x,t)=a_0e^{-\lambda t}\begin{cases}\cos k_1x,&x<L/2\\ B\cos k_2(L-x),&x>L/2\end{cases},
+\qquad k_i=\sqrt{\lambda/D_i},\quad B=\frac{\cos(k_1L/2)}{\cos(k_2L/2)}.
+$$
+
+Ciągłość strumienia wyznacza $\lambda$ jako pierwszy dodatni pierwiastek
+$A_1k_1\tan(k_1L/2)+A_2k_2\tan(k_2L/2)=0$, z $k_2L/2\in(\pi/2,\pi)$. Dla podanych
+parametrów $\lambda=5{,}710\times10^9\,\mathrm{s^{-1}}$ i $B=-1{,}128$, a $a_0$ dobrano tak,
+że $\max|\theta|=0{,}2$. Pochodna $k_1\sin(k_1L/2)$ wynosi 90% największej możliwej wartości
+$k_1$, więc wynik zależy bezpośrednio od współczynnika na ścianie.
+
+Pole mierzymy w składowej stycznej, która wytwarza moment siły. Ponieważ cały mod zanika
+w jednym tempie, $H_t=-\lambda\theta(1+\alpha^2)/(\alpha\gamma)$ w obu materiałach i jest ciągłe na
+interfejsie. Składowa wzdłuż $\mathbf m$ ma tam skok i nie działa na magnetyzację. Jej
+udział obejmuje energia
+$E_\mathrm{ex}=w^2\int A(\partial_x\theta)^2\,dx$. Amplitudę wyznacza rzut z wagą $M_s$,
+ponieważ mody własne są ortogonalne z tą wagą.
+
+Przebieg obejmuje 7000 kroków RK4 po 25 fs, czyli 175 ps, około jednego czasu zaniku. Krok spełnia warunek
+planera FEM ($35\,\mathrm{fs}$ przy $h_{\min}=2\,\mathrm{nm}$). Dla $N_x=32$ obowiązują
+względne granice: energia 0,004, pole 0,002, amplituda 0,003. Błąd amplitudy na siatkach
+8/16/32 musi maleć z rzędem co najmniej 1,8. Defekt normy nie może przekroczyć
+$10^{-10}$ dla FP64 i $10^{-6}$ dla FP32. Granice zapisuje `scenario.yaml`.
+
+Test `scripts/test_fullmagvalid_mutations.py` rozwiązuje ten sam problem niezależnym kodem NumPy.
+Poprawna realizacja FDM i FEM mieści się w granicach. Odrzucane są: średnia arytmetyczna
+na ścianie, sprzężenie osłabione o 10%, brak sprzężenia, tempo zaniku zmienione o 2%, pole
+zmienione o 1% oraz pominięcie $A_2$ albo $M_{s2}$. To dowód czułości kryteriów, a nie
+kwalifikacja ścieżek Fullmaga.
+
+W FDM `realization_policy="inherit"` wyznacza materiał
 w środkach komórek po obu stronach interfejsu. W FEM `realization_policy="conformal"`
 wymaga granicy na ścianach elementów. FEM stosuje diagonalną macierz masy P1
 (lumped moment). W obu przypadkach `material_transition(kind="sharp")`
@@ -1795,6 +1845,7 @@ must include:
 | FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py` | `periodic_rod_mesh` | Six conformal P1 tetrahedra per segment with periodic transverse nodes. |
 | FullMagValid | `testlab/adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py` | `_fem_quadrature` | Volume weights and sharp material checks on the executed mesh. |
 | FullMagValid | `scripts/test_fullmagvalid_study_variants.py` | `class StudyVariantTests` | Lower generated FDM and FEM variants to ProblemIR and compare topology and samples. |
+| FullMagValid | `scripts/test_fullmagvalid_mutations.py` | `class MutationTests` | Show that the acceptance limits reject wrong interface, material and rate realizations. |
 | Python API | `packages/fullmag-py/src/fullmag/model/structure.py` | `class ObjectRegion` | owner-scoped region i `mesh_policy` |
 | ProblemIR | `crates/fullmag-ir/src/model.rs` | `RegionMeshPolicyIR` | typowane cztery pola polityki |
 | Walidacja IR | `crates/fullmag-ir/src/lib.rs` | `validate_region_mesh_policy` | skończoność, dodatniość i order |

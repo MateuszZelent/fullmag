@@ -1,7 +1,7 @@
 schema_version: testlab/v1
 scenario_id: demag-sphere-analytic
 title: "Uniformly Magnetized Sphere Analytic Demagnetization & Coupled Airbox Convergence"
-goal: "Verify prescribed-state magnetostatic field H_demag = -(1/3) M and self-energy E_demag = (1/6) mu0 Ms^2 V of a uniformly magnetized ferromagnetic sphere (R = 50 nm, Ms = 800 kA/m, V = (4/3) pi R^3) across Fullmag FDM/FEM CPU/GPU lanes with coupled outer-Airbox refinement order p >= 1.8."
+goal: "Verify H_demag = -(1/3) M and E_demag = (1/6) mu0 Ms^2 V of a uniformly magnetized sphere (R = 50 nm, Ms = 800 kA/m) on Fullmag FDM/FEM CPU/GPU lanes. The field error is measured in a fixed core r <= 0.6 R at every refinement and must converge with order p >= 1.8."
 mode: solver_headless
 entrypoint: scenario.py
 target: fullmag-solver
@@ -10,11 +10,12 @@ timeout_s: 900
 inputs:
   - input_id: analytic_sphere_ref
     path: references/analytic_sphere.json
-    sha256: "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962"
+    sha256: 25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962
     description: "Exact Osborn (1945) analytical demagnetizing field and energy for a uniformly magnetized R = 50 nm, Ms = 800 kA/m sphere."
+default_sweep: {"param_name":"s_k","points":[{"label":"1.0","value":1},{"label":"1.2","value":1.2},{"label":"1.5","value":1.5},{"label":"2.0","value":2}]}
 steps:
   - step_id: solve
-    action: "Evaluate static demagnetizing field H_demag and self-energy E_demag on the frozen uniformly magnetized R = 50 nm sphere across refinement levels s_k with coupled Airbox scaling."
+    action: Evaluate the static demagnetizing field and self-energy on the frozen sphere at four refinement levels s_k with coupled Airbox scaling.
 assertions:
   - assertion_id: solver_ok
     step_id: solve
@@ -27,15 +28,16 @@ assertions:
       artifact: observables.json
       field: h_demag_vec_apm
     reference:
-      sha256: "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962"
+      sha256: 25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962
       field: h_demag_vec_apm
       source: osborn-1945-sphere
     norm: l2
     apply_on_sweep: finest_only
     unit: A/m
-    atol: 2000
-    rtol: 0.02
-    description: "Mean internal demagnetizing field vector matches H_demag = -(1/3) M on the finest mesh."
+    atol: 0
+    rtol: 0.005
+    discretization_limits: {"fem":{"rtol":0.02}}
+    description: Mean core field vector matches H_demag = -(1/3) M on the finest mesh.
   - assertion_id: e_demag_analytic_finest
     step_id: solve
     kind: numeric.close
@@ -43,15 +45,32 @@ assertions:
       artifact: observables.json
       field: e_demag_final
     reference:
-      sha256: "25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962"
+      sha256: 25b3540ac4e4eaf284e874beaea46ef4ec0c245f068fe4e53b4555f466107962
       field: e_demag_j
       source: osborn-1945-sphere
-    norm: rel
+    norm: linf
     apply_on_sweep: finest_only
     unit: J
     atol: 0
     rtol: 0.02
-    description: "Magnetostatic self-energy matches E_demag = (1/6) mu0 Ms^2 V on the finest mesh."
+    description: "Self-energy matches (1/6) mu0 Ms^2 V on the finest mesh, relative to its own value."
+  - assertion_id: n_demag_factor_finest
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: n_demag_rel_err
+    reference:
+      field: n_demag_rel_err
+      source: osborn-1945-sphere
+    expected_value: 0
+    norm: abs
+    apply_on_sweep: finest_only
+    unit: "1"
+    atol: 0.001
+    rtol: 0
+    discretization_limits: {"fem":{"atol":0.02}}
+    description: Demagnetizing factor from the energy of the discretized volume. Cubic symmetry makes it exactly 1/3 in FDM.
   - assertion_id: h_demag_spatial_convergence
     step_id: solve
     kind: convergence.order
@@ -59,4 +78,6 @@ assertions:
     min_order_p: 1.8
     min_r2: 0.95
     require_monotonic_tail: true
-    description: "Spatial mesh refinement with coupled outer Airbox scaling achieves asymptotic order p >= 1.8."
+    max_finest_error: 0.005
+    discretization_limits: {"fem":{"max_finest_error":0.02}}
+    description: "Core field error converges with order p >= 1.8 and stays small on the finest mesh."

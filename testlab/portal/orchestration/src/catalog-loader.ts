@@ -292,6 +292,29 @@ function collectOnDiskReferences(
  * scenario package files (`scenario.yaml`, `entrypoint`, `reference.mx3`, and
  * SHA-256 digests of all reference/input artifacts).
  */
+const PHYSICS_LIMIT_KINDS: ReadonlySet<string> = new Set([
+  "numeric.close",
+  "parity.close",
+  "series.close",
+  "field3d.close",
+  "convergence.order",
+]);
+
+/** Key-ordered JSON of everything that decides the verdict; the description does not. */
+function limitFingerprint(assertion: ScenarioAssertion): string {
+  const sorted = (value: unknown): unknown =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value)
+            .filter(([, v]) => v !== undefined)
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([k, v]) => [k, sorted(v)]),
+        )
+      : value;
+  const { description: _description, ...limits } = assertion;
+  return JSON.stringify(sorted(limits));
+}
+
 export function verifyCatalogEntryFiles(
   entry: VerifyCatalogEntryInput,
   options: LoadDeclarativeCatalogOptions & { readonly catalogFile?: string | null } = {},
@@ -448,8 +471,11 @@ export function verifyCatalogEntryFiles(
   }
 
   if (Array.isArray(entry.assertions)) {
-    const catalogSpec = entry.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
-    const manifestSpec = parsedManifest.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
+    // Physics verdicts use the catalog copy, so its limits must equal the reviewed manifest.
+    const spec = (a: ScenarioAssertion) =>
+      `${a.assertion_id}:${a.kind}${PHYSICS_LIMIT_KINDS.has(a.kind) ? `:${limitFingerprint(a)}` : ""}`;
+    const catalogSpec = entry.assertions.map(spec);
+    const manifestSpec = parsedManifest.assertions.map(spec);
     const sameSequence =
       catalogSpec.length === manifestSpec.length &&
       catalogSpec.every((item, idx) => item === manifestSpec[idx]);
@@ -746,6 +772,7 @@ export function hydrateCatalogEntryFromDirectory(
 
   const catalogTier: CatalogTier = entry.catalog_tier ?? "pr_gate";
   const webglProfile = entry.webgl_profile ?? diskManifest?.webgl_profile;
+  const defaultSweep = entry.default_sweep ?? diskManifest?.default_sweep;
   const uiSeed = entry.ui_seed ?? diskManifest?.ui_seed;
   const uiStages = entry.ui_stages ?? diskManifest?.ui_stages;
   const uiGuardianPolicy = entry.ui_guardian_policy ?? diskManifest?.ui_guardian_policy;
@@ -763,6 +790,7 @@ export function hydrateCatalogEntryFromDirectory(
     ...(studyFamily !== undefined ? { study_family: studyFamily } : {}),
     ...(defaultVariants !== undefined ? { default_variants: defaultVariants } : {}),
     ...(webglProfile !== undefined ? { webgl_profile: webglProfile } : {}),
+    ...(defaultSweep ? { default_sweep: defaultSweep } : {}),
     ...(uiSeed !== undefined ? { ui_seed: uiSeed } : {}),
     ...(uiStages !== undefined ? { ui_stages: uiStages } : {}),
     ...(uiGuardianPolicy !== undefined ? { ui_guardian_policy: uiGuardianPolicy } : {}),

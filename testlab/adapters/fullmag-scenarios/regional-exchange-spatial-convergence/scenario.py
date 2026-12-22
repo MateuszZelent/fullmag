@@ -1,10 +1,13 @@
 """Spatial errors of a two-material pure-damping rod against its continuum solution.
 
+The slowest eigenmode of the composite rod carries a large exchange flux through the material
+interface, so the result depends on the interface coefficient and on both values of A and Ms.
+
 The public FEM path uses lumped-moment P1 exchange. The separate native CPU
 benchmark in scripts/benchmarks/regional_fdm_fem_convergence.py uses consistent mass.
 """
 
-from math import cos, pi, sin
+from math import cos, pi, sin, sqrt, tan
 
 import fullmag as fm
 
@@ -14,15 +17,45 @@ W = 4.0e-9
 NX = 32
 DX = L / NX
 
-MS1, A1 = 800.0e3, 13.0e-12
-MS2, A2 = 1_600.0e3, 26.0e-12
+MS1, A1 = 800.0e3, 26.0e-12
+MS2, A2 = 1_200.0e3, 13.0e-12
 ALPHA = 0.5
 GAMMA = 2.211e5
-DT = 10.0e-15
-STEPS = 100
+# 25 fs stays below the planner's explicit FEM exchange limit of 35 fs at NX=32.
+DT = 25.0e-15
+STEPS = 7000
 T_END = DT * STEPS
-K = 2.0 * pi / L
-A0 = 0.2
+
+
+def slowest_mode():
+    """Return (rate, k1, k2, B) of theta = cos(k1 x) | B cos(k2 (L - x)).
+
+    Both ends are free. Continuity of theta gives B. Continuity of A theta_x gives
+    A1 k1 tan(k1 L/2) + A2 k2 tan(k2 L/2) = 0, whose first positive root has pi/2 < k2 L/2 < pi.
+    """
+    half = L / 2.0
+    d1, d2 = (2.0 * ALPHA * GAMMA * a / ((1.0 + ALPHA**2) * MU0 * ms)
+              for a, ms in ((A1, MS1), (A2, MS2)))
+
+    def flux(rate):
+        q1, q2 = sqrt(rate / d1), sqrt(rate / d2)
+        return A1 * q1 * tan(q1 * half) + A2 * q2 * tan(q2 * half)
+
+    low, high = d2 * (pi / 2.0 / half)**2 * (1.0 + 1e-9), d2 * (pi / half)**2
+    for _ in range(200):
+        middle = (low + high) / 2.0
+        low, high = (middle, high) if flux(middle) < 0.0 else (low, middle)
+    rate = (low + high) / 2.0
+    q1, q2 = sqrt(rate / d1), sqrt(rate / d2)
+    return rate, q1, q2, cos(q1 * half) / cos(q2 * half)
+
+
+RATE, K1, K2, B2 = slowest_mode()
+A0 = 0.2 / max(1.0, abs(B2))
+
+
+def mode_shape(x):
+    return cos(K1 * x) if x < L / 2.0 else B2 * cos(K2 * (L - x))
 
 
 def periodic_rod_mesh(nx, length, width):
@@ -126,7 +159,7 @@ else:
     initial_x = [(i + 0.5) * DX for i in range(NX)]
 
 rod.m = fm.init.SampledMagnetization([
-    (cos(A0 * cos(K * x)), sin(A0 * cos(K * x)), 0.0) for x in initial_x
+    (cos(A0 * mode_shape(x)), sin(A0 * mode_shape(x)), 0.0) for x in initial_x
 ])
 study.save("E_ex", every=DT)
 study.save("H_ex", every=T_END)

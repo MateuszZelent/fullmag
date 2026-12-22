@@ -788,6 +788,12 @@
       "responsibility": "Lower generated FDM and FEM variants to ProblemIR and compare topology and samples."
     },
     {
+      "id": "fullmagvalid-mutations",
+      "path": "scripts/test_fullmagvalid_mutations.py",
+      "symbol": "class MutationTests",
+      "responsibility": "Show that the acceptance limits reject wrong interface, material and rate realizations."
+    },
+    {
       "id": "base-material-numeric-roundtrip",
       "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/geometry_materials.py",
       "symbol": "_render_geometry_and_materials",

@@ -440,7 +440,8 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
         });
         assert.equal(submission.status, 201, submission.ok ? undefined : await submission.text());
         const { campaign } = await submission.json() as { campaign: { run_ids: string[] } };
-        assert.equal(campaign.run_ids.length, 5);
+        // The rod manifest declares a three-point sweep, so every variant runs once per point.
+        assert.equal(campaign.run_ids.length, study === regBody.scenario ? 15 : 5);
         const queued = campaign.run_ids.map(id => store.getRun(id)!.requested_solver_spec!);
         const fem = queued.filter(spec => spec.discretization === "fem");
         assert.deepEqual(new Set(fem.map(spec => spec.device)), new Set(["cpu", "gpu"]));
@@ -487,7 +488,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.match(regObsBody.file.content, /field_relative_l2/);
       assert.match(regObsBody.file.content, /amplitude_relative/);
       assert.match(regObsBody.file.content, /_fem_quadrature/);
-      assert.match(regObsBody.file.content, /Expected 100 accepted fixed physical RK4 steps at 10 fs/);
+      assert.match(regObsBody.file.content, /mode_shape/);
 
       // 3. Verify 100% universality for any arbitrary scenario directory (including nested variants/*.py & symlink rejection)
       const customRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-v3-universal-"));
