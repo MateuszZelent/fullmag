@@ -970,7 +970,9 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     await clickRuleAction("Enable local rule");
     expect(harness.container.textContent).not.toContain("Select at least one CAD entity.");
     await clickRuleAction("Enable local rule");
-    await clickRuleAction("Apply");
+    const apply = findElement(harness.container, (el) =>
+      el.tagName === "BUTTON" && Boolean(el.textContent?.trim().startsWith("Apply")), "Apply");
+    expect(apply.disabled).toBe(true);
     expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
     expect(harness.container.textContent).toContain("Select at least one CAD entity.");
     await clickRuleAction("Enable local rule");
