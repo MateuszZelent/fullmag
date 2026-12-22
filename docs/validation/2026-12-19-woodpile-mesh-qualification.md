@@ -480,7 +480,10 @@ zagęszczenia w tym obszarze i porównanie pól oraz sygnałów.
 [Pomiar topologii](../../tests/fem_woodpile_validation/verify_ni_caps.py)
 porównuje zapis B z generacją `16695582946129694991`. Odczyt próbek CAD
 rozróżnia 56 zewnętrznych i 56 wewnętrznych powierzchni. Obie generacje
-zachowują te same cztery łuki skrzyżowania. Dla każdej końcówki mierzymy
+zachowują te same cztery łuki skrzyżowania i tło Ni 80 nm. W h30 dodano
+regułę powierzchniową dla Ni i powietrza na 112 powierzchniach. Minimum
+wynosi 4 nm, maksimum 30 nm, grubość 20 nm, odległość przejścia 100 nm
+i współczynnik wzrostu 1,6. Dla każdej końcówki mierzymy
 najdłuższą krawędź każdego Tet4 Ni od 2000 nm wzdłuż osi pręta,
 a na powierzchni każdą unikatową krawędź tylko raz. Przedziały w tabeli
 to najmniejszy i największy iloraz median h30/h80 spośród 56 końcówek.
@@ -957,8 +960,9 @@ tolerancja GMRES nie wyjaśnia obserwowanej rozbieżności.
 W [zapisie wyników](../../crates/fullmag-runner/src/frequency_response.rs)
 ograniczono formatowanie gęstych tablic i usunięto powtórny zapis
 niezmienionego punktu przy uzupełnianiu zestawień. Rozmiary dopuszczalne
-pozostały bez zmian. Obie próby poprzedzały tę zmianę. Publikacja
-pełnego wyniku Ni w sesji po poprawce wymaga powtórzenia.
+pozostały bez zmian. Obie próby poprzedzały tę zmianę. W późniejszej
+[kontroli odpowiedzi Ni-28](#odpowiedź-skorygowanego-operatora-na-pełnej-powłoce-ni)
+odczytaliśmy pola zespolone przy obu tolerancjach.
 
 ### Korekta operatora wymuszonego FEM CPU
 
@@ -986,10 +990,9 @@ zaburzeń z poprzednich prób porównanie wymiany w lokalnych bazach
 z pełną macierzą kartezjańską dało 1,32 × 10⁻¹⁴ i 1,28 × 10⁻¹⁴.
 Ten rachunek odtwarza działanie operatora na zapisanych wektorach.
 
-**NOT VERIFIED** pozostają nowa odpowiedź Ni, niezależne residuum pełnej
-LLG na tej odpowiedzi i porównanie z widmem z publikacji. Wymagają ponownego
-uruchomienia z poprawionym pakietem i kontroli pola XYZ oraz obu całek.
-Zmiana nie kwalifikuje solvera modalnego, GPU ani warunków okresowych.
+Poniżej zestawiamy kontrolę obu wcześniejszych wektorów z nowym pomiarem
+na poprawionym operatorze. Zmiana nie kwalifikuje solvera modalnego, GPU
+ani warunków okresowych.
 
 ### Sprawdzenie objętości i bilansu mocy
 
@@ -1023,6 +1026,92 @@ Wariant z Ku1 wymaga dodatkowo wspólnego Mₛ węzłów magnetycznych.
 Przy Ku1 = 25 kJ/m³ podwojenie Mₛ z 400 do 800 kA/m zmniejsza Hk
 z 99,47 do 49,74 kA/m. W pomiarach Ni nie było tego członu.
 
+### Odpowiedź skorygowanego operatora na pełnej powłoce Ni
+
+Na rewizji `e88717cda8b4c9ef7a0e99678aada070ef4c0f66` powtórzono **wymuszoną
+odpowiedź w dziedzinie częstotliwości** przy 14,26 GHz, polu 0,794 T pod kątem
+45° i jednorodnym pobudzeniu 1 mT wzdłuż z. Użyto FEM CPU double, magnetyzacji
+P1, wymiany z warunkiem Neumanna i potencjału z warunkiem Robina. W obu
+próbach sprawdzono identyczność opcji fizyki, siatki B i początkowego
+wektora równowagi. Po zewnętrznej korekcie kroku 22 Fullmag potwierdził
+maksymalny moment 0,0005109734 A/m w kroku 0. Ten pomiar nie dowodzi
+samodzielnego dojścia PG-BB do progu 0,003 A/m.
+
+| Względna tolerancja GMRES | Iteracje | Residuum solvera | Niezależne residuum węzłowe LLG | Niezależne residuum objętościowe P1 |
+|---|---:|---:|---:|---:|
+| 10⁻⁵ | 39 | 8,7151224 × 10⁻⁶ | 8,7151222 × 10⁻⁶ | 6,6166278 × 10⁻⁶ |
+| 10⁻⁷ | 57 | 9,0535074 × 10⁻⁸ | brak pomiaru | brak pomiaru |
+
+Dla pierwszego rozwiązania podstawienie przeciwnego znaku pobudzenia
+zwiększyło residuum węzłowe do 2,0000. Moc pochłonięta wyniosła
+4,470401 nW, a straty Gilberta 4,470826 nW. Iloraz wyniósł 0,999905.
+Porównanie zespolonych pól obu prób w 70 633 węzłach Ni daje względną
+różnicę normy wektora XYZ równą 1,27945 × 10⁻⁴. Największa zmiana fazy
+δm_z w węźle to 0,02130°. Zmiana tolerancji nie tłumaczy różnicy faz
+obserwowanej na filmach.
+
+W tabeli całkujemy zespolone δm_z w podanej objętości, potem liczymy
+kwadrat modułu całki. Porównanie dotyczy pierwszego rozwiązania
+i najbliższego punktu [danych autorów](https://zenodo.org/records/18552513).
+Różnica pól wynosi 0,11954 mT. Udziały w ostatniej kolumnie dotyczą
+kwadratów modułów. Nie są stosunkiem amplitud.
+
+| Objętość | Fullmag 0,794 T [10⁻⁴² m⁶] | Dane autorów 0,79388046 T [10⁻⁴² m⁶] | Iloraz |
+|---|---:|---:|---:|
+| Cała powłoka | 110,4361 | 136,6828 | 80,80% |
+| Zakończenia | 6,2535 | 14,3339 | 43,63% |
+
+Dla konwencji exp(+iωt) faza całki po końcach względem całej próbki
+wynosi −2,67° w Fullmagu. W plikach `fmr_rot_re_im_8subs_14GHz_CAPS.txt`
+i `fmr_rot_re_im_8subs_14GHz_FINAL.txt` wynosi −7,87° przy 0,793880 T
+oraz −72,79° przy 0,773473 T. Ta miara różni się od fazy czterech lokalnych
+sygnałów względem pierwszego końca. Na widocznej powierzchni szóstego
+rzędu od dołu otrzymano 0°, −0,08°, 0,90° i 3,18°. Dopasowanie po 126
+próbek z każdego pliku `floating_45deg_1.txt` do `floating_45deg_4.txt`
+daje 0°, 8,57°, 33,40° i 130,20°. Względną fazę liczymy jako arg(zⱼ·z₁*).
+Same pliki przebiegów nie określają współrzędnych sond ani pola. Wartość
+0,77347 T pochodzi z klatki filmu autorów.
+
+W historii modelu MPH widok powierzchniowy `pg26` dla eksportu
+`14GHz_45deg_077T.gif` ma `ppr(dmZ)`, przedział od −0,1 do 0,1
+i [pełny cykl harmoniczny](https://doc.comsol.com/6.4/doc/com.comsol.help.comsol/comsol_ref_results.37.223.html).
+Węzły całek objętościowych zawierają bezpośrednio część rzeczywistą
+i urojoną dmZ. Kolor na ekranie, wielomian FEM oraz całka obszarowa
+opisują różne odczyty. Nie zweryfikowano działania
+[operatora ppr](https://doc.comsol.com/6.4/doc/com.comsol.help.comsol/comsol_ref_definitions.21.039.html)
+dla konkretnego wektora zapisanego w COMSOL.
+
+W dodatkowej kontroli dopasowano kamerę ortograficzną do obrysu 30 klatek
+i siatki MPH. Na rastrze co 5 pikseli stosunek pola przecięcia masek do
+pola ich sumy wyniósł 0,970. Dla 360 kierunków mediana błędu obrysu
+wyniosła 0,33 px, a 95. percentyl 13,99 px. W szóstej warstwie środki
+czterech barwnych obszarów leżą w rzucie na powierzchni 105–110 nm od osi
+prętów. Dla tego samego pola Fullmaga z przebiegu `81a2f789` bezpośrednia
+interpolacja P1 na pierwszym widocznym trójkącie i średnia zespolona w
+promieniu 5 pikseli dały 0°, 0,16°, 1,99° i 3,32°. Na osi 15 nm pod
+końcem pręta otrzymano 0°, −0,60°, 1,00° i 0,75°. Uzgodnienie kamery
+nie odtwarza przesunięcia z filmu przy innym polu.
+
+[Suplement, S4 i S6](https://pmc-oa-opendata.s3.amazonaws.com/PMC12862454.1/SMLL-22-e08983-s002.pdf)
+wiąże przesunięcie fazy ze sprzężeniem dipolowym między zakończeniami.
+W szeregu rur efekt maleje po zwiększeniu rozstawu. Porównanie z
+[rysunkiem 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0005)
+wymaga relaksacji przy polu filmu, zgodnych sond i kontroli wpływu granicy
+powietrza. W S4 potencjał na odległej granicy wynosi zero. Tu użyto warunku
+Robina na obszarze 6,465 × 6,465 × 5 µm. **NOT VERIFIED** pozostają
+odtworzenie przesunięć faz w warunkach filmu, zbieżność względem siatki
+i całe widmo. Pomiar dotyczy tej wersji solvera wymuszonego FEM CPU.
+
+| Dane potwierdzone w Zarr | Identyfikator lub SHA-256 |
+|---|---|
+| Równowaga po korekcie | `run-live-0aaf124138d3371f28883bbd23e2c47554c381705a34b02e6c4e3e9e49454dd6` |
+| Odpowiedź 10⁻⁵ | `run-live-81a2f789d5ac65108edc5a790b1b1416a7320d2e9ea3bcd6fc3b53a77da0be3d` |
+| Odpowiedź 10⁻⁷ | `run-live-9076484c04eec24fe6516a9aa8e6c02db81dc6c310596360e9c7e524ea0d0ddb` |
+| Siatka FMMT | `b3a91aa22c777c6041738d33de1869336e7b60355adc8092721aa12bef56a560` |
+| Równowaga przekazana do obu obliczeń | `cb7a66ded3cbc91668a5dbe1d2675daf8324b0cb02d91573a87318328672d64c` |
+| Pole XYZ 10⁻⁵ | `1f6eaa1c4b93d0b1f683bc7b6a63dafdca5ad13c95303bcdf66661ace24f3f02` |
+| Pole XYZ 10⁻⁷ | `18bbf7ed23caf611f9bf2522563d07dc391d1f7d34cbd41a843a57b0e1c50b14` |
+
 ### Znak pochodnej momentu na całej siatce Ni
 
 Na siatce B wybrano jeden kierunek q. Jest to część rzeczywista pola
@@ -1050,8 +1139,9 @@ tolerancji Poissona. Przy ε = 10⁻⁵ i tolerancji 10⁻¹³ pominięcie
 statycznego przesunięcia od pola odmagnesowania daje błąd 0,179194,
 a pominięcie obu wkładów wymiany daje 0,004845. Niezależny rachunek
 NumPy i SciPy sprawdza jeden kierunek dla 70 633 węzłów magnetycznych
-i 703 661 stopni swobody P2. Nadal brakuje obliczeń poprawionym
-natywnym solverem dla tej próbki oraz porównania jej widma z publikacją.
+i 703 661 stopni swobody P2. Na poprawionym operatorze
+sprawdziliśmy [jeden punkt dla Ni-28](#odpowiedź-skorygowanego-operatora-na-pełnej-powłoce-ni).
+Porównanie pełnego widma z publikacją pozostaje otwarte.
 
 ### Oddzielny błąd przed uruchomieniem obliczeń
 

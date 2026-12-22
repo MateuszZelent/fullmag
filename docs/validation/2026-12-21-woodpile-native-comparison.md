@@ -118,6 +118,115 @@ empiryczny. Oznaczenie `unbounded` odpowiada zerowej różnicy
 pierwszej pary przy dodatniej różnicy drugiej. Oznaczenie
 `indeterminate` dotyczy dwóch zerowych różnic.
 
+### Wyniki kontroli Poissona na ustalonych końcach
+
+W [próbie natywnej FEM CPU](https://github.com/MateuszZelent/fullmag/actions/runs/50945293268/job/157271545645)
+na `6990c738b495e62771768da88dbc23ab5057c8b1` przeszło 12 testów.
+Prawa strona wykorzystuje masę skupioną, a PG-BB ogranicza obrót do
+0,25 rad. Pryzmat wymagał 12 kroków P1 i 14 kroków P2. Zachowano próg
+0,003 A/m, trzy potwierdzenia oraz dotychczasowe kryterium przyjęcia kroku.
+Wykonano po trzy niezależne rozwiązania na każdym z czterech końców.
+
+| Miara | P1 | P2 |
+|---|---:|---:|
+| Zapas w nierówności Armijo na przyjętym kroku [J] | 9,533 × 10⁻³⁴ | 1,228 × 10⁻³⁵ |
+| Maks. różnica pola 10⁻¹² → 10⁻¹⁴ [A/m] | 2,808 × 10⁻⁹ | 3,685 × 10⁻⁹ |
+| Maks. względne residuum CSR przy 10⁻¹² | 7,208 × 10⁻¹⁴ | 7,285 × 10⁻¹⁴ |
+| Maks. względne residuum CSR przy 10⁻¹⁴ | 5,681 × 10⁻¹⁵ | 6,269 × 10⁻¹⁵ |
+| Zmiana zapasu ze znakiem, 10⁻¹² → 10⁻¹⁴ [J] | +5,609 × 10⁻⁴² | −1,155 × 10⁻⁴⁴ |
+| Rozrzut zapasu bez kompensacji znaków [J] | 1,491 × 10⁻⁴⁰ | 5,090 × 10⁻⁴² |
+| Rozrzut zapasu / zapas | 1,564 × 10⁻⁷ | 4,144 × 10⁻⁷ |
+| Rozrzut pracy przy stukrotnym zaostrzeniu / rozrzut przy dziesięciokrotnym | 1,02217 | 1,02671 |
+
+Dla rozrzutu zamiast iloczynu skalarnego sumujemy iloczyny norm
+z bezwzględnymi współczynnikami przy obu polach. Rozrzut samej pracy nie
+zawiera c₁. Oba końcowe kroki zachowują znak i decyzję. Stukrotne
+zaostrzenie tolerancji daje o 2,22% i 2,67% większy rozrzut pracy niż
+dziesięciokrotne. Jest to pomiar wrażliwości dwóch konkretnych kroków.
+Równe przybliżenia dla dwóch tolerancji mogą mieć wspólny błąd. Samo
+porównanie nie daje ścisłej granicy błędu energii.
+
+### Ponowny start z kroku 22 na pełnym Ni-28
+
+Przy polu 0,794 T pod kątem 45° użyto zapisanych 87 978 wektorów P1
+z siatki B, w tym 70 633 aktywnych. Uruchomienie
+`run-live-696d13588c408bac4acca64197f2e693c66de330e95449c97d2cb731a75900be`
+korzystało z wersji `8f3fde86799335948c086cbbfa1c41a690ad7428`
+z poprawioną prawą stroną i świeżą historią BB. Pakiet poprzedza limit
+obrotu i poprawkę dokładniejszego przeliczenia energii. Skrót SHA-256
+siatki FMMT to `b3a91aa22c777c6041738d33de1869336e7b60355adc8092721aa12bef56a560`,
+a pliku wejściowego NPY `c7b398eb558a7d64930ea010ddccad92c7c2ca1394a1d247c90dadb3bebcab48`.
+
+| Krok nowej próby | Maks. moment [A/m] | Odrzucenia | Rozwiązania Poissona | Czas kroku [s] | Czas samego rozwiązania liniowego [s] |
+|---|---:|---:|---:|---:|---:|
+| 0 | 0,027710265 | — | — | — | — |
+| 1 | 0,023978705 | 3 | 5 | 355,42 | 264,12 |
+| 2 | 0,023978611 | 19 | 21 | 1187,32 | 853,73 |
+
+Drugi krok zmniejszył moment o 0,000392%. W kolejnej próbie zaostrzenie
+tolerancji zmieniło konfigurację zapamiętaną przez operator Poissona.
+Unieważnienie zależności uniemożliwiło odświeżenie pola przy cofaniu
+kroku. Kod wyjścia 1 i końcowy wpis dziennika zawierają tę samą
+przyczynę. Zasoby zostały zwolnione. Stan pozostaje powyżej progu i nie
+kwalifikuje się jako równowaga do FMR. [Korekta obsługi tolerancji](https://github.com/MateuszZelent/fullmag/commit/6990c738b495e62771768da88dbc23ab5057c8b1)
+oddziela tymczasowy cel solvera liniowego od konfiguracji operatora.
+Próba pryzmatu nie dowodzi zachowania tej poprawki na pełnej powłoce.
+
+## Kontrola przez aplikację i ponowny odczyt obu rzędów
+
+W grupie DEV rewizji `3cb09932dc2d57e6988fda83b07b6972ca1ad8c1`
+sprawdziliśmy oba uruchomienia z Pythona przez API aż do odczytu Zarr.
+Ten pomiar dotyczy pryzmatu Ni 42 × 28 × 14 nm przy 0,8 T pod kątem 45°,
+początkowo jednorodnie namagnesowanego wzdłuż pola. Użyto FEM CPU FP64,
+wymiany, pola zewnętrznego, demagnetyzacji Poissona z warunkiem Robina
+oraz PG-BB z prawą stroną $M_L g$ i ograniczeniem obrotu 0,25 rad.
+Siatka liniowa ma 453 wierzchołki i 1897 elementów Tet4, w tym 353 w Ni.
+W obu próbach potencjał ma rząd P2. Zmienia się rząd magnetyzacji.
+
+| Wskaźnik | P1 | P2 |
+|---|---:|---:|
+| Aktywne współczynniki wektorowe w Ni / wszystkie | 129 / 453 | 726 / 3044 |
+| Przyjęte kroki / odrzucone próby | 12 / 0 | 14 / 1 |
+| Rozwiązania Poissona | 24 | 29 |
+| Końcowe maksimum momentu [A/m] | 0,001191064 | 0,001905252 |
+| Energia końcowa [10⁻¹⁸ J] | −4,9149884 | −4,9154529 |
+| Najmniejszy margines Armijo [J] | 9,4413 × 10⁻³⁴ | 3,2345 × 10⁻³⁶ |
+| Największe z zapisanych residuów względnych Poissona | 7,330 × 10⁻¹⁴ | 7,306 × 10⁻¹⁴ |
+
+Dla każdego z 26 przyjętych kroków sprawdziliśmy dodatni margines
+`armijo_increment_rhs_j - accepted_energy_delta_upper_j`. Ostatnie
+residuum świeżego rozwiązania zapisane w każdym wierszu nie wyznacza
+błędu pola we wszystkich próbach. Oba końcowe wyniki mają
+`status=completed`, `converged=true`, `reason=torque`, próg 0,003 A/m
+i identyczną wartość momentu w zapisie zakończenia i w tabeli. Wynik
+wcześniejszego testu natywnego z wielokrotnym potwierdzeniem progu
+należy do oddzielnego przebiegu.
+
+Porównanie po objętości Ni daje RMS różnicy magnetyzacji 0,00309568
+i RMS różnicy jej składowej z 0,00263586. Energia P2 jest niższa
+o 4,6454 × 10⁻²² J, czyli o 0,00945% modułu energii P1. Wyniki mierzą
+różnicę dyskretyzacji. Potwierdzają zbieżność statyczną tego pryzmatu.
+Nie rozstrzygają o zbieżności dla pełnej powłoki ani o widmie FMR.
+
+| Powiązanie | Identyfikator lub SHA-256 |
+|---|---|
+| Migawka źródeł | `745d8b22f6b2b7a8400e847aa53a200284adf16e039f7acbeec15d3867f5bd14` |
+| Potwierdzenie pakietu | `f81c5c1a914c829ed2a110f4eb71a38cd0b388bdedf14097572d7a6eb1480f96` |
+| FMMT przed i po obu uruchomieniach | `f578ffd953de488ff2701b8d6351bbfd62600002f004f62d5e8ebea9ef7d22a1` |
+| Przebieg P1 | `run-live-fa19ccd0941a1b38b51113aef7d2a7acedf4e64176cae7b19c3c2251b6403e83` |
+| Przebieg P2 | `run-live-0a8a56792ab3e2210c5c6ae2c373bdf9bba4c0da751232f056a92713f701b59e` |
+| Tabela P1 | `ee479be96a1526939b5473e8c344cfa1a8e9b1209d4a0771af536c41894a31c7` |
+| Tabela P2 | `331a32b317263aeae76d19b9242da8a6ca74967ca81ab7432272aa1739f3bf66` |
+
+W osobnej sesji bez Solve zmieniliśmy w **Study → Execution** rząd P1
+na P2. Transakcja zaktualizowała tylko `study.fem_magnetization_order`.
+Po ponownym otwarciu i przeładowaniu zaznaczone było **P2 quadratic**.
+Porównanie z wejściem wykazało zmianę jednej cyfry w wywołaniu
+`study.fem_magnetization_order(2)`. Odczyt skryptu potwierdził
+`unpatched_scene_drift=false`. Rozmiar, położenie i przewinięcie
+Inspectora nie zmieniły się podczas Apply. Bufor WebGL 673 × 391
+pozostawał aktywny. Ten pomiar dotyczy zapisu sesji i skryptu.
+
 ## Uruchomienie po zakończeniu obu obliczeń
 
 `CASES` wskazuje katalog z podkatalogami par, a `STORAGE` ich magazyn WSL

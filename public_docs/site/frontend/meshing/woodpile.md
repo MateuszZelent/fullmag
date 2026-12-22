@@ -75,7 +75,9 @@ core or the outline of the midplane square answers a different question.
 1. Select the object that will own the rule, then click **Edge** in
    the **Mesh** ribbon. The viewport highlights CAD curves across the
    scene. The legend distinguishes available, selected, excluded and
-   reference curves. Rotating the view does not change the selection.
+   reference curves. **Edge** opens the 3D view even from **Live Charts**.
+   With the same Inspector open, switching away and back restores the
+   highlighted curves and the draft zone.
 2. Choose **Intersection Edges** for the joints. One crossing may be
    split into several curves. Compare the selected count with the
    highlighted arcs before applying. To restrict the rule to one joint,
@@ -100,8 +102,25 @@ Use **All Edges** for all participating bodies, **Object Edges** for
 the owner, **Sharp Edges** for a minimum angle between surface normals
 and **Material Boundary Edges** for the boundary of a material interface.
 Automatic sets omit smooth parameter seams. They retain manual additions
-and exclusions. An exclusion affects only this rule. Reference solids
+and exclusions. An exclusion affects only this rule. If you manually
+add two arcs and exclude one, the report lists two expected hits, one
+excluded and one applied. The excluded arc has no measurement for this
+rule. You can save an empty manual selection while the rule is disabled.
+Select an entity before enabling it again.
+
+A manually selected edge or vertex follows its owner's placement. Recheck
+older drafts made on an already moved or rotated solid. Early previews
+identified those entities by their previous world coordinates. When a
+binding is missing or ambiguous, select it again. Reference solids
 remain visible but cannot receive a solver mesh assignment.
+
+The preview estimates the transition using the owner's background
+size. After Build, check the realized distance on each side. If an
+edge touches two materials with different backgrounds, each material
+has its own transition. For a local maximum of 1 nm, growth 1.5 and
+zero requested transition, backgrounds of 4 and 24 nm require ramps of
+6 and 46 nm respectively. The reported material distance is the larger
+of the two. The shared surface can affect the first cells on either side.
 
 The same editor selects **Domain**, **Boundary** or **Vertex**. Changing
 level clears the explicit lists. Domain sizing applies inside the volume.
@@ -149,7 +168,9 @@ it blank to include every adjacent pair. Disable the first test rule
 if you want to measure the effect of this new rule alone.
 
 With the layer rule selected, choose a crossing and use **Exclude** or
-**Include**. Alt-clicking its marker toggles that exception. Under
+**Include**. Alt-clicking its marker toggles that exception. If the
+current rule does not cover that pair, select the matching enabled
+layer rule first. Alt-click never creates a new refinement. Under
 **Crossing exceptions**, enter an ID and choose **Override size** to
 give that crossing a different maximum. **Reset** returns it to the
 layer rule. Excluding one crossing from the 3 × 3 pair leaves eight
@@ -276,6 +297,43 @@ and compare the observable across successive meshes. The example requests
 one relaxation step for testing. A spectrum needs a converged equilibrium
 and a separate excitation study.
 
+### Test the end caps separately
+
+Keep the four joint arcs, the shell and the airbox fixed. Add both
+skins of each end cap to a boundary rule and check the coverage of all
+56 ends. In a separate comparison, we kept the 80 nm background and
+used a **Boundary** rule on 112 surfaces. Set the minimum to 4 nm, the
+maximum to 30 nm, thickness to 20 nm, transition to 100 nm and growth
+to 1.6. Choose both nickel and air. The median of the longest edge
+per nickel tetrahedron at each end fell to
+48.2–48.9% of its former length. The median changed by less than 1% in
+the distant nickel and air. The two sides of the shell still shared
+many of the same tetrahedra. In the measured cap core, 126,704 of
+126,706 nickel tetrahedra had vertices on both skins. To check a mode
+that varies through the thickness, inspect a section and repeat the
+calculation with more resolution across the shell.
+
+### Compare magnetization orders
+
+For this single, uniform Ni body, choose **Study → Execution** and
+select **FEM**, **CPU** and **double** precision. Under **Magnetization
+order**, choose **P1 linear** or **P2 quadratic**, then **Apply**.
+Keep the geometric mesh at order 1. In Python the corresponding setting
+is `study.fem_magnetization_order(2)`. For the P2 comparison use
+projected-gradient BB relaxation with exchange, a static applied field
+and Poisson demagnetization with a Robin boundary. For a P2 driven
+response in Control Room use a provided equilibrium, free spin-wave
+boundaries and k = 0 (Γ). The response needs the full preceding
+vertex and edge data. See the [staged Python example](../../python-api/discretization/fem.md).
+
+P1 uses vertex coefficients. P2 also stores one Bernstein control
+vector per edge. An edge coefficient controls the curvature along an edge.
+Evaluate the basis functions to obtain the midpoint value.
+Compare the two fields at the same physical points or integrate their
+difference over the same nickel volume. Changing interpolation order
+does not add a layer of tetrahedra. Keep the two outputs separate and
+verify the stopping reason and maximum torque in each run.
+
 ### Compare the magnetic texture in 3D
 
 Use an oblique view so that both families of rods are visible. For a
@@ -315,17 +373,30 @@ at 0.8 T and a dynamic response at 0.794 T. A similar static texture
 alone cannot establish a resonance. In particular, a mesh refined at a
 crossing can leave the end caps too coarse to resolve a mode there.
 
-**The frequency response is diagnostic for this example.** In two
-production FEM CPU runs on the 28-rod Ni shell at 0.794 T and 45°,
-tightening the GMRES tolerance reduced the reported relative residual
-from 0.000473 to 0.00000629. Substituting each field into the full
-linearized Gilbert equation gave a relative residual of 1.82 in both
-cases. Do not use these runs to infer resonance amplitudes or validate
-a spectrum. Both runs predate the CPU corrections to drive phase,
-P1 exchange and the static internal field. The revised open-boundary
-operator still needs a new Ni run and an independent physical residual
-check. Compare the complex response before taking the squared magnitude,
-which hides a reversal of phase.
+### Check a driven response
+
+At 14.26 GHz, compare the complex out-of-plane component before taking
+its squared magnitude. Use the same bias field, angle, drive, boundary
+condition and probe locations. For a region Ω, first integrate the
+complex response δm_z over Ω, then square the magnitude of the integral.
+The result is in m⁶ for reduced magnetization. Averaging local phases or
+integrating the squared amplitude gives a different quantity.
+
+Two early FEM CPU results had relative residuals of 1.82 when checked
+against the full linearized Gilbert equation. Discard these results.
+After corrections to the drive sign, exchange and static internal
+field, a P1 calculation at 0.794 T and 45° gave a relative nodal
+residual of 8.72 × 10⁻⁶ in an independent check. Reducing the GMRES
+tolerance from 10⁻⁵ to 10⁻⁷ changed the phase at any nickel node by
+at most 0.022°. The starting equilibrium used an external correction
+and passed the native torque check.
+
+For the whole shell, the squared integral reached 80.8% of the nearest
+[archived result](https://zenodo.org/records/18552513) at 0.793880 T.
+For the ends it reached 43.6%. This single point leaves the spectrum
+and the phase progression in [Figure 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0005)
+unverified. The animation uses 0.77347 T. Prepare a separate
+equilibrium at that field before comparing the four ends.
 
 ## Source-code index
 
@@ -337,3 +408,6 @@ which hides a reversal of phase.
 | `apps/control-room/src/modules/viewport-3d/layers/LocalMeshLayer.tsx` | `LocalMeshToolbar` | Crossing selection and exclusions |
 | `apps/control-room/src/modules/inspector/panels/mesh-details/CadRuleEditor.tsx` | `CadRuleEditor` | CAD query, sizing and report |
 | `apps/control-room/src/modules/viewport-3d/layers/CadMeshLayer.tsx` | `CadMeshLayer` | CAD overlay and direct picking |
+| `apps/control-room/src/kernel/events/cadPreview.ts` | `observeCadPreview` | Restore the current selection on return to 3D |
+| `tests/fem_woodpile_validation/verify_ni_caps.py` | `main` | Distances on all 56 caps and across the shell |
+| `tests/fem_woodpile_validation/native_comparison.py` | `compare_cases` | State, torque, energy and volume comparison |
