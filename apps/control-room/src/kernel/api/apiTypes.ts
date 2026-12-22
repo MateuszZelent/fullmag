@@ -92,6 +92,10 @@ export type SessionSummaryResource =
     session_epoch?: number | string | null;
     session_scope?: string | null;
   };
+export type SessionThumbnailUploadRequest =
+  components["schemas"]["SessionThumbnailUploadRequest"];
+export type SessionThumbnailUploadResponse =
+  components["schemas"]["SessionThumbnailUploadResponse"];
 export type SessionListResource = Omit<
   components["schemas"]["SessionListResource"],
   "sessions"

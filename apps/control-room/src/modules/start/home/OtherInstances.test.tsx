@@ -26,4 +26,26 @@ describe("OtherInstances", () => {
     expect(html).toContain('data-instance-port="3210"');
     expect(html.match(/Open in tab/g)).toHaveLength(2);
   });
+
+  it("renders a 3D thumbnail when the peer instance exposes one", () => {
+    const html = renderToStaticMarkup(
+      <OtherInstances
+        instances={[
+          {
+            port: 3206,
+            session: {
+              sessionId: "peer-1",
+              name: "Peer nanodisk",
+              status: "running",
+              hasThumbnail: true,
+              thumbnailUrl: "http://127.0.0.1:3206/v2/sessions/peer-1/thumbnail?v=g-9",
+            },
+          },
+        ]}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(html).toContain("http://127.0.0.1:3206/v2/sessions/peer-1/thumbnail?v=g-9");
+    expect(html).toContain("Peer nanodisk");
+  });
 });

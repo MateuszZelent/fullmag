@@ -1,3 +1,4 @@
+import { rewriteSessionScopedApiPath } from "./apiRuntimeTarget";
 import { openApiV2Path } from "./generated/openapi-v2-paths";
 
 export const API_CONTRACT_VERSION_HEADER = "x-api-contract-version";
@@ -174,6 +175,22 @@ export const SESSION_CURRENT_PATH = openApiV2Path(
 export const SESSION_STATUS_PATH = openApiV2Path(
   "/v2/sessions/current/status",
 );
+
+export const SESSION_THUMBNAIL_PATH = openApiV2Path(
+  "/v2/sessions/current/thumbnail",
+);
+
+/** Revision-stamped thumbnail URL for a live session, scoped to `{session_id}`. */
+export function sessionThumbnailUrl(
+  baseUrl: string,
+  sessionId: string,
+  revision?: string | null,
+): string {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const path = rewriteSessionScopedApiPath(SESSION_THUMBNAIL_PATH, sessionId);
+  const base = `${normalizedBase}${path}`;
+  return revision ? `${base}?v=${encodeURIComponent(revision)}` : base;
+}
 
 export const SESSION_GPU_RESERVATION_PATH = openApiV2Path(
   "/v2/sessions/current/gpu-reservation",
