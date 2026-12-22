@@ -1934,11 +1934,24 @@ FrequencyDomainStatus project_floquet_phase_block(
             const std::uint64_t current = component_nodes[head];
             const double current_phase = rel_phase[static_cast<std::size_t>(current)];
             for (const FloquetEdge &edge : adjacency[static_cast<std::size_t>(current)]) {
+                const double expected_neighbor_phase = current_phase + edge.phase_rad;
                 if (visited[static_cast<std::size_t>(edge.neighbor)] == 0) {
                     visited[static_cast<std::size_t>(edge.neighbor)] = 1;
                     rel_phase[static_cast<std::size_t>(edge.neighbor)] =
-                        current_phase + edge.phase_rad;
+                        expected_neighbor_phase;
                     component_nodes.push_back(edge.neighbor);
+                } else {
+                    constexpr double kTwoPiLoop = 6.283185307179586476925286766559005768;
+                    const double loop_residual = std::abs(std::remainder(
+                        rel_phase[static_cast<std::size_t>(edge.neighbor)] - expected_neighbor_phase,
+                        kTwoPiLoop));
+                    if (!std::isfinite(loop_residual) || loop_residual > 1.0e-10) {
+                        std::snprintf(
+                            error_message,
+                            128,
+                            "Floquet phase projection loop constraints are inconsistent");
+                        return FrequencyDomainStatus::validation_error;
+                    }
                 }
             }
         }
@@ -3041,6 +3054,91 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
         }
     }
 
+    if (problem.descriptor.dmi_enabled &&
+        problem.dmi_elements != nullptr &&
+        problem.dmi_element_count > 0 &&
+        problem.dmi_lumped_mass != nullptr &&
+        problem.nodes != nullptr) {
+        constexpr double kMu0Precond = 1.25663706143591729538505735331180115e-6;
+        auto dot3_precond = [](const double a[3], const double b[3]) noexcept -> double {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        };
+        for (std::uint64_t el_i = 0; el_i < problem.dmi_element_count; ++el_i) {
+            const MfemDmiElementTangentData &elem = problem.dmi_elements[el_i];
+            if (!std::isfinite(elem.d) || !std::isfinite(elem.weight) || elem.d == 0.0 || elem.weight == 0.0) {
+                continue;
+            }
+            for (int local_idx = 0; local_idx < 4; ++local_idx) {
+                const std::uint64_t node_u = elem.node_indices[local_idx];
+                if (node_u >= node_count) {
+                    continue;
+                }
+                const double mass_u = problem.dmi_lumped_mass[node_u];
+                const double ms_u = problem.dmi_ms_field != nullptr
+                    ? problem.dmi_ms_field[node_u]
+                    : problem.dmi_uniform_ms;
+                if (!(mass_u > 0.0) || !(ms_u > 0.0) || !std::isfinite(mass_u) || !std::isfinite(ms_u)) {
+                    continue;
+                }
+                const double s_u = elem.shape[local_idx];
+                const double *g_u = elem.grad_shape[local_idx];
+                const double inv_proj = -1.0 / (kMu0Precond * ms_u * mass_u);
+                double *block = adapter.block_jacobi_effective_field_blocks.data() + node_u * 4;
+                for (int t = 0; t < 2; ++t) {
+                    const double *v = (t == 0) ? problem.nodes[node_u].e1 : problem.nodes[node_u].e2;
+                    const double delta_q[3] = {s_u * v[0], s_u * v[1], s_u * v[2]};
+                    double grad_delta[3][3]{};
+                    for (int c = 0; c < 3; ++c) {
+                        for (int d = 0; d < 3; ++d) {
+                            grad_delta[c][d] = v[c] * g_u[d];
+                        }
+                    }
+                    double residual[3]{};
+                    if (elem.kind == MfemDmiInteractionKind::bulk) {
+                        const double curl_delta[3] = {
+                            grad_delta[2][1] - grad_delta[1][2],
+                            grad_delta[0][2] - grad_delta[2][0],
+                            grad_delta[1][0] - grad_delta[0][1],
+                        };
+                        residual[0] = elem.d * elem.weight *
+                            (s_u * curl_delta[0] + delta_q[1] * g_u[2] - delta_q[2] * g_u[1]);
+                        residual[1] = elem.d * elem.weight *
+                            (s_u * curl_delta[1] - delta_q[0] * g_u[2] + delta_q[2] * g_u[0]);
+                        residual[2] = elem.d * elem.weight *
+                            (s_u * curl_delta[2] + delta_q[0] * g_u[1] - delta_q[1] * g_u[0]);
+                    } else {
+                        const double div_delta =
+                            grad_delta[0][0] + grad_delta[1][1] + grad_delta[2][2];
+                        const double grad_delta_dot_n[3] = {
+                            elem.normal[0] * grad_delta[0][0] + elem.normal[1] * grad_delta[1][0] + elem.normal[2] * grad_delta[2][0],
+                            elem.normal[0] * grad_delta[0][1] + elem.normal[1] * grad_delta[1][1] + elem.normal[2] * grad_delta[2][1],
+                            elem.normal[0] * grad_delta[0][2] + elem.normal[1] * grad_delta[1][2] + elem.normal[2] * grad_delta[2][2],
+                        };
+                        const double delta_dot_n = dot3_precond(delta_q, elem.normal);
+                        for (int comp = 0; comp < 3; ++comp) {
+                            const double n_comp = elem.normal[comp];
+                            const double dw_dm = elem.d * (n_comp * div_delta - grad_delta_dot_n[comp]);
+                            double grad_action = 0.0;
+                            for (int dir = 0; dir < 3; ++dir) {
+                                const double kron = comp == dir ? 1.0 : 0.0;
+                                const double dw_dg = elem.d * (delta_dot_n * kron - n_comp * delta_q[dir]);
+                                grad_action += dw_dg * g_u[dir];
+                            }
+                            residual[comp] = elem.weight * (s_u * dw_dm + grad_action);
+                        }
+                    }
+                    const double field[3] = {
+                        residual[0] * inv_proj,
+                        residual[1] * inv_proj,
+                        residual[2] * inv_proj,
+                    };
+                    block[t] += dot3_precond(field, problem.nodes[node_u].e1);
+                    block[2 + t] += dot3_precond(field, problem.nodes[node_u].e2);
+                }
+            }
+        }
+    }
+
     const bool request_demag_coarse =
         requested_variant == MfemTangentPreconditionerVariantRequest::auto_select ||
         requested_variant == MfemTangentPreconditionerVariantRequest::graph_demag_coarse ||
@@ -3080,12 +3178,42 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
                 adapter.static_periodic_projection_workspace,
                 adapter.demag_coarse_image.data());
             double average[2] = {0.0, 0.0};
-            for (std::uint64_t node = 0; node < node_count; ++node) {
-                average[0] += adapter.demag_coarse_image[static_cast<std::size_t>(node * 2)];
-                average[1] += adapter.demag_coarse_image[static_cast<std::size_t>(node * 2 + 1)];
+            double coarse_weight_sum = 0.0;
+            const bool has_coarse_volumes =
+                lin_phys != nullptr &&
+                lin_phys->observable_node_volumes_m3 != nullptr &&
+                lin_phys->observable_node_volumes_m3_len == node_count;
+            std::vector<std::uint32_t> periodic_class_counts;
+            if (!has_coarse_volumes &&
+                adapter.static_periodic_representative_node.size() == static_cast<std::size_t>(node_count)) {
+                periodic_class_counts.assign(static_cast<std::size_t>(node_count), 0u);
+                for (std::uint64_t node = 0; node < node_count; ++node) {
+                    const std::uint64_t rep = adapter.static_periodic_representative_node[static_cast<std::size_t>(node)];
+                    if (rep < node_count) {
+                        periodic_class_counts[static_cast<std::size_t>(rep)] += 1u;
+                    }
+                }
             }
-            average[0] /= static_cast<double>(node_count);
-            average[1] /= static_cast<double>(node_count);
+            for (std::uint64_t node = 0; node < node_count; ++node) {
+                double w = 1.0;
+                if (has_coarse_volumes) {
+                    const double v = lin_phys->observable_node_volumes_m3[node];
+                    w = (std::isfinite(v) && v > 0.0) ? v : 1.0;
+                } else if (!periodic_class_counts.empty()) {
+                    const std::uint64_t rep = adapter.static_periodic_representative_node[static_cast<std::size_t>(node)];
+                    const std::uint32_t cnt = rep < node_count ? periodic_class_counts[static_cast<std::size_t>(rep)] : 1u;
+                    w = cnt > 0u ? (1.0 / static_cast<double>(cnt)) : 1.0;
+                }
+                average[0] += w * adapter.demag_coarse_image[static_cast<std::size_t>(node * 2)];
+                average[1] += w * adapter.demag_coarse_image[static_cast<std::size_t>(node * 2 + 1)];
+                coarse_weight_sum += w;
+            }
+            const double inv_coarse_weight =
+                (coarse_weight_sum > 0.0 && std::isfinite(coarse_weight_sum))
+                    ? (1.0 / coarse_weight_sum)
+                    : (1.0 / static_cast<double>(node_count));
+            average[0] *= inv_coarse_weight;
+            average[1] *= inv_coarse_weight;
             if (!std::isfinite(average[0]) || !std::isfinite(average[1])) {
                 std::snprintf(error_message, 128, "MFEM demag-aware coarse preconditioner produced non-finite values");
                 return FrequencyDomainStatus::operator_error;
@@ -6921,9 +7049,14 @@ const char *resolved_excitation_kind_label(
 {
     if (request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion &&
         request.linearization_physics != nullptr &&
-        request.linearization_physics->excitation_kind != nullptr &&
-        request.linearization_physics->excitation_kind[0] != '\0') {
-        return request.linearization_physics->excitation_kind;
+        request.linearization_physics->excitation_kind != nullptr) {
+        const void *nul = std::memchr(
+            request.linearization_physics->excitation_kind,
+            '\0',
+            128u);
+        if (nul != nullptr && request.linearization_physics->excitation_kind[0] != '\0') {
+            return request.linearization_physics->excitation_kind;
+        }
     }
     return "field";
 }
@@ -18511,9 +18644,6 @@ FrequencyDomainStatus solve_driven_frequency_response(
 
     DrivenFrequencyResponseRequest validation_request = request.solve_request;
     validation_request.phase_convention = request.phase_convention;
-    if (request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {
-        validation_request.operator_request.strict_gpu = false;
-    }
     FrequencyDomainSolveRequestDiagnostics request_diagnostics{};
     const FrequencyDomainStatus validation_status =
         validate_driven_frequency_response_request(validation_request, &request_diagnostics);
@@ -18526,6 +18656,15 @@ FrequencyDomainStatus solve_driven_frequency_response(
             status_result_json(validation_status),
             "");
         return out_result->status;
+    }
+    if (request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu &&
+        request.solve_request.operator_request.strict_gpu &&
+        production_gpu_frequency_response_uses_hybrid_cpu_poisson(&request)) {
+        return solve_mfem_production_gpu_unavailable(
+            request,
+            *out_result,
+            "strict_gpu_rejects_hybrid_cpu_poisson",
+            "strict FEM GPU frequency response rejects hybrid_cpu_poisson compatibility mode; fallback=none");
     }
 
     char solve_contract_error[128]{};

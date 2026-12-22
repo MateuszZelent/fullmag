@@ -6135,8 +6135,7 @@ describe("study runtime command contributions", () => {
       };
       expect(registry.isEnabled("study.trigger-field-calculation", context1)).toBe(false);
       expect(registry.get("study.trigger-field-calculation")?.disabledReason?.(context1)).toBe("Session status is unavailable.");
-      expect(registry.isEnabled("study.update-k-path", context1)).toBe(false);
-      expect(registry.get("study.update-k-path")?.disabledReason?.(context1)).toBe("Session status is unavailable.");
+      expect(registry.get("study.update-k-path")).toBeUndefined();
 
       // Case 2: Capabilities missing
       const context2 = {
@@ -6153,8 +6152,6 @@ describe("study runtime command contributions", () => {
       };
       expect(registry.isEnabled("study.trigger-field-calculation", context2)).toBe(false);
       expect(registry.get("study.trigger-field-calculation")?.disabledReason?.(context2)).toContain("does not support binary_fields");
-      expect(registry.isEnabled("study.update-k-path", context2)).toBe(false);
-      expect(registry.get("study.update-k-path")?.disabledReason?.(context2)).toContain("does not support eigen_modes");
 
       // Case 3: Capabilities present
       const submit = vi.fn(async () => ({
@@ -6176,8 +6173,6 @@ describe("study runtime command contributions", () => {
       };
       expect(registry.isEnabled("study.trigger-field-calculation", context3)).toBe(true);
       expect(registry.get("study.trigger-field-calculation")?.disabledReason?.(context3)).toBeNull();
-      expect(registry.isEnabled("study.update-k-path", context3)).toBe(false);
-      expect(registry.get("study.update-k-path")?.disabledReason?.(context3)).toBe("Update k-Path is not implemented yet.");
 
       const res1 = await registry.get("study.trigger-field-calculation")?.run(context3);
       expectPendingAcceptedRuntimeCommand(
@@ -6192,9 +6187,6 @@ describe("study runtime command contributions", () => {
           target: { kind: "study" },
         }),
       );
-      const res2 = await registry.get("study.update-k-path")?.run(context3);
-      expect(res2?.status).toBe("failed");
-      expect(res2?.message).toBe("Update k-Path is not implemented yet.");
     });
   });
 });

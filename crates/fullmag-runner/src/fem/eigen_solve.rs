@@ -21,6 +21,12 @@ use num_complex::Complex64;
 /// the dense O(n³) path. Below this, Cholesky + SymmetricEigen is used.
 pub(super) const SPARSE_EIGEN_THRESHOLD: usize = 3_000;
 
+/// Relative residual `||K u - lambda M u|| / (||K u|| + |lambda| ||M u||)` that a
+/// sparse eigenpair must reach on the original matrices to be published.
+const SPARSE_EIGENPAIR_RESIDUAL_TOLERANCE: f64 = 1.0e-6;
+
+const SPARSE_DROP_TOLERANCE: f64 = 1.0e-15;
+
 pub(super) enum SparseEigenSolveOutcome {
     Completed(Vec<RealEigenpair>),
     Interrupted(StepAction),
@@ -240,9 +246,16 @@ pub(super) fn solve_real_symmetric_eigenpairs_sparse(
     let mass = regularize_periodic_mass_if_needed(mass.clone(), &plan.spin_wave_bc);
     let n = stiffness.nrows();
 
-    // Convert to CSR (drop entries < 1e-15 to preserve sparsity)
-    let k_csr = dmatrix_to_csr(&stiffness, 1e-15);
-    let m_csr = dmatrix_to_csr(&mass, 1e-15);
+    // The absolute drop tolerance erases SI mass entries (about 1e-27 m^3 for a
+    // nanometre mesh), which would leave a different, singular problem.
+    if drops_significant_entries(stiffness) || drops_significant_entries(&mass) {
+        return Err(sparse_eigensolver_unreliable_error(
+            n,
+            "the sparse conversion would drop significant stiffness or mass entries",
+        ));
+    }
+    let k_csr = dmatrix_to_csr(&stiffness, SPARSE_DROP_TOLERANCE);
+    let m_csr = dmatrix_to_csr(&mass, SPARSE_DROP_TOLERANCE);
 
     // LOBPCG: find num_modes smallest eigenpairs
     let tol = 1e-8;
@@ -326,6 +339,15 @@ pub(super) fn solve_real_symmetric_eigenpairs_sparse(
         report.max_residual,
         sparse_pairs.len()
     );
+    if !report.converged || sparse_pairs.len() < solver_modes {
+        return Err(sparse_eigensolver_unreliable_error(
+            n,
+            &format!(
+                "it stopped after {} iterations with {} of {} modes converged",
+                report.iterations, report.converged_count, solver_modes
+            ),
+        ));
+    }
 
     // Convert SparseEigenpair to RealEigenpair
     let finite_candidate_count = sparse_pairs
@@ -351,6 +373,7 @@ pub(super) fn solve_real_symmetric_eigenpairs_sparse(
             }
         })
         .collect();
+    require_certified_sparse_eigenpairs(n, &eigenpairs)?;
 
     sort_and_truncate_real_modes(plan, &mut eigenpairs);
     reject_empty_frequency_window_result(
@@ -360,6 +383,45 @@ pub(super) fn solve_real_symmetric_eigenpairs_sparse(
         eigenpairs.len(),
     )?;
     Ok(SparseEigenSolveOutcome::Completed(eigenpairs))
+}
+
+/// Whether the absolute drop tolerance removes entries that matter relative to
+/// the largest one, as opposed to assembly round-off.
+fn drops_significant_entries(matrix: &DMatrix<f64>) -> bool {
+    let significant = 1.0e-12 * matrix.amax();
+    matrix
+        .iter()
+        .any(|value| value.abs() > significant && value.abs() <= SPARSE_DROP_TOLERANCE)
+}
+
+/// The iterative report alone is not evidence: it also claims convergence when
+/// the search space degenerates. Comparisons are written to reject NaN.
+pub(super) fn require_certified_sparse_eigenpairs(
+    effective_dof: usize,
+    eigenpairs: &[RealEigenpair],
+) -> Result<(), RunError> {
+    for (index, pair) in eigenpairs.iter().enumerate() {
+        if !(pair.residual_relative_l2 <= SPARSE_EIGENPAIR_RESIDUAL_TOLERANCE)
+            || !(pair.mass_norm > 0.0)
+        {
+            return Err(sparse_eigensolver_unreliable_error(
+                effective_dof,
+                &format!(
+                    "mode {index} has relative residual {:.3e} (limit {SPARSE_EIGENPAIR_RESIDUAL_TOLERANCE:.1e}) and mass norm {:.3e}",
+                    pair.residual_relative_l2, pair.mass_norm
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sparse_eigensolver_unreliable_error(effective_dof: usize, detail: &str) -> RunError {
+    RunError {
+        message: format!(
+            "fem_eigen_sparse_lobpcg_unreliable: the reference sparse eigensolver, used above {SPARSE_EIGEN_THRESHOLD} DOF, cannot certify this spectrum with {effective_dof} DOF: {detail}. Use operator=\"full_2x2\" with target=\"frequency_window\" and damping_policy=\"ignore\" to select the native solver, or a mesh with at most {SPARSE_EIGEN_THRESHOLD} DOF."
+        ),
+    }
 }
 
 pub(super) fn sparse_lobpcg_candidate_count(

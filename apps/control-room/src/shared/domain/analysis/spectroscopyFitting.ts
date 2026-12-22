@@ -1290,11 +1290,19 @@ export function fitResonancePeak(
   const rSquared = sst > 1e-24 ? Math.max(0, 1 - finalLin.sse / sst) : 1;
   const rmse = Math.sqrt(finalLin.sse / m);
 
+  const fanoSign =
+    finalLin.cL < -1e-18 || (Math.abs(finalLin.cL) <= 1e-18 && finalLin.cD < 0)
+      ? -1
+      : 1;
+  const canonicalFanoPhase = Math.atan2(
+    fanoSign * finalLin.cD,
+    fanoSign * finalLin.cL,
+  );
   const fanoQ =
     model === "fano"
-      ? Math.abs(Math.sin(finalLin.phaseRad * 0.5)) > 1e-6
-        ? Math.cos(finalLin.phaseRad * 0.5) / Math.sin(finalLin.phaseRad * 0.5)
-        : Math.cos(finalLin.phaseRad) >= 0
+      ? Math.abs(Math.sin(canonicalFanoPhase * 0.5)) > 1e-6
+        ? Math.cos(canonicalFanoPhase * 0.5) / Math.sin(canonicalFanoPhase * 0.5)
+        : Math.cos(canonicalFanoPhase) >= 0
           ? Number.POSITIVE_INFINITY
           : 0
       : null;

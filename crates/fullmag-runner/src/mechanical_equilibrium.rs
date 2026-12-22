@@ -1,6 +1,9 @@
 //! Identity of the quasistatic displacement and residual consumed by coupled spectroscopy.
 
-use std::{io::Write, path::Path};
+use std::{
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+};
 
 use fullmag_ir::{
     BackendPlanIR, EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR, FdmMechanicalModeIR,
@@ -232,6 +235,167 @@ pub fn capture_quasistatic(
     }))
 }
 
+fn authorized_artifact_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(canon) = std::fs::canonicalize(&cwd) {
+            roots.push(canon);
+        }
+        // Include sibling storage/worktrees root when running from a checkout or worktree.
+        if let Some(parent) = cwd.parent() {
+            if let Ok(canon) = std::fs::canonicalize(parent) {
+                roots.push(canon);
+            }
+        }
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+        roots.push(canon_tmp);
+    }
+    for env_key in [
+        "FULLMAG_PROJECT_STORAGE_ROOT",
+        "FULLMAG_STORAGE_ROOT",
+        "FULLMAG_SCRIPT_OUTPUT_DIRECTORY",
+        "TMPDIR",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                    roots.push(canon);
+                }
+            }
+        }
+    }
+    if let Ok(canon_opt) = std::fs::canonicalize("/opt/fullmag/script-output") {
+        roots.push(canon_opt);
+    }
+    roots
+}
+
+/// Validate that `raw_id` names a real, non-symlink regular file inside an authorized
+/// workspace/storage/temp root without `..` traversal or control characters, using a
+/// uniform failure message so callers cannot probe arbitrary host files.
+pub(crate) fn validate_safe_artifact_file_path(
+    raw_id: &str,
+    not_found_message: impl Fn() -> String,
+) -> Result<PathBuf, RunError> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(RunError {
+            message: not_found_message(),
+        });
+    }
+    let path = Path::new(trimmed);
+    if path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(RunError {
+            message: not_found_message(),
+        });
+    }
+    let symlink_meta = std::fs::symlink_metadata(path).map_err(|_| RunError {
+        message: not_found_message(),
+    })?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.file_type().is_file() {
+        return Err(RunError {
+            message: not_found_message(),
+        });
+    }
+    // Reject symlink ancestors as well by verifying every existing prefix before canonicalization.
+    if path.is_absolute() {
+        let mut cursor = PathBuf::new();
+        for comp in path.components() {
+            cursor.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    return Err(RunError {
+                        message: not_found_message(),
+                    });
+                }
+            }
+        }
+    } else if let Ok(cwd) = std::env::current_dir() {
+        let mut cursor = cwd;
+        for comp in path.components() {
+            if matches!(comp, Component::CurDir) {
+                continue;
+            }
+            cursor.push(comp);
+            let meta = std::fs::symlink_metadata(&cursor).map_err(|_| RunError {
+                message: not_found_message(),
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(RunError {
+                    message: not_found_message(),
+                });
+            }
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| RunError {
+        message: not_found_message(),
+    })?;
+    let roots = authorized_artifact_roots();
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(RunError {
+            message: not_found_message(),
+        });
+    }
+    Ok(canonical)
+}
+
+/// Read at most `max_bytes` from a validated regular artifact file without pre-allocating
+/// unbounded memory or following symlinks/device nodes.
+pub(crate) fn read_validated_artifact_file_bytes(
+    raw_id: &str,
+    max_bytes: u64,
+    not_found_message: impl Fn() -> String,
+    oversize_label: &str,
+) -> Result<Vec<u8>, RunError> {
+    let canonical = validate_safe_artifact_file_path(raw_id, not_found_message)?;
+    let file = std::fs::File::open(&canonical).map_err(|err| {
+        invalid(format!(
+            "failed to open validated {oversize_label} '{}': {err}",
+            canonical.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        invalid(format!(
+            "failed to stat validated {oversize_label} '{}': {err}",
+            canonical.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(invalid(format!(
+            "{oversize_label} '{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(invalid(format!(
+            "{oversize_label} '{}' byte length ({}) exceeds bounded limit ({max_bytes} bytes)",
+            canonical.display(),
+            meta.len()
+        )));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|err| {
+        invalid(format!(
+            "failed to read validated {oversize_label} '{}': {err}",
+            canonical.display()
+        ))
+    })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(invalid(format!(
+            "{oversize_label} '{}' exceeded bounded read limit ({max_bytes} bytes)",
+            canonical.display()
+        )));
+    }
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +472,42 @@ mod tests {
         for invalid_index in [0,4] {
             let field=json!({"scope":"mech_submesh","layout":{"explicit_node_indices":[0,invalid_index]}});
             assert!(parent_displacement(&field,vec![0.0;6],3).is_err());
+        }
+    }
+
+    #[test]
+    fn validated_artifact_reader_rejects_traversal_symlinks_devices_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_file = dir.path().join("u0_valid.json");
+        std::fs::write(&valid_file, b"[0.0, 0.0, 0.0]").unwrap();
+
+        let read = |path: &str, max_bytes: u64| {
+            read_validated_artifact_file_bytes(
+                path,
+                max_bytes,
+                || format!("InvalidEquilibriumMechanicalState: rejected '{path}'"),
+                "equilibrium u0_tensor_id",
+            )
+        };
+
+        assert_eq!(
+            read(valid_file.to_str().unwrap(), 1024).unwrap(),
+            b"[0.0, 0.0, 0.0]"
+        );
+        // Oversized regular file rejected before unbounded read.
+        assert!(read(valid_file.to_str().unwrap(), 4).is_err());
+        // Parent traversal rejected uniformly.
+        let traversal = format!("{}/../{}", dir.path().display(), "u0_valid.json");
+        assert!(read(&traversal, 1024).is_err());
+        // Outside authorized workspace/storage/temp roots (e.g. /etc/hostname or /dev/zero) rejected.
+        assert!(read("/etc/hosts", 1024).is_err());
+        assert!(read("/dev/zero", 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("u0_symlink.json");
+            std::os::unix::fs::symlink(&valid_file, &link_path).unwrap();
+            assert!(read(link_path.to_str().unwrap(), 1024).is_err());
         }
     }
 }

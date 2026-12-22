@@ -584,17 +584,13 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
     expect(parsed.error).toBeNull();
     expect(parsed.frequenciesHz).toEqual([2.5e9, 1e10]);
 
-    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(9);
+    expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toHaveLength(5);
     expect(SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS).toEqual([
       "auto",
-      "dense_reference",
-      "cpu_sparse_direct",
       "gpu_sparse_direct",
-      "full_coupled_field_split",
       "schur_reduced",
-      "modal_reduced",
       "gpu_operator_host_krylov",
-      "gpu_device_krylov",
+      "dense_reference",
     ]);
 
     const dom = installSimulationPreparationTestDom();
@@ -932,13 +928,14 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
           {
             kind: "frequency_response",
             stage_id: "freq_1",
-            calculation_mode: "response_map",
+            calculation_mode: "fmr_response",
             equilibrium: { kind: "relax" },
-            bc: "periodic_1d",
+            bc: "floquet",
+            include_demag: false,
+            magnetostatic_bc: "open",
             excitation_field_au_per_m: [0, 0, 0],
             frequencies_hz: logSpacedFrequencies,
             k_vector: [1.2e7, 0, 0],
-            k_sampling: { kind: "grid", nx: 48, k_max_rad_per_m: 3e7 },
             solver_method: "auto",
           },
         ],
@@ -1104,11 +1101,8 @@ describe("Wave 6 — Spectral, time-domain, and zero-duration stage parity", () 
     ]);
     expect(committedFreqStage?.frequencies_hz).toEqual(logSpacedFrequencies);
     expect(committedFreqStage?.k_vector).toEqual([1.2e7, 0, 0]);
-    expect(committedFreqStage?.k_sampling).toMatchObject({
-      kind: "grid",
-      nx: 48,
-      k_max_rad_per_m: 3e7,
-    });
+    expect(committedFreqStage?.bc).toBe("floquet");
+    expect(committedFreqStage?.include_demag).toBe(false);
 
     await act(async () => {
       root.unmount();

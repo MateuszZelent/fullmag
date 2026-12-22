@@ -15,6 +15,7 @@
 #include "dmi_bond_moriya.cuh"
 #include "kernels.hpp"
 #include "regional_field_drive.cuh"
+#include "../runtime/thermal_stream.cuh"
 
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -350,8 +351,7 @@ __global__ void generate_thermal_noise_fp64_kernel(
     const double * __restrict__ alpha_field,
     double ms_scalar,
     const double * __restrict__ ms_field,
-    uint64_t thermal_seed,
-    uint64_t thermal_step)
+    uint64_t interval_key)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -376,7 +376,7 @@ __global__ void generate_thermal_noise_fp64_kernel(
         return;
     }
     curandStatePhilox4_32_10_t state;
-    curand_init(thermal_seed, idx, thermal_step, &state);
+    curand_init(interval_key, idx, 0ULL, &state);
     th_x[idx] = sigma * curand_normal_double(&state);
     th_y[idx] = sigma * curand_normal_double(&state);
     th_z[idx] = sigma * curand_normal_double(&state);
@@ -1145,8 +1145,7 @@ static void launch_effective_field_fp64_impl(
                 ctx.alpha_field,
                 ctx.Ms,
                 ctx.ms_field,
-                ctx.thermal_seed,
-                ctx.accepted_step_index);
+                thermal_interval_key(ctx.thermal_seed, ctx.accepted_step_index));
             ctx.thermal_noise_cache_valid = true;
             ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
             ctx.thermal_noise_cached_dt_bits = dt_bits;

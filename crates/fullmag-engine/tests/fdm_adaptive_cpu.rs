@@ -62,21 +62,39 @@ fn adaptive_attempt_rhs_counts_are_measured_at_the_six_controller_boundaries() {
         6,
         "all six production adaptive boundaries must own the public controller",
     );
-    for (function, expected_rhs_evals) in [
-        ("rk23_step_buf", 4),
-        ("rk23_step_soa_buf", 4),
-        ("rk45_step_buf", 7),
-        ("rk45_step_soa_buf", 7),
-        ("rk23_step_soa_state_buf", 4),
-        ("rk45_step_soa_state_buf", 7),
+    for (function, marker, expected_rhs_evals) in [
+        ("rk23_step_buf", "    pub(crate) fn rk23_step_buf(", 4),
+        ("rk23_step_soa_buf", "    pub(crate) fn rk23_step_soa_buf(", 4),
+        (
+            "rk45_step_buf_with_endpoint_policy",
+            "    fn rk45_step_buf_with_endpoint_policy(",
+            7,
+        ),
+        (
+            "rk45_step_soa_buf_with_endpoint_policy",
+            "    fn rk45_step_soa_buf_with_endpoint_policy(",
+            7,
+        ),
+        (
+            "rk23_step_soa_state_buf",
+            "    pub(crate) fn rk23_step_soa_state_buf(",
+            4,
+        ),
+        (
+            "rk45_step_soa_state_buf_with_endpoint_policy",
+            "    fn rk45_step_soa_state_buf_with_endpoint_policy(",
+            7,
+        ),
     ] {
-        let marker = format!("pub(crate) fn {function}(");
-        let body = source
-            .split_once(&marker)
+        let mut body = source
+            .split_once(marker)
             .unwrap_or_else(|| panic!("missing adaptive integrator {function}"))
-            .1
-            .split_once("    pub(crate) fn ")
-            .map_or_else(|| source, |(body, _)| body);
+            .1;
+        for next_fn in ["\n    pub(crate) fn ", "\n    pub fn ", "\n    fn "] {
+            if let Some((head, _)) = body.split_once(next_fn) {
+                body = head;
+            }
+        }
         assert_eq!(
             body.matches("self.llg_rhs_").count(),
             expected_rhs_evals,

@@ -27,10 +27,10 @@ Select a field step on the ascending or descending branch of $M(B)$.
 If a snapshot was saved at that step, inspect the magnetization in 2D
 or 3D. At the same applied field, the two branches can show different
 domain patterns. When the online `HysteresisSupervisor` is enabled, the chart
-overlays decision-log markers (`saddle_escaped`, `rollback_and_shrink`,
-`minimum_certified`) synchronized with the right-hand **Hysteresis Supervisor**
-panel (including non-conservative STT/SOT preflight advisories) and multi-run
-**Pinned Compare Matrix** overlays; see
+overlays decision-log markers (`saddle_escaped`, `saddle_not_escaped`,
+`rollback_and_shrink`, `minimum_certified`) synchronized with the right-hand
+**Hysteresis Supervisor** panel (including non-conservative STT/SOT preflight
+advisories) and multi-run **Pinned Compare Matrix** overlays; see
 {doc}`/tutorials/control-room-pbc-hysteresis-supervisor` for a 2D-PBC thin-film
 walkthrough and {doc}`/tutorials/control-room-pyramid-hysteresis` for a 3D FEM
 GPU multi-axis, Voronoi-grain, `NucleationSpot`, and `SlonczewskiSTT`

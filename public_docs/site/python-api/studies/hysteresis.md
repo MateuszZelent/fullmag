@@ -122,14 +122,23 @@ escape control:
 
 - **Two-layer Hamiltonian integrity:** in-loop numerical actions (adaptive
   $\Delta H$ shrink/grow, rollback up to `rollback_depth` points, in-place
-  `PG-BB` $\to$ `LLG` escalation, deterministic Philox-4x32-10 + coherent
-  $k = 0$ / periodic $k_1 = 2\pi / L$ transverse probes, and Stage B
+  `PG-BB` $\to$ `LLG` escalation, saddle probes, and Stage B
   `thermal_kick` + $T = 0$ quench) never permanently alter the sample
   Hamiltonian. Saddle detection monitors both anti-aligned switching saddles
   and co-aligned uniaxial hard-axis unloading saddles ($|H| < H_K$). At
   $T = 0$, any escape probe is accepted strictly when
   $E_{\text{tot}}(\mathbf{m}_{\text{probe}}) < E_{\text{base}} - \Delta E_{\text{accept}}$;
-  otherwise exact $\mathbf{m}_{\text{base}}$ is restored (`minimum_certified`).
+  otherwise exact $\mathbf{m}_{\text{base}}$ is restored.
+- **Stability certificate:** on single-grid FP64 FDM (CPU and GPU) a suspected
+  saddle is tested with the smallest eigenvalue $\lambda_{\min}$ of the energy
+  Hessian. Only a converged $\lambda_{\min} > 0$ is logged as
+  `minimum_certified`. For $\lambda_{\min} \le 0$ the supervisor descends along
+  the unstable mode; the `thermal_kick` runs only if that finds no lower state.
+  FEM, FP32 and multilayer FDM have no such test: they search with the
+  `SaddleProbe` tilt, log `no_escape_found` when nothing is found, never certify
+  a minimum, and never run the `thermal_kick`. The reason is recorded in
+  `stability_test_unavailable_reason`. Other outcomes without a certificate are
+  `saddle_not_escaped`, `stability_marginal` and `stability_undetermined`.
 - **Model-level sample realism:** `GrainsPreset` (Voronoi polycrystalline
   disorder) and `NucleationSpot` (radial softening of $K_{u1}$ when positive,
   else $M_s$) never mutate mid-branch; they apply strictly preflight (either via

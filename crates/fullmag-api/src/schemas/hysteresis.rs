@@ -695,6 +695,17 @@ pub struct HysteresisSupervisorEventMetricsSchema {
     pub delta_e_struct_rel: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_torque: Option<f64>,
+    /// Smallest eigenvalue of the tangent-space energy Hessian, in field units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_min_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_residual_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_tolerance_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_applications: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_verdict: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -741,6 +752,10 @@ pub struct HysteresisSupervisorSummarySchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_kick_unavailable_reason: Option<String>,
     #[serde(default)]
+    pub stability_test_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_test_unavailable_reason: Option<String>,
+    #[serde(default)]
     pub preflight_symmetry_risk: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preflight_realism_applied: Vec<String>,
@@ -758,6 +773,12 @@ pub struct HysteresisSupervisorSummarySchema {
     pub saddle_escapes: u64,
     #[serde(default)]
     pub minima_certified: u64,
+    #[serde(default)]
+    pub stability_tests: u64,
+    #[serde(default)]
+    pub saddles_detected: u64,
+    #[serde(default)]
+    pub stability_undetermined: u64,
     #[serde(default)]
     pub thermal_kicks: u64,
     #[serde(default)]

@@ -62,13 +62,13 @@ pub(crate) enum FrequencyResponseOutcome {
 pub(crate) fn validate_requested_execution(
     request: &fullmag_application::RequestedExecution,
 ) -> Result<()> {
-    if request.backend != "fem"
+    if !matches!(request.backend.as_str(), "fem" | "auto")
         || !matches!(request.device.as_str(), "cpu" | "gpu" | "auto")
         || request.precision != "double"
         || request.mode != "strict"
     {
         bail!(
-            "accepted driven response requires fem/(cpu|gpu|auto)/double/strict request, got {}/{}/{}/{}",
+            "accepted driven response requires (fem|auto)/(cpu|gpu|auto)/double/strict request, got {}/{}/{}/{}",
             request.backend,
             request.device,
             request.precision,
@@ -187,7 +187,7 @@ pub(crate) fn prepare(
         .read_task_preparation_receipt(store, step.claim.task_id.as_str())
         .context("load exact accepted driven-response preparation")?;
     if PreparationBinding::from_receipt(&preparation)? != step.resolved_input.preparation
-        || preparation.plan.requested_backend != BackendTarget::Fem
+        || !matches!(preparation.plan.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || preparation.plan.resolved_backend != BackendTarget::Fem
     {
         bail!("driven response preparation differs from the durable worker input");
@@ -210,6 +210,9 @@ pub(crate) fn prepare(
     let BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan else {
         bail!("accepted driven response requires its dedicated FEM frequency-response plan");
     };
+    if plan.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided {
+        bail!("accepted driven response requires a materialized equilibrium M0 before execution");
+    }
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;
     validate_declared_outputs(&study_step.outputs, plan.frequencies_hz.values_hz.len())?;
     let descriptor = fullmag_runner::frequency_response_input_descriptor(plan)
@@ -282,7 +285,7 @@ pub(crate) fn validate_native_runtime(
     problem: &fullmag_ir::ProblemIR,
     execution_plan: &fullmag_ir::ExecutionPlanIR,
     expected_device: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
     let preflight = fullmag_runner::resolve_session_runtime_for_plan_and_preview(
         problem, execution_plan, u64::MAX,
     )
@@ -315,7 +318,7 @@ pub(crate) fn validate_native_runtime(
     if preflight.resolved_backend != "fem"
         || preflight.resolved_precision != "double"
         || preflight.resolved_engine_id.as_deref() != Some(expected_engine)
-        || preflight.resolved_fallback.is_some()
+        || (preflight.requested_device != "auto" && preflight.resolved_fallback.is_some())
     {
         bail!(
             "accepted driven response expected native FEM/{}/double engine {expected_engine}; resolved {}/{}/{} engine {:?}, fallback {:?}",
@@ -327,7 +330,7 @@ pub(crate) fn validate_native_runtime(
             preflight.resolved_fallback,
         );
     }
-    Ok(())
+    Ok(preflight.resolved_device)
 }
 
 pub(crate) fn validate_plan_scope(
@@ -339,10 +342,10 @@ pub(crate) fn validate_plan_scope(
         bail!("expected a FEM frequency-response plan");
     };
     fullmag_runner::validate_accepted_frequency_response_physics(plan)?;
-    if problem.backend_policy.requested_backend != BackendTarget::Fem
+    if !matches!(problem.backend_policy.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || problem.backend_policy.execution_precision != ExecutionPrecision::Double
         || problem.validation_profile.execution_mode != ExecutionMode::Strict
-        || execution_plan.common.requested_backend != BackendTarget::Fem
+        || !matches!(execution_plan.common.requested_backend, BackendTarget::Fem | BackendTarget::Auto)
         || execution_plan.common.resolved_backend != BackendTarget::Fem
         || execution_plan.common.execution_mode != ExecutionMode::Strict
         || plan.precision != ExecutionPrecision::Double

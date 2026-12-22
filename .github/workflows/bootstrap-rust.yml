@@ -896,6 +896,26 @@ jobs:
           cargo test -p fullmag-session --lib worker_orphan_teardown_rejects_durable_started_receipt
           cargo test -p fullmag-session --lib request_rejects_nil_uuid_and_unprefixed_store_identity
 
+      - name: Run ADR 0093 parametric study loop and cube route contracts
+        env:
+          RUST_MIN_STACK: 16777216
+        run: |
+          cargo test --locked -p fullmag-authoring --test sweep_loop_contract --no-fail-fast
+          cargo test --locked -p fullmag-plan --test sweep_dag_lowering --no-fail-fast
+          cargo test --locked -p fullmag-runner --test parametric_mode_tracking --no-fail-fast
+          cargo test --locked -p fullmag-api --test parametric_cube_routes --test microlab_study_dag_orchestrator --no-fail-fast
+
+      - name: Run unwired core crate integration contracts
+        run: |
+          cargo test --locked -p fullmag-script-cst --no-fail-fast
+          cargo test --locked -p fullmag-session --test p0_archive --test p0_store --no-fail-fast
+          cargo test --locked -p fullmag-fdm-demag --test descriptors --test irregular_shifted_kernel --test shifted_newell_oracle --no-fail-fast
+          cargo test --locked -p fullmag-fdm-sys --test plan_desc_layout --no-fail-fast
+          cargo test --locked -p fullmag-authoring --test fem_mesh_policy_roundtrip --test physics_graph_contract --no-fail-fast
+          cargo test --locked -p fullmag-plan --test compute_resources_contract --test fdm_material_anisotropy --test magnetization_random_contract --test magnetization_textures_v1_v2 --test magnetization_textures_v2_contract --test bimeron_textures --no-fail-fast
+          cargo test --locked -p fullmag-runner --test fdm_source_layout_contract --test fem_legacy_eigen_entrypoint_contract --test observation_provider_contract --test physics_graph_runtime --no-fail-fast
+          cargo test --locked -p fullmag-engine --test fdm_source_layout_contract --test fdm_aos_soa_parity --test fdm_cpu_transactionality --test fdm_cpu_gilbert_stage --test fdm_abm3_cpu --test fdm_adaptive_cpu --test multilayer_unequal_transfer --test periodic_constraints --test physics_guardrails --test static_field_map --no-fail-fast
+
       - name: Run Rust quantity, API and CLI contracts
         env:
           # The router contract serializes a full SceneDocument; keep the

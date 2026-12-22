@@ -521,5 +521,19 @@ describe("spectroscopyFitting", () => {
     );
     expect(ant.chiImag[0]).toBeLessThan(0);
     expect(ant.powerAbs[0]).toBeGreaterThan(0);
+
+    // Symmetric negative-going exp(+i*omega*t) absorption peak yields canonical |q| -> Infinity (not q = 0).
+    const fTrue = 10.0e9;
+    const gTrue = 0.25e9;
+    const freqsHz = Array.from({ length: 101 }, (_, i) => (8.0 + i * 0.04) * 1e9);
+    const negChiImag = freqsHz.map((f) => {
+      const df = f - fTrue;
+      return (-3.2 * gTrue * gTrue) / (df * df + gTrue * gTrue);
+    });
+    const negFit = fitResonancePeak(freqsHz, negChiImag, [8.5e9, 11.5e9], "fano");
+    expect(negFit.converged).toBe(true);
+    expect(negFit.fResHz).toBeCloseTo(fTrue, -5);
+    expect(negFit.fwhmHz).toBeCloseTo(2 * gTrue, -5);
+    expect(negFit.fanoQ).toBe(Number.POSITIVE_INFINITY);
   });
 });

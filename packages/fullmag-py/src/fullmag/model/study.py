@@ -3093,7 +3093,7 @@ class FrequencyResponse:
     k_sampling: object | None = None
     k_vector: tuple[float, float, float] | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "ignore"
+    damping_policy: str = "include"
     spin_wave_bc: SpinWaveBoundarySpec = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FrequencyResponseSolverPolicy | None = None
@@ -3168,14 +3168,56 @@ class FrequencyResponse:
                 operator=self.operator,
             ),
         )
-        coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
-        _serialize_spin_wave_bc(self.spin_wave_bc)
+        resolved_k = coerce_k_sampling(k_sampling=self.k_sampling, legacy_k_vector=self.k_vector)
+        serialized_sw_bc = _serialize_spin_wave_bc(self.spin_wave_bc)
+        sw_bc_kind = (
+            serialized_sw_bc.get("kind")
+            if isinstance(serialized_sw_bc, Mapping)
+            else serialized_sw_bc
+        )
         magnetostatic_bc = require_non_empty(self.magnetostatic_bc, "magnetostatic_bc")
         if magnetostatic_bc not in SUPPORTED_MAGNETOSTATIC_BCS:
             supported = ", ".join(sorted(SUPPORTED_MAGNETOSTATIC_BCS))
             raise ValueError(f"magnetostatic_bc must be one of: {supported}")
         if magnetostatic_bc in EIGEN_ONLY_MAGNETOSTATIC_BCS:
             raise ValueError(f"magnetostatic_bc={magnetostatic_bc!r} is supported only by Eigenmodes")
+        if magnetostatic_bc == "periodic_airbox_k0":
+            if not self.include_demag:
+                raise ValueError(
+                    "magnetostatic_bc='periodic_airbox_k0' requires include_demag=True"
+                )
+            if sw_bc_kind != "periodic":
+                raise ValueError(
+                    "magnetostatic_bc='periodic_airbox_k0' requires periodic spin_wave_bc"
+                )
+            if resolved_k is not None and resolved_k != {
+                "kind": "single",
+                "k_vector": [0.0, 0.0, 0.0],
+            }:
+                raise ValueError(
+                    "magnetostatic_bc='periodic_airbox_k0' requires k_vector=(0.0, 0.0, 0.0)"
+                )
+        if magnetostatic_bc == "floquet_airbox":
+            if sw_bc_kind != "floquet":
+                raise ValueError(
+                    "magnetostatic_bc='floquet_airbox' requires floquet spin_wave_bc"
+                )
+            if not self.include_demag:
+                raise ValueError(
+                    "magnetostatic_bc='floquet_airbox' requires include_demag=True"
+                )
+        if isinstance(resolved_k, Mapping):
+            if resolved_k.get("kind") != "single":
+                raise ValueError(
+                    "FrequencyResponse supports single-wavevector k_sampling only; use Eigenmodes for multi-k dispersion"
+                )
+            if sw_bc_kind in {"free", "pinned", "surface_anisotropy", "periodic"}:
+                k_vec = resolved_k.get("k_vector", [0.0, 0.0, 0.0])
+                if isinstance(k_vec, list) and any(abs(float(c)) > 0.0 for c in k_vec):
+                    raise ValueError(
+                        f"spin_wave_bc={sw_bc_kind!r} requires k_vector == (0.0, 0.0, 0.0); "
+                        "use FloquetBC for nonzero wavevectors"
+                    )
         object.__setattr__(self, "magnetostatic_bc", magnetostatic_bc)
         if self.solver_policy is not None and not isinstance(
             self.solver_policy,

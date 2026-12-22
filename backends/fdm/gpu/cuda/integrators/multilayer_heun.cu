@@ -9,6 +9,7 @@
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../interactions/dmi_boundary.cuh"
 #include "../interactions/dmi_bond_moriya.cuh"
+#include "../runtime/thermal_stream.cuh"
 #include "fsal_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -34,22 +35,6 @@ namespace {
 constexpr int BLOCK_SIZE = 256;
 constexpr double MU0 = 4.0 * 3.141592653589793238462643383279502884 * 1.0e-7;
 constexpr double KB_BOLTZMANN = 1.380649e-23;
-
-inline uint64_t multilayer_layer_thermal_seed(uint64_t base_seed, uint64_t layer_index) {
-    uint64_t z = base_seed ^ (layer_index + 1ULL) * 0x9E3779B97F4A7C15ULL;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z = z ^ (z >> 31);
-    return z == 0ULL ? 0x9E3779B97F4A7C15ULL : z;
-}
-
-inline uint64_t multilayer_step_thermal_seed(uint64_t layer_seed, uint64_t thermal_step) {
-    uint64_t z = layer_seed ^ (thermal_step + 1ULL) * 0x9E3779B97F4A7C15ULL;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z = z ^ (z >> 31);
-    return z == 0ULL ? 0x9E3779B97F4A7C15ULL : z;
-}
 
 __global__ void generate_multilayer_thermal_noise_fp64_kernel(
     double * __restrict__ th_x,
@@ -614,9 +599,9 @@ bool ensure_multilayer_thermal_noise_fp64(
             ? (2.0 * KB_BOLTZMANN * ctx.temperature / (gamma * MU0 * cell_volume * dt))
             : 0.0;
         const uint64_t layer_seed =
-            multilayer_layer_thermal_seed(ctx.thermal_seed, static_cast<uint64_t>(li));
+            thermal_interval_key(ctx.thermal_seed, static_cast<uint64_t>(li));
         const uint64_t step_seed =
-            multilayer_step_thermal_seed(layer_seed, ctx.accepted_step_index);
+            thermal_interval_key(layer_seed, ctx.accepted_step_index);
         generate_multilayer_thermal_noise_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<double *>(layer.thermal_noise.x),
             static_cast<double *>(layer.thermal_noise.y),
