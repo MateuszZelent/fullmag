@@ -7258,11 +7258,22 @@ class MeshScaffoldTests(unittest.TestCase):
             self.assertEqual(exported, dst)
             self.assertEqual(dst.read_text(encoding="utf-8"), src.read_text(encoding="utf-8"))
 
-    def test_anisotropic_stl_voxelization_is_rejected_in_v0(self) -> None:
-        geometry = fm.ImportedGeometry(source="sample.stl")
+    def test_anisotropic_stl_voxelization_produces_anisotropic_grid_and_validates_positive_cells(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "cube.stl"
+            self._write_binary_cube_stl(path)
+            geometry = fm.ImportedGeometry(source=str(path), name="cube")
 
-        with self.assertRaisesRegex(NotImplementedError, "isotropic"):
-            voxelize_geometry(geometry, (1.0, 2.0, 1.0))
+            voxels = voxelize_geometry(geometry, (1.0, 0.5, 0.25))
+
+            self.assertEqual(voxels.cell_size, (1.0, 0.5, 0.25))
+            nz, ny, nx = voxels.shape
+            self.assertGreater(nz, ny)
+            self.assertGreater(ny, nx)
+            self.assertGreater(voxels.active_cell_count, 0)
+
+            with self.assertRaisesRegex(ValueError, "strictly positive"):
+                voxelize_geometry(geometry, (1.0, 0.0, 1.0))
 
     def test_realize_fdm_grid_asset_uses_voxelization_contract(self) -> None:
         voxels = realize_fdm_grid_asset(
