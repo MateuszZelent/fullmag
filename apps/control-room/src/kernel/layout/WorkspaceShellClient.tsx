@@ -409,7 +409,12 @@ function LiveSimulationStartupOverlayHost({
   if (recoverySessionKey !== nextRecoverySessionKey) {
     setRecoverySessionKey(nextRecoverySessionKey);
   }
-  const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled);
+  const failureRevision = hasFailedStage && stageExecution.data
+    ? JSON.stringify(["execution", stageExecution.data.run_id, stageExecution.data.revision])
+    : hasPreparationFailure && startupState.preparation
+      ? JSON.stringify(["preparation", startupState.preparation.preparation_id, startupState.preparation.revision])
+      : null;
+  const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled, failureRevision);
   useEffect(() => {
     onStageRecoveryChange?.(stageRecovery);
   }, [onStageRecoveryChange, stageRecovery]);

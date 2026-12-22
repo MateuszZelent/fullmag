@@ -822,6 +822,13 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
             self.assertTrue(any(target in cmd and case in cmd for cmd in ledger), case)
         self.assertIn("tests/fixtures/runtime/accepted-fem-preparation-run-v2.json", inputs)
         self.assertIn("src/kernel/layout/stageRecoveryPresentation.test.ts", commands["vitest"])
+        for test in ("src/kernel/resources/stageRecoveryResources.test.tsx",
+                     "src/modules/inspector/InspectorDirtySelectionGuard.dom.test.tsx"):
+            self.assertIn(test, commands["vitest"])
+            self.assertIn(test, commands["eslint"])
+        for source in ("src/kernel/layout/WorkspaceShellClient.tsx", "src/kernel/resources/useResource.ts",
+                       "src/kernel/resources/stageRecoveryResources.ts", "src/modules/inspector/InspectorModule.tsx"):
+            self.assertIn(source, commands["eslint"])
         rust = authoring.WOODPILE_COMMANDS['woodpile-rust-contracts']
         self.assertTrue(all('--locked' in cmd and '--profile' in cmd and 'backend-dev' in cmd for cmd in rust))
         for command in rust:
