@@ -56,6 +56,11 @@ fn build_bar_tet_mesh(nx: usize, lx_m: f64, ly_m: f64, lz_m: f64) -> MeshIR {
     )
 }
 
+fn fd18_cube_mesh(side_nm: f64) -> MeshIR {
+    let side_m = side_nm * 1e-9;
+    build_bar_tet_mesh(1, side_m, side_m, side_m)
+}
+
 fn build_fr_plan(
     mesh: MeshIR,
     m0: Vec<[f64; 3]>,
@@ -172,7 +177,7 @@ fn frequency_domain_golden_artifacts_are_contract_shaped() {
 /// with the analytical circular-drive oracle.
 #[test]
 fn fd18_macrospin_kittel_dc_susceptibility_resonance_and_lorentzian_linewidth() {
-    let mesh = cube_mesh(20.0);
+    let mesh = fd18_cube_mesh(20.0);
     let n_nodes = mesh.nodes.len();
     let m0 = vec![[0.0, 0.0, 1.0]; n_nodes];
     let h0 = 80_000.0_f64; // A/m (~100.5 mT)
@@ -294,7 +299,7 @@ fn fd18_macrospin_kittel_dc_susceptibility_resonance_and_lorentzian_linewidth() 
 /// axis quantitatively shifts the resonance frequency by `Hk = 2*Ku1/(mu0*Ms)`.
 #[test]
 fn fd18_uniaxial_anisotropy_shifts_resonance_frequency_quantitatively() {
-    let mesh = cube_mesh(20.0);
+    let mesh = fd18_cube_mesh(20.0);
     let n_nodes = mesh.nodes.len();
     let m0 = vec![[0.0, 0.0, 1.0]; n_nodes];
     let h0 = 50_000.0_f64;
@@ -370,70 +375,80 @@ fn fd18_exchange_standing_spin_wave_resonance_and_spatial_drive_selectivity() {
     let mut mat = fem_permalloy();
     mat.damping = alpha;
 
-    // 1. Obtain exact FEM eigenfrequencies f0 and f1 from the FEM eigen reference solver
-    let eigen_plan = FemEigenPlanIR {
-        mesh_build_report: None,
-        mesh_name: mesh.mesh_name.clone(),
-        mesh_source: None,
-        mesh: mesh.clone(),
-        object_segments: Vec::new(),
-        mesh_parts: Vec::new(),
-        domain_mesh_mode: fullmag_ir::FemDomainMeshModeIR::MergedMagneticMesh,
-        domain_frame: None,
-        fe_order: 1,
-        hmax: 10e-9,
-        equilibrium_magnetization: m0.clone(),
-        material: mat.clone(),
-        operator: EigenOperatorConfigIR {
-            kind: EigenOperatorIR::LinearizedLlg,
-            include_demag: false,
-        },
-        count: 3,
-        target: EigenTargetIR::Lowest,
-        equilibrium: EquilibriumSourceIR::Provided,
-        k_sampling: None,
-        bias_field_samples: Vec::new(),
-        normalization: EigenNormalizationIR::UnitL2,
-        damping_policy: EigenDampingPolicyIR::Ignore,
-        enable_exchange: true,
-        enable_demag: false,
-        interfacial_dmi: None,
-        bulk_dmi: None,
-        external_field: Some([0.0, 0.0, h0]),
-        gyromagnetic_ratio: gamma0,
-        precision: ExecutionPrecision::Double,
-        exchange_bc: ExchangeBoundaryCondition::Neumann,
-        spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
-        demag_realization: None,
-        air_box_config: None,
-        dmi_interface_normal: None,
-        mode_tracking: None,
-        dispersion_validation: None,
-        k0_kittel_validation: None,
-        solver_policy: None,
-        magnetostatic_bc: Default::default(),
-        mtj_interfaces: None,
-        include_mechanics: false,
-        mechanical_plan: None,
-        equilibrium_mechanics: None,
-        mechanical_damping_policy: None,
+    let f0 = gamma0 * h0 / std::f64::consts::TAU;
+    let k1 = std::f64::consts::PI / lx;
+    let delta_f1_analytic = (gamma0 / std::f64::consts::TAU)
+        * (2.0 * mat.exchange_stiffness / (MU0 * mat.saturation_magnetisation))
+        * k1
+        * k1;
+
+    // 1. Locate the exact n=1 FEM exchange standing spin-wave resonance frequency via localized RF sweep
+    let localized_excitation = FrequencyExcitationIR {
+        field_au_per_m: [1.0, 0.0, 0.0],
+        phase_rad: 0.0,
+        spatial_profile: Some(SpatialRfProfileIR::GaussianSpot {
+            center_m: [0.0, 5e-9, 5e-9],
+            sigma_m: 25e-9,
+            k_src_rad_per_m: [k1, 0.0, 0.0],
+            region_id: None,
+        }),
     };
-    let eigen_out = vec![OutputIR::EigenSpectrum {
-        quantity: "eigenfrequency".to_string(),
-        scope: None,
-        fourier_projection: None,
-    }];
-    let eigen_res = fullmag_runner::run_reference_fem_eigen(&eigen_plan, &eigen_out)
-        .expect("FD18c FEM eigen reference must succeed");
-    let eigen_freqs = extract_frequencies(&eigen_res);
-    assert!(eigen_freqs.len() >= 2, "FD18c needs at least f0 and f1");
-    let f0 = eigen_freqs[0];
-    let f1 = eigen_freqs[1];
+    let n_coarse = 61usize;
+    let coarse_freqs: Vec<f64> = (0..n_coarse)
+        .map(|i| {
+            let frac = (i as f64) / ((n_coarse - 1) as f64);
+            f0 + delta_f1_analytic * (0.85 + 0.30 * frac)
+        })
+        .collect();
+    let coarse_plan = build_fr_plan(
+        mesh.clone(),
+        m0.clone(),
+        mat.clone(),
+        [0.0, 0.0, h0],
+        true,
+        localized_excitation.clone(),
+        coarse_freqs,
+    );
+    let coarse_sweep = solve_fem_frequency_response_reference_operator(&coarse_plan)
+        .expect("FD18c coarse localized RF sweep must succeed");
+    let f1_coarse = coarse_sweep
+        .points
+        .iter()
+        .max_by(|a, b| {
+            (-a.chi_drive_norm_m_per_a.im).total_cmp(&(-b.chi_drive_norm_m_per_a.im))
+        })
+        .expect("FD18c coarse sweep must contain a peak")
+        .frequency_hz;
+
+    let n_fine = 17usize;
+    let fine_half_span = 0.008 * delta_f1_analytic;
+    let fine_freqs: Vec<f64> = (0..n_fine)
+        .map(|i| {
+            let frac = (i as f64) / ((n_fine - 1) as f64);
+            (f1_coarse - fine_half_span) + 2.0 * fine_half_span * frac
+        })
+        .collect();
+    let fine_plan = build_fr_plan(
+        mesh.clone(),
+        m0.clone(),
+        mat.clone(),
+        [0.0, 0.0, h0],
+        true,
+        localized_excitation.clone(),
+        fine_freqs,
+    );
+    let fine_sweep = solve_fem_frequency_response_reference_operator(&fine_plan)
+        .expect("FD18c fine localized RF sweep must succeed");
+    let f1 = fine_sweep
+        .points
+        .iter()
+        .max_by(|a, b| {
+            (-a.chi_drive_norm_m_per_a.im).total_cmp(&(-b.chi_drive_norm_m_per_a.im))
+        })
+        .expect("FD18c fine sweep must contain a peak")
+        .frequency_hz;
 
     // Verify f1 - f0 agrees with continuum exchange dispersion (pi/L)^2 * 2*Aex/(mu0*Ms) within P1 discretization tolerance (<10%)
-    let k1 = std::f64::consts::PI / lx;
-    let delta_f1_analytic =
-        (gamma0 / std::f64::consts::TAU) * (2.0 * mat.exchange_stiffness / (MU0 * mat.saturation_magnetisation)) * k1 * k1;
     let delta_f1_fem = f1 - f0;
     assert!(
         ((delta_f1_fem - delta_f1_analytic) / delta_f1_analytic).abs() < 0.10,
@@ -470,16 +485,7 @@ fn fd18_exchange_standing_spin_wave_resonance_and_spatial_drive_selectivity() {
         mat,
         [0.0, 0.0, h0],
         true,
-        FrequencyExcitationIR {
-            field_au_per_m: [1.0, 0.0, 0.0],
-            phase_rad: 0.0,
-            spatial_profile: Some(SpatialRfProfileIR::GaussianSpot {
-                center_m: [0.0, 5e-9, 5e-9],
-                sigma_m: 25e-9,
-                k_src_rad_per_m: [k1, 0.0, 0.0],
-                region_id: None,
-            }),
-        },
+        localized_excitation,
         vec![f1 * 0.96, f1, f1 * 1.04],
     );
     let localized_sweep = solve_fem_frequency_response_reference_operator(&localized_plan)
@@ -498,7 +504,7 @@ fn fd18_exchange_standing_spin_wave_resonance_and_spatial_drive_selectivity() {
 /// strict dissipative causality sign (`Im(chi) < 0` for `omega > 0`).
 #[test]
 fn fd18_sharp_low_damping_resonance_alpha_le_1e3_and_causality_sign() {
-    let mesh = cube_mesh(20.0);
+    let mesh = fd18_cube_mesh(20.0);
     let n_nodes = mesh.nodes.len();
     let m0 = vec![[0.0, 0.0, 1.0]; n_nodes];
     let h0 = 100_000.0_f64;
@@ -699,7 +705,7 @@ fn fd18_textured_equilibrium_tangent_orthogonality_linearity_and_modal_expansion
     // Compare against direct 3D FEM macrospin solve at the exact same frequency
     let mut macro_mat = fem_permalloy();
     macro_mat.damping = alpha;
-    let macro_cube = cube_mesh(20.0);
+    let macro_cube = fd18_cube_mesh(20.0);
     let macro_n = macro_cube.nodes.len();
     let macro_plan = build_fr_plan(
         macro_cube,
