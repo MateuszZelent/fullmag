@@ -29,7 +29,7 @@ const domain = root + "/meshing/meshes/shared-domain";
 const policy = root + "/meshing/policies/objects/" + objectId;
 const env = process.env;
 const result = {
-  schema: "fullmag.docker-dev-woodpile-result.v1",
+  schema: "fullmag.docker-dev-woodpile-result.v2",
   scenario: "woodpile", state: "failed", failure: null,
   browser_gpu_mode: env.CONTROL_ROOM_BROWSER_GPU_MODE,
   public_url: env.CONTROL_ROOM_PUBLIC_URL, probe_url: env.CONTROL_ROOM_URL,
@@ -133,14 +133,23 @@ async function capture(stage) {
   result.images_jpeg[stage] = jpg.toString("base64");
 }
 
-// Both authored rules have exactly one requested hit. Manual exclusion
-// removes the other ID from include, so it must not produce a second hit.
-function measuredHit(report, ruleId, hitId, basis) {
+// A manual exception remains visible as a skipped hit and contributes no field.
+function measuredHit(report, ruleId, hitId, basis, excludedId = null) {
   const fields = report.realized_size_fields;
   assert.notEqual(fields.source, "unavailable");
   const rows = fields.fields.filter(row => row.rule_id === ruleId);
-  assert.deepEqual(rows.map(row => row.hit_id), [hitId]);
-  const [row] = rows;
+  const ids = excludedId ? [hitId, excludedId] : [hitId];
+  assert.deepEqual(rows.map(row => row.hit_id).sort(), ids.sort());
+  const row = rows.find(item => item.hit_id === hitId);
+  if (excludedId) {
+    const excluded = rows.find(item => item.hit_id === excludedId);
+    assert.equal(excluded.owner_object_id, objectId);
+    assert.equal(excluded.status, "skipped");
+    assert.notEqual(excluded.applied, true);
+    assert.equal(excluded.reason, "excluded");
+    assert.equal(excluded.measurement?.status, "excluded");
+    assert.deepEqual(excluded.coverage, row.coverage);
+  }
   assert.equal(row.owner_object_id, objectId);
   assert.equal(row.status, "applied");
   assert.notEqual(row.applied, false);
@@ -152,10 +161,11 @@ function measuredHit(report, ruleId, hitId, basis) {
   assert(m.median_m <= m.p95_m && m.p95_m <= m.max_m);
   assert([m.count, m.magnetic_count, m.air_count].every(v => Number.isSafeInteger(v) && v >= 0));
   assert(m.count > 0 && m.count === m.magnetic_count + m.air_count);
-  assert.equal(row.expected_hits, 1);
-  assert.equal(row.excluded_hits, 0);
+  assert.equal(row.expected_hits, ids.length);
+  assert.equal(row.excluded_hits, ids.length - 1);
   assert.deepEqual(row.coverage, {
-    expected: 1, found: 1, excluded: 0, applied: 1, measured: 1, unmeasured: 0, complete: true,
+    expected: ids.length, found: ids.length, excluded: ids.length - 1,
+    applied: 1, measured: 1, unmeasured: 0, complete: true,
   });
   if (basis === "cad_edge") {
     const target = row.resolved_target;
@@ -626,7 +636,13 @@ async function run() {
   });
   await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
   const edgeCommand = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
+  const switchTo = async id => {
+    await page.locator('[data-viewport-tab-id="' + id + '"]').click();
+    await page.locator('.fm-viewport-tabs[data-active-module-id="' + id + '"]').waitFor();
+  };
+  await switchTo("live-charts");
   await edgeCommand.click();
+  await page.locator('.fm-viewport-tabs[data-active-module-id="viewport-3d"]').waitFor();
   const cad = fields.locator('[data-slot="cad-selection"]');
   const legend = page.locator('[data-slot="cad-preview"]');
   const readCad = () => page.evaluate(() => window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.());
@@ -747,6 +763,17 @@ async function run() {
   assert.deepEqual(preview.selected, [first.id]);
   assert(Math.abs(preview.thickness - 4e-9) < 1e-18);
   assert(Math.abs(preview.ramp - 12e-9) < 1e-18 && preview.zones === 2);
+  phase = "Mesh Edge return from Live Charts";
+  await switchTo("live-charts");
+  await legend.waitFor({ state: "hidden" });
+  await switchTo("viewport-3d");
+  const returned = await ready(1);
+  for (const key of ["revision", "selected", "zones", "thickness", "ramp"]) {
+    assert.deepEqual(returned[key], preview[key], key + " changed on viewport remount");
+  }
+  await cad.getByText(/^1 added · 1 excluded/).waitFor();
+  await legend.getByText("Edge · Add · 1 selected", { exact: true }).waitFor();
+  const afterTabSwitch = { selected: returned.selected, zones: returned.zones, ...await canvas() };
   assert.equal(edgeWrites, 0);
   assert.equal(buildRequests, 2);
   assert.deepEqual(await local(), saved);
@@ -785,7 +812,7 @@ async function run() {
   assert(next && digest(next) !== digest(current));
   const edgeReport = await get(domain + "/realized-size-fields");
   assert.equal(edgeReport.mesh_generation_id, next.generation_id);
-  const applied = measuredHit(edgeReport, edge.id, first.id, "cad_edge");
+  const applied = measuredHit(edgeReport, edge.id, first.id, "cad_edge", second.id);
   const { measurement, coverage, resolved_target: target } = applied;
   assert.equal(target.growth, edge.target.growth);
   for (const key of ["hmin", "thickness"]) assert(Math.abs(target[key] - edge.target[key]) < 1e-18);
@@ -809,11 +836,12 @@ async function run() {
   assert.equal(await excluded.getAttribute("aria-description"), "Excluded");
   await search.clear();
   phase = "Mesh Edge published Inspector report";
-  const summary = cad.getByText("Build · 1 applied · 0 skipped · 0 rejected · 1 measured", { exact: true });
+  const summary = cad.getByText("Build · 1 applied · 1 skipped · 0 rejected · 1 measured", { exact: true });
   await summary.waitFor({ timeout: Math.min(60_000, budget()) });
   if (await cad.locator("details[open]").count() === 0) await summary.click();
   await cad.getByText("Generation " + next.generation_id, { exact: true }).waitFor();
-  await cad.getByText("1 expected · 0 excluded", { exact: true }).waitFor();
+  await cad.getByText("2 expected · 1 excluded", { exact: true }).waitFor();
+  await cad.getByText(second.id + " · skipped · excluded", { exact: true }).waitFor();
   await cad.getByText(first.id + " · applied · measured", { exact: true }).waitFor();
   await cad.getByText("P95 " + Number((measurement.p95_m * 1e9).toPrecision(5)) + " nm").waitFor();
   assert.deepEqual(await fixture(), result.session);
@@ -823,6 +851,7 @@ async function run() {
     object_edges: owned.selected.length, sharp_179: high.selected.length, sharp_160: low.selected.length,
     material_interfaces: interfaces.selected.length, pointer_patch_sha256: pointer,
     after_last_exclusion: { selected: empty.selected.length, zones: empty.zones },
+    after_tab_switch: afterTabSwitch,
     method: "canvas-pointer", count: measurement.count, median_m: measurement.median_m,
     measurement_status: measurement.status, magnetic_count: measurement.magnetic_count,
     air_count: measurement.air_count, p95_m: measurement.p95_m, coverage,

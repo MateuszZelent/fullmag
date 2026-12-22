@@ -37,6 +37,40 @@ def woodpile(spacing=15e-9):
 
 
 class CadSelections(unittest.TestCase):
+    def test_manual_edge_follows_its_owner_when_another_edge_moves_into_its_old_place(self):
+        from unittest.mock import Mock
+        from fullmag.meshing._cad_entities import collect_entities, select_entities
+
+        # Two vertical edges of a 40 nm box. A full-width translation puts
+        # the left edge exactly where the selected right edge used to be.
+        box = fm.Box(40e-9, 40e-9, 40e-9, name="box")
+        gmsh = Mock()
+        model = gmsh.model
+        boundary = {(3, 5): [(2, 4)], (2, 4): [(1, 1), (1, 2)], (1, 1): [], (1, 2): []}
+        model.getBoundary.side_effect = lambda entities, **kw: boundary[entities[0]]
+        model.getType.return_value = "Line"
+        model.occ.getMass.return_value = .04
+        model.occ.getCenterOfMass.return_value = [0.] * 3
+        model.getBoundingBox.return_value = [-.02] * 3 + [.02] * 3
+        model.getParametrizationBounds.return_value = ([-.02], [.02])
+
+        def catalog(body, x, y):
+            model.getValue.side_effect = lambda dim, tag, z: np.column_stack(
+                (z*0 + x[tag-1], z*0 + y[tag-1], z)).ravel()
+            return collect_entities(gmsh, [body], {"box": [5]}, [], {"box": "owner"}, {}, 1e6, {}, [])
+
+        original = catalog(box, [-.02, .02], [.02, .02])
+        right, = [r for r in original if r["level"] == "edge" and r["_points"][0, 0] > 0]
+        self.assertEqual(right["id"], right["_fingerprint"])  # Untransformed project IDs stay valid.
+        target = rule(mode="manual", include=[right["id"]])["target"]
+        moved = fm.Translate(box, (40e-9, 0., 0.), name="box")
+        turned = fm.Transform(box, rotation_quat=(0., 0., 1., 0.), name="box")
+        for rows, expected_xy in ((catalog(moved, [.02, .06], [.02, .02]), [60., 20.]),
+                                  (catalog(turned, [.02, -.02], [-.02, -.02]), [-20., -20.])):
+            selected, = select_entities(rows, "owner", target)
+            np.testing.assert_allclose(selected["_points"][0, :2] * 1e9, expected_xy)
+            self.assertNotEqual(selected["_fingerprint"], right["_fingerprint"])
+
     def test_boolean_single_layer_witness_requires_transverse_skins_on_the_whole_occ_edge(self):
         from fullmag.meshing._cad_entities import _mark_boolean_edges, _straight_layer_crossings
 
@@ -215,12 +249,23 @@ class CadSelections(unittest.TestCase):
 
         body = fm.Box(30e-9, 30e-9, 30e-9, name="body")
         for selection, active in ((None, False), (dict(rule(), enabled=False), False), (rule(), True)):
-            _, doc = _fem_shared_domain_cache_document(
+            digest, doc = _fem_shared_domain_cache_document(
                 [body], fm.FEM(order=1, hmax=1e-8), study_universe=None,
                 mesh_workflow=payload(body, selection=selection)["mesh_options"],
                 per_object_recipes=None, object_regions=None,
             )
             self.assertEqual(doc.get("cad_centroid_coverage"), "material_sides.v1" if active else None)
+            self.assertEqual(doc.get("cad_selection_policy"), "owner_sizing.v2" if active else None)
+            # Old entries have the same script and geometric inputs, but may
+            # refer to a different local edge or lack one of two material ramps.
+            from hashlib import sha256
+            import json
+
+            legacy = dict(doc)
+            legacy.pop("cad_selection_policy", None)
+            encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                 allow_nan=False).encode("utf-8")
+            self.assertEqual(sha256(encoded).hexdigest() != digest, active)
 
     def test_comparison_uses_physical_probe_and_excludes_ramp_controls(self):
         from fullmag.mesh_diagnostics import compare_resolutions
@@ -276,14 +321,17 @@ class CadSelections(unittest.TestCase):
         selected = dict(id="line", level="edge", object_ids=["a"], ambiguous=False, seam=False,
                         intersection=False, material=False, angle_deg=90., _names=["body"], _tag=17,
                         _material_volumes=[7], _air_volumes=[11], _fingerprint="witness")
-        for scope, counts in [("material", (1, 0)), ("air", (0, 1)), ("both", (1, 1))]:
+        for scope, counts, query in [("material", (1, 0), {}), ("air", (0, 1), {}), ("both", (1, 1), {}),
+                                     ("both", (1, 1), dict(mode="manual", include=["line"]))]:
             descriptor = dict(kind="CadSelection", owner="body", rule_id="edge",
-                              params=dict(Shape=rule(scope=scope, exclude=["skip"])["target"],
+                              params=dict(Shape=rule(scope=scope, exclude=["skip"], **query)["target"],
                                           SizeMin=1.5e-9, Transition=12e-9))
             options = SimpleNamespace(hmin=None, lower_bound_fields=[], size_fields=[descriptor])
             air = SimpleNamespace(minimum_element_size=None, maximum_element_size=25e-9)
             rows = [selected, dict(selected, id="skip", _tag=19)]
             _, _, hits = apply_cad_fields(model, [descriptor], rows, options, {"body": "a"}, {}, 1e-8, air, 1e6)
+            self.assertEqual([(hit["hit_id"], hit["status"]) for _, _, _, hit in hits],
+                             [("line", "applied"), ("skip", "skipped")])
             measure_cad_hits(model, hits, mesh, {7:(0,1,1), 11:(1,1,0)}, 1e6)
             report, excluded = measure_hits(mesh, _realized_size_field_report([descriptor]))
             m = report["measurement"]
@@ -291,6 +339,7 @@ class CadSelections(unittest.TestCase):
             self.assertEqual(m["basis"], "cad_edge")
             self.assertAlmostEqual(m["median_m"] * 1e9, 2**.5)
             self.assertEqual(excluded["measurement"]["status"], "excluded")
+            self.assertEqual((report["expected_hits"], report["excluded_hits"]), (2, 1))
             self.assertEqual(report["coverage"]["excluded"], 1)
             self.assertTrue(report["coverage"]["complete"])
             self.assertNotIn("_tag", str(report))
@@ -406,6 +455,51 @@ class CadSelections(unittest.TestCase):
                 action()
             self.assertEqual(build.call_args.kwargs["cad_materials"], expected)
 
+    def test_shared_edge_reaches_each_material_background_in_its_own_volumes(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from fullmag.meshing._cad_fields import apply_cad_fields
+
+        model = Mock()
+        model.occ.getMass.return_value = .08
+        api = model.mesh.field
+        api.add.side_effect = iter(range(1, 200))
+        target = rule(mode="manual", include=["shared"], scope="both", growth=1.5)["target"]
+        descriptor = dict(kind="CadSelection", owner="a", rule_id="edge",
+                          params=dict(Shape=target, SizeMin=1e-9, Transition=0.))
+        options = SimpleNamespace(hmin=None, lower_bound_fields=[], size_fields=[descriptor])
+        air = SimpleNamespace(minimum_element_size=None, maximum_element_size=31e-9)
+        edge = dict(id="shared", level="edge", object_ids=["one", "two"], ambiguous=False, seam=False,
+                    intersection=True, material=True, angle_deg=90., _names=["a", "b"], _tag=17,
+                    _material_volumes=[7, 11, 19], _air_volumes=[8], _fingerprint="witness")
+        # Tag order differs from owner order, and one body has two fragments.
+        rows = [edge] + [dict(level="domain", _tag=tag, _names=[owner], _air_volumes=[])
+                         for owner, tag in (("a", 19), ("b", 7), ("b", 11))]
+        targets = {"a": {"hmax": 4e-9}, "b": {"hmax": 24e-9}}
+        upper, _, hits = apply_cad_fields(model, [descriptor], rows, options, {"a": "one", "b": "two"},
+                                          targets, 31e-9, air, 1e6)
+        values = {}
+        for call in api.setNumbers.call_args_list + api.setNumber.call_args_list:
+            fid, key, value = call.args
+            values[fid, key] = value
+        ramps = {}
+        for field in upper:
+            threshold = values[field, "InField"]
+            self.assertEqual(values[values[threshold, "InField"], "CurvesList"], [17])
+            volumes = tuple(values[field, "VolumesList"])
+            ramps[volumes] = [values[threshold, key] * 1e3 for key in ("SizeMax", "DistMin", "DistMax")]
+        self.assertEqual(set(ramps), {(7, 11), (19,), (8,)})
+        np.testing.assert_allclose([ramps[(19,)], ramps[(7, 11)], ramps[(8,)]],
+                                   [[4, 4, 10], [24, 4, 50], [31, 4, 64]])
+        (_, _, sampled, hit), = hits
+        self.assertCountEqual(sampled, [7, 11, 19, 8])
+        resolved = hit["resolved_target"]
+        limits = resolved["transition_by_side"]
+        self.assertEqual(set(limits), {"material", "material:one", "material:two", "air"})
+        np.testing.assert_allclose([limits[k] * 1e9 for k in ("material", "material:one", "material:two", "air")],
+                                   [46, 6, 46, 60])
+        self.assertAlmostEqual(resolved["effective_transition"] * 1e9, 60.)
+
     def test_scoped_growth_lower_bound_and_conservative_conflict_check(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -508,6 +602,23 @@ body.mesh.local_rule(**{rule(mode="sharp")!r})
 @unittest.skipUnless(importlib.util.find_spec("gmsh") or os.getenv("FULLMAG_RUN_GMSH_TESTS"),
                      "Gmsh unavailable")
 class CadOcc(unittest.TestCase):
+    def test_occ_manual_edge_and_exclusion_follow_a_rigid_box_placement(self):
+        from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
+
+        box = fm.Box(40e-9, 40e-9, 40e-9, name="box")
+        original = build_cad_catalog(payload(box))["entities"]
+        right, = [r for r in original if r["level"] == "edge"
+                  and np.allclose(np.array(r["points"])[:, :2] * 1e9, [20., 20.])]
+        for body, xy in ((fm.Translate(box, (40e-9, 0., 0.), name="box"), [60., 20.]),
+                         (fm.Transform(box, rotation_quat=(0., 0., 1., 0.), name="box"), [-20., -20.])):
+            rows = build_cad_catalog(payload(body))["entities"]
+            query = rule(mode="manual", include=[right["id"]])["target"]
+            current, = select_entities(rows, "box", query)
+            self.assertTrue(np.allclose(np.array(current["points"])[:, :2] * 1e9, xy))
+            others = select_entities(rows, "box", rule(mode="all", exclude=[right["id"]])["target"])
+            self.assertEqual(len(others), 11)
+            self.assertFalse(any(np.allclose(np.array(r["points"])[:, :2] * 1e9, xy) for r in others))
+
     def test_ni_28_penetration_moves_both_skins_and_requires_manual_rebinding(self):
         from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
 

@@ -8,6 +8,17 @@ import numpy as np
 from ._cad_entities import _node_index, _selection, _triangles
 
 
+def _material_volume_groups(row, names, targets, hmax):
+    """Keep the same CAD source but grade each side to its own background."""
+    groups = defaultdict(list)
+    for tag in row["_material_volumes"]:
+        name = row["_names"][0] if len(row["_names"]) == 1 else names.get(tag)
+        if name not in row["_names"]:
+            raise ValueError("missing CAD material volume owner")
+        groups[targets.get(name, {}).get("hmax") or hmax].append(tag)
+    return groups
+
+
 def _plans(fields, rows, opts, object_ids, targets, hmax, airbox):
     """Reject conflicting envelopes before allocating any Gmsh fields.
 
@@ -16,6 +27,9 @@ def _plans(fields, rows, opts, object_ids, targets, hmax, airbox):
     """
     plans, hits = [], []
     upper, lower = defaultdict(list), defaultdict(list)
+    # Only a domain identifies the owner of its volume. The tag and owner
+    # lists on a shared edge are independent and can have different lengths.
+    names = {row["_tag"]: row["_names"][0] for row in rows if row["level"] == "domain"}
     for field in fields:
         owner = field["owner"]
         p = field["params"]
@@ -35,18 +49,24 @@ def _plans(fields, rows, opts, object_ids, targets, hmax, airbox):
                         raise ValueError(f"selected CAD {row['level']} has no adjacent {side}")
                     continue
                 if side == "air":
-                    background = airbox.maximum_element_size or hmax
+                    by_size = {airbox.maximum_element_size or hmax: incident}
                     base = airbox.minimum_element_size
                 else:
-                    background = min((targets.get(n, {}).get("hmax") or hmax) for n in row["_names"])
+                    by_size = _material_volume_groups(row, names, targets, hmax)
                     base = None
-                length = (0. if row["level"] == "domain" else
-                          max(p["Transition"], max(0., background-p["SizeMin"]) / (target["growth"]-1)))
-                limits[side] = length
-                if active:
-                    groups[tuple(incident), background, length].append(row["_tag"])
-                    volumes.extend(incident)
-                    for tag in incident:
+                for background, tags in by_size.items():
+                    length = (0. if row["level"] == "domain" else
+                              max(p["Transition"], max(0., background-p["SizeMin"]) / (target["growth"]-1)))
+                    limits[side] = max(limits.get(side, 0.), length)
+                    if len(by_size) > 1:
+                        for tag in tags:
+                            name = names[tag]
+                            limits["material:" + object_ids.get(name, name)] = length
+                    if not active:
+                        continue
+                    groups[tuple(tags), background, length].append(row["_tag"])
+                    volumes.extend(tags)
+                    for tag in tags:
                         upper[tag].extend((background, p["SizeMin"]))
                         lower[tag].extend((base or 0., opts.hmin or 0., target["hmin"]))
             if active and not volumes:
@@ -62,9 +82,6 @@ def _plans(fields, rows, opts, object_ids, targets, hmax, airbox):
         for (volumes, background, length), tags in groups.items():
             plans.append((target, p["SizeMin"], volumes, tags, background, length))
 
-    # Only a domain identifies the owner of its volume. A shared edge
-    # lists all incident owners and cannot identify which owns each tag.
-    names = {row["_tag"]: row["_names"][0] for row in rows if row["level"] == "domain"}
     for row in rows:
         for tag in row["_air_volumes"]:
             names[tag] = "__fullmag_airbox__"

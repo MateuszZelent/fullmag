@@ -92,12 +92,14 @@ def _selection(rows, owner, target):
             return row[mode]
         return mode == "all"
 
-    requested = include | {key for key, row in by_id.items() if accepts(row)}
-    if any(by_id[key]["ambiguous"] for key in requested | exclude):
+    # Manual subtraction moves an ID out of include. Keep its explicit
+    # exclusion in the build report even when no predicate selects it.
+    requested = include | exclude | {key for key, row in by_id.items() if accepts(row)}
+    if any(by_id[key]["ambiguous"] for key in requested):
         raise ValueError("ambiguous CAD selection, rebind the rule to unique entities")
     if not requested - exclude:
         raise ValueError(f"no CAD {level} matched {mode} after exclusions, rebind the rule")
-    return [by_id[k] for k in sorted(requested)], requested & exclude
+    return [by_id[k] for k in sorted(requested)], exclude
 
 
 def select_entities(rows, owner, target):
@@ -310,6 +312,34 @@ def _identity(level, owners, kind, witness):
     return "cad-" + level + "-" + sha256(raw.encode()).hexdigest()[:32]
 
 
+def _point_entity_id(level, owners, kind, witness, fingerprint, placements):
+    """Match sampled curves and vertices in every incident owner's coordinates."""
+    from fullmag.model.geometry import Transform, Translate, rotation_matrix_from_quaternion
+
+    identities = []
+    for owner in owners:
+        body = placements.get(owner)
+        if body is None:
+            identities.append(fingerprint)
+            continue
+        # Undo only outer placements. Transforms inside a Boolean expression
+        # describe its operands and must still affect the intersection.
+        local = witness
+        while isinstance(body, (Transform, Translate)):
+            if isinstance(body, Translate):
+                local = local - body.offset
+                body = body.geometry
+            else:
+                rotation = rotation_matrix_from_quaternion(body.rotation_quat)
+                local = (local - body.translation - body.pivot) @ rotation / body.scale + body.pivot
+                body = body.child
+        identities.append(_identity(level, owners, kind, local))
+    # Keep the original key when all owner frames agree, including at rest.
+    if len(set(identities)) == 1:
+        return identities[0]
+    return _identity(level, owners, identities, [])
+
+
 def _volume_materials(volume_names, labels, materials, region_volumes, regions):
     """Distinguish assigned policies, independent of display names and rule order."""
     overrides = {}
@@ -337,6 +367,8 @@ def collect_entities(gmsh, geometries, volumes, air, object_ids, materials, scal
     if not all(labels.values()) or len(set(labels.values())) != len(labels):
         raise ValueError("ambiguous CAD object identity")
     by_name = {g.geometry_name: g for g in geometries}
+    placements = {labels[name]: body for name, body in by_name.items()
+                  if name in labels and isinstance(body, (Transform, Translate))}
     woodpiles = set()
     for name, body in by_name.items():
         while isinstance(body, (Transform, Translate)):
@@ -404,7 +436,11 @@ def collect_entities(gmsh, geometries, volumes, air, object_ids, materials, scal
                 bounds = np.asarray(model.getBoundingBox(dim, tag)) / scale
                 witness = np.vstack((bounds.reshape(2, 3), center))
             fingerprint = _identity(level, owners, kind, witness)
-            key = _identity(level, owners, crossing_id, []) if crossing_id else fingerprint
+            key = fingerprint
+            if crossing_id:
+                key = _identity(level, owners, crossing_id, [])
+            elif dim <= 1 and placements:
+                key = _point_entity_id(level, owners, kind, witness, fingerprint, placements)
             row = dict(id=key, _fingerprint=fingerprint, object_ids=owners, level=level, angle_deg=angle,
                        intersection=bool(crossing), material=bool(interfaces & surfaces),
                        seam=bool(seam), ambiguous=False, _names=names, _tag=tag, _dim=dim,

@@ -68,7 +68,7 @@ BROWSER_IMAGE_DIGESTS_BY_VERSION = {
 }
 RESULT_SCHEMA = "fullmag.docker-dev-browser-qa-result.v1"
 AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
-WOODPILE_RESULT_SCHEMA = "fullmag.docker-dev-woodpile-result.v1"
+WOODPILE_RESULT_SCHEMA = "fullmag.docker-dev-woodpile-result.v2"
 WOODPILE_SOURCES = {
     "runner": "apps/control-room/scripts/check-woodpile-browser.mjs",
     "inspector": "apps/control-room/scripts/smoke-inspector.mjs",
@@ -3115,10 +3115,14 @@ def _validate_woodpile_cad(cad):
             or len(set(patches.values())) != 3):
         raise BuildControlError("Woodpile CAD pointer states need three distinct rendered patches")
 
-    # The excluded manual ID is absent from the requested set. There is only
-    # one expected hit. These are sample counts, not a local refinement ratio:
-    # the previous generation measured a crossing, not the same CAD arc.
-    coverage = dict(expected=1, found=1, excluded=0, applied=1, measured=1, unmeasured=0, complete=True)
+    returned = cad.get("after_tab_switch")
+    if (not isinstance(returned, dict) or returned.get("selected") != [cad["selected"]]
+            or type(returned.get("zones")) is not int or returned["zones"] != cad["zones"]
+            or returned.get("visible") is not True or returned.get("context_lost") is not False
+            or any(not _woodpile_count(returned.get(k)) for k in ("width", "height"))):
+        raise BuildControlError("Woodpile CAD selection or WebGL preview was lost on return to 3D")
+    # Both IDs must be accounted for. Only the included arc is sampled.
+    coverage = dict(expected=2, found=2, excluded=1, applied=1, measured=1, unmeasured=0, complete=True)
     if (cad.get("measurement_status") != "measured" or canonical(cad.get("coverage")) != canonical(coverage)
             or not all(_woodpile_count(cad.get(k)) for k in ("count", "magnetic_count", "air_count"))
             or cad["count"] != cad["magnetic_count"] + cad["air_count"]

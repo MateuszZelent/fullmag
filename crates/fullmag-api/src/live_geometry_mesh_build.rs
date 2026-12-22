@@ -606,6 +606,10 @@ fn mesh_input_sha256(scene: &SceneDocument, payload: &Value) -> String {
         "payload": payload,
         "authored_topology": crate::scene_mesh_signature(scene),
     });
+    // Match Python's _fem_shared_domain_cache_document for local CAD rules.
+    if has_cad_selection(scene) {
+        input["cad_selection_policy"] = json!("owner_sizing.v2");
+    }
     // Keep this discriminator aligned with Python's _region_geometry_cache_contract.
     if scene.objects.iter().flat_map(|object| &object.regions).any(|region| {
         region.enabled && (region.mesh_policy.is_some()
@@ -2038,6 +2042,30 @@ mod tests {
         assert_eq!(catalog["object_regions"][0]["material_overrides"][0]["parameter"], "alpha");
         for key in ["geometries", "geometry_object_ids", "geometry_material_ids", "object_regions"] {
             assert_eq!(catalog[key], build[key]);
+        }
+        // A pre-fix binding may resolve a translated manual edge to its old
+        // world position or use one common ramp for two incident materials.
+        let mut cad_only = scene.clone();
+        cad_only.objects[0].regions.clear();
+        for enabled in [true, false] {
+            cad_only.objects[0].object_mesh.as_mut().unwrap().size_fields[0].params["enabled"] =
+                json!(enabled);
+            let input = geometry_only_mesh_payload(&cad_only).unwrap();
+            let legacy = json!({
+                "schema_version": GEOMETRY_INPUT_BINDING_SCHEMA,
+                "payload": &input,
+                "authored_topology": crate::scene_mesh_signature(&cad_only),
+            });
+            let expected = if enabled {
+                let mut versioned = legacy.clone();
+                versioned["cad_selection_policy"] = json!("owner_sizing.v2");
+                versioned
+            } else {
+                legacy.clone()
+            };
+            let digest = mesh_input_sha256(&cad_only, &input);
+            assert_eq!(digest, fullmag_session::canonical_json_sha256(&expected));
+            assert_eq!(digest != fullmag_session::canonical_json_sha256(&legacy), enabled);
         }
         let bound = crate::scene_mesh_signature(&scene);
         let overrides = std::mem::take(&mut scene.objects[0].regions[0].material_overrides);
