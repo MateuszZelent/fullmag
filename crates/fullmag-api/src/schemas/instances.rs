@@ -10,6 +10,10 @@ pub struct InstanceSessionSummary {
     pub name: String,
     pub status: String,
     pub current: bool,
+    #[serde(default)]
+    pub has_thumbnail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_revision: Option<String>,
 }
 
 /// A Fullmag instance answering on one loopback port.

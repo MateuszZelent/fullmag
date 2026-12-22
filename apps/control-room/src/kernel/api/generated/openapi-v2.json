@@ -23387,6 +23387,9 @@
           "current": {
             "type": "boolean"
           },
+          "has_thumbnail": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -23395,6 +23398,12 @@
           },
           "status": {
             "type": "string"
+          },
+          "thumbnail_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -55212,6 +55221,10 @@
           "current": {
             "type": "boolean"
           },
+          "has_thumbnail": {
+            "description": "True when `GET /v2/sessions/{session_id}/thumbnail` can return a 3D PNG preview.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -55234,6 +55247,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "thumbnail_revision": {
+            "description": "Opaque revision tag that changes whenever the preview image or geometry changes.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -55241,6 +55261,50 @@
           "name",
           "status",
           "current"
+        ],
+        "type": "object"
+      },
+      "SessionThumbnailUploadRequest": {
+        "properties": {
+          "colouring": {
+            "description": "Colour mapping active in the viewport when captured (`hsl-sphere`, `mz-diverging`, `scalar-viridis`, or `none`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "png_base64": {
+            "description": "Base64-encoded PNG image (at most 256 KiB decoded).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "png_base64"
+        ],
+        "type": "object"
+      },
+      "SessionThumbnailUploadResponse": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "colouring": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "thumbnail_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha256",
+          "thumbnail_revision",
+          "colouring",
+          "bytes"
         ],
         "type": "object"
       },
@@ -111126,6 +111190,110 @@
         ]
       }
     },
+    "/v2/sessions/current/thumbnail": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_thumbnail",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {}
+            },
+            "description": "3D structure PNG preview of the session"
+          },
+          "304": {
+            "description": "The preview did not change (ETag matched)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active session or no renderable 3D geometry"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "put": {
+        "operationId": "sessions_put_sessions_current_thumbnail",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionThumbnailUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionThumbnailUploadResponse"
+                }
+              }
+            },
+            "description": "Stored client WebGL 3D thumbnail for the session"
+          },
+          "400": {
+            "description": "Invalid base64 PNG or colouring"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active session"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/current/visualization/client-acks": {
       "get": {
         "operationId": "visualization_get_sessions_current_visualization_client_acks",
@@ -146373,6 +146541,128 @@
           },
           "404": {
             "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/thumbnail": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_thumbnail",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {}
+            },
+            "description": "3D structure PNG preview of the session"
+          },
+          "304": {
+            "description": "The preview did not change (ETag matched)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active session or no renderable 3D geometry"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "put": {
+        "operationId": "sessions_put_sessions_session_id_thumbnail",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionThumbnailUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionThumbnailUploadResponse"
+                }
+              }
+            },
+            "description": "Stored client WebGL 3D thumbnail for the session"
+          },
+          "400": {
+            "description": "Invalid base64 PNG or colouring"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active session"
           }
         },
         "tags": [

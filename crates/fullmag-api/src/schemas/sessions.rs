@@ -85,6 +85,29 @@ pub struct SessionSummaryResource {
     pub session_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_scope: Option<String>,
+    /// True when `GET /v2/sessions/{session_id}/thumbnail` can return a 3D PNG preview.
+    #[serde(default)]
+    pub has_thumbnail: bool,
+    /// Opaque revision tag that changes whenever the preview image or geometry changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SessionThumbnailUploadRequest {
+    /// Base64-encoded PNG image (at most 256 KiB decoded).
+    pub png_base64: String,
+    /// Colour mapping active in the viewport when captured (`hsl-sphere`, `mz-diverging`, `scalar-viridis`, or `none`).
+    #[serde(default)]
+    pub colouring: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SessionThumbnailUploadResponse {
+    pub sha256: String,
+    pub thumbnail_revision: String,
+    pub colouring: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

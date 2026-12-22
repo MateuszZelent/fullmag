@@ -2981,11 +2981,13 @@ SessionSummaryResource = TypedDict(
     'SessionSummaryResource',
     {
         'current': 'bool',
+        'has_thumbnail': 'bool',
         'name': 'str',
         'session_epoch': 'Optional[int]',
         'session_id': 'str',
         'session_scope': 'Optional[str]',
         'status': 'str',
+        'thumbnail_revision': 'Optional[str]',
     },
     total=False,
 )

@@ -303,6 +303,9 @@ pub(crate) struct LiveSessionContext {
         Arc<std::sync::Mutex<HashMap<(String, u64), ActiveGeometryMeshBuildHandle>>>,
     /// Monotonic revision of user-managed files in this session's dedicated `session_dir`.
     pub session_files_revision: Arc<AtomicU64>,
+    /// Cached 3D preview thumbnail (client WebGL capture or server-rendered geometry).
+    pub session_thumbnail:
+        Arc<RwLock<Option<crate::router_v2::handlers::sessions::thumbnail::StoredSessionThumbnail>>>,
 }
 
 impl LiveSessionContext {
@@ -385,6 +388,7 @@ impl LiveSessionContext {
             active_gpu_reservation_target: Arc::new(RwLock::new(None)),
             active_geometry_mesh_builds: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_files_revision: Arc::new(AtomicU64::new(0)),
+            session_thumbnail: Arc::new(RwLock::new(None)),
         }
     }
 
