@@ -91,6 +91,13 @@ bool transported_bb_secant(
     std::vector<double> &transported_step,
     std::vector<double> &transported_gradient_difference);
 
+// One scalar per CPU PG-BB direction, before the first Armijo trial.
+double pgbb_angle_limited_step(
+    const Context &ctx,
+    const std::vector<double> &accepted_m,
+    const std::vector<double> &direction,
+    double proposal);
+
 std::vector<double> negative_field(const std::vector<double> &field_xyz);
 
 bool exchange_mass_preconditioned_gradient(

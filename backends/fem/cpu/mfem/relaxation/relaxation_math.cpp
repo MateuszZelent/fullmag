@@ -889,6 +889,51 @@ bool transported_bb_secant(
         finite(transported_gradient_difference);
 }
 
+double pgbb_angle_limited_step(
+    const Context &ctx,
+    const std::vector<double> &accepted_m,
+    const std::vector<double> &direction,
+    double proposal)
+{
+    const size_t nodes = accepted_m.size() / 3u;
+    if (!std::isfinite(proposal) || proposal <= 0.0 ||
+        accepted_m.empty() || accepted_m.size() % 3u != 0u ||
+        direction.size() != accepted_m.size() ||
+        (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask.size() != nodes) ||
+        (ctx.frozen_spins.enabled() && ctx.frozen_spins.mask().size() != nodes)) {
+        return invalid_metric_value();
+    }
+
+    // Relative to |m|, the transverse increment is at most step * speed
+    // and the longitudinal component is at least 1 - step * inward.
+    // Include the small radial residual of the computed tangent projection.
+    double max_speed_sq = 0.0;
+    double max_inward = 0.0;
+    for (size_t node = 0; node < nodes; ++node) {
+        if (!magnetic_node(ctx, node) ||
+            (ctx.frozen_spins.enabled() && ctx.frozen_spins.mask()[node] != 0u)) {
+            continue;
+        }
+        const size_t base = 3u * node;
+        const double norm_sq = dot3(accepted_m, accepted_m, base);
+        if (!std::isfinite(norm_sq) || norm_sq <= 0.0) {
+            return invalid_metric_value();
+        }
+        const double inv = 1.0 / norm_sq;
+        const double speed_sq = dot3(direction, direction, base) * inv;
+        const double inward = -dot3(accepted_m, direction, base) * inv;
+        if (!std::isfinite(speed_sq) || !std::isfinite(inward)) {
+            return invalid_metric_value();
+        }
+        max_speed_sq = std::max(max_speed_sq, speed_sq);
+        max_inward = std::max(max_inward, inward);
+    }
+    constexpr double max_angle_rad = 0.25;
+    const double tangent = std::tan(max_angle_rad - 64.0 * std::numeric_limits<double>::epsilon());
+    const double rate = std::sqrt(max_speed_sq) + tangent * max_inward;
+    return rate * proposal <= tangent ? proposal : tangent / rate;
+}
+
 std::vector<double> negative_field(const std::vector<double> &field_xyz)
 {
     std::vector<double> result(field_xyz.size(), 0.0);

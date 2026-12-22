@@ -166,6 +166,7 @@ void PgbbRawGradientRestart::record_changed_rejection(
 
 bool PgbbRawGradientRestart::try_raw_gradient_restart(
     const Context &ctx,
+    const std::vector<double> &previous_m,
     const std::vector<double> &gradient,
     std::vector<double> &direction,
     double &direction_dot_gradient,
@@ -184,9 +185,15 @@ bool PgbbRawGradientRestart::try_raw_gradient_restart(
     if (!std::isfinite(slope) || slope >= 0.0) {
         return false;
     }
+    // The last rejected trial may still be installed in ctx.state.
+    const double step = relaxation::pgbb_angle_limited_step(
+        ctx, previous_m, raw, initial_step_);
+    if (!std::isfinite(step) || step <= 0.0) {
+        return false;
+    }
     direction.swap(raw);
     direction_dot_gradient = slope;
-    trial_step = initial_step_;
+    trial_step = step;
     backtracks = 0;
     restarted_ = true;
     return true;
@@ -324,6 +331,17 @@ int run_projected_gradient_bb_step(
             "projected-gradient BB relaxation produced a non-finite or non-descent direction";
         return FULLMAG_FEM_ERR_INTERNAL;
     }
+    // Keep the original proposal for a possible raw-gradient restart.
+    PgbbRawGradientRestart restart(used_exchange_preconditioner, trial_step);
+    {
+        ScopedPhaseTimer timer(&profile_stats.relaxation_metric_wall_time_ns);
+        trial_step = relaxation::pgbb_angle_limited_step(
+            ctx, previous_m, descent_direction, trial_step);
+    }
+    if (!std::isfinite(trial_step) || trial_step <= 0.0) {
+        error = "projected-gradient BB could not bound the trial rotation";
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
     fullmag_fem_step_stats trial_stats{};
     std::vector<double> trial_m;
     int status = FULLMAG_FEM_OK;
@@ -333,7 +351,6 @@ int run_projected_gradient_bb_step(
     relaxation::EnergyDifference accepted_direct_difference;
     double accepted_armijo_increment_rhs_j = 0.0;
     double last_armijo_increment_rhs_j = 0.0;
-    PgbbRawGradientRestart restart(used_exchange_preconditioner, trial_step);
     bool every_permitted_trial_unchanged = true;
     bool refined_evaluation = false;
     while (true) {
@@ -435,7 +452,7 @@ int run_projected_gradient_bb_step(
             // Every trial retracts from previous_m and uses the saved accepted
             // fields. upload_and_snapshot starts each Poisson solve from zero.
             if (!ctx.interrupt.step_interrupted && restart.try_raw_gradient_restart(
-                    ctx, previous_gradient, descent_direction, direction_dot_gradient,
+                    ctx, previous_m, previous_gradient, descent_direction, direction_dot_gradient,
                     trial_step, backtracks)) {
                 last_direct_difference = {};
                 last_armijo_increment_rhs_j = 0.0;

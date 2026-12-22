@@ -11,9 +11,11 @@
   "equations": [
     {
       "id": "fem-cpu-pgbb-raw-restart",
-      "symbols": ["p", "g", "lambda", "lambda_0"],
-      "sources": ["cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbDirection", "cpuPgbbRestartTest"]
+      "symbols": ["p", "g", "lambda", "lambda_0", "turn_step"],
+      "sources": ["cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbDirection", "cpuPgbbAngle", "cpuPgbbRestartTest"]
     },
+    {"id": "fem-cpu-pgbb-angle", "symbols": ["turn_state", "turn_search", "turn_speed", "turn_inward", "turn_tangent", "turn_eps", "turn_limit", "turn_step", "lambda", "lambda_0"], "sources": ["cpuPgbbAngle", "cpuPgbbRetraction", "cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbRestartTest"]},
+    {"id": "fem-cpu-pgbb-well", "symbols": ["turn_polar", "turn_Hsw", "turn_Ku", "turn_M", "turn_reduced", "mu0"], "sources": ["cpuPgbbRestartTest", "cpuPgbbAngle", "cpuPgbbStep"]},
     {
       "id": "fdm-cuda-fp32-armijo-budget",
       "symbols": ["epsilon_E_single", "epsilon_f32", "E"],
@@ -34,6 +36,19 @@
     {"id": "p", "latex": "\\mathbf p", "meaning": "direct-minimizer search direction", "si_unit": "\\mathrm{A\\,m^{-1}}"},
     {"id": "g", "latex": "\\mathbf g", "meaning": "tangent field gradient", "si_unit": "\\mathrm{A\\,m^{-1}}"},
     {"id": "lambda_0", "latex": "\\lambda_0", "meaning": "bounded initial PG-BB step of the current iteration", "si_unit": "\\mathrm{m\\,A^{-1}}"},
+    {"id": "turn_state", "latex": "\\mathbf m_i", "meaning": "stored direction at a free magnetic control", "si_unit": "1"},
+    {"id": "turn_search", "latex": "\\mathbf p_i", "meaning": "search direction at that control", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_speed", "latex": "D_{\\rm p}", "meaning": "maximum relative direction norm", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_inward", "latex": "B_{\\rm in}", "meaning": "maximum inward radial rate", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_tangent", "latex": "T_{\\rm cap}", "meaning": "tangent of the guarded angular limit", "si_unit": "1"},
+    {"id": "turn_eps", "latex": "\\varepsilon_{64}", "meaning": "binary64 machine epsilon", "si_unit": "1"},
+    {"id": "turn_limit", "latex": "\\theta_{\\max}", "meaning": "maximum trial rotation per free control", "si_unit": "\\mathrm{rad}"},
+    {"id": "turn_step", "latex": "\\lambda_{\\rm cap}", "meaning": "direction-specific upper bound on the trial step", "si_unit": "\\mathrm{m\\,A^{-1}}"},
+    {"id": "turn_polar", "latex": "\\theta", "meaning": "signed planar angle from the positive easy axis", "si_unit": "\\mathrm{rad}"},
+    {"id": "turn_Hsw", "latex": "H_{\\rm sw}", "meaning": "easy-axis switching field magnitude", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_Ku", "latex": "K_u", "meaning": "first-order uniaxial anisotropy constant", "si_unit": "\\mathrm{J\\,m^{-3}}"},
+    {"id": "turn_M", "latex": "M_s", "meaning": "uniform saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_reduced", "latex": "e(\\theta)", "meaning": "energy density divided by the switching field energy density", "si_unit": "1"},
     {"id": "epsilon_E_single", "latex": "\\varepsilon_{E,\\mathrm{single}}", "meaning": "FP32 CUDA absolute energy roundoff budget", "si_unit": "\\mathrm{J}"},
     {"id": "epsilon_f32", "latex": "\\varepsilon_{\\mathrm{f32}}", "meaning": "float32 machine epsilon", "si_unit": "1"},
     {"id": "E", "latex": "E", "meaning": "total conservative energy", "si_unit": "\\mathrm{J}"},
@@ -68,11 +83,13 @@
       "symbol": "exchange_mass_preconditioned_gradient",
       "responsibility": "Identifies an actual exchange-mass solve or a raw direction."
     },
+    {"id": "cpuPgbbAngle", "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp", "symbol": "pgbb_angle_limited_step", "responsibility": "Limits both CPU PG-BB searches by the largest free-control rotation."},
+    {"id": "cpuPgbbRetraction", "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.hpp", "symbol": "retracted_step_into", "responsibility": "Declares the normalized affine trial used by both minimizers."},
     {
       "id": "cpuPgbbRestartTest",
       "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
       "symbol": "main",
-      "responsibility": "Calls pgbb_raw_restart_requires_non_descending_changed_chords for both CPU control layouts."
+      "responsibility": "Tests restart and angular bounds for both orders, plus the P1 Stoner–Wohlfarth well."
     },
     {
       "id": "adaptive-timestep-authoring",

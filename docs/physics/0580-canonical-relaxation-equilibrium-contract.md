@@ -368,6 +368,19 @@ for a lane, that lane rejects Oersted during relaxation.
 | $E$ | total conservative energy | $\mathrm{J}$ |
 | $\mathbf g$ | tangent field gradient | $\mathrm{A\,m^{-1}}$ |
 | $\mathbf p$ | direct-minimizer search direction | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf m_i$ | stored direction at a free magnetic control | $1$ |
+| $\mathbf p_i$ | search direction at that control | $\mathrm{A\,m^{-1}}$ |
+| $D_{\rm p}$ | maximum relative direction norm | $\mathrm{A\,m^{-1}}$ |
+| $B_{\rm in}$ | maximum inward radial rate | $\mathrm{A\,m^{-1}}$ |
+| $T_{\rm cap}$ | tangent of the guarded angular limit | $1$ |
+| $\varepsilon_{64}$ | binary64 machine epsilon | $1$ |
+| $\theta_{\max}$ | maximum trial rotation per free control | $\mathrm{rad}$ |
+| $\lambda_{\rm cap}$ | direction-specific upper bound on the trial step | $\mathrm{m\,A^{-1}}$ |
+| $\theta$ | signed planar angle from the positive easy axis | $\mathrm{rad}$ |
+| $H_{\rm sw}$ | easy-axis switching field magnitude | $\mathrm{A\,m^{-1}}$ |
+| $K_u$ | first-order uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
+| $M_s$ | uniform saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $e(\theta)$ | energy density divided by the switching field energy density | $1$ |
 | $\lambda_0$ | bounded initial PG-BB step of the current iteration | $\mathrm{m\,A^{-1}}$ |
 | `lambda` ($\lambda$) | direct-minimizer line-search step | $\mathrm{m\,A^{-1}}$ |
 | $V_i$ | nodal/cell integration weight | $\mathrm{m^3}$ |
@@ -526,6 +539,53 @@ tangential energy decrease. Halving the step also reduces that decrease.
 A different search direction can yield a descending stored chord, although
 there is no guarantee that one exists.
 
+**Bound the first trial in each direction.** On FEM CPU PG-BB, use one
+scalar step for all free P1 or Bernstein P2 magnetic controls. Include
+edge controls and omit air, zero-moment controls excluded by the magnetic
+mask or material policy, and frozen spins. Apply the bound after the
+descent guard chooses the direction, including a direct fallback to the
+raw gradient. The exchange-mass solve still receives the sanitized BB
+proposal $\lambda_0$ and applies its own bounds. With $\varepsilon_{64}=2^{-52}$, take
+
+```{math}
+:label: fem-cpu-pgbb-angle
+
+\begin{aligned}
+D_{\rm p} &= \max_i\frac{\lVert\mathbf p_i\rVert}{\lVert\mathbf m_i\rVert},
+&
+B_{\rm in} &= \max_i\max\left(0,-\frac{\mathbf m_i\cdot\mathbf p_i}
+                                         {\mathbf m_i\cdot\mathbf m_i}\right),\\
+\theta_{\max}&=0.25\ \mathrm{rad},
+&
+T_{\rm cap}&=\tan(\theta_{\max}-64\varepsilon_{64}),\\
+\lambda_{\rm cap}&=\frac{T_{\rm cap}}{D_{\rm p}+T_{\rm cap}B_{\rm in}},
+&
+\lambda&=\min(\lambda_0,\lambda_{\rm cap}).
+\end{aligned}
+```
+
+The transverse increment divided by the stored length is at most
+$\lambda D_{\rm p}$. The longitudinal component after adding the increment is
+at least $1-\lambda B_{\rm in}$ in the same units. At the stated bound
+this denominator is positive and the ratio is at most $T_{\rm cap}$.
+Normalization preserves that angle. For an exactly tangent direction
+$B_{\rm in}=0$ and the largest turn is $\arctan(\lambda D_{\rm p})$. The small
+binary64 margin guards against rounding in the dot products, quotient
+and normalization for nearly unit inputs. The exact geometric bound assumes
+real arithmetic. Floating-point verification requires measuring the stored
+turn in the native regression. Invalid active data or a nonfinite squared rate preclude a
+trial. A zero direction would keep the proposal, but already fails the
+strict descent test.
+
+The cap may take the trial below the lower bound used for the BB proposal.
+Subsequent halvings stay below it. Clipping consumes no rejection and
+provides no acceptance or stationarity evidence. The realized chord must
+pass the same direct Armijo test. NCG uses the same retraction and
+acceptance rule with its existing volume-norm proposal and restart policy.
+This angular bound is local to CPU PG-BB. It neither constrains the length
+of a complete trajectory nor guarantees preservation of an arbitrary
+energy barrier.
+
 The CPU/MFEM P1 and P2 line search permits one retry per accepted-state
 iteration. The first direction must come from the exchange-mass
 preconditioner. Exhaust its initial trial and 20 halvings. At least one trial
@@ -535,14 +595,15 @@ finite direct-energy interval. A zero scaled threshold, a descending chord
 with insufficient or uncertain decrease, invalid data or interruption
 precludes this retry. A raw first direction also precludes it.
 
-Reuse the accepted coefficients, fields and tangent gradient. Reset the
-trial step and replace the direction only when it changes and has a finite,
-strictly negative energy-weighted slope.
+Reuse the accepted coefficients, fields and tangent gradient. Replace the
+direction only when it changes and has a finite, strictly negative
+energy-weighted slope. Recompute $\lambda_{\rm cap}$ for the new direction
+at the accepted state and start again from the original BB proposal.
 
 ```{math}
 :label: fem-cpu-pgbb-raw-restart
 
-\mathbf p=-\mathbf g,\qquad \lambda=\lambda_0.
+\mathbf p=-\mathbf g,\qquad \lambda=\min(\lambda_0,\lambda_{\rm cap}).
 ```
 
 The same active mask, frozen constraints, retraction, zero-start field
@@ -969,6 +1030,36 @@ forbidden.
   restored state on failure and the configured torque in A/m independently
   of the restart. A failed search does not certify equilibrium for FMR.
 
+**CPU PG-BB angle regressions.** In
+`fem_relaxation_energy_derivative_contract` require a transverse uniform
+field of $10^6\ \mathrm{A\,m^{-1}}$ on one magnetic Tet4 to activate the
+cap in the first accepted step for both orders. Check every free control
+and the direct proof. A separate raw-restart case makes an edge control
+dominant and checks both a tighter limit and a return to the original
+proposal. These native checks still require execution.
+
+For the P1 Stoner–Wohlfarth control, use a positive easy axis along $x$,
+exchange, no demagnetization and a reverse field of magnitude
+$0.95 H_{\rm sw}$, with $H_{\rm sw}=10^6\ \mathrm{A\,m^{-1}}$.
+A uniform magnetization has zero exchange energy. Dividing the sum of
+uniaxial and Zeeman densities by $\mu_0 M_s H_{\rm sw}$ gives
+
+```{math}
+:label: fem-cpu-pgbb-well
+
+H_{\rm sw}=\frac{2K_u}{\mu_0M_s},\qquad
+e(\theta)=-\tfrac12\cos^2\theta+0.95\cos\theta.
+```
+
+The derivative $\sin\theta(\cos\theta-0.95)$ puts the saddle at
+$\cos\theta=0.95$. Start at $0.25\ \mathrm{rad}$ and propose
+$10^{-3}\ \mathrm{m\,A^{-1}}$. The uncapped tangent proposal crosses
+the opposite saddle. This does not imply it would pass Armijo. Require
+the first accepted bounded step to lower the energy and approach the
+positive axis within $10^{-7}\ \mathrm{rad}$ inside this metastable well.
+The test covers this field, orientation and initial condition only.
+P2 currently excludes uniaxial anisotropy.
+
 ### 5.4 Managed runtime gates
 
 FEM/MFEM/CUDA proof uses repository container recipes. The final qualification
@@ -1063,7 +1154,9 @@ from the current runs.
 | `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbStep` / `run_projected_gradient_bb_step` | Runs both directions against the same accepted CPU state and Armijo proof. |
 | `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbRestart` / `try_raw_gradient_restart` | Checks eligibility, changes direction once and resets the step. |
 | `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `cpuPgbbDirection` / `exchange_mass_preconditioned_gradient` | Identifies an actual exchange-mass solve or a raw direction. |
-| `backends/fem/tests/relaxation_energy_derivative_contract.cpp` | `cpuPgbbRestartTest` / `main` | Calls pgbb_raw_restart_requires_non_descending_changed_chords for both CPU control layouts. |
+| `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `cpuPgbbAngle` / `pgbb_angle_limited_step` | Limits both CPU PG-BB searches by the largest free-control rotation. |
+| `backends/fem/cpu/mfem/relaxation/relaxation_math.hpp` | `cpuPgbbRetraction` / `retracted_step_into` | Declares the normalized affine trial used by both minimizers. |
+| `backends/fem/tests/relaxation_energy_derivative_contract.cpp` | `cpuPgbbRestartTest` / `main` | Tests restart and angular bounds for both orders, plus the P1 Stoner–Wohlfarth well. |
 | `backends/fem/src/armijo_failure.hpp` | `femArmijoFailure` / `armijo_failure_summary` | Explains a rejected FEM trial without changing acceptance. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordRegression` / `armijo_uses_representable_retraction_chord` | Checks the stored chord against the analytic step. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `fp32ArmijoRegression` / `single_precision_armijo_uses_bounded_energy_roundoff_budget` | Guards single-vs-double acceptance semantics. |
@@ -1091,3 +1184,6 @@ from the current runs.
    https://mumax.github.io/api.html.
 6. NIST OOMMF User's Guide, `Oxs_MinDriver` and `Oxs_TimeDriver` stopping
    semantics, https://math.nist.gov/oommf/doc/userguide12b2/userguide.pdf.
+7. E. C. Stoner and E. P. Wohlfarth, “A mechanism of magnetic hysteresis in
+   heterogeneous alloys,” *Phil. Trans. R. Soc. A* 240 (1948),
+   [doi 10.1098/rsta.1948.0007](https://doi.org/10.1098/rsta.1948.0007).

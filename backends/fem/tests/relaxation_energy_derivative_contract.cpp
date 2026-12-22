@@ -1790,6 +1790,162 @@ void representable_chord_armijo_matches_the_fp_retraction()
 #endif
 }
 
+void pgbb_angle_limit_uses_free_controls_and_resets_on_restart()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    constexpr double proposal = 1.e-6;
+    for (const size_t controls : {4u, 10u}) {
+        // One magnetic Tet4 plus one inactive control. In P2 the largest
+        // direction belongs to the last edge control, not a vertex.
+        Context ctx;
+        ctx.mesh.magnetic_node_mask.assign(controls + 1, 1u);
+        ctx.mesh.magnetic_node_mask.back() = 0u;
+        ctx.material_fields.Ms_field.assign(controls + 1, 6.e5);
+        ctx.integration_weights.mfem_lumped_mass.assign(controls + 1, kTetVolume / controls);
+        ctx.integration_weights.mfem_lumped_mass.back() = 0.0;
+        std::vector<double> m(3 * (controls + 1), 0.0);
+        std::vector<double> direction(m.size(), 0.0);
+        for (size_t i = 0; i < controls; ++i) {
+            m[3 * i] = 1.0;
+            direction[3 * i + 1] = 1.e3;
+        }
+        direction.back() = 1.e10;
+        if (controls == 4u) {
+            const uint8_t frozen[] = {1, 0, 0, 0, 0};
+            std::string error;
+            const bool installed = ctx.frozen_spins.import_descriptor(
+                frozen, 5, m.data(), m.size(), 5, 4, "angle", error);
+            check(installed, "angle fixture frozen spin: " + error);
+            direction[1] = 1.e9;
+        }
+        check(pgbb_angle_limited_step(ctx, m, direction, proposal) == proposal,
+              "air and frozen controls must not clip a small PG-BB proposal");
+
+        const size_t last = 3 * (controls - 1);
+        direction[7] = 5.e5;
+        direction[last + 1] = 1.e6;
+        const double first = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        const auto trial = retracted_step(ctx, m, direction, first);
+        const double turn = std::atan2(trial[last + 1], trial[last]);
+        check(turn <= 0.25 && turn > 0.25 - 1.e-12 &&
+                  std::abs(std::atan2(trial[4], trial[3]) - std::atan(1.e3 * first)) < 1.e-14,
+              "one scalar must cap the fastest mobile control and preserve the search direction");
+        check(pgbb_angle_limited_step(ctx, m, direction, first * 0.5) == first * 0.5,
+              "backtracking must never raise the step");
+        // A restart is calculated against m, even when the last rejected
+        // trial is still installed in the native Context.
+        ctx.state.m_xyz = trial;
+        for (double speed : {1.e3, 4.e6}) {
+            std::vector<double> g(m.size(), 0.0);
+            // The raw direction at control 2 opposes the rejected turn.
+            // Using that trial as the base would add a false inward rate.
+            g[7] = 0.5 * speed;
+            g[last + 1] = -speed;
+            auto p = direction;
+            double dot = energy_weighted_dot_fields(ctx, p, g);
+            uint32_t halves = kProjectedGradientMaxBacktracks;
+            double step = std::ldexp(first, -static_cast<int>(halves));
+            PgbbRawGradientRestart restart(true, proposal);
+            restart.record_changed_rejection({1.e-35, 1.e-32, 1.e-46}, 1.e-39);
+            check(restart.try_raw_gradient_restart(ctx, m, g, p, dot, step, halves) &&
+                      halves == 0 && p == negative_field(g) && dot < 0.0,
+                  "PG-BB must restart with the raw direction and a new trial budget");
+            const auto retry = retracted_step(ctx, m, p, step);
+            const double angle = std::atan2(retry[last + 1], retry[last]);
+            check(angle <= 0.25 && (speed == 1.e3 ? step == proposal :
+                      step < first && angle > 0.25 - 1.e-12),
+                  "raw direction must have its own cap from the original BB proposal");
+        }
+        direction[last] = -2.e5;
+        const double inward = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        const auto skew = retracted_step(ctx, m, direction, inward);
+        check(inward < first && std::atan2(skew[last + 1], skew[last]) <= 0.25,
+              "an inward residual must not enlarge the retracted rotation");
+        direction[last] = 0.0;
+        direction[last + 1] = 1.e18;
+        const double tiny = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        check(tiny > 0.0 && tiny < kMinStepSize && std::atan(tiny * 1.e18) <= 0.25,
+              "the lower BB proposal bound cannot override the angle cap");
+        direction[last + 1] = std::numeric_limits<double>::quiet_NaN();
+        check(!std::isfinite(pgbb_angle_limited_step(ctx, m, direction, proposal)),
+              "nonfinite mobile directions must not produce a trial");
+    }
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+void pgbb_angle_limit_on_one_tet_and_stoner_wohlfarth_well()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    // P2 supports exchange and Zeeman. The uniaxial macrospin is P1 only.
+    const auto run = [](unsigned order, bool uniaxial) {
+        constexpr double field = 1.e6; // A/m, also H_sw for field opposite the easy axis
+        constexpr double reduced = 0.95;
+        const double theta = uniaxial ? 0.25 : 0.0;
+        const size_t controls = order == 2 ? 10u : 4u;
+        std::vector<double> m;
+        for (size_t i = 0; i < controls; ++i) {
+            m.insert(m.end(), {std::cos(theta), std::sin(theta), 0.0});
+        }
+        auto plan = plan_for(Interaction::Zeeman, m);
+        plan.fe_order = order;
+        plan.ms_field = nullptr;
+        plan.ms_field_len = 0;
+        plan.enable_exchange = 1;
+        plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+        plan.external_field_am[0] = uniaxial ? -reduced * field : 0.0;
+        plan.external_field_am[1] = uniaxial ? 0.0 : field;
+        plan.external_field_am[2] = 0.0;
+        if (uniaxial) {
+            plan.has_uniaxial_anisotropy = 1;
+            plan.anisotropy_axis[0] = 1.0;
+            plan.uniaxial_anisotropy_constant =
+                0.5 * kMu0 * plan.material.saturation_magnetisation * field;
+            // The unbounded tangent proposal crosses the opposite saddle.
+            // This says nothing about whether Armijo would accept it.
+            const double raw = theta - std::atan(kMaxStepSize * field *
+                (std::cos(theta) - reduced) * std::sin(theta));
+            check(std::cos(theta) > reduced && std::cos(raw) < reduced,
+                  "SW test must exercise an overlarge proposal inside the metastable well");
+        }
+        Context ctx;
+        std::string error;
+        const bool ready = initialize_backend_runtime(ctx, plan, error);
+        check(ready, "PG-BB angle fixture initialization: " + error);
+        ctx.relaxation.step_size = uniaxial ? kMaxStepSize : kDefaultStepSize;
+        fullmag_fem_step_stats stats{};
+        const int status = run_projected_gradient_bb_step(ctx, stats, error);
+        check(status == FULLMAG_FEM_OK, "PG-BB angle step: " + error);
+        const auto &proof = ctx.relaxation.accepted_energy_proof;
+        check(stats.step == 1 && stats.rejected_attempts == 0 &&
+                  ctx.state.m_xyz.size() == m.size() && proof.available &&
+                  proof.delta_upper_j <= proof.armijo_rhs_j && proof.armijo_rhs_j < 0.0,
+              "a clipped first trial must independently pass strict direct Armijo");
+        for (size_t i = 0; i < m.size(); i += 3) {
+            const double x = ctx.state.m_xyz[i];
+            const double y = ctx.state.m_xyz[i + 1];
+            const double z = ctx.state.m_xyz[i + 2];
+            const double turn = std::atan2(std::hypot(z, m[i] * y - m[i + 1] * x),
+                                           m[i] * x + m[i + 1] * y);
+            check(turn <= 0.25 && turn > 0.25 - 1.e-7,
+                  "the accepted uniform control must rotate up to the cap");
+            if (uniaxial) {
+                const auto energy = [=](double c) { return -0.5 * c * c + reduced * c; };
+                check(x > reduced && std::hypot(y, z) < 1.e-7 && energy(x) < energy(m[i]),
+                      "P1 SW at 0.95 H_sw must approach +x inside the initial well");
+            } else {
+                check(y > 0.0, "Zeeman field must rotate each control toward +y");
+            }
+        }
+        destroy_backend_runtime(ctx);
+    };
+    run(1, false);
+    run(2, false);
+    run(1, true);
+}
+#endif
+
 void pgbb_raw_restart_requires_non_descending_changed_chords()
 {
     using namespace fullmag::fem;
@@ -1846,12 +2002,12 @@ void pgbb_raw_restart_requires_non_descending_changed_chords()
             if (backtracks == kProjectedGradientMaxBacktracks) {
                 break;
             }
-            check(!restart.try_raw_gradient_restart(ctx, g, direction, slope, step, backtracks),
+            check(!restart.try_raw_gradient_restart(ctx, m, g, direction, slope, step, backtracks),
                   "the initial search must consume its full budget before restart");
             ++backtracks;
             step *= 0.5;
         }
-        check(restart.try_raw_gradient_restart(ctx, g, direction, slope, step, backtracks) &&
+        check(restart.try_raw_gradient_restart(ctx, m, g, direction, slope, step, backtracks) &&
                   restart.restarted() && backtracks == 0 && step == initial_step &&
                   direction == negative_field(g) && slope < 0.0 &&
                   slope == energy_weighted_dot_fields(ctx, direction, g),
@@ -1875,7 +2031,7 @@ void pgbb_raw_restart_requires_non_descending_changed_chords()
             const double original_dot = dot;
             double h = step;
             uint32_t k = backtracks;
-            return !candidate.try_raw_gradient_restart(ctx, g, d, dot, h, k) &&
+            return !candidate.try_raw_gradient_restart(ctx, m, g, d, dot, h, k) &&
                 d == direction && dot == original_dot && h == step && k == backtracks;
         };
         check(rejects(restart), "a raw restart must be single-use");
@@ -3716,6 +3872,10 @@ int main()
     direct_uniaxial_roundoff_bound_retains_denormal_operation_floor();
     representably_nonunit_tangent_projection_is_orthogonal();
     representable_chord_armijo_matches_the_fp_retraction();
+    pgbb_angle_limit_uses_free_controls_and_resets_on_restart();
+#if FULLMAG_HAS_MFEM_STACK
+    pgbb_angle_limit_on_one_tet_and_stoner_wohlfarth_well();
+#endif
     pgbb_raw_restart_requires_non_descending_changed_chords();
     pgbb_stationary_requires_every_permitted_active_trial_to_be_bitwise_unchanged();
     direct_minimizer_stationary_accepts_only_fp64_unrepresentable_energy_intervals();

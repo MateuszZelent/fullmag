@@ -23,6 +23,7 @@ public:
 
     bool try_raw_gradient_restart(
         const Context &ctx,
+        const std::vector<double> &previous_m,
         const std::vector<double> &gradient,
         std::vector<double> &direction,
         double &direction_dot_gradient,
