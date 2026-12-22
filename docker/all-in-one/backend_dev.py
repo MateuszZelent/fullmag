@@ -7235,8 +7235,8 @@ def _maintain_packages(args) -> int:
             try:
                 shared_result = shared.Store(Path(configured)).collect(
                     max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes)
-            except shared.StoreBusy:
-                shared_result = {"state": "deferred-busy", "reason": "another group holds a package claim"}
+            except shared.StoreBusy as error:
+                shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
                 _fail(str(error))
         from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache
