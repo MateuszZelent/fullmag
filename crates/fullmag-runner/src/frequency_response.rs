@@ -650,7 +650,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         let _ = crate::eigen::write_fmr_analysis_artifacts_from_native_sweep_json(
             output_dir,
             plan.frequencies_hz.values_hz.len(),
-            executed.result.status == RunStatus::Cancelled,
+            executed.result.status == crate::types::RunStatus::Cancelled,
         );
         return Ok(executed);
     }
