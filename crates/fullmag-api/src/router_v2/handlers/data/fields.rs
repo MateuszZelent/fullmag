@@ -8389,7 +8389,12 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         )?;
         let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
         let point_count = raw_values.len() / n_comp;
-        let exact_map = if metadata.p2_response {
+        // A compact P1 response may also use a strict subset of the source
+        // vertices. The input map is authoritative, including for playback.
+        let mapped_v3 = run_mesh.is_some() && generation.as_ref().is_some_and(|generation| {
+            generation.commit.content.members.contains_key("response/magnetic_response_sweep.v3.json")
+        });
+        let exact_map = if metadata.p2_response || mapped_v3 {
             let mesh = run_mesh.as_ref().map(|m| (&m.payload, m.topology_fingerprint.as_str()));
             let indices = super::response_source_map::resolve_source_map(
                 mesh, artifact_dir, &frequency_point_path, generation.as_ref(), point_count,
@@ -13466,28 +13471,47 @@ mod tests {
 
     #[test]
     fn response_map_p2_run_scoped_fmvp_projects_only_authenticated_vertices() {
+        assert_run_scoped_response_map(true);
+    }
+
+    #[test]
+    fn response_map_p1_run_scoped_fmvp_uses_verified_nonprefix_map() {
+        assert_run_scoped_response_map(false);
+    }
+
+    fn assert_run_scoped_response_map(p2: bool) {
         use serde_json::json;
 
         let root = tempfile::tempdir().unwrap();
         let mesh = generation_test_mesh();
         let fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&mesh);
-        let map = [1_u64, 3, 5, 9];
+        // Geometry alone would mark all four vertices as magnetic. The
+        // immutable input restricts the samples to vertices 1 and 3.
+        let (map, full_count, indexing, p2_map) = if p2 {
+            (
+                vec![1_u64, 3, 5, 9],
+                10,
+                "bernstein_p2_vertices_then_mfem_edges",
+                Some(format!("sha256:{}", "d".repeat(64))),
+            )
+        } else {
+            (vec![1_u64, 3], 4, "full_domain_node_order", None)
+        };
         let bytes = map.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
         let binding = json!({
-            "full_node_count": 10, "native_node_count": map.len(),
+            "full_node_count": full_count, "native_node_count": map.len(),
             "topology_fingerprint": format!("sha256:{}", "a".repeat(64)),
             "equilibrium_sha256": "b".repeat(64),
             "magnetic_node_indices_sha256": fullmag_session::hex_sha256(&bytes),
         });
         let mut descriptor = binding.clone();
         descriptor["magnetic_node_indices"] = json!(map);
-        let p2_map = format!("sha256:{}", "d".repeat(64));
         let input = json!({
             "schema_version": "fullmag.fem.driven_response_input.v1",
-            "descriptor": descriptor, "equilibrium_verified": false,
+            "descriptor": descriptor, "equilibrium_verified": !p2,
             "source_mesh_identity": {
                 "mesh_generation_id": mesh.generation_id, "topology_fingerprint": fingerprint,
-                "node_count": 4, "indexing": "bernstein_p2_vertices_then_mfem_edges",
+                "node_count": 4, "indexing": indexing,
                 "p2_map_sha256": p2_map,
             },
         });
@@ -13497,16 +13521,23 @@ mod tests {
             "source_mesh_generation_id": mesh.generation_id,
             "source_mesh_topology_fingerprint": fingerprint, "p2_map_sha256": p2_map,
             "component_count": 3, "component_basis": "global_xyz",
-            "complex_pair_count": 12, "payload_value_count": 24, "field_payload_path": payload,
+            "complex_pair_count": map.len() * 3, "payload_value_count": map.len() * 6,
+            "field_payload_path": payload,
             "available_views": super::default_frequency_domain_field_views(),
             "default_view": "real", "default_phase_rad": 0.0,
         });
         point.as_object_mut().unwrap().extend(binding.as_object().unwrap().clone());
         let sweep = "response/magnetic_response_sweep.v3.json";
-        let manifest = json!({"artifacts": {
+        let mut manifest = json!({"artifacts": {
             "response_sweep_v3_path": sweep,
             "response_input_descriptor_v1_path": "input/descriptor.v1.json",
         }});
+        if !p2 {
+            manifest["equilibrium_verified"] = json!(true);
+            manifest["input_provenance"] = json!({
+                "equilibrium_verified": true, "equilibrium_sha256": "b".repeat(64),
+            });
+        }
         fullmag_runner::artifact_generation::publish_immutable(root.path(), None, vec![
             ("metadata.json".into(), serde_json::to_vec(&mesh).unwrap()),
             ("frequency_domain/manifest.v1.json".into(), serde_json::to_vec(&manifest).unwrap()),
@@ -13514,10 +13545,10 @@ mod tests {
             ("input/descriptor.v1.json".into(), serde_json::to_vec(&input).unwrap()),
             ("input/magnetic_node_indices.u64le".into(), bytes),
             ("response/frequency_points/frequency_0000.json".into(), serde_json::to_vec(&point).unwrap()),
-            (payload.into(), vec![0_u8; 24 * 8]),
+            (payload.into(), vec![0_u8; map.len() * 6 * 8]),
         ]).unwrap();
         let response = super::build_run_scoped_field_vector_response(
-            root.path(), "p2-run", "analysis:frequency-response:frequency-0000",
+            root.path(), "response-run", "analysis:frequency-response:frequency-0000",
             &Default::default(), &axum::http::HeaderMap::new(),
         ).unwrap();
         assert_eq!(response.headers()["x-fullmag-point-count"], "2");
