@@ -325,6 +325,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api material_library
           cargo test --locked -p fullmag-workspace --lib material_catalog
           cargo test --locked -p fullmag-application --lib script_source_capture
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::applied_script_compute::single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies -- --exact
 
       - name: Verify Analyze catalog, session scope and stored eigenvectors
         env:

@@ -4125,27 +4125,24 @@ fn validate_accepted_study_inputs(
                 asset.asset_id
             );
         }
-        // Verify all bytes without retaining a discarded buffer, preserving the v4 cap.
-        let length = cas.verified_length(object_ref)?;
-        if study.schema_version == fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4
-            && length.is_some_and(|bytes| bytes > 32 * 1024 * 1024) {
-            bail!("accepted v4 run asset exceeds its metadata budget");
-        }
-        length.with_context(|| {
-            format!("accepted run asset `{}` object is missing", asset.asset_id)
-        })?;
     }
+    let mut verified_asset_lengths = BTreeMap::new();
     let mut authored_stage_ids = BTreeMap::new();
     let mut captured_source_bytes = None;
     if study.schema_version==fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4 {
         let asset=specification.immutable_assets.iter().find(|asset|asset.asset_id==fullmag_application::SCRIPT_PIPELINE_SOURCE_ASSET_ID)
             .context("accepted v4 requires captured compiled source asset")?;
         let bytes=cas.get_bounded(&asset.content_sha256,16*1024*1024)?.context("accepted v4 source asset missing")?;
+        verified_asset_lengths.insert(asset.content_sha256.clone(), bytes.len() as u64);
         let source=fullmag_application::validate_accepted_script_pipeline_source(&study,&catalog,&bytes)?;
         captured_source_bytes = Some(fullmag_application::validate_script_source_assets(
             specification,
             &source,
-            |hash, maximum| cas.get_bounded(hash, maximum)?.context("accepted source file missing"),
+            |hash, maximum| {
+                let bytes = cas.get_bounded(hash, maximum)?.context("accepted source file missing")?;
+                verified_asset_lengths.insert(hash.to_owned(), bytes.len() as u64);
+                Ok(bytes)
+            },
         )?);
         let executions = source["executions"]
             .as_array()
@@ -4158,6 +4155,19 @@ fn validate_accepted_study_inputs(
                 .as_str()
                 .context("validated authored ID is missing")?;
             authored_stage_ids.insert(step_id.to_owned(), authored_id.to_owned());
+        }
+    }
+    for asset in &specification.immutable_assets {
+        let hash = &asset.content_sha256;
+        let length = match verified_asset_lengths.get(hash) {
+            Some(length) => *length,
+            None => cas.verified_length(hash)?.with_context(|| {
+                format!("accepted run asset `{}` object is missing", asset.asset_id)
+            })?,
+        };
+        if study.schema_version == fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4
+            && length > 32 * 1024 * 1024 {
+            bail!("accepted v4 run asset exceeds its metadata budget");
         }
     }
     let lowered = lower_study_plan_with_catalog(&study, &catalog)

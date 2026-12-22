@@ -6,6 +6,7 @@ use fullmag_plan::{capture_study_input_references, StudyProblemCatalog, StudyPro
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::{ImmutableAssetReference, RunSpecification, ScriptPipelineNodeKind};
+use crate::script_source_capture::{PACKED_CAPTURE_SCHEMA, RUNTIME_BUNDLE_PREFIX, ScriptRuntimeBundle, UNPACKED_CAPTURE_SCHEMA};
 use crate::script_stage_contract::{ResolvedScriptStageAction, ScriptExecutionConfig, ScriptMagnetizationAssignment};
 use crate::script_stage_materialization::StageOutputPolicy;
 
@@ -667,8 +668,14 @@ fn safe_relative(value:&str)->bool {
 }
 fn digest(value:&str)->bool { value.len()==64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 fn validate_capture_shape(capture:&Value)->Result<u64> {
-    strict_keys(capture,&["schema_version","entry_relative_path","runtime","records","observed_reads","inventory_sha256"])?;
-    if capture["schema_version"]!="fullmag.script-source-capture.v1" { bail!("unsupported script capture schema"); }
+    let packed = match capture["schema_version"].as_str() {
+        Some(UNPACKED_CAPTURE_SCHEMA) => false,
+        Some(PACKED_CAPTURE_SCHEMA) => true,
+        _ => bail!("unsupported script capture schema"),
+    };
+    let mut required = vec!["schema_version", "entry_relative_path", "runtime", "records", "observed_reads", "inventory_sha256"];
+    if packed { required.push("runtime_bundles"); }
+    strict_keys(capture, &required)?;
     let entry=capture["entry_relative_path"].as_str().context("capture entry missing")?;
     let runtime=&capture["runtime"];
     strict_keys(runtime,&["python_version","implementation","executable_sha256","numpy_version","fullmag_source_tree_sha256","fullmag_version_binding","capture_policy","native_io_completeness","source_bytes","runtime_bytes"])?;
@@ -702,8 +709,49 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
     if !found_entry || !interpreter || fullmag.is_empty() || source_total>8*1024*1024 || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
     let reads=capture["observed_reads"].as_array().context("capture reads missing")?;
     if reads.iter().any(|path|!path.as_str().is_some_and(|path|paths.contains(&path.to_ascii_lowercase()))) { bail!("observed read missing from capture"); }
+    if packed { validate_runtime_bundles(capture, files)?; }
     Ok(source_total)
 }
+
+fn capture_runtime_bundles(capture: &Value) -> Result<Vec<ScriptRuntimeBundle>> {
+    if capture["schema_version"] == UNPACKED_CAPTURE_SCHEMA {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value(capture["runtime_bundles"].clone())?)
+}
+
+fn validate_runtime_bundles(capture: &Value, files: &[Value]) -> Result<()> {
+    let mut remaining = files.iter().filter(|file| file["role"] == "runtime")
+        .map(|file| {
+            let path = file["relative_path"].as_str().context("missing runtime path")?;
+            let length = file["byte_count"].as_u64().context("missing runtime byte count")?;
+            Ok((path, length))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
+    let mut assets = BTreeSet::new();
+    for bundle in capture_runtime_bundles(capture)? {
+        let path = bundle.relative_path.as_str();
+        let asset_id = format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes()));
+        if !path.starts_with(RUNTIME_BUNDLE_PREFIX) || !safe_relative(path)
+            || bundle.asset_id != asset_id || !assets.insert(bundle.asset_id)
+            || !digest(&bundle.sha256) || bundle.files.is_empty() || bundle.byte_count > 32 * 1024 * 1024
+        {
+            bail!("invalid runtime bundle identity or size");
+        }
+        let mut length = 0u64;
+        for path in &bundle.files {
+            length = length.checked_add(remaining.remove(path.as_str()).context("duplicate or unknown runtime bundle member")?)
+                .context("runtime bundle length overflow")?;
+        }
+        if length != bundle.byte_count {
+            bail!("runtime bundle size differs from its capture files");
+        }
+    }
+    if !remaining.is_empty() {
+        bail!("runtime bundles do not cover the captured environment");
+    }
+    Ok(())
+}
+
 
 /// Immutable source ties real compiled IDs to exact captured catalog bytes.
 pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyProblemCatalog,bytes:&[u8])->Result<Value> {
@@ -957,16 +1005,76 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
 }
 
 /// Verify pinned capture inputs and return the exact bytes retained with role `source`.
-pub fn validate_script_source_assets(specification:&RunSpecification,source:&Value,mut read:impl FnMut(&str,u64)->Result<Vec<u8>>)->Result<u64> {
-    let source_bytes = validate_capture_shape(&source["capture"])?;
-    for file in source["capture"]["records"].as_array().context("capture files missing")? {
-        let id=file["asset_id"].as_str().context("asset ID missing")?;let sha=file["sha256"].as_str().context("asset digest missing")?;
-        let reference=specification.immutable_assets.iter().find(|asset| asset.asset_id==id).context("capture file missing from immutable RunSpec assets")?;
-        if reference.content_sha256!=sha { bail!("source asset digest differs from RunSpec"); }
-        let bytes=read(sha,file["byte_count"].as_u64().context("capture byte count missing")?.max(1))?;
-        if bytes.len() as u64!=file["byte_count"].as_u64().context("capture byte count missing")? || crate::study_artifact_content_sha256(&bytes)!=sha { bail!("captured asset bytes changed or missing"); }
+pub fn validate_script_source_assets<B: AsRef<[u8]>>(
+    specification: &RunSpecification,
+    source: &Value,
+    read: impl FnMut(&str, u64) -> Result<B>,
+) -> Result<u64> {
+    let assets = specification.immutable_assets.iter()
+        .map(|asset| (asset.asset_id.clone(), asset.content_sha256.clone()))
+        .collect();
+    validate_script_source_asset_bytes(&assets, source, read)
+}
+
+fn validate_script_source_asset_bytes<B: AsRef<[u8]>>(
+    assets: &BTreeMap<String, String>,
+    source: &Value,
+    mut read: impl FnMut(&str, u64) -> Result<B>,
+) -> Result<u64> {
+    let capture = &source["capture"];
+    let source_bytes = validate_capture_shape(capture)?;
+    let records = capture["records"].as_array().context("capture files missing")?;
+    let packed = capture["schema_version"] == PACKED_CAPTURE_SCHEMA;
+    let mut runtime = BTreeMap::new();
+    for file in records {
+        let id = file["asset_id"].as_str().context("asset ID missing")?;
+        let sha = file["sha256"].as_str().context("asset digest missing")?;
+        let length = file["byte_count"].as_u64().context("capture byte count missing")?;
+        if packed && file["role"] == "runtime" {
+            let path = file["relative_path"].as_str().context("runtime path missing")?;
+            runtime.insert(path, (sha, usize::try_from(length)?));
+            continue;
+        }
+        read_captured_asset(assets, id, sha, length, &mut read)?;
+    }
+    for bundle in capture_runtime_bundles(capture)? {
+        let bytes = read_captured_asset(assets, &bundle.asset_id, &bundle.sha256, bundle.byte_count, &mut read)?;
+        let bytes = bytes.as_ref();
+        let mut offset = 0usize;
+        for path in &bundle.files {
+            let (sha, length) = runtime.remove(path.as_str()).context("runtime bundle member missing")?;
+            let end = offset.checked_add(length).context("runtime bundle offset overflow")?;
+            let data = bytes.get(offset..end).context("runtime bundle member exceeds payload")?;
+            if crate::study_artifact_content_sha256(data) != sha {
+                bail!("runtime bundle member digest differs from its captured file");
+            }
+            offset = end;
+        }
+        if offset != bytes.len() {
+            bail!("runtime bundle contains unreferenced bytes");
+        }
+    }
+    if !runtime.is_empty() {
+        bail!("captured runtime files missing from bundles");
     }
     Ok(source_bytes)
+}
+
+fn read_captured_asset<B: AsRef<[u8]>>(
+    assets: &BTreeMap<String, String>,
+    asset_id: &str,
+    sha: &str,
+    length: u64,
+    read: &mut impl FnMut(&str, u64) -> Result<B>,
+) -> Result<B> {
+    if assets.get(asset_id).context("capture asset missing from immutable RunSpec assets")? != sha {
+        bail!("source asset digest differs from RunSpec");
+    }
+    let bytes = read(sha, length.max(1))?;
+    if bytes.as_ref().len() as u64 != length || crate::study_artifact_content_sha256(bytes.as_ref()) != sha {
+        bail!("captured asset bytes changed or missing");
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -977,6 +1085,75 @@ mod tests {
         let fullmag=json!([{"relative_path":"fullmag/__init__.py","sha256":crate::study_artifact_content_sha256(b"fullmag"),"byte_count":7}]);
         json!({"schema_version":"fullmag.script-source-capture.v1","entry_relative_path":"source/main.py","records":records,"runtime":{"python_version":"3.10.12","implementation":"cpython","numpy_version":null,"executable_sha256":crate::study_artifact_content_sha256(b"python"),"fullmag_source_tree_sha256":fullmag_ir::canonical_ir_json_sha256(&fullmag).unwrap(),"fullmag_version_binding":"source_tree_only","capture_policy":"trusted_readonly_dsl_observed_io.v1","native_io_completeness":"NOT_VERIFIED","source_bytes":4,"runtime_bytes":13},"observed_reads":["source/main.py"],"inventory_sha256":"a".repeat(64)})
     }
+    #[test]
+    fn script_source_capture_packages_runtime_files_and_validates_replay() {
+        use crate::script_source_capture::pack_runtime_files;
+
+        let mut manifest = capture();
+        let mut files = BTreeMap::from([
+            ("source/main.py".into(), b"pass".to_vec()),
+            ("fullmag/__init__.py".into(), b"fullmag".to_vec()),
+            ("interpreter/python".into(), b"python".to_vec()),
+        ]);
+        let entries = manifest["records"].as_array_mut().unwrap();
+        for index in 0..2080 {
+            let path = format!("stdlib/module_{index:04}.py");
+            let bytes = format!("VERSION = {index}\n").into_bytes();
+            entries.push(json!({
+                "relative_path": path,
+                "asset_id": format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes())),
+                "sha256": crate::study_artifact_content_sha256(&bytes),
+                "byte_count": bytes.len(),
+                "role": "runtime",
+            }));
+            files.insert(path, bytes);
+        }
+        let count = files.len();
+        let runtime_bytes = files.values().map(Vec::len).sum::<usize>() - 4;
+        manifest["runtime"]["runtime_bytes"] = json!(runtime_bytes);
+        let old_manifest = manifest.clone();
+        let old_files = files.clone();
+        let (mut second_manifest, mut second_files) = (manifest.clone(), files.clone());
+        pack_runtime_files(&mut manifest, &mut files).unwrap();
+        pack_runtime_files(&mut second_manifest, &mut second_files).unwrap();
+
+        assert_eq!(count, 2083);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files, second_files);
+        assert_eq!(manifest, second_manifest);
+        assert_eq!(validate_capture_shape(&manifest).unwrap(), 4);
+
+        let references = |capture: &Value, bytes: &BTreeMap<String, Vec<u8>>| {
+            let assets = bytes.iter().map(|(path, bytes)| {
+                let id = format!("script-file-{}", crate::study_artifact_content_sha256(path.as_bytes()));
+                (id, crate::study_artifact_content_sha256(bytes))
+            }).collect::<BTreeMap<_, _>>();
+            let content = bytes.values().map(|bytes| (crate::study_artifact_content_sha256(bytes), bytes))
+                .collect::<BTreeMap<_, _>>();
+            let source = json!({"capture": capture});
+            let mut reads = 0;
+            let source_bytes = validate_script_source_asset_bytes(&assets, &source, |hash, maximum| {
+                reads += 1;
+                let data = *content.get(hash).context("fixture bytes missing")?;
+                assert!(data.len() as u64 <= maximum);
+                Ok(data.clone())
+            })?;
+            Ok::<_, anyhow::Error>((source_bytes, reads))
+        };
+        assert_eq!(references(&manifest, &files).unwrap(), (4, 4));
+        assert_eq!(references(&old_manifest, &old_files).unwrap(), (4, 2083));
+
+        let mut tampered = manifest.clone();
+        let record = tampered["records"].as_array_mut().unwrap().last_mut().unwrap();
+        record["sha256"] = json!("0".repeat(64));
+        let error = references(&tampered, &files).unwrap_err();
+        assert!(error.to_string().contains("runtime bundle member digest"));
+
+        let mut invalid = manifest;
+        invalid["runtime_bundles"][0]["files"][0] = json!("source/main.py");
+        assert!(validate_capture_shape(&invalid).is_err());
+    }
+
     fn physical_config() -> ScriptExecutionConfig {
         let mut first=fullmag_ir::ProblemIR::bootstrap_example();
         first.current_density=Some([1.0,0.0,0.0]);

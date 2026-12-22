@@ -1,7 +1,7 @@
 //! Immutable file capture around raw Python DSL export; no profile binding or Submit.
 use crate::script_stage_contract::ScriptExecutionConfig;
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +18,112 @@ const MATERIAL_CATALOG_LIMIT: usize = 8 * 1024 * 1024;
 const RUN_CONFIG_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 pub const MATERIAL_CATALOG_UNAVAILABLE: &[u8] = br#"{"unavailable":true}"#;
 
+pub(crate) const UNPACKED_CAPTURE_SCHEMA: &str = "fullmag.script-source-capture.v1";
+pub(crate) const PACKED_CAPTURE_SCHEMA: &str = "fullmag.script-source-capture.v2";
+const RUNTIME_BUNDLE_TARGET_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const RUNTIME_BUNDLE_PREFIX: &str = "runtime-bundles/";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScriptRuntimeBundle {
+    pub relative_path: String,
+    pub asset_id: String,
+    pub sha256: String,
+    pub byte_count: u64,
+    pub files: Vec<String>,
+}
+
+/// Pack same-version runtime files deterministically, without changing the
+/// individual file identities or the location of authored source assets.
+pub fn pack_runtime_files(
+    capture: &mut Value,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if capture["schema_version"] != UNPACKED_CAPTURE_SCHEMA {
+        bail!("runtime packaging requires an unpacked source capture");
+    }
+    let mut runtime = BTreeMap::new();
+    for file in capture["records"].as_array().context("missing captured files")? {
+        if file["role"] == "runtime" {
+            let path = file["relative_path"].as_str().context("missing runtime path")?;
+            let (namespace, _) = path.split_once('/').context("missing runtime namespace")?;
+            let length = file["byte_count"].as_u64().context("missing runtime size")?;
+            if !portable_relative(path) || length > FILE_LIMIT {
+                bail!("invalid runtime path or size");
+            }
+            if runtime.insert(path.to_owned(), (namespace.to_owned(), length)).is_some() {
+                bail!("duplicate captured runtime path");
+            }
+        }
+    }
+
+    let mut bundles = Vec::new();
+    let mut namespace = String::new();
+    let mut part = 0;
+    let mut size = 0;
+    let mut pending = Vec::new();
+    for (path, (next_namespace, length)) in runtime {
+        if !pending.is_empty()
+            && (namespace != next_namespace || size + length > RUNTIME_BUNDLE_TARGET_BYTES)
+        {
+            bundles.push(write_runtime_bundle(&namespace, part, size, &mut pending, files)?);
+            part += 1;
+            size = 0;
+        }
+        if namespace != next_namespace {
+            namespace = next_namespace;
+            part = 0;
+        }
+        pending.push(path);
+        size += length;
+    }
+    if !pending.is_empty() {
+        bundles.push(write_runtime_bundle(&namespace, part, size, &mut pending, files)?);
+    }
+    capture["schema_version"] = PACKED_CAPTURE_SCHEMA.into();
+    capture["runtime_bundles"] = serde_json::to_value(bundles)?;
+    Ok(())
+}
+
+fn write_runtime_bundle(
+    namespace: &str,
+    part: usize,
+    size: u64,
+    paths: &mut Vec<String>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<ScriptRuntimeBundle> {
+    let relative_path = format!("{RUNTIME_BUNDLE_PREFIX}{namespace}/{part:04}.bin");
+    let maximum = usize::try_from(size)?;
+    let bytes = if let [path] = paths.as_slice() {
+        files.remove(path).context("missing captured runtime bytes")?
+    } else {
+        let mut bytes = Vec::with_capacity(maximum);
+        for path in paths.iter() {
+            let file = files.remove(path).context("missing captured runtime bytes")?;
+            if file.len() > maximum.saturating_sub(bytes.len()) {
+                bail!("captured runtime exceeds bundle length");
+            }
+            bytes.extend(file);
+        }
+        bytes
+    };
+    if bytes.len() != maximum {
+        bail!("captured runtime has unexpected bundle length");
+    }
+    let sha256 = crate::study_artifact_content_sha256(&bytes);
+    let asset_id = format!("script-file-{}", crate::study_artifact_content_sha256(relative_path.as_bytes()));
+    if files.insert(relative_path.clone(), bytes).is_some() {
+        bail!("runtime bundle path collides with captured file");
+    }
+    Ok(ScriptRuntimeBundle {
+        relative_path,
+        asset_id,
+        sha256,
+        byte_count: size,
+        files: std::mem::take(paths),
+    })
+}
+
 pub struct CapturedScriptSource {
     pub config: Option<ScriptExecutionConfig>,
     pub scene: Option<Value>,
@@ -31,7 +137,7 @@ impl CapturedScriptSource {
     /// The application must not accept a partial closure or changed preimages.
     pub fn verify_unchanged(&self) -> Result<()> {
         for record in &self.records {
-            read_pinned(record)?;
+            read_pinned_to(record, std::io::sink())?;
         }
         Ok(())
     }
@@ -129,38 +235,54 @@ fn regular_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_fixed_payload(reader: &mut impl Read, length: usize) -> Result<Vec<u8>> {
-    let mut bytes = vec![0u8; length];
-    reader.read_exact(&mut bytes)?;
-    let mut extra = [0u8; 1];
-    if reader.read(&mut extra)? != 0 {
+fn copy_exact_payload(
+    reader: &mut impl Read,
+    length: u64,
+    mut output: impl Write,
+) -> Result<String> {
+    let mut buffer = [0; 64 * 1024];
+    let mut remaining = length;
+    let mut digest = Sha256::new();
+    while remaining > 0 {
+        let chunk = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..chunk])?;
+        digest.update(&buffer[..chunk]);
+        output.write_all(&buffer[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    if reader.read(&mut buffer[..1])? != 0 {
         bail!("source capture file grew during read");
     }
-    Ok(bytes)
+    Ok(format!("{:x}", digest.finalize()))
 }
 
-fn read_pinned(record: &FileRecord) -> Result<Vec<u8>> {
+fn read_pinned_to(record: &FileRecord, output: impl Write) -> Result<()> {
     regular_file(&record.absolute_path)?;
     if record.byte_count > FILE_LIMIT {
         bail!("source capture file budget");
     }
-    let mut file = std::fs::File::open(&record.absolute_path)?;
+    let mut file = File::open(&record.absolute_path)?;
     let before = file.metadata()?;
     if before.len() != record.byte_count {
         bail!("source capture preimage size changed");
     }
-    let bytes = read_fixed_payload(&mut file, usize::try_from(record.byte_count)?)?;
+    let digest = copy_exact_payload(&mut file, record.byte_count, output)?;
     let after = file.metadata()?;
     let end = std::fs::metadata(&record.absolute_path)?;
-    if bytes.len() as u64 != record.byte_count
-        || after.len() != before.len()
+    if after.len() != before.len()
         || end.len() != before.len()
         || before.modified()? != after.modified()?
         || after.modified()? != end.modified()?
-        || format!("{:x}", Sha256::digest(&bytes)) != record.sha256
+        || digest != record.sha256
     {
         bail!("source capture file changed or digest mismatch");
     }
+    Ok(())
+}
+
+fn read_pinned(record: &FileRecord) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(usize::try_from(record.byte_count.min(FILE_LIMIT))?);
+    read_pinned_to(record, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -359,9 +481,8 @@ pub fn capture_authored_script(script: &Path, fullmag: &Path, options: &CaptureO
         bail!("inventory must not execute authored script");
     }
     validate_capture(&first.capture, script, &fullmag)?;
-    let mut files = BTreeMap::new();
     for record in &first.capture.records {
-        files.insert(record.relative_path.clone(), read_pinned(record)?);
+        read_pinned_to(record, std::io::sink())?;
     }
     let second = response(
         &helper_arguments(
@@ -408,7 +529,6 @@ pub fn capture_authored_script(script: &Path, fullmag: &Path, options: &CaptureO
         if before.absolute_path != record.absolute_path {
             bail!("capture file location changed");
         }
-        let _ = read_pinned(record)?;
     }
     // Retain runtime closure and actual source reads; do not archive unrelated siblings.
     let observed: BTreeSet<&str> = second
@@ -441,7 +561,14 @@ pub fn capture_authored_script(script: &Path, fullmag: &Path, options: &CaptureO
         .iter()
         .filter_map(|record| record["relative_path"].as_str().map(str::to_owned))
         .collect();
-    files.retain(|key, _| retained_keys.contains(key));
+    let mut files = BTreeMap::new();
+    for record in &second.capture.records {
+        if retained_keys.contains(&record.relative_path) {
+            files.insert(record.relative_path.clone(), read_pinned(record)?);
+        } else {
+            read_pinned_to(record, std::io::sink())?;
+        }
+    }
     let manifest = json!({"schema_version": second.capture.schema_version, "entry_relative_path": second.capture.entry_relative_path,
         "records": retained, "runtime": second.capture.runtime,
         "observed_reads": second.capture.observed_reads, "inventory_sha256": second.capture.inventory_sha256});
@@ -581,11 +708,14 @@ mod tests {
     #[test]
     fn fixed_payload_reader_rejects_long_and_short_inputs() {
         let mut longer = std::io::Cursor::new([1u8, 2, 3, 4]);
-        assert!(read_fixed_payload(&mut longer, 3).is_err());
+        assert!(copy_exact_payload(&mut longer, 3, std::io::sink()).is_err());
         let mut shorter = std::io::Cursor::new([1u8, 2]);
-        assert!(read_fixed_payload(&mut shorter, 3).is_err());
+        assert!(copy_exact_payload(&mut shorter, 3, std::io::sink()).is_err());
         let mut exact = std::io::Cursor::new([1u8, 2, 3]);
-        assert_eq!(read_fixed_payload(&mut exact, 3).unwrap(), vec![1, 2, 3]);
+        let mut bytes = Vec::new();
+        let digest = copy_exact_payload(&mut exact, 3, &mut bytes).unwrap();
+        assert_eq!(bytes, vec![1, 2, 3]);
+        assert_eq!(digest, crate::study_artifact_content_sha256(&bytes));
     }
 
     #[test]
