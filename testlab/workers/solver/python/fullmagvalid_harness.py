@@ -5433,6 +5433,20 @@ def _parse_fullmag_bin_json_stdout(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+class _ProblemPickler(pickle.Pickler):
+    """Leave out the authoring callbacks of regions; the solver process only reads the problem."""
+
+    def reducer_override(self, obj: Any) -> Any:
+        if not hasattr(type(obj), "_simpleantenna_factory"):
+            return NotImplemented
+        reduced = list(obj.__reduce_ex__(pickle.HIGHEST_PROTOCOL))
+        attributes, slots = reduced[2]
+        reduced[2] = (attributes, {
+            name: None if name.startswith("_") and callable(value) else value for name, value in slots.items()
+        })
+        return tuple(reduced)
+
+
 def _run_stage_via_fullmag_bin(
     *,
     fullmag_bin: str,
@@ -5448,7 +5462,7 @@ def _run_stage_via_fullmag_bin(
         tmp_path = Path(tmp_dir)
         problem_pkl = tmp_path / "problem.pkl"
         with problem_pkl.open("wb") as fh:
-            pickle.dump(problem, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            _ProblemPickler(fh, protocol=pickle.HIGHEST_PROTOCOL).dump(problem)
         runner_lines = [
             "import pickle",
             "from pathlib import Path",

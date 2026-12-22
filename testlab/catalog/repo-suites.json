@@ -473,7 +473,7 @@
         {
           "variant_id": "fdm-gpu-fp32",
           "label": "FDM GPU FP32",
-          "enabled": true,
+          "enabled": false,
           "spec": {
             "engine": "fullmag",
             "variant_id": "fdm-gpu-fp32",
@@ -888,7 +888,7 @@
       "steps": [
         {
           "step_id": "solve",
-          "action": "Evaluate the static demagnetizing field and self-energy on the frozen sphere at four refinement levels s_k with coupled Airbox scaling."
+          "action": "Evaluate the static demagnetizing field and self-energy on the uniform sphere at four refinement levels s_k with coupled Airbox scaling."
         }
       ],
       "assertions": [

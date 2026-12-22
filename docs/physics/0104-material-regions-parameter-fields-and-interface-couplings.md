@@ -1534,7 +1534,8 @@ Przebieg obejmuje 7000 kroków RK4 po 25 fs, czyli 175 ps, około jednego czasu 
 planera FEM ($35\,\mathrm{fs}$ przy $h_{\min}=2\,\mathrm{nm}$). Dla $N_x=32$ obowiązują
 względne granice: energia 0,004, pole 0,002, amplituda 0,003. Błąd amplitudy na siatkach
 8/16/32 musi maleć z rzędem co najmniej 1,8. Defekt normy nie może przekroczyć
-$10^{-10}$ dla FP64 i $10^{-6}$ dla FP32. Granice zapisuje `scenario.yaml`.
+$10^{-10}$ dla FP64 i $10^{-6}$ dla FP32. Wariant FDM GPU FP32 jest domyślnie wyłączony,
+ponieważ planer nie dopuszcza FP32 na CUDA z osiami okresowymi. Granice zapisuje `scenario.yaml`.
 
 Test `scripts/test_fullmagvalid_mutations.py` rozwiązuje ten sam problem niezależnym kodem NumPy.
 Poprawna realizacja FDM i FEM mieści się w granicach. Odrzucane są: średnia arytmetyczna

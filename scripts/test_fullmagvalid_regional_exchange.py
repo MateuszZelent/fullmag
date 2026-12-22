@@ -1,6 +1,8 @@
 """Scientific reference tests for the regional exchange TestLab adapter."""
+import io
 import json
 from pathlib import Path
+import pickle
 import runpy
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,6 +20,17 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
     def setUpClass(cls):
         cls.scenario = runpy.run_path(str(SCENARIO))
         cls.observables = runpy.run_path(str(SCENARIO.with_name('observables.py')))
+
+    def test_region_problem_reaches_the_solver_process_unchanged(self):
+        from testlab.workers.solver.python.fullmagvalid_harness import _ProblemPickler
+
+        problem = self.scenario["study"].to_problem()
+        # Regions keep authoring callbacks, which the standard pickler cannot store.
+        with self.assertRaises((AttributeError, pickle.PicklingError)):
+            pickle.dumps(problem)
+        stream = io.BytesIO()
+        _ProblemPickler(stream, protocol=pickle.HIGHEST_PROTOCOL).dump(problem)
+        self.assertEqual(pickle.loads(stream.getvalue()).to_ir(), problem.to_ir())
 
     def test_public_dsl_keeps_sharp_materials_and_fixed_physical_damping(self):
         ir = self.scenario["study"].to_ir(stage_index=0, include_geometry_assets=False)

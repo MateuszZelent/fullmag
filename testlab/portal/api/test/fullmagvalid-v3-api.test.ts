@@ -428,7 +428,9 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(regBody.scenario.status, "active");
       assert.equal(regBody.scenario.source_kind, "fullmag_python");
       assert.equal(regBody.scenario.study_family, "exchange_convergence");
-      assert.deepEqual(regBody.scenario.latest_version.default_variants, anisVariants);
+      // Fullmag rejects FP32 on the GPU with periodic axes, so the rod declares that lane disabled.
+      assert.deepEqual(regBody.scenario.latest_version.default_variants,
+        anisVariants?.map(v => v.variant_id === "fdm-gpu-fp32" ? { ...v, enabled: false } : v));
       for (const study of [anisBody.scenario, regBody.scenario]) {
         const submission = await fetch(`${baseUrl}/api/studies/${study.scenario_id}/campaigns`, {
           method: "POST",
@@ -440,8 +442,8 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
         });
         assert.equal(submission.status, 201, submission.ok ? undefined : await submission.text());
         const { campaign } = await submission.json() as { campaign: { run_ids: string[] } };
-        // The rod manifest declares a three-point sweep, so every variant runs once per point.
-        assert.equal(campaign.run_ids.length, study === regBody.scenario ? 15 : 5);
+        // The rod manifest declares a three-point sweep, so its four enabled variants run once per point.
+        assert.equal(campaign.run_ids.length, study === regBody.scenario ? 12 : 5);
         const queued = campaign.run_ids.map(id => store.getRun(id)!.requested_solver_spec!);
         const fem = queued.filter(spec => spec.discretization === "fem");
         assert.deepEqual(new Set(fem.map(spec => spec.device)), new Set(["cpu", "gpu"]));
