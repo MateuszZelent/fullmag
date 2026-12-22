@@ -1,6 +1,6 @@
 # Hysteresis Supervisor and Nucleation Control
 
-- Status: implemented_pending_managed_verification (scientific specification synced with landed Phase 1/2 code; managed Docker Rust/CUDA build and RTX 4080 SUPER physics qualification pending)
+- Status: implemented_pending_managed_verification (Section 5.2 item 1, the stability certificate on single-grid FP64 FDM, is verified by managed runs; the other gates are pending)
 - Owners: Fullmag Core
 - Last updated: 2026-12-22
 - Related physics notes: [Hysteresis Sweep Semantics](0930-hysteresis-sweep-semantics.md), [Thermal Brown Noise](0406-thermal-noise.md), [Frozen Spins Constraint](0996-frozen-spins-constraint.md)

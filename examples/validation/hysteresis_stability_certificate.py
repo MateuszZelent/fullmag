@@ -59,11 +59,11 @@ def find_cli_binary() -> str:
 
 
 def film_ir(device: str, axis: str, seed: int, side: int, step_mT: float,
-            demag: bool = True) -> dict[str, Any]:
+            demag: bool = True, precision: str = "double") -> dict[str, Any]:
     fm.reset()
     study = fm.study(f"stability_{device}_{axis}_{seed}_{side}")
     study.engine("fdm")
-    study.device(device, precision="double")
+    study.device(device, precision=precision)
     study.mode("strict")
     study.cell(CELL, CELL, THICKNESS)
     film = study.geometry(fm.Box(side * CELL, side * CELL, THICKNESS), name="film")
@@ -79,7 +79,9 @@ def film_ir(device: str, axis: str, seed: int, side: int, step_mT: float,
         study.pbc(x=True, y=True, demag="truncated_images", images=(8, 8, 0))
     else:
         study.disable_demag()
-        study.pbc(x=True, y=True)
+        # FP32 CUDA has no periodic exchange; without demag the open film is equivalent.
+        if precision == "double":
+            study.pbc(x=True, y=True)
     settle = fm.SettleTree(
         default=fm.MinimizeStep(
             method="projected_gradient_bb",
@@ -218,6 +220,21 @@ def check_hard_axis(result: dict[str, Any]) -> tuple[dict[str, bool], dict[str, 
                     "non_converged_points": len(result["points"]) - len(settled)}
 
 
+def check_lane_without_test(result: dict[str, Any]) -> tuple[dict[str, bool], dict[str, Any]]:
+    """An FP32 lane may search for escapes but must not certify or kick."""
+    summary = result["summary"]
+    outcomes = sorted({e["outcome"] for e in result["events"] if e["detector"] == "saddle_lock_in"})
+    return {
+        "lane reports why it has no stability test":
+            not summary["stability_test_qualified"]
+            and bool(summary.get("stability_test_unavailable_reason")),
+        "probes ran": summary["saddle_probes"] > 0,
+        "nothing is certified": summary["minima_certified"] == 0
+            and "minimum_certified" not in outcomes,
+        "no thermal kick": summary["thermal_kicks"] == 0,
+    }, {"outcomes": outcomes}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--device", choices=("gpu", "cpu", "both"), default="gpu")
@@ -260,6 +277,15 @@ def main() -> int:
                   f"tests={summary['stability_tests']} certified={summary['minima_certified']} "
                   f"escapes={summary['saddle_escapes']} kicks={summary['thermal_kicks']}"
                   + (f" failed: {failed}" if failed else ""), flush=True)
+        if "gpu" in devices:
+            name = "gpu_single_precision"
+            result = run(film_ir("gpu", "easy", arguments.seeds[0], SIDE, STEP_MT,
+                                 demag=False, precision="single"), root / name, "gpu")
+            checks, measured = check_lane_without_test(result)
+            report["cases"][name] = {"engine": result["engine"], "checks": checks, **measured,
+                                     "summary": result["summary"]}
+            print(f"{'PASS' if all(checks.values()) else 'FAIL'} {name}: {measured} {checks}",
+                  flush=True)
     report["pass"] = all(all(case["checks"].values()) for case in report["cases"].values())
     print("PASS" if report["pass"] else "FAIL")
     if arguments.json:
