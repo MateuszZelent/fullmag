@@ -270,6 +270,15 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           datasetId={resolvedParametricCubeId}
           defaultXAxis={{ kind: "k_axis" }}
           requireKAxis
+          runScope={
+            activeSource?.kind === "saved-run"
+              ? {
+                  runId: activeSource.runId,
+                  folderPath: activeSource.folderPath,
+                  projectId: activeSource.projectId,
+                }
+              : null
+          }
         />
       )}
 

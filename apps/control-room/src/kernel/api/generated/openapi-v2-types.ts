@@ -139,6 +139,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id_mode_field"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id_tensor_bin"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
         parameters: {
             query?: never;
@@ -29844,6 +29892,237 @@ export interface operations {
                 headers: {
                     /** @description Authentication challenge scheme */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: {
+                /** @description Strong or weak ETag from a previous parametric cube manifest response */
+                "If-None-Match"?: string | null;
+            };
+            path: {
+                /** @description Saved run identifier or standalone folder label */
+                run_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thin JSON control-plane manifest for a saved-run parametric study cube */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeManifestResponse"];
+                };
+            };
+            /** @description Not Modified — manifest matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id or folder_path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Saved run or parametric cube dataset not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id_mode_field: {
+        parameters: {
+            query: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+                case_index: number;
+                field_kind?: components["schemas"]["ParametricModeFieldKind"];
+                k_index?: number;
+                mode_index?: number;
+                view?: components["schemas"]["ModeFieldView"];
+                phase_rad?: number;
+                expected_topology_fingerprint?: string;
+            };
+            header?: {
+                /** @description Strong or weak ETag from a previous FMVP mode-field response */
+                "If-None-Match"?: string | null;
+            };
+            path: {
+                /** @description Saved run identifier or standalone folder label */
+                run_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) for a saved run */
+            200: {
+                headers: {
+                    /** @description Strong ETag for this field slice */
+                    ETag?: string;
+                    /** @description Nominal mesh topology fingerprint when present */
+                    "x-fullmag-mesh-topology-hash"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — field slice matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing required eigenmode_dm indices or invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Saved run, dataset, or requested (case, k, mode) index not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParametricCubeModeFieldConflictError"];
+                };
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_parametric_cubes_dataset_id_tensor_bin: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: {
+                /** @description Strong or weak ETag from a previous FMPC01 tensor response */
+                "If-None-Match"?: string | null;
+            };
+            path: {
+                /** @description Saved run identifier or standalone folder label */
+                run_id: string;
+                /** @description Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128}) */
+                dataset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Complete little-endian FMPC01 columnar parametric hypercube binary tensor for a saved run */
+            200: {
+                headers: {
+                    /** @description Strong revision-scoped ETag for conditional requests */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Not Modified — tensor matches If-None-Match ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid dataset_id or folder_path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Saved run or parametric cube dataset not found */
+            404: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {

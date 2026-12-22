@@ -142,7 +142,10 @@ export function buildSweepLoopStageNode(
     sweepLoopId: node.id,
     sweepPolicyBadge: badge,
     sweepCaseCount: totalCases,
-    contextCommands: ["workspace.focus-selection"],
+    contextCommands: ["study.remove-selected-stage", "workspace.focus-selection"],
+    contextCommandInputs: {
+      "study.remove-selected-stage": { stageId: node.id },
+    },
     children: buildTreeChildren(node.children),
   };
 }
