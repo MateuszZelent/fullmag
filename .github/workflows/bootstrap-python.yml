@@ -119,6 +119,17 @@ jobs:
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
 
+      - name: Run MuMax3 (.mx3) importer and OVF-to-Zarr conversion contracts
+        run: >-
+          python -B -m pytest -q
+          packages/fullmag-py/tests/test_mx3_lexer_parser.py
+          packages/fullmag-py/tests/test_mx3_registry.py
+          packages/fullmag-py/tests/test_mx3_interpreter_emitter.py
+          packages/fullmag-py/tests/test_mx3_static_probes.py
+          packages/fullmag-py/tests/test_mx3_audit_regressions.py
+          packages/fullmag-py/tests/test_mx3_valid_bridge.py
+          packages/fullmag-py/tests/test_mumax_ovf_zarr.py
+
       - name: Set up Node for the FullMagValid TypeScript variant renderer
         uses: actions/setup-node@v7
         with:
