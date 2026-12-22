@@ -1541,6 +1541,12 @@ if(FULLMAG_USE_MFEM_STACK)
         fem_ni_prism_pgbb_contract
         tests/ni_prism_pgbb_contract.cpp
     )
+    # The source-contract runner builds targets by CTest name. Reuse the
+    # r47 executable, fixture, stack definitions and CUDA linkage verbatim.
+    add_custom_target(fem_ni_prism_poisson_probe)
+    add_dependencies(fem_ni_prism_poisson_probe fem_ni_prism_pgbb_contract)
+    add_test(NAME fem_ni_prism_poisson_probe COMMAND fem_ni_prism_pgbb_contract
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt" --poisson-probe)
     target_compile_definitions(fem_ni_prism_pgbb_contract PRIVATE
         FULLMAG_NI_PRISM_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt"
     )

@@ -47,6 +47,11 @@ def main(snapshot, arch):
         # Each executable emits its own PASS marker after its last assertion.
         for target in targets:
             subprocess.run([directory / target], env=environment, check=True)
+        # Reuse the same verified executable as the separate CPU CTest.
+        subprocess.run([
+            directory / "fem_ni_prism_pgbb_contract",
+            source / "backends/fem/tests/ni_prism_r47.txt", "--poisson-probe",
+        ], env=environment, check=True)
 
 
 if __name__ == "__main__":

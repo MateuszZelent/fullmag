@@ -7,6 +7,7 @@
 #include "backend_handle.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include <mfem.hpp>
+#include "cpu/mfem/relaxation/relaxation_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -329,7 +330,202 @@ Result observe(fullmag_fem_backend *h, int order, const std::vector<double> &w,
     return result;
 }
 
-Result run(const Mesh &mesh, int order)
+// These are independent cold replays of a fixed accepted chord. No replay
+// can modify the accepted state, Krylov history or Armijo proof of the run.
+using ProbeField = std::vector<double>;
+using ProbePair = std::array<ProbeField, 2>;
+
+struct PoissonChord {
+    ProbePair m, observed_h;
+    ProbeField mass;
+    std::uint64_t step = 0;
+    double bound = 0., slack = 0.;
+};
+
+ProbeField replay_demag(const Mesh &mesh, int order, const ProbeField &mass,
+                        const ProbeField &m, double rtol, const char *endpoint)
+{
+    auto plan = make_plan(mesh, order, m);
+    auto &p = plan.base.base.base.base;
+    p.eager_initial_effective_field = 0;
+    p.demag_solver.relative_tolerance = rtol;
+    using Owner = std::unique_ptr<fullmag_fem_backend, decltype(&fullmag_fem_backend_destroy)>;
+    Owner owner(fullmag_fem_backend_create_v6(&plan, nullptr), &fullmag_fem_backend_destroy);
+    auto *h = owner.get();
+    if (!h) {
+        const auto *why = fullmag_fem_backend_last_error(nullptr);
+        throw std::runtime_error(why ? why : "cold create_v6 failed");
+    }
+    const auto &ctx = h->context;
+    const auto &poisson = ctx.poisson_demag;
+    require(ctx.state.m_xyz == m && ctx.demag.solver.relative_tolerance == rtol &&
+            !ctx.demag.solver.has_absolute_tolerance && !ctx.exchange.mfem.use_consistent_mass &&
+            ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
+            ctx.demag.call_count == 0, "unexpected cold replay inputs");
+    fullmag_fem_step_stats s{};
+    checked(h, fullmag_fem_backend_snapshot_stats(h, &s), "cold Poisson snapshot");
+    check_space(h, mass);
+    require(ctx.state.m_xyz == m && ctx.demag.h_xyz.size() == m.size() &&
+            s.demag_solve_count == 1 && s.demag_linear_iterations > 0 &&
+            poisson.fresh_zero_guess_count_current_step == 1 &&
+            s.demag_linear_residual == poisson.last_residual &&
+            s.demag_linear_residual >= 0. && s.demag_linear_residual <= rtol,
+            "missing cold solve, changed state or invalid true residual");
+
+    // Positive Robin on all outer faces. The RHS needs no elimination.
+    // The returned potential lives in gf_potential, not the initial guess.
+    const auto *a = poisson.poisson_bc_op;
+    const auto *rhs = poisson.rhs_vec;
+    require(a && rhs && poisson.gf_potential && poisson.ess_tdof_list.empty() &&
+            poisson.robin_effective_beta > 0. && poisson.potential_order == 2 &&
+            a->Finalized() && a->Height() == static_cast<int>(n2) &&
+            a->Width() == a->Height() && rhs->Size() == a->Height(),
+            "expected the full quadratic Robin system");
+    mfem::Vector x(a->Height());
+    poisson.gf_potential->GetTrueDofs(x);
+    require(x.Size() == a->Width(), "unexpected potential length");
+    const auto *row = a->GetI();
+    const auto *col = a->GetJ();
+    const auto *val = a->GetData();
+    const auto *phi = x.HostRead();
+    const auto *b = rhs->HostRead();
+    long double r2 = 0., b2 = 0.;
+    for (int i = 0; i < a->Height(); ++i) {
+        long double r = -static_cast<long double>(b[i]);
+        for (int j = row[i]; j < row[i+1]; ++j)
+            r = std::fma(static_cast<long double>(val[j]), static_cast<long double>(phi[col[j]]), r);
+        r2 += r*r;
+        b2 += static_cast<long double>(b[i])*b[i];
+    }
+    require(b2 > 0. && std::isfinite(b2), "invalid Poisson RHS");
+    const long double rho = std::sqrt(r2/b2);
+    std::cout << "NI_PRISM_R47_POISSON_SOLVE order=" << order << " endpoint=" << endpoint
+              << " rtol=" << rtol << " iterations=" << s.demag_linear_iterations
+              << " residual_native=" << s.demag_linear_residual << " residual_csr=" << rho
+              << " residual_abs=" << std::sqrt(r2) << " rhs_norm=" << std::sqrt(b2) << std::endl;
+    require(std::isfinite(rho) && rho <= rtol, "independent Robin CSR residual exceeds rtol");
+    return ctx.demag.h_xyz;
+}
+
+// Finer minus coarser. Compare the field contributions to the stored-chord
+// model directly, without subtracting nearly equal total energies. The
+// envelope describes the observed differences only, never the unknown error.
+long double compare_poisson(int order, const PoissonChord &c, const char *pair,
+                            const ProbePair &coarse, const ProbePair &fine)
+{
+    constexpr auto c1 = fullmag::fem::relaxation::kArmijoCoefficient;
+    long double delta_l = 0., delta_d = 0., spread = 0., margin_spread = 0.;
+    long double delta_c = 0., correction_spread = 0.;
+    for (int end = 0; end < 2; ++end) {
+        require(coarse[end].size() == 3*c.mass.size() && fine[end].size() == coarse[end].size(),
+                "missing endpoint field");
+        long double diff2 = 0., ref2 = 0., peak2 = 0.;
+        for (std::size_t i = 0; i < c.mass.size(); ++i) {
+            if (c.mass[i] == 0.) continue;
+            long double ds2 = 0., dh2 = 0., dot_sh = 0.;
+            long double mm = 0., dot_mh = 0., radial = 0.;
+            for (int j = 0; j < 3; ++j) {
+                const auto k = 3*i+j;
+                const long double ds = c.m[1][k] - c.m[0][k];
+                const long double hf = fine[end][k], dh = hf - coarse[end][k];
+                ds2 += ds*ds;
+                dh2 += dh*dh;
+                dot_sh += ds*dh;
+                if (end == 0) {
+                    const long double m = c.m[0][k];
+                    mm += m*m;
+                    dot_mh += m*dh;
+                    radial += (m + c.m[1][k])*ds;
+                }
+                ref2 += c.mass[i]*hf*hf;
+            }
+            const long double w = static_cast<long double>(mu0)*ms*c.mass[i];
+            const long double size = w*std::sqrt(ds2*dh2);
+            if (end == 0) {
+                delta_l -= w*dot_sh;
+                // Separate sensitivity if q is frozen anew for each field
+                // pair. A refinement retaining the original q has no dC.
+                require(mm > 0., "invalid magnetic coefficient");
+                const long double dc = .5L*w*(dot_mh/mm)*radial;
+                delta_c += dc;
+                correction_spread += std::abs(dc);
+            }
+            delta_d -= .5L*w*dot_sh;
+            spread += .5L*size;
+            margin_spread += (end == 0 ? std::abs(.5L-c1) : .5L)*size;
+            diff2 += c.mass[i]*dh2;
+            peak2 = std::max(peak2, dh2);
+        }
+        require(ref2 > 0. && std::isfinite(ref2) && std::isfinite(diff2), "invalid field norms");
+        std::cout << "NI_PRISM_R47_POISSON_FIELD order=" << order << " pair=" << pair
+                  << " endpoint=" << (end == 0 ? "m" : "t")
+                  << " rms_diff_Apm=" << std::sqrt(diff2/volume)
+                  << " max_diff_Apm=" << std::sqrt(peak2)
+                  << " relative_lumped=" << std::sqrt(diff2/ref2) << '\n';
+    }
+    const long double margin = c1*delta_l - delta_d;
+    require(std::isfinite(margin) && std::isfinite(spread) && std::isfinite(margin_spread) &&
+            std::isfinite(correction_spread),
+            "invalid work comparison");
+    std::cout << "NI_PRISM_R47_POISSON_WORK order=" << order << " pair=" << pair
+              << " stored_chord_dL_J=" << delta_l << " dD_demag_J=" << delta_d
+              << " observed_spread_J=" << spread << " stored_chord_dmargin_J=" << margin
+              << " stored_chord_margin_spread_J=" << margin_spread
+              << " refrozen_dC_J=" << delta_c << " refrozen_dD_J=" << delta_d + delta_c
+              << " refrozen_dL_J=" << delta_l + delta_c
+              << " refrozen_dmargin_J=" << margin + (c1-1.L)*delta_c
+              << " refrozen_margin_spread_J=" << margin_spread + std::abs(c1-1.L)*correction_spread << '\n';
+    return spread;
+}
+
+void probe_poisson(const Mesh &mesh, int order, const PoissonChord &c)
+{
+    constexpr std::array<double, 3> rtol{1.e-12, 1.e-13, 1.e-14};
+    require(c.step > 0 && c.m[0].size() == 3*c.mass.size() && c.m[1].size() == c.m[0].size(),
+            "missing accepted chord");
+    double peak = 0.;
+    for (std::size_t i = 0; i < c.mass.size(); ++i) {
+        if (c.mass[i] == 0.) continue;
+        Vec s{};
+        for (int j = 0; j < 3; ++j) s[j] = c.m[1][3*i+j] - c.m[0][3*i+j];
+        peak = std::max(peak, norm(s));
+    }
+    require(peak > 0. && std::isfinite(peak), "zero or invalid magnetic chord");
+    std::cout << "NI_PRISM_R47_POISSON_CHORD order=" << order << " step=" << c.step
+              << " max_dm=" << peak << " proof_bound_J=" << c.bound
+              << " proof_slack_J=" << c.slack << std::endl;
+    std::array<ProbePair, 3> fields;
+    std::array<bool, 3> complete{true, true, true};
+    for (std::size_t k = 0; k < rtol.size(); ++k) {
+        for (int end = 0; end < 2; ++end) {
+            const char *endpoint = end == 0 ? "m" : "t";
+            try {
+                fields[k][end] = replay_demag(mesh, order, c.mass, c.m[end], rtol[k], endpoint);
+            } catch (const std::exception &e) {
+                std::cerr << "NI_PRISM_R47_POISSON_ERROR order=" << order << " endpoint=" << endpoint
+                          << " rtol=" << rtol[k] << " " << e.what() << '\n';
+                complete[k] = false;
+            }
+        }
+    }
+    // Preserve every available pair if the strictest solve is refused.
+    // Missing endpoints still preclude calibration and the PASS marker.
+    if (complete[0]) compare_poisson(order, c, "observed_to_0", c.observed_h, fields[0]);
+    if (complete[2]) compare_poisson(order, c, "observed_to_2", c.observed_h, fields[2]);
+    long double estimate = 0., reference = 0.;
+    if (complete[0] && complete[1])
+        estimate = compare_poisson(order, c, "0_to_1", fields[0], fields[1]);
+    if (complete[0] && complete[2])
+        reference = compare_poisson(order, c, "0_to_2", fields[0], fields[2]);
+    if (complete[1] && complete[2]) compare_poisson(order, c, "1_to_2", fields[1], fields[2]);
+    require(complete[0] && complete[1] && complete[2], "incomplete three-tolerance comparison");
+    std::cout << "NI_PRISM_R47_POISSON_CALIBRATION order=" << order << " spread_02_over_01=";
+    if (estimate > 0.) std::cout << reference/estimate;
+    else std::cout << (reference > 0. ? "unbounded" : "indeterminate");
+    std::cout << " certified_error_bound=0" << std::endl;
+}
+
+Result run(const Mesh &mesh, int order, PoissonChord *probe = nullptr)
 {
     const auto w = mesh.weights(order);
     std::vector<double> initial(3*w.size(), 0.);
@@ -367,6 +563,7 @@ Result run(const Mesh &mesh, int order)
     while (!stop.has_reason && polls < budget + 3) {
         ++polls;
         const auto previous = h->context.state.m_xyz;
+        const auto previous_demag = probe ? h->context.demag.h_xyz : ProbeField{};
         fullmag_fem_step_stats next{};
         const int rc = fullmag_fem_backend_relax_step(h, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB, &next);
         if (rc != FULLMAG_FEM_OK) {
@@ -407,6 +604,14 @@ Result run(const Mesh &mesh, int order)
                     proof.armijo_increment_rhs_j <= 0., "missing or invalid accepted Armijo proof");
             last = proof;
             ++proofs;
+            if (probe) {
+                probe->m = {previous, h->context.state.m_xyz};
+                probe->observed_h = {previous_demag, h->context.demag.h_xyz};
+                probe->mass = h->context.integration_weights.mfem_lumped_mass;
+                probe->step = next.step;
+                probe->bound = proof.accepted_energy_roundoff_bound_j;
+                probe->slack = proof.armijo_increment_rhs_j - proof.accepted_energy_delta_upper_j;
+            }
         }
         s = next;
     }
@@ -476,11 +681,13 @@ double rms_difference(const Mesh &mesh, const Result &p1, const Result &p2)
 int main(int argc, char **argv)
 {
     std::cout << std::setprecision(17);
-    if (argc > 3 || (argc == 3 && std::string(argv[2]) != "1" && std::string(argv[2]) != "2")) {
-        std::cerr << "usage: fem_ni_prism_pgbb_contract [fixture.txt [1|2]]\n";
+    const bool probing = argc == 3 && std::string(argv[2]) == "--poisson-probe";
+    const char *test = probing ? "fem_ni_prism_poisson_probe" : "fem_ni_prism_pgbb_contract";
+    if (argc > 3 || (argc == 3 && !probing && std::string(argv[2]) != "1" && std::string(argv[2]) != "2")) {
+        std::cerr << "usage: fem_ni_prism_pgbb_contract [fixture.txt [1|2|--poisson-probe]]\n";
         return 2;
     }
-    const int only = argc == 3 ? argv[2][0]-'0' : 0;
+    const int only = argc == 3 && !probing ? argv[2][0]-'0' : 0;
     try {
         Mesh mesh(argc > 1 ? argv[1] : FULLMAG_NI_PRISM_FIXTURE);
         Result results[2];
@@ -489,14 +696,20 @@ int main(int argc, char **argv)
             if (only && only != order) continue;
             try {
                 if (order == 2) mesh.map_edges();
-                results[order-1] = run(mesh, order);
+                PoissonChord chord;
+                results[order-1] = run(mesh, order, probing ? &chord : nullptr);
+                if (probing) probe_poisson(mesh, order, chord);
                 std::cout << "NI_PRISM_R47_ORDER_PASS order=" << order << std::endl;
             } catch (const std::exception &e) {
-                std::cerr << "FAIL: fem_ni_prism_pgbb_contract_P" << order << " " << e.what() << '\n';
+                std::cerr << "FAIL: " << test << "_P" << order << " " << e.what() << '\n';
                 ok = false;
             }
         }
         if (!ok) return 1;
+        if (probing) {
+            std::cout << "PASS: fem_ni_prism_poisson_probe\n";
+            return 0;
+        }
         if (!only) {
             const double rms = rms_difference(mesh, results[0], results[1]);
             std::cout << "NI_PRISM_R47_PAIR rms_m=" << rms
@@ -508,7 +721,7 @@ int main(int argc, char **argv)
         }
         return 0;
     } catch (const std::exception &e) {
-        std::cerr << "FAIL: fem_ni_prism_pgbb_contract " << e.what() << '\n';
+        std::cerr << "FAIL: " << test << " " << e.what() << '\n';
         return 1;
     }
 }

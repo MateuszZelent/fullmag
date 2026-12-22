@@ -439,7 +439,7 @@ def _relaxation_contracts_passed(output):
         "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
         "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
         "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
-        "PASS: fem_ni_prism_pgbb_contract",
+        "PASS: fem_ni_prism_pgbb_contract", "PASS: fem_ni_prism_poisson_probe",
     ))
 
 

@@ -905,7 +905,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                         "PASS: fem_plan_fields_contract\nPASS: fem_contract_validation\n")
         self.assertFalse(authoring._relaxation_contracts_passed(suite))
         extra = ("PASS: fem_relaxation_operator_contract\n", "PASS: fem_stage_completion_contract\n",
-                 "PASS: fem_rk_explicit_contract\n", "PASS: fem_ni_prism_pgbb_contract\n")
+                 "PASS: fem_rk_explicit_contract\n", "PASS: fem_ni_prism_pgbb_contract\n",
+                 "PASS: fem_ni_prism_poisson_probe\n")
         suite += "".join(extra)
         self.assertTrue(authoring._relaxation_contracts_passed(suite))
         for marker in extra:

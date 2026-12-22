@@ -485,6 +485,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
              "PASS: FEM relaxation energy derivative matrix"),
             ("fem_mesh_space_preparation_contract", "mesh_space_preparation_contract",
              "PASS: fem_mesh_space_preparation_contract"),
+            ("fem_ni_prism_poisson_probe", "ni_prism_pgbb_contract",
+             "PASS: fem_ni_prism_poisson_probe"),
             ("fem_plan_fields_contract", "fem_plan_fields_contract",
              "PASS: fem_plan_fields_contract"),
             ("fem_contract_validation", "contract_validation",

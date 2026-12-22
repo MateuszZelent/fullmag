@@ -44,6 +44,80 @@ z całki po objętości niklu. Wymaga sukcesu obu rzędów. Takie porównanie
 kontroluje solver na małej bryle. Badanie 56 zakończeń wymaga osobnych
 obliczeń na całej strukturze Ni-28 oraz powtarzalnego przejścia przez API.
 
+## Co zmieniło użycie masy skupionej w preconditionerze
+
+W [kontroli natywnej po zmianie](https://github.com/MateuszZelent/fullmag/actions/runs/50928822083/job/157216084896)
+po prawej stronie układu preconditionera FEM CPU występuje
+`M_L g`. Tę samą masę skupioną stosujemy w iloczynie skalarnym
+gradientu i kierunku. Wcześniejszy iloczyn `M_C g` używał macierzy
+konsystentnej. Nie zmieniano kryterium Armijo ani progu zatrzymania.
+Demagnetyzację obliczano metodą CG z AMG i względną tolerancją
+10⁻¹² dla potencjału P2, niezależnie od rzędu magnetyzacji.
+
+| Wariant | Przyjęte kroki P1 | Maks. moment P1 [A/m] | Przyjęte kroki P2 | Maks. moment P2 [A/m] |
+|---|---:|---:|---:|---:|
+| [Przed zmianą, próba 1](https://github.com/MateuszZelent/fullmag/actions/runs/50905403208/job/157137583093) | 54 | 0,008650 | 184 | 0,189011 |
+| [Przed zmianą, próba 2](https://github.com/MateuszZelent/fullmag/actions/runs/50911754305/job/157159029749) | 59 | 0,007482 | 177 | 0,204564 |
+| Po zmianie przy rewizji `8f3fde86799335948c086cbbfa1c41a690ad7428` | 12 | 0,001191 | 14 | 0,001309 |
+
+Wcześniejsze próby kończyły się odmową po szukaniu kroku.
+Po zmianie oba rzędy uzyskały trzy potwierdzenia progu 0,003 A/m.
+Niezależna kontrola momentu odtworzyła obie wartości. Średniokwadratowa
+różnica pól m po scałkowaniu po Ni i wyciągnięciu pierwiastka wyniosła
+0,00309568. Różnica energii P2 − P1 wyniosła −4,64541 × 10⁻²² J.
+Porównanie nie określa błędu względem rozwiązania ciągłego. Iloraz liczby
+kroków nie jest pomiarem przyspieszenia do wspólnego celu, ponieważ próby
+bazowe zatrzymały się przed jego osiągnięciem.
+
+W [zapisie tego przebiegu](https://github.com/MateuszZelent/fullmag/actions/runs/50928822083/job/157216084896)
+przeszedł test `fem_ni_prism_pgbb_contract`. Osobny test walidacji
+deskryptora periodycznego nie przeszedł. Stan całego zadania CI
+pozostaje odrębny od wyniku numerycznego pryzmatu.
+
+## Jak odróżnić błąd pola od błędu porównania energii
+
+Kryterium Armijo obejmuje zmianę energii i znak modelu liniowego.
+Wąski przedział zaokrągleń obliczony dla gotowych pól nie obejmuje
+niedokładnego rozwiązania problemu Poissona. Jeśli cały przedział
+leży po stronie akceptacji, dokładniejsza ocena nie zostanie wywołana.
+Także dwa kolejne rozwiązania przy różnych tolerancjach mogą zakończyć
+się na tej samej iteracji i mieć wspólny błąd. Wartości residuum są
+względne i bezwymiarowe. Różnicę pól wyrażamy w A/m, a ich pracę
+na odcinku między stanami w J.
+
+Test `fem_ni_prism_poisson_probe` powtarza ostatni przyjęty krok
+pryzmatu P1 oraz P2 na ustalonych końcach m i t. Najpierw wymaga
+potwierdzonego zatrzymania relaksacji. Następnie tworzy osobny kontekst
+dla każdego z obu pól i każdej tolerancji 10⁻¹², 10⁻¹³ oraz 10⁻¹⁴.
+Początkowe przybliżenie potencjału jest zerowe. Kontrola odczytuje
+residuum solvera i niezależnie przelicza ‖Aφ−b‖₂/‖b‖₂ z pełnej
+macierzy Robina i potencjału. Nie nadpisuje pól zaakceptowanego kroku.
+
+Dla s = t − m i wᵢ = μ₀ Mₛ Vᵢ porównujemy zmiany między rozwiązaniami
+przy dwóch tolerancjach. Oznaczenie δH dotyczy różnicy pól w kolejności
+od tolerancji większej do mniejszej.
+
+- Zmiana modelu liniowego wynosi δL = −Σᵢ wᵢ sᵢ · δHᵢ(m).
+- Zmiana pracy demagnetyzacji wynosi
+  δD = −½ Σᵢ wᵢ sᵢ · [δHᵢ(m) + δHᵢ(t)].
+- Zmiana zapasu w nierówności Armijo wynosi c₁ δL − δD.
+
+Wiersze `NI_PRISM_R47_POISSON_SOLVE`, `FIELD` i `WORK`
+raportują odpowiednio rozwiązania, różnice pól i zmiany pracy.
+Pary `observed_to_*` odwołują się do pola w kontekście przed krokiem
+oraz po nim. Jeżeli w trakcie kroku przeliczono oba końce z większą
+dokładnością, pole sprzed kroku może się różnić od pola, które
+rozstrzygnęło o przyjęciu. Do oceny wrażliwości wykorzystujemy pary
+`0_to_1`, `0_to_2` i `1_to_2` z niezależnych powtórzeń.
+Dodatkowe kolumny `refrozen_*` sprawdzają wrażliwość na przeliczenie
+mnożnika więzu jednostkowej normy z każdym nowym polem bazowym.
+Nie zmieniają kryterium przyjęcia kroku. Wiersz `CALIBRATION`
+porównuje rozrzut pracy dla dziesięcio- i stukrotnego zaostrzenia
+tolerancji. Wartość `certified_error_bound=0` oznacza pomiar
+empiryczny. Oznaczenie `unbounded` odpowiada zerowej różnicy
+pierwszej pary przy dodatniej różnicy drugiej. Oznaczenie
+`indeterminate` dotyczy dwóch zerowych różnic.
+
 ## Uruchomienie po zakończeniu obu obliczeń
 
 `CASES` wskazuje katalog z podkatalogami par, a `STORAGE` ich magazyn WSL
