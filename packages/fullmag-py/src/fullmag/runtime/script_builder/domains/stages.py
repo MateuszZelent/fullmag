@@ -1710,6 +1710,8 @@ def _render_stages(
         if isinstance(study, FrequencyResponse):
             frequency_values = ", ".join(_py_number(float(freq)) for freq in study.frequencies_hz)
             call_parts = [f"frequencies_hz=[{frequency_values}]"]
+            if is_study_surface and stage.stage_id is not None:
+                call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
             if study.excitation_field_au_per_m != (0.0, 0.0, 1.0):
                 call_parts.append(
                     f"excitation_field_au_per_m={_py_tuple3(study.excitation_field_au_per_m)}"
@@ -5007,13 +5009,30 @@ def emit_stages(
             continue
 
         if kind == "frequency_response":
-            raw_freqs = stage.get("frequencies_hz") or stage.get("frequency_values_hz") or []
-            freqs = [float(f) for f in raw_freqs]  # type: ignore[union-attr]
-            fr_kwargs: list[tuple[str, object]] = [("frequencies_hz", freqs)]
-            exc = stage.get("excitation_field_au_per_m") or stage.get("frequency_excitation_field_au_per_m")
-            if isinstance(exc, Sequence) and not isinstance(exc, (str, bytes)) and len(exc) == 3:
+            raw_freqs = (
+                stage.get("frequencies_hz")
+                if stage.get("frequencies_hz") not in (None, "", [])
+                else stage.get("frequency_values_hz")
+            )
+            freqs = list(_scene_float_sequence(raw_freqs) or ())
+            fr_kwargs: list[tuple[str, object]] = []
+            if is_study and stage_id is not None:
+                fr_kwargs.append(("stage_id", stage_id))
+            fr_kwargs.append(("frequencies_hz", freqs))
+            exc_raw = (
+                stage.get("excitation_field_au_per_m")
+                if stage.get("excitation_field_au_per_m") not in (None, "")
+                else stage.get("frequency_excitation_field_au_per_m")
+            )
+            exc = _scene_float_sequence(exc_raw, count=3)
+            if exc is not None:
                 fr_kwargs.append(("excitation_field_au_per_m", tuple(float(c) for c in exc)))
-            exc_phase = _number_or_none(stage.get("excitation_phase_rad", stage.get("frequency_excitation_phase_rad")))
+            exc_phase_raw = (
+                stage.get("excitation_phase_rad")
+                if stage.get("excitation_phase_rad") not in (None, "")
+                else stage.get("frequency_excitation_phase_rad")
+            )
+            exc_phase = _number_or_none(exc_phase_raw)
             if exc_phase is not None:
                 fr_kwargs.append(("excitation_phase_rad", exc_phase))
             raw_spatial_profile = (
@@ -5028,7 +5047,11 @@ def emit_stages(
             obs = _text_value(stage.get("observable") or stage.get("frequency_observable"))
             if obs:
                 fr_kwargs.append(("observable", obs))
-            inc_demag = stage.get("include_demag", stage.get("frequency_include_demag"))
+            inc_demag = (
+                stage.get("include_demag")
+                if isinstance(stage.get("include_demag"), bool)
+                else stage.get("frequency_include_demag")
+            )
             if isinstance(inc_demag, bool):
                 fr_kwargs.append(("include_demag", inc_demag))
             for key, alias in (
@@ -5040,34 +5063,67 @@ def emit_stages(
                 ("solver_method", "frequency_solver_method"),
                 ("solver_preconditioner", "frequency_solver_preconditioner"),
             ):
-                val = stage.get(key) if stage.get(key) is not None else stage.get(alias)
-                if val is not None:
+                val = stage.get(key) if stage.get(key) not in (None, "") else stage.get(alias)
+                if val not in (None, ""):
                     fr_kwargs.append((key, str(val)))
-            fr_rtol = _number_or_none(stage.get("solver_rtol", stage.get("frequency_solver_rtol")))
+            fr_rtol_raw = (
+                stage.get("solver_rtol")
+                if stage.get("solver_rtol") not in (None, "")
+                else stage.get("frequency_solver_rtol")
+            )
+            fr_rtol = _number_or_none(fr_rtol_raw)
             if fr_rtol is not None:
                 fr_kwargs.append(("solver_rtol", fr_rtol))
-            fr_max_iter = _positive_int(stage.get("solver_max_iterations", stage.get("frequency_solver_max_iterations")))
+            fr_max_raw = (
+                stage.get("solver_max_iterations")
+                if stage.get("solver_max_iterations") not in (None, "")
+                else stage.get("frequency_solver_max_iterations")
+            )
+            fr_max_iter = _positive_int(fr_max_raw)
             if fr_max_iter is not None:
                 fr_kwargs.append(("solver_max_iterations", fr_max_iter))
-            fr_restart = _positive_int(stage.get("solver_restart_iterations", stage.get("frequency_solver_restart_iterations")))
+            fr_restart_raw = (
+                stage.get("solver_restart_iterations")
+                if stage.get("solver_restart_iterations") not in (None, "")
+                else stage.get("frequency_solver_restart_iterations")
+            )
+            fr_restart = _positive_int(fr_restart_raw)
             if fr_restart is not None:
                 fr_kwargs.append(("solver_restart_iterations", fr_restart))
-            raw_kvec = stage.get("k_vector") if stage.get("k_vector") is not None else stage.get("frequency_k_vector")
-            if isinstance(raw_kvec, Sequence) and not isinstance(raw_kvec, (str, bytes)) and len(raw_kvec) == 3:
-                fr_kwargs.append(("k_vector", tuple(float(c) for c in raw_kvec)))
-            raw_ksamp = stage.get("k_sampling")
+            raw_kvec = (
+                stage.get("k_vector")
+                if stage.get("k_vector") not in (None, "")
+                else stage.get("frequency_k_vector")
+            )
+            parsed_kvec = _scene_float_sequence(raw_kvec, count=3)
+            if parsed_kvec is not None:
+                fr_kwargs.append(("k_vector", tuple(float(c) for c in parsed_kvec)))
+            raw_ksamp = (
+                stage.get("k_sampling")
+                if stage.get("k_sampling") is not None
+                else stage.get("frequency_k_sampling")
+            )
             if raw_ksamp is not None:
-                ks_expr = _render_k_sampling_expr(raw_ksamp)
-                if ks_expr is not None:
-                    fr_kwargs.append(("k_sampling", RawExpr(ks_expr)))
+                if isinstance(raw_ksamp, Mapping) and raw_ksamp.get("kind") == "single":
+                    ks_single = _scene_float_sequence(raw_ksamp.get("k_vector"), count=3)
+                    if ks_single is not None and parsed_kvec is None:
+                        fr_kwargs.append(("k_vector", tuple(float(c) for c in ks_single)))
+                else:
+                    ks_expr = _render_k_sampling_expr(raw_ksamp)
+                    if ks_expr is not None:
+                        fr_kwargs.append(("k_sampling", RawExpr(ks_expr)))
             elif stage.get("frequency_k_path") not in (None, ""):
                 kp_expr = _render_stage_k_path_expr(stage["frequency_k_path"])
                 if kp_expr is not None:
                     fr_kwargs.append(("k_sampling", RawExpr(kp_expr)))
             raw_bc = (
-                stage.get("bc")
-                if stage.get("bc") is not None
-                else (stage.get("frequency_spin_wave_bc_config") or stage.get("frequency_spin_wave_bc"))
+                stage.get("frequency_spin_wave_bc_config")
+                if isinstance(stage.get("frequency_spin_wave_bc_config"), Mapping)
+                else (
+                    stage.get("bc")
+                    if stage.get("bc") not in (None, "")
+                    else stage.get("frequency_spin_wave_bc")
+                )
             )
             if raw_bc not in (None, "", "free"):
                 fr_kwargs.append(("bc", RawExpr(_render_spin_wave_bc_expr(raw_bc))))
@@ -5935,20 +5991,38 @@ def _render_scene_stage_bootstrap(
             kind=kind,
             rendered_fields={
                 "integrator", "fixed_timestep", "demag_interval_s", "gamma", "g",
+                "calculation_mode", "frequency_calculation_mode",
                 "frequency_values_hz", "frequencies_hz",
-                "frequency_excitation_field_au_per_m", "frequency_excitation_phase_rad",
+                "frequency_excitation_field_au_per_m", "excitation_field_au_per_m",
+                "frequency_excitation_phase_rad", "excitation_phase_rad",
                 "frequency_excitation_spatial_profile", "excitation_spatial_profile",
-                "frequency_solver_rtol", "frequency_include_demag", "frequency_observable",
-                "frequency_equilibrium_source", "frequency_equilibrium_artifact",
-                "frequency_normalization", "frequency_damping_policy",
-                "frequency_magnetostatic_bc", "frequency_solver_method",
-                "frequency_solver_preconditioner", "frequency_solver_max_iterations",
-                "frequency_solver_restart_iterations", "frequency_k_vector",
-                "frequency_k_path", "frequency_spin_wave_bc_config",
-                "frequency_spin_wave_bc", "frequency_include_mechanics",
-                "frequency_equilibrium_mechanics", "frequency_mechanical_damping_policy",
+                "frequency_solver_rtol", "solver_rtol",
+                "frequency_include_demag", "include_demag",
+                "frequency_observable", "observable",
+                "frequency_equilibrium_source", "equilibrium_source",
+                "frequency_equilibrium_artifact", "equilibrium_artifact",
+                "frequency_normalization", "normalization",
+                "frequency_damping_policy", "damping_policy",
+                "frequency_magnetostatic_bc", "magnetostatic_bc",
+                "frequency_solver_method", "solver_method",
+                "frequency_solver_preconditioner", "solver_preconditioner",
+                "frequency_solver_max_iterations", "solver_max_iterations",
+                "frequency_solver_restart_iterations", "solver_restart_iterations",
+                "frequency_k_vector", "k_vector",
+                "frequency_k_sampling", "k_sampling",
+                "frequency_k_path", "k_path",
+                "frequency_spin_wave_bc_config", "spin_wave_bc_config",
+                "frequency_spin_wave_bc", "spin_wave_bc", "bc",
+                "frequency_include_mechanics", "include_mechanics",
+                "frequency_equilibrium_mechanics", "equilibrium_mechanics",
+                "frequency_mechanical_damping_policy", "mechanical_damping_policy",
             },
         )
+        raw_calc_mode = stage.get("frequency_calculation_mode") or stage.get("calculation_mode")
+        if raw_calc_mode == "response_map":
+            raise ValueError(
+                "SceneDocument frequency_response calculation_mode='response_map' (2D/3D k-grid) is not supported yet"
+            )
         frequencies = _scene_float_sequence(
             stage.get("frequency_values_hz") or stage.get("frequencies_hz")
         )
@@ -5958,7 +6032,10 @@ def _render_scene_stage_bootstrap(
             )
         kwargs = {"frequencies_hz": frequencies}
         excitation = _scene_float_sequence(
-            stage.get("frequency_excitation_field_au_per_m"), count=3
+            stage.get("frequency_excitation_field_au_per_m")
+            if stage.get("frequency_excitation_field_au_per_m") is not None
+            else stage.get("excitation_field_au_per_m"),
+            count=3,
         )
         if excitation is not None:
             kwargs["excitation_field_au_per_m"] = excitation
@@ -5971,47 +6048,87 @@ def _render_scene_stage_bootstrap(
             sp_expr = _render_spatial_rf_profile_expr(raw_spatial_profile)
             if sp_expr is not None:
                 kwargs["excitation_spatial_profile"] = _RawExpression(sp_expr)
-        for target, source in (
-            ("excitation_phase_rad", "frequency_excitation_phase_rad"),
-            ("solver_rtol", "frequency_solver_rtol"),
+        for target, source, alias in (
+            ("excitation_phase_rad", "frequency_excitation_phase_rad", "excitation_phase_rad"),
+            ("solver_rtol", "frequency_solver_rtol", "solver_rtol"),
         ):
-            value = _finite_number(stage.get(source))
+            raw_num = stage.get(source) if stage.get(source) not in (None, "") else stage.get(alias)
+            value = _finite_number(raw_num)
             if value is not None:
                 kwargs[target] = value
-        for target, source in (
-            ("include_demag", "frequency_include_demag"),
-            ("observable", "frequency_observable"),
-            ("equilibrium_source", "frequency_equilibrium_source"),
-            ("equilibrium_artifact", "frequency_equilibrium_artifact"),
-            ("normalization", "frequency_normalization"),
-            ("damping_policy", "frequency_damping_policy"),
-            ("magnetostatic_bc", "frequency_magnetostatic_bc"),
-            ("solver_method", "frequency_solver_method"),
-            ("solver_preconditioner", "frequency_solver_preconditioner"),
+        for target, source, alias in (
+            ("include_demag", "frequency_include_demag", "include_demag"),
+            ("observable", "frequency_observable", "observable"),
+            ("equilibrium_source", "frequency_equilibrium_source", "equilibrium_source"),
+            ("equilibrium_artifact", "frequency_equilibrium_artifact", "equilibrium_artifact"),
+            ("normalization", "frequency_normalization", "normalization"),
+            ("damping_policy", "frequency_damping_policy", "damping_policy"),
+            ("magnetostatic_bc", "frequency_magnetostatic_bc", "magnetostatic_bc"),
+            ("solver_method", "frequency_solver_method", "solver_method"),
+            ("solver_preconditioner", "frequency_solver_preconditioner", "solver_preconditioner"),
         ):
-            value = stage.get(source)
+            value = stage.get(source) if stage.get(source) not in (None, "") else stage.get(alias)
             if value not in (None, ""):
                 kwargs[target] = value
-        if stage.get("frequency_include_mechanics") is True:
+        if stage.get("frequency_include_mechanics") is True or stage.get("include_mechanics") is True:
             kwargs["include_mechanics"] = True
-        freq_mech_damp = _text_value(stage.get("frequency_mechanical_damping_policy"))
+        freq_mech_damp = _text_value(
+            stage.get("frequency_mechanical_damping_policy")
+            or stage.get("mechanical_damping_policy")
+        )
         if freq_mech_damp:
             kwargs["mechanical_damping_policy"] = freq_mech_damp
-        freq_eq_mech = stage.get("frequency_equilibrium_mechanics")
+        freq_eq_mech = (
+            stage.get("frequency_equilibrium_mechanics")
+            if isinstance(stage.get("frequency_equilibrium_mechanics"), Mapping)
+            else stage.get("equilibrium_mechanics")
+        )
         if isinstance(freq_eq_mech, Mapping):
             kwargs["equilibrium_mechanics"] = _RawExpression(
                 _render_equilibrium_mechanics_expr(freq_eq_mech)
             )
-        max_iterations = _positive_int(stage.get("frequency_solver_max_iterations"))
+        max_iterations = _positive_int(
+            stage.get("frequency_solver_max_iterations")
+            if stage.get("frequency_solver_max_iterations") not in (None, "")
+            else stage.get("solver_max_iterations")
+        )
         if max_iterations is not None:
             kwargs["solver_max_iterations"] = max_iterations
-        restart_iterations = _positive_int(stage.get("frequency_solver_restart_iterations"))
+        restart_iterations = _positive_int(
+            stage.get("frequency_solver_restart_iterations")
+            if stage.get("frequency_solver_restart_iterations") not in (None, "")
+            else stage.get("solver_restart_iterations")
+        )
         if restart_iterations is not None:
             kwargs["solver_restart_iterations"] = restart_iterations
-        k_vector = _scene_float_sequence(stage.get("frequency_k_vector"), count=3)
+        k_vector = _scene_float_sequence(
+            stage.get("frequency_k_vector")
+            if stage.get("frequency_k_vector") not in (None, "")
+            else stage.get("k_vector"),
+            count=3,
+        )
         if k_vector is not None:
             kwargs["k_vector"] = k_vector
-        raw_k_path = stage.get("frequency_k_path")
+        raw_ksampling = (
+            stage.get("frequency_k_sampling")
+            if stage.get("frequency_k_sampling") is not None
+            else stage.get("k_sampling")
+        )
+        if isinstance(raw_ksampling, Mapping):
+            ks_kind = raw_ksampling.get("kind")
+            if ks_kind == "single":
+                ks_single = _scene_float_sequence(raw_ksampling.get("k_vector"), count=3)
+                if ks_single is not None and "k_vector" not in kwargs:
+                    kwargs["k_vector"] = ks_single
+            else:
+                raise ValueError(
+                    f"SceneDocument frequency_response k_sampling kind={ks_kind!r} is not supported"
+                )
+        raw_k_path = (
+            stage.get("frequency_k_path")
+            if stage.get("frequency_k_path") not in (None, "")
+            else stage.get("k_path")
+        )
         rendered_k_path = (
             _render_stage_k_path_expr(str(raw_k_path))
             if raw_k_path not in (None, "")
@@ -6022,7 +6139,23 @@ def _render_scene_stage_bootstrap(
         call_parts = [f"{key}={_python_literal(value)}" for key, value in kwargs.items()]
         if rendered_k_path is not None:
             call_parts.append(f"k_sampling={rendered_k_path}")
-        bc = stage.get("frequency_spin_wave_bc_config") or stage.get("frequency_spin_wave_bc")
+        raw_bc_cfg = (
+            stage.get("frequency_spin_wave_bc_config")
+            if isinstance(stage.get("frequency_spin_wave_bc_config"), Mapping)
+            else stage.get("spin_wave_bc_config")
+        )
+        raw_sw_bc = (
+            stage.get("frequency_spin_wave_bc")
+            if stage.get("frequency_spin_wave_bc") not in (None, "")
+            else stage.get("spin_wave_bc")
+        )
+        bc = (
+            dict(raw_bc_cfg)
+            if isinstance(raw_bc_cfg, Mapping)
+            else (raw_sw_bc if raw_sw_bc not in (None, "") else stage.get("bc"))
+        )
+        if isinstance(bc, dict) and isinstance(raw_sw_bc, str) and raw_sw_bc:
+            bc.setdefault("kind", raw_sw_bc)
         if isinstance(bc, (str, Mapping)) and bc:
             call_parts.append(f"bc={_render_spin_wave_bc_expr(bc)}")
         spec = f"fm.frequency_response_stage({', '.join(call_parts)})"
