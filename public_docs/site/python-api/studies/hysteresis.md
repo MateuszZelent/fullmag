@@ -603,8 +603,10 @@ Status: Stage authoring, $M(B)$ loop plotting, and snapshot replay are `partial`
 
 Study parameters and nested settle pipelines outside `HysteresisStageSpec` remain Python-only.
 See {doc}`/frontend/capability-register`,
-{doc}`/frontend/inspectors/studies-and-stages`, and the worked walkthrough
-{doc}`/tutorials/control-room-pbc-hysteresis-supervisor`.
+{doc}`/frontend/inspectors/studies-and-stages`, and the worked walkthroughs
+{doc}`/tutorials/control-room-pbc-hysteresis-supervisor` (2D-PBC FDM GPU) and
+{doc}`/tutorials/control-room-pyramid-hysteresis` (3D finite-size pyramid FEM GPU with grains,
+`NucleationSpot`, and non-conservative `SlonczewskiSTT` spin injection).
 Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/study/StudyStagesSpec.tsx`, `apps/control-room/src/modules/inspector/inspectors/study/stages/HysteresisStageSpec.tsx`, and `apps/control-room/src/modules/analysis-plots/AnalysisPlotsView.tsx`.
 
 (python-api-studies-hysteresis-source-code-index)=

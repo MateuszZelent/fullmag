@@ -23,6 +23,11 @@ measure.
   lock-in, online `auto` supervision, and `pbc_realistic` Voronoi grains along
   the easy and hard axes of an infinite 2D-PBC uniaxial thin film, with
   interactive loop, energy, and 2D texture figures.
+- {doc}`control-room-pyramid-hysteresis` studies a finite $200 \times 200 \times 50\ \mathrm{nm}$
+  Permalloy pyramid on FEM GPU across `[100]`, `[110]`, and `[001]` axes,
+  comparing Supervisor `Off` vs. `Auto`, Voronoi polycrystalline grains, a
+  corner `NucleationSpot`, and non-conservative `SlonczewskiSTT` spin injection
+  with interactive loop and dual 3D FEM cross-section figures.
 
 ## Spin waves and spintronics
 
@@ -49,6 +54,7 @@ measure.
 control-room-fdm-relaxation
 control-room-fem-relaxation
 control-room-pbc-hysteresis-supervisor
+control-room-pyramid-hysteresis
 eigensolve
 control-room-spin-wave-dispersion
 control-room-magnonic-crystal-fmr

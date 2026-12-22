@@ -769,6 +769,10 @@ study.stages.add_hysteresis_sweep(
 
 **Related FullMag documentation:**
 
+- {doc}`control-room-pyramid-hysteresis` — companion finite 3D $200 \times 200 \times 50\ \mathrm{nm}$
+  Permalloy pyramid FEM GPU tutorial covering multi-axis shape anisotropy (`[100]`, `[110]`,
+  `[001]`), Voronoi grains, corner `NucleationSpot`, and non-conservative `SlonczewskiSTT` spin
+  injection.
 - {doc}`/python-api/studies/hysteresis` — full `Hysteresis`, `AutoFieldSchedule`, `SettleTree`,
   and `HysteresisSupervisor` Python API reference and ProblemIR contract.
 - {doc}`/python-api/boundary-conditions/periodic-boundary-conditions` — 2D/3D periodic boundary
