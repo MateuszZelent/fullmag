@@ -200,7 +200,10 @@ Slonczewski ($\Lambda$ asymmetry, $\epsilon'$, polarization, free-layer thicknes
 :width: 100%
 ```
 
-See {doc}`/frontend/capability-register` and {doc}`/frontend/inspectors/physics-antennas-and-transport`.
+See {doc}`/frontend/capability-register`,
+{doc}`/frontend/inspectors/physics-antennas-and-transport`, and the 3D FEM GPU
+spin-injection hysteresis walkthrough in
+{doc}`/tutorials/control-room-pyramid-hysteresis`.
 
 (python-api-interactions-spin-transfer-torque-scientific-bibliography)=
 ## Scientific bibliography

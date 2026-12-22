@@ -70,6 +70,10 @@ pub fn resolve_and_lower_hysteresis_supervisor(
     let (thermal_kick_qualified, lane_thermal_unavailable_reason) =
         assess_thermal_lane_qualification(problem, resolved_backend, is_multilayer, gpu_requested);
 
+    let stability_test_unavailable_reason =
+        assess_stability_test_qualification(problem, resolved_backend, is_multilayer);
+    let stability_test_qualified = stability_test_unavailable_reason.is_none();
+
     let non_conservative = is_non_conservative_hysteresis(problem, *dc_bias_current);
     let existing_problem_temp = existing_positive_temperature(problem);
 
@@ -148,6 +152,8 @@ pub fn resolve_and_lower_hysteresis_supervisor(
             budget: sup.budget.clone().unwrap_or_default(),
             thermal_kick_qualified,
             thermal_kick_unavailable_reason: lane_thermal_unavailable_reason,
+            stability_test_qualified,
+            stability_test_unavailable_reason,
             energy_lyapunov_enabled,
             energy_lyapunov_disabled_reason,
             suppress_auto_posthoc_refinement: false,
@@ -365,11 +371,21 @@ pub fn resolve_and_lower_hysteresis_supervisor(
                 thermal_kick.policy = ToolPolicyIR::Off;
             }
         }
+        let mut kick_reason = lane_thermal_unavailable_reason.clone();
+        if let Some(reason) = &stability_test_unavailable_reason {
+            if thermal_kick.policy == ToolPolicyIR::Auto {
+                // A kick crosses real barriers, so it needs a lambda_min <= 0 verdict.
+                thermal_kick.policy = ToolPolicyIR::Off;
+                kick_reason = Some(format!(
+                    "Stage B requires the smallest-Hessian-eigenvalue stability test ({reason})"
+                ));
+            }
+        }
         (
             true,
             None,
             HYSTERESIS_SUPERVISOR_REGIME_ZERO_K.to_string(),
-            lane_thermal_unavailable_reason.clone(),
+            kick_reason,
         )
     };
 
@@ -464,6 +480,14 @@ pub fn resolve_and_lower_hysteresis_supervisor(
         return Err(PlanError { reasons: errors });
     }
 
+    if let Some(reason) = &stability_test_unavailable_reason {
+        if energy_lyapunov_enabled && perturbation_probe.policy == ToolPolicyIR::Auto {
+            preflight_advisories.push(format!(
+                "This lane cannot certify energy minima ({reason}): saddle probes report no_escape_found instead of minimum_certified, and Stage B thermal kicks are off."
+            ));
+        }
+    }
+
     if preflight_symmetry_risk && preflight_realism_applied.is_empty() {
         if grains_policy == ModelRealismPolicyIR::Advise {
             preflight_advisories.push(
@@ -551,6 +575,8 @@ pub fn resolve_and_lower_hysteresis_supervisor(
         budget,
         thermal_kick_qualified,
         thermal_kick_unavailable_reason,
+        stability_test_qualified,
+        stability_test_unavailable_reason,
         energy_lyapunov_enabled,
         energy_lyapunov_disabled_reason,
         suppress_auto_posthoc_refinement,
@@ -676,6 +702,31 @@ fn assess_thermal_lane_qualification(
             )),
         ),
     }
+}
+
+/// Reason why the lane has no smallest-Hessian-eigenvalue stability test, if any.
+/// The runner refines this with plan-level terms (`stability_lane_unsupported_reason`).
+fn assess_stability_test_qualification(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+    is_multilayer: bool,
+) -> Option<String> {
+    let reason = match resolved_backend {
+        BackendTarget::Fdm if is_multilayer => {
+            "multilayer FDM has no tangent-Hessian stability test"
+        }
+        BackendTarget::Fdm
+            if problem.backend_policy.execution_precision != ExecutionPrecision::Double =>
+        {
+            "tangent-Hessian finite differences require double precision (FP64)"
+        }
+        BackendTarget::Fdm => return None,
+        BackendTarget::Fem => {
+            "FEM nodal effective field is not established as the lumped-mass energy gradient"
+        }
+        _ => "backend has no tangent-Hessian stability test",
+    };
+    Some(reason.to_string())
 }
 
 fn is_non_conservative_hysteresis(problem: &ProblemIR, dc_bias_current: f64) -> bool {
@@ -1435,6 +1486,29 @@ mod tests {
         assert!(sup_auto.energy_lyapunov_enabled);
         assert_eq!(sup_auto.ring_buffer_slot_count, 3);
         assert!(sup_auto.needs_thermal_prealloc);
+    }
+
+    #[test]
+    fn lane_without_stability_test_cannot_certify_or_kick() {
+        let mut ir = base_hysteresis_problem();
+        assert_eq!(
+            assess_stability_test_qualification(&ir, BackendTarget::Fdm, false),
+            None
+        );
+        for (backend, is_multilayer) in [(BackendTarget::Fem, false), (BackendTarget::Fdm, true)] {
+            assert!(assess_stability_test_qualification(&ir, backend, is_multilayer).is_some());
+        }
+        force_gpu(&mut ir, ExecutionPrecision::Single);
+        set_supervisor(&mut ir, Some(HysteresisSupervisorIR::auto()));
+        let exec = plan(&ir).expect("auto preset on FP32 plans");
+        let supervisor = exec.hysteresis_supervisor().unwrap();
+        assert!(!supervisor.stability_test_qualified);
+        assert!(supervisor.stability_test_unavailable_reason.is_some());
+        assert_eq!(supervisor.thermal_kick.policy, ToolPolicyIR::Off);
+        assert!(supervisor
+            .preflight_advisories
+            .iter()
+            .any(|advisory| advisory.contains("no_escape_found")));
     }
 
     #[test]

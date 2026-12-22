@@ -22836,10 +22836,46 @@
               "null"
             ]
           },
+          "hessian_applications": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lambda_min_apm": {
+            "description": "Smallest eigenvalue of the tangent-space energy Hessian, in field units.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_residual_apm": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lambda_tolerance_apm": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "max_torque": {
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "stability_verdict": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -23068,10 +23104,34 @@
             "minimum": 0,
             "type": "integer"
           },
+          "saddles_detected": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "schema_version": {
             "type": "string"
           },
           "solver_escalations": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stability_test_qualified": {
+            "type": "boolean"
+          },
+          "stability_test_unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stability_tests": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stability_undetermined": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"

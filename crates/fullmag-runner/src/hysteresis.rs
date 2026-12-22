@@ -1,6 +1,10 @@
 #![allow(non_snake_case)]
 use crate::dispatch;
 use crate::fem;
+use crate::hysteresis_stability::{
+    descend_along_mode, stability_lane_unsupported_reason, test_tangent_stability, FieldEvaluator,
+    StabilityReport, StabilityVerdict, TangentSystem,
+};
 use crate::types::{
     ExecutedRun, LiveStepConsumer, RunError, RunResult, RunStatus, StepAction, StepStats,
     StepUpdate,
@@ -1907,6 +1911,28 @@ fn clean_hysteresis_output_dir_for_restart(output_dir: &Path) -> Result<(), RunE
     Ok(())
 }
 
+/// Outcome of a saddle probe that found no lower state. `None`: no stability test ran.
+fn unescaped_probe_outcome(verdict: Option<StabilityVerdict>) -> &'static str {
+    match verdict {
+        Some(StabilityVerdict::Minimum) => "minimum_certified",
+        Some(StabilityVerdict::Saddle) => "saddle_not_escaped",
+        Some(StabilityVerdict::Marginal) => "stability_marginal",
+        Some(StabilityVerdict::Undetermined) => "stability_undetermined",
+        None => "no_escape_found",
+    }
+}
+
+fn record_stability_metrics(
+    metrics: &mut crate::hysteresis_supervisor::HysteresisSupervisorEventMetrics,
+    report: &StabilityReport,
+) {
+    metrics.lambda_min_apm = Some(report.lambda_min_apm);
+    metrics.lambda_residual_apm = Some(report.residual_apm);
+    metrics.lambda_tolerance_apm = Some(report.tolerance_apm);
+    metrics.hessian_applications = Some(report.hessian_applications);
+    metrics.stability_verdict = Some(report.verdict.as_str().to_string());
+}
+
 fn saddle_probe_needs_torque_escalation(
     outcome: &SupervisedCandidateOutcome,
     torque_tol_apm: Option<f64>,
@@ -3257,7 +3283,7 @@ fn run_supervised_branch(
         build_event_metrics, build_tool_advisory_payload, check_energy_monotonicity_violation,
         check_overshoot_jump, derive_supervisor_seed, is_anti_aligned_saddle_locked,
         is_clean_flat_step, is_clean_recovery_step, is_hard_axis_unloading_saddle_locked,
-        is_variational_escape_accepted, probe_cadence_satisfied,
+        is_variational_escape_accepted, probe_cadence_satisfied, proven_saddle_accept_drop_j,
         resolve_uniform_uniaxial_easy_axis, saddle_detector_enabled, variational_accept_drop_j,
         vector_diff_norm, AdaptiveBranchCursor, EscalationLevel, HysteresisSupervisorEventMetrics,
         PointEnergySnapshot, SupervisorRingHistory, HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC,
@@ -3338,6 +3364,15 @@ fn run_supervised_branch(
         && (planned_sup.grains_policy == fullmag_ir::ModelRealismPolicyIR::RestartAuto
             || planned_sup.nucleation_spot_policy == fullmag_ir::ModelRealismPolicyIR::RestartAuto)
         && crate::hysteresis_supervisor::restart_auto_allowed_by_environment();
+
+    let stability_unsupported = planned_sup
+        .stability_test_unavailable_reason
+        .clone()
+        .or_else(|| stability_lane_unsupported_reason(&plan.backend_plan));
+    if let Some(reason) = &stability_unsupported {
+        recorder.summary.stability_test_qualified = false;
+        recorder.summary.stability_test_unavailable_reason = Some(reason.clone());
+    }
 
     let mut branch_rollbacks: u32 = 0;
     let mut branch_probes: u32 = 0;
@@ -4039,7 +4074,6 @@ fn run_supervised_branch(
                         }
                     } else {
                         had_intervention = true;
-                        branch_probes += 1;
                         recorder.summary.saddle_probes += 1;
 
                         let probe_slot = history.probe_scratch_slot();
@@ -4049,40 +4083,99 @@ fn run_supervised_branch(
                             current_m,
                         )?;
                         let e_base_j = cand_snapshot.e_tot_j;
-                        let accept_drop_j = variational_accept_drop_j(
-                            &cand_snapshot,
-                            total_moment_am2,
-                            planned_sup.perturbation_probe.min_energy_drop_rel,
-                            planned_sup.perturbation_probe.min_energy_drop_abs_j,
+                        let probe_seed = derive_supervisor_seed(
+                            planned_sup.perturbation_probe.seed,
+                            cursor.spec().branch_index,
+                            attempt_counter,
+                            field_mT,
                         );
+
+                        // Stability test: only its minimum verdict certifies a state.
+                        let (stability, unstable_mode_start) = if stability_unsupported.is_none() {
+                            let (report, start) = backend_session.supervisor_stability_test(
+                                &plan.backend_plan,
+                                H_ext,
+                                current_m,
+                                averaging.weights.as_deref(),
+                                probe_seed,
+                                auto_stage_a,
+                            )?;
+                            backend_session.supervisor_restore_slot(
+                                &plan.backend_plan,
+                                probe_slot,
+                                current_m,
+                            )?;
+                            recorder.summary.stability_tests += 1;
+                            match report.verdict {
+                                StabilityVerdict::Saddle => recorder.summary.saddles_detected += 1,
+                                StabilityVerdict::Undetermined => {
+                                    recorder.summary.stability_undetermined += 1
+                                }
+                                StabilityVerdict::Minimum | StabilityVerdict::Marginal => {}
+                            }
+                            (Some(report), start)
+                        } else {
+                            (None, None)
+                        };
+                        let accept_drop_j = if stability.is_some() {
+                            proven_saddle_accept_drop_j(&cand_snapshot, total_moment_am2)
+                        } else {
+                            variational_accept_drop_j(
+                                &cand_snapshot,
+                                total_moment_am2,
+                                planned_sup.perturbation_probe.min_energy_drop_rel,
+                                planned_sup.perturbation_probe.min_energy_drop_abs_j,
+                            )
+                        };
+                        let run_search_kick = auto_stage_a && stability.is_none();
+                        // A kick crosses real barriers, so it needs lambda_min <= 0.
+                        let run_stage_b = auto_stage_b
+                            && stability.as_ref().is_some_and(|report| {
+                                matches!(
+                                    report.verdict,
+                                    StabilityVerdict::Saddle | StabilityVerdict::Marginal
+                                )
+                            });
+                        if run_search_kick || unstable_mode_start.is_some() || run_stage_b {
+                            branch_probes += 1;
+                        }
 
                         let mut escaped_outcome: Option<(
                             SupervisedCandidateOutcome,
                             PointEnergySnapshot,
                             &'static str,
                         )> = None;
-                        let mut last_probe_e_j = e_base_j;
-                        let mut last_probe_action = "perturbation_probe";
+                        let mut last_probe_e_j: Option<f64> = None;
+                        let mut last_probe_action = if stability.is_some() {
+                            "stability_test"
+                        } else {
+                            "perturbation_probe"
+                        };
 
-                        // Stage A: Deterministic Transverse + Low-k Periodic Mode Perturbation
-                        if auto_stage_a {
-                            let mut mode_flags = HYSTERESIS_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE;
-                            if planned_sup.perturbation_probe.include_low_k_modes {
-                                mode_flags |= HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC;
+                        // Stage A: descent along the unstable Hessian mode, or a
+                        // non-certifying search kick on lanes without the test.
+                        if run_search_kick || unstable_mode_start.is_some() {
+                            if let Some(start) = unstable_mode_start {
+                                last_probe_action = "hessian_mode_descent";
+                                backend_session.supervisor_set_magnetization(
+                                    &plan.backend_plan,
+                                    start,
+                                    current_m,
+                                )?;
+                            } else {
+                                let mut mode_flags =
+                                    HYSTERESIS_SUPERVISOR_PERTURB_RANDOM_TRANSVERSE;
+                                if planned_sup.perturbation_probe.include_low_k_modes {
+                                    mode_flags |= HYSTERESIS_SUPERVISOR_PERTURB_LOW_K_PERIODIC;
+                                }
+                                backend_session.supervisor_perturb(
+                                    &plan.backend_plan,
+                                    current_m,
+                                    planned_sup.perturbation_probe.angle_rad,
+                                    mode_flags,
+                                    probe_seed,
+                                )?;
                             }
-                            let probe_seed = derive_supervisor_seed(
-                                planned_sup.perturbation_probe.seed,
-                                cursor.spec().branch_index,
-                                attempt_counter,
-                                field_mT,
-                            );
-                            backend_session.supervisor_perturb(
-                                &plan.backend_plan,
-                                current_m,
-                                planned_sup.perturbation_probe.angle_rad,
-                                mode_flags,
-                                probe_seed,
-                            )?;
                             let mut stage_a = execute_supervised_point_settle(
                                 &plan.backend_plan,
                                 fem_mesh_generation_id,
@@ -4164,18 +4257,19 @@ fn run_supervised_branch(
                                 a_m_par,
                                 &stage_a.final_stats,
                             );
-                            last_probe_e_j = a_snap.e_tot_j;
+                            last_probe_e_j = Some(a_snap.e_tot_j);
                             if is_variational_escape_accepted(
                                 e_base_j,
                                 a_snap.e_tot_j,
                                 accept_drop_j,
                             ) {
-                                escaped_outcome = Some((stage_a, a_snap, "perturbation_probe"));
+                                escaped_outcome = Some((stage_a, a_snap, last_probe_action));
                             }
                         }
 
-                        // Stage B: Thermal Kick + Quench back to T=0 (only if Stage A did not escape)
-                        if escaped_outcome.is_none() && auto_stage_b {
+                        // Stage B: Thermal Kick + Quench back to T=0 (only at lambda_min <= 0
+                        // and if Stage A did not escape)
+                        if escaped_outcome.is_none() && run_stage_b {
                             backend_session.supervisor_restore_slot(
                                 &plan.backend_plan,
                                 probe_slot,
@@ -4222,7 +4316,7 @@ fn run_supervised_branch(
                                 b_m_par,
                                 &stage_b.final_stats,
                             );
-                            last_probe_e_j = b_snap.e_tot_j;
+                            last_probe_e_j = Some(b_snap.e_tot_j);
                             if is_variational_escape_accepted(
                                 e_base_j,
                                 b_snap.e_tot_j,
@@ -4244,6 +4338,9 @@ fn run_supervised_branch(
                             ev_metrics.e_base_j = Some(e_base_j);
                             ev_metrics.e_probe_j = Some(esc_snap.e_tot_j);
                             ev_metrics.delta_e_tot_j = Some(esc_snap.e_tot_j - e_base_j);
+                            if let Some(report) = &stability {
+                                record_stability_metrics(&mut ev_metrics, report);
+                            }
                             recorder.emit(
                                 Some(cursor.spec().branch_id),
                                 variant_index,
@@ -4423,7 +4520,12 @@ fn run_supervised_branch(
                                 probe_slot,
                                 current_m,
                             )?;
-                            recorder.summary.minima_certified += 1;
+                            let outcome = unescaped_probe_outcome(
+                                stability.as_ref().map(|report| report.verdict),
+                            );
+                            if outcome == "minimum_certified" {
+                                recorder.summary.minima_certified += 1;
+                            }
                             cand_probed_or_not_locked = true;
                             let mut ev_metrics = build_event_metrics(
                                 &cand_snapshot,
@@ -4431,8 +4533,30 @@ fn run_supervised_branch(
                                 total_moment_am2,
                             );
                             ev_metrics.e_base_j = Some(e_base_j);
-                            ev_metrics.e_probe_j = Some(last_probe_e_j);
-                            ev_metrics.delta_e_tot_j = Some(last_probe_e_j - e_base_j);
+                            ev_metrics.e_probe_j = last_probe_e_j;
+                            ev_metrics.delta_e_tot_j = last_probe_e_j.map(|e| e - e_base_j);
+                            let stability_message = match &stability {
+                                Some(report) => {
+                                    record_stability_metrics(&mut ev_metrics, report);
+                                    format!(
+                                        "smallest Hessian eigenvalue {:.4e} A/m (residual {:.1e}, tolerance {:.1e}): {}",
+                                        report.lambda_min_apm,
+                                        report.residual_apm,
+                                        report.tolerance_apm,
+                                        report.verdict.as_str()
+                                    )
+                                }
+                                None => format!(
+                                    "no stability test on this lane ({})",
+                                    stability_unsupported.as_deref().unwrap_or("unavailable")
+                                ),
+                            };
+                            let probe_message = last_probe_e_j.map_or_else(String::new, |e| {
+                                format!(
+                                    "; probe dE_tot={:.3e} J did not drop below -{accept_drop_j:.3e} J",
+                                    e - e_base_j
+                                )
+                            });
                             recorder.emit(
                                 Some(cursor.spec().branch_id),
                                 variant_index,
@@ -4442,11 +4566,10 @@ fn run_supervised_branch(
                                 Some(cursor.current_step_mT()),
                                 "saddle_lock_in",
                                 last_probe_action,
-                                "minimum_certified",
+                                outcome,
                                 ev_metrics,
                                 format!(
-                                    "Restored exact m_base at H={field_mT:.3} mT: probe dE_tot={:.3e} J did not drop below -{accept_drop_j:.3e} J",
-                                    last_probe_e_j - e_base_j
+                                    "Kept m_base at H={field_mT:.3} mT: {stability_message}{probe_message}"
                                 ),
                                 None,
                             );
@@ -8938,6 +9061,77 @@ impl HysteresisBackendSession {
                 seed,
             ),
         }
+    }
+
+    /// Start the next settle from `magnetization` on whichever side owns the state.
+    fn supervisor_set_magnetization(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        magnetization: Vec<[f64; 3]>,
+        cpu_m: &mut Vec<[f64; 3]>,
+    ) -> Result<(), RunError> {
+        match backend_plan {
+            #[cfg(feature = "cuda")]
+            BackendPlanIR::Fdm(_) if self.fdm_cuda.has_active_backend() => self
+                .fdm_cuda
+                .supervisor_upload_magnetization(&magnetization),
+            BackendPlanIR::Fdm(_) => {
+                *cpu_m = magnetization;
+                Ok(())
+            }
+            _ => Err(RunError {
+                message: "supervisor_set_magnetization supports single-grid FDM only".to_string(),
+            }),
+        }
+    }
+
+    /// Smallest-eigenvalue stability test of the current state at `H_ext`, plus the
+    /// descent start along the unstable mode when `descend` is set and one exists.
+    /// On the GPU lane the caller restores the resident state from its ring slot.
+    fn supervisor_stability_test(
+        &mut self,
+        backend_plan: &BackendPlanIR,
+        H_ext: [f64; 3],
+        cpu_m: &[[f64; 3]],
+        moments: Option<&[f64]>,
+        seed: u64,
+        descend: bool,
+    ) -> Result<(StabilityReport, Option<Vec<[f64; 3]>>), RunError> {
+        let BackendPlanIR::Fdm(fdm) = backend_plan else {
+            return Err(RunError {
+                message: "supervisor_stability_test supports single-grid FDM only".to_string(),
+            });
+        };
+        type Outcome = Result<(StabilityReport, Option<Vec<[f64; 3]>>), RunError>;
+        let run = |m: &[[f64; 3]], field: &mut FieldEvaluator<'_>| -> Outcome {
+            let system = TangentSystem::from_fdm_plan(fdm, m, moments)?;
+            let report = test_tangent_stability(&system, field, seed)?;
+            let lower_state = if descend
+                && matches!(
+                    report.verdict,
+                    StabilityVerdict::Saddle | StabilityVerdict::Marginal
+                ) {
+                descend_along_mode(&system, &report.mode, field, seed)?
+            } else {
+                None
+            };
+            Ok((report, lower_state))
+        };
+        #[cfg(feature = "cuda")]
+        if self.fdm_cuda.has_active_backend() {
+            let resident = self.fdm_cuda.copy_resident_m(cpu_m.len())?;
+            return run(&resident, &mut |m| self.fdm_cuda.supervisor_effective_field(m));
+        }
+        let mut plan = fdm.clone();
+        plan.initial_magnetization = cpu_m.to_vec();
+        plan.external_field = Some(H_ext);
+        plan.temperature = None;
+        plan.thermal_seed_config = None;
+        let (problem, _) = crate::fdm::cpu::reference::build_snapshot_problem_and_state(&plan)?;
+        let mut workspace = problem.create_workspace();
+        run(cpu_m, &mut |m| {
+            Ok(problem.effective_field_from_vectors_ws(m, &mut workspace))
+        })
     }
 
     fn supervisor_set_thermal(
