@@ -58,7 +58,7 @@ export function buildExecutionDeviceRows({
         { value: "1", label: "P1 linear" },
         { value: "2", label: "P2 quadratic" },
       ],
-      hint: "P2 supports PG-BB relaxation and driven FMR on CPU in double precision. Use one uniform magnet, Tet4, exchange, Zeeman and Poisson demag without periodic boundaries. Mesh and potential orders stay unchanged.",
+      hint: "Use P2 on CPU in double precision with one uniform magnet, Tet4, exchange, Zeeman and Poisson demag. Choose PG-BB for relaxation. Driven FMR requires a provided equilibrium with vertex and edge coefficients, free boundaries and k = 0 (Γ). Mesh and potential orders stay unchanged.",
       validate: (value, d) => {
         // The global validator checks the active profile request on Apply.
         if (d.executionProfileBound) return null;

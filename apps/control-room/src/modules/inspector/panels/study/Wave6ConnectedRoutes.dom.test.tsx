@@ -701,6 +701,8 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     expect(button("P1 linear")).toBeDefined();
     act(() => { button("P2 quadratic")!.dispatchEvent(new TestEvent("click", { bubbles: true })); });
     expect(host.textContent).toContain("Tet4");
+    expect(host.textContent).toContain("provided equilibrium with vertex and edge coefficients");
+    expect(host.textContent).toContain("free boundaries and k = 0");
     expect(commitTransaction).not.toHaveBeenCalled();
     await act(async () => { button("Apply")!.dispatchEvent(new TestEvent("click", { bubbles: true })); });
     expect(commitTransaction).toHaveBeenCalledTimes(1);

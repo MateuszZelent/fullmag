@@ -212,10 +212,14 @@ study.stages.add_frequency_response(
 )
 ```
 
-For a staged run through the Control Room API, use
-`equilibrium_source="provided"` for both P1 and P2. The RF stage receives
-the preceding state. Check the relaxation stop reason before interpreting
-the response as an equilibrium measurement.
+In a staged run through the Control Room API, P1 accepts
+`equilibrium_source="provided"` or `equilibrium_source="relax"`.
+For P2 use `equilibrium_source="provided"` with an explicit CPU request,
+double precision, free spin-wave boundaries, open magnetostatics and
+zero wave vector (Γ). The driven stage needs the preceding vertex and
+edge coefficients in the same order. Check the relaxation stop reason
+and torque before treating this state as an equilibrium. The provided
+input alone does not establish convergence.
 
 The scripted CLI also accepts `equilibrium_source="relax"` for P2. It
 requires a converged relaxation and checks that the preceding state uses

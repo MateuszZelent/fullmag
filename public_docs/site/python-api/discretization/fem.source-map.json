@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/discretization/fem.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "3cb09932dc2d57e6988fda83b07b6972ca1ad8c1"
   },
   "backend_matrix": [
     {
@@ -82,7 +82,13 @@
       "id": "accepted_response_input",
       "path": "crates/fullmag-api/src/accepted_fem_frequency_response_worker.rs",
       "symbol": "validate_plan_scope",
-      "responsibility": "Accepted P1 and P2 responses require a provided equilibrium."
+      "responsibility": "Check the explicit CPU and free Gamma restrictions for a P2 driven response."
+    },
+    {
+      "id": "accepted_response_source",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "supports_accepted_equilibrium",
+      "responsibility": "P1 accepts provided or relaxed input. P2 requires provided vertex and edge coefficients."
     },
     {
       "id": "scripted_response_input",
