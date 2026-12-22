@@ -2816,24 +2816,6 @@ function checkCapability(context: CommandContext, capability: string, actionName
   return null;
 }
 
-function plannedCommandMessage(title: string): string {
-  return `${title} is not implemented yet.`;
-}
-
-function plannedCommandRun(title: string) {
-  return () => ({
-    message: plannedCommandMessage(title),
-    status: "failed" as const,
-  });
-}
-
-function kPathDisabledReason(context: CommandContext): string | null {
-  return (
-    checkCapability(context, "eigen_modes", "updating k-path") ??
-    plannedCommandMessage("Update k-Path")
-  );
-}
-
 function fieldCalculationDisabledReason(context: CommandContext): string | null {
   return (
     checkCapability(context, "binary_fields", "field calculation") ??
@@ -4532,16 +4514,6 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         buildRuntimeCommandFromContext(context, "compute_fields"),
         "Field calculation command accepted.",
       ),
-  },
-  {
-    id: "study.update-k-path",
-    title: "Update k-Path",
-    category: "Study",
-    group: "study-runtime",
-    scope: "runtime",
-    isEnabled: (context) => kPathDisabledReason(context) === null,
-    disabledReason: kPathDisabledReason,
-    run: plannedCommandRun("Update k-Path"),
   },
 ];
 
