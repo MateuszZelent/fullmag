@@ -997,7 +997,7 @@ describe("study runtime command contributions", () => {
     });
   });
 
-  it("adds relax stages with mumax-compatible torque tolerance stored in A/m", async () => {
+  it("adds relax stages with the Python default torque tolerance stored in A/m", async () => {
     const registry = registryWithStudyRuntimeCommands();
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);
@@ -1029,7 +1029,7 @@ describe("study runtime command contributions", () => {
     expect(stage).not.toHaveProperty("energy_tolerance_j");
     expect(stage).not.toHaveProperty("fixed_timestep");
     expect(stage).not.toHaveProperty("max_relaxation_time_s");
-    expect(stage?.torque_tolerance_apm).toBeCloseTo(1e-4, 12);
+    expect(stage?.torque_tolerance_apm).toBeCloseTo(0.7957747154594767, 12);
     expect(stage).toMatchObject({
       adaptive_timestep: {
         atol: 1e-5,

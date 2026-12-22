@@ -1,4 +1,4 @@
-import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
+import { DEFAULT_HYSTERESIS_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 
 type HysteresisJsonPrimitive = boolean | null | number | string;
 type HysteresisJsonValue =
@@ -27,7 +27,7 @@ export const DEFAULT_HYSTERESIS_SETTLE_STEP = {
   kind: "relax",
   method: "llg_overdamped",
   alpha: 1,
-  torque_tolerance: DEFAULT_RELAX_TORQUE_APM,
+  torque_tolerance: DEFAULT_HYSTERESIS_TORQUE_APM,
   max_steps: 10000,
   on_non_convergence: "continue_with_warning",
 } as const;
