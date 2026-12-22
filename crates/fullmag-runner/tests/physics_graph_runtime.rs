@@ -5,6 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn exact_torque_problem() -> ProblemIR {
     let mut problem = ProblemIR::bootstrap_example();
     problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({ "device": "cpu" }),
+    );
     problem.spin_torque_modules = vec![SpinTorqueModuleIR::ZhangLi {
         schema_version: Some("zhang_li_torque.v1".to_string()),
         id: Some("torque:strip".to_string()),
@@ -20,6 +24,8 @@ fn exact_torque_problem() -> ProblemIR {
         beta: 0.05,
         lande_g: Some(2.0),
     }];
+    let family_payload = serde_json::to_value(&problem.spin_torque_modules[0])
+        .expect("serialize canonical torque payload");
     problem.physics_graph = Some(serde_json::json!({
         "schema_version": "physics_graph.v1",
         "scene_revision": 48,
@@ -33,7 +39,7 @@ fn exact_torque_problem() -> ProblemIR {
             "authored_state": "authored",
             "capability": "reference_executable",
             "source_path": "/spin_torque_modules/0",
-            "family_payload": {"kind": "zhang_li"}
+            "family_payload": family_payload
         }],
         "edges": []
     }));
@@ -43,6 +49,10 @@ fn exact_torque_problem() -> ProblemIR {
 fn exact_field_drive_direct_minimizer_problem() -> ProblemIR {
     let mut problem = ProblemIR::bootstrap_example();
     problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({ "device": "cpu" }),
+    );
     problem.problem_meta.runtime_metadata.insert(
         "study_pipeline".to_string(),
         serde_json::json!({"version":"study_pipeline.v1","nodes":[{"id":"relax","enabled":true}]}),
@@ -183,6 +193,10 @@ fn accepted_fdm_direct_minimizer_evaluation_records_only_energy_module_id() {
 fn fdm_runtime_artifact_contains_concrete_graph_realization() {
     let mut problem = ProblemIR::bootstrap_example();
     problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({ "device": "cpu" }),
+    );
     problem.physics_graph = Some(serde_json::json!({
         "schema_version": "physics_graph.v1",
         "scene_revision": 46,

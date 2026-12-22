@@ -32,6 +32,19 @@ jobs:
         if: matrix.target == 'portal'
         run: docker build --target browser-test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
 
+  runner-ui-and-mx3-parity:
+    name: TestLab runner-ui build and mx3 parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify MuMax3 importer mirror parity with fullmag-py
+        run: diff -rq --exclude=__pycache__ testlab/workers/solver/python/mx3 packages/fullmag-py/src/fullmag/importers/mx3
+      - name: Build the TestLab runner-ui Docker image
+        run: docker build --progress=plain -f testlab/deploy/Dockerfile.runner-ui testlab
+
   windows-hub-readiness:
     name: TestLab Windows Hub readiness
     runs-on: windows-latest
