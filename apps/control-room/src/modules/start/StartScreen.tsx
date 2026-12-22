@@ -6,7 +6,12 @@ import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { homeView } from "@/kernel/layout/homeView";
-import { instanceTabs, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
+import {
+  instanceOrigin,
+  instanceTabs,
+  useEmbeddedInstanceTab,
+  usePageLocation,
+} from "@/kernel/layout/instanceTabs";
 import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { usePlatformBuildIdentity } from "@/kernel/resources/usePlatformBuildIdentity";
@@ -15,7 +20,11 @@ import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResour
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
 import { ControlRoomApiError, isSessionArchiveRequiresImportError } from "@/kernel/api/ControlRoomApi";
 import type { ProjectFromScriptLimitGateResource } from "@/kernel/api/apiTypes";
-import { PLATFORM_OUTPUT_STORAGE_PATH, SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import {
+  PLATFORM_OUTPUT_STORAGE_PATH,
+  SESSIONS_PATH,
+  sessionThumbnailUrl,
+} from "@/kernel/api/apiPaths";
 import type { ScriptImportLimitDecision } from "@/kernel/persistence/ImportLimitConsent";
 import {
   submitWithImportLimitConsent,
@@ -191,6 +200,16 @@ export function StartScreen({ kernel }: ModuleProps) {
     startScreenStore.getServerSnapshot,
   );
   const homeViewOpen = useSyncExternalStore(homeView.subscribe, homeView.isOpen, () => false);
+  const pageLocation = usePageLocation();
+  const prevHomeOpenRef = useRef(homeViewOpen);
+  const refetchSessions = sessions.resource.refetch;
+  useEffect(() => {
+    const wasOpen = prevHomeOpenRef.current;
+    prevHomeOpenRef.current = homeViewOpen;
+    if (!wasOpen && homeViewOpen && section === "home") {
+      refetchSessions();
+    }
+  }, [homeViewOpen, refetchSessions, section]);
   const computeProbe = useComputeProbe(canUseDesktopFs && selectedScriptId != null && section === "home");
   const { compute } = computeProbe;
   const executionAvailability = useExecutionAvailability(computeProbe);
@@ -214,8 +233,12 @@ export function StartScreen({ kernel }: ModuleProps) {
           name: entry.name,
           status: entry.status,
           current: entry.current,
+          hasThumbnail: Boolean(entry.has_thumbnail),
+          thumbnailUrl: entry.has_thumbnail
+            ? kernel.api.sessions.thumbnailUrl(entry.session_id, entry.thumbnail_revision)
+            : null,
         })),
-    [sessions.resource.data],
+    [kernel.api.sessions, sessions.resource.data],
   );
   // Other instances open in tabs of this page; inside another instance's tab
   // the host page owns the tabs, so the section is not offered there.
@@ -226,12 +249,28 @@ export function StartScreen({ kernel }: ModuleProps) {
       (discovery.data?.instances ?? []).flatMap((instance) => {
         if (instance.is_self) return [];
         const session = instance.sessions.find((entry) => entry.current);
+        const peerOrigin = pageLocation ? instanceOrigin(instance.port, pageLocation) : null;
         return [{
           port: instance.port,
-          session: session ? { name: session.name, status: session.status } : null,
+          session: session
+            ? {
+                sessionId: session.session_id,
+                name: session.name,
+                status: session.status,
+                hasThumbnail: Boolean(session.has_thumbnail),
+                thumbnailUrl:
+                  session.has_thumbnail && peerOrigin
+                    ? sessionThumbnailUrl(
+                        peerOrigin,
+                        session.session_id,
+                        session.thumbnail_revision,
+                      )
+                    : null,
+              }
+            : null,
         }];
       }),
-    [discovery.data],
+    [discovery.data, pageLocation],
   );
   // Replacement requires a matching execution-session status. Previews have
   // their own lifecycle and never count as the current authoring workspace.

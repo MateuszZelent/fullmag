@@ -391,6 +391,8 @@ import {
   SESSION_EVENTS_COMMUNICATION_POLICY_PATH,
   SESSION_GPU_RESERVATION_PATH,
   SESSION_STATUS_PATH,
+  SESSION_THUMBNAIL_PATH,
+  sessionThumbnailUrl,
   SIMULATION_COMMAND_DETAIL_PATH,
   SIMULATION_COMMAND_FAILURE_PATH,
   SIMULATION_COMMANDS_PATH,
@@ -750,6 +752,8 @@ import type {
   SessionExportRequest,
   SessionExportResponse,
   SessionListResource,
+  SessionThumbnailUploadRequest,
+  SessionThumbnailUploadResponse,
   SessionImportCommitRequest,
   SessionImportCommitResponse,
   SessionImportInspectRequest,
@@ -1954,6 +1958,17 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     },
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
+    thumbnailUrl: (sessionId: string, revision?: string | null) =>
+      sessionThumbnailUrl(this.baseUrl, sessionId, revision),
+    uploadThumbnail: (
+      payload: SessionThumbnailUploadRequest,
+      options?: RequestOptions,
+    ) =>
+      this.putJson<SessionThumbnailUploadResponse, SessionThumbnailUploadRequest>(
+        SESSION_THUMBNAIL_PATH,
+        payload,
+        options,
+      ),
     create: async (input: CreateSessionRequest, options?: RequestOptions) => {
       // Match API precedence: when `create_new_slot: true` is requested (even alongside
       // a contradictory `replace_current: true`), no predecessor session is replaced or retired.
