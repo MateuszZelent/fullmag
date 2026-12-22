@@ -1752,9 +1752,11 @@ impl GpuReservationRegistry {
             if self.handoff_pending_for_record(doc, prior)
                 || self.release_pending_for_record(doc, prior)
             {
-                return Err(GpuReservationError::Storage(
-                    "GPU reservation release or handoff rollback is pending".into(),
-                ));
+                // The observer omits a pending lease from the active set.
+                // This is a changed reservation, not an I/O failure.
+                return Err(GpuReservationError::NotFound {
+                    reservation_id: prior.reservation_id.clone(),
+                });
             }
             let mut matching = doc
                 .reservations
@@ -3339,7 +3341,10 @@ mod tests {
             )
             .unwrap();
         let before = fs::read(&path).unwrap();
-        assert!(registry.commit_session_renewal(pending).is_err());
+        assert!(matches!(
+            registry.commit_session_renewal(pending),
+            Err(GpuReservationError::NotFound { reservation_id }) if reservation_id == current.reservation_id
+        ));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(registry.has_pending_owner_release(GpuReservationOwnerKind::Session, "session"));
     }

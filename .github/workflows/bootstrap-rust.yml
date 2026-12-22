@@ -181,6 +181,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::session_scene_renewal_does_not_revive_expired_or_pending_releases -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_failed_scene_with_busy_registry_preserves_original_error_and_ttl -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_preserves_concurrent_heartbeat_and_reports_committed_scene -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_reports_pending_release_as_a_conflict_after_saving_the_scene -- --exact || failed=1
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests:: -- --test-threads=1 --color never | tee "$RUNNER_TEMP/gpu-observation.log" || failed=1
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/gpu-observation.log" || failed=1
           grep -Fxq 'test router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_failed_scene_with_busy_registry_preserves_original_error_and_ttl ... ok' "$RUNNER_TEMP/gpu-observation.log" || failed=1

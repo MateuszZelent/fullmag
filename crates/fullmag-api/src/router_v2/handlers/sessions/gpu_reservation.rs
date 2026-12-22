@@ -2036,6 +2036,31 @@ mod observation_tests {
     }
 
     #[tokio::test]
+    async fn gpu_put_reports_pending_release_as_a_conflict_after_saving_the_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json");
+        let state = reserved_session(GpuReservationRegistry::open(&path)).await;
+        let old = reserve(&state, &generation(&state));
+        let (resume, put) = pause_same_gpu_put(&state, &old, None).await;
+        let peer = GpuReservationRegistry::open(&path);
+        peer.mark_targets_release_pending(
+            old.owner_kind,
+            &old.owner_id,
+            vec![PendingReservationTarget::from_record(&old)],
+            None,
+        ).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        resume.notify_one();
+        let error = tokio::time::timeout(Duration::from_secs(5), put)
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.code.as_deref(), Some("gpu_reservation_conflict"));
+        assert!(error.message.contains("GPU selection was saved to the scene"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(peer.has_pending_owner_release(old.owner_kind, &old.owner_id));
+    }
+
+    #[tokio::test]
     async fn gpu_put_preserves_concurrent_heartbeat_and_reports_committed_scene() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gpu.json");
