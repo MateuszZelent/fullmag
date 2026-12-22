@@ -36013,6 +36013,7 @@
           "name": "order",
           "problem_ir": "`backend_policy.discretization_hints.fem.order`",
           "required": true,
+          "scene_field": "fem_magnetization_order",
           "validation": "Integer `1` or `2`. Boolean, float and string values fail."
         }
       ],
@@ -48358,6 +48359,7 @@
           "name": "order",
           "problem_ir": "`backend_policy.discretization_hints.fem.order`",
           "required": true,
+          "scene_field": "fem_magnetization_order",
           "validation": "Integer `1` or `2`. Boolean, float and string values fail."
         }
       ],
@@ -56929,6 +56931,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "3f1e18742512df6f06bef032abd1ed889759286b0d40180be04396ba5396d564",
+  "schema_sha256": "fa6b0e99301f265e006411c0a0d50446e8450bc936a546f2f5e3faf27b7f3456",
   "schema_version": "dsl_schema.v1"
 }

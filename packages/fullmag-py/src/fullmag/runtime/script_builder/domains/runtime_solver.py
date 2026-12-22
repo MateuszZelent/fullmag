@@ -1541,6 +1541,7 @@ def emit_runtime_solver(
     defer_external_field: bool = False,
 ) -> list[StatementNode]:
     """Emit typed StatementIR nodes for study header, engine, PBC, FDM, energy terms, and solver."""
+    include_study_header = True
     if isinstance(doc_or_payload, AuthoringDoc):
         name = doc_or_payload.name
         intent = _normalize_mapping(doc_or_payload.execution_intent)
@@ -1549,6 +1550,8 @@ def emit_runtime_solver(
         fdm_cfg = doc_or_payload.mesh.get("fdm") if isinstance(doc_or_payload.mesh, Mapping) else None
     else:
         payload = _normalize_mapping(doc_or_payload)
+        # A surgical insertion must preserve the existing builder and study name.
+        include_study_header = payload.get("include_study_header") is not False
         name = str(payload.get("name") or payload.get("study_name") or "study")
         intent = _normalize_mapping(payload.get("execution_intent") or payload)
         runtime = _normalize_mapping(payload.get("runtime") or payload)
@@ -1558,7 +1561,7 @@ def emit_runtime_solver(
     root = "study" if surface == "study" else "fm"
     statements: list[StatementNode] = []
 
-    if surface == "study":
+    if include_study_header and surface == "study":
         statements.append(
             AssignStmt(
                 target="study",
@@ -1570,7 +1573,7 @@ def emit_runtime_solver(
                 meta=StatementMeta(domain="runtime_solver", field_path="study.name", surface=surface),
             )
         )
-    elif surface == "flat" and name and name != "fullmag_sim":
+    elif include_study_header and surface == "flat" and name and name != "fullmag_sim":
         statements.append(
             CallStmt(
                 callee="fm.name",

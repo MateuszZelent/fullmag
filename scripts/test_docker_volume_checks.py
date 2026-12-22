@@ -834,6 +834,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         self.assertIn("accepted_worker_claim_retry_tests", api)
         self.assertIn("p2_display_trace", api)
         self.assertIn("response_map_p2", api)
+        self.assertIn("fem_order_patch_", api)
+        self.assertIn("packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json", inputs)
         self.assertIn("src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx",
                       commands["vitest"])
         for package, test in (("fullmag-runner", "p2_rf_exchange"),

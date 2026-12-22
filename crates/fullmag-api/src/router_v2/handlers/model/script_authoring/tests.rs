@@ -4779,6 +4779,109 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         let _ = fs::remove_dir_all(&temp);
     }
 
+    fn fem_order_plan(
+        before: Option<u8>,
+        after: Option<u8>,
+        bindings: &[ScriptEntityBinding],
+    ) -> diff::SceneDiffPlan {
+        let mut base = crate::router_v2::tests::sample_scene_document();
+        base.study.requested_backend = "fem".into();
+        base.study.requested_device = "cpu".into();
+        base.study.requested_precision = "double".into();
+        base.study.fem_magnetization_order = before;
+        let mut target = base.clone();
+        target.study.fem_magnetization_order = after;
+        diff::diff_scenes_to_patch_ops(&base, &target, bindings, ConstEditStrategy::Protect, false)
+    }
+
+    #[test]
+    fn fem_order_patch_preserves_geometry_and_rebinds_after_commit() {
+        let schema = &cached_enriched_dsl_schema().unwrap().schema;
+        for keyword in ["", "order="] {
+            let script = |order: u8| {
+                format!(
+                    "import fullmag as fm\nstudy = fm.study('Ni')\nstudy.engine('fem')\n\
+                     study.fem_magnetization_order({keyword}{order})  # field\n\
+                     body = study.geometry(fm.Box(1e-8, 1e-8, 1e-8), name='body')\n\
+                     body.mesh(order=1)\n"
+                )
+            };
+            let trace = [serde_json::from_value::<fullmag_script_cst::RuntimeCallSite>(json!({
+                "scope": "base", "field_path": "fem_magnetization_order",
+                "f_lineno": 4, "callee_name": "fem_magnetization_order", "evaluated_value": 1
+            })).unwrap()];
+            let mut current = script(1);
+            let mut bindings = join_provenance_for_file(&current, None, schema, &trace);
+            for (before, after) in [(1, 2), (2, 1)] {
+                let plan = fem_order_plan(Some(before), Some(after), &bindings);
+                assert!(plan.unmapped_diffs.is_empty(), "{:?}", plan.unmapped_diffs);
+                assert!(matches!(plan.ops.as_slice(), [ScenePatchOp::UpdateValue { .. }]));
+                let result = compute_surgical_patch_with_schema(
+                    &current, &plan.ops, &bindings, PatchMode::Preview, &[], &NoopFragmentProvider, schema,
+                );
+                assert!(result.rebase_safe, "{result:?}");
+                assert_eq!(result.edits.len(), 1);
+                current = result.patched_source.unwrap();
+                assert_eq!(current, script(after));
+                // The commit path refreshes static bindings without re-executing the script.
+                bindings = analyze_script_with_path(&current, None, None, schema, None).bindings;
+            }
+        }
+    }
+
+    #[test]
+    fn fem_order_patch_only_inserts_when_the_setting_is_absent() {
+        let schema = &cached_enriched_dsl_schema().unwrap().schema;
+        let source = "import fullmag as fm\njob = fm.study('Ni')\njob.engine('fem')\n\
+                      body = job.geometry(fm.Box(1e-8, 1e-8, 1e-8), name='body')\n\
+                      body.mesh(order=1)\njob.build_domain_mesh()\njob.stages.add_relax()\n";
+        let bindings = analyze_script_with_path(source, None, None, schema, None).bindings;
+        let plan = fem_order_plan(None, Some(2), &bindings);
+        assert!(plan.unmapped_diffs.is_empty(), "{:?}", plan.unmapped_diffs);
+        assert!(matches!(plan.ops.as_slice(), [ScenePatchOp::InsertEntity { .. }]));
+        let workspace = unique_temp_dir("fullmag-fem-order-insert");
+        let provider = diff::SubprocessDomainFragmentProvider::new(
+            crate::script::repo_root(), workspace.clone(),
+        );
+        let result = compute_surgical_patch_with_schema(
+            source, &plan.ops, &bindings, PatchMode::Preview, &[], &provider, schema,
+        );
+        let _ = fs::remove_dir_all(&workspace);
+        assert!(result.rebase_safe, "{result:?}");
+        assert_eq!(
+            result.patched_source.unwrap(),
+            source.replace(
+                "job.build_domain_mesh()",
+                "job.fem_magnetization_order(2)\njob.build_domain_mesh()"
+            )
+        );
+        let missing = fem_order_plan(Some(1), Some(2), &bindings);
+        assert!(missing.ops.is_empty() && !missing.unmapped_diffs.is_empty());
+    }
+
+    #[test]
+    fn fem_order_patch_does_not_override_expressions_or_clear_explicit_intent() {
+        let schema = &cached_enriched_dsl_schema().unwrap().schema;
+        let source = "import fullmag as fm\nstudy = fm.study('Ni')\n\
+                      study.fem_magnetization_order(select_order())\n";
+        let mut bindings = analyze_script_with_path(source, None, None, schema, None).bindings;
+        let plan = fem_order_plan(Some(1), Some(2), &bindings);
+        assert!(plan.unmapped_diffs.is_empty());
+        let result = compute_surgical_patch_with_schema(
+            source, &plan.ops, &bindings, PatchMode::Preview, &[], &NoopFragmentProvider, schema,
+        );
+        assert!(result.edits.is_empty() && !result.unpatchable.is_empty());
+        for (before, after) in [(Some(2), None), (None, Some(2))] {
+            let rejected = fem_order_plan(before, after, &bindings);
+            assert!(rejected.ops.is_empty());
+            assert_eq!(rejected.unmapped_diffs[0].field_path, "study.fem_magnetization_order");
+        }
+        let old = bindings.iter_mut().find(|b| b.field_path == "fem_magnetization_order").unwrap();
+        old.value_span.end = old.span.end;
+        let stale = fem_order_plan(Some(1), Some(2), &bindings);
+        assert!(stale.ops.is_empty() && !stale.unmapped_diffs.is_empty());
+    }
+
     #[test]
     fn diff_scenes_matches_study_backend_device_and_canonical_anisotropy_attrs() {
         let base = crate::router_v2::tests::sample_scene_document();

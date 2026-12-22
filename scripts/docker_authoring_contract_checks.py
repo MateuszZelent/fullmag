@@ -57,6 +57,7 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
     if woodpile:
+        paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
         paths.append(selected / 'examples/fem_woodpile_ni_28.py')
         paths.append(selected / 'backends/fem/tests/ni_prism_pgbb_contract.cpp')
@@ -341,7 +342,7 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
              'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
              'p2_display_trace', 'response_map_p2', 'p2_large_active_support', 'p2_relax_to_provided_rf',
-             'large_p2_terminal_fields_round_trip',
+             'large_p2_terminal_fields_round_trip', 'fem_order_patch_',
              'accepted_worker_claim_retry_tests',
              'bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint',
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',

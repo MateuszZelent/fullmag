@@ -10051,7 +10051,9 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
-    def fem_magnetization_order(self, order: Literal[1, 2]) -> "StudyBuilder":
+    def fem_magnetization_order(
+        self, order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")]
+    ) -> "StudyBuilder":
         """Select P1 linear or P2 quadratic magnetization on the entire FEM study.
 
         Args:
@@ -11388,7 +11390,9 @@ def parallel_execution(
     return resolved
 
 
-def fem_magnetization_order(order: Literal[1, 2]) -> None:
+def fem_magnetization_order(
+    order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")],
+) -> None:
     """Choose the global FEM magnetization basis, independently of mesh and potential.
 
     The default is linear P1. Quadratic P2 requires FEM CPU double precision,

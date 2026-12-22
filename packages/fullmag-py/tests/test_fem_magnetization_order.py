@@ -1,5 +1,6 @@
 """Global magnetization space remains independent of Tet4 and Poisson order."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,6 +13,7 @@ from fullmag.model.problem import (
     _fem_shared_domain_cache_document,
     _geometry_asset_cache_key,
 )
+from fullmag.runtime.dsl_schema import DSL_SCHEMA_V1_PATH
 from fullmag.runtime.scene_document import (
     build_builder_from_scene_document,
     build_scene_document_from_builder,
@@ -22,6 +24,8 @@ from fullmag.runtime.script_builder import (
     render_loaded_problem_as_script,
     render_scene_document_as_script,
 )
+from fullmag.runtime.script_builder.render import render_domain_fragment
+from fullmag.runtime.script_builder.statement_ir import StyleHints
 
 
 SCRIPT = """import fullmag as fm
@@ -102,6 +106,28 @@ class FemMagnetizationOrderTest(unittest.TestCase):
                 nodes = config["study_pipeline"]["nodes"]
                 self.assertEqual([node["stage_kind"] for node in nodes], ["relax", "frequency_response"])
                 self.assertEqual(nodes[1]["payload"]["frequency_equilibrium_source"], "provided")
+
+    def test_order_parameter_binds_to_the_same_field_as_runtime_provenance(self):
+        commands = json.loads(DSL_SCHEMA_V1_PATH.read_text(encoding="utf-8"))["commands"]
+        for owner in ("study", "fm"):
+            with self.subTest(owner=owner):
+                param, = commands[f"{owner}.fem_magnetization_order"]["params"]
+                self.assertEqual(param["name"], "order")
+                self.assertEqual(param.get("scene_field"), "fem_magnetization_order")
+
+    def test_order_fragment_extends_the_existing_study_without_resetting_it(self):
+        payload = {"include_study_header": False, "fem_magnetization_order": 2}
+        for surface, root in (("study", "job"), ("build_fn", "job"), ("flat", "mag")):
+            with self.subTest(surface=surface):
+                code = render_domain_fragment(
+                    "runtime_solver", payload, surface=surface,
+                    style=StyleHints(fm_alias="mag", study_var="job" if surface != "flat" else None),
+                )
+                self.assertEqual(code.strip(), f"{root}.fem_magnetization_order(2)")
+        code = render_domain_fragment("runtime_solver", payload)
+        source = SCRIPT.format(selection="").replace("study.stages.add_relax", code.rstrip() + "\nstudy.stages.add_relax")
+        for stage in self.load(source).stages:
+            self.assert_order(stage.problem.to_ir(include_geometry_assets=False), 2)
 
     def test_cannot_change_magnetic_space_between_relaxation_and_response(self):
         source = SCRIPT.format(selection="study.fem_magnetization_order(1)").replace(
