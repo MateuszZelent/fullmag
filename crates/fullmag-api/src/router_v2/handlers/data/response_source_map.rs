@@ -259,7 +259,7 @@ mod tests {
 /// artifacts keep their historical reader; a damaged new closure cannot fall
 /// through to count-only inference.
 pub(crate) fn resolve_source_map(
-    snapshot: &crate::types::SessionStateResponse,
+    source_mesh: Option<(&fullmag_runner::FemMeshPayload, &str)>,
     artifact_dir: &std::path::Path,
     point_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
@@ -327,9 +327,7 @@ pub(crate) fn resolve_source_map(
     let envelope: ResponseInputEnvelope = serde_json::from_value(value).map_err(|e| {
         ApiError::conflict(format!("response_field_source_descriptor_invalid: {e}"))
     })?;
-    let mesh = snapshot
-        .fem_mesh
-        .as_ref()
+    let (mesh, topology) = source_mesh
         .ok_or_else(|| ApiError::conflict("response_field_source_mesh_unavailable"))?;
     let expected_bytes = envelope
         .descriptor
@@ -399,7 +397,7 @@ pub(crate) fn resolve_source_map(
     })?;
     validate_source_map(
         &envelope,
-        mesh.topology_fingerprint(),
+        topology,
         mesh.generation_id.as_deref(),
         mesh.nodes.len(),
         &binding,
