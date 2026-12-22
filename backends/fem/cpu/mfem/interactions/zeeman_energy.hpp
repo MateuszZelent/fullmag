@@ -29,7 +29,8 @@ double zeeman_energy_from_field(
 relaxation::EnergyDifference zeeman_energy_difference_from_field(
     const Context &ctx,
     const std::vector<double> &current_m_xyz,
-    const std::vector<double> &trial_m_xyz);
+    const std::vector<double> &trial_m_xyz,
+    bool compensated = false);
 
 /*
  * Integrate Zeeman energy for a supplied sharp DG0 material map and P1 nodal

@@ -64,7 +64,8 @@ relaxation::EnergyDifference demag_poisson_energy_difference_from_endpoint_field
     const std::vector<double> &current_m_xyz,
     const std::vector<double> &trial_m_xyz,
     const std::vector<double> &current_h_demag_xyz,
-    const std::vector<double> &trial_h_demag_xyz);
+    const std::vector<double> &trial_h_demag_xyz,
+    bool compensated = false);
 
 /*
  * Polarized Robin boundary-form increment. `current_boundary_product` and

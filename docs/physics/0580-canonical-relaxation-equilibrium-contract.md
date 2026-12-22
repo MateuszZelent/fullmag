@@ -233,7 +233,8 @@ s_i^{\mathrm{fp}}=m_{1,i}^{\mathrm{fp}}-m_{0,i}^{\mathrm{fp}},
 H_{\mathrm{eff},i}(m_0)\cdot s_i^{\mathrm{fp}}.
 ```
 
-For the FP32 tangent form see section 3.1.1. The increment must be finite
+For the FP32 tangent form see section 3.1.1. Lumped FEM CPU PG-BB and NCG use the
+paired unit-sphere form in section 3.2.2. The increment must be finite
 and strictly negative. The energy bound is
 $E_{\mathrm{trial}}\le E_{\mathrm{previous}}+c_1\Delta E_{\mathrm{lin,chord}}+\varepsilon_E$.
 
@@ -395,6 +396,28 @@ for a lane, that lane rejects Oersted during relaxation.
 | `E_previous` ($E_{\mathrm{previous}}$) | last accepted energy | $\mathrm{J}$ |
 | `c_1` ($c_1$) | Armijo coefficient | $1$ |
 | `phi_prime` ($\phi'(0)$) | physical-metric directional energy derivative | $\mathrm{J\,A\,m^{-1}}$ |
+| $m_i$ | stored base magnetization control | $1$ |
+| $t_i$ | stored trial magnetization control | $1$ |
+| $w_i$ | lumped magnetic moment times vacuum permeability | $\mathrm{J\,m\,A^{-1}}$ |
+| $q_i$ | frozen longitudinal field coefficient | $\mathrm{A\,m^{-1}}$ |
+| $C$ | polarized nodal constraint increment | $\mathrm{J}$ |
+| $L_*$ | constrained linear chord model | $\mathrm{J}$ |
+| $\Delta E_*$ | constrained direct energy increment | $\mathrm{J}$ |
+| $B_*$ | arithmetic and field-solve error estimate used in the constrained decision | $\mathrm{J}$ |
+| $B_{\rm P}$ | work error bound of the inexact Poisson solves | $\mathrm{J}$ |
+| $\rho$ | weighted residual norm of one Poisson solve | $\mathrm{A\,m^{1/2}}$ |
+| $r_j$ | Poisson residual at one potential coefficient | $\mathrm{A\,m}$ |
+| $D_j$ | diagonal lower bound of the assembled Poisson operator | $\mathrm{m}$ |
+| $\Lambda$ | coercivity constant of the airbox operator | $\mathrm{m^{-2}}$ |
+| $\eta$ | radial comparison coefficient | $\mathrm{m^{-2}}$ |
+| $R_\Omega$ | largest vertex distance from the centre of the domain bounding box | $\mathrm{m}$ |
+| $\beta$ | constant Robin coefficient | $\mathrm{m^{-1}}$ |
+| $c_p$ | lower bound of the scaled tetrahedral mass spectrum | $1$ |
+| $\lvert K\rvert$ | tetrahedron volume | $\mathrm{m^3}$ |
+| $z_i$ | longitudinal displacement of the frozen constraint | $1$ |
+| $\Delta E$ | term-complete ambient energy increment | $\mathrm{J}$ |
+| $N$ | number of magnetization controls including inactive controls | $1$ |
+| $\gamma_k$ | reduction bound $k\epsilon/(1-k\epsilon)$ for operation count $k$ and binary64 machine epsilon $\epsilon$ | $1$ |
 | $s_i^{\mathrm{fp}}$ | representable normalized trial chord at cell/node `i` | $1$ |
 | `Delta E_lin_chord` ($\Delta E_{\mathrm{lin,chord}}$) | first-order energy increment along the stored trial chord | $\mathrm{J}$ |
 | $\mathcal C_{\mathrm T}$ | satisfied configured torque stop criterion, including its required fresh accepted-state confirmation samples | $1$ |
@@ -590,7 +613,7 @@ The CPU/MFEM P1 and P2 line search permits one retry per accepted-state
 iteration. The first direction must come from the exchange-mass
 preconditioner. Exhaust its initial trial and 20 halvings. At least one trial
 must change active magnetic coefficients. Every changed trial must have a
-finite, strictly positive $c_1\Delta E_{\mathrm{lin,chord}}$ and a valid
+finite, strictly positive scaled chord increment (section 3.2.2) and a valid
 finite direct-energy interval. A zero scaled threshold, a descending chord
 with insufficient or uncertain decrease, invalid data or interruption
 precludes this retry. A raw first direction also precludes it.
@@ -619,6 +642,164 @@ bitwise stationarity even if the entire second search rounds to zero.
 This is internal to FEM CPU PG-BB. FEM GPU, FDM CPU, FDM GPU and other
 minimizers retain their own policies. Python, ProblemIR, backend selection,
 the public ABI, artifact schema and workspace controls are unchanged.
+
+#### 3.2.2 Unit-sphere energy increments for lumped FEM CPU PG-BB and NCG
+
+A normalized binary64 control can move radially by a few ulps. A large
+longitudinal field multiplies that error even when the tangential torque
+is small. For P1 vertices and P2 Bernstein controls the constraint is imposed
+on each active coefficient. Air has zero weight. Frozen coefficients have
+zero displacement. Write $m_i$ and $t_i$ for the stored base and trial
+vectors, $s_i^{\mathrm{fp}}=t_i-m_i$, and freeze the multiplier $q_i$ at
+the accepted field. The nodal weight $w_i$ uses the same lumped moment as
+the energy metric, including the elementwise $M_s$ integral when present.
+
+```{math}
+:label: fem-cpu-pgbb-sphere-chord
+
+\begin{aligned}
+w_i &= \mu_0 M_{s,i} V_i, &
+q_i &= \frac{H_{\mathrm{eff},i}(m)\cdot m_i}{m_i\cdot m_i},\\
+C &= \frac{1}{2}\sum_i w_i q_i (m_i+t_i)\cdot s_i^{\mathrm{fp}},\\
+L_* &= \Delta E_{\mathrm{lin,chord}}+C
+=\sum_i w_i\left[-(H_{\mathrm{eff},i}(m)-q_i m_i)\cdot s_i^{\mathrm{fp}}
++\frac{q_i}{2}\lVert s_i^{\mathrm{fp}}\rVert^2\right],\\
+\Delta E_* &= \Delta E+C, &
+\Delta E_*+B_* &\le c_1 L_* < 0 .
+\end{aligned}
+```
+
+This is the difference of the energy augmented by the frozen nodal
+constraint $w_i q_i(\lVert m_i\rVert^2-1)/2$. The added term vanishes
+on the unit sphere. Polarization avoids subtracting two rounded squared
+norms near one. The curvature term survives even when a longitudinal
+component rounds to its previous value. The same signed correction on
+both sides preserves $\Delta E_*-L_*=\Delta E-\Delta E_{\mathrm{lin,chord}}$,
+including all exchange and demagnetizing curvature. It is applied before
+multiplication by $c_1$ and before testing the ordinary and refined direct
+increments. The refined evaluation keeps the original multiplier.
+
+Before normalization, compare all three rounded components of
+$m_i+\lambda p_i$ with the stored base at each active control. When
+every component is unchanged there, preserve that base vector bit for
+bit, even if another control rotates. This enforces the identity at
+zero step and excludes motion caused solely by normalizing the base a
+second time. Keep the existing mask, frozen reference and periodic ties.
+This check alone cannot certify a physical torque tolerance.
+
+For each moving active control require a squared-norm defect at most
+$\gamma_{24}$ at the base and $\gamma_{16}$ at the trial. A P1 upload can
+retain a norm defect of eight binary64 epsilons. Squaring consumes just
+over sixteen, with the remaining budget covering the rounded norm,
+products and sums. A trial follows the tighter retraction budget for
+normalization and the three-component norm check. Unchanged controls
+contribute zero. An invalid moving endpoint fails the evaluation.
+
+Evaluate $L_*$ independently, subtracting the longitudinal field per
+component with a fused multiply-add before accumulating the tangential
+work and curvature. Preserve the signed $C$ separately. For $\Delta E_*$
+sum the polarized exchange, Zeeman, demagnetizing and other energy
+increments with compensation, then add $C$ to the unrounded accumulator.
+The ambient and constrained results each receive a separate final rounding.
+A two-register sum recovers the rounding residual of each addition into
+the leading register and adds it to the trailing register. Charge the
+absolute residuals discarded from that second addition and from final
+rounding to the estimate. This model assumes ordinary binary64 rounding
+without reassociation, overflow or flush-to-zero.
+
+The local scale for the linear model and $C$ uses $w_i |s_{ij}^{\mathrm{fp}}|$
+times the sum of $|H_{\mathrm{eff},ij}|$ and
+$(|m_{ij}|+|s_{ij}^{\mathrm{fp}}|/2)\sum_k |m_{ik}H_{\mathrm{eff},ik}|/(m_i\cdot m_i)$.
+Multiply the accumulated scale by $\gamma_{24}$ for the two three-term
+dot products, division, weights, displacement, midpoint and work.
+The Zeeman and demagnetizing products allow five and six local roundings,
+respectively. For each row of the assembled exchange form $K$ with $r$
+entries, include the operand scale
+$|s_{ij}^{\mathrm{fp}}|\sum_k |K_{ik}|(|m_{kj}|+|t_{kj}|)$ times
+$\gamma_{2r+4}$ for the polarized sum, sparse products and row additions,
+displacement and final product. The reduction of these three volume terms
+has no first-order $\gamma_{3N}$ multiplier. Air padding carries no cost
+in the estimate. Keep the existing independent estimates for uniaxial,
+interface and residual endpoint terms. These can still limit resolution
+when enabled. Include the estimated linear uncertainty scaled by $c_1$
+in $B_*$. If the linear sign is unresolved, neither descent nor a
+positive-chord restart is justified.
+
+The work of an inexact airbox field solve is a separate part of $B_*$. Let
+$A$ be the assembled Poisson matrix, $r=b-Ax$ the residual of one solve and
+$A\succeq\operatorname{diag}(D_j)$ with $D_j>0$. The dual norm $\rho$ bounds
+the energy norm of the potential error. Subscript $0$ denotes the solve
+behind $q_i$, $m$ and $t$ the solves whose endpoint fields enter $\Delta E$.
+Only a refined evaluation makes the first two differ.
+
+```{math}
+:label: fem-cpu-poisson-work-bound
+
+\begin{aligned}
+\rho^2 &= \sum_j \frac{r_j^2}{D_j}, \qquad
+D_j=\Lambda\,c_p\sum_{K\ni j}\lvert K\rvert, \\
+\Lambda &= 3\eta-\eta^2R_\Omega^2, \qquad
+\eta=\min\!\left(\frac{3}{2R_\Omega^2},\frac{\beta}{R_\Omega}\right),\\
+z_i &= m_i\,\frac{\lVert t_i\rVert^2-\lVert m_i\rVert^2}{2\lVert m_i\rVert^2},
+\qquad S(v)=\mu_0\max(M_s)\Big(\sum_i V_i\lVert v_i\rVert^2\Big)^{1/2},\\
+B_{\rm P} &= \tfrac12 S(s^{\mathrm{fp}})(\rho_m+\rho_t)+S(z)\rho_0 ,\qquad
+|\delta L_*|\le S(s^{\mathrm{fp}}-z)\rho_0 .
+\end{aligned}
+```
+
+The constant $\Lambda$ follows from
+$\int_\Omega\lVert\nabla u+\eta u(x-x_0)\rVert^2\,dV\ge0$ after integration
+by parts. The surface term is at most $\eta R_\Omega\int u^2\,dS$, which the
+Robin form dominates for $\eta R_\Omega\le\beta$ and which vanishes for a
+Dirichlet boundary. No shape assumption on the box is needed. The element
+mass matrix is at least $c_p\lvert K\rvert$ with $c_p=0.0499$ for the linear and
+$c_p=0.00727$ for the quadratic nodal potential, rounded down from the
+smallest eigenvalues. The nonnegative magnetization shape functions sum to
+one, so $S(v)$ bounds the magnetic $L^2$ norm for P1 and Bernstein P2
+controls.
+
+Add $B_{\rm P}$ to $B_*$. Add $|\delta L_*|$ to the uncertainty of $L_*$
+before the sign test and before scaling by $c_1$. Evaluate $r$ after each
+line-search solve with error-free products and compensated row sums from the
+matrix, right side and potential used by the field. A bound taken only from
+the Euclidean residual length would assign the whole residual to the row with
+the smallest $D_j$ and is too loose on graded meshes. Subtract a rounding
+margin of the row coefficients from $D_j$. A nonpositive result disables the
+bound.
+
+The bound requires affine conforming tetrahedra, a linear or quadratic
+potential, no periodic or tie reduction and either a constant positive
+Robin coefficient or a homogeneous Dirichlet value on every exterior face.
+Mixed elements, FEM/BEM, the local-dipole Robin coefficient, periodic films
+and fields held between refreshes are outside it. With demagnetization
+enabled and no bound, or with a P2 base off the sphere by more than
+$\gamma_{24}$, the whole line search keeps the stored-chord rule. This choice
+is made once at the accepted base state. A disabled demagnetizing field needs
+no bound. A missing trial norm is an evaluation failure, never zero error.
+
+The tighter refined solve is best effort when the bound exists. Its actual
+residual enters $B_{\rm P}$, while the configured solver tolerance remains
+mandatory. Without the bound the requested tighter tolerance is mandatory.
+
+These estimates do not certify operator assembly, rounding in the magnetic
+source and field recovery, mesh discretization error, or the difference
+between the frozen-multiplier model and exact renormalization at both
+endpoints. The latter also depends on the change of the longitudinal field
+times the trial norm defect. Independent refinement and physical validation
+remain necessary. In particular, stored-vector energy can rise on an
+accepted constrained step. The accepted-energy proof keeps ABI v1. For this
+rule its increment is $\Delta E_*$, its bound is $B_*$ and its threshold is
+$c_1L_*$. The record has no field naming the chord model, so its increment
+must not be compared with the difference of endpoint totals. Line-search
+failure text names the model and reports $B_{\rm P}$ in joules. The recorded
+endpoint totals retain their usual meaning. They can lose the entire
+increment to cancellation.
+
+This rule applies to lumped CPU PG-BB and all supported CPU NCG search
+directions, including recovery. It introduces no new order or backend.
+The consistent-mass model, FEM GPU and both FDM lanes keep their existing
+acceptance models. Torque, unchanged-state checks, rollback and stopping
+rules remain independent. See also [the FEM relaxation note](0510-fem-relaxation-algorithms-mfem-gpu.md).
 
 ### 3.3 Hybrid
 
@@ -1040,6 +1221,11 @@ forbidden.
 - Control Room defaults, conditional fields, capability gating, units,
   import/export, completion, and failure rendering.
 - Browser smoke for the Study inspector transaction and submitted payload.
+- `fem_pgbb_sphere_chord_contract` compares both sides against a rationalized
+  normalized Zeeman difference and an independent quadratic field for P1 and
+  P2. It also checks the reverse sign, curvature, unchanged trials and the
+  binary64 norm gates, cancellation, air padding and exchange row error.
+  This local oracle alone does not qualify Ni convergence.
 - FEM CPU PG-BB restart regression with P1 and P2 weights, including a
   transverse Zeeman perturbation, raw-direction acceptance, invalid and
   mixed rejection histories, and a second exhaustion. Managed P1/P2
@@ -1169,6 +1355,19 @@ from the current runs.
 | `backends/fdm/gpu/cuda/runtime/telemetry.cu` | `nativeF32Energy` / `context_fill_current_stats` | Publishes FP32-state energy reductions as joules. |
 | `crates/fullmag-runner/src/relaxation/direct_minimizer.rs` | `representableChordIncrement` / `representable_chord_energy_linear_increment` | Computes the increment from the stored chord. |
 | `crates/fullmag-api/src/accepted_fem_study_worker.rs` | `stationaryFemCpuEndpoint` / `cpu_endpoint_snapshot` | Validates the unchanged initial state, native clock and torque completion on CPU. |
+| `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `cpuSphereRetract` / `retracted_step` | Preserves a rounded zero update per active control. |
+| `backends/fem/cpu/mfem/relaxation/compensated_increment.hpp` | `cpuSphereSum` / `class CompensatedIncrement` | Accumulates signed terms and the discarded addition residuals. |
+| `backends/fem/cpu/mfem/interactions/exchange_energy_difference.cpp` | `cpuSphereExchange` / `exchange_energy_difference` | Accounts for the polarized sparse row arithmetic. |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_energy.cpp` | `cpuSphereDemag` / `demag_poisson_energy_difference_from_endpoint_fields` | Reduces the polarized field work. |
+| `backends/fem/cpu/mfem/interactions/zeeman_energy.cpp` | `cpuSphereZeeman` / `zeeman_energy_difference_from_field` | Reduces the applied-field work. |
+| `backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp` | `cpuSphereNcg` / `run_nonlinear_cg_step` | Uses the same chord model on all supported CPU NCG directions. |
+| `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `cpuPgbbSphere` / `unit_sphere_chord_correction` | Forms the polarized constraint and its scale from active controls. |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp` | `cpuPoissonWeights` / `build_demag_poisson_error_weights` | Checks the geometry and builds the diagonal operator bound. |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.hpp` | `cpuPoissonNorm` / `poisson_residual_dual_norm` | Evaluates the weighted residual norm of one solve. |
+| `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `cpuPoissonCharge` / `poisson_increment_error` | Converts the residual norms into the work error charged to a trial. |
+| `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `cpuChordChoice` / `cpu_minimizer_chord` | Selects the chord model once per line search. |
+| `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `cpuPgbbPair` / `direct_minimizer_armijo_evaluate` | Pairs the constrained slope and direct increment before the strict decision. |
+| `backends/fem/tests/pgbb_sphere_chord_contract.cpp` | `cpuPgbbPairTest` / `main` | Checks both sides against normalized Zeeman and quadratic energy oracles. |
 | `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbStep` / `run_projected_gradient_bb_step` | Runs both directions against the same accepted CPU state and Armijo proof. |
 | `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `cpuPgbbRestart` / `try_raw_gradient_restart` | Checks eligibility, changes direction once and resets the step. |
 | `backends/fem/cpu/mfem/relaxation/relaxation_math.cpp` | `cpuPgbbDirection` / `exchange_mass_preconditioned_gradient` | Identifies an actual exchange-mass solve or a raw direction. |

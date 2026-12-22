@@ -140,6 +140,7 @@ struct PhaseTimingSnapshot {
 struct PoissonStepStateSnapshot {
     int last_iterations = 0;
     double last_residual = 0.0;
+    double last_residual_dual_norm = 0.0;
     uint64_t last_setup_wall_time_ns = 0;
     uint64_t last_solver_apply_wall_time_ns = 0;
     uint64_t step_assemble_wall_time_ns = 0;
@@ -162,6 +163,7 @@ PoissonStepStateSnapshot capture_poisson_step_state(
     return {
         source.last_iterations,
         source.last_residual,
+        source.last_residual_dual_norm,
         source.last_setup_wall_time_ns,
         source.last_solver_apply_wall_time_ns,
         source.step_assemble_wall_time_ns,
@@ -185,6 +187,7 @@ void restore_poisson_step_state(
 {
     target.last_iterations = source.last_iterations;
     target.last_residual = source.last_residual;
+    target.last_residual_dual_norm = source.last_residual_dual_norm;
     target.last_setup_wall_time_ns = source.last_setup_wall_time_ns;
     target.last_solver_apply_wall_time_ns = source.last_solver_apply_wall_time_ns;
     target.step_assemble_wall_time_ns = source.step_assemble_wall_time_ns;

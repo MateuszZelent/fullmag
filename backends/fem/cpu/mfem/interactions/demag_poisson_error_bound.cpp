@@ -1,0 +1,183 @@
+/*
+ * Poisson algebraic error bound source contract.
+ *
+ * This source owns the diagonal lower bound of the airbox operator and the
+ * weighted residual norm of one solve. It does not solve Poisson, assemble
+ * operators, recover fields, or decide whether a relaxation step is accepted.
+ */
+
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
+
+#include "context.hpp"
+
+#include <cstdint>
+#include <utility>
+
+#if FULLMAG_HAS_MFEM_STACK
+#include <mfem.hpp>
+#endif
+
+namespace fullmag::fem {
+
+#if FULLMAG_HAS_MFEM_STACK
+namespace {
+
+// Every exterior face must carry the selected open-boundary condition.
+// A seam, a crack or an unmarked face would invalidate the surface estimate.
+bool exterior_faces_carry_attribute(mfem::Mesh &mesh, int attribute)
+{
+    std::vector<bool> marked(static_cast<std::size_t>(mesh.GetNumFaces()), false);
+    for (int element = 0; element < mesh.GetNBE(); ++element) {
+        if (mesh.GetBdrAttribute(element) == attribute) {
+            marked[static_cast<std::size_t>(mesh.GetBdrElementFaceIndex(element))] = true;
+        }
+    }
+    for (int face = 0; face < mesh.GetNumFaces(); ++face) {
+        if (!mesh.FaceIsInterior(face) && !marked[static_cast<std::size_t>(face)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+#endif
+
+void build_demag_poisson_error_weights(Context &ctx)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    auto &poisson = ctx.poisson_demag;
+    poisson.error_inverse_diagonal.clear();
+    poisson.last_residual_dual_norm = std::numeric_limits<double>::quiet_NaN();
+
+    auto *mesh = static_cast<mfem::Mesh *>(ctx.mfem_context.mesh);
+    auto *fes = static_cast<mfem::FiniteElementSpace *>(poisson.potential_fes);
+    auto *matrix = static_cast<mfem::SparseMatrix *>(poisson.poisson_bc_op);
+    const bool dirichlet = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+    const bool robin = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    const double mass_floor = tetrahedral_mass_floor(poisson.potential_order);
+    if (mesh == nullptr || fes == nullptr || matrix == nullptr || !matrix->Finalized() ||
+        (!dirichlet && !robin) || !(mass_floor > 0.0) ||
+        poisson.periodic_reduced_ready || poisson.tie_reduced_ready ||
+        !ctx.mesh.periodic_node_pairs.empty() ||
+        !ctx.mesh.periodic_boundary_marker_set.empty() ||
+        // The local-dipole coefficient varies along the boundary.
+        (robin && (poisson.robin_beta_mode == 4 || !poisson.ess_tdof_list.empty())) ||
+        poisson.boundary_marker <= 0 ||
+        static_cast<std::uint64_t>(poisson.boundary_marker) >
+            std::numeric_limits<std::uint32_t>::max() ||
+        mesh->Dimension() != 3 || mesh->SpaceDimension() != 3 ||
+        mesh->GetNodes() != nullptr || mesh->Nonconforming() ||
+        fes->GetNDofs() != fes->GetTrueVSize() || matrix->Height() != fes->GetNDofs()) {
+        return;
+    }
+    for (int element = 0; element < mesh->GetNE(); ++element) {
+        if (mesh->GetElementBaseGeometry(element) != mfem::Geometry::TETRAHEDRON) {
+            return;
+        }
+    }
+    const int attribute = ctx.mfem_context.marker_maps.boundary.attribute(
+        static_cast<std::uint32_t>(poisson.boundary_marker));
+    if (attribute <= 0 || !exterior_faces_carry_attribute(*mesh, attribute)) {
+        return;
+    }
+
+    mfem::Vector lower, upper;
+    mesh->GetBoundingBox(lower, upper);
+    double radius_squared = 0.0;
+    for (int vertex = 0; vertex < mesh->GetNV(); ++vertex) {
+        const double *x = mesh->GetVertex(vertex);
+        double distance = 0.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            const double offset = x[axis] - 0.5 * (lower(axis) + upper(axis));
+            distance += offset * offset;
+        }
+        radius_squared = std::max(radius_squared, distance);
+    }
+    const double radius = std::sqrt(radius_squared) *
+        (1.0 + relaxation::reduction_roundoff_bound(16u));
+    const double coercivity = poisson_airbox_coercivity(
+        radius, dirichlet ? std::numeric_limits<double>::infinity()
+                          : poisson.robin_effective_beta);
+    if (!(coercivity > 0.0)) {
+        return;
+    }
+
+    const int size = matrix->Height();
+    std::vector<double> diagonal(static_cast<std::size_t>(size), 0.0);
+    mfem::Array<int> dofs;
+    for (int element = 0; element < mesh->GetNE(); ++element) {
+        const double volume = mesh->GetElementVolume(element);
+        if (!std::isfinite(volume) || !(volume > 0.0)) {
+            return;
+        }
+        fes->GetElementDofs(element, dofs);
+        for (int local = 0; local < dofs.Size(); ++local) {
+            const int dof = dofs[local] >= 0 ? dofs[local] : -1 - dofs[local];
+            diagonal[static_cast<std::size_t>(dof)] += coercivity * mass_floor * volume;
+        }
+    }
+    const int *offsets = matrix->HostReadI();
+    const double *values = matrix->HostReadData();
+    for (int row = 0; row < size; ++row) {
+        // Reserve the rounding of the assembled coefficients in this row.
+        double magnitude = 0.0;
+        for (int p = offsets[row]; p < offsets[row + 1]; ++p) {
+            magnitude += std::abs(values[p]);
+        }
+        double &entry = diagonal[static_cast<std::size_t>(row)];
+        entry -= relaxation::reduction_roundoff_bound(64u) * magnitude;
+        if (!std::isfinite(entry) || !(entry > 0.0)) {
+            return;
+        }
+        entry = std::nextafter(1.0 / entry, std::numeric_limits<double>::infinity());
+        if (!std::isfinite(entry)) {
+            return;
+        }
+    }
+    // Eliminated rows are exact. Their solution and test values are zero.
+    for (const int essential : poisson.ess_tdof_list) {
+        diagonal[static_cast<std::size_t>(essential)] = 0.0;
+    }
+    poisson.error_inverse_diagonal = std::move(diagonal);
+#else
+    (void)ctx;
+#endif
+}
+
+double demag_poisson_error_norm(
+    const Context &ctx,
+    const double *rhs,
+    const double *solution)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    const auto &poisson = ctx.poisson_demag;
+    const auto *matrix = static_cast<const mfem::SparseMatrix *>(poisson.poisson_bc_op);
+    if (matrix == nullptr || rhs == nullptr || solution == nullptr ||
+        poisson.error_inverse_diagonal.empty() ||
+        poisson.error_inverse_diagonal.size() != static_cast<std::size_t>(matrix->Height())) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return poisson_residual_dual_norm(
+        matrix->Height(), matrix->HostReadI(), matrix->HostReadJ(), matrix->HostReadData(),
+        rhs, solution, poisson.error_inverse_diagonal);
+#else
+    (void)ctx;
+    (void)rhs;
+    (void)solution;
+    return std::numeric_limits<double>::quiet_NaN();
+#endif
+}
+
+bool demag_poisson_error_norm_available(const Context &ctx)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    return !ctx.poisson_demag.error_inverse_diagonal.empty() &&
+        std::isfinite(ctx.poisson_demag.last_residual_dual_norm);
+#else
+    (void)ctx;
+    return false;
+#endif
+}
+
+} // namespace fullmag::fem
