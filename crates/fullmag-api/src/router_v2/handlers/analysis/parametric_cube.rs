@@ -27,6 +27,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::error::ApiError;
 use crate::field_store::serialize_field_vector_binary_v2_f32;
+use crate::router_v2::handlers::analysis::sessionless_data::resolve_run_or_folder_artifact_dir;
 use crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot;
 use crate::router_v2::handlers::fs::snapshot_session_dir;
 use crate::router_v2::handlers::sessions::status::{fdm_grid_fingerprint, fdm_grid_shape};
@@ -34,6 +35,7 @@ use crate::router_v2::handlers::shared::{
     conditional_binary_response, conditional_json_response, if_none_match_matches,
     insert_mesh_topology_hash_header, stable_strong_etag,
 };
+use crate::schemas::analysis_sessionless::RunScopedFolderQuery;
 use crate::session::current_artifact_dir;
 use crate::types::{AppState, CurrentLiveRequestContext};
 
@@ -1377,6 +1379,44 @@ pub struct ParametricModeFieldQuery {
     pub expected_topology_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SavedRunParametricModeFieldQuery {
+    /// Optional explicit absolute host directory for standalone/external simulation folders.
+    #[serde(default)]
+    pub folder_path: Option<String>,
+    /// Optional project identifier when resolving a durable project run.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub case_index: u32,
+    #[serde(default)]
+    pub field_kind: Option<ParametricModeFieldKind>,
+    #[serde(default)]
+    pub k_index: Option<u32>,
+    #[serde(default)]
+    pub mode_index: Option<u32>,
+    #[serde(default)]
+    pub view: Option<ModeFieldView>,
+    #[serde(default)]
+    pub phase_rad: Option<f64>,
+    #[serde(default)]
+    pub expected_topology_fingerprint: Option<String>,
+}
+
+impl SavedRunParametricModeFieldQuery {
+    fn to_mode_field_query(&self) -> ParametricModeFieldQuery {
+        ParametricModeFieldQuery {
+            case_index: self.case_index,
+            field_kind: self.field_kind,
+            k_index: self.k_index,
+            mode_index: self.mode_index,
+            view: self.view,
+            phase_rad: self.phase_rad,
+            expected_topology_fingerprint: self.expected_topology_fingerprint.clone(),
+        }
+    }
+}
+
 /// Exact §5.3 `409 Conflict` payload when a requested 3D eigenmode or
 /// equilibrium field chunk was omitted by `ModalFieldRetentionPolicy`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
@@ -1488,6 +1528,16 @@ impl ParametricCubeStore {
             let Ok(canonical_root) = std::fs::canonicalize(root) else {
                 continue;
             };
+            if canonical_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(zarr_dirname.as_str())
+                && canonical_root
+                    .join("fullmag-study-manifest.v1.json")
+                    .is_file()
+            {
+                return Ok(canonical_root);
+            }
             let candidates = [
                 root.join(&zarr_dirname),
                 root.join("parametric_cubes").join(&zarr_dirname),
@@ -1612,6 +1662,17 @@ async fn store_from_app_state(
         .with_active_fem_node_count(active_fem_node_count))
 }
 
+async fn store_from_saved_run(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<ParametricCubeStore, ApiError> {
+    let artifact_dir =
+        resolve_run_or_folder_artifact_dir(state, run_id, folder_path, project_id).await?;
+    Ok(ParametricCubeStore::new(vec![artifact_dir], None))
+}
+
 // ============================================================================
 // Core route implementations shared by AppState and ParametricCubeStore routers
 // ============================================================================
@@ -1662,7 +1723,12 @@ fn build_manifest_response(
     manifest: &ParametricCubeManifest,
     switching_boundaries: Vec<SwitchingBoundaryMarkerIR>,
     plaquette_holonomy: Vec<PlaquetteHolonomyWarningIR>,
+    saved_run_id: Option<&str>,
 ) -> ParametricCubeManifestResponse {
+    let base_url = match saved_run_id {
+        Some(run_id) => format!("/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}"),
+        None => format!("/v2/sessions/current/analysis/parametric-cubes/{dataset_id}"),
+    };
     ParametricCubeManifestResponse {
         schema: PARAMETRIC_CUBE_MANIFEST_SCHEMA_V1.to_string(),
         dataset_id: manifest.dataset_id.clone(),
@@ -1726,12 +1792,8 @@ fn build_manifest_response(
                 failure_message: slot.failure.as_ref().map(|f| f.message.clone()),
             })
             .collect(),
-        tensor_url: format!(
-            "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/tensor.bin"
-        ),
-        mode_field_url: format!(
-            "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field"
-        ),
+        tensor_url: format!("{base_url}/tensor.bin"),
+        mode_field_url: format!("{base_url}/mode-field"),
     }
 }
 
@@ -1962,6 +2024,15 @@ fn serve_manifest_blocking(
     headers: &HeaderMap,
     dataset_id: &str,
 ) -> Result<Response, ApiError> {
+    serve_manifest_blocking_for_scope(store, headers, dataset_id, None)
+}
+
+fn serve_manifest_blocking_for_scope(
+    store: &ParametricCubeStore,
+    headers: &HeaderMap,
+    dataset_id: &str,
+    saved_run_id: Option<&str>,
+) -> Result<Response, ApiError> {
     let zarr_root = store.resolve_dataset_zarr_dir(dataset_id)?;
     let (manifest, switching_boundaries, plaquette_holonomy) =
         ParametricCubeWriter::load_manifest_and_markers(&zarr_root).map_err(map_cube_error)?;
@@ -1972,6 +2043,7 @@ fn serve_manifest_blocking(
         &manifest,
         switching_boundaries,
         plaquette_holonomy,
+        saved_run_id,
     );
     Ok(conditional_json_response(headers, &etag, &response_body))
 }
@@ -2439,6 +2511,153 @@ pub(crate) async fn get_parametric_cube_mode_field(
     })??;
     crate::validate_current_live_request_context(&state, &request_context).await?;
     Ok(response)
+}
+
+// ============================================================================
+// Sessionless Saved-Run OpenAPI v2 Axum handlers (Analyze Studio)
+// ============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+    params(
+        ("run_id" = String, Path, description = "Saved run identifier or standalone folder label"),
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        RunScopedFolderQuery,
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous parametric cube manifest response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Thin JSON control-plane manifest for a saved-run parametric study cube",
+            body = ParametricCubeManifestResponse,
+            headers(
+                ("ETag" = String, description = "Strong revision-scoped ETag for conditional requests"),
+            )
+        ),
+        (status = 304, description = "Not Modified — manifest matches If-None-Match ETag"),
+        (status = 400, description = "Invalid dataset_id or folder_path", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Saved run or parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_saved_run_parametric_cube_manifest(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_saved_run(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        serve_manifest_blocking_for_scope(&store, &headers, &dataset_id, Some(&run_id))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("saved-run parametric cube manifest task failed: {err}")))?
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+    params(
+        ("run_id" = String, Path, description = "Saved run identifier or standalone folder label"),
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        RunScopedFolderQuery,
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous FMPC01 tensor response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "Complete little-endian FMPC01 columnar parametric hypercube binary tensor for a saved run",
+            content_type = "application/octet-stream",
+            headers(
+                ("ETag" = String, description = "Strong revision-scoped ETag for conditional requests"),
+            )
+        ),
+        (status = 304, description = "Not Modified — tensor matches If-None-Match ETag"),
+        (status = 400, description = "Invalid dataset_id or folder_path", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Saved run or parametric cube dataset not found", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_saved_run_parametric_cube_tensor(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunScopedFolderQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_saved_run(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || serve_tensor_blocking(&store, &headers, &dataset_id))
+        .await
+        .map_err(|err| {
+            ApiError::internal(format!("saved-run parametric cube tensor task failed: {err}"))
+        })?
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+    params(
+        ("run_id" = String, Path, description = "Saved run identifier or standalone folder label"),
+        ("dataset_id" = String, Path, description = "Parametric cube dataset identifier ([a-zA-Z0-9_-]{1,128})"),
+        SavedRunParametricModeFieldQuery,
+        ("If-None-Match" = Option<String>, Header, description = "Strong or weak ETag from a previous FMVP mode-field response"),
+    ),
+    responses(
+        (
+            status = 200,
+            description = "On-demand 3D field slice in FMVP v2 binary framing (eigenmode_dm or equilibrium_m) for a saved run",
+            content_type = "application/octet-stream",
+            headers(
+                ("ETag" = String, description = "Strong ETag for this field slice"),
+                ("x-fullmag-mesh-topology-hash" = String, description = "Nominal mesh topology fingerprint when present"),
+            )
+        ),
+        (status = 304, description = "Not Modified — field slice matches If-None-Match ETag"),
+        (status = 400, description = "Missing required eigenmode_dm indices or invalid query parameter", body = crate::schemas::common::ApiErrorResponse),
+        (status = 404, description = "Saved run, dataset, or requested (case, k, mode) index not found", body = crate::schemas::common::ApiErrorResponse),
+        (
+            status = 409,
+            description = "Conflict: mode_field_omitted_by_retention or stale_eigen_mode_mesh (spec §5.3)",
+            body = ParametricCubeModeFieldConflictError
+        ),
+    ),
+    tag = "analysis"
+)]
+pub(crate) async fn get_saved_run_parametric_cube_mode_field(
+    State(state): State<Arc<AppState>>,
+    AxumPath((run_id, dataset_id)): AxumPath<(String, String)>,
+    Query(query): Query<SavedRunParametricModeFieldQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let store = store_from_saved_run(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let mode_query = query.to_mode_field_query();
+    tokio::task::spawn_blocking(move || {
+        serve_mode_field_blocking(&store, &headers, &dataset_id, &mode_query)
+    })
+    .await
+    .map_err(|err| {
+        ApiError::internal(format!(
+            "saved-run parametric cube mode-field task failed: {err}"
+        ))
+    })?
 }
 
 #[cfg(test)]
@@ -2940,6 +3159,145 @@ mod app_state_tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(stale.error_code, "stale_eigen_mode_mesh");
         assert_eq!(stale.expected_topology_fingerprint, mesh_fp);
+    }
+
+    #[tokio::test]
+    async fn saved_run_parametric_cube_routes_serve_manifest_tensor_and_mode_field_without_live_session() {
+        let tmp = TempDirGuard::new("pcube-saved-run");
+        let run_dir = tmp.path().join("projects/proj-pcube/runs/run-saved-01");
+        std::fs::create_dir_all(&run_dir).expect("create run dir");
+        let nominal_fp = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        write_minimal_cube(
+            &run_dir,
+            "ds_saved_fdm",
+            NominalMeshIdentity {
+                topology_fingerprint: nominal_fp.to_string(),
+                node_count: 24,
+                cell_count: 24,
+                discretization: "fdm".to_string(),
+                grid_shape: Some([4, 3, 2]),
+            },
+        );
+
+        let base = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut cloned = (*base).clone();
+        cloned.current_workspace_root = tmp.path().to_path_buf();
+        let state = Arc::new(cloned);
+        // Clear live session to prove complete sessionless Analyze Studio operation.
+        *state.current_live_state.write().await = None;
+
+        let app = crate::router_v2::build_v2_app(state);
+
+        // 1. Manifest via project_id without any active live session
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm?project_id=proj-pcube")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest_etag = manifest_resp
+            .headers()
+            .get(ETAG)
+            .expect("ETag header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let manifest: ParametricCubeManifestResponse = serde_json::from_slice(
+            &to_bytes(manifest_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.dataset_id, "ds_saved_fdm");
+        assert_eq!(
+            manifest.tensor_url,
+            "/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm/tensor.bin"
+        );
+        assert_eq!(
+            manifest.mode_field_url,
+            "/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm/mode-field"
+        );
+
+        // 2. Conditional 304 Not Modified on manifest
+        let not_modified = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm?project_id=proj-pcube")
+                    .header("if-none-match", &manifest_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. FMPC01 tensor.bin
+        let tensor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm/tensor.bin?project_id=proj-pcube")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tensor_resp.status(), StatusCode::OK);
+        let tensor_bytes = to_bytes(tensor_resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&tensor_bytes[0..6], FMPC01_MAGIC);
+
+        // 4. FMVP mode-field slice (with matching grid_shape [4,3,2])
+        let field_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm/mode-field?project_id=proj-pcube&case_index=0&k_index=0&mode_index=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(field_resp.status(), StatusCode::OK);
+        let fmvp = to_bytes(field_resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&fmvp[0..4], b"FMVP");
+        let gx = u32::from_le_bytes(fmvp[16..20].try_into().unwrap());
+        let gy = u32::from_le_bytes(fmvp[20..24].try_into().unwrap());
+        let gz = u32::from_le_bytes(fmvp[24..28].try_into().unwrap());
+        assert_eq!([gx, gy, gz], [4, 3, 2]);
+
+        // 5. Client expected_topology_fingerprint mismatch -> 409 stale_eigen_mode_mesh
+        let stale_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-saved-01/parametric-cubes/ds_saved_fdm/mode-field?project_id=proj-pcube&case_index=0&k_index=0&mode_index=0&expected_topology_fingerprint=sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+        let stale: StaleEigenModeMeshError = serde_json::from_slice(
+            &to_bytes(stale_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale.error_code, "stale_eigen_mode_mesh");
+
+        // 6. Unknown saved run -> 404
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/analysis/runs/run-does-not-exist/parametric-cubes/ds_saved_fdm?project_id=proj-pcube")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
     }
 }
 

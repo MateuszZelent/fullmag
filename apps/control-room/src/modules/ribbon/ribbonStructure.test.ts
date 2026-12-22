@@ -5654,6 +5654,7 @@ describe("ribbon structure", () => {
         "study.add-eigenmodes-stage",
         "study.add-frequency-response-stage",
         "study.add-save-state-stage",
+        "study.add-sweep-loop-stage",
       ]),
     );
     expect(

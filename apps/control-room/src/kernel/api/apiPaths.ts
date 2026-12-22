@@ -457,6 +457,18 @@ export const ANALYSIS_PARAMETRIC_CUBE_MODE_FIELD_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/parametric-cubes/{dataset_id}/mode-field",
 );
 
+export const ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+);
+
+export const ANALYSIS_RUN_PARAMETRIC_CUBE_TENSOR_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+);
+
+export const ANALYSIS_RUN_PARAMETRIC_CUBE_MODE_FIELD_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+);
+
 export const MODEL_TUNNEL_BARRIERS_PATH = openApiV2Path(
   "/v2/sessions/current/model/tunnel-barriers",
 );

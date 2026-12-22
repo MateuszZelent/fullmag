@@ -39,6 +39,7 @@ import {
   Plus,
   RadioTower,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Ruler,
   Save,
@@ -959,6 +960,7 @@ const studyTab: RibbonTabContent = {
         { id: "study.add-eigenmodes-stage", icon: icon(Sigma), label: "Eigenmodes", iconColor: "text-violet-400" },
         { id: "study.add-frequency-response-stage", icon: icon(Activity), label: "Frequency", iconColor: "text-sky-400" },
         { id: "study.add-save-state-stage", icon: icon(Save), label: "Save State", iconColor: "text-lime-300" },
+        { id: "study.add-sweep-loop-stage", icon: icon(Repeat), label: "Sweep Loop", iconColor: "text-cyan-400" },
       ],
     },
     {

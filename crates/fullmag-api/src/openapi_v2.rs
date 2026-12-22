@@ -1735,6 +1735,9 @@ struct ApiDocStudySweeps;
         crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_manifest,
         crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_tensor,
         crate::router_v2::handlers::analysis::parametric_cube::get_parametric_cube_mode_field,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_manifest,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_tensor,
+        crate::router_v2::handlers::analysis::parametric_cube::get_saved_run_parametric_cube_mode_field,
     ),
     components(schemas(
         fullmag_ir::ModalFieldRetentionKind,
@@ -3056,6 +3059,33 @@ mod tests {
         }
 
         // 3. Registered study sweep schemas must never expose secrets.
+        for saved_path in [
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+        ] {
+            let op = &doc["paths"][saved_path]["get"];
+            assert!(
+                op.is_object(),
+                "saved-run parametric cube route {saved_path} must be registered"
+            );
+            let params = op["parameters"]
+                .as_array()
+                .expect("saved-run parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "path" && p["name"] == "run_id"),
+                "{saved_path} must declare run_id path parameter"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{saved_path} must declare If-None-Match"
+            );
+        }
+
         let schemas = &doc["components"]["schemas"];
         for schema_name in [
             "SubmitStudySweepDagRequest",
@@ -3128,6 +3158,33 @@ mod tests {
             assert!(
                 doc["paths"][&explicit_path]["get"].is_object(),
                 "explicit session path {explicit_path} must be projected"
+            );
+        }
+
+        for saved_path in [
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/tensor.bin",
+            "/v2/analysis/runs/{run_id}/parametric-cubes/{dataset_id}/mode-field",
+        ] {
+            let op = &doc["paths"][saved_path]["get"];
+            assert!(
+                op.is_object(),
+                "saved-run parametric cube route {saved_path} must be registered"
+            );
+            let params = op["parameters"]
+                .as_array()
+                .expect("saved-run parametric cube route must declare parameters");
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "path" && p["name"] == "run_id"),
+                "{saved_path} must declare run_id path parameter"
+            );
+            assert!(
+                params
+                    .iter()
+                    .any(|p| p["in"] == "header" && p["name"] == "If-None-Match"),
+                "{saved_path} must declare If-None-Match"
             );
         }
 
