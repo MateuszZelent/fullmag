@@ -16,7 +16,7 @@ import fullmag as fm
 MU0 = 4.0e-7 * math.pi
 BIAS_FIELDS_T = (0.02, 0.05, 0.10, 0.20, 0.40)
 BIAS_FIELDS_A_PER_M = tuple(field_t / MU0 for field_t in BIAS_FIELDS_T)
-N_MODES = 2
+N_MODES = 1
 FREQUENCY_MAX_HZ = 13.0e9
 
 

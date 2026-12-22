@@ -13210,6 +13210,113 @@ fn eigen_diagnostics_reference_single_k_executor_publishes_without_native_provid
 }
 
 #[test]
+fn reference_executor_rejects_anisotropy_across_the_equilibrium() {
+    let mut plan = minimal_native_modal_plan();
+    plan.equilibrium = EquilibriumSourceIR::Provided;
+    plan.operator.kind = fullmag_ir::EigenOperatorIR::Full2x2;
+    plan.operator.include_demag = false;
+    plan.enable_demag = false;
+    plan.damping_policy = EigenDampingPolicyIR::Ignore;
+    plan.material.uniaxial_anisotropy = Some(1.0e4);
+    plan.material.anisotropy_axis = Some([0.0, 0.0, 1.0]);
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    plan.count = 1;
+    let handoff = AcceptedFemEigenEquilibriumHandoff::from_accepted_linearization(
+        &plan,
+        plan.equilibrium_magnetization.clone(),
+        format!("sha256:{}", "a".repeat(64)),
+        format!("sha256:{}", "b".repeat(64)),
+    )
+    .expect("the small in-memory plan should create an accepted-equilibrium fixture");
+
+    let error = execute_fem_eigen_inner(
+        &plan,
+        &[],
+        false,
+        false,
+        None,
+        0,
+        None,
+        None,
+        Some(&handoff),
+        None,
+        None,
+    )
+    .expect_err("an easy axis across m0 splits K11 and K22");
+    assert!(
+        error
+            .message
+            .starts_with("fem_eigen_reference_operator_unsupported_physics"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn sparse_lobpcg_rejects_si_matrices_that_the_drop_tolerance_would_erase() {
+    let mut plan = minimal_native_modal_plan();
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    // Mass entries of a nanometre P1 mesh are about 1e-27 m^3.
+    let mass = DMatrix::<f64>::identity(8, 8) * 1.0e-27;
+    let stiffness = &mass * 4.0e4;
+
+    let error = solve_real_symmetric_eigenpairs_sparse(&plan, &stiffness, &mass, 1, None, 4, 8)
+        .err()
+        .expect("an erased mass matrix must not produce a spectrum");
+    assert!(
+        error.message.starts_with("fem_eigen_sparse_lobpcg_unreliable"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn sparse_eigenpair_certification_rejects_bad_residuals_and_mass_norms() {
+    let pair = |residual_relative_l2: f64, mass_norm: f64| RealEigenpair {
+        eigenvalue_real: 1.0,
+        eigenvalue_imag: 0.0,
+        residual_absolute_l2: residual_relative_l2,
+        residual_relative_l2,
+        residual_linf: residual_relative_l2,
+        mass_norm,
+        vector: DVector::from_vec(vec![1.0]),
+    };
+    assert!(require_certified_sparse_eigenpairs(1, &[pair(1.0e-9, 1.0)]).is_ok());
+    for (residual, mass_norm) in [(1.0e-3, 1.0), (f64::NAN, 1.0), (1.0e-9, 0.0), (1.0e-9, f64::NAN)] {
+        assert!(require_certified_sparse_eigenpairs(1, &[pair(residual, mass_norm)]).is_err());
+    }
+}
+
+#[test]
+fn gpu_uniform_mode_is_published_only_for_the_mode_that_was_requested() {
+    let mut plan = minimal_native_modal_plan();
+    plan.target = fullmag_ir::EigenTargetIR::Lowest;
+    let hz_per_field = plan.gyromagnetic_ratio / std::f64::consts::TAU;
+    let fields = [4.0e4, 4.0e4, 9.0e4, 9.0e4];
+
+    plan.count = 2;
+    assert!(reject_incomplete_gpu_uniform_mode_request(&plan).is_err());
+    plan.count = 1;
+    assert!(reject_incomplete_gpu_uniform_mode_request(&plan).is_ok());
+
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_ok());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-2).is_err());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, f64::NAN).is_err());
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 9.0e4, 1.0e-12).is_err());
+
+    plan.target = fullmag_ir::EigenTargetIR::Nearest {
+        frequency_hz: 8.9e4 * hz_per_field,
+    };
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_err());
+
+    plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+        frequency_min_hz: 5.0e4 * hz_per_field,
+        frequency_max_hz: 1.0e5 * hz_per_field,
+    };
+    assert!(validate_gpu_uniform_mode(&plan, &fields, 4.0e4, 1.0e-12).is_err());
+}
+
+#[test]
 fn reference_include_method_evidence_reaches_spectrum_v2_diagnostics_and_manifest() {
     let mut plan = minimal_native_modal_plan();
     plan.equilibrium = EquilibriumSourceIR::Provided;

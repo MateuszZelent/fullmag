@@ -9,11 +9,10 @@ pub use accepted_artifacts::{
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,
 };
 
-use crate::eigen::{
-    FrequencyDomainArtifactIdentity,
-    solve_and_write_field_driven_response_sweep_bundle_with_interrupt,
-    solve_and_write_field_driven_response_sweep_bundle_with_interrupt_and_identity,
-};
+#[cfg(test)]
+pub(crate) mod lifecycle_test_oscillator;
+
+use crate::eigen::FrequencyDomainArtifactIdentity;
 #[cfg(any(feature = "fem-gpu", test))]
 use crate::native_fem::NativeFrequencyDomainProgress;
 #[cfg(any(feature = "fem-gpu", test))]
@@ -32,13 +31,13 @@ use crate::native_fem::{
 use crate::native_fem::{
     NativeFrequencyDomainCancelCallback, NativeFrequencyDomainProgressCallback,
 };
-use crate::types::{
-    ExecutedRun, ExecutionProvenance, RunError, RunResult, RunStatus, StepAction, StepStats,
-    StepUpdate,
-};
+use crate::types::{ExecutedRun, RunError, StepAction, StepUpdate};
+#[cfg(feature = "fem-gpu")]
+use crate::types::{ExecutionProvenance, RunResult};
+#[cfg(any(feature = "fem-gpu", test))]
+use crate::types::{RunStatus, StepStats};
 #[cfg(feature = "fem-gpu")]
 use fullmag_fem_sys as ffi;
-use nalgebra::{DMatrix, DVector};
 use num_complex::Complex64;
 #[cfg(feature = "fem-gpu")]
 use sha2::{Digest, Sha256};
@@ -48,7 +47,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "fem-gpu")]
 use std::ffi::{c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "fem-gpu")]
+use std::sync::atomic::Ordering;
 #[cfg(feature = "fem-gpu")]
 use std::time::Instant;
 
@@ -291,11 +292,6 @@ fn frequency_response_solver_method_rejection_reason(
         fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced if uses_periodic_airbox_schur => {
             None
         }
-        fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference
-            if !requested_gpu && !uses_periodic_airbox_schur =>
-        {
-            None
-        }
         fullmag_ir::FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov => Some(
             "solver_method=gpu_operator_host_krylov requires requested device gpu".to_string(),
         ),
@@ -303,7 +299,7 @@ fn frequency_response_solver_method_rejection_reason(
             "solver_method=schur_reduced currently requires magnetostatic_bc=periodic_airbox_k0 or floquet_airbox".to_string(),
         ),
         fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference => Some(
-            "solver_method=dense_reference is only allowed for non-periodic CPU validation requests"
+            "solver_method=dense_reference has no runtime implementation of the linearized LLG operator; use solver_method=auto"
                 .to_string(),
         ),
         fullmag_ir::FrequencyResponseSolverMethodIR::CpuSparseDirect
@@ -377,14 +373,15 @@ pub(crate) fn validate_frequency_response_artifact_identity(
         message: format!("invalid frequency-domain artifact identity: {error}"),
     })?;
     validate_accepted_frequency_response_physics(plan)?;
-    #[cfg(not(feature = "fem-gpu"))]
-    if plan.solver_policy.as_ref().and_then(|policy| policy.method)
-        != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
-    {
-        return Err(RunError {
-            message: "exact FMR artifact identity for production requires native FEM; dense fallback is disabled".into(),
-        });
+    #[cfg(test)]
+    if lifecycle_test_oscillator::selected(plan) {
+        return Ok(());
     }
+    #[cfg(not(feature = "fem-gpu"))]
+    return Err(RunError {
+        message: "exact FMR artifact identity for production requires native FEM; dense fallback is disabled".into(),
+    });
+    #[cfg(feature = "fem-gpu")]
     Ok(())
 }
 
@@ -496,9 +493,8 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         );
     }
     let fem_mesh_generation_id = stage_context.generation_id();
+    #[cfg(feature = "fem-gpu")]
     let mut on_step = on_step;
-    #[cfg(not(feature = "fem-gpu"))]
-    let _ = &on_step;
 
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
@@ -515,13 +511,24 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
             message: "FEM frequency response frequencies must be finite and positive".to_string(),
         });
     }
+    #[cfg(test)]
+    if lifecycle_test_oscillator::selected(plan) {
+        return lifecycle_test_oscillator::execute(
+            plan,
+            artifact_identity,
+            output_dir,
+            interrupt_requested,
+            on_step,
+            fem_mesh_generation_id,
+        );
+    }
     if let Some(reason) = frequency_response_solver_method_rejection_reason(plan) {
         return Err(RunError {
             message: format!("FEM frequency response solver method is unavailable: {reason}"),
         });
     }
     #[cfg(feature = "fem-gpu")]
-    if let Some(executed) = try_execute_fem_frequency_response_native_production_cpu(
+    return try_execute_fem_frequency_response_native_production_cpu(
         plan,
         artifact_identity,
         resolved_use_gpu,
@@ -529,224 +536,30 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         interrupt_requested,
         &mut on_step,
         &fem_mesh_generation_id,
-    )? {
-        return Ok(executed);
-    }
-    #[cfg(not(feature = "fem-gpu"))]
-    if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
-        return Err(RunError {
-            message: "FEM frequency response magnetostatic_bc=periodic_airbox_k0 requires the native FEM production frequency-domain solver with the demag tangent-with-potential provider; dense validation fallback is disabled because it would not solve the requested coupled delta_m/delta_phi operator.".to_string(),
-        });
-    }
-    if plan.solver_policy.as_ref().and_then(|policy| policy.method)
-        != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
-    {
-        return Err(RunError {
-            message: "FEM frequency response production execution requires native FEM; dense validation fallback is disabled unless solver_method=dense_reference is explicitly requested".into(),
-        });
-    }
-    if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
-        return Err(RunError {
-            message: format!(
-                "FEM frequency response requested physics is not executable by the current production CPU frequency-domain solver: {reason}. \
-                 Dense validation fallback is disabled for this case because it would not solve the requested operator."
-            ),
-        });
-    }
-
-    let dimension = plan.equilibrium_magnetization.len().max(1);
-    let stiffness_scale = validation_stiffness_scale(plan);
-    let damping_scale = plan
-        .material
-        .damping
-        .is_finite()
-        .then_some(plan.material.damping.abs().max(1.0e-6))
-        .unwrap_or(1.0e-3);
-    let template = crate::eigen::BlockRealHarmonicTemplate {
-        stiffness: DMatrix::identity(dimension, dimension) * stiffness_scale,
-        mass: DMatrix::identity(dimension, dimension),
-        damping: Some(DMatrix::identity(dimension, dimension) * damping_scale),
-    };
-    let drive_norm = plan
-        .excitation
-        .field_au_per_m
-        .iter()
-        .map(|component| component * component)
-        .sum::<f64>()
-        .sqrt();
-    if !drive_norm.is_finite() || drive_norm <= 0.0 {
-        return Err(RunError {
-            message: "FEM frequency response excitation field must be finite and non-zero"
-                .to_string(),
-        });
-    }
-    let excitation_phase = Complex64::new(
-        plan.excitation.phase_rad.cos(),
-        plan.excitation.phase_rad.sin(),
     );
-    let field_excitation = DVector::from_element(dimension, excitation_phase * drive_norm);
-    let frequencies_rad_per_s = plan
-        .frequencies_hz
-        .values_hz
-        .iter()
-        .map(|frequency_hz| frequency_hz * 2.0 * std::f64::consts::PI)
-        .collect::<Vec<_>>();
-
-    let mut stop_requested = false;
-    let should_interrupt = |completed_points: usize| {
-        if completed_points > 0 {
-            if let Some(on_step) = on_step.as_deref_mut() {
-                let completed_frequency_count = completed_points as u64;
-                let action = on_step(dense_frequency_response_progress_update(
-                    fem_mesh_generation_id.clone(),
-                    completed_frequency_count,
-                    plan.frequencies_hz.values_hz.len() as u64,
-                    plan.frequencies_hz.values_hz[completed_points - 1],
-                    frequency_response_range_hz(&plan.frequencies_hz.values_hz),
-                    drive_norm,
-                    plan.enable_demag,
-                ));
-                if action != StepAction::Continue {
-                    stop_requested = true;
-                }
-            }
-        }
-        interrupt_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) || stop_requested
-    };
-    let artifact = match artifact_identity {
-        Some(identity) => {
-            solve_and_write_field_driven_response_sweep_bundle_with_interrupt_and_identity(
-                output_dir,
-                identity,
-                &template,
-                &frequencies_rad_per_s,
-                &field_excitation,
-                should_interrupt,
-                "runner.dense_block_real_validation",
-                "dense_block_real_lu",
-                "gilbert_linear_validation",
-                "fem_frequency_response_validation",
-            )
-        }
-        None => solve_and_write_field_driven_response_sweep_bundle_with_interrupt(
-            output_dir,
-            &template,
-            &frequencies_rad_per_s,
-            &field_excitation,
-            should_interrupt,
-            "runner.dense_block_real_validation",
-            "dense_block_real_lu",
-            "gilbert_linear_validation",
-            "fem_frequency_response_validation",
-        ),
+    #[cfg(not(feature = "fem-gpu"))]
+    {
+        let _ = (output_dir, interrupt_requested, on_step, fem_mesh_generation_id);
+        Err(native_frequency_response_required_error(plan))
     }
-    .map_err(|message| RunError { message })?;
-    let interrupted = artifact.points.len() < plan.frequencies_hz.values_hz.len();
-
-    Ok(ExecutedRun {
-        result: RunResult {
-            status: if interrupted {
-                RunStatus::Cancelled
-            } else {
-                RunStatus::Completed
-            },
-            steps: vec![StepStats {
-                step: artifact.points.len() as u64,
-                time: 0.0,
-                dt: 0.0,
-                max_h_eff: drive_norm,
-                ..StepStats::default()
-            }],
-            final_magnetization: plan.equilibrium_magnetization.clone(),
-            completion: Some(crate::relaxation::resolve_stage_completion(
-                if interrupted {
-                    RunStatus::Cancelled
-                } else {
-                    RunStatus::Completed
-                },
-                None,
-                crate::relaxation::RelaxationCompletionMetrics::default(),
-            )),
-        },
-        initial_magnetization: plan.equilibrium_magnetization.clone(),
-        field_snapshots: Vec::new(),
-        field_snapshot_count: 0,
-        auxiliary_artifacts: Vec::new(),
-        provenance: ExecutionProvenance {
-            execution_engine: "runner.dense_block_real_validation".to_string(),
-            precision: "double".to_string(),
-            demag_operator_kind: plan
-                .enable_demag
-                .then(|| "frequency_domain_validation_demag_contract".to_string()),
-            ..ExecutionProvenance::default()
-        },
-    })
 }
 
-fn dense_frequency_response_progress_update(
-    fem_mesh_generation_id: Option<String>,
-    completed_frequency_count: u64,
-    total_frequency_count: u64,
-    frequency_hz: f64,
-    frequency_range_hz: Option<(f64, f64)>,
-    drive_norm: f64,
-    demag_enabled: bool,
-) -> StepUpdate {
-    let mut progress_scalars = std::collections::HashMap::new();
-    progress_scalars.insert(
-        "completed_frequency_count".to_string(),
-        completed_frequency_count as f64,
-    );
-    progress_scalars.insert(
-        "total_frequency_count".to_string(),
-        total_frequency_count as f64,
-    );
-    progress_scalars.insert("frequency_hz".to_string(), frequency_hz);
-    if let Some((min_hz, max_hz)) = frequency_range_hz {
-        progress_scalars.insert("frequency_min_hz".to_string(), min_hz);
-        progress_scalars.insert("frequency_max_hz".to_string(), max_hz);
+#[cfg(not(feature = "fem-gpu"))]
+fn native_frequency_response_required_error(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> RunError {
+    if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
+        return RunError {
+            message: "FEM frequency response magnetostatic_bc=periodic_airbox_k0 requires the native FEM production frequency-domain solver with the demag tangent-with-potential provider; dense validation fallback is disabled because it would not solve the requested coupled delta_m/delta_phi operator.".to_string(),
+        };
     }
-    progress_scalars.insert(
-        "percent".to_string(),
-        frequency_response_progress_percent(completed_frequency_count, total_frequency_count),
-    );
-    progress_scalars.insert("phase_solving_frequency_point".to_string(), 1.0);
-    insert_frequency_response_demag_progress_scalars(
-        &mut progress_scalars,
-        demag_enabled,
-        false,
-        false,
-    );
-    let mut per_object_scalars = std::collections::HashMap::new();
-    per_object_scalars.insert(
-        "fem_frequency_response_progress".to_string(),
-        progress_scalars,
-    );
-
-    StepUpdate {
-        coupled_checkpoint: None,
-        stats: StepStats {
-            step: completed_frequency_count,
-            time: 0.0,
-            dt: 0.0,
-            max_h_eff: drive_norm,
-            per_object_scalars,
-            ..StepStats::default()
-        },
-        grid: [0, 0, 0],
-        fem_mesh_generation_id,
-        magnetization: None,
-        preview_field: None,
-        cached_preview_fields: None,
-        hysteresis_field_m_t: None,
-        hysteresis_point_index: None,
-        hysteresis_settle_step_index: None,
-        hysteresis_settle_step_kind: None,
-        hysteresis_settle_step_method: None,
-        scalar_row_due: true,
-        terminal_field_snapshot: false,
-        finished: false,
-        magnetization_carrier: None,
+    let physics_detail = production_cpu_frequency_response_rejection_reason(plan)
+        .map(|reason| format!(" Requested physics: {reason}."))
+        .unwrap_or_default();
+    RunError {
+        message: format!(
+            "FEM frequency response production execution requires native FEM; dense validation fallback is disabled.{physics_detail}"
+        ),
     }
 }
 
@@ -848,6 +661,7 @@ fn native_frequency_response_progress_update(
     }
 }
 
+#[cfg(any(feature = "fem-gpu", test))]
 fn insert_frequency_response_demag_progress_scalars(
     progress_scalars: &mut std::collections::HashMap<String, f64>,
     demag_enabled: bool,
@@ -865,6 +679,7 @@ fn insert_frequency_response_demag_progress_scalars(
     }
 }
 
+#[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_range_hz(frequencies_hz: &[f64]) -> Option<(f64, f64)> {
     let mut iter = frequencies_hz
         .iter()
@@ -902,6 +717,7 @@ fn frequency_response_demag_mode(
     }
 }
 
+#[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_progress_percent(
     completed_frequency_count: u64,
     total_frequency_count: u64,
@@ -2118,12 +1934,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     interrupt_requested: Option<&AtomicBool>,
     on_step: &mut Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
     fem_mesh_generation_id: &Option<String>,
-) -> Result<Option<ExecutedRun>, RunError> {
-    if plan.solver_policy.as_ref().and_then(|policy| policy.method)
-        == Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
-    {
-        return Ok(None);
-    }
+) -> Result<ExecutedRun, RunError> {
     let forced_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
     let requested_gpu = match plan.requested_device {
         fullmag_ir::ExecutionDevice::Gpu => true,
@@ -2177,7 +1988,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         }
         return Err(RunError {
             message: format!(
-                "FEM frequency response native production {lane} payload could not be constructed for this plan (check mesh topology, material parameters, anisotropy support, and excitation); dense validation fallback is disabled unless solver_method=dense_reference is explicitly requested"
+                "FEM frequency response native production {lane} payload could not be constructed for this plan (check mesh topology, material parameters, anisotropy support, and excitation); dense validation fallback is disabled"
             ),
         });
     };
@@ -2583,7 +2394,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             } else {
                 RunStatus::Completed
             };
-            Ok(Some(ExecutedRun {
+            Ok(ExecutedRun {
                 result: RunResult {
                     status,
                     steps: vec![StepStats {
@@ -2614,7 +2425,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                     demag_operator_kind: None,
                     ..ExecutionProvenance::default()
                 },
-            }))
+            })
         }
         NativeFrequencyDomainStatus::Unavailable => Err(RunError {
             message: native_frequency_response_failure_message(
@@ -4365,6 +4176,27 @@ fn collect_mesh_part_node_indices(
     Some(())
 }
 
+/// The native payload carries one uniaxial field `2 Ku1 / (mu0 Ms)` built from
+/// the scalar `Ms`, so a spatially varying `Ms` would get the wrong field.
+fn nonuniform_ms_uniaxial_rejection_reason(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Option<&'static str> {
+    let material = &plan.material;
+    if material.uniaxial_anisotropy.unwrap_or(0.0) == 0.0 {
+        return None;
+    }
+    let ms = material.saturation_magnetisation;
+    let nonuniform = material.ms_field.as_ref()?.iter().enumerate().any(|(node, value)| {
+        plan.equilibrium_magnetization
+            .get(node)
+            .is_some_and(|m| *m != [0.0; 3])
+            && !((value - ms).abs() <= 1.0e-9 * ms.abs())
+    });
+    nonuniform.then_some(
+        "uniaxial anisotropy with a spatially varying saturation magnetisation is not implemented for frequency response",
+    )
+}
+
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
@@ -4377,6 +4209,9 @@ fn production_cpu_frequency_response_rejection_reason(
         .k_sampling
         .as_ref()
         .is_some_and(|k_sampling| !k_sampling.is_single_gamma());
+    if let Some(reason) = nonuniform_ms_uniaxial_rejection_reason(plan) {
+        return Some(reason);
+    }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
         if plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir {
             return Some(
@@ -4465,6 +4300,9 @@ fn production_gpu_frequency_response_rejection_reason(
         return Some(
             "production GPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",
         );
+    }
+    if let Some(reason) = nonuniform_ms_uniaxial_rejection_reason(plan) {
+        return Some(reason);
     }
     let has_nonzero_k = plan
         .k_sampling
@@ -5788,23 +5626,6 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-fn validation_stiffness_scale(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> f64 {
-    let mut scale = 1.0;
-    if plan.enable_exchange {
-        scale += 1.0;
-    }
-    if plan.enable_demag {
-        scale += 0.5;
-    }
-    if plan.external_field.is_some() {
-        scale += 0.25;
-    }
-    if plan.interfacial_dmi.is_some() || plan.bulk_dmi.is_some() {
-        scale += 0.25;
-    }
-    scale
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7113,6 +6934,7 @@ mod tests {
 
     #[test]
     fn dense_validation_frequency_response_emits_live_progress_updates() {
+        let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         let mut plan = minimal_frequency_response_plan();
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
@@ -7151,6 +6973,7 @@ mod tests {
 
     #[test]
     fn dense_validation_frequency_response_live_stop_cancels_after_first_point() {
+        let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         let mut plan = minimal_frequency_response_plan();
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
@@ -7226,6 +7049,7 @@ mod tests {
 
     #[test]
     fn exact_identity_fmr_preserves_ownership_for_complete_and_cancelled_sweeps() {
+        let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
         for stop in [false, true] {
             let mut plan = minimal_frequency_response_plan();
             plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
@@ -8503,7 +8327,53 @@ mod tests {
             max_iterations: None,
             restart_iterations: None,
         });
-        assert!(super::frequency_response_solver_method_rejection_reason(&plan).is_none());
+        let reason = super::frequency_response_solver_method_rejection_reason(&plan)
+            .expect("dense_reference has no physical operator behind it");
+        assert!(reason.contains("solver_method=dense_reference"));
+    }
+
+    #[test]
+    fn dense_reference_request_fails_closed_before_writing_artifacts() {
+        let mut plan = minimal_frequency_response_plan();
+        plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+            method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
+            preconditioner: None,
+            rtol: None,
+            max_iterations: None,
+            restart_iterations: None,
+        });
+        let output_dir = std::env::temp_dir().join(format!(
+            "fullmag-runner-dense-reference-{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        let err = super::execute_fem_frequency_response_validation(&plan, &output_dir, None, None)
+            .expect_err("dense_reference must not publish an artificial response");
+
+        assert!(err.message.contains("solver method is unavailable"), "{}", err.message);
+        assert!(err.message.contains("dense_reference"), "{}", err.message);
+        assert!(!output_dir.exists());
+    }
+
+    #[test]
+    fn uniaxial_anisotropy_with_nonuniform_ms_is_rejected_on_both_lanes() {
+        let mut plan = minimal_frequency_response_plan();
+        plan.equilibrium_magnetization = vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0; 3]];
+        plan.material.uniaxial_anisotropy = Some(1.0e4);
+        // The last node is air: its Ms must not matter.
+        plan.material.ms_field = Some(vec![8.0e5, 8.0e5, 0.0]);
+        assert!(super::nonuniform_ms_uniaxial_rejection_reason(&plan).is_none());
+
+        plan.material.ms_field = Some(vec![8.0e5, 7.0e5, 0.0]);
+        for reason in [
+            super::production_cpu_frequency_response_rejection_reason(&plan),
+            super::production_gpu_frequency_response_rejection_reason(&plan),
+        ] {
+            assert!(reason.is_some_and(|reason| reason.contains("spatially varying")));
+        }
+
+        plan.material.uniaxial_anisotropy = None;
+        assert!(super::nonuniform_ms_uniaxial_rejection_reason(&plan).is_none());
     }
 
     #[test]
@@ -9552,7 +9422,7 @@ mod localized_rf_audit_tests {
             uuid::Uuid::new_v4()
         ));
         let err = execute_fem_frequency_response_validation(&plan, &output_dir, None, None)
-            .expect_err("unsupported non-DenseReference plan must fail closed instead of running dense fallback");
+            .expect_err("unsupported plan must fail closed instead of running dense fallback");
         assert!(
             err.message.contains("dense validation fallback is disabled"),
             "{}",

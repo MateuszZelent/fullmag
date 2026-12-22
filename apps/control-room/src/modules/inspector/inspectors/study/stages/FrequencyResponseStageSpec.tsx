@@ -764,7 +764,7 @@ function FrequencyResponseStageInspectorPanelView({
               type: "select",
               options: [
                 { value: "auto", label: "Auto (capability-resolved)" },
-                { value: "dense_reference", label: "Dense direct reference (CPU)" },
+                { value: "dense_reference", label: "Dense reference (unavailable)" },
                 { value: "cpu_sparse_direct", label: "CPU Sparse LU direct" },
                 { value: "gpu_sparse_direct", label: "GPU Sparse Direct (cuDSS)" },
                 { value: "full_coupled_field_split", label: "Field-split block preconditioner" },

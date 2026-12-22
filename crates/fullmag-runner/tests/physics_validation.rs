@@ -2220,7 +2220,7 @@ fn fem_eigen_damping_include_emits_nonzero_imaginary_frequency() {
 }
 
 #[test]
-fn fem_eigen_surface_anisotropy_runs_and_reports_term() {
+fn fem_eigen_reference_does_not_publish_transverse_surface_anisotropy() {
     let mesh = cube_mesh(20.0);
     let plan = FemEigenPlanIR {
         mesh_build_report: None,
@@ -2285,16 +2285,10 @@ fn fem_eigen_surface_anisotropy_runs_and_reports_term() {
             scope: None,
             fourier_projection: None,
         }],
-    )
-    .expect("surface anisotropy FEM eigen solve should execute");
-
-    let spectrum = result
-        .artifact_bytes("eigen/spectrum.json")
-        .expect("spectrum artifact must exist");
-    let value: serde_json::Value = serde_json::from_slice(spectrum).expect("valid spectrum json");
-    assert_eq!(
-        value["included_terms"]["surface_anisotropy"].as_bool(),
-        Some(true)
+    );
+    assert!(
+        result.is_err(),
+        "a surface axis across the equilibrium needs the gyrotropic solver"
     );
 }
 
@@ -2502,7 +2496,7 @@ fn fem_eigen_full_2x2_floquet_exchange_dispersion_matches_analytic() {
 }
 
 #[test]
-fn fem_eigen_floquet_bulk_dmi_is_nonreciprocal_for_plus_minus_k() {
+fn fem_eigen_reference_does_not_publish_floquet_bulk_dmi() {
     let build_plan = |kx: f64| {
         let mut mesh = cube_mesh(20.0);
         mesh.mesh_name = format!(
@@ -2569,142 +2563,21 @@ fn fem_eigen_floquet_bulk_dmi_is_nonreciprocal_for_plus_minus_k() {
         }
     };
 
-    let run_freq = |kx: f64| {
-        let plan = build_plan(kx);
+    for kx in [5.0e7, -5.0e7] {
         let result = fullmag_runner::run_reference_fem_eigen(
-            &plan,
+            &build_plan(kx),
             &[OutputIR::EigenSpectrum {
                 quantity: "eigenfrequency".to_string(),
                 scope: None,
                 fourier_projection: None,
             }],
-        )
-        .expect("floquet bulk DMI FEM eigen solve should execute");
-        let spectrum = result
-            .artifact_bytes("eigen/spectrum.json")
-            .expect("spectrum artifact must exist");
-        let value: serde_json::Value =
-            serde_json::from_slice(spectrum).expect("valid spectrum json");
-        value["modes"][0]["frequency_real_hz"]
-            .as_f64()
-            .expect("first mode frequency")
-    };
-
-    let f_plus = run_freq(5.0e7);
-    let f_minus = run_freq(-5.0e7);
-    assert!(
-        (f_plus - f_minus).abs() > 1.0,
-        "bulk DMI Floquet spectrum should be non-reciprocal, got f(+k)={f_plus:.6e}, f(-k)={f_minus:.6e}"
-    );
-}
-
-/// EIG-034 FEM↔analytic cross-check with demag: including the demagnetisation
-/// field must lower the uniform-mode frequency relative to the Zeeman-only case.
-///
-/// Physics: for an in-plane equilibrium (m₀ ∥ x̂) with H₀ along x̂, the
-/// demagnetisation field adds an effective easy-plane anisotropy.  For a cube
-/// (Nₓ ≈ 1/3) the internal field is reduced, so the precession frequency
-/// must be lower than in the Zeeman-only (no-demag) case:
-///
-///   f_with_demag  <  f_no_demag
-///
-/// This qualitatively matches what FDM time-domain simulations would show when
-/// the same geometry is excited with a broadband pulse (the resonance peak
-/// in the FFT shifts to lower frequency when demag is switched on).
-#[test]
-fn fem_eigen_demag_lowers_frequency() {
-    // Use a large external field so that the system is well-saturated even
-    // after the demagnetisation field is accounted for.
-    let h_x = 636_620.0_f64; // ≈ 800 mT / μ₀
-
-    let make_plan = |include_demag: bool| {
-        let mesh = cube_mesh(20.0);
-        let m0 = vec![[1.0_f64, 0.0, 0.0]; mesh.nodes.len()];
-        FemEigenPlanIR {
-            mesh_build_report: None,
-            mesh_name: format!("cube_20nm_demag_{include_demag}"),
-            mesh_source: None,
-            mesh,
-            object_segments: Vec::new(),
-            mesh_parts: Vec::new(),
-            domain_mesh_mode: fullmag_ir::FemDomainMeshModeIR::MergedMagneticMesh,
-            domain_frame: None,
-            fe_order: 1,
-            hmax: 20e-9,
-            equilibrium_magnetization: m0,
-            material: fem_permalloy(),
-            operator: EigenOperatorConfigIR {
-                kind: EigenOperatorIR::LinearizedLlg,
-                include_demag,
-            },
-            count: 3,
-            target: EigenTargetIR::Lowest,
-            equilibrium: EquilibriumSourceIR::Provided,
-            k_sampling: None,
-            bias_field_samples: Vec::new(),
-            normalization: EigenNormalizationIR::UnitL2,
-            damping_policy: EigenDampingPolicyIR::Ignore,
-            enable_exchange: true,
-            enable_demag: include_demag,
-            interfacial_dmi: None,
-            bulk_dmi: None,
-            external_field: Some([h_x, 0.0, 0.0]),
-            gyromagnetic_ratio: 2.211e5,
-            precision: ExecutionPrecision::Double,
-            exchange_bc: ExchangeBoundaryCondition::Neumann,
-            spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
-            demag_realization: None,
-            air_box_config: None,
-            dmi_interface_normal: None,
-            mode_tracking: None,
-            dispersion_validation: None,
-            k0_kittel_validation: None,
-            solver_policy: None,
-            magnetostatic_bc: Default::default(),
-            mtj_interfaces: None,
-            include_mechanics: false,
-            mechanical_plan: None,
-            equilibrium_mechanics: None,
-            mechanical_damping_policy: None,
-        }
-    };
-
-    let outputs = vec![OutputIR::EigenSpectrum {
-        quantity: "eigenfrequency".to_string(),
-        scope: None,
-        fourier_projection: None,
-    }];
-
-    let result_no_demag = fullmag_runner::run_reference_fem_eigen(&make_plan(false), &outputs)
-        .expect("FEM eigen (no demag) must succeed");
-    let result_with_demag = fullmag_runner::run_reference_fem_eigen(&make_plan(true), &outputs)
-        .expect("FEM eigen (with demag) must succeed");
-
-    let f_no_demag = extract_lowest_frequency(&result_no_demag)
-        .expect("no-demag run must return a lowest frequency");
-    let f_with_demag = extract_lowest_frequency(&result_with_demag)
-        .expect("with-demag run must return a lowest frequency");
-
-    assert!(
-        f_no_demag.is_finite() && f_no_demag > 0.0,
-        "no-demag frequency must be positive finite, got {f_no_demag:.3e}"
-    );
-    assert!(
-        f_with_demag.is_finite() && f_with_demag > 0.0,
-        "with-demag frequency must be positive finite, got {f_with_demag:.3e}"
-    );
-
-    // Including demag must reduce the lowest resonance frequency.
-    // Allow a small relative slack (1 %) to guard against numerical noise.
-    assert!(
-        f_with_demag < f_no_demag * 1.01,
-        "demag should lower the uniform-mode frequency: \
-         f_with_demag={f_with_demag:.3e} Hz, f_no_demag={f_no_demag:.3e} Hz"
-    );
+        );
+        assert!(result.is_err(), "DMI needs the gyrotropic solver");
+    }
 }
 
 #[test]
-fn fem_eigen_poisson_robin_demag_runs_on_shared_domain_mesh() {
+fn fem_eigen_reference_does_not_publish_requested_dynamic_demag() {
     let mesh = MeshIR::from_legacy_tet4(
         "eigen_shared_domain_robin".to_string(),
         vec![
@@ -2790,19 +2663,10 @@ fn fem_eigen_poisson_robin_demag_runs_on_shared_domain_mesh() {
         fourier_projection: None,
     }];
 
-    let result = fullmag_runner::run_reference_fem_eigen(&plan, &outputs)
-        .expect("FEM eigen Poisson-Robin demag should execute on shared-domain mesh");
-    assert_eq!(result.status, RunStatus::Completed);
-
-    let spectrum = result
-        .artifact_bytes("eigen/spectrum.json")
-        .expect("spectrum artifact must exist");
-    let value: serde_json::Value = serde_json::from_slice(spectrum).expect("valid spectrum json");
-    assert!(value["solver_capabilities"]
-        .as_array()
-        .is_some_and(|items| items
-            .iter()
-            .any(|item| item.as_str() == Some("demag_poisson_robin"))));
+    assert!(
+        fullmag_runner::run_reference_fem_eigen(&plan, &outputs).is_err(),
+        "the reference operator assembles no dynamic demag"
+    );
 }
 
 // ===========================================================================
