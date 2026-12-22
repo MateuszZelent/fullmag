@@ -11,7 +11,7 @@
  */
 
 #include "cpu/mfem/relaxation/compensated_increment.hpp"
-#include "relaxation_numerics.hpp"
+#include "src/relaxation_numerics.hpp"
 
 #include <algorithm>
 #include <cmath>
