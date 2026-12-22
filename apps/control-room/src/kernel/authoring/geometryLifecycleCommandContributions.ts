@@ -3322,6 +3322,7 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
         return { status: "failed", message: "Add an object before selecting CAD edges." };
       }
       const nodeId = `model:object:${objectId}:mesh`;
+      context.layout?.setActiveViewportMainModule("viewport-3d");
       context.layout?.setPanelVisible("right", true);
       context.selection.set({
         kind: "object.mesh", label: asString(owner?.name) ?? objectId, nodeId, objectId,

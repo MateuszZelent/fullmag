@@ -213,7 +213,7 @@ export function validateLocalMeshFields(
       return r.name + " requires a positive size and a nonnegative transition distance.";
     }
     if (r.target.kind === "cad") {
-      const problem = validateCadTarget(r.target as Partial<CadTarget>, r.hmax);
+      const problem = validateCadTarget(r.target as Partial<CadTarget>, r.hmax, r.enabled);
       if (problem) return r.name + " · " + problem;
       if (r.exclude?.length || (r.overrides && Object.keys(r.overrides).length)) {
         return "CAD exceptions belong to the target, not the Woodpile crossing list.";

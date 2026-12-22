@@ -1,7 +1,9 @@
 import { Group, Mesh, Vector3 } from "three";
 import { describe, expect, it } from "vitest";
 import type { Viewport3DPrimitiveObject } from "../viewport3dPrimitiveModel";
-import { bindLocalMeshEvents, localGeometry, selectedSurface } from "./localMeshPicking";
+import type { LocalMeshRule } from "@/shared/domain/mesh/localRules";
+import { bindLocalMeshEvents, crossingMarkerEdit, localGeometry, selectedSurface } from "./localMeshPicking";
+import type { WoodpileCrossing } from "./woodpilePreview";
 
 describe("Local mesh editing in an overlapping scene", () => {
   it("releases pointer and Escape handlers when tools are switched or unmounted", () => {
@@ -63,5 +65,35 @@ describe("Local mesh editing in an overlapping scene", () => {
     expect(selectedSurface(hits, "c", false)).toBeUndefined();
     expect(selectedSurface([preview], "a", false)).toBe(preview);
     expect(selectedSurface(hits, "a", false, true)).toBeUndefined();
+  });
+});
+
+describe("Woodpile crossing marker actions", () => {
+  const hit: WoodpileCrossing = {
+    id: "L0:R1/L1:R1", layer: 0, state: "overlap", center: [0, 0, 0], width: 20e-9,
+  };
+  const group: LocalMeshRule = {
+    id: "joints", name: "Joints", enabled: true, hmax: 2e-9, transition: 6e-9, frame: "object",
+    target: { kind: "layers", layer: 0, state: "overlap" },
+  };
+
+  it("never turns Alt-click into a new refinement outside an active layer pair", () => {
+    const invalid: (LocalMeshRule | null)[] = [
+      null, { ...group, enabled: false }, { ...group, target: { kind: "crossing", hit_id: hit.id } },
+      { ...group, target: { kind: "layers", layer: 1 } }, { ...group, target: { kind: "layers", state: "gap" } },
+    ];
+    for (const rule of invalid) expect(crossingMarkerEdit(rule, hit, "exclude")).toBeNull();
+    expect(crossingMarkerEdit(null, hit, "one")?.target).toMatchObject({ kind: "crossing", hit_id: hit.id });
+    expect(crossingMarkerEdit(null, hit, "all")?.target).toMatchObject({ kind: "layers", layer: 0 });
+  });
+
+  it("toggles the matching exception and preserves all other overrides and the original rule", () => {
+    const other = "L0:R0/L1:R0";
+    const overrides = { [hit.id]: 1e-9, [other]: 1.5e-9 };
+    const excluded = crossingMarkerEdit({ ...group, overrides }, hit, "exclude");
+    expect(excluded).toEqual({ ruleId: group.id, patch: { exclude: [hit.id], overrides: { [other]: 1.5e-9 } } });
+    expect(overrides[hit.id]).toBe(1e-9);
+    const allLayers: LocalMeshRule = { ...group, ...excluded?.patch, target: { kind: "layers" } };
+    expect(crossingMarkerEdit(allLayers, hit, "exclude")?.patch?.exclude).toEqual([]);
   });
 });

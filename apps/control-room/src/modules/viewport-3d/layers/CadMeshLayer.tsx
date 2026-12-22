@@ -6,21 +6,20 @@ import { Color, DoubleSide, Matrix4, Vector3, type ColorRepresentation, type Gro
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
-import type { KernelEventMap } from "@/kernel/events/eventTypes";
+import { observeCadPreview } from "@/kernel/events/cadPreview";
+import type { CadPreview as Preview, KernelEventMap } from "@/kernel/events/eventTypes";
 import type { ModuleProps } from "@/kernel/types";
 import { cadLevels, type CadEntity, type CadLevel } from "@/shared/domain/mesh/cadSelection";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import { bindCadPointer, cadDrawPositions, pickCatalogPoint } from "./cadMeshPicking";
 
-type Preview = NonNullable<KernelEventMap["mesh:cad-preview"]>;
 type Bus = ModuleProps["kernel"]["bus"];
 
 export function useCadMeshTool(bus: Bus, session: string | null) {
-  const [tool, set] = useState<{ preview: Preview; session: string | null } | null>(null);
+  const [tool, set] = useState<KernelEventMap["mesh:cad-preview"] | null>(null);
   useEffect(() => {
-    const off = bus.on("mesh:cad-preview", preview => set(preview ? { preview, session } : null));
-    return () => off();
+    if (session) return observeCadPreview(bus, session, set);
   }, [bus, session]);
   return tool && tool.session === session ? tool.preview : null;
 }

@@ -132,7 +132,7 @@ export {
 
 import { resourceHasDisplayableData } from "./resourceState";
 import { useResource } from "./useResource";
-import { sessionRequestScopeKey, sessionScopedResourceKey } from "./sessionResourceIdentity";
+import { sessionRequestScopeKey, sessionResourceIdentityKey, sessionScopedResourceKey } from "./sessionResourceIdentity";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
 import { useSessionStatusSelector } from "./useSessionStatus";
 import type { ResourceResult, ResourceStatus } from "./resourceTypes";
@@ -1367,7 +1367,11 @@ export function useCadEntityCatalog(revision: number | null) {
       void resource.refetch();
     }
   }, [enabled, resource, resourceKey, revision, stale]);
-  return { ...resource, data: enabled && !stale && !resource.refreshError ? resource.data : null };
+  return {
+    ...resource,
+    session: sessionIdentity ? sessionResourceIdentityKey(sessionIdentity) : null,
+    data: enabled && !stale && !resource.refreshError ? resource.data : null,
+  };
 }
 
 export function useMeshSharedDomainRealizedSizeFieldsResource(

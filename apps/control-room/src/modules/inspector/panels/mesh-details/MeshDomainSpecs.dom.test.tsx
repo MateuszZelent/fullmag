@@ -446,12 +446,12 @@ vi.mock(
     useObjectMeshReportResource: () => ready(null),
     useObjectMeshSizeFieldResource: () => ready(mocks.objectFieldReport),
     useObjectTopologyResource: () => ready(null),
-    useCadEntityCatalog: (revision: number) => ready(revision !== mocks.cadRevision ? null : {
+    useCadEntityCatalog: (revision: number) => ({ session: "cad-test", ...ready(revision !== mocks.cadRevision ? null : {
       revision: mocks.cadRevision, positions: new Float64Array(12), entities: mocks.cadIds.map((id, i) => ({
         id, object_ids: ["wg-1"], offset: i * 2, count: 2, level: "edge", angle_deg: 90,
         seam: false, intersection: false, material: false, ambiguous: false,
       })),
-    }),
+    }) }),
     useSceneResource: () =>
       ready({
         materials: [
@@ -917,7 +917,13 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Build · 1 applied · 0 skipped · 0 rejected · 1 measured");
     expect(harness.container.textContent).toContain("Transition 6 nm");
     expect(harness.container.textContent).toContain("P95 2.4 nm");
-    expect(preview.mock.calls.at(-1)?.[0]).toMatchObject({ ruleId: "cad-edge", target });
+    const initial = preview.mock.calls.at(-1)?.[0];
+    expect(initial?.preview).toMatchObject({ ruleId: "cad-edge", target });
+    preview.mockClear();
+    for (const listener of mocks.events.get("mesh:cad-preview-requested") ?? []) {
+      listener({ session: initial.session });
+    }
+    expect(preview).toHaveBeenCalledExactlyOnceWith(initial);
     async function pick(revision: number) {
       await act(async () => {
         for (const listener of mocks.events.get("mesh:cad-pick") ?? []) {
@@ -956,6 +962,22 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       expected_scene_revision: 3, config: { size_fields: [
         { kind: "LocalRule", params: { target: { kind: "cad", level: "edge", mode: "manual", include: ["E2"], exclude: ["E1"] } } },
       ] },
+    });
+  });
+
+  it("saves a disabled empty CAD selection and blocks Apply when re-enabled without a pick", async () => {
+    await showRulePanel("empty-edge");
+    await clickRuleAction("Enable local rule");
+    expect(harness.container.textContent).not.toContain("Select at least one CAD entity.");
+    await clickRuleAction("Enable local rule");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy).not.toHaveBeenCalled();
+    expect(harness.container.textContent).toContain("Select at least one CAD entity.");
+    await clickRuleAction("Enable local rule");
+    await clickRuleAction("Apply");
+    expect(mocks.replaceObjectPolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.replaceObjectPolicy.mock.calls[0]?.[1].config.size_fields[0].params).toMatchObject({
+      enabled: false, target: { kind: "cad", mode: "manual", include: [] },
     });
   });
 

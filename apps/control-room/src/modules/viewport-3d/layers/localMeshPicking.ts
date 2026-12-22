@@ -1,4 +1,6 @@
 import { Matrix4, type Object3D } from "three";
+import type { LocalMeshEdit, LocalMeshRule, LocalMeshTarget } from "@/shared/domain/mesh/localRules";
+import type { WoodpileCrossing } from "./woodpilePreview";
 import type { Viewport3DPrimitiveObject } from "../viewport3dPrimitiveModel";
 import { unwrapGeometryWithTransform } from "./previewGeometryBuilder";
 import { composePrimitiveObjectWorldMatrix } from "./textureSurfacePreviewGeometry";
@@ -48,4 +50,29 @@ export function bindLocalMeshEvents(
     controls.abort();
     finish();
   };
+}
+
+export function allowsCrossingExclusion(rule: LocalMeshRule | null, hit: WoodpileCrossing) {
+  return rule?.enabled === true && rule.target.kind === "layers" &&
+    (rule.target.layer == null || rule.target.layer === hit.layer) &&
+    (rule.target.state == null || rule.target.state === hit.state) && rule.target.inner_state === hit.inner_state;
+}
+
+export function crossingMarkerEdit(
+  rule: LocalMeshRule | null, hit: WoodpileCrossing, action: "one" | "all" | "exclude",
+): LocalMeshEdit | null {
+  if (action === "exclude") {
+    if (!rule || !allowsCrossingExclusion(rule, hit)) return null;
+    const excluded = new Set(rule.exclude ?? []);
+    const overrides = { ...rule.overrides };
+    delete overrides[hit.id];
+    if (excluded.has(hit.id)) excluded.delete(hit.id);
+    else excluded.add(hit.id);
+    return { ruleId: rule.id, patch: { exclude: [...excluded], overrides } };
+  }
+  const contact = { state: hit.state, ...(hit.inner_state ? { inner_state: hit.inner_state } : {}) };
+  const target: LocalMeshTarget = action === "all"
+    ? { kind: "layers", layer: hit.layer, zone: "core", ...contact }
+    : { kind: "crossing", hit_id: hit.id, zone: "core", ...contact };
+  return { target, patch: { frame: "object" } };
 }

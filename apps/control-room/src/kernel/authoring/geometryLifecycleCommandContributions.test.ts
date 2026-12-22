@@ -285,17 +285,19 @@ describe("geometry lifecycle command contributions", () => {
     expect(resources.getRevision(MODEL_READINESS_PATH)).toBeNull();
   });
 
-  it("opens Mesh Edge for an editable owner even without a current selection", async () => {
+  it("activates 3D and opens Mesh Edge for an editable owner even without a current selection", async () => {
     const registry = registryWithLifecycleCommands();
     const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const layout = { setPanelVisible: vi.fn(), setActiveViewportMainModule: vi.fn() };
     const context: CommandContext = {
-      selection, source: "test",
+      selection, source: "test", layout: layout as never,
       resourceData: { ...sessionStatus("fem"), [MODEL_SCENE_PATH]: {
         objects: [{id:"air", role:"airbox"}, {id:"box", role:"magnet", name:"Body"}],
       } },
     };
     expect(registry.isEnabled("mesh.edge", { ...context, resourceData: sessionStatus("fdm") })).toBe(false);
     await registry.execute("mesh.edge", context);
+    expect(layout.setActiveViewportMainModule).toHaveBeenCalledWith("viewport-3d");
     expect(selection.get()).toMatchObject({ kind: "object.mesh", objectId: "box",
       ref: { initialMeshTab: "refinement", cadRequest: expect.any(String) } });
     const first = selection.get().ref;

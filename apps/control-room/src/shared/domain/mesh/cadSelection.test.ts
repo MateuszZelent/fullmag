@@ -47,6 +47,17 @@ describe("geometry selection, independent of display and FEM topology", () => {
     expect(select({ mode: "all", exclude: ["gone"] }).error).toMatch(/gone/);
     expect(cadSelection([{ ...edge, ambiguous: true }], { ...target, mode: "all" }, "a").error).toMatch(/ambiguous/i);
   });
+  it("allows an empty manual draft only while disabled, without skipping size validation", () => {
+    const { fields, activeId } = editLocalMeshRule([], { target, patch: { enabled: false } }, 2e-9);
+    expect(validateLocalMeshFields(fields)).toBeNull();
+    expect(cadSelection(entities, target, "a", false).error).toBeNull();
+    expect(cadSelection(entities, { ...target, include: ["gone"] }, "a", false).error).toMatch(/missing/i);
+    expect(validateLocalMeshFields(editLocalMeshRule(fields, {}).fields)).toBeNull();
+    const enabled = editLocalMeshRule(fields, { ruleId: activeId!, patch: { enabled: true } });
+    expect(validateLocalMeshFields(enabled.fields)).toMatch(/select at least one CAD entity/i);
+    const invalid = editLocalMeshRule(fields, { ruleId: activeId!, target: { ...target, growth: 1 } });
+    expect(validateLocalMeshFields(invalid.fields)).toMatch(/growth/i);
+  });
   it("preserves CAD settings in LocalRule and blocks invalid values before saving", () => {
     const valid = { ...target, include: ["e1"] };
     expect(validateCadTarget({ ...valid, axis: [1, 0, 0] } as CadTarget, 2e-9)).toBeTruthy();

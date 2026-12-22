@@ -14,7 +14,9 @@ import type { Viewport3DColors } from "../viewport3dTypes";
 import type { Viewport3DTopologyRenderModel } from "../viewport3dRenderModel";
 import { SectionControls, SectionLines, useMeshSections } from "./MeshSections";
 import { crossingSize, targetAtPoint } from "./ruleAtPoint";
-import { bindLocalMeshEvents, localGeometry, selectedSurface } from "./localMeshPicking";
+import {
+  allowsCrossingExclusion, bindLocalMeshEvents, crossingMarkerEdit, localGeometry, selectedSurface,
+} from "./localMeshPicking";
 import { rimPreview, woodpileCrossings, woodpileRods, type WoodpileCrossing } from "./woodpilePreview";
 
 type Bus = ModuleProps["kernel"]["bus"];
@@ -67,28 +69,23 @@ export function useLocalMeshTool(bus: Bus, model: Viewport3DPrimitiveRenderModel
   return { object, cuts, matrix, spec, hits, selectedId, setPicked, rowFilter, setRow, layer, setPair, rule: event.rule, rules: event.rules, background: event.background, bus, hover, setHover };
 }
 
-function choose(tool: Pick<Tool, "bus" | "object" | "rule">, hit: WoodpileCrossing, action: "one" | "all" | "exclude") {
-  const { bus, object: { objectId }, rule } = tool;
-  if (action === "exclude" && rule?.target.kind === "layers" &&
-      (rule.target.layer == null || rule.target.layer === hit.layer)) {
-    const excluded = new Set(rule.exclude ?? []);
-    const overrides = { ...rule.overrides };
-    delete overrides[hit.id];
-    if (excluded.has(hit.id)) excluded.delete(hit.id);
-    else excluded.add(hit.id);
-    bus.emit("mesh:local-rule-edit", { objectId, ruleId: rule.id, patch: { exclude: [...excluded], overrides } });
-    return;
+function choose(
+  tool: Pick<Tool, "bus" | "object" | "rule" | "setHover">, hit: WoodpileCrossing, action: "one" | "all" | "exclude",
+) {
+  const edit = crossingMarkerEdit(tool.rule, hit, action);
+  if (!edit) {
+    tool.setHover("Select an enabled Layer pairs rule for this crossing before using Alt-click.");
+    return false;
   }
-  const target: LocalMeshTarget = action === "all"
-    ? { kind: "layers", layer: hit.layer, zone: "core", state: hit.state, ...(hit.inner_state ? { inner_state: hit.inner_state } : {}) }
-    : { kind: "crossing", hit_id: hit.id, zone: "core", state: hit.state, ...(hit.inner_state ? { inner_state: hit.inner_state } : {}) };
-  bus.emit("mesh:local-rule-edit", { objectId, target, patch: { frame: "object" } });
+  tool.bus.emit("mesh:local-rule-edit", { objectId: tool.object.objectId, ...edit });
+  return true;
 }
 
 export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: ReactNode }) {
   const { layer, hits, object, spec, rule } = tool;
   const { selectedId, setPicked } = tool;
   const hit = hits.find(h => h.id === selectedId) ?? hits.find(h => h.id === rule?.target.hit_id) ?? hits[0];
+  const canExclude = hit && allowsCrossingExclusion(rule, hit);
   const anchor = rule?.target.center ?? hit?.center;
   const objectFrame = !rule?.target.center || rule.frame === "object";
   const center = useMemo(() => {
@@ -116,7 +113,7 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
           </select></label>
           <Button type="button" size="sm" onClick={() => choose(tool, hit, "one")}>Refine one</Button>
           <Button type="button" size="sm" onClick={() => choose(tool, hit, "all")}>Refine layer pair</Button>
-          {rule?.target.kind === "layers" && (rule.target.layer == null || rule.target.layer === layer) &&
+          {rule && canExclude &&
             <Button type="button" size="sm" onClick={() => choose(tool, hit, "exclude")}>
               {rule.exclude?.includes(hit.id) ? "Include" : "Exclude"}
             </Button>}
@@ -125,7 +122,8 @@ export function LocalMeshToolbar({ tool, children }: { tool: Tool; children?: Re
       {spec && <p>{count} / {hits.length} selected here · {woodpileMetrics(spec).crossings} total.
         {tool.rowFilter != null && " The preview shows one row. Layer rules apply to the entire pair."}
         {spec.shell_thickness > 0 && " Outer envelope preview. Inspect the built shell in section."}</p>}
-      <p role="status">{tool.hover || (hits.length ? "Click a marker. Shift-click selects a layer pair. Alt-click toggles exceptions." :
+      <p role="status">{tool.hover || (hits.length ?
+        "Click a marker. Shift-click selects a layer pair." + (canExclude ? " Alt-click toggles exceptions." : "") :
         "Shift-click the edited surface to place a point. Add Alt for the far side. Drag the center to move. Ctrl-hover to inspect size.")}</p>
       {children}
       <SectionControls cuts={tool.cuts} center={center} stale={object.meshState === "mesh-stale"} />
@@ -299,8 +297,9 @@ export function LocalMeshLayer({ tool, colors }: { tool: Tool; colors: Viewport3
       const hit = nearest(e);
       if (hit && !e.ctrlKey) {
         e.stopImmediatePropagation();
-        setPicked({ owner: objectId, hit: hit.id });
-        choose({bus, object, rule}, hit, e.altKey ? "exclude" : e.shiftKey ? "all" : "one");
+        if (choose({ bus, object, rule, setHover }, hit, e.altKey ? "exclude" : e.shiftKey ? "all" : "one")) {
+          setPicked({ owner: objectId, hit: hit.id });
+        }
         return;
       }
       if (target?.center && rule?.enabled && !e.shiftKey) {

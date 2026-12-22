@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useKernel } from "@/kernel/KernelContext";
+import { publishCadPreview } from "@/kernel/events/cadPreview";
 import { useCadEntityCatalog, useMeshSharedDomainRealizedSizeFieldsResource } from "@/kernel/resources/geometryLifecycleResources";
 import {
   cadLevels, cadModes, cadRamp, cadSelection, defaultCadTarget, pickCadEntity, validateCadTarget,
@@ -70,21 +71,21 @@ export function CadReferencePreview({ objectId, sceneRevision, onOpened }:
   Pick<Props, "objectId" | "sceneRevision"> & { onOpened?: () => void }) {
   useEffect(() => { onOpened?.(); }, [onOpened]);
   const { bus } = useKernel();
-  const { data: catalog, error, refreshError } = useCadEntityCatalog(sceneRevision);
+  const { data: catalog, session, error, refreshError } = useCadEntityCatalog(sceneRevision);
   const [level, setLevel] = useState<CadLevel>("edge");
   const [reason, setReason] = useState("");
   useEffect(() => {
-    if (!catalog) return;
+    if (!catalog || !session) return;
     const ruleId = "reference-preview";
-    bus.emit("mesh:cad-preview", { objectId, ruleId, catalog, action: "add", selected: new Set<string>(),
+    const close = publishCadPreview(bus, session, { objectId, ruleId, catalog, action: "add", selected: new Set<string>(),
       target: { ...defaultCadTarget(1e-9), level }, ramp: null });
     const off = bus.on("mesh:cad-pick", pick => {
       if (pick.ruleId !== ruleId || pick.objectId !== objectId || pick.revision !== catalog.revision) return;
       const entity = catalog.entities.find(row => row.id === pick.entityId);
       setReason(pick.entityId + " · " + (entity?.unavailable_reason ?? "Reference geometry only."));
     });
-    return () => { off(); bus.emit("mesh:cad-preview", null); };
-  }, [bus, catalog, level, objectId]);
+    return () => { off(); close(); };
+  }, [bus, catalog, level, objectId, session]);
   return <fieldset aria-label="CAD selection" data-slot="cad-selection" className="space-y-2">
     <legend>CAD reference geometry</legend>
     <ChoiceField label="Entity level" value={level} options={Object.entries(cadLevels)} onChange={value => {
@@ -100,7 +101,7 @@ export function CadRuleEditor(props: Props) {
   const { objectId, ownerName, rule, background, active, sceneRevision, catalogRef, patch } = props;
   const { bus } = useKernel();
   const resource = useCadEntityCatalog(sceneRevision);
-  const catalog = resource.data;
+  const { data: catalog, session } = resource;
   const [action, setAction] = useState<CadAction>("add");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
@@ -112,7 +113,7 @@ export function CadRuleEditor(props: Props) {
       exclude: Array.isArray(raw.exclude) ? raw.exclude : [] };
   }, [rule.target, rule.hmax]);
   const { selected, available, error, absent } = useMemo(
-    () => cadSelection(catalog?.entities ?? [], t, objectId), [catalog, objectId, t]);
+    () => cadSelection(catalog?.entities ?? [], t, objectId, rule.enabled), [catalog, objectId, rule.enabled, t]);
   const excluded = useMemo(() => new Set(t.exclude), [t.exclude]);
   const filtered = useMemo(() => {
     const search = query.trim().toLowerCase();
@@ -129,12 +130,12 @@ export function CadRuleEditor(props: Props) {
     return () => { catalogRef.current = undefined; };
   }, [catalog, catalogRef]);
   useEffect(() => {
-    bus.emit("mesh:cad-preview", active && catalog ? {
+    if (!active || !catalog || !session) return;
+    return publishCadPreview(bus, session, {
       objectId, ruleId: rule.id, catalog, target: t, action, selected,
       ramp: invalid ? null : ramp,
-    } : null);
-  }, [action, active, bus, catalog, invalid, objectId, ramp, rule.id, selected, t]);
-  useEffect(() => () => bus.emit("mesh:cad-preview", null), [bus]);
+    });
+  }, [action, active, bus, catalog, invalid, objectId, ramp, rule.id, selected, session, t]);
   useEffect(() => {
     const off = bus.on("mesh:cad-pick", event => {
       if (!active || !catalog || event.objectId !== objectId || event.ruleId !== rule.id ||

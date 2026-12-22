@@ -83,7 +83,9 @@ function matches(entity: CadEntity, t: CadTarget, ownerId: string): boolean {
   }
 }
 
-export function cadSelection(entities: readonly CadEntity[], t: CadTarget, ownerId: string) {
+export function cadSelection(
+  entities: readonly CadEntity[], t: CadTarget, ownerId: string, requireSelection = true,
+) {
   const available = entities.filter(entity => entity.level === t.level);
   const added = new Set(t.include);
   const excluded = new Set(t.exclude);
@@ -108,7 +110,7 @@ export function cadSelection(entities: readonly CadEntity[], t: CadTarget, owner
   }
   if (absent.size) error = "Missing CAD entity " + absent.values().next().value + ". Review the selection after the geometry change.";
   if (!eligible && available.length) error ??= available[0].unavailable_reason ?? "No editable CAD entities.";
-  if (!selected.size) error ??= available.length ? "Select at least one CAD entity." : "No CAD entities at this level.";
+  if (requireSelection && !selected.size) error ??= available.length ? "Select at least one CAD entity." : "No CAD entities at this level.";
   return { available, selected, error, absent };
 }
 

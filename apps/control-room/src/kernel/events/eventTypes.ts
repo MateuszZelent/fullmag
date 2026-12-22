@@ -54,6 +54,12 @@ export interface MeshSizeHistogramHighlight {
   resource: MeshHistogramHover | null;
   scope: MeshSizeHistogramHighlightScope;
 }
+
+export interface CadPreview {
+  objectId: string; ruleId: string; catalog: CadCatalog; target: CadTarget;
+  action: CadAction; selected: ReadonlySet<string>; ramp: number | null;
+}
+
 export interface KernelEventMap {
   "session:status-changed": {
     status: "idle" | "connecting" | "connected" | "disconnected" | "error";
@@ -132,10 +138,8 @@ export interface KernelEventMap {
     center: MeshVector;
     size: MeshVector;
   } | null;
-  "mesh:cad-preview": {
-    objectId: string; ruleId: string; catalog: CadCatalog; target: CadTarget;
-    action: CadAction; selected: ReadonlySet<string>; ramp: number | null;
-  } | null;
+  "mesh:cad-preview-requested": { session: string };
+  "mesh:cad-preview": { session: string; preview: CadPreview | null };
   "mesh:cad-pick": {
     objectId: string; ruleId: string; revision: number; entityId: string; action: CadAction; ambiguous?: boolean;
   };
