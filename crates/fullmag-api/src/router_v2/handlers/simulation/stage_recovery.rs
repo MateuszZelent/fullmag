@@ -469,7 +469,7 @@ fn find_execution_recovery(
     }))
 }
 
-fn worker_failure_summary(message: &str, lease_token: &str) -> String {
+pub(crate) fn worker_failure_summary(message: &str, lease_token: &str) -> String {
     let summary = message
         .split_once("; native GPU evidence:")
         .map_or(message, |(reason, _)| reason);

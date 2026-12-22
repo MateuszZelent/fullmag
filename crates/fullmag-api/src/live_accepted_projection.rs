@@ -1424,6 +1424,11 @@ fn load_durable_projection_with_journal_and_revision(
     } else {
         None
     };
+    let exit_summaries = if status == "failed" {
+        failed_exit_summaries(&store, &run_catalog)
+    } else {
+        Default::default()
+    };
     drop(core_transaction);
     drop(core_elapsed);
     let stage_journal_identity = journal_identity(&run_catalog);
@@ -1895,6 +1900,21 @@ fn load_durable_projection_with_journal_and_revision(
     } else if !modal_output_identity_changed {
         if let Some(cursor) = previous_cursor.filter(|cursor| cursor_matches_context(cursor, context)) {
             preserve_verified_modal_manifest_refs(&mut stage_execution, &cursor.stage_execution);
+        }
+    }
+    // Command completion is durable and one-shot. An optional journal scan
+    // can still be pending when the catalog first publishes the failure.
+    if stage_journal.pending && !exit_summaries.is_empty() {
+        for stage in &mut stage_execution.stages {
+            if stage.status != crate::types::StageLifecycleState::Failed
+                || stage.state_transition_reason.is_some()
+            {
+                continue;
+            }
+            let Some(step_id) = stage.stage_id.as_deref() else { continue };
+            let task_id = fullmag_session::task_id_for_study_step(&run_catalog.run_id, step_id)
+                .map_err(|_| ApiError::conflict("invalid failed Study step identity"))?;
+            stage.state_transition_reason = exit_summaries.get(&task_id).cloned();
         }
     }
     let pending_stages = preparation_key.as_ref().map(|_| stage_execution.clone());
@@ -3375,6 +3395,72 @@ mod current_scalar_source_identity_tests {
     }
 }
 
+fn stage_failure_summary(reason: &str, lease_token: &str) -> String {
+    let report = reason.split_once(" | stdout:").map_or(reason, |(head, _)| head);
+    let summary = crate::router_v2::handlers::simulation::stage_recovery::worker_failure_summary(
+        report, lease_token,
+    );
+    // An unstructured worker stderr excerpt can contain command lines and paths.
+    if summary.starts_with("accepted worker process failed (") {
+        return "Worker process failed before reporting a solver error.".into();
+    }
+    summary.split_whitespace().map(|word| {
+        let diagnostic = word.split_once('=').is_some_and(|(key, value)| match key {
+            "armijo_device" => matches!(value, "cpu" | "gpu"),
+            "armijo_reason" => matches!(value, "non_descent" | "unchanged" | "uncertain"
+                | "zero_threshold" | "insufficient_decrease"),
+            "accepted_step" | "raw_gradient_restart" | "rejected_attempts" => value.parse::<u64>().is_ok(),
+            "current_torque_apm" | "torque_tolerance_apm" =>
+                value.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0),
+            _ => false,
+        });
+        if word.contains(['/', '\\']) || (word.contains('=') && !diagnostic) {
+            "[redacted]"
+        } else {
+            word
+        }
+    }).collect::<Vec<_>>().join(" ").chars().take(768).collect()
+}
+
+/// Observe diagnostics under the same read fence as the failed catalog. They
+/// cannot establish a lifecycle, an end time, or a verified journal cache hit.
+fn failed_exit_summaries(
+    store: &fullmag_session::SessionStore,
+    catalog: &fullmag_session::FmsRunCatalog,
+) -> std::collections::BTreeMap<String, String> {
+    use fullmag_session::{FmsResourceLeaseState, FmsTaskLifecycle, FmsWorkerProcessTerminationEvidence};
+    let Ok(receipts) = store.list_worker_process_exit_receipts(&catalog.run_id) else {
+        return Default::default();
+    };
+    catalog.tasks.iter().filter(|task| task.lifecycle == FmsTaskLifecycle::Failed)
+        .filter_map(|task| {
+            let genesis = task.coordinator_genesis.as_ref()?;
+            let mut matching = receipts.iter().filter(|exit| {
+                exit.run_id == catalog.run_id && exit.validate_for_task(task).is_ok()
+            });
+            let exit = matching.next()?;
+            if matching.next().is_some() || exit.status_success || exit.stop_requested
+                || exit.lease_token != genesis.lease_token
+                || !matches!(exit.termination_evidence.as_ref(),
+                    Some(FmsWorkerProcessTerminationEvidence::WaitStatus))
+            {
+                return None;
+            }
+            let mut lease = store.read_resource_lease(
+                &catalog.run_id, &exit.resource_id, &exit.lease_token,
+            ).ok()??;
+            if lease.state != FmsResourceLeaseState::Released || lease.released_at.is_none() {
+                return None;
+            }
+            // Validate the receipted pre-release identity in memory only.
+            lease.state = FmsResourceLeaseState::Active;
+            lease.released_at = None;
+            exit.validate_for_lease(&lease).ok()?;
+            let reason = stage_failure_summary(exit.failure_reason.as_deref()?, &exit.lease_token);
+            (!reason.is_empty()).then(|| (task.task_id.clone(), reason))
+        }).collect()
+}
+
 /// Reuse details only for the same task input, attempt and lifecycle. Durable
 /// entries are immutable; heartbeat revisions must not trigger a full replay.
 fn load_stage_journal_details(
@@ -3550,7 +3636,7 @@ fn stage_journal_details_for_task(
                     WorkerEvent::Completed { .. } => Some((Life::Succeeded, TaskLife::Succeeded)),
                     WorkerEvent::Stopped => Some((Life::Cancelled, TaskLife::Cancelled)),
                     WorkerEvent::Failed { reason, .. } | WorkerEvent::Rejected { reason } => {
-                        failure_reason = Some(reason.clone());
+                        failure_reason = Some(stage_failure_summary(reason, &entry.lease_token));
                         Some((Life::Failed, TaskLife::Failed))
                     }
                     _ => None,
@@ -9404,6 +9490,130 @@ mod tests {
         assert_eq!(journal["records"][0]["completion_status"], "completed");
         assert_eq!(catalog_before, std::fs::read(store.root().join(format!("runs/{}/run_catalog.json", context.run_id))).unwrap());
         assert!(store.read_artifact_catalog(&context.run_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn task_failure_keeps_numeric_armijo_evidence_but_hides_unrelated_parameters() {
+        let message = stage_failure_summary(
+            "worker: RunError: PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 secret=value file=/private",
+            "lease-current",
+        );
+        assert_eq!(message, "PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 [redacted] [redacted]");
+    }
+
+    #[test]
+    fn task_failure_verified_journal_suppresses_private_worker_evidence() {
+        let (application, task) = timing_task(fullmag_session::FmsTaskLifecycle::Failed);
+        let token = application.claim.as_ref().unwrap().lease.lease_token.as_str();
+        let event = timing_event(&application, fullmag_application::WorkerEvent::Failed {
+            retryable: true,
+            reason: format!(
+                "private worker preamble: RunError: solver failed {token} /private/input.py | stdout: private output",
+            ),
+        }, 3, 4000);
+        let details = stage_journal_details_for_task("run-timing", &task, &[event]).unwrap();
+        assert_eq!(details.reason.as_deref(),
+            Some("solver failed [redacted lease token] [redacted]"));
+        assert_eq!(details.completed_at_unix_ms, Some(4000));
+    }
+
+    #[tokio::test]
+    async fn task_failure_pending_journal_uses_only_the_released_current_exit() {
+        use fullmag_session::*;
+        let (_dir, store, context, mut catalog) =
+            accepted_projection_fixture(None, &["step:run"], false);
+        let task = &mut catalog.tasks[0];
+        task.lifecycle = FmsTaskLifecycle::Failed;
+        task.readiness = FmsTaskReadiness::Ready;
+        task.attempt_id = Some("attempt-failed".into());
+        task.ownership_epoch = Some(2);
+        task.resource_id = Some("cpu-1".into());
+        task.coordinator_watermark = Some(FmsCoordinatorWatermark {
+            command_sequence: 176, event_sequence: 176,
+        });
+        let owner = json!({
+            "run_id": context.run_id, "task_id": task.task_id,
+            "attempt_id": "attempt-failed", "ownership_epoch": 2,
+            "lease": {"lease_token": "private-lease", "heartbeat_sequence": 0}
+        });
+        task.coordinator_genesis = Some(FmsCoordinatorGenesis::new(
+            &context.run_id, &task.task_id, "attempt-failed", 2, "private-lease", 0,
+            json!({"schema_version":"coordinator_checkpoint.v1", "command_sequence":0,
+                "event_sequence":0, "claim":owner, "task":owner}),
+        ).unwrap());
+        catalog.revision += 1;
+        let root = store.root().join("runs").join(&context.run_id);
+        let exits = root.join("worker_process_exit_receipts");
+        let leases = root.join("resource_leases/cpu-1");
+        std::fs::create_dir_all(&exits).unwrap();
+        std::fs::create_dir_all(&leases).unwrap();
+        let now = chrono::Utc::now();
+        let lease = FmsResourceLease {
+            schema_version: FMS_RESOURCE_LEASE_SCHEMA.into(),
+            run_id: context.run_id.clone(), task_id: task.task_id.clone(),
+            resource_id: "cpu-1".into(), attempt_id: "attempt-failed".into(),
+            ownership_epoch: 2, lease_token: "private-lease".into(),
+            kind: FmsResourceKind::Cpu, budget: FmsResourceBudget {
+                cpu_millis: 100, memory_bytes: 1024, gpu_memory_bytes: 0, storage_bytes: 1024,
+            },
+            state: FmsResourceLeaseState::Released, acquired_at: now, heartbeat_at: now,
+            heartbeat_sequence: 173, released_at: Some(now), host_launch_binding: None,
+        };
+        let exit = FmsWorkerProcessExitReceipt {
+            schema_version: FMS_WORKER_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
+            receipt_id: "worker-process-exit-current".into(), run_id: context.run_id.clone(),
+            task_id: task.task_id.clone(), attempt_id: "attempt-failed".into(),
+            ownership_epoch: 2, resource_id: "cpu-1".into(), lease_token: "private-lease".into(),
+            lease_heartbeat_sequence: 173, process_id: 7, process_start_token: None,
+            termination_evidence: Some(FmsWorkerProcessTerminationEvidence::WaitStatus),
+            status_success: false, exit_code: Some(1), timed_out: false,
+            stop_requested: false, observed_at: now,
+            failure_reason: Some(concat!(
+                "accepted worker process failed (exit status: 1): private preamble: RunError: ",
+                "Poisson demag operator dependencies changed (private-lease)",
+                "; native GPU evidence: private evidence | stdout: private output",
+            ).into()),
+        };
+        catalog.validate().unwrap();
+        std::fs::write(root.join("run_catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+        std::fs::write(leases.join("private-lease.json"), serde_json::to_vec(&lease).unwrap()).unwrap();
+        let save = |receipt: &FmsWorkerProcessExitReceipt| {
+            std::fs::write(exits.join(format!("{}.json", receipt.receipt_id)),
+                serde_json::to_vec(receipt).unwrap()).unwrap();
+        };
+        let load = || load_durable_projection_with_journal(store.root(), &context, None, &mut None,
+            &mut |store, expected, previous| {
+                let _writer = store.write_transaction().unwrap();
+                load_stage_journal_details(store, expected, previous)
+            }).unwrap().unwrap();
+        for change in 0..5 {
+            let mut foreign = exit.clone();
+            match change {
+                0 => foreign.attempt_id = "earlier-attempt".into(),
+                1 => foreign.ownership_epoch = 1,
+                2 => foreign.lease_token = "another-lease".into(),
+                3 => foreign.lease_heartbeat_sequence -= 1,
+                _ => foreign.stop_requested = true,
+            }
+            save(&foreign);
+            assert!(load().stage_execution.stages[0].state_transition_reason.is_none());
+        }
+        save(&exit);
+        let projection = load();
+        assert!(projection.stage_journal_pending && projection.stage_journal_details.is_empty());
+        assert_eq!(projection.stage_execution.stages[0].completed_at_unix_ms, None);
+        let state = projection_workspace(&context).await;
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"live-preparation-mesh-command","kind":"solve",
+                "created_at_unix_ms":1}, "status":"running"
+        })).unwrap());
+        apply_projection(&state, &context, projection).await.unwrap();
+        assert_eq!(state.current_command_ledger.lock().await[0].error.as_deref(),
+            Some("Stage step:run failed: Poisson demag operator dependencies changed ([redacted lease token])"));
+        let mut duplicate = exit;
+        duplicate.receipt_id = "worker-process-exit-duplicate".into();
+        save(&duplicate);
+        assert!(load().stage_execution.stages[0].state_transition_reason.is_none());
     }
 
     #[tokio::test]
