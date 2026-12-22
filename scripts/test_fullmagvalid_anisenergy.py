@@ -30,7 +30,7 @@ class AnisenergyScenarioTests(unittest.TestCase):
                 self.assertEqual(ir["backend_policy"]["discretization_hints"]["fdm"]["cell"], [1e-9, 2e-9, 3e-9])
                 material, = ir["materials"]
                 self.assertEqual(material["saturation_magnetisation"], 1e6)
-                self.assertEqual(material["exchange_stiffness"], 1e-11)
+                self.assertEqual(material["exchange_stiffness"], 1e-20)
                 self.assertEqual(material["uniaxial_anisotropy"], 1e6)
                 self.assertEqual(material["anisotropy_axis"], [0., 0., 1.])
                 self.assertEqual(material["damping"], damping)

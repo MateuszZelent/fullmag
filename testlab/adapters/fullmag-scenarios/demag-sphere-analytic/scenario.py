@@ -37,8 +37,8 @@ study.cell(BASE_CELL, BASE_CELL, BASE_CELL)
 
 sphere = study.geometry(fm.Sphere(radius=RADIUS, name="sphere"), name="sphere", object_id="sphere")
 sphere.Ms = MS
-# Exchange vanishes in the uniform state. The FEM GPU integrator requires it to be enabled.
-sphere.Aex = 13.0e-12
+# Exchange plays no part in the uniform state, but the FEM GPU integrator requires it to be enabled.
+sphere.Aex = 1.0e-20
 sphere.alpha = 1.0
 sphere.m = fm.texture.uniform(0.0, 0.0, 1.0)
 

@@ -787,6 +787,10 @@ def _extract_characteristic_lengths_nm(
         for (_ms, aex, ku1) in material_tuples
         if abs(ku1) > 0.0 and aex > 0.0
     ]
+    # A sub-atomic length means that exchange is switched off in effect, as in uniform-state
+    # studies. Cells are then independent and no mesh needs to resolve that length.
+    lex_candidates = [length for length in lex_candidates if length >= 0.01]
+    dw_candidates = [length for length in dw_candidates if length >= 0.01]
     l_ex_nm = min(lex_candidates) if lex_candidates else None
     delta_w_nm = min(dw_candidates) if dw_candidates else None
     return l_ex_nm, delta_w_nm
@@ -2990,7 +2994,7 @@ def _anisenergy_evidence(
               and None not in measured and math.dist(measured, expected_m) <= 1e-6)
         magnet = magnets[0] if len(magnets) == 1 else None
         size = _finite_vector(getattr(getattr(magnet, "geometry", None), "size", None))
-        expected_model = {"Ms": 1e6, "A": 1e-11, "Ku1": 1e6, "Ku2": 0., "Kc1": 0., "Kc2": 0., "Kc3": 0.,
+        expected_model = {"Ms": 1e6, "A": 1e-20, "Ku1": 1e6, "Ku2": 0., "Kc1": 0., "Kc2": 0., "Kc3": 0.,
                           "Dind": 0., "Dbulk": 0., "rotated_interfacial_dmi": 0.,
                           "temperature_K": 0., "spin_driven": False, "frozen_spins": False,
                           "axis": (0., 0., 1.),

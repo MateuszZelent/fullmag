@@ -2398,7 +2398,7 @@ test("analyzeMx3Source and generateVariantScript emit default FEM automesh (stud
   assert.ok(translated.fem_study_py, "expected fem_study_py alongside FDM study_py");
   assert.match(translated.fem_study_py!, /study\.engine\("fem"\)/);
   assert.match(translated.fem_study_py!, /study\.universe\(mode="auto"\)/);
-  assert.match(translated.fem_study_py!, /algorithm_3d=10/);
+  assert.match(translated.fem_study_py!, /algorithm_3d=1,/);
   assert.match(translated.fem_study_py!, /optimize="Netgen"/);
   assert.match(translated.fem_study_py!, /film\.mesh\.auto\(True\)/);
   assert.match(translated.fem_study_py!, /study\.demag\(realization="poisson_robin"\)/);
@@ -3040,7 +3040,7 @@ test("FEM automesh v10 supports force=True, optimizer selection across all FEM m
     fem_airbox: { ...forcedSpec.fem_airbox, force: false, optimize: "None", optimize_iterations: null },
   });
   assert.doesNotMatch(noOptPy, /optimize=/);
-  assert.match(noOptPy, /algorithm_3d=10/);
+  assert.match(noOptPy, /algorithm_3d=1,/);
 
   // 3. Authored thin_film() script preserves thin_film() under automesh v10 and attaches mesh.optimize + mesh.auto
   const cofebStudy = [
@@ -3078,13 +3078,13 @@ test("FEM automesh v10 supports force=True, optimizer selection across all FEM m
   });
   assert.doesNotMatch(cofebFdm, /mesh\.optimize|mesh\.auto|mesh\.thin_film|airbox\.auto/);
 
-  // 4. Fredkin-Koehler FEM receives HXT + Netgen mesh optimization by default
+  // 4. Fredkin-Koehler FEM receives Delaunay + Netgen mesh optimization by default
   const fkPy = generateVariantScript(base, {
     ...automaticMeshFemSpec,
     fem_demag: "fredkin_koehler",
     fem_airbox: null,
   });
-  assert.match(fkPy, /algorithm_3d=10/);
+  assert.match(fkPy, /algorithm_3d=1,/);
   assert.match(fkPy, /optimize="Netgen"/);
   assert.match(fkPy, /study\.demag\(realization="fredkin_koehler"\)/);
 

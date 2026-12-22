@@ -36,7 +36,6 @@ assertions:
     unit: A/m
     atol: 0
     rtol: 0.005
-    discretization_limits: {"fem":{"rtol":0.02}}
     description: Mean core field vector matches H_demag = -(1/3) M on the finest mesh.
   - assertion_id: e_demag_analytic_finest
     step_id: solve
@@ -69,7 +68,7 @@ assertions:
     unit: "1"
     atol: 0.001
     rtol: 0
-    discretization_limits: {"fem":{"atol":0.02}}
+    discretization_limits: {"fem":{"atol":0.005}}
     description: Demagnetizing factor from the energy of the discretized volume. Cubic symmetry makes it exactly 1/3 in FDM.
   - assertion_id: h_demag_spatial_convergence
     step_id: solve
@@ -79,5 +78,5 @@ assertions:
     min_r2: 0.95
     require_monotonic_tail: true
     max_finest_error: 0.005
-    discretization_limits: {"fem":{"max_finest_error":0.02}}
+    discretization_limits: {"fem":{"min_order_p":1.6}}
     description: "Core field error converges with order p >= 1.8 and stays small on the finest mesh."

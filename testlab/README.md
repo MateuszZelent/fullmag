@@ -263,7 +263,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |
 |---|---|---|
 | film.Ms | $10^6\,\mathrm{A\,m^{-1}}$ | materials[].saturation_magnetisation |
-| film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
+| film.Aex | $10^{-20}\,\mathrm{J\,m^{-1}}$, praktycznie zero | materials[].exchange_stiffness |
 | film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
 | film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
 | film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
@@ -312,6 +312,11 @@ porównujemy dodatkowo z rozwiązaniem ścisłym jednorodnego LLG
 największy błąd składowej magnetyzacji nie może przekroczyć $10^{-3}$, a `dE1` musi równać się
 $-K_{u1}V(1-m_{z0}^2)$ z dokładnością $10^{-4}$.
 Zbieżność czasowa to odrębny wynik.
+
+Sztywność wymiany jest celowo znikoma. Stan jednorodny nie ma energii wymiany, więc rozwiązanie
+ścisłe od niej nie zależy. Przy $10\,\mathrm{pJ/m}$ jednorodna precesja wokół osi łatwej jest
+jednak niestabilna dla fal o $Ak^2<K_{u1}$. W filmie o długości 32 nm taka fala się mieści, a szum
+zaokrągleń na nieregularnej siatce FEM narastał do pełnej amplitudy w około 200 ps.
 
 Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
 Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,

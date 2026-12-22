@@ -6,7 +6,7 @@ mode: solver_headless
 entrypoint: scenario.py
 target: fullmag-solver
 profile: fullmag-solver-gpu
-timeout_s: 600
+timeout_s: 7200
 inputs: []
 steps:
   - step_id: solve

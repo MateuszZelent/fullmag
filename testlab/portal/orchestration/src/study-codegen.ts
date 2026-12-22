@@ -1646,7 +1646,7 @@ function analyzeMx3SourceDetailed(
       free.kind === "run" && free.alpha === 0 && free.durationS === 1e-9 &&
       matches(initialMVec, [1, 0, 0.1]) && matches(free.resetM, [1, 0, 0.1]) &&
       matches(grid, [32, 10, 2]) && matches(cell, [1e-9, 2e-9, 3e-9]) &&
-      matches([msatVal, aexVal, ku1Val], [1e6, 1e-11, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
+      matches([msatVal, aexVal, ku1Val], [1e6, 1e-20, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
       !enableDemag && !dindVal && !dbulkVal && !hasUnresolvedDmi &&
       !initialBExt?.some(Boolean) && !free.bExt?.some(Boolean)
     );
@@ -4617,7 +4617,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           const autoBodyMeshLines = [
             `${bv}.mesh(`,
             `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
-            "    algorithm_3d=10,",
+            "    algorithm_3d=1,",
           ];
           if (meshOpt.method !== null) {
             autoBodyMeshLines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
@@ -4769,8 +4769,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
         const useThinFilmMesh =
           (hasAuthoredThinFilm && airbox !== null) || (isThinFilmBoxGeometry && airbox !== null);
 
-        // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
-        // HXT with the Netgen post-pass can introduce internal boundary triangles.
+        // Use Gmsh's standard Delaunay recipe. HXT with the Netgen post-pass can introduce
+        // internal boundary triangles, and on graded airboxes it may not finish.
         const bodyMeshBlock = useThinFilmMesh
           ? (() => {
               const interfaceH =
@@ -4790,7 +4790,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
                 `${bv}.mesh(`,
                 `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
                 `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-                standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
+                "    algorithm_3d=1,",
               ];
               if (!standaloneBox && meshOpt.method !== null) {
                 lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);

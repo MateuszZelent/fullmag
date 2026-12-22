@@ -21480,7 +21480,7 @@ export class TestLabStore {
         v.package_sha256 === digest;
     };
     if (!isFlowerGate(original, "c5724cc588cb1e2a8692e1d614efd8e2a56306d0d34e08f729fce4435703b85b") ||
-        !isFlowerGate(replacement, "e8a05ed3840346ccde4efe6bd9e8106ce755b96713102c5b49d1c867d457a31b")) return;
+        !isFlowerGate(replacement, "b99aab5effaed1302219aff4c5734c33a20e5a2cec7dc144fb45f51cf6a8dfee")) return;
 
     const [gate, imported] = original.versions;
     if (!gate || !imported || imported.source_kind !== "mx3" ||
