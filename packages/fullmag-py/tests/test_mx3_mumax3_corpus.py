@@ -37,8 +37,6 @@ def _find_main_repo_root(stage_root: Path) -> Path:
     if not common_dir.is_absolute():
         common_dir = (stage_root / common_dir).resolve()
     repo_root = common_dir.parent
-    if not (repo_root / "external_solvers" / "3" / "test").is_dir():
-        raise RuntimeError(f"Could not locate external_solvers/3 under {repo_root}")
     return repo_root
 
 
