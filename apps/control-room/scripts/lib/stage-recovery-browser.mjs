@@ -1,6 +1,29 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 
+// budget() already reserves shutdown time. Leave at least a quarter for the
+// live coupon, even on a short run. Cap the isolated multi-step check at 4 min.
+export function preparationProbeTimeout(remainingMs) {
+  return Math.min(240_000, Math.floor(remainingMs * 0.75));
+}
+
+// Only the first line reaches the receipt. Never attach a child command,
+// Playwright stack, URL, response body or the raw child output to that line.
+export function preparationProbeFailure(error, elapsedMs, limitMs) {
+  const stderr = String(error.stderr ?? "");
+  const steps = stderr.matchAll(/^fullmag-preparation:(navigation|http-[1-5]\d\d|viewport|dialog|screenshot|details|reopen|retry|notice|stale|advance|hide|verified)\r?$/gm);
+  const step = [...steps].at(-1)?.[1] ?? "startup";
+  const signal = /^SIG[A-Z0-9]{1,10}$/.test(error.signal) ? error.signal : "none";
+  const code = Number.isInteger(error.code) ? error.code : "none";
+  const cause = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output-limit"
+    : error.killed && signal === "SIGTERM" && elapsedMs >= limitMs ? "timeout"
+    : signal !== "none" ? "signal" : code === "none" ? "spawn-error" : "exit";
+  const hint = /\bTimeoutError\b/.test(stderr) ? "timeout"
+    : /\bAssertionError\b/.test(stderr) ? "assertion" : "none";
+  return `${cause} step=${step} elapsed_ms=${elapsedMs} limit_ms=${limitMs} ` +
+    `code=${code} signal=${signal} killed=${error.killed === true} hint=${hint}`;
+}
+
 // Sanitized accepted FEM preparation exit. The process failed before a
 // solver step, so no completed stage or checkpoint may be inferred.
 const preparationMessage = "FEM preparer exited with code 1\n" +
@@ -41,6 +64,11 @@ function preparationFixture(advanced) {
 export async function qualifyStageRecovery({
   page, workspaceUrl, outputDir, sessionStatus, normalizePath, fulfillJson, preparationRecovery = false,
 }) {
+  const progress = (step) => {
+    if (preparationRecovery && process.env.CONTROL_ROOM_BROWSER_QA_SCENARIO === "woodpile") {
+      process.stderr.write(`fullmag-preparation:${step}\n`);
+    }
+  };
   const runId = "inspector-run";
   const resume = !preparationRecovery && process.env.CONTROL_ROOM_INSPECTOR_RESUME_STEP === "1";
   const digest = "b".repeat(64);
@@ -213,7 +241,14 @@ export async function qualifyStageRecovery({
   page.on("pageerror", (error) => pageErrors.push(String(error).slice(0, 500)));
 
   // Keep the same workspace mounted through the error, settings, and retry.
-  await page.goto(workspaceUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  if (preparationRecovery) page.setDefaultTimeout(30_000);
+  progress("navigation");
+  const navigation = await page.goto(workspaceUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  if (preparationRecovery && !navigation?.ok()) {
+    progress(`http-${navigation?.status()}`);
+    throw new Error("Inspector workspace did not return a successful document");
+  }
+  progress("viewport");
   const viewport = page.locator('[data-slot-id="viewport-main"]');
   await viewport.waitFor({ state: "attached", timeout: 30_000 });
   await viewport.evaluate((element) => { element.dataset.stageRecoveryCanary = "original"; });
@@ -228,6 +263,7 @@ export async function qualifyStageRecovery({
     assert.equal(await activeDiagnosticsTab.count(), 0);
     assert.equal(await preparationDiagnosticsDock.isVisible(), false);
   };
+  progress("dialog");
   await dialog.getByText(message, { exact: true }).waitFor();
   if (preparationRecovery) {
     assert.equal(await dialog.locator("#fm-stage-recovery-message").textContent(), message);
@@ -242,7 +278,9 @@ export async function qualifyStageRecovery({
   recordingActions = true;
   const leavePaused = dialog.getByRole("button", { name: "Leave paused" });
   assert.equal(await leavePaused.evaluate((element) => element === document.activeElement), true);
+  progress("screenshot");
   await dialog.screenshot({ path: resolve(outputDir, "stage-recovery-failure.png") });
+  progress("details");
   const details = dialog.locator("details");
   const summary = details.locator("summary");
   if (!preparationRecovery) await dialog.getByText(resume ? "Time evolution" : "Eigensolve", { exact: true }).waitFor();
@@ -264,6 +302,7 @@ export async function qualifyStageRecovery({
   assert.equal(await viewport.getAttribute("data-stage-recovery-canary"), "original");
   await assertWorkspaceView();
 
+  progress("reopen");
   await page.getByRole("button", { name: "Review failure", exact: true }).click();
   if (!preparationRecovery) {
     await dialog.getByRole("button", { name: "Change settings" }).click();
@@ -287,6 +326,7 @@ export async function qualifyStageRecovery({
   await dialog.getByText(message, { exact: true }).waitFor();
 
   if (resume) await dialog.getByText(/Earlier samples stay in the previous attempt/).waitFor();
+  progress("retry");
   const noticeCleared = page.waitForResponse(async (response) =>
     normalizePath(new URL(response.url()).pathname) === recoveryPath &&
     response.request().method() === "GET" &&
@@ -304,9 +344,11 @@ export async function qualifyStageRecovery({
   retryRequested = true;
   await dialog.getByRole("button", { name: resume ? "Resume from step 37" : "Retry failed stage" }).press("Enter");
   await dialog.getByText(/waiting for the backend/i).waitFor();
+  progress("notice");
   await noticeCleared;
   assert.ok(clearedNoticeReads > 0);
   if (preparationRecovery) {
+    progress("stale");
     await staleRead;
     await dialog.getByRole("status").filter({ hasText: /waiting for the backend/i }).waitFor();
     staleKept = await dialog.isVisible();
@@ -314,9 +356,11 @@ export async function qualifyStageRecovery({
     assert.equal(await dialog.getByRole("button", { name: "Retry failed stage" }).count(), 0);
   }
   assert.equal(await dialog.isVisible(), true);
+  progress("advance");
   const advancedRead = preparationRecovery && preparationRead("running");
   projectorAdvanced = true;
   if (preparationRecovery) await advancedRead;
+  progress("hide");
   await dialog.waitFor({ state: "hidden", timeout: 15_000 });
   assert.equal(await page.getByRole("complementary", { name: "Simulation stage recovery" }).count(), 0);
   assert.equal(automaticRetries, 0);
@@ -325,6 +369,7 @@ export async function qualifyStageRecovery({
   await assertWorkspaceView();
   assert.deepEqual(unintendedActions, []);
   assert.deepEqual(pageErrors, []);
+  progress("verified");
   console.log(JSON.stringify(preparationRecovery ? {
     phase: "preparation", stage_id: stageId, cause: "host-ledger-busy",
     automatic_retries: automaticRetries, retry_requests: exactRetryRequests,

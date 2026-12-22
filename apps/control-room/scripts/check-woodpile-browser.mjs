@@ -6,7 +6,8 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { preparationProbeFailure, preparationProbeTimeout } from "./lib/stage-recovery-browser.mjs";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -289,6 +290,8 @@ async function run() {
   // Reuse the frontend through this proxy. The Inspector fixture owns v2 and
   // exits with a fresh browser closed before the live coupon gets a page.
   phase = "isolated FEM preparation recovery";
+  const limitMs = preparationProbeTimeout(budget());
+  const started = performance.now();
   const { stdout } = await promisify(execFile)(process.execPath, [
     fileURLToPath(new URL("./smoke-inspector.mjs", import.meta.url)),
   ], {
@@ -299,15 +302,19 @@ async function run() {
       CONTROL_ROOM_URL: new URL("/workspace", proxy.origin).href,
       CONTROL_ROOM_UPSTREAM_URL: "",
     },
-    timeout: Math.min(budget(), 120_000),
+    timeout: limitMs,
     maxBuffer: 256 * 1024,
+  }).catch(error => {
+    throw new Error(preparationProbeFailure(error, Math.ceil(performance.now() - started), limitMs));
   });
-  result.preparation_recovery = JSON.parse(stdout);
-  assert.deepEqual(result.preparation_recovery, {
+  let proof;
+  try { proof = JSON.parse(stdout); } catch { throw new Error("Invalid preparation proof JSON"); }
+  assert(isDeepStrictEqual(proof, {
     phase: "preparation", stage_id: "relax", cause: "host-ledger-busy",
     automatic_retries: 0, retry_requests: 1, command_requests: 0,
     scoped: true, stale_kept: true, cleared: true,
-  });
+  }), "Unexpected preparation proof");
+  result.preparation_recovery = proof;
   phase = "admission";
   const { chromium } = await import("playwright");
   browser = await chromium.launch({ headless: true, args: [
