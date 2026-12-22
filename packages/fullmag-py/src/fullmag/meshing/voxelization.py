@@ -1086,7 +1086,9 @@ def _voxelize_imported_geometry(
             return _voxelize_stl_without_trimesh(path, (dx, dy, dz), scale=scale)
 
     mesh = trimesh.load_mesh(path, force="mesh")
-    isotropic = bool(np.isclose(dx, dy) and np.isclose(dx, dz))
+    isotropic = bool(
+        np.isclose(dx, dy, rtol=1e-9, atol=0.0) and np.isclose(dx, dz, rtol=1e-9, atol=0.0)
+    )
     if isotropic:
         if not np.allclose(scale_xyz, 1.0):
             mesh = mesh.copy()
