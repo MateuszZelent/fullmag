@@ -396,7 +396,6 @@ struct DurableProjection {
     hysteresis_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
     accepted_runtime_mode: Option<fullmag_ir::ExecutionMode>,
-    accepted_runtime_problem: Option<fullmag_ir::ProblemIR>,
     command_id: Option<String>,
     recovered_compute: Option<crate::types::TrackedCommandRecord>,
     preclaim_cancellations: Vec<(String, String)>,
@@ -1040,9 +1039,11 @@ async fn poll_once(
                     validate_live_magnetization_domain(retained, &prepared.execution_plan)?;
                 }
                 if !matches!(projection.status, "completed" | "failed" | "cancelled") {
-                    running_capabilities = projection
-                        .accepted_runtime_problem
-                        .as_ref()
+                    running_capabilities = accepted_runtime_problem(
+                        study_cache.as_deref(),
+                        &context.run_id,
+                        &observation.header.step_id,
+                    )
                         .and_then(|problem| {
                             running_runtime_capabilities(
                                 problem,
@@ -1098,9 +1099,11 @@ async fn poll_once(
                     ).map_err(rejected_output_layout)?;
                     prepared
                 };
-                projection.accepted_runtime_capabilities = projection
-                    .accepted_runtime_problem
-                    .as_ref()
+                projection.accepted_runtime_capabilities = accepted_runtime_problem(
+                    study_cache.as_deref(),
+                    &context.run_id,
+                    &output.step_id,
+                )
                     .and_then(|problem| {
                         accepted_runtime_capabilities_for_state(
                             problem,
@@ -1827,27 +1830,6 @@ fn load_durable_projection_with_journal_and_revision(
             )
         })
     } else { None };
-    let accepted_runtime_problem = if matches!(status, "completed" | "failed" | "cancelled") {
-        latest_state.as_ref().and_then(|output| {
-            accepted
-                .catalog
-                .entries()
-                .iter()
-                .find(|entry| entry.step_id() == output.step_id)
-                .map(|entry| entry.problem().clone())
-        })
-    } else {
-        // A running stage publishes its planned capabilities from the same
-        // accepted problem the worker executes (see `running_runtime_capabilities`).
-        live_observation.as_ref().and_then(|(_, observation)| {
-            accepted
-                .catalog
-                .entries()
-                .iter()
-                .find(|entry| entry.step_id() == observation.header.step_id)
-                .map(|entry| entry.problem().clone())
-        })
-    };
     let latest_total_energy = verified
         .iter()
         .filter_map(|output| match &output.decoded {
@@ -1992,7 +1974,6 @@ fn load_durable_projection_with_journal_and_revision(
         hysteresis_root,
         accepted_runtime_capabilities: None,
         accepted_runtime_mode: None,
-        accepted_runtime_problem,
         command_id,
         recovered_compute: crate::live_compute_request::accepted_command_readback(&store, &intent, status)?,
         preclaim_cancellations,
@@ -2076,6 +2057,19 @@ fn cached_accepted_study_snapshot(
     let snapshot = Arc::new(snapshot);
     *cache = Some(Arc::clone(&snapshot));
     Ok(snapshot)
+}
+
+/// The blocking load returns the exact intent-checked snapshot to this poll.
+/// Borrow its immutable input instead of copying the mesh into every update.
+fn accepted_runtime_problem<'a>(
+    study: Option<&'a fullmag_runtime_control::AcceptedStudySnapshot>,
+    run_id: &str,
+    step_id: &str,
+) -> Option<&'a fullmag_ir::ProblemIR> {
+    let study = study.filter(|study| study.run.intent.run_id == run_id)?;
+    study.catalog.entries().iter()
+        .find(|entry| entry.step_id() == step_id)
+        .map(|entry| entry.problem())
 }
 
 /// Rebuild plan-scoped provider capabilities only after the accepted state has
@@ -7577,6 +7571,25 @@ mod tests {
         assert_eq!(enriched.run_catalog_revision, catalog.revision);
         assert!(enriched.stage_execution.stages.iter().all(|stage| stage.completed_at_unix_ms == Some(2000)));
         assert_eq!(enriched.status, "completed");
+    }
+
+    #[test]
+    fn projected_problem_borrows_the_cached_run_and_exact_step() {
+        let (_directory, store, context, _catalog) =
+            accepted_projection_fixture(None, &["step:first", "step:second"], false);
+        let mut cache = None;
+        load_durable_projection(store.root(), &context, None, &mut cache).unwrap().unwrap();
+        let study = cache.as_deref().unwrap();
+        let entry = study.catalog.entries().iter()
+            .find(|entry| entry.step_id() == "step:second").unwrap();
+        let lookup = |run: &str, step: &str| accepted_runtime_problem(Some(study), run, step);
+        assert!(std::ptr::eq(
+            lookup(&context.run_id, "step:second").unwrap(),
+            entry.problem(),
+        ));
+        assert!(lookup("another-run", "step:second").is_none());
+        assert!(lookup(&context.run_id, "step:missing").is_none());
+        assert!(accepted_runtime_problem(None, &context.run_id, "step:second").is_none());
     }
 
     #[test]

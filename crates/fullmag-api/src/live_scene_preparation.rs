@@ -605,7 +605,15 @@ fn prepared_domain_publication(
     }
     let mut metadata = match snapshot.metadata.as_deref() {
         None => serde_json::Map::new(),
-        Some(Value::Object(metadata)) => metadata.clone(),
+        // These entries are always overwritten or removed below. Keep their
+        // slots (including key order) without cloning the previous FEM mesh.
+        Some(Value::Object(metadata)) => metadata.iter().map(|(key, value)| {
+            let retained = match key.as_str() {
+                "execution_plan" | "authored_damping" | "artifact_layout" => Value::Null,
+                _ => value.clone(),
+            };
+            (key.clone(), retained)
+        }).collect(),
         Some(_) => return Err(ApiError::conflict("live metadata must be an object")),
     };
     // A newly qualified preparation owns its material samples again.
@@ -3724,7 +3732,7 @@ async fn publish_accepted_task_preparation_with_mode(
         "status": "completed",
         "active_build": null,
         "last_build_error": null,
-        "execution_plan": execution_plan_value,
+        "execution_plan": null,
         "display_projection": display_projection,
         "accepted_run_id": run_id,
         "accepted_step_id": step_id,
@@ -3734,6 +3742,9 @@ async fn publish_accepted_task_preparation_with_mode(
             "detail": "accepted task preparation receipt ready",
         }],
     });
+    // json! serializes expressions by reference. Move the encoded plan into
+    // its slot so a second full JSON tree never lives across publication.
+    mesh_workspace["execution_plan"] = execution_plan_value;
     if let Some(command_id) = mesh_command_id {
         mesh_workspace["last_build_summary"] = serde_json::json!({
             "command_id": command_id,
@@ -6799,6 +6810,40 @@ mod tests {
         assert!(bundle.observation_frame.authored_initial_state.is_some());
         assert!(bundle.field.carrier_id.starts_with("fdm-multilayer:sha256:"));
         assert_eq!(bundle.field.scope_kind, "full");
+    }
+
+    #[test]
+    fn prepared_fem_metadata_replaces_prior_plan_without_mutating_previous_snapshot() {
+        let request: CurrentLiveSnapshotRequest = serde_json::from_value(json!({
+            "session_id": "replace-plan",
+        })).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let previous = crate::shared_json::SharedJson::from(json!({
+            "docker_startup": { "request_id": "keep" },
+            "execution_plan": { "previous": true },
+            "authored_damping": { "revision": 17 },
+            "artifact_layout": { "previous": true },
+        }));
+        snapshot.metadata = Some(previous.clone());
+        let model = prepared_fem_read_model(true);
+        let (metadata, mesh) = prepared_domain_publication(&snapshot, &model).unwrap();
+        assert_eq!(mesh.unwrap().cells.len(), 1);
+        assert_eq!(metadata["docker_startup"], previous["docker_startup"]);
+        assert!(metadata.get("artifact_layout").is_none());
+        assert!(metadata.get("authored_damping").is_none());
+        assert_eq!(previous["execution_plan"]["previous"], true);
+        assert_eq!(previous["authored_damping"]["revision"], 17);
+        assert_eq!(previous["artifact_layout"]["previous"], true);
+        assert_eq!(snapshot.metadata.as_ref().unwrap().version(), previous.version());
+
+        let shared = crate::shared_json::SharedJson::from(metadata);
+        let decoded = shared.execution_plan().expect("prepared FEM plan must decode");
+        assert_eq!(decoded.as_ref(), &model.execution_plan);
+        let mut edited = shared.clone();
+        assert!(Arc::ptr_eq(&decoded, &edited.execution_plan().unwrap()));
+        edited["execution_plan"] = Value::Null;
+        assert!(edited.execution_plan().is_none());
+        assert!(Arc::ptr_eq(&decoded, &shared.execution_plan().unwrap()));
     }
 
     #[test]
