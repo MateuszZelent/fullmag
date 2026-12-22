@@ -125,6 +125,7 @@ case "$scenario" in
       fem_relaxation_source_contract
       fem_relaxation_energy_derivative_contract
       fem_relaxation_operator_contract
+      fem_pgbb_sphere_chord_contract
       fem_ni_prism_pgbb_contract
     )
     executables=("${targets[@]}")

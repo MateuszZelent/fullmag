@@ -60,6 +60,7 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
         paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
         paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
         paths.append(selected / 'examples/fem_woodpile_ni_28.py')
+        paths.append(selected / 'backends/fem/tests/pgbb_sphere_chord_contract.cpp')
         paths.append(selected / 'backends/fem/tests/ni_prism_pgbb_contract.cpp')
         paths.append(selected / 'backends/fem/tests/ni_prism_r47.txt')
         paths.append(selected / 'tests/fixtures/runtime/accepted-fem-preparation-run-v2.json')
@@ -442,6 +443,7 @@ def _relaxation_contracts_passed(output):
         "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
         "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
         "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
+        "PASS: fem_pgbb_sphere_chord_contract",
         "PASS: fem_ni_prism_pgbb_contract", "PASS: fem_ni_prism_poisson_probe",
     ))
 
