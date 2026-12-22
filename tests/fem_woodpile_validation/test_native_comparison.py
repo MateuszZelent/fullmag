@@ -151,6 +151,28 @@ class NativeComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(report["p1"]["parallel"], 1.)
         self.assertEqual(report["publication_reproduction"], "NOT VERIFIED")
 
+    def test_buffered_zarr_table_checks_every_row_and_reads_the_terminal_state(self):
+        meta = json.loads((self.table / ".zarray").read_bytes())
+        meta["shape"] = meta["chunks"] = [15, 8]
+        save(self.table / ".zarray", meta)
+        chunk = self.table / "0.0"
+        rows = np.tile(np.fromfile(chunk, "<f8"), (15, 1))
+        rows[:, 0] = np.arange(15)
+        rows[:-1, -1] = .01 * check.MU0
+        rows.tofile(chunk)
+        final = self.attempt / "solver/m_final.json"
+        state = json.loads(final.read_bytes())
+        state["step"] = state["native_state_snapshot"]["snapshot_step"] = 14
+        save(final, state)
+        self.assertEqual(self.compare()["p2"]["step"], 14)
+        rows[:-1].tofile(chunk)
+        with self.assertRaises(ValueError):
+            self.compare()
+        rows[7, 0] = 8
+        rows.tofile(chunk)
+        with self.assertRaises(ValueError):
+            self.compare()
+
     def test_edge_only_mode_and_quadratic_exchange(self):
         coeff = np.zeros((1, 10, 3))
         coeff[0, 4, 2] = 1.

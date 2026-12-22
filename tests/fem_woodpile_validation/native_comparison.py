@@ -219,17 +219,21 @@ def read_table(attempt, *, diagnostic=False):
     rows, width = meta["shape"]
     require(rows in range(1, MAX_STEPS+2) and width == len(set(columns)) == len(columns)
             and set(columns) == {"step", "mx", "my", "mz", "e_ex", "e_demag", "e_total", "max_torque_T"}
-            and meta["chunks"] == [1, width] and meta["dtype"] == "<f8" and meta["order"] == "C"
+            and meta["chunks"] in ([1, width], [rows, width]) and meta["dtype"] == "<f8" and meta["order"] == "C"
             and meta["zarr_format"] == 2 and meta["compressor"] is None and meta["filters"] is None
             and meta.get("dimension_separator", ".") == ".", "unsupported or incomplete Zarr table")
     require(attrs["completion_stage_identity"] == dict(stage_id="relax", stage_index=0, target="main"),
             "wrong stage identity")
-    for i in range(rows):
-        chunk = (table / f"{i}.0").read_bytes()
-        require(len(chunk) == width*8, f"truncated table row {i}")
-        row = dict(zip(columns, np.frombuffer(chunk, "<f8").tolist()))
-        require(all(np.isfinite(list(row.values()))) and row["step"] == i and row["max_torque_T"] >= 0,
-                f"invalid table row {i}")
+    # Current stage autosave publishes one buffered chunk. Older runs used one per row.
+    chunk_rows = meta["chunks"][0]
+    for block in range(rows // chunk_rows):
+        chunk = (table / f"{block}.0").read_bytes()
+        require(len(chunk) == chunk_rows*width*8, f"wrong size for table chunk {block}")
+        for offset, values in enumerate(np.frombuffer(chunk, "<f8").reshape(chunk_rows, width)):
+            i = block*chunk_rows + offset
+            row = dict(zip(columns, values.tolist()))
+            require(np.isfinite(values).all() and row["step"] == i and row["max_torque_T"] >= 0,
+                    f"invalid table row {i}")
     torque = row["max_torque_T"]/MU0
     completion = validate_completion(attrs["completion"], row["step"], torque, diagnostic=diagnostic)
     return row, attrs["provenance"], float(torque), completion
