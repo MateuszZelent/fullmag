@@ -3421,7 +3421,12 @@ fn stage_failure_summary(reason: &str, lease_token: &str) -> String {
         report, lease_token,
     );
     // An unstructured worker stderr excerpt can contain command lines and paths.
-    if summary.starts_with("accepted worker process failed (") {
+    if let Some(status) = summary.strip_prefix("accepted worker process failed (") {
+        for prefix in ["signal: 9 (SIGKILL)", "signal: 11 (SIGSEGV)", "signal: 6 (SIGABRT)", "exit status: 137"] {
+            if status.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(')') || tail.starts_with(" (core dumped))")) {
+                return format!("Worker process failed ({prefix}).");
+            }
+        }
         return "Worker process failed before reporting a solver error.".into();
     }
     summary.split_whitespace().map(|word| {
@@ -3449,37 +3454,62 @@ fn failed_exit_summaries(
     store: &fullmag_session::SessionStore,
     catalog: &fullmag_session::FmsRunCatalog,
 ) -> std::collections::BTreeMap<String, String> {
-    use fullmag_session::{FmsResourceLeaseState, FmsTaskLifecycle, FmsWorkerProcessTerminationEvidence};
     let Ok(receipts) = store.list_worker_process_exit_receipts(&catalog.run_id) else {
         return Default::default();
     };
-    catalog.tasks.iter().filter(|task| task.lifecycle == FmsTaskLifecycle::Failed)
-        .filter_map(|task| {
-            let genesis = task.coordinator_genesis.as_ref()?;
-            let mut matching = receipts.iter().filter(|exit| {
-                exit.run_id == catalog.run_id && exit.validate_for_task(task).is_ok()
-            });
-            let exit = matching.next()?;
-            if matching.next().is_some() || exit.status_success || exit.stop_requested
-                || exit.lease_token != genesis.lease_token
-                || !matches!(exit.termination_evidence.as_ref(),
-                    Some(FmsWorkerProcessTerminationEvidence::WaitStatus))
-            {
-                return None;
-            }
-            let mut lease = store.read_resource_lease(
-                &catalog.run_id, &exit.resource_id, &exit.lease_token,
-            ).ok()??;
-            if lease.state != FmsResourceLeaseState::Released || lease.released_at.is_none() {
-                return None;
-            }
-            // Validate the receipted pre-release identity in memory only.
-            lease.state = FmsResourceLeaseState::Active;
-            lease.released_at = None;
-            exit.validate_for_lease(&lease).ok()?;
-            let reason = stage_failure_summary(exit.failure_reason.as_deref()?, &exit.lease_token);
-            (!reason.is_empty()).then(|| (task.task_id.clone(), reason))
-        }).collect()
+    catalog.tasks.iter().filter_map(|task| {
+        let reason = verified_worker_failure(
+            store, &catalog.run_id, task, &receipts, WorkerFailureSource::PendingJournal,
+        )?;
+        Some((task.task_id.clone(), reason))
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerFailureSource {
+    PendingJournal,
+    History,
+}
+
+/// Called under the same read fence as the catalog. Only the historical views
+/// accept wait receipts predating termination_evidence. Neither path treats
+/// supervisor loss, an operator stop or an ambiguous receipt as a solver error.
+pub(crate) fn verified_worker_failure(
+    store: &fullmag_session::SessionStore,
+    run_id: &str,
+    task: &fullmag_session::FmsTaskCatalogEntry,
+    receipts: &[fullmag_session::FmsWorkerProcessExitReceipt],
+    source: WorkerFailureSource,
+) -> Option<String> {
+    use fullmag_session::{FmsResourceLeaseState, FmsTaskLifecycle, FmsWorkerProcessTerminationEvidence};
+    if task.lifecycle != FmsTaskLifecycle::Failed {
+        return None;
+    }
+    let genesis = task.coordinator_genesis.as_ref()?;
+    let mut matching = receipts.iter().filter(|exit| {
+        exit.run_id == run_id && exit.validate_for_task(task).is_ok()
+    });
+    let exit = matching.next()?;
+    if matching.next().is_some() || exit.status_success || exit.stop_requested
+        || exit.lease_token != genesis.lease_token
+    {
+        return None;
+    }
+    match exit.termination_evidence.as_ref() {
+        Some(FmsWorkerProcessTerminationEvidence::WaitStatus) => {}
+        None if matches!(source, WorkerFailureSource::History) => {}
+        _ => return None,
+    }
+    let mut lease = store.read_resource_lease(run_id, &exit.resource_id, &exit.lease_token).ok()??;
+    if lease.state != FmsResourceLeaseState::Released || lease.released_at.is_none() {
+        return None;
+    }
+    // Validate the receipted pre-release identity in memory only.
+    lease.state = FmsResourceLeaseState::Active;
+    lease.released_at = None;
+    exit.validate_for_lease(&lease).ok()?;
+    let reason = stage_failure_summary(exit.failure_reason.as_deref()?, &exit.lease_token);
+    (!reason.is_empty()).then_some(reason)
 }
 
 /// Reuse details only for the same task input, attempt and lifecycle. Durable
@@ -6675,10 +6705,10 @@ fn accepted_command_failure_message(execution: Option<&crate::types::StageExecut
             .unwrap_or_else(|| format!("stage {}", index + 1));
         let cause = stage.state_transition_reason.as_deref()
             .filter(|reason| !reason.trim().is_empty())
-            .unwrap_or("no failure detail was published");
+            .unwrap_or("no verified failure detail is available");
         let cause = cause.split_whitespace().collect::<Vec<_>>().join(" ");
         format!("Stage {stage_id} failed: {}", cause.chars().take(768).collect::<String>())
-    }).unwrap_or_else(|| "Accepted Study execution failed; no stage detail was published".into());
+    }).unwrap_or_else(|| "Accepted Study execution failed. No verified stage detail is available.".into());
     detail
 }
 
@@ -9676,7 +9706,7 @@ mod tests {
         let completed = {
             let ledger = state.current_command_ledger.lock().await;
             assert_eq!(ledger[0].error.as_deref(),
-                Some("Stage step:run failed: no failure detail was published"));
+                Some("Stage step:run failed: no verified failure detail is available"));
             ledger[0].completed_at_unix_ms.unwrap()
         };
         std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
@@ -9750,7 +9780,7 @@ mod tests {
             assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
             assert_eq!(ledger[0].completion_status, Some(crate::types::CommandCompletionState::Failed));
             assert_eq!(ledger[0].error.as_deref(), Some(
-                "Stage step:run failed: no failure detail was published",
+                "Stage step:run failed: no verified failure detail is available",
             ));
             assert!(ledger.iter().skip(1).all(|record|
                 record.status == crate::types::CommandLifecycleState::Running));

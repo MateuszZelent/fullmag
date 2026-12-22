@@ -404,30 +404,8 @@ fn find_execution_recovery(
     let task_id =
         TaskId::parse(task.task_id.clone()).map_err(|error| unavailable(error.to_string()))?;
     let run_id = study.run_id.as_str();
-    let receipt = store
-        .list_worker_process_exit_receipts(run_id)
-        .map_err(store_error)?
-        .into_iter()
-        .find(|receipt| {
-            receipt.run_id == run_id
-                && receipt.task_id == task.task_id
-                && task.attempt_id.as_deref() == Some(receipt.attempt_id.as_str())
-                && task.ownership_epoch == Some(receipt.ownership_epoch)
-                && task.resource_id.as_deref() == Some(receipt.resource_id.as_str())
-        });
-    let message = receipt
-        .and_then(|receipt| {
-            receipt
-                .failure_reason
-                .map(|reason| worker_failure_summary(&reason, &receipt.lease_token))
-        })
-        .unwrap_or_else(|| {
-            if task.attempt_id.is_some() {
-                "The worker exited before publishing the required stage result.".into()
-            } else {
-                "The stage failed before a worker attempt could be started.".into()
-            }
-        });
+    let receipts = store.list_worker_process_exit_receipts(run_id).map_err(store_error)?;
+    let message = execution_failure_message(store, run_id, task, &receipts);
     let unavailable_reason = match &study.input_issue {
         Some(issue) => Some(issue.clone()),
         None => match validate_run_task_retry_in_store(
@@ -467,6 +445,25 @@ fn find_execution_recovery(
         ),
         action,
     }))
+}
+
+fn execution_failure_message(
+    store: &SessionStore,
+    run_id: &str,
+    task: &FmsTaskCatalogEntry,
+    receipts: &[fullmag_session::FmsWorkerProcessExitReceipt],
+) -> String {
+    use crate::live_accepted_projection::{verified_worker_failure, WorkerFailureSource};
+    verified_worker_failure(store, run_id, task, receipts, WorkerFailureSource::History)
+        .unwrap_or_else(|| {
+            if task.lifecycle == FmsTaskLifecycle::Interrupted {
+                "The stage was interrupted. No verified worker error is available for this attempt.".into()
+            } else if task.attempt_id.is_some() {
+                "The stage failed. No verified worker error is available for this attempt.".into()
+            } else {
+                "The stage failed before a worker attempt could be started.".into()
+            }
+        })
 }
 
 pub(crate) fn worker_failure_summary(message: &str, lease_token: &str) -> String {
@@ -691,6 +688,44 @@ fn join_error(error: tokio::task::JoinError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_recovery_uses_only_the_released_current_worker_failure() {
+        let fixture = crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt(false);
+        let store = &fixture.store;
+        let _read = store.read_transaction().unwrap();
+        let catalog = store.read_run_catalog(&fixture.run_id).unwrap().unwrap();
+        let task = catalog.tasks.iter().find(|task| task.task_id == fixture.task_id).unwrap();
+        let mut exit = store.list_worker_process_exit_receipts(&fixture.run_id).unwrap()
+            .into_iter().find(|receipt| receipt.task_id == task.task_id).unwrap();
+        // This fixture represents a legacy wait receipt.
+        assert!(exit.termination_evidence.is_none());
+        let message = |receipts: &[fullmag_session::FmsWorkerProcessExitReceipt]| {
+            execution_failure_message(store, &fixture.run_id, task, receipts)
+        };
+        assert!(message(&[exit.clone()]).contains("modal completion"));
+        exit.failure_reason = Some(format!(
+            "worker: RunError: solver failed {} /private/input.py | stdout: private output",
+            fixture.lease_token,
+        ));
+        assert_eq!(message(&[exit.clone()]), "solver failed [redacted lease token] [redacted]");
+        let unavailable = message(&[]);
+        assert!(unavailable.contains("No verified worker error"));
+        for change in 0..5 {
+            let mut other = exit.clone();
+            match change {
+                0 => other.lease_token = "another-lease".into(),
+                1 => other.lease_heartbeat_sequence += 1,
+                2 => other.stop_requested = true,
+                3 => other.attempt_id = "earlier-attempt".into(),
+                _ => other.ownership_epoch += 1,
+            }
+            assert_eq!(message(&[other]), unavailable);
+        }
+        let mut duplicate = exit.clone();
+        duplicate.receipt_id = "another-exit".into();
+        assert_eq!(message(&[duplicate, exit]), unavailable);
+    }
 
     #[test]
     fn stage_recovery_worker_error_keeps_the_cause_and_omits_gpu_trace_data() {
