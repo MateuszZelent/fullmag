@@ -116,10 +116,45 @@ export interface NewProblemRequest {
   readonly open: boolean;
 }
 
+let pendingNewProblemRequest: { readonly backend?: NewProblemBackend } | null = null;
+const pendingNewProblemListeners = new Set<() => void>();
+
+/**
+ * Opens the local New Simulation dialog even if triggered while transitioning
+ * away from a remote tab whose local `AppMenuBar` is about to remount.
+ */
+export function requestNewProblemDialog(backend?: NewProblemBackend): void {
+  pendingNewProblemRequest = { backend };
+  for (const listener of pendingNewProblemListeners) listener();
+}
+
+export function resetNewProblemDialogRequestForTests(): void {
+  pendingNewProblemRequest = null;
+}
+
 export function useNewProblemRequest(): readonly [NewProblemRequest, (open: boolean) => void] {
   const kernel = useKernel();
-  const [request, setRequest] = useState<NewProblemRequest>({ key: 0, open: false });
+  const [request, setRequest] = useState<NewProblemRequest>(() => {
+    if (pendingNewProblemRequest !== null) {
+      const pending = pendingNewProblemRequest;
+      pendingNewProblemRequest = null;
+      return { backend: pending.backend, key: 1, open: true };
+    }
+    return { key: 0, open: false };
+  });
   useEffect(() => {
+    const consumePending = () => {
+      if (pendingNewProblemRequest === null) return;
+      const pending = pendingNewProblemRequest;
+      pendingNewProblemRequest = null;
+      setRequest((current) => ({
+        backend: pending.backend,
+        key: current.key + 1,
+        open: true,
+      }));
+    };
+    pendingNewProblemListeners.add(consumePending);
+    consumePending();
     const unsubscribe = kernel.bus.on("workspace:new-problem-requested", ({ solver }) => {
       setRequest((current) => ({
         backend: solver === "FEM" ? "fem" : solver === "FDM" ? "fdm" : undefined,
@@ -128,6 +163,7 @@ export function useNewProblemRequest(): readonly [NewProblemRequest, (open: bool
       }));
     });
     return () => {
+      pendingNewProblemListeners.delete(consumePending);
       unsubscribe();
     };
   }, [kernel.bus]);

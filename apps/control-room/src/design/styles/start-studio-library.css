@@ -96,13 +96,35 @@
 
 .fm-library-card {
   display: grid;
-  grid-row: span 4;
-  grid-template-rows: auto auto 1fr auto;
+  grid-row: span 5;
+  grid-template-rows: auto auto 1fr auto auto;
   grid-template-rows: subgrid;
   row-gap: 0;
 }
 .fm-library-card h2 { margin: 18px 18px 6px; font-size: clamp(1.02rem, .875rem + .34cqi, 1.14rem); }
-.fm-library-card > p { margin: 0 18px 13px; font-size: .825rem; }
+.fm-library-card > p { margin: 0 18px 10px; font-size: .825rem; }
+.fm-library-card__solver {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 18px 12px;
+}
+.fm-library-card__solver-control [data-slot="segmented-control-item"] {
+  min-block-size: 26px;
+  padding-inline: 10px;
+  font-size: .74rem;
+}
+.fm-library-solver-row {
+  display: grid;
+  gap: 8px;
+}
+.fm-library-lesson__meta {
+  position: relative;
+  z-index: 2;
+}
 .fm-library-target { display: block; inline-size: 100%; text-align: start; font: inherit; }
 .fm-library-target::after { position: absolute; inset: 0; z-index: 1; border-radius: var(--fm-studio-radius); content: ""; }
 .fm-library :is(.fm-library-card, .fm-library-lesson):has(.fm-library-target:hover) {

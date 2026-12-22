@@ -15,11 +15,28 @@ import type { KernelApi } from "../types";
 import { createProjectAuthoringSessionBinding } from "./ProjectAuthoringSessionBinding";
 import { cloneBoundedProjectJsonObject } from "./ProjectDocumentValidation";
 
+export interface ScriptProjectActivationOptions {
+  /** Explicit output/temp storage configured by the user (e.g. from template setup). */
+  readonly outputStorage?: OutputStorageSettings | null;
+  /** Open the activated project in a concurrent session slot instead of requiring no open session. */
+  readonly createNewSlot?: boolean;
+  /** Optional override for requested execution device intent (`auto` | `cpu` | `gpu`). */
+  readonly requestedDevice?: "auto" | "cpu" | "gpu";
+  /** Optional override for requested floating-point precision (`single` | `double`). */
+  readonly requestedPrecision?: "single" | "double";
+}
+
+interface ActivatedSessionPublication {
+  readonly sessionId: string;
+  readonly committedSceneRevision: number;
+}
+
 /** Import never replaces another workspace, even after a stale Home render. */
 export async function createAndActivateScriptProject(
   kernel: KernelApi,
   request: ProjectFromScriptRequest,
   confirmImportLimits?: ScriptImportLimitConfirmation,
+  options?: ScriptProjectActivationOptions,
 ) {
   const controller = kernel.projectDocument;
   if (!controller) throw new Error("Project document lifecycle is unavailable.");
@@ -29,6 +46,7 @@ export async function createAndActivateScriptProject(
   const guard = await registry.prepareTransition({ applyPendingChanges: false });
   const api = kernel.api;
   const apiScope = api.resourceCacheScope;
+  const createNewSlot = options?.createNewSlot === true;
   const assertCurrent = () => {
     guard.assertCurrent();
     if (api.resourceCacheScope !== apiScope) throw new Error("The API connection changed; import was stopped.");
@@ -36,22 +54,52 @@ export async function createAndActivateScriptProject(
   const ensureEmpty = async () => {
     assertCurrent();
     if (api.resourceCacheScope !== apiScope) throw new Error("The API connection changed; import was stopped.");
+    if (createNewSlot) return;
     const collection = await api.sessions.list();
     assertCurrent();
     if (collection.sessions.some((session) => session.current)) throw new Error("Close the current workspace before importing a script.");
   };
+  let publication: ActivatedSessionPublication | null = null;
   try {
-  await ensureEmpty();
-  return await controller.createFromScript(request, async (response, beforeSessionCreate, sessionCreateKnown) => {
-    return activateProjectScene(kernel, response, { assertCurrent, ensureEmpty, beforeSessionCreate, sessionCreateKnown });
-  }, { assertCurrent, finalize: () => {
-    assertCurrent();
-    registry.clear();
-    kernel.authoringHistory?.clear();
-  } }, confirmImportLimits);
+    await ensureEmpty();
+    const response = await controller.createFromScript(request, async (createdProject, beforeSessionCreate, sessionCreateKnown) => {
+      const activated = await activateProjectScene(
+        kernel,
+        createdProject,
+        { assertCurrent, ensureEmpty, beforeSessionCreate, sessionCreateKnown },
+        options,
+      );
+      publication = activated.publication;
+      return activated.binding;
+    }, { assertCurrent, finalize: () => {
+      assertCurrent();
+      registry.clear();
+      kernel.authoringHistory?.clear();
+    } }, confirmImportLimits);
+    if (publication) {
+      publishActivatedSession(kernel, publication);
+    }
+    return response;
   } finally {
     guard.release();
   }
+}
+
+function publishActivatedSession(
+  kernel: Pick<KernelApi, "api" | "resources">,
+  publication: ActivatedSessionPublication,
+): void {
+  if (typeof kernel.api.setActiveSessionId === "function") {
+    kernel.api.setActiveSessionId(publication.sessionId);
+  }
+  const sessionRevision = `session:${publication.sessionId}`;
+  kernel.resources.invalidate(SESSIONS_PATH, sessionRevision);
+  kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, sessionRevision);
+  kernel.resources.invalidatePrefix(SESSION_CURRENT_PATH, sessionRevision);
+  const sceneRev = String(publication.committedSceneRevision);
+  kernel.resources.invalidate(MODEL_SCENE_PATH, sceneRev);
+  kernel.resources.invalidate(MODEL_READINESS_PATH, sceneRev);
+  kernel.resources.invalidate(MODEL_SCRIPT_PATH, sceneRev);
 }
 
 function looksLikeWindowsAbsolutePath(value: string): boolean {
@@ -96,10 +144,27 @@ async function resolveDefaultServerStorage(
   );
 }
 
+async function cleanupUncommittedScratchSession(
+  api: KernelApi["api"],
+  sessionId: string,
+  sessionScopeKey?: string,
+): Promise<void> {
+  if (typeof api.sessions?.delete !== "function") return;
+  try {
+    await api.sessions.delete(
+      sessionId,
+      sessionScopeKey ? { sessionScopeKey } : undefined,
+    );
+  } catch {
+    // Best-effort cleanup of an uncommitted rev-0 scratch slot; preserve the original error.
+  }
+}
+
 async function activateProjectScene(
   kernel: Pick<KernelApi, "api" | "resources" | "runtimeContext">,
   response: Pick<ProjectFromScriptResource, "project_id" | "name" | "scene_document">,
   control: { assertCurrent(): void; ensureEmpty(): Promise<void>; beforeSessionCreate(): void; sessionCreateKnown(): void },
+  activationOptions?: ScriptProjectActivationOptions,
 ) {
   const api = kernel.api;
   const apiScope = api.resourceCacheScope;
@@ -114,11 +179,14 @@ async function activateProjectScene(
       typeof study.requested_precision !== "string" || !["single", "double"].includes(study.requested_precision)) {
     throw new Error("The imported scene has invalid execution intent; no workspace was created.");
   }
+  const requestedDevice = activationOptions?.requestedDevice ?? study.requested_device;
+  const requestedPrecision = activationOptions?.requestedPrecision ?? study.requested_precision;
+  const createNewSlot = activationOptions?.createNewSlot === true;
   const runtimeCtx = kernel.runtimeContext?.getSnapshot();
-  let storage = study.output_storage;
-  let storageFromProject = storage != null;
+  let storage: unknown = activationOptions?.outputStorage ?? study.output_storage;
+  let storageFromProject = !activationOptions?.outputStorage && study.output_storage != null;
   let storageFallbackReason: string | null = null;
-  if (storage != null) {
+  if (storageFromProject && storage != null) {
     const candidate = cloneBoundedProjectJsonObject(storage);
     if (
       typeof candidate.output_dir === "string" &&
@@ -146,18 +214,29 @@ async function activateProjectScene(
       validateStorageParent(selected.output_dir) || validateStorageParent(selected.temp_dir) ||
       validateStorageSeparation(selected.output_dir, selected.temp_dir)) throw new Error("Choose separate absolute result and temporary directories.");
   // Backend validation remains authoritative for the complete storage schema.
-  scene.study = { ...study, output_storage: selected };
+  scene.study = {
+    ...study,
+    requested_device: requestedDevice,
+    requested_precision: requestedPrecision,
+    output_storage: selected,
+  };
   await ensureEmpty();
   assertCurrent();
   beforeSessionCreate();
+  const createPayload = {
+    // This empty scratch establishes authoring state; it does not execute a solver.
+    // replace_scene preserves authored intent; preparation resolves it from scene.study.
+    name: response.name,
+    backend: (study.requested_backend === "fem" ? "fem" : "fdm") as "fdm" | "fem",
+    device: "cpu" as const,
+    precision: "double" as const,
+    ...(createNewSlot ? { create_new_slot: true } : {}),
+    replace_current: false,
+    output_storage: selected as OutputStorageSettings,
+  };
   let created: Awaited<ReturnType<typeof api.sessions.create>>;
   try {
-    created = await api.sessions.create({
-      // This empty scratch establishes authoring state; it does not execute a solver.
-      // replace_scene preserves authored intent; preparation resolves it from scene.study.
-      name: response.name, backend: study.requested_backend === "fem" ? "fem" : "fdm", device: "cpu", precision: "double",
-      replace_current: false, output_storage: selected as OutputStorageSettings,
-    });
+    created = await api.sessions.create(createPayload);
   } catch (error) {
     // If project-embedded storage paths are rejected by the target server's
     // data-root policy (400/403), fall back once to the server's default output storage.
@@ -168,14 +247,19 @@ async function activateProjectScene(
     ) {
       sessionCreateKnown();
       selected = await resolveDefaultServerStorage(api, response.name, assertCurrent);
-      scene.study = { ...study, output_storage: selected };
+      scene.study = {
+        ...study,
+        requested_device: requestedDevice,
+        requested_precision: requestedPrecision,
+        output_storage: selected,
+      };
       storageFallbackReason =
         "Saved output directories were outside this server's allowed storage root and were reset to server defaults.";
       beforeSessionCreate();
       try {
         created = await api.sessions.create({
-          name: response.name, backend: study.requested_backend === "fem" ? "fem" : "fdm", device: "cpu", precision: "double",
-          replace_current: false, output_storage: selected as OutputStorageSettings,
+          ...createPayload,
+          output_storage: selected as OutputStorageSettings,
         });
       } catch (retryError) {
         if (retryError instanceof ControlRoomApiError && (retryError.status === 400 || retryError.status === 409)) sessionCreateKnown();
@@ -188,37 +272,72 @@ async function activateProjectScene(
     }
   }
   sessionCreateKnown();
-  if (storageFallbackReason) {
-    toast.warning("Output storage adjusted for server", storageFallbackReason);
+  let commitDispatched = false;
+  let createdScope: string | undefined;
+  try {
+    assertCurrent();
+    const activeBeforeCreate =
+      typeof api.getActiveSessionId === "function" ? api.getActiveSessionId() : null;
+    const routeExplicitSessionId =
+      createNewSlot ||
+      (activeBeforeCreate !== null && activeBeforeCreate !== created.session_id);
+    const statusOptions = routeExplicitSessionId
+      ? { sessionId: created.session_id }
+      : undefined;
+    const [collection, status] = await Promise.all([
+      api.sessions.list(),
+      api.sessions.current.status(statusOptions),
+    ]);
+    assertCurrent();
+    const identity = confirmedSessionResourceIdentity(
+      sessionResourceIdentityFromStatus(status),
+      collection,
+      routeExplicitSessionId ? created.session_id : undefined,
+    );
+    if (api.resourceCacheScope !== apiScope || identity?.sessionId !== created.session_id) throw new Error("Created workspace identity is unconfirmed. Import will not be retried.");
+    const scope = sessionRequestScopeKey(identity);
+    if (!scope) throw new Error("The created workspace has no request scope.");
+    createdScope = scope;
+    const requestOptions = routeExplicitSessionId
+      ? { sessionScopeKey: scope, sessionId: created.session_id }
+      : { sessionScopeKey: scope };
+    const current = await api.model.scene(requestOptions);
+    assertCurrent();
+    if (typeof current.revision !== "number" || !Number.isSafeInteger(current.revision)) throw new Error("The created scene revision is unavailable.");
+    const binding = createProjectAuthoringSessionBinding(
+      api,
+      response.project_id,
+      created.session_id,
+      routeExplicitSessionId ? { routeExplicitSessionId: true } : undefined,
+    );
+    await binding.verifyCurrent();
+    assertCurrent();
+    // Scene and selected storage passed the bounded JSON validator above.
+    commitDispatched = true;
+    const committed = await api.model.commitTransaction(
+      { kind: "replace_scene", base_revision: current.revision, scene: scene as JsonObject },
+      requestOptions,
+    );
+    assertCurrent();
+    await binding.verifyCurrent();
+    assertCurrent();
+    if (committed.transaction_kind !== "replace_scene" || committed.scene_revision !== current.revision + 1) throw new Error("Unexpected scene revision. Import will not be retried.");
+    if (storageFallbackReason) {
+      toast.warning("Output storage adjusted for server", storageFallbackReason);
+    }
+    return {
+      binding,
+      publication: {
+        sessionId: created.session_id,
+        committedSceneRevision: committed.scene_revision,
+      },
+    };
+  } catch (error) {
+    if (!commitDispatched) {
+      await cleanupUncommittedScratchSession(api, created.session_id, createdScope);
+    }
+    throw error;
   }
-  assertCurrent();
-  const revision = `session:${created.session_id}`;
-  kernel.resources.invalidate(SESSIONS_PATH, revision);
-  kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
-  kernel.resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
-  const [collection, status] = await Promise.all([api.sessions.list(), api.sessions.current.status()]);
-  assertCurrent();
-  const identity = confirmedSessionResourceIdentity(sessionResourceIdentityFromStatus(status), collection);
-  if (api.resourceCacheScope !== apiScope || identity?.sessionId !== created.session_id) throw new Error("Created workspace identity is unconfirmed. Import will not be retried.");
-  const scope = sessionRequestScopeKey(identity);
-  if (!scope) throw new Error("The created workspace has no request scope.");
-  const options = { sessionScopeKey: scope };
-  const current = await api.model.scene(options);
-  assertCurrent();
-  if (typeof current.revision !== "number" || !Number.isSafeInteger(current.revision)) throw new Error("The created scene revision is unavailable.");
-  const binding = createProjectAuthoringSessionBinding(api, response.project_id, created.session_id);
-  await binding.verifyCurrent();
-  assertCurrent();
-  // Scene and selected storage passed the bounded JSON validator above.
-  const committed = await api.model.commitTransaction({ kind: "replace_scene", base_revision: current.revision, scene: scene as JsonObject }, options);
-  assertCurrent();
-  await binding.verifyCurrent();
-  assertCurrent();
-  if (committed.transaction_kind !== "replace_scene" || committed.scene_revision !== current.revision + 1) throw new Error("Unexpected scene revision. Import will not be retried.");
-  kernel.resources.invalidate(MODEL_SCENE_PATH, String(committed.scene_revision));
-  kernel.resources.invalidate(MODEL_READINESS_PATH, String(committed.scene_revision));
-  kernel.resources.invalidate(MODEL_SCRIPT_PATH, String(committed.scene_revision));
-  return binding;
 }
 
 type ProjectActivationContext = Pick<CommandContext,
@@ -240,8 +359,9 @@ export async function openAndActivateAuthoringProject(
     assertTransition();
     if (!context.api || context.api.resourceCacheScope !== apiScope) throw new Error("The API connection changed; opening was stopped.");
   };
+  let publication: ActivatedSessionPublication | null = null;
   try {
-    return await controller.open(source, async (response, beforeSessionCreate, sessionCreateKnown) => {
+    const opened = await controller.open(source, async (response, beforeSessionCreate, sessionCreateKnown) => {
       const { api, resources, pendingForms: registry, runtimeContext } = context;
       if (!api || !resources || !registry) throw new Error("Authoring activation services are unavailable. The archive is retained.");
       const guard = await registry.prepareTransition({ applyPendingChanges: false });
@@ -259,10 +379,16 @@ export async function openAndActivateAuthoringProject(
         assertCurrent();
         if (collection.sessions.some((session) => session.current)) throw new Error("Close the current workspace before opening this authoring project.");
       };
-      return activateProjectScene({ api, resources, runtimeContext }, {
+      const activated = await activateProjectScene({ api, resources, runtimeContext }, {
         project_id: response.project_id, name: response.name, scene_document: response.authoring_scene_document,
       }, { assertCurrent, ensureEmpty, beforeSessionCreate, sessionCreateKnown });
+      publication = activated.publication;
+      return activated.binding;
     }, { assertCurrent, finalize: () => { assertCurrent(); finalizeTransition(); } });
+    if (publication && context.api && context.resources) {
+      publishActivatedSession({ api: context.api, resources: context.resources }, publication);
+    }
+    return opened;
   } finally {
     release();
   }
@@ -287,8 +413,9 @@ export async function openAndActivateServerProject(
     assertTransition();
     if (!context.api || context.api.resourceCacheScope !== apiScope) throw new Error("The API connection changed; opening was stopped.");
   };
+  let publication: ActivatedSessionPublication | null = null;
   try {
-    return await controller.openFromServerPath(source, async (response, beforeSessionCreate, sessionCreateKnown) => {
+    const opened = await controller.openFromServerPath(source, async (response, beforeSessionCreate, sessionCreateKnown) => {
       const { api, resources, pendingForms: registry, runtimeContext } = context;
       if (!api || !resources || !registry) throw new Error("Authoring activation services are unavailable. The archive is retained.");
       const guard = await registry.prepareTransition({ applyPendingChanges: false });
@@ -306,10 +433,16 @@ export async function openAndActivateServerProject(
         assertCurrent();
         if (collection.sessions.some((session) => session.current)) throw new Error("Close the current workspace before opening this authoring project.");
       };
-      return activateProjectScene({ api, resources, runtimeContext }, {
+      const activated = await activateProjectScene({ api, resources, runtimeContext }, {
         project_id: response.project_id, name: response.name, scene_document: response.authoring_scene_document,
       }, { assertCurrent, ensureEmpty, beforeSessionCreate, sessionCreateKnown });
+      publication = activated.publication;
+      return activated.binding;
     }, { assertCurrent, finalize: () => { assertCurrent(); finalizeTransition(); } });
+    if (publication && context.api && context.resources) {
+      publishActivatedSession({ api: context.api, resources: context.resources }, publication);
+    }
+    return opened;
   } finally {
     release();
   }

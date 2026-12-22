@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shar
 import { buildTemplateProjectSource } from "../model/scriptProject";
 import { startScreenStore } from "../model/startScreenState";
 import { STUDY_TEMPLATES, estimateFor } from "../model/templates";
+import type { SolverKind } from "../model/types";
 import { CreateProjectAction } from "../ui/CreateProjectAction";
 import { useLibraryPreferences } from "./libraryPreferences";
 import { LibraryHeader, StudyModel, studyById } from "./LibraryStudy";
@@ -19,15 +20,20 @@ import { EstimateHelp, FavoriteStudy, StudyDetails, type TemplatesSectionProps }
 import { matchStudy, orderStudies, studyCaption } from "./TemplatesSection.model";
 
 const methods = [
-  { label: "All", value: "all" }, { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
+  { label: "Default", value: "all" }, { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
+] as const;
+
+const cardSolversOptions = [
+  { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
 ] as const;
 
 export function TemplatesSection(props: TemplatesSectionProps) {
-  const { selectedTemplateId } = useSyncExternalStore(
+  const { selectedTemplateId, selectedTemplateSolver } = useSyncExternalStore(
     startScreenStore.subscribe, startScreenStore.getSnapshot, startScreenStore.getServerSnapshot,
   );
   const { favorites } = useLibraryPreferences();
   const [method, setMethod] = useState<(typeof methods)[number]["value"]>("all");
+  const [cardSolvers, setCardSolvers] = useState<Readonly<Record<string, SolverKind>>>({});
   const [query, setQuery] = useState("");
   const [onlySaved, setOnlySaved] = useState(false);
   const [sort, setSort] = useState("featured");
@@ -35,10 +41,14 @@ export function TemplatesSection(props: TemplatesSectionProps) {
   const container = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef<string | null>(null);
   const selected = selectedTemplateId ? studyById(selectedTemplateId) : undefined;
+  const globalSolver: SolverKind | null = method === "all" ? null : method;
   const studies = STUDY_TEMPLATES.filter((study) =>
-    (method === "all" || study.solver === method) &&
     (!onlySaved || favorites.includes(study.id)) && matchStudy(study, query),
-  ).sort((a, b) => orderStudies(a, b, sort));
+  ).sort((a, b) => orderStudies(a, b, sort, globalSolver));
+
+  function solverFor(studyId: string, fallback: SolverKind): SolverKind {
+    return cardSolvers[studyId] ?? globalSolver ?? fallback;
+  }
 
   useEffect(() => {
     if (selected) {
@@ -71,6 +81,7 @@ export function TemplatesSection(props: TemplatesSectionProps) {
         {selected ? (
           <StudyDetails
             {...props}
+            initialSolver={selectedTemplateSolver ?? solverFor(selected.id, selected.solver)}
             key={selected.id}
             onBack={() => {
               restoreFocus.current = selected.id;
@@ -81,13 +92,19 @@ export function TemplatesSection(props: TemplatesSectionProps) {
           />
         ) : (
           <>
-            <LibraryHeader title="Templates" description="Start from a reference study or inspect its Python script.">
+            <LibraryHeader
+              title="Templates"
+              description="Start from a reference study in FDM or FEM, or inspect its Python script."
+            >
               <EstimateHelp />
             </LibraryHeader>
             <search aria-label="Filter study templates" className="fm-library-tools">
               <SegmentedControl
-                aria-label="Filter templates by solver"
-                onValueChange={setMethod}
+                aria-label="Template discretization method"
+                onValueChange={(next) => {
+                  setMethod(next);
+                  setCardSolvers({});
+                }}
                 options={methods}
                 value={method}
               />
@@ -131,7 +148,10 @@ export function TemplatesSection(props: TemplatesSectionProps) {
               </Select>
             </search>
             <div className="fm-library-between fm-library-caption">
-              <span role="status">{studies.length} of {STUDY_TEMPLATES.length} studies</span>
+              <span role="status">
+                {studies.length} of {STUDY_TEMPLATES.length} studies
+                {globalSolver ? ` · configured for ${globalSolver}` : " · FDM & FEM available"}
+              </span>
               <span>{props.compute ? "Host estimates where available · RTX 4090 reference" : "Time and VRAM estimated on RTX 4090"}</span>
             </div>
             {studies.length === 0 ? (
@@ -141,6 +161,7 @@ export function TemplatesSection(props: TemplatesSectionProps) {
                 <p>{onlySaved ? "Use the star to save a template here." : "Try a material, solver type or shorter search term."}</p>
                 <Button onClick={() => {
                   setMethod("all");
+                  setCardSolvers({});
                   setOnlySaved(false);
                   setSort("featured");
                   setQuery("");
@@ -150,20 +171,35 @@ export function TemplatesSection(props: TemplatesSectionProps) {
             ) : (
               <div className="fm-library-cards">
                 {studies.map((study, index) => {
-                  const estimate = estimateFor(study, props.compute);
+                  const activeSolver = solverFor(study.id, study.solver);
+                  const estimate = estimateFor(study, props.compute, activeSolver);
                   return (
                     <article className="fm-library-panel fm-library-card" key={study.id}>
-                      <StudyModel showSolver study={study} />
+                      <StudyModel showSolver solver={activeSolver} study={study} />
                       <h2>
                         <button
                           className="fm-library-target"
                           id={`fm-start-template-${study.id}`}
-                          onClick={() => startScreenStore.setSelectedTemplate(study.id)}
+                          onClick={() => startScreenStore.setSelectedTemplate(study.id, activeSolver)}
                           onKeyDown={(event) => moveFocus(event, index)}
                           type="button"
                         >{study.name}</button>
                       </h2>
                       <p>{studyCaption(study)}</p>
+                      <div className="fm-library-card__solver">
+                        <SegmentedControl
+                          aria-label={`Discretization for ${study.name}`}
+                          className="fm-library-card__solver-control"
+                          onValueChange={(nextSolver) =>
+                            setCardSolvers((current) => ({ ...current, [study.id]: nextSolver }))
+                          }
+                          options={cardSolversOptions}
+                          value={activeSolver}
+                        />
+                        {activeSolver === study.solver ? (
+                          <span className="fm-library-hint">Recommended</span>
+                        ) : null}
+                      </div>
                       <FavoriteStudy saved={favorites.includes(study.id)} study={study} />
                       <footer className="fm-library-between">
                         <Tooltip>
@@ -176,10 +212,13 @@ export function TemplatesSection(props: TemplatesSectionProps) {
                         </Tooltip>
                         <CreateProjectAction
                           className="fm-library-use"
+                          compute={props.compute}
                           creator={props.projectCreator ?? null}
+                          initialSolver={activeSolver}
                           label="Use template"
                           size="sm"
-                          source={buildTemplateProjectSource(study)}
+                          source={buildTemplateProjectSource(study, activeSolver)}
+                          template={study}
                           variant="secondary"
                         />
                       </footer>

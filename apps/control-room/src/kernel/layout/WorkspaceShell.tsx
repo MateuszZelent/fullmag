@@ -18,7 +18,6 @@ import { InstanceTabFrames } from "./InstanceTabFrames";
 import { InstanceTabStrip } from "./InstanceTabStrip";
 import { useEmbeddedInstanceTab, useInstanceTabs } from "./instanceTabs";
 import { RemoteBackendWorkspaceHost } from "./RemoteBackendWorkspaceHost";
-import { ScriptImportBanner } from "./ScriptImportBanner";
 import { useSessionPreviewSelection } from "./sessionPreviewSelection";
 import { TabRouteSync } from "./TabRouteSync";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
@@ -86,7 +85,6 @@ export function WorkspaceShell() {
     >
       {embedded ? null : <TabRouteSync />}
       {embedded ? null : <InstanceTabStrip />}
-      <ScriptImportBanner />
       <div className="fm-instance-stage">
         {remoteInFront ? (
           <RemoteBackendWorkspaceHost key={activeRemote.id} connection={activeRemote} />
