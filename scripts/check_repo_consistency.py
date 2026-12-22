@@ -10,7 +10,6 @@ ACTIVE_TEXT_FILES = [
     ROOT / "AGENTS.md",
     ROOT / "readme.md",
     ROOT / "docs",
-    ROOT / "apps" / "web" / "app" / "page.tsx",
     ROOT / "crates" / "fullmag-cli" / "src" / "main.rs",
     ROOT / ".agents",
     ROOT / ".github",

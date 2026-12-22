@@ -1560,7 +1560,7 @@ class Eigenmodes:
     bias_field_sweep: BiasFieldSweep | None = None
     mode_tracking: ModeTracking | ParametricModeTracking | None = None
     normalization: str = "unit_l2"
-    damping_policy: str = "include"
+    damping_policy: str = "ignore"
     spin_wave_bc: SpinWaveBoundarySpec = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FemEigenSolverPolicy | None = None

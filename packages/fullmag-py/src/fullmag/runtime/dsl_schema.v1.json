@@ -10274,8 +10274,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "include",
-          "default_repr": "'include'",
+          "default": "ignore",
+          "default_repr": "'ignore'",
           "kind": "positional_or_keyword",
           "meaning": "Damping treatment",
           "name": "damping_policy",
@@ -56477,6 +56477,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "132c1c1326da21b4802aa64707e1b30b18e66f98a90d766e879fa0e5b15ec007",
+  "schema_sha256": "8cbe0470136bd311735ad6eee43b78a4413fe217988c96adc743e9202f20fde2",
   "schema_version": "dsl_schema.v1"
 }

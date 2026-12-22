@@ -2,6 +2,7 @@ import type { CommandContext, CommandResult } from "@/kernel/commands/commandTyp
 import { homeView, type HomeSection } from "@/kernel/layout/homeView";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 
+import type { SolverKind } from "./types";
 import type { WorkspaceItemId } from "./workspaceItems";
 
 export type StartSection = HomeSection;
@@ -33,6 +34,8 @@ export interface StartScreenSnapshot {
   readonly openScriptNonce: number;
   /** The gallery card shown in the inspector while on Templates. */
   readonly selectedTemplateId: string | null;
+  /** Optional solver preselected when inspecting a template (FDM or FEM). */
+  readonly selectedTemplateSolver: SolverKind | null;
   /** Bumped by palette commands so the mounted list can react without props. */
   readonly searchFocusNonce: number;
   readonly rebuildNonce: number;
@@ -56,6 +59,7 @@ const INITIAL_SNAPSHOT: StartScreenSnapshot = {
   selectedResultId: null,
   openScriptNonce: 0,
   selectedTemplateId: null,
+  selectedTemplateSolver: null,
   searchFocusNonce: 0,
   rebuildNonce: 0,
   focusListNonce: 0,
@@ -128,9 +132,22 @@ class StartScreenStore {
     this.publish({ ...this.snapshot, rebuildNonce: this.snapshot.rebuildNonce + 1 });
   }
 
-  setSelectedTemplate(selectedTemplateId: string | null): void {
-    if (this.snapshot.selectedTemplateId === selectedTemplateId) return;
-    this.publish({ ...this.snapshot, selectedTemplateId });
+  setSelectedTemplate(
+    selectedTemplateId: string | null,
+    selectedTemplateSolver: SolverKind | null = null,
+  ): void {
+    const nextSolver = selectedTemplateId === null ? null : selectedTemplateSolver;
+    if (
+      this.snapshot.selectedTemplateId === selectedTemplateId &&
+      this.snapshot.selectedTemplateSolver === nextSolver
+    ) {
+      return;
+    }
+    this.publish({
+      ...this.snapshot,
+      selectedTemplateId,
+      selectedTemplateSolver: nextSolver,
+    });
   }
 
   /** Selecting a project clears a script or result selection: the inspector shows one item. */

@@ -15,6 +15,7 @@ import type {
   ReleaseQualificationGateEntry,
   ReleaseQualificationReceiptV1,
   ScenarioVersionRecord,
+  StudyVariantConfigRecord,
   VisualHygieneVerdict,
 } from "@testlab/contracts";
 
@@ -48,6 +49,7 @@ export interface BlockedReleaseGateItem {
   readonly reason: string;
   readonly detail: string;
   readonly missing_lanes: readonly ExecutionLane[];
+  readonly missing_variants?: readonly string[];
 }
 
 export interface ReleaseQualificationEvaluation {
@@ -261,17 +263,22 @@ export function verifyReleaseQualificationReceiptSignature(
   }
 }
 
-function resolveRequiredSolverLanes(version: ScenarioVersionRecord): ExecutionLane[] {
-  const enabledFullmagVariants = (version.default_variants ?? []).filter(
+function resolveVariantLane(variant: StudyVariantConfigRecord): ExecutionLane {
+  const disc = variant.spec.discretization === "fem" ? "fem" : "fdm";
+  const dev = variant.spec.device === "gpu" ? "gpu" : "cpu";
+  return `${disc}_${dev}` as ExecutionLane;
+}
+
+function resolveEnabledFullmagVariants(version: ScenarioVersionRecord): StudyVariantConfigRecord[] {
+  return (version.default_variants ?? []).filter(
     (v) => v.enabled !== false && v.spec?.engine !== "mumax3",
   );
+}
+
+function resolveRequiredSolverLanes(version: ScenarioVersionRecord): ExecutionLane[] {
+  const enabledFullmagVariants = resolveEnabledFullmagVariants(version);
   if (enabledFullmagVariants.length > 0) {
-    const mapped: ExecutionLane[] = enabledFullmagVariants.map((v) => {
-      const disc = v.spec.discretization === "fem" ? "fem" : "fdm";
-      const dev = v.spec.device === "gpu" ? "gpu" : "cpu";
-      return `${disc}_${dev}` as ExecutionLane;
-    });
-    return deduplicateLanes(mapped);
+    return deduplicateLanes(enabledFullmagVariants.map(resolveVariantLane));
   }
   if (
     version.requested_lane &&
@@ -303,15 +310,95 @@ function resolveRunEffectiveLane(run: LabRunRecord): ExecutionLane | null {
   return null;
 }
 
-function isVisualHygieneAcceptable(hygiene: VisualHygieneVerdict | null | undefined): boolean {
-  if (hygiene === "failed") return false;
+function doesRunMatchRequiredVariant(
+  run: LabRunRecord,
+  variant: StudyVariantConfigRecord,
+  sameLaneSiblings: readonly StudyVariantConfigRecord[],
+): boolean {
+  const expectedLane = resolveVariantLane(variant);
+  if (resolveRunEffectiveLane(run) !== expectedLane) {
+    return false;
+  }
+
+  const expectedVariantId = variant.variant_id?.trim() || variant.spec?.variant_id?.trim() || null;
+  const runVariantId = run.requested_solver_spec?.variant_id?.trim() || null;
+  if (runVariantId && expectedVariantId && runVariantId !== expectedVariantId) {
+    return false;
+  }
+
+  const runPrecision =
+    run.resolved_solver_spec?.precision ??
+    run.requested_solver_spec?.precision ??
+    run.precision ??
+    null;
+  if (variant.spec.precision && runPrecision && runPrecision !== variant.spec.precision) {
+    return false;
+  }
+
+  const expectedFemDemag = variant.spec.fem_demag ?? null;
+  const runFemDemag =
+    run.resolved_solver_spec?.fem_demag ??
+    run.requested_solver_spec?.fem_demag ??
+    null;
+  if (variant.spec.discretization === "fem" && expectedFemDemag && runFemDemag && runFemDemag !== expectedFemDemag) {
+    return false;
+  }
+
+  // When multiple enabled variants share the same lane (e.g. fdm-gpu-fp64 + fdm-gpu-fp32
+  // or fem-cpu-robin + fem-cpu-fk), require explicit variant_id or distinguishing spec fields
+  // so a single untagged lane run can never satisfy multiple distinct variants.
+  if (sameLaneSiblings.length > 1 && !(runVariantId && expectedVariantId && runVariantId === expectedVariantId)) {
+    const siblingsDifferInPrecision = sameLaneSiblings.some(
+      (other) => other !== variant && other.spec.precision !== variant.spec.precision,
+    );
+    if (siblingsDifferInPrecision && !runPrecision) {
+      return false;
+    }
+    const siblingsDifferInFemDemag = sameLaneSiblings.some(
+      (other) => other !== variant && (other.spec.fem_demag ?? null) !== expectedFemDemag,
+    );
+    if (siblingsDifferInFemDemag && !runFemDemag) {
+      return false;
+    }
+    const hasSpecEquivalentSibling = sameLaneSiblings.some(
+      (other) =>
+        other !== variant &&
+        other.spec.precision === variant.spec.precision &&
+        (other.spec.fem_demag ?? null) === expectedFemDemag,
+    );
+    if (hasSpecEquivalentSibling) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function scenarioRequiresVisualGuardian(version: ScenarioVersionRecord): boolean {
+  const policy = version.ui_guardian_policy;
+  if (!policy) return false;
   return (
-    hygiene === null ||
-    hygiene === undefined ||
-    hygiene === "clean" ||
-    hygiene === "warning" ||
-    hygiene === "not_applicable"
+    policy.quick_on_every_stage === true ||
+    (Array.isArray(policy.full_matrix_stages) && policy.full_matrix_stages.length > 0)
   );
+}
+
+function isVisualHygieneAcceptable(
+  hygiene: VisualHygieneVerdict | null | undefined,
+  options?: {
+    readonly failOnWarning?: boolean;
+    readonly requiresGuardian?: boolean;
+  },
+): boolean {
+  if (hygiene === "failed") return false;
+  if (hygiene === "warning") {
+    return options?.failOnWarning !== true;
+  }
+  if (hygiene === "clean") return true;
+  if (hygiene === "not_applicable" || hygiene === null || hygiene === undefined) {
+    return options?.requiresGuardian !== true;
+  }
+  return false;
 }
 
 export function evaluateReleaseQualification(
@@ -395,12 +482,24 @@ export function evaluateReleaseQualification(
       }
       const latestAttempt = latest.attempts[latest.attempts.length - 1] ?? null;
       const effectiveHygiene = latest.visual_hygiene ?? latestAttempt?.visual_hygiene ?? null;
-      if (!isVisualHygieneAcceptable(effectiveHygiene)) {
+      const failOnWarning = version.ui_guardian_policy?.fail_on_warning === true;
+      const requiresGuardian = scenarioRequiresVisualGuardian(version);
+      if (!isVisualHygieneAcceptable(effectiveHygiene, { failOnWarning, requiresGuardian })) {
+        const reason =
+          effectiveHygiene === "failed"
+            ? "VISUAL_HYGIENE_FAILED"
+            : effectiveHygiene === "warning"
+              ? "VISUAL_HYGIENE_WARNING_ESCALATED"
+              : "VISUAL_HYGIENE_MISSING";
+        const detail =
+          reason === "VISUAL_HYGIENE_MISSING"
+            ? `Scenariusz wymaga polityki GuardianSuite, ale przebieg UI '${latest.lab_run_id}' zwrócił visual_hygiene = '${String(effectiveHygiene)}'.`
+            : `Strażnik jakości wizualnej UI zgłosił visual_hygiene = '${String(effectiveHygiene)}'.`;
         blockedGates.push({
           scenario_id: scenario.scenario_id,
           version_id: version.version_id,
-          reason: "VISUAL_HYGIENE_FAILED",
-          detail: `Strażnik jakości wizualnej UI zgłosił visual_hygiene = '${String(effectiveHygiene)}'.`,
+          reason,
+          detail,
           missing_lanes: [],
         });
         continue;
@@ -422,36 +521,81 @@ export function evaluateReleaseQualification(
     }
 
     if (version.target === "fullmag-solver") {
+      const enabledVariants = resolveEnabledFullmagVariants(version);
       const requiredLanes = resolveRequiredSolverLanes(version);
-      const requiresStrictFidelity = version.source_kind === "mx3" || requiredLanes.length > 1;
-      const missingLanes: ExecutionLane[] = [];
+      const requiresStrictFidelity =
+        version.source_kind === "mx3" || enabledVariants.length > 1 || requiredLanes.length > 1;
+      const missingLanesRaw: ExecutionLane[] = [];
+      const missingVariants: string[] = [];
       const badReasons: string[] = [];
       const winningRuns: LabRunRecord[] = [];
 
-      for (const reqLane of requiredLanes) {
-        const laneRun = candidateRuns.find((r) => resolveRunEffectiveLane(r) === reqLane);
-        if (!laneRun) {
-          missingLanes.push(reqLane);
-          continue;
+      if (enabledVariants.length > 0) {
+        const variantsByLane = new Map<ExecutionLane, StudyVariantConfigRecord[]>();
+        for (const variant of enabledVariants) {
+          const lane = resolveVariantLane(variant);
+          const group = variantsByLane.get(lane) ?? [];
+          group.push(variant);
+          variantsByLane.set(lane, group);
         }
-        if (laneRun.verdict !== "passed") {
-          missingLanes.push(reqLane);
-          badReasons.push(`${reqLane}:verdict=${String(laneRun.verdict)}`);
-          continue;
+
+        for (const variant of enabledVariants) {
+          const reqLane = resolveVariantLane(variant);
+          const variantLabel = variant.variant_id?.trim() || variant.spec?.variant_id?.trim() || reqLane;
+          const sameLaneSiblings = variantsByLane.get(reqLane) ?? [variant];
+          const variantRun = candidateRuns.find((r) =>
+            doesRunMatchRequiredVariant(r, variant, sameLaneSiblings),
+          );
+          if (!variantRun) {
+            missingLanesRaw.push(reqLane);
+            missingVariants.push(variantLabel);
+            continue;
+          }
+          if (variantRun.verdict !== "passed") {
+            missingLanesRaw.push(reqLane);
+            missingVariants.push(variantLabel);
+            badReasons.push(`${variantLabel}(${reqLane}):verdict=${String(variantRun.verdict)}`);
+            continue;
+          }
+          const fid: FidelityStatusKind | null = variantRun.fidelity_status ?? null;
+          const fidelityOk = requiresStrictFidelity
+            ? fid === "verified"
+            : fid === "verified" || fid === "not_applicable" || fid === null;
+          if (!fidelityOk) {
+            missingLanesRaw.push(reqLane);
+            missingVariants.push(variantLabel);
+            badReasons.push(`${variantLabel}(${reqLane}):fidelity_status=${String(fid)}`);
+            continue;
+          }
+          winningRuns.push(variantRun);
         }
-        const fid: FidelityStatusKind | null = laneRun.fidelity_status ?? null;
-        const fidelityOk = requiresStrictFidelity
-          ? fid === "verified"
-          : fid === "verified" || fid === "not_applicable" || fid === null;
-        if (!fidelityOk) {
-          missingLanes.push(reqLane);
-          badReasons.push(`${reqLane}:fidelity_status=${String(fid)}`);
-          continue;
+      } else {
+        for (const reqLane of requiredLanes) {
+          const laneRun = candidateRuns.find((r) => resolveRunEffectiveLane(r) === reqLane);
+          if (!laneRun) {
+            missingLanesRaw.push(reqLane);
+            continue;
+          }
+          if (laneRun.verdict !== "passed") {
+            missingLanesRaw.push(reqLane);
+            badReasons.push(`${reqLane}:verdict=${String(laneRun.verdict)}`);
+            continue;
+          }
+          const fid: FidelityStatusKind | null = laneRun.fidelity_status ?? null;
+          const fidelityOk = requiresStrictFidelity
+            ? fid === "verified"
+            : fid === "verified" || fid === "not_applicable" || fid === null;
+          if (!fidelityOk) {
+            missingLanesRaw.push(reqLane);
+            badReasons.push(`${reqLane}:fidelity_status=${String(fid)}`);
+            continue;
+          }
+          winningRuns.push(laneRun);
         }
-        winningRuns.push(laneRun);
       }
 
-      if (missingLanes.length > 0 || winningRuns.length === 0) {
+      const missingLanes = deduplicateLanes(missingLanesRaw);
+      if (missingLanes.length > 0 || missingVariants.length > 0 || winningRuns.length === 0) {
         blockedGates.push({
           scenario_id: scenario.scenario_id,
           version_id: version.version_id,
@@ -461,9 +605,12 @@ export function evaluateReleaseQualification(
               : "MISSING_REQUIRED_SOLVER_LANES",
           detail:
             badReasons.length > 0
-              ? `Niezaliczone tory solvera: ${badReasons.join(", ")}.`
-              : `Brak kwalifikacji na wymaganych torach solvera: ${missingLanes.join(", ")}.`,
+              ? `Niezaliczone warianty/tory solvera: ${badReasons.join(", ")}.`
+              : missingVariants.length > 0
+                ? `Brak kwalifikacji dla wymaganych wariantów solvera: ${missingVariants.join(", ")}.`
+                : `Brak kwalifikacji na wymaganych torach solvera: ${missingLanes.join(", ")}.`,
           missing_lanes: missingLanes,
+          ...(missingVariants.length > 0 ? { missing_variants: missingVariants } : {}),
         });
         continue;
       }

@@ -141,12 +141,6 @@ docker build --build-context ci-scripts=./scripts/ci --target test --progress=pl
 
 # Realne testy wykonawcy solvera (Python + telemetry.jsonl multi-GPU + weryfikator portalu)
 docker build --target test --progress=plain -f testlab/deploy/Dockerfile.solver testlab
-
-# Odbiór E2E Etapu 2 przeciwko uruchomionemu stosowi Compose
-node testlab/deploy/verify-stage2-e2e.mjs
-
-# Odbiór E2E Etapu 3 (CLI validate/publish/draft/session dla Codex i Gemini, 3x kwalifikacja, diff, aktywacja, rollback)
-docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
 Test przesyłania artefaktów w etapie `test` portalu wysyła plik 128 MiB
@@ -348,4 +342,4 @@ usunięcie konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w st
 - `workers/solver/` — wykonawca `runner-solver` (`ProcessSolverTargetAdapter`, izolowane `scenario.py`, bez przekazywania poświadczeń)
 - `workers/ui/` — wykonawca `runner-ui` (`PlaywrightUiExecutor` + `HttpUiTargetObserverAdapter`, Chromium bez retry, `trace.zip`, wiązanie `target_execution_id`)
 - `targets/neutral-app/` — neutralna aplikacja testowa (`target-app.internal`) dla odbioru `interface_only` i `interface_and_solver`
-- `deploy/` — `compose.yaml`, `Dockerfile.portal`, `Dockerfile.solver`, `Dockerfile.runner-ui`, `Dockerfile.target-app`, `verify-live-portal.mjs`, `verify-stage2-e2e.mjs`, `verify-stage3-e2e.mjs`
+- `deploy/` — `compose.yaml`, `Dockerfile.portal`, `Dockerfile.solver`, `Dockerfile.runner-ui`, `Dockerfile.target-app`, `verify-portal-browser.mjs`

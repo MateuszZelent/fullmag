@@ -1480,6 +1480,28 @@ pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
             }
         }
     }
+    if dir.join("fullmag-study-manifest.v1.json").is_file() {
+        return true;
+    }
+    for cube_root in [
+        dir.to_path_buf(),
+        dir.join("parametric_cubes"),
+        dir.join("results"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&cube_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zarr"))
+                    && path.join("fullmag-study-manifest.v1.json").is_file()
+                {
+                    return true;
+                }
+            }
+        }
+    }
     false
 }
 

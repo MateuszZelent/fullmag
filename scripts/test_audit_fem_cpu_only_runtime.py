@@ -89,7 +89,6 @@ class ConfigurationAuditTests(unittest.TestCase):
 class RepositoryContractTests(unittest.TestCase):
     def write_repository(self, root: Path) -> None:
         (root / "docker/fem-cpu").mkdir(parents=True)
-        (root / "docs/superpowers/plans").mkdir(parents=True)
         (root / "scripts").mkdir(parents=True)
         (root / "backends/fem").mkdir(parents=True)
         (root / "docker/fem-cpu/Dockerfile").write_text(
@@ -122,9 +121,6 @@ class RepositoryContractTests(unittest.TestCase):
                 for name in GOOD_RECIPE_NAMES
             ),
             encoding="utf-8",
-        )
-        (root / "docs/superpowers/plans/2026-07-16-fem-oersted-conservative-current-direct-and-mixed.md").write_text(
-            "plan with CPU-only managed verification lane\n", encoding="utf-8"
         )
         (root / "scripts/run_fem_cpu_only_contract.sh").write_text(
             "FULLMAG_OET0_DISABLE_MPI=1\n"

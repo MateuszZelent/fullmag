@@ -3585,9 +3585,18 @@ fn prepare_live_accepted_with_session_dir(
                 "accepted_frequency_response_unsupported", error);
             crate::accepted_fem_frequency_response_worker::validate_plan_scope(problem, execution_plan, device)
                 .map_err(|error| unsupported(error.to_string()))?;
+            let expected_native_device = match device.as_str() {
+                "cpu" => Some("cpu"),
+                "gpu" => Some("gpu"),
+                _ => None,
+            };
             let resolved_fr_device =
-                crate::accepted_fem_frequency_response_worker::validate_native_runtime(problem, execution_plan)
-                    .map_err(|error| unsupported(error.to_string()))?;
+                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
+                    problem,
+                    execution_plan,
+                    expected_native_device,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
             if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
@@ -3604,7 +3613,7 @@ fn prepare_live_accepted_with_session_dir(
                 || !problem.problem_meta.seeds.is_empty()
             {
                 return Err(unsupported(
-                    "accepted driven response requires Any acceptance and its captured provided or relaxed M0, without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
+                    "accepted driven response requires Any acceptance and its captured equilibrium M0 (provided or from a preceding Relax stage), without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
             let preflight_plan_cow = if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState {

@@ -39,6 +39,7 @@ const STUDY_ADD_STAGE_COMMANDS = [
   "study.add-eigenmodes-stage",
   "study.add-frequency-response-stage",
   "study.add-save-state-stage",
+  "study.add-sweep-loop-stage",
 ];
 
 const STUDY_EXECUTION_COMMANDS = [

@@ -91,6 +91,9 @@ import {
   ANALYSIS_PARAMETRIC_CUBE_MANIFEST_PATH,
   ANALYSIS_PARAMETRIC_CUBE_MODE_FIELD_PATH,
   ANALYSIS_PARAMETRIC_CUBE_TENSOR_PATH,
+  ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH,
+  ANALYSIS_RUN_PARAMETRIC_CUBE_MODE_FIELD_PATH,
+  ANALYSIS_RUN_PARAMETRIC_CUBE_TENSOR_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_MFM_LIFT_SCAN_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
@@ -718,6 +721,7 @@ import type {
   ModeFieldOmittedByRetentionErrorPayload,
   ParametricCubeManifestResource,
   ParametricCubeModeFieldMetadata,
+  ParametricCubeRunScope,
   ParametricModeFieldQuery,
   StaleEigenModeMeshErrorPayload,
   PhysicsGraphResource,
@@ -1228,6 +1232,13 @@ function mtjSpatialFftQueryParams(query: MtjSpatialFftQuery = {}): QueryParams {
     ...(query.frequency_hz !== undefined ? { frequency_hz: query.frequency_hz } : {}),
     ...(query.window_function !== undefined ? { window_function: query.window_function } : {}),
     ...(query.source_component !== undefined ? { source_component: query.source_component } : {}),
+  };
+}
+
+function parametricRunScopeQueryParams(runScope: ParametricCubeRunScope): QueryParams {
+  return {
+    ...(runScope.folderPath ? { folder_path: runScope.folderPath } : {}),
+    ...(runScope.projectId ? { project_id: runScope.projectId } : {}),
   };
 }
 
@@ -3107,6 +3118,52 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           options,
           { dataset_id: datasetId },
           parametricModeFieldQueryParams(query),
+          (response) => ({
+            topologyHash: response.headers.get("x-fullmag-mesh-topology-hash"),
+          }),
+        ),
+      runManifest: (
+        runScope: ParametricCubeRunScope,
+        datasetId: string,
+        options?: RequestOptions,
+      ) =>
+        this.requestJson<ParametricCubeManifestResource>(
+          ANALYSIS_RUN_PARAMETRIC_CUBE_MANIFEST_PATH,
+          options,
+          {
+            path: { run_id: runScope.runId, dataset_id: datasetId },
+            query: parametricRunScopeQueryParams(runScope),
+          },
+        ),
+      runTensor: (
+        runScope: ParametricCubeRunScope,
+        datasetId: string,
+        options?: BinaryRequestOptions,
+      ) =>
+        this.requestBinaryResource<DecodedParametricCube>(
+          ANALYSIS_RUN_PARAMETRIC_CUBE_TENSOR_PATH,
+          "raw-bytes",
+          decodeParametricCubeFmpc01,
+          options,
+          { run_id: runScope.runId, dataset_id: datasetId },
+          parametricRunScopeQueryParams(runScope),
+        ),
+      runModeField: (
+        runScope: ParametricCubeRunScope,
+        datasetId: string,
+        query: ParametricModeFieldQuery,
+        options?: BinaryRequestOptions,
+      ) =>
+        this.requestBinaryResource<DecodedFieldVector, ParametricCubeModeFieldMetadata>(
+          ANALYSIS_RUN_PARAMETRIC_CUBE_MODE_FIELD_PATH,
+          "field-vector",
+          decodeFieldVector,
+          options,
+          { run_id: runScope.runId, dataset_id: datasetId },
+          {
+            ...parametricRunScopeQueryParams(runScope),
+            ...parametricModeFieldQueryParams(query),
+          },
           (response) => ({
             topologyHash: response.headers.get("x-fullmag-mesh-topology-hash"),
           }),
@@ -6794,8 +6851,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     return this.expectedApiInstance;
   }
 
-  private rewritePath(path: string): string {
-    return rewriteSessionScopedApiPath(path, this.activeSessionId);
+  private rewritePath(path: string, sessionIdOverride?: string | null): string {
+    return rewriteSessionScopedApiPath(path, sessionIdOverride ?? this.activeSessionId);
   }
 
   private requireApiInstanceCurrent(): void {
@@ -6810,7 +6867,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6825,7 +6882,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T | null> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6845,7 +6902,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<PendingJsonResourceResult<T>> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6910,7 +6967,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.POST(this.rewritePath(path) as never, {
+    const result = await this.transport.POST(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -6955,7 +7012,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -6978,7 +7035,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -7005,7 +7062,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PUT(this.rewritePath(path) as never, {
+    const result = await this.transport.PUT(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -7026,7 +7083,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       path,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -7048,7 +7105,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),

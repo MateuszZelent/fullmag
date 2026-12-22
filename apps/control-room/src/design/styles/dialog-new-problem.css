@@ -373,7 +373,8 @@
   padding-inline: var(--fm-space-3);
   font-size: 14px;
 }
-.fm-new-problem__methods [data-value="fem"] { --fm-method-color: var(--fm-solver-fem); }
+.fm-new-problem__methods [data-value="fem"],
+.fm-new-problem__methods [data-value="FEM"] { --fm-method-color: var(--fm-solver-fem); }
 .fm-new-problem__methods [data-value] svg { color: var(--fm-method-color); }
 .fm-new-problem__methods [data-value]::after {
   content: "";
@@ -402,6 +403,37 @@
   font-weight: 550;
 }
 .fm-new-problem__storage .fm-new-problem__section + .fm-new-problem__section { margin-top: var(--fm-space-5); }
+.fm-template-config__exec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--fm-space-3);
+}
+.fm-template-config__facts {
+  display: grid;
+  gap: var(--fm-space-1-5);
+  margin: 0;
+  font-size: var(--fm-font-size-xs);
+}
+.fm-template-config__facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--fm-space-2);
+}
+.fm-template-config__facts dt {
+  color: var(--fm-text-muted);
+}
+.fm-template-config__facts dd {
+  margin: 0;
+  text-align: end;
+  color: var(--fm-text-primary);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  .fm-template-config__exec-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 480px) {
   .fm-new-problem__methods [data-value] { gap: var(--fm-space-1-5); min-height: 52px; padding-inline: var(--fm-space-2); }
   .fm-new-problem__methods [data-value] svg { width: 28px; height: 28px; }

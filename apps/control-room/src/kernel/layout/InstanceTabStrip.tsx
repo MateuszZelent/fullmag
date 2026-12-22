@@ -1,12 +1,21 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { ChartSpline, ExternalLink, Globe, House, Plus, X } from "lucide-react";
+import { ChartSpline, ChevronDown, ExternalLink, Globe, House, Laptop, Plus, X } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/shared/ui/DropdownMenu";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { useKernel } from "../KernelContext";
+import { createCommandContext } from "../commands/commandContext";
 import type { SessionSummaryResource } from "../api/apiTypes";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
 import { useInstanceDiscovery } from "../resources/instanceDiscoveryResources";
@@ -31,6 +40,7 @@ import {
   useSessionPreviewSelection,
 } from "./sessionPreviewSelection";
 import { DesktopWindowFrame } from "./DesktopWindowFrame";
+import { requestNewProblemDialog } from "./NewProblemDialog";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 import { useWorkspaceFullscreen } from "./workspaceFullscreenPreference";
 
@@ -241,6 +251,30 @@ export function InstanceTabStrip() {
     }
   };
 
+  const openNewLocalSession = () => {
+    const wasRemote = remoteBackends.getSnapshot().activeRemoteId !== null;
+    if (wasRemote || tabs.activePort !== null || previewId !== null) {
+      workspaceViewGeneration.bump();
+    }
+    remoteBackends.activate(null);
+    instanceTabs.activate(null);
+    sessionPreviewSelection.select(null);
+    if (wasRemote) {
+      // Local AppMenuBar remounts on the next render after leaving a remote tab,
+      // so queue directly for mount consumption instead of firing an ephemeral bus event.
+      requestNewProblemDialog();
+      return;
+    }
+    const ctx = createCommandContext("menu", kernel, {
+      sourceDetail: "instance-tab-strip",
+    });
+    if (kernel.commands.get("workspace.new-problem")) {
+      void kernel.commands.execute("workspace.new-problem", ctx);
+    } else {
+      requestNewProblemDialog();
+    }
+  };
+
   return (
     <nav
       aria-label="Sessions"
@@ -440,18 +474,47 @@ export function InstanceTabStrip() {
               <Plus aria-hidden="true" size={13} />
             </Button>
           ) : null}
-          <Button
-            className="fm-instance-tabs__add-remote"
-            data-action="connect-remote"
-            onClick={() => remoteBackends.openDialog()}
-            size="sm"
-            title="Open a Remote session or connect to a Fullmag server"
-            type="button"
-            variant="ghost"
-          >
-            <Plus aria-hidden="true" size={12} />
-            <span>Remote</span>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                aria-label="New session"
+                className="fm-instance-tabs__new-session"
+                data-action="new-session"
+                size="sm"
+                title="Start a new local or remote session"
+                type="button"
+                variant="ghost"
+              >
+                <Plus aria-hidden="true" size={12} />
+                <span>New session</span>
+                <ChevronDown aria-hidden="true" className="fm-instance-tabs__new-session-caret" size={11} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="fm-instance-tabs__new-session-menu">
+              <DropdownMenuLabel>New session</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                data-action="new-local-session"
+                onSelect={openNewLocalSession}
+              >
+                <Laptop aria-hidden="true" size={14} />
+                <span className="fm-instance-tabs__menu-item-copy">
+                  <span className="fm-instance-tabs__menu-item-title">Local simulation</span>
+                  <span className="fm-instance-tabs__menu-item-hint">FDM or FEM workspace on this machine</span>
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                data-action="connect-remote"
+                onSelect={() => remoteBackends.openDialog()}
+              >
+                <Globe aria-hidden="true" size={14} />
+                <span className="fm-instance-tabs__menu-item-copy">
+                  <span className="fm-instance-tabs__menu-item-title">Remote session</span>
+                  <span className="fm-instance-tabs__menu-item-hint">MicroLab or direct Fullmag server</span>
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           {remote.activeRemoteId === null ? (
             <LocalWindowAction activePort={tabs.activePort} allowFullscreen={!homeOpen && previewId === null} />
           ) : null}

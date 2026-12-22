@@ -22,6 +22,8 @@ pub use hysteresis::*;
 pub use mtj::*;
 pub(crate) use parametric_cube::{
     get_parametric_cube_manifest, get_parametric_cube_mode_field, get_parametric_cube_tensor,
+    get_saved_run_parametric_cube_manifest, get_saved_run_parametric_cube_mode_field,
+    get_saved_run_parametric_cube_tensor,
 };
 pub use postprocessing::*;
 pub use response::*;

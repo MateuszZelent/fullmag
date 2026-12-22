@@ -6,7 +6,7 @@
 //! disk I/O falls behind.
 
 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-use crate::artifacts::field_unit;
+use crate::artifacts::try_field_unit;
 use crate::artifacts::{
     write_field_snapshot_artifact, write_scalar_row_with_schema,
     write_scalars_csv_header_with_schema, FieldArtifactContext, ScalarsCsvSchema,
@@ -2050,9 +2050,10 @@ impl ZarrFieldSeriesWriter {
             serde_json::Value::String(component_order.clone())
         };
         let provenance_json = crate::artifacts::artifact_provenance_json(context, provenance);
+        let unit = try_field_unit(observable).map_err(|error| error.message)?;
         let mut attrs = serde_json::json!({
             "observable": observable,
-            "unit": field_unit(observable),
+            "unit": unit,
             "axes": ["sample", "component", "cell"],
             "component_count": info.component_count,
             "component_order": component_order_json,

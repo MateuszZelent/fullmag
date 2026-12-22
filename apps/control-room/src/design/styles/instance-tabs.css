@@ -495,19 +495,49 @@
   text-transform: uppercase;
 }
 
-.fm-instance-tabs__add-remote {
+.fm-instance-tabs__new-session {
   flex: none;
+  gap: var(--fm-space-1);
   height: 26px;
   min-height: 26px;
   margin-left: var(--fm-space-1);
   padding-inline: var(--fm-space-2);
   border-radius: var(--fm-radius-pill);
   font-size: var(--fm-font-size-xs);
-  color: var(--fm-teal-text);
+  color: var(--fm-text-secondary);
 }
 
-.fm-instance-tabs__add-remote:hover {
+.fm-instance-tabs__new-session:hover,
+.fm-instance-tabs__new-session[data-state="open"] {
   color: var(--fm-text-primary);
+}
+
+.fm-instance-tabs__new-session-caret {
+  opacity: 0.72;
+}
+
+.fm-instance-tabs__new-session-menu {
+  min-width: 15.5rem;
+}
+
+.fm-instance-tabs__menu-item-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fm-instance-tabs__menu-item-title {
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  color: var(--fm-text-primary);
+  line-height: 1.25;
+}
+
+.fm-instance-tabs__menu-item-hint {
+  font-size: var(--fm-font-size-2xs);
+  color: var(--fm-text-muted);
+  line-height: 1.25;
 }
 
 /* Rounded glass surface for remote lobby, connecting, and error states so

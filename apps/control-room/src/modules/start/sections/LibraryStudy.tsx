@@ -9,11 +9,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/Tooltip";
 
 import { startScreenStore } from "../model/startScreenState";
 import { STUDY_TEMPLATES, templateScript, type StudyTemplate } from "../model/templates";
+import type { SolverKind } from "../model/types";
 import { SolverBadge } from "../ui/SolverBadge";
 import { TemplateArtwork } from "./TemplateArtwork";
 
-export function inspectStudy(id: string) {
-  startScreenStore.setSelectedTemplate(id);
+export function inspectStudy(id: string, solver?: SolverKind) {
+  startScreenStore.setSelectedTemplate(id, solver ?? null);
   startScreenStore.setSection("templates");
 }
 
@@ -22,17 +23,19 @@ export function studyById(id: string) {
 }
 
 export function StudyModel({
-  study, showSolver = false, className = "",
+  study, solver, showSolver = false, className = "",
 }: {
   readonly study: StudyTemplate;
+  readonly solver?: SolverKind;
   readonly showSolver?: boolean;
   readonly className?: string;
 }) {
   const [unavailable, setUnavailable] = useState(false);
+  const activeSolver = solver ?? study.solver;
   return (
     <div className={`fm-library-model ${className}`}>
       {unavailable ? (
-        <TemplateArtwork solver={study.solver} templateId={study.id} />
+        <TemplateArtwork solver={activeSolver} templateId={study.id} />
       ) : (
         <Image
           alt=""
@@ -45,7 +48,7 @@ export function StudyModel({
           width={640}
         />
       )}
-      {showSolver && <SolverBadge solver={study.solver} />}
+      {showSolver && <SolverBadge solver={activeSolver} />}
     </div>
   );
 }
@@ -98,8 +101,14 @@ export function LibraryIconButton({
 }
 
 // Preserve the canonical text, including indentation and newlines, when selecting code.
-export function StudyScript({ study, full = false }: { readonly study: StudyTemplate; readonly full?: boolean }) {
-  const source = templateScript(study);
+export function StudyScript({
+  study, solver, full = false,
+}: {
+  readonly study: StudyTemplate;
+  readonly solver?: SolverKind;
+  readonly full?: boolean;
+}) {
+  const source = templateScript(study, solver ?? study.solver);
   if (!source) return null;
   const lines = source.split("\n");
   const visible = full ? lines : lines.filter((line) => /^study(?: =|\.(?:engine|device|mode)\()/.test(line));

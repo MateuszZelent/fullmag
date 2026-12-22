@@ -3,6 +3,7 @@ pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_in
 mod accepted_artifacts;
 pub use accepted_artifacts::{
     collect_publish_accepted_frequency_response_artifacts,
+    frequency_response_equilibrium_verified,
     preflight_frequency_response_artifact_resources, AcceptedFrequencyResponseArtifactLimits,
     AcceptedFrequencyResponseArtifacts, AcceptedFrequencyResponsePoint,
     AcceptedFrequencyResponseResourceEstimate, AcceptedFrequencyResponseArtifactRole, ArtifactFileBytes,

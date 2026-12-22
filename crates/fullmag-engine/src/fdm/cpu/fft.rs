@@ -229,11 +229,31 @@ impl FftWorkspace {
             .unwrap_or_else(|reason| panic!("FDM FFT workspace rejected: {reason}"))
     }
 
-    pub(crate) fn new_open_single_layer(nx: usize, ny: usize, dx: f64, dy: f64, dz: f64) -> Self {
-        checked_workspace_budget([nx, ny, 1], [false; 3], [0; 3])
-            .unwrap_or_else(|reason| panic!("FDM FFT workspace rejected: {reason}"));
+    pub(crate) fn try_new_open_single_layer(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+    ) -> Result<Self, String> {
+        checked_workspace_budget([nx, ny, 1], [false; 3], [0; 3])?;
         let kernels = compute_open_newell_kernels_cached(nx, ny, 1, dx, dy, dz, true);
-        Self::from_real_kernels(nx, ny, 1, dx, dy, dz, kernels, [false; 3], [0; 3])
+        Ok(Self::from_real_kernels(
+            nx,
+            ny,
+            1,
+            dx,
+            dy,
+            dz,
+            kernels,
+            [false; 3],
+            [0; 3],
+        ))
+    }
+
+    pub(crate) fn new_open_single_layer(nx: usize, ny: usize, dx: f64, dy: f64, dz: f64) -> Self {
+        Self::try_new_open_single_layer(nx, ny, dx, dy, dz)
+            .unwrap_or_else(|reason| panic!("FDM FFT workspace rejected: {reason}"))
     }
 
     fn new_unchecked(nx: usize, ny: usize, nz: usize, dx: f64, dy: f64, dz: f64) -> Self {
@@ -643,15 +663,16 @@ fn flatten_full_spectrum(
     flat
 }
 
-pub fn compute_newell_kernel_spectra(
+/// Build host open-boundary Newell spectra with errors returned to the calling runtime.
+pub fn try_compute_newell_kernel_spectra(
     nx: usize,
     ny: usize,
     nz: usize,
     dx: f64,
     dy: f64,
     dz: f64,
-) -> DemagKernelSpectra {
-    let workspace = FftWorkspace::new(nx, ny, nz, dx, dy, dz);
+) -> Result<DemagKernelSpectra, String> {
+    let workspace = FftWorkspace::try_new(nx, ny, nz, dx, dy, dz)?;
     let flatten = |values| {
         flatten_full_spectrum(
             values,
@@ -662,7 +683,7 @@ pub fn compute_newell_kernel_spectra(
         )
     };
 
-    DemagKernelSpectra {
+    Ok(DemagKernelSpectra {
         px: workspace.px,
         py: workspace.py,
         pz: workspace.pz,
@@ -672,7 +693,19 @@ pub fn compute_newell_kernel_spectra(
         n_xy: flatten(&workspace.kern_xy),
         n_xz: flatten(&workspace.kern_xz),
         n_yz: flatten(&workspace.kern_yz),
-    }
+    })
+}
+
+pub fn compute_newell_kernel_spectra(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> DemagKernelSpectra {
+    try_compute_newell_kernel_spectra(nx, ny, nz, dx, dy, dz)
+        .unwrap_or_else(|reason| panic!("FDM FFT workspace rejected: {reason}"))
 }
 
 pub fn compute_periodic_newell_kernel_spectra(

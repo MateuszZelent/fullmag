@@ -1717,7 +1717,7 @@ def _fdm_default_cell_from_grid_shape(
         counts.append(count)
 
     from fullmag.model.domain_frame import geometry_bounds
-    from fullmag.runtime.script_builder.direct_problem import _build_shape
+    from fullmag.runtime.script_builder.authoring_doc import build_shape_from_scene_object
 
     root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
 
@@ -1749,7 +1749,7 @@ def _fdm_default_cell_from_grid_shape(
             magnetic_bounds.append((bounds_min, bounds_max))
             continue
         try:
-            shape = _build_shape(entry, source_root=root)
+            shape = build_shape_from_scene_object(entry, source_root=root)
             shape_bounds = geometry_bounds(shape, source_root=root)
         except Exception as exc:
             raise ValueError(

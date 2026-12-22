@@ -19,7 +19,9 @@ import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { toast } from "@/shared/ui/toastStore";
 
 import { copyScript } from "../model/scriptExport";
+import type { ProjectCreator } from "../model/scriptProject";
 import { startScreenStore } from "../model/startScreenState";
+import type { ComputeProbeState, SolverKind } from "../model/types";
 import { completedSteps, LESSONS, type Lesson } from "./LearnSection.lessons";
 import { LessonView } from "./LearnSection.lessonView";
 import { LEARN_RESOURCES, type LearnResourceDomain } from "./LearnSection.model";
@@ -130,10 +132,25 @@ const lessonFilters = [
   { label: "All", value: "all" }, { label: "In progress", value: "in-progress" }, { label: "Completed", value: "completed" },
 ] as const;
 
-export function LearnSection() {
+const solverModes = [
+  { label: "Default", value: "all" }, { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
+] as const;
+
+const cardSolverOptions = [
+  { label: "FDM", value: "FDM" }, { label: "FEM", value: "FEM" },
+] as const;
+
+export interface LearnSectionProps {
+  readonly compute?: ComputeProbeState;
+  readonly projectCreator?: ProjectCreator | null;
+}
+
+export function LearnSection({ compute = null, projectCreator = null }: LearnSectionProps = {}) {
   const { progress } = useLibraryPreferences();
   const [filter, setFilter] = useState<(typeof lessonFilters)[number]["value"]>("all");
-  const [current, setCurrent] = useState<Lesson | null>(null);
+  const [solverMode, setSolverMode] = useState<(typeof solverModes)[number]["value"]>("all");
+  const [lessonSolvers, setLessonSolvers] = useState<Readonly<Record<string, SolverKind>>>({});
+  const [current, setCurrent] = useState<{ readonly lesson: Lesson; readonly solver: SolverKind } | null>(null);
   const lastTrigger = useRef<string | null>(null);
   const lead = useRef<HTMLButtonElement>(null);
   const done = (lesson: Lesson) => completedSteps(lesson, progress) === lesson.steps.length;
@@ -144,10 +161,16 @@ export function LearnSection() {
   const visible = LESSONS.filter((lesson) =>
     filter === "all" || (filter === "completed" ? done(lesson) : started(lesson)),
   );
+  const globalSolver: SolverKind | null = solverMode === "all" ? null : solverMode;
 
-  function open(lesson: Lesson, trigger: HTMLButtonElement) {
+  function solverFor(lesson: Lesson): SolverKind {
+    const study = studyById(lesson.studyId);
+    return lessonSolvers[lesson.id] ?? globalSolver ?? study?.solver ?? "FDM";
+  }
+
+  function open(lesson: Lesson, trigger: HTMLButtonElement, solver: SolverKind) {
     lastTrigger.current = trigger.id;
-    setCurrent(lesson);
+    setCurrent({ lesson, solver });
   }
 
   useEffect(() => {
@@ -158,12 +181,24 @@ export function LearnSection() {
   }, [current]);
 
   if (current) {
-    return <div className="fm-library"><LessonView lesson={current} onClose={() => setCurrent(null)} /></div>;
+    return (
+      <div className="fm-library">
+        <LessonView
+          compute={compute}
+          initialSolver={current.solver}
+          lesson={current.lesson}
+          onClose={() => setCurrent(null)}
+          projectCreator={projectCreator}
+        />
+      </div>
+    );
   }
+
+  const nextSolver = solverFor(next);
 
   return (
     <div className="fm-library">
-      <LibraryHeader description="Guided studies and reference material." title="Learn">
+      <LibraryHeader description="Guided FDM and FEM studies and reference material." title="Learn">
         <ShortcutDialog />
         <Button onClick={() => startScreenStore.requestDocs()} type="button" variant="primary">
           <BookOpen aria-hidden="true" data-icon="inline-start" size={16} />Documentation
@@ -178,34 +213,65 @@ export function LearnSection() {
           <h2>{next.title}</h2>
           <p>{next.summary}</p>
           <div className="fm-library-row">
-            <Button id="fm-library-next-lesson" onClick={(event) => open(next, event.currentTarget)} ref={lead} type="button" variant="primary">
+            <Button id="fm-library-next-lesson" onClick={(event) => open(next, event.currentTarget, nextSolver)} ref={lead} type="button" variant="primary">
               <Play aria-hidden="true" data-icon="inline-start" size={15} />
               {started(next) ? "Continue lesson" : done(next) ? "Review lesson" : "Start lesson"}
             </Button>
+            <SegmentedControl
+              aria-label={`Discretization for ${next.title}`}
+              onValueChange={(nextValue) =>
+                setLessonSolvers((prev) => ({ ...prev, [next.id]: nextValue }))
+              }
+              options={cardSolverOptions}
+              value={nextSolver}
+            />
             <span className="fm-library-hint">{next.steps.length} steps · {next.minutes} min</span>
           </div>
         </div>
-        {nextStudy && <StudyModel className="fm-library-model--lead" key={nextStudy.id} study={nextStudy} />}
+        {nextStudy && <StudyModel className="fm-library-model--lead" key={nextStudy.id} showSolver solver={nextSolver} study={nextStudy} />}
       </section>
 
       <div className="fm-library-between fm-library-sub">
         <h2>Learning path <span className="fm-library-hint">{count} of {LESSONS.length} complete</span></h2>
-        <SegmentedControl aria-label="Filter lessons" className="auto-cols-auto" options={lessonFilters} onValueChange={setFilter} value={filter} />
+        <div className="fm-library-row">
+          <SegmentedControl
+            aria-label="Lesson discretization mode"
+            onValueChange={(nextMode) => {
+              setSolverMode(nextMode);
+              setLessonSolvers({});
+            }}
+            options={solverModes}
+            value={solverMode}
+          />
+          <SegmentedControl aria-label="Filter lessons" className="auto-cols-auto" options={lessonFilters} onValueChange={setFilter} value={filter} />
+        </div>
       </div>
       <div className="fm-library-lessons">
         {visible.map((lesson) => {
           const study = studyById(lesson.studyId);
           const completed = completedSteps(lesson, progress);
+          const activeSolver = solverFor(lesson);
           return (
             <article className="fm-library-panel fm-library-lesson" key={lesson.id}>
-              {study && <StudyModel className="fm-library-model--thumb" study={study} />}
+              {study && <StudyModel className="fm-library-model--thumb" showSolver solver={activeSolver} study={study} />}
               <div className="fm-library-stack">
-                <span className="fm-library-hint">{lesson.level} · {lesson.minutes} min</span>
+                <div className="fm-library-between fm-library-lesson__meta">
+                  <span className="fm-library-hint">{lesson.level} · {lesson.minutes} min</span>
+                  <SegmentedControl
+                    aria-label={`Discretization for ${lesson.title}`}
+                    className="fm-library-card__solver-control"
+                    onValueChange={(nextValue) =>
+                      setLessonSolvers((prev) => ({ ...prev, [lesson.id]: nextValue }))
+                    }
+                    options={cardSolverOptions}
+                    value={activeSolver}
+                  />
+                </div>
                 <h3>
                   <button
                     className="fm-library-target"
                     id={`fm-library-lesson-${lesson.id}`}
-                    onClick={(event) => open(lesson, event.currentTarget)}
+                    onClick={(event) => open(lesson, event.currentTarget, activeSolver)}
                     type="button"
                   >{lesson.title}</button>
                 </h3>

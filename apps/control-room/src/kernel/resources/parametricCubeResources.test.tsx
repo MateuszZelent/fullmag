@@ -660,4 +660,100 @@ describe("ParametricCubeTensorStore & ParametricModeFieldLruCache", () => {
     expect(soleSignal?.aborted).toBe(true);
     expect(cache.hasKey(soleKey)).toBe(false);
   });
+
+  it("fetches saved-run parametric cube manifest, tensor.bin, and mode-field via sessionless /v2/analysis/runs routes", async () => {
+    const fmpcBytes = rustFmpc01ArrayBuffer();
+    const fmvpBytes = makeFmvpV2F32("eigenmode_dm", [1, 2, 3, 4, 5, 6]);
+    const calls: string[] = [];
+
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      calls.push(url);
+      if (url.includes("/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/tensor.bin")) {
+        return new Response(fmpcBytes, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-api-contract-version": "1.0.0",
+            etag: '"parametric-cube:ds_xlang_01:r3:fmpc01"',
+          },
+        });
+      }
+      if (url.includes("/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/mode-field")) {
+        return new Response(fmvpBytes, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-api-contract-version": "1.0.0",
+            etag: '"parametric-cube-field:ds_xlang_01:r3:eigenmode_dm:c0:k0:m0:real:p0"',
+            "x-fullmag-mesh-topology-hash": "sha256:saved",
+          },
+        });
+      }
+      if (url.includes("/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01")) {
+        return new Response(
+          JSON.stringify({
+            schema: "fullmag.parametric_cube_manifest.v1",
+            dataset_id: "ds_xlang_01",
+            sweep_node_id: "sweep_1",
+            revision: 3,
+            etag: '"parametric-cube:ds_xlang_01:r3"',
+            status: "complete",
+            case_count: 2,
+            k_count: 2,
+            mode_count: 2,
+            completed_cases: 2,
+            failed_cases: 0,
+            pending_cases: 0,
+            failed_case_indices: [],
+            retained_mode_field_chunks: 4,
+            invalidation_scope: "equilibrium_fixed_mesh",
+            state_policy: "independent",
+            field_retention: { policy: "top_modes", top_k: 1, store_equilibrium_m: true },
+            axes: [],
+            has_tracking: true,
+            switching_boundaries: [],
+            plaquette_holonomy: [],
+            cases: [],
+            tensor_url: "/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/tensor.bin",
+            mode_field_url: "/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/mode-field",
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-api-contract-version": "1.0.0",
+            },
+          },
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://localhost:8765",
+      fetchImpl: fetchMock,
+      binaryDecodeScheduler: async ({ buffer, decodeInline }) => decodeInline(buffer),
+    });
+
+    const scope = { runId: "run-saved-7", projectId: "proj-alpha" };
+    const manifest = await api.analysis.parametricCubes.runManifest(scope, "ds_xlang_01");
+    expect(manifest.dataset_id).toBe("ds_xlang_01");
+
+    const tensor = await api.analysis.parametricCubes.runTensor(scope, "ds_xlang_01");
+    expect(tensor.status).toBe("ready");
+
+    const field = await api.analysis.parametricCubes.runModeField(scope, "ds_xlang_01", {
+      case_index: 0,
+      k_index: 0,
+      mode_index: 0,
+      view: "real",
+    });
+    expect(field.status).toBe("ready");
+    expect(calls).toEqual([
+      "http://localhost:8765/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01?project_id=proj-alpha",
+      "http://localhost:8765/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/tensor.bin?project_id=proj-alpha",
+      "http://localhost:8765/v2/analysis/runs/run-saved-7/parametric-cubes/ds_xlang_01/mode-field?project_id=proj-alpha&case_index=0&k_index=0&mode_index=0&view=real",
+    ]);
+  });
 });

@@ -18,6 +18,13 @@ import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import {
   normalizeWireDisplayUnit,
 } from "@/shared/domain/study/sweepLoopModel";
+export {
+  buildAddStudyPipelineSweepMergePatch,
+  buildRemoveStudyPipelineNodeMergePatch,
+  hasStudyPipelineNode,
+  type AddStudyPipelineSweepPatchResult,
+  type StudyPipelineMergePatchTransaction,
+} from "@/shared/domain/study/sweepLoopPipelinePatch";
 import {
   readStudyStageSource,
   type StudyPipelineAdaptiveBisectionPolicy,
