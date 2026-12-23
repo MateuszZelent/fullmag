@@ -63,6 +63,17 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::applied_script_compute::single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies -- --exact
 
+      - name: Verify coordinator journal append and recovery
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::coordinator_journal_is_contiguous_idempotent_and_terminal_fenced -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib tests::accepted_task_stop_is_durable_idempotent_and_terminal_after_stopped_event -- --exact
+
+      - name: Verify live spatial fields are captured on demand
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_live_demand::tests::worker_demand_defaults_to_m_and_can_clear_requested_fields -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_field_demand::tests::empty_display_demand_keeps_recent_api_requests_until_they_expire -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::requested_supported_field_waits_for_live_capture_even_when_not_selected -- --exact
+
       - name: Test FDM Bloch slab operators and spectrum
         run: |
           failed=0
@@ -343,7 +354,6 @@ jobs:
       - name: Run shared accepted-inspection read contracts
         run: |
           cargo test -p fullmag-session --lib read_transaction
-          cargo test -p fullmag-runtime-control --lib accepted_task_stop_is_durable_idempotent_and_terminal_after_stopped_event
           cargo test -p fullmag-runtime-control --lib failed_no_spawn_stop_without_start_preserves_public_stop_fence_and_replays
           cargo test --locked -p fullmag-runtime-control --lib no_spawn_genesis_recovers_only_exact_immutable_admission_and_replays
           cargo test --locked -p fullmag-runtime-control --lib step_output_inputs_are_derived_from_the_current_successful_attempt
