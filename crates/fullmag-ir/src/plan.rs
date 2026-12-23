@@ -3028,13 +3028,16 @@ impl FemFrequencyResponsePlanIR {
         };
         if values.len() != self.mesh.nodes.len()
             || values.len() != self.equilibrium_magnetization.len()
-            || values.iter().any(|x| !x.is_finite() || *x <= 0.0)
+            || values.iter().any(|x| !x.is_finite() || *x < 0.0)
         {
-            return Err("FEM frequency response requires one positive finite Ms per mesh node");
+            return Err("FEM frequency response requires one nonnegative finite Ms per mesh node");
         }
         let mut nodes = self.magnetic_response_nodes();
         let first = nodes.next().ok_or("FEM frequency response has no active magnetic nodes")?;
         let ms = values[first];
+        if ms <= 0.0 {
+            return Err("FEM frequency response requires positive Ms on magnetic nodes");
+        }
         if nodes.any(|i| values[i] != ms) {
             return Err("FEM frequency response with nonzero Ku1 requires uniform magnetic Ms (A/m). The driven operator cannot represent a different anisotropy field at each node.");
         }

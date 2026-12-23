@@ -4638,27 +4638,6 @@ fn collect_mesh_part_node_indices(
     Some(())
 }
 
-/// The native payload carries one uniaxial field `2 Ku1 / (mu0 Ms)` built from
-/// the scalar `Ms`, so a spatially varying `Ms` would get the wrong field.
-fn nonuniform_ms_uniaxial_rejection_reason(
-    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
-) -> Option<&'static str> {
-    let material = &plan.material;
-    if material.uniaxial_anisotropy.unwrap_or(0.0) == 0.0 {
-        return None;
-    }
-    let ms = material.saturation_magnetisation;
-    let nonuniform = material.ms_field.as_ref()?.iter().enumerate().any(|(node, value)| {
-        plan.equilibrium_magnetization
-            .get(node)
-            .is_some_and(|m| *m != [0.0; 3])
-            && !((value - ms).abs() <= 1.0e-9 * ms.abs())
-    });
-    nonuniform.then_some(
-        "uniaxial anisotropy with a spatially varying saturation magnetisation is not implemented for frequency response",
-    )
-}
-
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
@@ -4673,7 +4652,7 @@ fn production_cpu_frequency_response_rejection_reason(
         .k_sampling
         .as_ref()
         .is_some_and(|k_sampling| !k_sampling.is_single_gamma());
-    if let Some(reason) = nonuniform_ms_uniaxial_rejection_reason(plan) {
+    if let Some(reason) = plan.uniaxial_response_ms().err() {
         return Some(reason);
     }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
@@ -4764,7 +4743,7 @@ pub(crate) fn production_gpu_frequency_response_rejection_reason(
             "production GPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",
         );
     }
-    if let Some(reason) = nonuniform_ms_uniaxial_rejection_reason(plan) {
+    if let Some(reason) = plan.uniaxial_response_ms().err() {
         return Some(reason);
     }
     let has_nonzero_k = plan
@@ -8313,8 +8292,10 @@ mod tests {
         plan.equilibrium_magnetization[2] = [0.; 3];
         plan.material.anisotropy_axis = Some([0., 0., 1.]);
         plan.material.ms_field = Some(vec![4e5, 4e5, 1., 4e5, 4e5]);
-        for ku in [2.5e4, -2.5e4] {
+        for (ku, air_ms) in [(2.5e4, 1.), (-2.5e4, 0.)] {
+            plan.material.ms_field.as_mut().unwrap()[2] = air_ms;
             plan.material.uniaxial_anisotropy = Some(ku);
+            assert!(super::production_gpu_frequency_response_rejection_reason(&plan).is_none());
             let payload = super::build_native_production_cpu_payload(&plan).unwrap();
             let expected = 2. * ku / (4e-7 * std::f64::consts::PI * 4e5);
             assert!((payload.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
@@ -9055,22 +9036,24 @@ mod tests {
     #[test]
     fn uniaxial_anisotropy_with_nonuniform_ms_is_rejected_on_both_lanes() {
         let mut plan = minimal_frequency_response_plan();
+        plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        plan.mesh.nodes = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         plan.equilibrium_magnetization = vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0; 3]];
         plan.material.uniaxial_anisotropy = Some(1.0e4);
         // The last node is air: its Ms must not matter.
         plan.material.ms_field = Some(vec![8.0e5, 8.0e5, 0.0]);
-        assert!(super::nonuniform_ms_uniaxial_rejection_reason(&plan).is_none());
+        assert!(plan.uniaxial_response_ms().is_ok());
 
         plan.material.ms_field = Some(vec![8.0e5, 7.0e5, 0.0]);
         for reason in [
             super::production_cpu_frequency_response_rejection_reason(&plan),
             super::production_gpu_frequency_response_rejection_reason(&plan),
         ] {
-            assert!(reason.is_some_and(|reason| reason.contains("spatially varying")));
+            assert!(reason.is_some_and(|reason| reason.contains("uniform magnetic Ms")));
         }
 
         plan.material.uniaxial_anisotropy = None;
-        assert!(super::nonuniform_ms_uniaxial_rejection_reason(&plan).is_none());
+        assert!(plan.uniaxial_response_ms().is_ok());
     }
 
     #[test]
