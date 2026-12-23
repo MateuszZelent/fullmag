@@ -213,7 +213,8 @@ function SkyrmionReportView({ report }: { readonly report: SkyrmionReport }): JS
   );
 }
 
-export function SkyrmionReportPanel(): JSX.Element {
+export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultOpen?: boolean } = {}): JSX.Element {
+  const [open, setOpen] = useState(defaultOpen);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const requestId = useRef(0);
   const [loaded, setLoaded] = useState<{ report: SkyrmionReport; filename: string; id: number } | null>(null);
@@ -249,6 +250,8 @@ export function SkyrmionReportPanel(): JSX.Element {
     <details
       className="group min-w-0 rounded-fm-section border border-fm-border bg-fm-panel"
       data-slot="skyrmion-report-panel"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      open={open}
     >
       <summary className="flex cursor-pointer list-none items-center gap-fm-2 rounded-fm-section px-fm-4 py-fm-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-fm-accent [&::-webkit-details-marker]:hidden">
         <Orbit aria-hidden="true" className="shrink-0 text-fm-analyze-accent-text" size={18} />

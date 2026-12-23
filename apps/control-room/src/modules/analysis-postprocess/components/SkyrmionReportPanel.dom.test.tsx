@@ -47,6 +47,12 @@ describe("SkyrmionReportPanel", () => {
     });
   }
 
+  it("can open directly from the Analyze Studio source picker", () => {
+    act(() => root.render(<SkyrmionReportPanel defaultOpen key="open" />));
+    expect(container.querySelector("details")?.open).toBe(true);
+    expect(container.querySelector("button")?.textContent).toContain("Open report");
+  });
+
   it("imports a report, exposes plot tabs and a semantic table, and keeps it on an invalid import", async () => {
     expect(container.querySelector("summary")?.textContent).toContain("Skyrmion report");
     await importFile(JSON.stringify(report));
