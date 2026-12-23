@@ -56,10 +56,16 @@ jobs:
           node-version: 24.18.0
           cache: pnpm
       - name: Install application and browser dependencies
+        env:
+          MESH_GMSH: ${{ matrix.backend == 'airbox' && 'gmsh==4.15.2' || '' }}
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libglu1-mesa
-          python -m pip install -e 'packages/fullmag-py[meshing]'
+          mesh_requirements=()
+          if [[ -n "$MESH_GMSH" ]]; then
+            mesh_requirements+=("$MESH_GMSH")
+          fi
+          python -m pip install -e 'packages/fullmag-py[meshing]' "${mesh_requirements[@]}"
           pnpm install --frozen-lockfile
           pnpm --dir apps/control-room exec playwright install --with-deps chromium
       - name: Build the API and CLI for the pinned CI checkout

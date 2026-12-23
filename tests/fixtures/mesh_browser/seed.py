@@ -75,7 +75,7 @@ def write_fixture(origin, fixture, scene, *, current):
     path = "sessions/" + quote(session_id, safe="") + "/"
     scope = session["session_scope"]
     before = request(origin, path + "model/scene", scope=scope)
-    require(before["revision"] == 0 and not before["objects"], "The fixture slot is not empty")
+    require(before["revision"] == 0 and before.get("objects", []) == [], "The fixture slot is not empty")
     request(origin, path + "model/transactions", scope=scope,
             body={"kind": "replace_scene", "scene": scene, "base_revision": before["revision"]})
     after = request(origin, path + "model/scene", scope=scope)
