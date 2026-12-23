@@ -27,6 +27,10 @@ fi
 
 python -B tests/fixtures/mesh_browser/seed.py --case "$ABL_BACKEND" \
   --origin http://127.0.0.1:8081 --output "$ABL_EVIDENCE/fixture.json"
+# Finish the cold Next.js page compilation before the browser proxy's read budget starts.
+curl --silent --show-error --fail --connect-timeout 5 --max-time 180 \
+  --output /dev/null --write-out 'Workspace HTTP %{http_code} in %{time_total}s\n' \
+  "$CONTROL_ROOM_URL/workspace"
 node "apps/control-room/scripts/$runner" > "$ABL_EVIDENCE/browser-result.json"
 python -B - "$runner" <<'PY'
 import hashlib
