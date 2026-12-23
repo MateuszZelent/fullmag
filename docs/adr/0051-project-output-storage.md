@@ -104,3 +104,21 @@ CAS i dowody wykonania zachowują dotychczasowe lokalizacje i właścicieli.
 Nieobsługiwany writer lub brak prawa zapisu kończy preflight błędem przed
 Solve. Implementacja, codegen, CI i runtime mają osobne bramki w planie
 `docker-dev-up-20261020`; ten zapis decyzji nie jest dowodem ich przejścia.
+
+
+## Doprecyzowanie 23.12.2026 — zapis tylko na żądanie
+
+Fullmag zapisuje pola i tabele wyłącznie na żądanie skryptu lub użytkownika.
+Usuwamy domyślny zapis magnetyzacji (początek i koniec Run, co 100 kroków
+Relax) oraz domyślne wyjścia DSL. Zastępuje to wcześniejszą regułę
+primary writera, który powstawał dla każdego etapu.
+
+Headless Run/Relax bez żądania zapisu używa prywatnego katalogu roboczego,
+usuwanego po zakończeniu. Pliki robocze pozostają potrzebne, bo etapy
+przekazują przez nie stan; katalog leży w RAM, gdy `/dev/shm` ma miejsce.
+
+Zapisane pole ma jedną kopię: tablicę etapu w Zarr albo HDF5. Osobne pliki na
+próbkę wymagają jawnej zmiennej `FULLMAG_ARTIFACT_FIELD_STORAGE`. Kosztem jest
+bufor w pamięci: przerwanie procesu może stracić próbki z ostatnich 30 s.
+Buildy DEV mają włączone HDF5. Szczegóły liczby plików podaje
+`docs/specs/project-output-storage.md`.

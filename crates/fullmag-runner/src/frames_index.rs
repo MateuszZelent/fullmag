@@ -123,7 +123,7 @@ impl FramesIndexWriter {
             Some(last) if last.step == step && last.time_s == time_s => {
                 if !last.quantity_ids.iter().any(|id| id == quantity) {
                     last.quantity_ids.push(quantity.to_string());
-                    last.path = "fields".into();
+                    last.path = shared_folder(&last.path, &relative_path);
                     last.bytes = match (last.bytes, bytes) {
                         (Some(a), Some(b)) => Some(a.saturating_add(b)),
                         _ => None,
@@ -182,6 +182,21 @@ impl FramesIndexWriter {
     pub fn finish(mut self) -> Result<(), String> {
         self.flush()
     }
+}
+
+/// Folder that holds both locations: `fields` for the per-sample series, the
+/// `fields` group of a stage for the primary store.
+fn shared_folder(first: &str, second: &str) -> String {
+    let mut common: Vec<&str> = first
+        .split('/')
+        .zip(second.split('/'))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    if common.last().is_some_and(|part| *part == "..") || common.is_empty() {
+        common.push(".");
+    }
+    common.join("/")
 }
 
 /// Relative path of a JSON snapshot file written by `write_field_snapshot_artifact`

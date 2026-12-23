@@ -66,6 +66,11 @@ for _p in (
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 import fullmag as fm  # noqa: E402
 from fullmag.model.energy import BulkDMI, Demag, Exchange, InterfacialDMI, Zeeman  # noqa: E402
 from fullmag.model.geometry import Box  # noqa: E402
@@ -664,9 +669,7 @@ def _read_zarr_2d_array(array_dir: Path) -> tuple[dict[str, Any], np.ndarray]:
     n_rows, n_cols = int(zarray["shape"][0]), int(zarray["shape"][1])
     rows = np.zeros((n_rows, n_cols), dtype=np.float64)
     for r in range(n_rows):
-        chunk = array_dir / f"{r}.0"
-        assert chunk.is_file(), f"Missing Zarr chunk {chunk}"
-        rows[r, :] = np.frombuffer(chunk.read_bytes(), dtype="<f8")
+        rows[r, :] = zarr_row(array_dir, r)
     return zattrs, rows
 
 

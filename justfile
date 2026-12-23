@@ -1296,7 +1296,7 @@ verify-fem-mixed-prism-airbox-runtime:
       mkdir -p "$run_dir/cpu" "$run_dir/gpu"; \
       python3 scripts/capture_source_snapshot_identity.py \
         --repo-root "{{repo_root}}" --ignore-non-runtime-dirty --compare "$run_dir/source-snapshot.v2.json"; \
-      FULLMAG_PYTHON="$managed_python" just fem-managed-headless cpu "$bounded" "$run_dir/cpu/artifacts" \
+      FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_PYTHON="$managed_python" just fem-managed-headless cpu "$bounded" "$run_dir/cpu/artifacts" \
         2>&1 | tee "$run_dir/cpu/runtime.log"; \
       cmp "$runtime_manifest" "$run_dir/runtime-manifest.v3.json"; \
       python3 scripts/verify_fem_mixed_prism_airbox_runtime.py validate \
@@ -1307,7 +1307,7 @@ verify-fem-mixed-prism-airbox-runtime:
         --output "$run_dir/cpu/summary.v4.json"; \
       python3 scripts/capture_source_snapshot_identity.py \
         --repo-root "{{repo_root}}" --ignore-non-runtime-dirty --compare "$run_dir/source-snapshot.v2.json"; \
-      FULLMAG_PYTHON="$managed_python" just fem-managed-headless gpu "$bounded" "$run_dir/gpu/artifacts" \
+      FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_PYTHON="$managed_python" just fem-managed-headless gpu "$bounded" "$run_dir/gpu/artifacts" \
         2>&1 | tee "$run_dir/gpu/runtime.log"; \
       cmp "$runtime_manifest" "$run_dir/runtime-manifest.v3.json"; \
       python3 scripts/verify_fem_mixed_prism_airbox_runtime.py validate \
@@ -1423,7 +1423,7 @@ verify-fdm-multilayer-demag-runtime lane="cpu-fp64":
       if [ ! -x "{{local_bin}}/fullmag" ]; then write_status "cpu_runtime_binary_missing"; exit 3; fi; \
       hash_inputs() { sha256sum "{{local_bin}}/fullmag" tests/standard_problems/mumag/sp4/fdm/multilayer_convolution/thresholds.v1.json "$ab_script" "$a_only_script" "$b_only_script" "$l1_script" "$l2_identity_script" "$transfer_script" tests/standard_problems/mumag/sp4/fdm/multilayer_convolution/measure_runtime.py tests/standard_problems/mumag/sp4/fdm/multilayer_convolution/runtime_verify.py scripts/capture_source_snapshot_identity.py scripts/verify_fdm_multilayer_independent_oracle.py scripts/verify_fdm_multilayer_transfer_parity.py justfile > "$1"; }; \
       hash_inputs "$run_root/input-sha256.txt" || { write_status "cpu_runtime_input_hash_failed"; exit 3; }; \
-      run_case() { case_id="$1"; script="$2"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; FULLMAG_API_PORT=0 FULLMAG_PYTHON="{{repo_python}}" FULLMAG_FDM_EXECUTION=cpu FULLMAG_FEM_EXECUTION=cpu FULLMAG_DISABLE_PREVIEW_3D=1 FULLMAG_DISABLE_CHARTS=1 "{{local_bin}}/fullmag" "$script" --backend fdm --headless --json --output-dir "$output" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
+      run_case() { case_id="$1"; script="$2"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_API_PORT=0 FULLMAG_PYTHON="{{repo_python}}" FULLMAG_FDM_EXECUTION=cpu FULLMAG_FEM_EXECUTION=cpu FULLMAG_DISABLE_PREVIEW_3D=1 FULLMAG_DISABLE_CHARTS=1 "{{local_bin}}/fullmag" "$script" --backend fdm --headless --json --output-dir "$output" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
       run_case ab "$ab_script" || { write_status "cpu_runtime_failed:ab"; exit 3; }; run_case a-only "$a_only_script" || { write_status "cpu_runtime_failed:a-only"; exit 3; }; run_case b-only "$b_only_script" || { write_status "cpu_runtime_failed:b-only"; exit 3; }; \
       run_case oracle-l1 "$l1_script" || { write_status "cpu_runtime_failed:oracle-l1"; exit 3; }; run_case oracle-l2 "$l2_identity_script" || { write_status "cpu_runtime_failed:oracle-l2"; exit 3; }; run_case transfer-l2 "$transfer_script" || { write_status "cpu_runtime_failed:transfer-l2"; exit 3; }; \
       for case_id in ab a-only b-only oracle-l1 oracle-l2 transfer-l2; do if [ ! -f "$run_root/$case_id/artifacts/metadata.json" ]; then write_status "runtime_artifacts_missing:$case_id"; echo "not_qualified: runtime_artifacts_missing:$case_id" >&2; exit 3; fi; done; \
@@ -1472,7 +1472,7 @@ verify-fdm-multilayer-l3-runtime:
       write_structural_hashes "$run_root/input-hashes.v1.json" "$run_root/source-hashes.v1.json" "$run_root/source-snapshot.v1.json"; \
       sha256sum "{{gpu_runtime_bin}}" "{{gpu_runtime_manifest}}" "$regular_script" "$heterogeneous_script" tests/standard_problems/mumag/sp4/fdm/multilayer_convolution/thresholds.v1.json scripts/verify_fdm_multilayer_independent_oracle.py scripts/verify_fdm_multilayer_transfer_parity.py > "$run_root/input-sha256.txt"; \
       printf "%s\n" "just verify-fdm-multilayer-l3-runtime" > "$run_root/command.txt"; \
-      run_case() { case_id="$1"; script="$2"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; docker compose --profile fem-gpu run --rm --no-deps -e PYTHONPATH=/workspace/packages/fullmag-py/src -e FULLMAG_PYTHON=/usr/bin/python3 -e FULLMAG_FDM_EXECUTION=cpu -e FULLMAG_FEM_EXECUTION=cpu -e FULLMAG_DISABLE_PREVIEW_3D=1 -e FULLMAG_DISABLE_CHARTS=1 fem-gpu bash -lc "cd /workspace && FULLMAG_API_PORT=0 .fullmag/runtimes/fem-gpu-host/bin/fullmag-fem-gpu $script --backend fdm --headless --json --output-dir /workspace/$output --workspace-root /workspace/$output/workspace-history" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
+      run_case() { case_id="$1"; script="$2"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; docker compose --profile fem-gpu run --rm --no-deps -e PYTHONPATH=/workspace/packages/fullmag-py/src -e FULLMAG_PYTHON=/usr/bin/python3 -e FULLMAG_FDM_EXECUTION=cpu -e FULLMAG_FEM_EXECUTION=cpu -e FULLMAG_DISABLE_PREVIEW_3D=1 -e FULLMAG_DISABLE_CHARTS=1 fem-gpu bash -lc "cd /workspace && FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_API_PORT=0 .fullmag/runtimes/fem-gpu-host/bin/fullmag-fem-gpu $script --backend fdm --headless --json --output-dir /workspace/$output --workspace-root /workspace/$output/workspace-history" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
       run_case regular "$regular_script" || { write_status "cpu_runtime_failed:regular_l3"; exit 3; }; \
       run_case heterogeneous "$heterogeneous_script" || { write_status "cpu_runtime_failed:heterogeneous_l3"; exit 3; }; \
       for case_id in regular heterogeneous; do test -f "$run_root/$case_id/artifacts/metadata.json" || { write_status "runtime_artifacts_missing:$case_id"; exit 3; }; done; \
@@ -1508,7 +1508,7 @@ verify-fdm-multilayer-cuda-runtime lane="cuda-fp64":
       hash_runtime_inputs "$run_root/input-hashes.v1.txt"; hash_source_inputs "$run_root/source-hashes.v1.txt"; cp "$run_root/input-hashes.v1.txt" "$run_root/input-sha256.txt"; \
       printf "%s\n" "just verify-fdm-multilayer-cuda-runtime $lane" > "$run_root/command.txt"; printf "%s\n" "d07_telemetry_not_qualified" "reference_d07_telemetry_not_qualified" "cuda_assisted_multilayer_not_qualified" "cuda_native_multilayer_convolution_not_proven" "cuda_fallback_not_proven_absent" "reference_execution_engine_not_qualified" "reference_fallback_not_proven_absent" "reference_cuda_provenance_not_qualified" "cuda_fp64_reference_precision_not_double" "cuda_fp64_candidate_precision_not_double" "cuda_fp32_reference_precision_not_double" "cuda_fp32_candidate_precision_not_single" "cuda_identity_incomplete" "cuda_identity_invalid" "cuda_fp32_identity_mismatch" "cpu_cuda_parity_not_qualified" "managed_runtime_source_snapshot_mismatch" "source_drift_after_runtime" "input_hash_drift_after_runtime" "source_hash_drift_after_runtime" > "$run_root/failure-reason-codes.txt"; \
       docker compose --profile fem-gpu run --rm --no-deps fem-gpu nvidia-smi -L 2>&1 | tee "$run_root/device.log" || { write_status "cuda_device_unavailable"; exit 3; }; \
-      run_case() { case_id="$1"; execution="$2"; precision="$3"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; docker compose --profile fem-gpu run --rm --no-deps -v "$runtime_root:/workspace/.fullmag/runtimes/fem-gpu-host:ro" -e PYTHONPATH=/workspace/packages/fullmag-py/src -e FULLMAG_PYTHON=/usr/bin/python3 -e FULLMAG_FDM_EXECUTION="$execution" -e FULLMAG_FEM_EXECUTION=cpu -e FULLMAG_FDM_MULTILAYER_SCENARIO_PRECISION="$precision" -e FULLMAG_DISABLE_PREVIEW_3D=1 -e FULLMAG_DISABLE_CHARTS=1 fem-gpu bash -lc "cd /workspace && FULLMAG_API_PORT=0 .fullmag/runtimes/fem-gpu-host/bin/fullmag-fem-gpu $scenario --backend fdm --headless --json --output-dir /workspace/$output --workspace-root /workspace/$output/workspace-history" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
+      run_case() { case_id="$1"; execution="$2"; precision="$3"; output="$run_root/$case_id/artifacts"; mkdir -p "$output"; docker compose --profile fem-gpu run --rm --no-deps -v "$runtime_root:/workspace/.fullmag/runtimes/fem-gpu-host:ro" -e PYTHONPATH=/workspace/packages/fullmag-py/src -e FULLMAG_PYTHON=/usr/bin/python3 -e FULLMAG_FDM_EXECUTION="$execution" -e FULLMAG_FEM_EXECUTION=cpu -e FULLMAG_FDM_MULTILAYER_SCENARIO_PRECISION="$precision" -e FULLMAG_DISABLE_PREVIEW_3D=1 -e FULLMAG_DISABLE_CHARTS=1 fem-gpu bash -lc "cd /workspace && FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_API_PORT=0 .fullmag/runtimes/fem-gpu-host/bin/fullmag-fem-gpu $scenario --backend fdm --headless --json --output-dir /workspace/$output --workspace-root /workspace/$output/workspace-history" 2>&1 | tee "$run_root/$case_id/runtime.log"; }; \
       if [ "$lane" = "cuda-fp64" ]; then run_case reference cpu double || { write_status "cpu_reference_runtime_failed"; exit 3; }; candidate_precision=double; else run_case reference cuda double || { write_status "cuda_fp64_reference_runtime_failed"; exit 3; }; candidate_precision=single; fi; \
       run_case candidate cuda "$candidate_precision" || { write_status "cuda_runtime_failed"; exit 3; }; \
       for case_id in reference candidate; do test -f "$run_root/$case_id/artifacts/metadata.json" || { write_status "runtime_artifacts_missing"; exit 3; }; done; \
@@ -2769,8 +2769,8 @@ verify-fem-oersted-observable-runtime:
       for device in cpu gpu; do \
         run_root="$(mktemp -d "$root/.${device}.run.XXXXXX")"; \
         trap 'rm -rf -- "$run_root"' EXIT; \
-        set -o pipefail; FULLMAG_OERSTED_OBSERVABLE_PURE=1 FULLMAG_OERSTED_RK_INTEGRATOR=heun FULLMAG_OERSTED_RK_STEPS=8 FULLMAG_OERSTED_RK_DT_S=2.842170943040401e-14 FULLMAG_OERSTED_CURRENT_A=8e-3 just fem-managed-headless "$device" examples/fem_oersted_rk_time_convergence.py | tee "$run_root/driven.log"; \
-        set -o pipefail; FULLMAG_OERSTED_OBSERVABLE_PURE=1 FULLMAG_OERSTED_RK_INTEGRATOR=heun FULLMAG_OERSTED_RK_STEPS=8 FULLMAG_OERSTED_RK_DT_S=2.842170943040401e-14 FULLMAG_OERSTED_CURRENT_A=0 just fem-managed-headless "$device" examples/fem_oersted_rk_time_convergence.py | tee "$run_root/zero.log"; \
+        set -o pipefail; FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_OERSTED_OBSERVABLE_PURE=1 FULLMAG_OERSTED_RK_INTEGRATOR=heun FULLMAG_OERSTED_RK_STEPS=8 FULLMAG_OERSTED_RK_DT_S=2.842170943040401e-14 FULLMAG_OERSTED_CURRENT_A=8e-3 just fem-managed-headless "$device" examples/fem_oersted_rk_time_convergence.py | tee "$run_root/driven.log"; \
+        set -o pipefail; FULLMAG_ARTIFACT_FIELD_STORAGE=json FULLMAG_OERSTED_OBSERVABLE_PURE=1 FULLMAG_OERSTED_RK_INTEGRATOR=heun FULLMAG_OERSTED_RK_STEPS=8 FULLMAG_OERSTED_RK_DT_S=2.842170943040401e-14 FULLMAG_OERSTED_CURRENT_A=0 just fem-managed-headless "$device" examples/fem_oersted_rk_time_convergence.py | tee "$run_root/zero.log"; \
         mv "$run_root/driven.log" "$root/${device}_driven.log"; \
         mv "$run_root/zero.log" "$root/${device}_zero.log"; \
         trap - EXIT; rmdir "$run_root"; \
@@ -4815,6 +4815,7 @@ verify-fem-periodic-antidot-relaxation-runtime:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=cpu \
       -e FULLMAG_RELAX_DEVICE=cpu \
@@ -4868,6 +4869,7 @@ verify-fem-periodic-antidot-relaxation-gpu-runtime:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=gpu \
       -e FULLMAG_RELAX_DEVICE=gpu \
@@ -4923,6 +4925,7 @@ verify-fem-static-pbc-demag-uniform-slab-runtime:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=cpu \
       -e FULLMAG_RELAX_DEVICE=cpu \
@@ -4943,6 +4946,7 @@ verify-fem-static-pbc-demag-uniform-slab-runtime:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=gpu \
       -e FULLMAG_RELAX_DEVICE=gpu \
@@ -4987,6 +4991,7 @@ verify-fem-static-pbc-demag-z-padding-runtime:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=cpu \
       -e FULLMAG_RELAX_DEVICE=cpu \
@@ -5020,6 +5025,7 @@ prepare-fem-static-pbc-demag-supercell-runtime-artifacts:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=cpu \
       -e FULLMAG_RELAX_DEVICE=cpu \
@@ -5066,6 +5072,7 @@ verify-fem-static-pbc-demag-supercell-repeated-state-runtime-from-prepared:
     docker compose --profile fem-gpu run --rm \
       -e PYTHONPATH=/workspace/packages/fullmag-py/src \
       -e FULLMAG_PYTHON=/usr/bin/python3 \
+      -e FULLMAG_ARTIFACT_FIELD_STORAGE=json \
       -e FULLMAG_FDM_EXECUTION=cpu \
       -e FULLMAG_FEM_EXECUTION=cpu \
       -e FULLMAG_RELAX_DEVICE=cpu \

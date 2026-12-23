@@ -128,6 +128,19 @@ pub(crate) fn read_manifest(root: &Path) -> Result<Option<TerminalObservationSpo
     Ok(Some(manifest))
 }
 
+/// Drop the temporary field values once the CAS holds them. The manifest stays
+/// as evidence; a file that cannot be removed only wastes space.
+pub(crate) fn remove_payloads(root: &Path) {
+    let Ok(Some(manifest)) = read_manifest(root) else { return };
+    for field in &manifest.fields {
+        let removed = fullmag_session::repository_path::checked_path(root, &field.file_name)
+            .and_then(|path| Ok(std::fs::remove_file(path)?));
+        if let Err(error) = removed {
+            tracing::warn!(file = %field.file_name, "temporary observation file was not removed: {error:#}");
+        }
+    }
+}
+
 pub(crate) fn read_field(root: &Path, field: &SpoolField, budget: u64) -> Result<AcceptedMaterializedField> {
     if !field.metadata.values.is_empty() { bail!("spool metadata contains inline field values"); }
     let bytes_expected = (field.value_count as u64).checked_mul(8).context("spool field size overflow")?;

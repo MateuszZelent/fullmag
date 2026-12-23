@@ -775,7 +775,7 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/scalar_metrics.rs` | `weighted_average_magnetization_components` | Compute the finite positive-weight mean; retain zero magnetization in the denominator and return zero for no positive measure. |
 | `crates/fullmag-engine/src/fdm/cpu/fields/observables.rs` | `observe_vectors_ws_at_time` | Assemble the FDM CPU energy sum and torque residual maxima, with free-spin treatment for frozen spins. |
 | `crates/fullmag-runner/src/autosave_zarr.rs` | `begin_stage` | Create stage-owned table matrix and fields with quantities metadata; continuous is references only. |
-| `crates/fullmag-runner/src/autosave_zarr.rs` | `initialize_array` | Write current Zarr v2 sample-by-width float64 metadata without compression. |
+| `crates/fullmag-runner/src/autosave_zarr.rs` | `initialize_array` | Write current Zarr v2 sample-by-width float64 metadata without compression; a chunk groups several rows. |
 | `crates/fullmag-runner/src/autosave_zarr.rs` | `append_continuous_index` | Append continuous/index.jsonl only for continuous layout. |
 | `crates/fullmag-runner/src/autosave_hdf5.rs` | `finish_stage` | Write buffered stage table and field matrices, table_quantities_json and optional continuous index. |
 | `crates/fullmag-runner/src/autosave_storage.rs` | `ContinuousIndexEntry` | Declare sample and stage indexes, kind, coordinate and payload reference; no stage_kind or stage_step fields. |

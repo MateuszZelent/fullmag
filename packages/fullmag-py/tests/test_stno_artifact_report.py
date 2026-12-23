@@ -11,7 +11,7 @@ import unittest
 import numpy as np
 
 from fullmag.analysis import analyze_stno_artifacts, write_stno_report
-from fullmag.analysis.stno_report import _snapshot_coordinates
+from fullmag.analysis.stno_report import _analyze_vortex_orbit, _snapshot_coordinates
 
 
 def _write_scalars_csv(path: Path, t: np.ndarray, mx: np.ndarray, my: np.ndarray, mz: np.ndarray) -> None:
@@ -118,6 +118,51 @@ def _write_vortex_snapshots(path: Path, *, f_hz: float, orbit_radius_m: float) -
         )
 
 
+def _component_major_rows(payloads: list[dict]) -> np.ndarray:
+    return np.stack([np.asarray(payload["values"]).T.ravel() for payload in payloads])
+
+
+def _write_zarr_store(root: Path, payloads: list[dict]) -> None:
+    """The arrays that the runner writes, as plain Zarr v2 files."""
+    rows = _component_major_rows(payloads).astype("<f8")
+    array = root / "results.zarr" / "stages" / "stage_0000_run" / "fields" / "m"
+    array.mkdir(parents=True)
+    meta = {
+        "zarr_format": 2,
+        "shape": list(rows.shape),
+        "chunks": list(rows.shape),
+        "dtype": "<f8",
+        "compressor": None,
+        "fill_value": None,
+        "order": "C",
+        "filters": None,
+    }
+    attrs = {
+        "component_count": 3,
+        "storage_layout": "soa_component_major",
+        "time_s": [payload["time"] for payload in payloads],
+        "provenance": {"layout": payloads[0]["layout"]},
+    }
+    (array / ".zarray").write_text(json.dumps(meta), encoding="utf-8")
+    (array / ".zattrs").write_text(json.dumps(attrs), encoding="utf-8")
+    (array / "0.0").write_bytes(rows.tobytes())
+
+
+def _write_hdf5_store(root: Path, payloads: list[dict]) -> None:
+    import h5py
+
+    layout = payloads[0]["layout"]
+    with h5py.File(root / "results.h5", "w") as handle:
+        stage = handle.create_group("stages/stage_0000_run")
+        field = stage.create_dataset("fields/m", data=_component_major_rows(payloads))
+        field.attrs["component_count"] = np.uint64(3)
+        field.attrs["storage_layout"] = "soa_component_major"
+        field.attrs["grid_cells"] = np.asarray(layout["grid_cells"], dtype=np.uint64)
+        field.attrs["cell_size_m"] = np.asarray(layout["cell_size"])
+        times = np.asarray([[payload["time"]] for payload in payloads])
+        stage.create_dataset("field_times/m", data=times)
+
+
 class TestStnoArtifactReport(unittest.TestCase):
     def test_snapshot_coordinates_prefer_resolved_origin_m(self) -> None:
         payload = {
@@ -158,6 +203,24 @@ class TestStnoArtifactReport(unittest.TestCase):
             assert report.orbit is not None
             self.assertAlmostEqual(report.orbit.mean_radius_m, orbit_radius_m, delta=3e-9)
             self.assertGreater(report.orbit.sample_count, 10)
+
+    def test_orbit_from_stage_stores_matches_per_sample_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "json"
+            _write_vortex_snapshots(source, f_hz=500e6, orbit_radius_m=12e-9)
+            payloads = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted((source / "fields" / "m").glob("step_*.json"))
+            ]
+            expected = _analyze_vortex_orbit(source, steady_state_start_s=5e-9)
+            for write in (_write_zarr_store, _write_hdf5_store):
+                with self.subTest(write.__name__):
+                    target = Path(tmp) / write.__name__
+                    target.mkdir()
+                    write(target, payloads)
+                    self.assertEqual(
+                        _analyze_vortex_orbit(target, steady_state_start_s=5e-9), expected
+                    )
 
     def test_write_report_outputs_json_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

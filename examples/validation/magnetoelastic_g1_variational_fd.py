@@ -48,6 +48,11 @@ from fullmag.runtime.script_builder import (  # noqa: E402
 )
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_run_evidence import require_single_coupled_step
@@ -341,7 +346,7 @@ def load_field(out_dir: Path, name: str, *, index: int = 0) -> np.ndarray:
             idx = index if index >= 0 else n_frames + index
             default_cc = 6 if name in ("eps", "sigma") else 3
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, idx)
             mat = arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc)
             node_idx = zattrs.get("explicit_node_indices")
             if node_idx is None and isinstance(zattrs.get("layout"), dict):
