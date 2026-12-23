@@ -45,8 +45,10 @@ The bulk DMI energy density is $w_{\mathrm{Dbulk}}=D\,\mathbf{m}\cdot(\nabla\tim
 
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
-| `fm.BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | bulk DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `energy_terms[].D` |
+| `fm.BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | bulk DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `D` |
 | `MagnetHandle.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite scalar when set; `None` deactivates material bulk DMI | per-magnet bulk DMI constant in stage-first scripts | FEM/FDM CPU/GPU: lowers onto `materials[].bulk_dmi` | `materials[].bulk_dmi` |
+
+The explicit interaction stores `D` in the `bulk_dmi` entry of `energy_terms[]`.
 
 ### Stage-first example
 

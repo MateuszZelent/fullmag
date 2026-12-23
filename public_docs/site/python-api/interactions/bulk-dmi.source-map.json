@@ -58,7 +58,7 @@
         "validation": "finite scalar via `require_finite`; sign preserved",
         "meaning": "bulk DMI constant",
         "backend_support": "FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels",
-        "problem_ir": "energy_terms[].D"
+        "problem_ir": "D"
       },
       {
         "python": "MagnetHandle.Dbulk",
