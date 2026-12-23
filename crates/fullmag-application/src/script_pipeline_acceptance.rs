@@ -344,9 +344,9 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
-    // Bind a P1 response that requests the relaxed initial state, or pass
-    // P2 Bernstein coefficients through the native Provided port. Explicit
-    // graph edges take precedence in either case.
+    // A two-stage magnetic P2 study obtains full Bernstein coefficients
+    // from Relax through the response's Provided port. A P1 Provided input
+    // keeps its authored source, and explicit graph edges take precedence.
     let enabled: Vec<_> = study.steps.iter().enumerate()
         .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
         .map(|(i, _)| i).collect();
@@ -367,15 +367,13 @@ pub fn bind_scene_study_physical_state_flow(
                 .context("relaxation has no materialized input")?;
             let target = by_id.get(end.step_id.as_str()).copied()
                 .context("driven response has no materialized input")?;
-            let p2 = target.requests_p2_magnetization();
-            use fullmag_ir::{EquilibriumSourceIR, StudyIR};
             if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
-                && source.requests_p2_magnetization() == p2
-                && matches!(&source.study, StudyIR::Relaxation { .. })
-                && matches!((&target.study, p2),
-                    (StudyIR::FrequencyResponse { equilibrium: EquilibriumSourceIR::RelaxedInitialState, .. }, false)
-                    | (StudyIR::FrequencyResponse { equilibrium: EquilibriumSourceIR::Provided, .. }, true)
-                )
+                && source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                })
             {
                 validate_physical_state_predecessor(Some(source), target)?;
                 let prior = start.step_id.clone();
