@@ -18470,10 +18470,13 @@ fn fdm_bulk_dmi_free_faces_require_uniform_positive_exchange_in_double() {
     assert_eq!(track.bulk_dmi, Some(5.83e-4));
 
     let mut without_exchange = ir.clone();
-    without_exchange.energy_terms = vec![
-        EnergyTermIR::Zeeman { b: [0.0, 0.0, 0.15] },
-        EnergyTermIR::BulkDmi { d: 5.83e-4 },
-    ];
+    // The bootstrap fixture requests H_ex and E_ex, which require Exchange.
+    if let fullmag_ir::StudyIR::TimeEvolution { sampling, .. } = &mut without_exchange.study {
+        sampling.outputs.clear();
+    }
+    without_exchange.energy_terms = vec![EnergyTermIR::Zeeman { b: [0.0, 0.0, 0.15] }];
+    plan(&without_exchange).expect("the Zeeman-only control must plan");
+    without_exchange.energy_terms.push(EnergyTermIR::BulkDmi { d: 5.83e-4 });
     let mut zero_exchange = ir.clone();
     zero_exchange.materials[0].exchange_stiffness = 0.0;
     let mut single = ir;
