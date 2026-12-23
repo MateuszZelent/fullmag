@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/performance/fdm-gpu-and-cpu-acceleration.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "927dbe3cedf36cfb0294dd133ad9f4cf59aefb41",
     "source_of_truth": "Current repository CUDA and CPU FDM backend declarations and verified A/B audit evidence."
   },
   "backend_matrix": [
