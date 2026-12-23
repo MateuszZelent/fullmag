@@ -236,7 +236,7 @@ study = fm.study("bb-mesh-identity")
 study.engine("fem")
 study.device("gpu", precision="double")
 {policy_line}
-body = study.geometry(fm.Box({width}, 1e-9, 1e-9), name="film")
+body = study.geometry(fm.Box({width}, 1e-9, 1e-9), name="film", geometry_name="film")
 body.Ms = 800e3
 body.Aex = 13e-12
 body.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
