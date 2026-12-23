@@ -20,6 +20,8 @@ pub const MATERIAL_CATALOG_UNAVAILABLE: &[u8] = br#"{"unavailable":true}"#;
 
 pub(crate) const UNPACKED_CAPTURE_SCHEMA: &str = "fullmag.script-source-capture.v1";
 pub(crate) const PACKED_CAPTURE_SCHEMA: &str = "fullmag.script-source-capture.v2";
+pub(crate) const SOURCE_ONLY_CAPTURE_SCHEMA: &str = "fullmag.script-source-capture.v3";
+#[cfg(test)]
 const RUNTIME_BUNDLE_TARGET_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const RUNTIME_BUNDLE_PREFIX: &str = "runtime-bundles/";
 
@@ -33,9 +35,37 @@ pub(crate) struct ScriptRuntimeBundle {
     pub files: Vec<String>,
 }
 
-/// Pack same-version runtime files deterministically, without changing the
-/// individual file identities or the location of authored source assets.
-pub fn pack_runtime_files(
+/// Keep authored sources only. Python and its packages are an installation
+/// requirement: a run records their versions and digests, never their bytes.
+pub fn retain_authored_sources(
+    capture: &mut Value,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if capture["schema_version"] != UNPACKED_CAPTURE_SCHEMA {
+        bail!("source retention requires an unpacked source capture");
+    }
+    let records = capture["records"].as_array_mut().context("missing captured files")?;
+    records.retain(|record| record["role"] == "source");
+    let sources = records
+        .iter()
+        .map(|record| record["relative_path"].as_str().map(str::to_owned))
+        .collect::<Option<BTreeSet<_>>>()
+        .context("missing source path")?;
+    capture["observed_reads"]
+        .as_array_mut()
+        .context("missing observed reads")?
+        .retain(|path| path.as_str().is_some_and(|path| sources.contains(path)));
+    files.retain(|path, _| sources.contains(path));
+    if files.len() != sources.len() {
+        bail!("captured source bytes missing");
+    }
+    capture["schema_version"] = SOURCE_ONLY_CAPTURE_SCHEMA.into();
+    Ok(())
+}
+
+/// Writer of the retired v2 format; kept to test that old runs stay readable.
+#[cfg(test)]
+pub(crate) fn pack_runtime_files(
     capture: &mut Value,
     files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
@@ -85,6 +115,7 @@ pub fn pack_runtime_files(
     Ok(())
 }
 
+#[cfg(test)]
 fn write_runtime_bundle(
     namespace: &str,
     part: usize,
