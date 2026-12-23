@@ -2887,8 +2887,8 @@ impl GpuReservationRegistry {
                             lock_path.display()
                         ))
                     })?;
-                // The lock file lives through the callback and atomic rename.
-                acquire_exclusive_file_lock(&lock_file, self.file_lock_timeout)?;
+                // Hold the lock through the callback and atomic rename.
+                let _lock_guard = acquire_exclusive_file_lock(&lock_file, self.file_lock_timeout)?;
 
                 let mut doc = read_doc_or_default(path)?;
                 let mut journal = session_release::import(self, path, &mut doc)?;
@@ -3175,20 +3175,32 @@ fn write_doc_atomic(
     })
 }
 
+struct FileLockGuard<'a>(&'a File);
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        // A forked child can keep the file description alive until exec.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("GPU reservation registry unlock failed: {error}");
+        }
+    }
+}
+
 fn acquire_exclusive_file_lock(
     file: &File,
     timeout: Option<Duration>,
-) -> Result<(), GpuReservationError> {
+) -> Result<FileLockGuard<'_>, GpuReservationError> {
     let failed = |error: std::io::Error| {
         GpuReservationError::Storage(format!("GPU reservation lock failed: {error}"))
     };
     let Some(timeout) = timeout else {
-        return file.lock().map_err(failed);
+        file.lock().map_err(failed)?;
+        return Ok(FileLockGuard(file));
     };
     let started = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(FileLockGuard(file)),
             Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
@@ -3209,6 +3221,22 @@ mod tests {
 
     const GPU_A: &str = "GPU-612c7813-b39f-703a-ec5d-547d79d3fe9f";
     const GPU_B: &str = "GPU-29800bbf-865d-2464-c143-8caef386f74a";
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_registry_lock_releases_while_a_duplicate_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu.json.lock");
+        let inherited_descriptor = {
+            let file = open_registry_file(&path, true).unwrap();
+            let _guard = acquire_exclusive_file_lock(&file, Some(Duration::ZERO)).unwrap();
+            // dup and fork both preserve the same open file description.
+            file.try_clone().unwrap()
+        };
+        let contender = open_registry_file(&path, true).unwrap();
+        let _guard = acquire_exclusive_file_lock(&contender, Some(Duration::ZERO)).unwrap();
+        drop(inherited_descriptor);
+    }
 
     fn scene_session_request(ttl_ms: u64) -> GpuReservationRequest {
         GpuReservationRequest {
