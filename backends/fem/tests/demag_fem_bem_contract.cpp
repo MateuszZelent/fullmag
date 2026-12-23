@@ -122,8 +122,11 @@ void fem_bem_rejects_one_iteration_candidate_without_publishing_it() {
         check(solution(i) == original(i),
               "failed FEM/BEM demag must not publish the candidate solution");
     }
-    check(error.find("solver_kind=") != std::string::npos, "FEM/BEM failure includes solver kind");
-    check(error.find("iterations=1") != std::string::npos, "FEM/BEM failure includes iterations");
+    const std::string failure_message =
+        "FEM/BEM rejection must report the solver and its single iteration: " + error;
+    check(error.find("solver_kind=") != std::string::npos &&
+              error.find("iterations=1") != std::string::npos,
+          failure_message.c_str());
     check(error.find("residual=") != std::string::npos, "FEM/BEM failure includes residual");
     check(error.find("relative_tolerance=") != std::string::npos,
           "FEM/BEM failure includes tolerance");

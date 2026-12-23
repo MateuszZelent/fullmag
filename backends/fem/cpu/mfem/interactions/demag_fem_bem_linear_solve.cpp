@@ -308,8 +308,15 @@ bool solve_demag_fem_bem_sparse_system(
             // By default HYPRE PCG stops on <C r, r> / <C b, b> with the
             // preconditioner C. The result is certified in the Euclidean norm,
             // so the solver has to stop in that norm as well.
-            if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
-                error = "HYPRE_PCGSetTwoNorm failed for the CPU FEM/BEM demag PCG solver";
+            const auto hypre_solver = static_cast<HYPRE_Solver>(*pcg);
+            HYPRE_PCGSetTwoNorm(hypre_solver, 1);
+            // Hypre returns sticky error flags even for a successful setter.
+            // Verify the option without clearing errors owned by other calls.
+            HYPRE_Int two_norm = 0;
+            HYPRE_PCGGetTwoNorm(hypre_solver, &two_norm);
+            if (two_norm != 1) {
+                error = "FEM/BEM demag setup failed: solver_kind=fem_bem_hypre/cg, "
+                        "Euclidean stopping norm was not configured";
                 return false;
             }
             cache->solver = std::move(pcg);
