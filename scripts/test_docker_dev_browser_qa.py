@@ -1553,7 +1553,7 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             recovery=dict(submitted=2, command_id="cmd", body_sha256="d"*64, matched_intent=True, identical=True),
             cancelled_before_submit=True, retained_after_invalid_input=True,
             themes={"before":"dark", "draft":"dark", "comparison":"dark", "reopened":"light", "edges":"light"},
-            cad=dict(all=36, intersections=36, object_edges=36, sharp_179=0, sharp_160=36,
+            cad=dict(all=90, intersections=36, object_edges=90, sharp_179=0, sharp_160=36,
                      material_interfaces=0, selected="cad-edge-" + "1"*32, excluded="cad-edge-" + "2"*32,
                      method="canvas-pointer", pointer_patch_sha256=dict(
                          available="1"*64, hovered="2"*64, selected="3"*64),
@@ -1642,7 +1642,8 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
             ("selection", dict(method="list-only")),
             ("cad", dict(method="list-only")), ("cad", dict(all=0)), ("cad", dict(intersections=0)),
             ("cad", dict(selected="edge1")), ("cad", dict(excluded=cad["selected"])),
-            ("cad", dict(all=32, intersections=18)), ("cad", dict(object_edges=35)),
+            ("cad", dict(all=36, object_edges=36)), ("cad", dict(object_edges=89)),
+            ("cad", dict(all=32, intersections=18)),
             ("cad", dict(sharp_179=1)), ("cad", dict(sharp_160=35)),
             ("cad", dict(material_interfaces=False)), ("cad", dict(zones=1)),
             ("cad", dict(pointer_patch_sha256={})), ("cad", dict(after_last_exclusion=None)),

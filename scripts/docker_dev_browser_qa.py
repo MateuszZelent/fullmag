@@ -3099,9 +3099,9 @@ def _woodpile_length(value) -> bool:
 
 
 def _validate_woodpile_cad(cad):
-    # The pinned 3x3 single-material coupon has four intersection arcs per
-    # crossing. Automatic filters omit the additional periodic seams.
-    expected = dict(all=36, intersections=36, object_edges=36, sharp_179=0,
+    # The pinned 3x3 single-material coupon has 36 intersection arcs and
+    # 54 other edges, including tangent joins. Periodic seams are excluded.
+    expected = dict(all=90, intersections=36, object_edges=90, sharp_179=0,
                     sharp_160=36, material_interfaces=0, zones=2)
     if (any(type(cad.get(k)) is not int or cad[k] != value for k, value in expected.items())
             or any(not isinstance(cad.get(k), str) or not re.fullmatch(r"cad-edge-[0-9a-f]{32}", cad[k])
