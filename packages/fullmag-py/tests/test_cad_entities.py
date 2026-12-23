@@ -314,17 +314,20 @@ class CadSelections(unittest.TestCase):
                 per_object_recipes=None, object_regions=None,
             )
             self.assertEqual(doc.get("cad_centroid_coverage"), "material_sides.v1" if active else None)
-            self.assertEqual(doc.get("cad_selection_policy"), "owner_sizing.v2" if active else None)
+            self.assertEqual(doc.get("cad_selection_policy"), "owner_sizing.v3" if active else None)
             # Old entries have the same script and geometric inputs, but may
             # refer to a different local edge or lack one of two material ramps.
             from hashlib import sha256
             import json
 
-            legacy = dict(doc)
-            legacy.pop("cad_selection_policy", None)
-            encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                                 allow_nan=False).encode("utf-8")
-            self.assertEqual(sha256(encoded).hexdigest() != digest, active)
+            for previous_policy in (None, "owner_sizing.v2"):
+                legacy = dict(doc)
+                legacy.pop("cad_selection_policy", None)
+                if active and previous_policy is not None:
+                    legacy["cad_selection_policy"] = previous_policy
+                encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                     allow_nan=False).encode("utf-8")
+                self.assertEqual(sha256(encoded).hexdigest() != digest, active)
 
     def test_comparison_uses_physical_probe_and_excludes_ramp_controls(self):
         from fullmag.mesh_diagnostics import compare_resolutions

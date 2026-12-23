@@ -1079,14 +1079,14 @@ def _fem_shared_domain_cache_document(
         "spacer_kinds_by_pair": _serialize_spacer_kinds_by_pair(spacer_kinds_by_pair),
         "vcma_interface_hints": [dict(entry) for entry in (vcma_interface_hints or ())],
     }
-    # Older CAD reports could claim complete coverage with centroids from
-    # only one of two incident materials. Leave unrelated meshes reusable.
+    # CAD sizing semantics affect which curves are realized. Keep unrelated
+    # meshes reusable while rejecting cached results from older CAD policies.
     from ..meshing._cad_entities import requires_cad
 
     if requires_cad(mesh_workflow):
         document["cad_centroid_coverage"] = "material_sides.v1"
         # Bump only active CAD recipes. See live_geometry_mesh_build::mesh_input_sha256.
-        document["cad_selection_policy"] = "owner_sizing.v2"
+        document["cad_selection_policy"] = "owner_sizing.v3"
     if cache_identity is not None:
         document["cache_identity"] = dict(cache_identity)
     encoded = json.dumps(
