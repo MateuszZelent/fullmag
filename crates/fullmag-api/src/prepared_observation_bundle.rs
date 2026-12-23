@@ -17,7 +17,8 @@ pub(crate) const PREPARED_OBSERVATION_BUNDLE_SCHEMA: &str =
 #[allow(dead_code)]
 pub(crate) const PREPARED_FIELD_BINARY_SCHEMA: &str = "fullmag.accepted_field.f64le.v1";
 #[allow(dead_code)]
-pub(crate) const PREPARED_FIELD_CHUNK_VALUES: usize = 65_536;
+/// Shared with `accepted_field_binary::MAX_VALUES_PER_CHUNK`.
+pub(crate) const PREPARED_FIELD_CHUNK_VALUES: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -8,7 +8,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -18,6 +19,11 @@ const SLOTS: [&str; 2] = ["solver-step-a.v1.bin", "solver-step-b.v1.bin"];
 const DOMAIN: &[u8] = b"fullmag.solver-step.v1\0";
 const HEADER_LIMIT: usize = 4096;
 const DIGEST_SIZE: u64 = 32;
+/// Shortest wall-clock distance between two crash-recovery generations. A
+/// checkpoint holds the whole solver state and is fsynced, so writing one per
+/// accepted step made the disk the busiest part of a run that saves nothing.
+/// A crash repeats at most this much computation.
+const MIN_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 fn error(reason: impl std::fmt::Display) -> RunError {
     RunError {
@@ -79,6 +85,27 @@ pub struct StepRecovery {
     max_bytes: u64,
     source: Option<CheckpointSource>,
     restored: Arc<OnceLock<ResumeProvenance>>,
+    cadence: Arc<CheckpointCadence>,
+}
+
+#[derive(Debug)]
+struct CheckpointCadence {
+    interval: Duration,
+    last: Mutex<Instant>,
+}
+
+impl CheckpointCadence {
+    fn new(interval: Duration) -> Arc<Self> {
+        Arc::new(Self { interval, last: Mutex::new(Instant::now()) })
+    }
+
+    fn due(&self) -> bool {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner).elapsed() >= self.interval
+    }
+
+    fn restart(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
 }
 
 fn build_hash() -> String {
@@ -313,6 +340,7 @@ impl StepRecovery {
             max_bytes: storage_bytes / 3,
             source,
             restored: Arc::default(),
+            cadence: CheckpointCadence::new(MIN_CHECKPOINT_INTERVAL),
         })
     }
 
@@ -327,6 +355,12 @@ impl StepRecovery {
             serde_json::to_vec(&(&self.execution_sha256, lane, gpu_uuid, mesh)).map_err(error)?;
         bound.execution_sha256 = fullmag_session::hex_sha256(&identity);
         Ok(bound)
+    }
+
+    /// Whether the solver should capture its state after this accepted step.
+    /// Ask before reading device state: capturing it costs more than the write.
+    pub(crate) fn due(&self) -> bool {
+        self.cadence.due()
     }
 
     pub(crate) fn is_resuming(&self) -> bool {
@@ -398,6 +432,7 @@ impl StepRecovery {
         File::open(&self.directory)
             .and_then(|f| f.sync_all())
             .map_err(error)?;
+        self.cadence.restart();
         Ok(())
     }
 
@@ -486,6 +521,7 @@ impl StepRecovery {
             max_bytes: 256 * 1024 * 1024,
             source: None,
             restored: Arc::default(),
+            cadence: CheckpointCadence::new(Duration::ZERO),
         }
     }
     #[cfg(test)]

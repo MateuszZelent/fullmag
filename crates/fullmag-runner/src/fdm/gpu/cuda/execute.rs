@@ -3505,7 +3505,7 @@ fn execute_cuda_fdm_impl(
                 gpu_transport.as_mut(),
                 track_vortex_during_run,
             )?;
-            if let Some(recovery) = solver_recovery.as_ref() {
+            if let Some(recovery) = solver_recovery.as_ref().filter(|recovery| recovery.due()) {
                 save_cuda_llg_step_checkpoint(
                     &backend,
                     recovery,

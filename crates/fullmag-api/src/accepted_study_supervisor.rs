@@ -1628,6 +1628,13 @@ struct PendingHeartbeatWatermark {
 /// unchanged, in case a catalog projection lags its journal entry.
 const PENDING_HEARTBEAT_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Shortest distance between two journaled heartbeats of one worker. Each one
+/// adds two immutable journal files and rewrites the run catalog and the worker
+/// inbox, so the one-second supervision tick used to leave about 3600 files per
+/// hour behind a run that saves nothing. Leases are never reclaimed from
+/// heartbeat age; process exit and stop requests are observed on every tick.
+const JOURNALED_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
 fn task_stop_requested(store: &SessionStore, run_id: &str, task_id: &str) -> Result<bool> {
     let catalog = store
         .read_run_catalog(run_id)?
@@ -1699,6 +1706,16 @@ fn renew_resource_lease(
         {
             return Ok(true);
         }
+    }
+    // The first heartbeat is immediate; a later one waits out the interval
+    // since the last acknowledged renewal.
+    let renewed_recently = lease.heartbeat_sequence > 0
+        && chrono::Utc::now()
+            .signed_duration_since(lease.heartbeat_at)
+            .to_std()
+            .is_ok_and(|age| age < JOURNALED_HEARTBEAT_INTERVAL);
+    if pending.is_none() && renewed_recently {
+        return Ok(true);
     }
     *pending = None;
     let run_id = fullmag_application::RunId::parse(lease.run_id.clone())
