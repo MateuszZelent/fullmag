@@ -291,6 +291,14 @@ the relaxed state has $Q=-0.9999997$. The reversed core occupies 32 cells in
 layer 37. The core survives all 31 frames. The difference between meshes
 rules out a claim of mesh convergence at 234 mT.
 
+In the matching {download}`zero-current control at 2 nm <../_static/tutorials/skyrmion-fege/drift2.skyrmion.json>`
+the centre drifts by less than 0.001 nm at the four saved times. To repeat
+this check, use `PROFILE = "paper"`, `FIELD_T = 0.234`, `CURRENT = 0` and
+`SAMPLE_PERIOD = 5e-9`. This sparse control checks the endpoints. Motion
+between frames would go undetected.
+
+With the current on, the same grid gives the following displacements.
+
 | Elapsed time | Along electron flow (nm) | Transverse shift (nm) | $E-E(0)$ (zJ) |
 |---:|---:|---:|---:|
 | 5 ns | 47.34 | −5.53 | +16.52 |
