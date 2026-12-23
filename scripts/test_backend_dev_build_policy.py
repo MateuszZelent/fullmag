@@ -693,10 +693,10 @@ def test_install_cli_selects_one_package_qualified_cli_api_feature_graph(tmp_pat
             expected_prefix + ["--features", "fullmag-cli/fem-gpu fullmag-api/fem-gpu"],
         ),
         (
-            "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-api/cuda fullmag-api/fem-gpu",
+            "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-cli/stage-autosave-hdf5 fullmag-api/cuda fullmag-api/fem-gpu fullmag-api/stage-autosave-hdf5",
             ("FULLMAG_USE_MFEM_STACK=ON", "FULLMAG_FEM_REQUIRE_GPU=1", "FULLMAG_FEM_REQUIRE_CEED=1",
              "FULLMAG_CMAKE=/opt/cmake", "CUDACXX=/opt/nvcc"),
-            expected_prefix + ["--features", "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-api/cuda fullmag-api/fem-gpu"],
+            expected_prefix + ["--features", "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-cli/stage-autosave-hdf5 fullmag-api/cuda fullmag-api/fem-gpu fullmag-api/stage-autosave-hdf5"],
         ),
         (
             "fullmag-cli/cuda fullmag-api/cuda",

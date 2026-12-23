@@ -11,6 +11,11 @@ from typing import Any
 
 import numpy as np
 
+if __package__:
+    from ._zarr_rows import zarr_row_bytes
+else:
+    from _zarr_rows import zarr_row_bytes
+
 try:
     from ._fem_execution_attestation import (
         require_fem_execution,
@@ -203,31 +208,15 @@ def _read_phase_fields(
         metadata.get("compressor") is None and metadata.get("filters") in (None, []),
         "unsupported compression in magnetization samples",
     )
-    shape, chunks = metadata.get("shape"), metadata.get("chunks")
+    shape = metadata.get("shape")
     _require(
         shape == [phase_count, 3 * node_count],
         "magnetization field shape differs from its stage manifest",
     )
-    _require(
-        chunks == [1, 3 * node_count],
-        "magnetization field must store one full node vector per phase",
-    )
-    separator = metadata.get("dimension_separator", ".")
-    _require(separator in {".", "/"}, "unsupported Zarr dimension separator")
     fields: list[np.ndarray] = []
     raw_chunks: list[bytes] = []
     for phase in range(phase_count):
-        chunk_path = field_dir / (f"{phase}.0" if separator == "." else f"{phase}/0")
-        try:
-            payload = chunk_path.read_bytes()
-        except OSError as exc:
-            raise ValueError(
-                f"missing magnetization phase chunk {chunk_path}: {exc}"
-            ) from exc
-        _require(
-            len(payload) == node_count * 3 * 8,
-            f"magnetization phase chunk {phase} has the wrong byte count",
-        )
+        payload = zarr_row_bytes(field_dir, phase)
         fields.append(np.frombuffer(payload, dtype="<f8").reshape(node_count, 3).copy())
         raw_chunks.append(payload)
     result = np.stack(fields)

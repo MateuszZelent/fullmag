@@ -58,6 +58,11 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
 else:
@@ -364,7 +369,7 @@ def load_all_frames(out_dir: Path, name: str) -> list[np.ndarray]:
             node_idx = _extract_submesh_node_indices(name, zattrs)
             frames: list[np.ndarray] = []
             for idx in range(n_frames):
-                arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+                arr = zarr_row(fdir, idx)
                 mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
                 frames.append(_remap_submesh(mat, node_idx))
             return frames

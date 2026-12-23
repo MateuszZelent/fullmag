@@ -1,15 +1,23 @@
 use crate::autosave_storage::{
-    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
+    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, FieldSampleLayout,
+    StageManifest, StageSampleCoordinate,
 };
 use fullmag_ir::AutosaveLayoutIR;
 use hdf5::{Dataset, Extents, File, Group};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Maximum elements along axis 1 per HDF5 chunk (128 MiB of `f64`), keeping
 /// each sample slab in one chunk for typical grids while staying far below
 /// libhdf5's 4 GiB per-chunk limit on very large meshes.
 const MAX_HDF5_CHUNK_WIDTH: usize = 16 * 1024 * 1024;
+/// Short rows share one chunk. It stays below libhdf5's default 1 MiB chunk
+/// cache, so appending a row does not rewrite the chunk on disk.
+const HDF5_CHUNK_TARGET_BYTES: usize = 512 * 1024;
+const HDF5_CHUNK_MAX_ROWS: usize = 1024;
+/// A crash loses at most the samples of this interval.
+const HDF5_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Hdf5AutosaveWriter {
     root: PathBuf,
@@ -25,10 +33,12 @@ struct StreamingDataset {
 impl StreamingDataset {
     fn create(group: &Group, name: &str, width: usize) -> Result<Self, String> {
         let chunk_width = width.clamp(1, MAX_HDF5_CHUNK_WIDTH);
+        let chunk_rows = (HDF5_CHUNK_TARGET_BYTES / (chunk_width * std::mem::size_of::<f64>()))
+            .clamp(1, HDF5_CHUNK_MAX_ROWS);
         let dataset = group
             .new_dataset::<f64>()
             .shape(Extents::simple((0, width)).resizable())
-            .chunk((1, chunk_width))
+            .chunk((chunk_rows, chunk_width))
             .create(name)
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -70,7 +80,27 @@ struct StreamingStage {
     fields_group: Option<Group>,
     table: Option<StreamingDataset>,
     fields: BTreeMap<String, StreamingDataset>,
+    /// Physical time of every field sample, in `field_times/<quantity>`.
+    field_times: BTreeMap<String, StreamingDataset>,
+    layouts: BTreeMap<String, FieldSampleLayout>,
     index: Vec<ContinuousIndexEntry>,
+    unflushed_field_samples: usize,
+    unflushed_since: Option<Instant>,
+}
+
+impl StreamingStage {
+    fn note_append(&mut self) {
+        self.unflushed_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Returns whether field samples were written since the previous flush.
+    fn flush(&mut self) -> Result<bool, String> {
+        if self.unflushed_since.take().is_none() {
+            return Ok(false);
+        }
+        self.file.flush().map_err(|error| error.to_string())?;
+        Ok(std::mem::take(&mut self.unflushed_field_samples) > 0)
+    }
 }
 
 impl Hdf5AutosaveWriter {
@@ -106,6 +136,16 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
                 manifest.stage_index, manifest.stage_id
             ))
             .map_err(|error| error.to_string())?;
+        // An interrupted run keeps a readable, incomplete stage.
+        write_json_bytes(&stage_group, "manifest_json", manifest)?;
+        if !manifest.table_quantities.is_empty() {
+            write_json_bytes(
+                &stage_group,
+                "table_quantities_json",
+                &manifest.table_quantities,
+            )?;
+        }
+        file.flush().map_err(|error| error.to_string())?;
         self.current = Some(StreamingStage {
             manifest: manifest.clone(),
             file,
@@ -113,7 +153,11 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
             fields_group: None,
             table: None,
             fields: BTreeMap::new(),
+            field_times: BTreeMap::new(),
+            layouts: BTreeMap::new(),
             index: Vec::new(),
+            unflushed_field_samples: 0,
+            unflushed_since: None,
         });
         Ok(())
     }
@@ -142,7 +186,17 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
                 "HDF5 table row does not match declared quantity count".to_string()
             })?;
         current.index.push(entry.clone());
+        current.note_append();
         Ok(())
+    }
+
+    fn describe_field(&mut self, quantity: &str, layout: &FieldSampleLayout) {
+        if let Some(current) = self.current.as_mut() {
+            current
+                .layouts
+                .entry(quantity.to_string())
+                .or_insert_with(|| layout.clone());
+        }
     }
 
     fn append_field_sample(
@@ -180,12 +234,34 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
                 }
             };
             let mut dataset = StreamingDataset::create(fields_group, quantity, values.len())?;
+            write_field_attributes(
+                &dataset.dataset,
+                quantity,
+                current.layouts.get(quantity),
+                current.manifest.provenance.as_ref(),
+            )?;
             dataset.append_row(values, || {
                 format!("HDF5 field '{quantity}' shape changed within a stage")
             })?;
             current.fields.insert(quantity.to_string(), dataset);
         }
+        if let StageSampleCoordinate::PhysicalTime { time_s } = entry.coordinate {
+            if !current.field_times.contains_key(quantity) {
+                let group = require_group(&current.stage_group, "field_times")?;
+                current.field_times.insert(
+                    quantity.to_string(),
+                    StreamingDataset::create(&group, quantity, 1)?,
+                );
+            }
+            current
+                .field_times
+                .get_mut(quantity)
+                .expect("field time dataset initialized")
+                .append_row(&[time_s], || "HDF5 field time must be one value".to_string())?;
+        }
         current.index.push(entry.clone());
+        current.unflushed_field_samples += 1;
+        current.note_append();
         Ok(())
     }
 
@@ -195,13 +271,6 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
             .take()
             .ok_or_else(|| "HDF5 autosave has no active stage".to_string())?;
         write_json_bytes(&current.stage_group, "manifest_json", manifest)?;
-        if current.table.is_some() {
-            write_json_bytes(
-                &current.stage_group,
-                "table_quantities_json",
-                &manifest.table_quantities,
-            )?;
-        }
         if !current.index.is_empty() {
             write_json_bytes(&current.stage_group, "index_json", &current.index)?;
         }
@@ -216,6 +285,41 @@ impl AutosaveTargetWriter for Hdf5AutosaveWriter {
 }
 
 impl Hdf5AutosaveWriter {
+    /// Returns whether buffered field samples became durable.
+    pub(crate) fn flush_due(&mut self, now: Instant) -> Result<bool, String> {
+        match self.current.as_mut() {
+            Some(current)
+                if current.unflushed_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) >= HDF5_FLUSH_INTERVAL
+                }) =>
+            {
+                current.flush()
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn flush_pending(&mut self) -> Result<(), String> {
+        match self.current.as_mut() {
+            Some(current) => current.flush().map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn update_provenance(
+        &mut self,
+        provenance: &serde_json::Value,
+    ) -> Result<(), String> {
+        let current = self.current_mut()?;
+        current.manifest.provenance = Some(provenance.clone());
+        write_json_bytes(&current.stage_group, "manifest_json", &current.manifest)?;
+        for dataset in current.fields.values() {
+            write_grid_attributes(&dataset.dataset, dataset.width, provenance)?;
+        }
+        current.note_append();
+        Ok(())
+    }
+
     fn current_mut(&mut self) -> Result<&mut StreamingStage, String> {
         self.current
             .as_mut()
@@ -223,25 +327,111 @@ impl Hdf5AutosaveWriter {
     }
 }
 
-fn require_group(file: &File, name: &str) -> Result<Group, String> {
-    if file.link_exists(name) {
-        file.group(name).map_err(|error| error.to_string())
+fn require_group(parent: &Group, name: &str) -> Result<Group, String> {
+    if parent.link_exists(name) {
+        parent.group(name).map_err(|error| error.to_string())
     } else {
-        file.create_group(name).map_err(|error| error.to_string())
+        parent.create_group(name).map_err(|error| error.to_string())
     }
 }
 
+/// Store a JSON document as bytes, replacing an earlier version.
 fn write_json_bytes(
     group: &Group,
     name: &str,
     value: &impl serde::Serialize,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if group.link_exists(name) {
+        group.unlink(name).map_err(|error| error.to_string())?;
+    }
     group
         .new_dataset_builder()
         .with_data(&bytes)
         .create(name)
         .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn write_text_attribute(dataset: &Dataset, name: &str, value: &str) -> Result<(), String> {
+    let text: hdf5::types::VarLenUnicode = value
+        .parse()
+        .map_err(|error| format!("invalid HDF5 attribute '{name}': {error}"))?;
+    dataset
+        .new_attr::<hdf5::types::VarLenUnicode>()
+        .create(name)
+        .and_then(|attribute| attribute.write_scalar(&text))
+        .map_err(|error| error.to_string())
+}
+
+/// The same description that Zarr stage arrays carry in `.zattrs`.
+fn write_field_attributes(
+    dataset: &Dataset,
+    quantity: &str,
+    layout: Option<&FieldSampleLayout>,
+    provenance: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    write_text_attribute(dataset, "quantity", quantity)?;
+    if let Some(layout) = layout {
+        write_text_attribute(dataset, "component_order", &layout.component_order)?;
+        write_text_attribute(dataset, "storage_layout", layout.storage_layout())?;
+        write_text_attribute(dataset, "location", &layout.location)?;
+        write_text_attribute(dataset, "scope", &layout.scope)?;
+        dataset
+            .new_attr::<u64>()
+            .create("component_count")
+            .and_then(|attribute| attribute.write_scalar(&(layout.component_count as u64)))
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(spec) = fullmag_quantities::quantity_spec(quantity) {
+        write_text_attribute(dataset, "unit", spec.unit)?;
+    }
+    if let Some(provenance) = provenance {
+        let width = dataset.shape().get(1).copied().unwrap_or(0);
+        write_grid_attributes(dataset, width, provenance)?;
+    }
+    Ok(())
+}
+
+/// FDM fields also name their grid, so a reader can restore the cell positions.
+fn write_grid_attributes(
+    dataset: &Dataset,
+    width: usize,
+    provenance: &serde_json::Value,
+) -> Result<(), String> {
+    let layout = &provenance["layout"];
+    let triple = |key: &str| -> Option<Vec<f64>> {
+        let values: Vec<f64> = layout[key]
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect();
+        (values.len() == 3).then_some(values)
+    };
+    let Some(grid) = triple("grid_cells") else {
+        return Ok(());
+    };
+    let grid: Vec<u64> = grid.iter().map(|count| *count as u64).collect();
+    let cells = grid.iter().product::<u64>() as usize;
+    if layout["backend"] != "fdm" || cells == 0 || width % cells != 0 {
+        return Ok(());
+    }
+    if dataset.attr("grid_cells").is_err() {
+        dataset
+            .new_attr_builder()
+            .with_data(&grid)
+            .create("grid_cells")
+            .map_err(|error| error.to_string())?;
+    }
+    for (key, name) in [("cell_size", "cell_size_m"), ("origin_m", "origin_m")] {
+        if let Some(values) = triple(key).filter(|_| dataset.attr(name).is_err()) {
+            dataset
+                .new_attr_builder()
+                .with_data(&values)
+                .create(name)
+                .map_err(|error| error.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -470,6 +660,91 @@ mod tests {
         assert!(file.group("stages/stage_0001_run/fields").is_err());
         assert!(file.dataset("continuous/stage_0001_index_json").is_ok());
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hdf5_flushes_an_open_stage_and_describes_its_fields() {
+        let root =
+            std::env::temp_dir().join(format!("fullmag-autosave-h5-{}", uuid::Uuid::new_v4()));
+        let mut writer = Hdf5AutosaveWriter::new(&root);
+        let mut state = AutosaveTargetState::new("main");
+        state
+            .begin_stage(
+                &mut writer,
+                "run",
+                AutosaveLayoutIR::Separate,
+                AutosaveFormatIR::Hdf5,
+                vec![],
+                vec!["m".into()],
+            )
+            .unwrap();
+        writer
+            .update_provenance(&serde_json::json!({"layout": {
+                "backend": "fdm", "grid_cells": [2, 1, 1], "cell_size": [1e-9, 2e-9, 3e-9]
+            }}))
+            .unwrap();
+        writer.describe_field(
+            "m",
+            &FieldSampleLayout {
+                component_count: 3,
+                component_order: "xyz".into(),
+                component_major: true,
+                location: "cell".into(),
+                scope: "full".into(),
+            },
+        );
+        for sample in 0..3 {
+            state
+                .append_field_sample(
+                    &mut writer,
+                    StageSampleCoordinate::PhysicalTime {
+                        time_s: f64::from(sample) * 1e-12,
+                    },
+                    "m",
+                    &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                )
+                .unwrap();
+        }
+        assert!(!writer.flush_due(Instant::now()).unwrap());
+        assert!(writer
+            .flush_due(Instant::now() + HDF5_FLUSH_INTERVAL)
+            .unwrap());
+        // Nothing new arrived, so the second flush has nothing to publish.
+        assert!(!writer
+            .flush_due(Instant::now() + HDF5_FLUSH_INTERVAL)
+            .unwrap());
+
+        // A copy of the flushed file is what a crash would leave behind.
+        let copy = root.join("crash.h5");
+        std::fs::copy(root.join("main.h5"), &copy).unwrap();
+        let file = File::open(&copy).unwrap();
+        let field = file.dataset("stages/stage_0000_run/fields/m").unwrap();
+        assert_eq!(field.shape(), [3, 6]);
+        let text = |name: &str| {
+            field
+                .attr(name)
+                .unwrap()
+                .read_scalar::<hdf5::types::VarLenUnicode>()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(text("storage_layout"), "soa_component_major");
+        assert_eq!(text("component_order"), "xyz");
+        assert_eq!(
+            field.attr("grid_cells").unwrap().read_raw::<u64>().unwrap(),
+            vec![2, 1, 1]
+        );
+        assert_eq!(
+            file.dataset("stages/stage_0000_run/field_times/m")
+                .unwrap()
+                .read_raw::<f64>()
+                .unwrap(),
+            vec![0.0, 1e-12, 2e-12]
+        );
+        drop(field);
+        drop(file);
+        state.finish_stage(&mut writer).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

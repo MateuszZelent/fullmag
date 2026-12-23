@@ -8039,10 +8039,109 @@ fn load_run_scoped_plain_field_values(
         }
     }
 
+    if let Some(field) = last_stage_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
+
     Err(ApiError::not_found(format!(
         "run-scoped field '{quantity_id}' was not found in '{}'",
         artifact_dir.display()
     )))
+}
+
+/// Last saved sample of a vector field in the primary store of the run
+/// (`<target>.zarr/stages/<stage>/fields/<quantity>`), as interleaved x, y, z.
+fn last_stage_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    let sorted = |dir: &std::path::Path| {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut arrays = Vec::new();
+    for store in sorted(artifact_dir) {
+        if store.extension().is_some_and(|extension| extension == "zarr") {
+            for stage in sorted(&store.join("stages")) {
+                arrays.push(stage.join("fields").join(quantity));
+            }
+        }
+    }
+    let document = |path: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    // Stage folders start with their index, so the last one is the newest.
+    for array in arrays.into_iter().rev() {
+        let (Some(meta), Some(attrs)) =
+            (document(array.join(".zarray")), document(array.join(".zattrs")))
+        else {
+            continue;
+        };
+        let extent = |pointer: &str| {
+            meta.pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let (samples, width) = (extent("/shape/0"), extent("/shape/1"));
+        let chunk_rows = extent("/chunks/0");
+        let component_major = match attrs["storage_layout"].as_str() {
+            Some("soa_component_major") => true,
+            Some("aos_interleaved") => false,
+            // Older stores do not say how the components are arranged.
+            _ => continue,
+        };
+        if samples == 0
+            || width == 0
+            || chunk_rows == 0
+            || extent("/chunks/1") != width
+            || width % 3 != 0
+            || attrs["component_count"].as_u64() != Some(3)
+            || meta["dtype"].as_str() != Some("<f8")
+            || !meta["compressor"].is_null()
+        {
+            continue;
+        }
+        let sample = samples - 1;
+        let path = array.join(format!("{}.0", sample / chunk_rows));
+        let read = || -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let row_bytes = width * std::mem::size_of::<f64>();
+            let mut file = std::fs::File::open(&path)?;
+            file.seek(SeekFrom::Start(((sample % chunk_rows) * row_bytes) as u64))?;
+            let mut bytes = vec![0_u8; row_bytes];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let stored: Vec<f64> = read()
+            .map_err(|error| {
+                ApiError::internal(format!("failed to read field '{}': {error}", path.display()))
+            })?
+            .chunks_exact(8)
+            .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .collect();
+        let points = width / 3;
+        let values = if component_major {
+            (0..width)
+                .map(|index| stored[(index % 3) * points + index / 3])
+                .collect()
+        } else {
+            stored
+        };
+        let grid = attrs
+            .pointer("/provenance/layout/grid_cells")
+            .and_then(|cells| serde_json::from_value::<[u32; 3]>(cells.clone()).ok())
+            .filter(|cells| cells.iter().map(|n| *n as usize).product::<usize>() == points)
+            .unwrap_or([points as u32, 1, 1]);
+        return Ok(Some((values, grid)));
+    }
+    Ok(None)
 }
 
 /// Sessionless run/folder-scoped FMVP v5 binary vector encoder.
@@ -13616,6 +13715,45 @@ mod tests {
             Some("stage_01_flat_hysteresis"),
         )
         .expect("load hysteresis snapshot from sibling stage dir");
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn run_scoped_plain_field_values_reads_last_sample_of_primary_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let array = dir.path().join("results.zarr/stages/stage_0000_run/fields/m");
+        std::fs::create_dir_all(&array).unwrap();
+        std::fs::write(
+            array.join(".zarray"),
+            serde_json::json!({
+                "zarr_format": 2, "shape": [3, 6], "chunks": [2, 6], "dtype": "<f8",
+                "compressor": null, "order": "C", "filters": null, "fill_value": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            array.join(".zattrs"),
+            serde_json::json!({
+                "component_count": 3, "storage_layout": "soa_component_major",
+                "provenance": {"layout": {"grid_cells": [2, 1, 1]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The last chunk holds one real sample and one padding row.
+        let last = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let chunk: Vec<u8> = last
+            .iter()
+            .chain([9.0; 6].iter())
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        std::fs::write(array.join("1.0"), chunk).unwrap();
+
+        let (values, grid) =
+            super::load_run_scoped_plain_field_values(dir.path(), "m", None, None)
+                .expect("load the last stored sample");
         assert_eq!(grid, [2, 1, 1]);
         assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }

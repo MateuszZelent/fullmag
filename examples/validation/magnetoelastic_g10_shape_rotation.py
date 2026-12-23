@@ -55,6 +55,11 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
     from ._mechanical_run_evidence import require_single_coupled_step
@@ -374,7 +379,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
                 else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
             )
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, fidx)
             mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
             node_idx = _extract_submesh_node_indices(name, zattrs)
             return _remap_submesh(mat, node_idx)

@@ -1,5 +1,6 @@
 use crate::autosave_storage::{
-    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest, StageSampleCoordinate,
+    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, FieldSampleLayout,
+    StageManifest, StageSampleCoordinate,
 };
 use fullmag_ir::AutosaveLayoutIR;
 use serde_json::json;
@@ -10,7 +11,12 @@ use std::time::{Duration, Instant};
 
 const ZARR_STAGE_BUFFER_CAPACITY_BYTES: usize = 256 * 1024;
 const ZARR_STAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
-const ZARR_FIELD_METADATA_BATCH_SAMPLES: usize = 8;
+/// Completed field chunks that may wait for their sync and shape publication.
+const ZARR_FIELD_PENDING_CHUNKS: usize = 8;
+/// One chunk file holds as many samples as fit here, so the number of files
+/// follows the saved volume instead of the number of samples.
+const ZARR_FIELD_CHUNK_TARGET_BYTES: usize = 16 * 1024 * 1024;
+const ZARR_FIELD_CHUNK_MAX_ROWS: usize = 4096;
 
 pub struct ZarrAutosaveWriter {
     root: PathBuf,
@@ -38,9 +44,100 @@ struct ZarrStage {
     field_times_s: std::collections::BTreeMap<String, Vec<f64>>,
     field_widths: std::collections::BTreeMap<String, usize>,
     field_metadata_published: std::collections::BTreeMap<String, usize>,
-    field_chunks_synced: std::collections::BTreeMap<String, usize>,
-    field_metadata_pending_samples: usize,
+    field_chunks: std::collections::BTreeMap<String, FieldChunkBuffer>,
+    field_layouts: std::collections::BTreeMap<String, FieldSampleLayout>,
     field_metadata_last_flush: Option<Instant>,
+}
+
+/// Samples of the chunk being filled. They stay in RAM until the chunk is
+/// complete, the periodic flush is due, or the stage ends.
+struct FieldChunkBuffer {
+    chunk_rows: usize,
+    chunk_index: usize,
+    values: Vec<f64>,
+    /// `values` holds samples that the chunk file does not contain yet.
+    dirty: bool,
+    /// The current chunk already exists on disk with fewer samples.
+    partially_published: bool,
+    unsynced_chunks: Vec<PathBuf>,
+}
+
+impl FieldChunkBuffer {
+    fn new(chunk_rows: usize) -> Self {
+        Self {
+            chunk_rows,
+            chunk_index: 0,
+            values: Vec::new(),
+            dirty: false,
+            partially_published: false,
+            unsynced_chunks: Vec::new(),
+        }
+    }
+
+    fn is_full(&self, width: usize) -> bool {
+        self.values.len() >= self.chunk_rows.saturating_mul(width)
+    }
+
+    /// Write the buffered samples. Unused rows of an incomplete chunk become a
+    /// file hole, because Zarr v2 requires every chunk to have the full size.
+    fn publish(&mut self, field: &Path, width: usize) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let path = field.join(format!("{}.0", self.chunk_index));
+        let full_values = self
+            .chunk_rows
+            .checked_mul(width)
+            .ok_or_else(|| "Zarr field chunk size overflow".to_string())?;
+        if self.partially_published {
+            // Never expose a half-written chunk that the published shape uses.
+            let temporary = field.join(format!(".{}.0.tmp", self.chunk_index));
+            let _ = fs::remove_file(&temporary);
+            write_f64_chunk(&temporary, &self.values, full_values)?
+                .sync_all()
+                .map_err(|error| {
+                    format!(
+                        "failed to sync Zarr field chunk '{}': {error}",
+                        temporary.display()
+                    )
+                })?;
+            replace_file_atomically(&temporary, &path)?;
+        } else {
+            write_f64_chunk(&path, &self.values, full_values)?;
+            self.unsynced_chunks.push(path);
+        }
+        self.dirty = false;
+        if self.is_full(width) {
+            self.values.clear();
+            self.chunk_index += 1;
+            self.partially_published = false;
+        } else {
+            self.partially_published = true;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        for chunk in &self.unsynced_chunks {
+            OpenOptions::new()
+                .write(true)
+                .open(chunk)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| {
+                    format!(
+                        "failed to sync Zarr field chunk '{}': {error}",
+                        chunk.display()
+                    )
+                })?;
+        }
+        self.unsynced_chunks.clear();
+        Ok(())
+    }
+}
+
+fn field_chunk_rows(width: usize) -> usize {
+    let row_bytes = width.max(1).saturating_mul(std::mem::size_of::<f64>());
+    (ZARR_FIELD_CHUNK_TARGET_BYTES / row_bytes).clamp(1, ZARR_FIELD_CHUNK_MAX_ROWS)
 }
 
 struct StageClaimGuard {
@@ -153,14 +250,16 @@ impl ZarrAutosaveWriter {
         Ok(())
     }
 
-    pub(crate) fn flush_field_metadata_due(&mut self, now: Instant) -> Result<(), String> {
+    /// Returns whether new field samples were published.
+    pub(crate) fn flush_field_metadata_due(&mut self, now: Instant) -> Result<bool, String> {
         let Some(current) = self.current.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
-        if field_metadata_flush_due(current, now) {
+        let due = field_metadata_flush_due(current, now);
+        if due {
             flush_field_metadata_at(current, now)?;
         }
-        Ok(())
+        Ok(due)
     }
 
     pub(crate) fn flush_field_metadata_pending(&mut self) -> Result<(), String> {
@@ -279,8 +378,8 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             field_times_s: std::collections::BTreeMap::new(),
             field_widths: std::collections::BTreeMap::new(),
             field_metadata_published: std::collections::BTreeMap::new(),
-            field_chunks_synced: std::collections::BTreeMap::new(),
-            field_metadata_pending_samples: 0,
+            field_chunks: std::collections::BTreeMap::new(),
+            field_layouts: std::collections::BTreeMap::new(),
             field_metadata_last_flush: None,
         });
         stage_claim.commit();
@@ -351,12 +450,26 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             }
         }
         if sample == 0 {
-            if let Err(error) = initialize_field_array(current, &field, quantity, values.len()) {
+            let chunk_rows = field_chunk_rows(values.len());
+            if let Err(error) =
+                initialize_field_array(current, &field, quantity, values.len(), chunk_rows)
+            {
                 return Err(record_append_failure(current, error));
             }
+            current
+                .field_chunks
+                .insert(quantity.to_string(), FieldChunkBuffer::new(chunk_rows));
         }
-        if let Err(error) = write_f64_chunk(&field.join(format!("{sample}.0")), values) {
-            return Err(record_append_failure(current, error));
+        let buffer = current
+            .field_chunks
+            .get_mut(quantity)
+            .expect("field chunk buffer is created with the first sample");
+        buffer.values.extend_from_slice(values);
+        buffer.dirty = true;
+        if buffer.is_full(values.len()) {
+            if let Err(error) = buffer.publish(&field, values.len()) {
+                return Err(record_append_failure(current, error));
+            }
         }
         let sample_count = match sample.checked_add(1) {
             Some(sample_count) => sample_count,
@@ -380,20 +493,11 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
                 times.push(time_s);
             }
         }
-        let next_pending_samples = match current.field_metadata_pending_samples.checked_add(1) {
-            Some(pending_samples) => pending_samples,
-            None => {
-                return Err(record_append_failure(
-                    current,
-                    "Zarr field metadata pending sample count overflow".into(),
-                ));
-            }
-        };
-        current.field_metadata_pending_samples = next_pending_samples;
         if let Err(error) = append_continuous_index(current, entry) {
             return Err(record_append_failure(current, error));
         }
         let now = Instant::now();
+        current.field_metadata_last_flush.get_or_insert(now);
         if field_metadata_flush_due(current, now) {
             flush_field_metadata_at(current, now)?;
         }
@@ -401,6 +505,15 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             return Err(record_append_failure(current, error));
         }
         Ok(())
+    }
+
+    fn describe_field(&mut self, quantity: &str, layout: &FieldSampleLayout) {
+        if let Some(current) = self.current.as_mut() {
+            current
+                .field_layouts
+                .entry(quantity.to_string())
+                .or_insert_with(|| layout.clone());
+        }
     }
 
     fn finish_stage(&mut self, manifest: &StageManifest) -> Result<(), String> {
@@ -426,6 +539,7 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
                 return Err("Orbit completion differs from the claimed stage or its frames".into());
             }
         }
+        shrink_single_field_chunks(current);
         flush_field_metadata_at(current, Instant::now())?;
         if self.claimed_orbit.is_some() {
             // The first field sync commits the chunks. The final .zarray
@@ -433,12 +547,6 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             let fields = current.path.join("fields");
             sync_directory(&fields.join("m"))?;
             sync_directory(&fields)?;
-        }
-        for (quantity, times) in &current.field_times_s {
-            if current.field_samples.get(quantity) == Some(&times.len()) && !times.is_empty() {
-                let attrs = current.path.join("fields").join(quantity).join(".zattrs");
-                update_json_property(&attrs, "time_s", json!(times))?;
-            }
         }
         publish_table(&root, current, &effective_manifest)?;
         publish_continuous_index(&root, current, &effective_manifest)?;
@@ -514,17 +622,20 @@ impl ZarrAutosaveWriter {
 
         let field = current.path.join("fields").join(quantity);
         let samples = frames.len() / width;
+        let chunk_rows = field_chunk_rows(width).min(samples);
+        let chunk_values = chunk_rows * width;
+        let chunk_count = samples.div_ceil(chunk_rows);
         let result = (|| {
-            initialize_field_array(current, &field, quantity, width)?;
+            initialize_field_array(current, &field, quantity, width, chunk_rows)?;
             // Each worker owns disjoint, create-new files. Bound parallelism
             // and join every write before releasing the borrowed ABI buffer.
             frames
-                .par_chunks_exact(width)
-                .with_min_len(samples.div_ceil(4))
+                .par_chunks(chunk_values)
+                .with_min_len(chunk_count.div_ceil(4))
                 .enumerate()
-                .try_for_each(|(i, frame)| {
+                .try_for_each(|(i, chunk)| {
                     let path = field.join(format!("{i}.0"));
-                    write_f64_chunk(&path, frame)?.sync_all().map_err(|error| {
+                    write_f64_chunk(&path, chunk, chunk_values)?.sync_all().map_err(|error| {
                         format!(
                             "failed to sync Zarr field chunk '{}': {error}",
                             path.display()
@@ -538,10 +649,9 @@ impl ZarrAutosaveWriter {
         }
         current.field_widths.insert(quantity.to_owned(), width);
         current.field_samples.insert(quantity.to_owned(), samples);
-        current
-            .field_chunks_synced
-            .insert(quantity.to_owned(), samples);
-        current.field_metadata_pending_samples = samples;
+        let mut buffer = FieldChunkBuffer::new(chunk_rows);
+        buffer.chunk_index = chunk_count;
+        current.field_chunks.insert(quantity.to_owned(), buffer);
         flush_field_metadata_at(current, Instant::now())
     }
 
@@ -576,14 +686,25 @@ fn initialize_field_array(
     field: &Path,
     quantity: &str,
     width: usize,
+    chunk_rows: usize,
 ) -> Result<(), String> {
-    initialize_array(field, 0, width)?;
+    initialize_array_with_chunk_rows(field, 0, width, chunk_rows)?;
     let mut attrs = json!({
         "quantity": quantity,
         "dimension_order": ["sample", "value"],
     });
     if let Some(provenance) = current.manifest.provenance.clone() {
         attrs["provenance"] = provenance;
+    }
+    if let Some(layout) = current.field_layouts.get(quantity) {
+        attrs["component_count"] = json!(layout.component_count);
+        attrs["component_order"] = json!(layout.component_order);
+        attrs["storage_layout"] = json!(layout.storage_layout());
+        attrs["location"] = json!(layout.location);
+        attrs["scope"] = json!(layout.scope);
+        if let Some(unit) = fullmag_quantities::quantity_spec(quantity).map(|spec| spec.unit) {
+            attrs["unit"] = json!(unit);
+        }
     }
     enrich_mechanical_zarr_attrs(&mut attrs, quantity, current.manifest.provenance.as_ref());
     write_json(&field.join(".zattrs"), &attrs)
@@ -742,7 +863,8 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     write_json_atomic(path, value)
 }
 
-fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<fs::File, String> {
+/// Create a chunk of `full_values` numbers whose tail past `values` is a hole.
+fn write_f64_chunk(path: &Path, values: &[f64], full_values: usize) -> Result<fs::File, String> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -765,69 +887,76 @@ fn write_f64_chunk(path: &Path, values: &[f64]) -> Result<fs::File, String> {
             )
         })?;
     }
-    writer.into_inner().map_err(|error| {
+    let file = writer.into_inner().map_err(|error| {
         format!(
             "failed to flush Zarr field chunk '{}': {error}",
             path.display()
         )
-    })
+    })?;
+    if values.len() < full_values {
+        let bytes = (full_values as u64).saturating_mul(std::mem::size_of::<f64>() as u64);
+        file.set_len(bytes).map_err(|error| {
+            format!(
+                "failed to size Zarr field chunk '{}': {error}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(file)
 }
 
-fn field_metadata_flush_due(current: &ZarrStage, now: Instant) -> bool {
-    current.field_metadata_pending_samples > 0
-        && (current.field_metadata_last_flush.is_none()
-            || current.field_metadata_pending_samples >= ZARR_FIELD_METADATA_BATCH_SAMPLES
-            || current.field_metadata_last_flush.is_some_and(|last_flush| {
-                now.saturating_duration_since(last_flush) >= ZARR_STAGE_FLUSH_INTERVAL
-            }))
+/// A stage that fits in one unpublished chunk is stored without padding.
+fn shrink_single_field_chunks(current: &mut ZarrStage) {
+    for (quantity, buffer) in &mut current.field_chunks {
+        let samples = current.field_samples.get(quantity).copied().unwrap_or(0);
+        if buffer.chunk_index == 0 && !buffer.partially_published && samples > 0 {
+            buffer.chunk_rows = samples;
+        }
+    }
 }
 
-fn flush_field_metadata_at(current: &mut ZarrStage, now: Instant) -> Result<(), String> {
-    ensure_append_healthy(current)?;
-    let has_unpublished_samples = current.manifest.field_quantities.iter().any(|quantity| {
+fn unpublished_field_samples(current: &ZarrStage) -> bool {
+    current.manifest.field_quantities.iter().any(|quantity| {
         current.field_samples.get(quantity).copied().unwrap_or(0)
             > current
                 .field_metadata_published
                 .get(quantity)
                 .copied()
                 .unwrap_or(0)
-    });
-    if !has_unpublished_samples {
-        current.field_metadata_pending_samples = 0;
+    })
+}
+
+fn field_metadata_flush_due(current: &ZarrStage, now: Instant) -> bool {
+    let pending_chunks = current
+        .field_chunks
+        .values()
+        .map(|buffer| buffer.unsynced_chunks.len())
+        .sum::<usize>();
+    pending_chunks >= ZARR_FIELD_PENDING_CHUNKS
+        || (current.field_metadata_last_flush.is_some_and(|last_flush| {
+            now.saturating_duration_since(last_flush) >= ZARR_STAGE_FLUSH_INTERVAL
+        }) && unpublished_field_samples(current))
+}
+
+fn flush_field_metadata_at(current: &mut ZarrStage, now: Instant) -> Result<(), String> {
+    ensure_append_healthy(current)?;
+    if !unpublished_field_samples(current) {
         return Ok(());
     }
 
     let result = (|| {
-        // Sync only chunk files created since the previous metadata publication.
-        // The directory sync makes their names durable before the new shape is visible.
-        for quantity in &current.manifest.field_quantities {
-            let synced_count = current
-                .field_chunks_synced
-                .get(quantity)
-                .copied()
-                .unwrap_or(0);
-            let sample_count = current.field_samples.get(quantity).copied().unwrap_or(0);
-            if sample_count <= synced_count {
-                continue;
-            }
+        // Write buffered samples, then sync only the chunk files that are not
+        // durable yet. The directory sync makes their names durable before the
+        // new shape is visible.
+        for (quantity, buffer) in &mut current.field_chunks {
+            let width = current.field_widths.get(quantity).copied().unwrap_or(0);
             let field = current.path.join("fields").join(quantity);
-            for sample in synced_count..sample_count {
-                let chunk = field.join(format!("{sample}.0"));
-                OpenOptions::new()
-                    .write(true)
-                    .open(&chunk)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|error| {
-                        format!(
-                            "failed to sync Zarr field chunk '{}': {error}",
-                            chunk.display()
-                        )
-                    })?;
+            let had_new_data = buffer.dirty || !buffer.unsynced_chunks.is_empty();
+            buffer.publish(&field, width)?;
+            buffer.sync()?;
+            if had_new_data {
+                sync_directory(&field)?;
             }
-            current
-                .field_chunks_synced
-                .insert(quantity.clone(), sample_count);
-            sync_directory(&field)?;
         }
 
         // Publish shapes only after every newly referenced payload is durable.
@@ -846,7 +975,18 @@ fn flush_field_metadata_at(current: &mut ZarrStage, now: Instant) -> Result<(), 
                     format!("Zarr field '{quantity}' is missing its declared width")
                 })?;
             let field = current.path.join("fields").join(quantity);
-            initialize_array(&field, sample_count, width)?;
+            let chunk_rows = current
+                .field_chunks
+                .get(quantity)
+                .map_or(1, |buffer| buffer.chunk_rows);
+            initialize_array_with_chunk_rows(&field, sample_count, width, chunk_rows)?;
+            if let Some(times) = current
+                .field_times_s
+                .get(quantity)
+                .filter(|times| times.len() == sample_count)
+            {
+                update_json_property(&field.join(".zattrs"), "time_s", json!(times))?;
+            }
             current
                 .field_metadata_published
                 .insert(quantity.clone(), sample_count);
@@ -857,7 +997,6 @@ fn flush_field_metadata_at(current: &mut ZarrStage, now: Instant) -> Result<(), 
     if let Err(error) = result {
         return Err(record_append_failure(current, error));
     }
-    current.field_metadata_pending_samples = 0;
     current.field_metadata_last_flush = Some(now);
     Ok(())
 }
@@ -1366,8 +1505,11 @@ mod tests {
         let store = root.join("main.zarr");
         let index = read_logical_index(&store).unwrap();
         for (entry, (_, _, value)) in index.iter().zip(samples) {
-            let bytes = fs::read(store.join(format!("{}.0", entry.payload_ref))).unwrap();
-            assert_eq!(bytes, value.to_le_bytes());
+            // The reference names the row of the quantity-local array.
+            let (array, row) = entry.payload_ref.rsplit_once('/').unwrap();
+            let row: usize = row.parse().unwrap();
+            let bytes = fs::read(store.join(array).join("0.0")).unwrap();
+            assert_eq!(bytes[row * 8..(row + 1) * 8], value.to_le_bytes());
         }
         assert_eq!(
             index
@@ -1460,9 +1602,8 @@ mod tests {
         let field = "test.zarr/stages/stage_0000_orbit/fields/m";
         compare(&format!("{field}/.zattrs"));
         compare(&format!("{field}/.zarray"));
-        for i in 0..17 {
-            compare(&format!("{field}/{i}.0"));
-        }
+        compare(&format!("{field}/0.0"));
+        assert!(!batch.path().join(field).join("1.0").exists());
     }
 
     #[test]
@@ -1557,13 +1698,13 @@ mod tests {
         let stage = root.path().join("test.zarr/stages/stage_0000_orbit");
         let field = stage.join("fields/m");
         fs::create_dir_all(&field).unwrap();
-        fs::write(field.join("2.0"), b"foreign").unwrap();
+        fs::write(field.join("0.0"), b"foreign").unwrap();
         let frames = [0.0, 0.0, 1.0].repeat(17);
         let error = writer
             .write_separate_field_frames("m", 3, &frames)
             .unwrap_err();
-        assert!(error.contains("2.0"), "{error}");
-        assert_eq!(fs::read(field.join("2.0")).unwrap(), b"foreign");
+        assert!(error.contains("0.0"), "{error}");
+        assert_eq!(fs::read(field.join("0.0")).unwrap(), b"foreign");
         let array: serde_json::Value =
             serde_json::from_slice(&fs::read(field.join(".zarray")).unwrap()).unwrap();
         assert_eq!(array["shape"], json!([0, 3]));
@@ -1592,14 +1733,11 @@ mod tests {
             .exists());
     }
 
-    #[test]
-    fn stage_field_metadata_batches_shapes_after_payload_chunks() {
-        let root = temp_root();
-        let mut writer = ZarrAutosaveWriter::new(&root);
+    fn begin_field_stage(writer: &mut ZarrAutosaveWriter) -> AutosaveTargetState {
         let mut state = AutosaveTargetState::new("main");
         state
             .begin_stage(
-                &mut writer,
+                writer,
                 "run",
                 AutosaveLayoutIR::Continuous,
                 AutosaveFormatIR::Zarr,
@@ -1607,112 +1745,135 @@ mod tests {
                 vec!["m".into()],
             )
             .unwrap();
+        state
+    }
 
+    fn append_step(
+        state: &mut AutosaveTargetState,
+        writer: &mut ZarrAutosaveWriter,
+        accepted_step: u64,
+        values: &[f64],
+    ) -> Result<(), String> {
         state
             .append_field_sample(
-                &mut writer,
-                StageSampleCoordinate::AcceptedStep { accepted_step: 0 },
+                writer,
+                StageSampleCoordinate::AcceptedStep { accepted_step },
                 "m",
-                &[0.0, 1.0, 2.0],
+                values,
             )
-            .unwrap();
-        let stage = root.join("main.zarr/stages/stage_0000_run");
-        let metadata_path = stage.join("fields/m/.zarray");
-        let first_metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        assert_eq!(first_metadata["shape"], json!([1, 3]));
+            .map(|_| ())
+    }
 
-        for accepted_step in 1..=7 {
-            state
-                .append_field_sample(
-                    &mut writer,
-                    StageSampleCoordinate::AcceptedStep { accepted_step },
-                    "m",
-                    &[accepted_step as f64, 1.0, 2.0],
-                )
-                .unwrap();
+    fn chunk_files(field: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(field)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with(".z"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read_array(field: &Path) -> (serde_json::Value, Vec<f64>) {
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(field.join(".zarray")).unwrap()).unwrap();
+        let samples = meta["shape"][0].as_u64().unwrap() as usize;
+        let width = meta["shape"][1].as_u64().unwrap() as usize;
+        let rows = meta["chunks"][0].as_u64().unwrap() as usize;
+        let mut values = Vec::new();
+        for chunk in 0..samples.div_ceil(rows) {
+            let bytes = fs::read(field.join(format!("{chunk}.0"))).unwrap();
+            assert_eq!(bytes.len(), rows * width * 8, "every chunk has the declared size");
+            let used = (samples - chunk * rows).min(rows) * width;
+            values.extend(
+                bytes
+                    .chunks_exact(8)
+                    .take(used)
+                    .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap())),
+            );
         }
-        let pending_metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        assert_eq!(pending_metadata["shape"], json!([1, 3]));
-        assert!(stage.join("fields/m/7.0").is_file());
+        (meta, values)
+    }
 
-        state
-            .append_field_sample(
-                &mut writer,
-                StageSampleCoordinate::AcceptedStep { accepted_step: 8 },
-                "m",
-                &[8.0, 1.0, 2.0],
-            )
-            .unwrap();
-        let batched_metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        assert_eq!(batched_metadata["shape"], json!([9, 3]));
+    #[test]
+    fn many_field_samples_share_one_exact_chunk_file() {
+        let root = temp_root();
+        let mut writer = ZarrAutosaveWriter::new(&root);
+        let mut state = begin_field_stage(&mut writer);
+        let field = root.join("main.zarr/stages/stage_0000_run/fields/m");
+        for step in 0..500 {
+            append_step(&mut state, &mut writer, step, &[step as f64, 1.0, 2.0]).unwrap();
+        }
+        assert!(chunk_files(&field).is_empty(), "samples stay in RAM");
 
         // A rejected width change must not create a chunk or poison the stage.
-        assert!(state
-            .append_field_sample(
-                &mut writer,
-                StageSampleCoordinate::AcceptedStep { accepted_step: 9 },
-                "m",
-                &[9.0, 1.0],
-            )
-            .is_err());
-        assert!(!stage.join("fields/m/9.0").exists());
+        assert!(append_step(&mut state, &mut writer, 500, &[9.0, 1.0]).is_err());
         assert_eq!(
             state.finish_stage(&mut writer).unwrap().field_sample_count,
-            9
+            500
         );
-
-        let store = root.join("main.zarr");
-        let index = read_logical_index(&store).unwrap();
-        assert_eq!(index.len(), 9);
-        assert_eq!(index.last().unwrap().stage_sample_index, 8);
+        assert_eq!(chunk_files(&field), ["0.0"]);
+        let (meta, values) = read_array(&field);
+        assert_eq!(meta["shape"], json!([500, 3]));
+        assert_eq!(meta["chunks"], json!([500, 3]));
+        for (step, row) in values.chunks_exact(3).enumerate() {
+            assert_eq!(row, [step as f64, 1.0, 2.0]);
+        }
+        assert_eq!(read_logical_index(&root.join("main.zarr")).unwrap().len(), 500);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn stage_field_metadata_deadline_flushes_sparse_samples() {
+    fn field_chunks_roll_over_and_pad_the_last_chunk() {
         let root = temp_root();
         let mut writer = ZarrAutosaveWriter::new(&root);
-        let mut state = AutosaveTargetState::new("main");
-        state
-            .begin_stage(
-                &mut writer,
-                "run",
-                AutosaveLayoutIR::Continuous,
-                AutosaveFormatIR::Zarr,
-                vec![],
-                vec!["m".into()],
-            )
-            .unwrap();
-        for accepted_step in 0..2 {
-            state
-                .append_field_sample(
-                    &mut writer,
-                    StageSampleCoordinate::AcceptedStep { accepted_step },
-                    "m",
-                    &[accepted_step as f64, 0.0, 0.0],
-                )
-                .unwrap();
+        let mut state = begin_field_stage(&mut writer);
+        let width = ZARR_FIELD_CHUNK_TARGET_BYTES / 8 / 2;
+        for step in 0..3 {
+            append_step(&mut state, &mut writer, step, &vec![step as f64; width]).unwrap();
         }
-        let stage = root.join("main.zarr/stages/stage_0000_run");
-        let metadata_path = stage.join("fields/m/.zarray");
-        let before: serde_json::Value =
-            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        assert_eq!(before["shape"], json!([1, 3]));
-        let due = writer
-            .current
-            .as_ref()
-            .unwrap()
-            .field_metadata_last_flush
-            .unwrap()
-            + ZARR_STAGE_FLUSH_INTERVAL;
-        writer.flush_field_metadata_due(due).unwrap();
-        let after: serde_json::Value =
-            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        assert_eq!(after["shape"], json!([2, 3]));
         state.finish_stage(&mut writer).unwrap();
+        let field = root.join("main.zarr/stages/stage_0000_run/fields/m");
+        assert_eq!(chunk_files(&field), ["0.0", "1.0"]);
+        let (meta, values) = read_array(&field);
+        assert_eq!(meta["shape"], json!([3, width]));
+        assert_eq!(meta["chunks"], json!([2, width]));
+        for (step, row) in values.chunks_exact(width).enumerate() {
+            assert!(row.iter().all(|value| *value == step as f64));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn periodic_flush_publishes_buffered_samples_and_later_samples_extend_the_chunk() {
+        let root = temp_root();
+        let mut writer = ZarrAutosaveWriter::new(&root);
+        let mut state = begin_field_stage(&mut writer);
+        let field = root.join("main.zarr/stages/stage_0000_run/fields/m");
+        for step in 0..2 {
+            append_step(&mut state, &mut writer, step, &[step as f64, 0.0, 0.0]).unwrap();
+        }
+        let last_flush = writer.current.as_ref().unwrap().field_metadata_last_flush.unwrap();
+        writer.flush_field_metadata_due(last_flush).unwrap();
+        assert!(chunk_files(&field).is_empty());
+        writer
+            .flush_field_metadata_due(last_flush + ZARR_STAGE_FLUSH_INTERVAL)
+            .unwrap();
+        let (meta, values) = read_array(&field);
+        assert_eq!(meta["shape"], json!([2, 3]));
+        assert_eq!(values, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+        for step in 2..4 {
+            append_step(&mut state, &mut writer, step, &[step as f64, 0.0, 0.0]).unwrap();
+        }
+        state.finish_stage(&mut writer).unwrap();
+        assert_eq!(chunk_files(&field), ["0.0"]);
+        let (meta, values) = read_array(&field);
+        assert_eq!(meta["shape"], json!([4, 3]));
+        assert_eq!(
+            values.chunks_exact(3).map(|row| row[0]).collect::<Vec<_>>(),
+            [0.0, 1.0, 2.0, 3.0]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

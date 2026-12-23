@@ -617,10 +617,8 @@ mod tests {
         for (i, p) in rows.iter().enumerate() {
             assert_eq!(p["index"], i);
             let field = store.join(p["field_array"].as_str().unwrap());
-            assert!(field.join("11.0").is_file());
-            let bytes: Vec<u8> = (0..12)
-                .flat_map(|phase| fs::read(field.join(format!("{phase}.0"))).unwrap())
-                .collect();
+            assert!(!field.join("1.0").exists(), "one chunk holds every phase");
+            let bytes = fs::read(field.join("0.0")).unwrap();
             assert_eq!(
                 p["phase_samples_sha256"],
                 format!("{:x}", Sha256::digest(&bytes))

@@ -75,6 +75,11 @@ from fullmag.model.mechanics import (  # noqa: E402
 from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint  # noqa: E402
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
     from ._mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame,
@@ -506,7 +511,7 @@ def load_all_frames(out_dir: Path, name: str) -> list[np.ndarray]:
             node_idx = _extract_submesh_node_indices(name, zattrs)
             frames: list[np.ndarray] = []
             for idx in range(n_frames):
-                arr = np.frombuffer((fdir / f"{idx}.0").read_bytes(), dtype="<f8")
+                arr = zarr_row(fdir, idx)
                 mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
                 frames.append(_remap_submesh(mat, node_idx))
             return frames

@@ -4097,10 +4097,15 @@ fn resolve_hdf5_dataset_context(
     let mut fullmag_times: Option<Vec<f64>> = None;
     if let Some((stage_group, qty_tail)) = trimmed_name.split_once("/fields/") {
         if shape.len() == 2 {
-            attrs.insert(
-                "storage_layout".to_string(),
-                Value::String("soa_component_major".to_string()),
-            );
+            // Files written before the attribute existed are component-major.
+            let layout = ds
+                .attr("storage_layout")
+                .and_then(|attr| attr.read_scalar::<hdf5::types::VarLenUnicode>())
+                .map_or_else(|_| "soa_component_major".to_string(), |text| text.to_string());
+            attrs.insert("storage_layout".to_string(), Value::String(layout));
+        }
+        if let Ok(times) = file.dataset(&format!("{stage_group}/field_times/{qty_tail}")) {
+            fullmag_times = times.read_raw::<f64>().ok().filter(|times| times.len() == nt);
         }
         let mut manifest_padded_counts: Option<[usize; 3]> = None;
         if let Some(manifest_doc) = read_hdf5_json_dataset(file, &format!("{stage_group}/manifest_json")) {
@@ -4447,7 +4452,10 @@ fn collect_hdf5_datasets(
                 size_bytes,
             });
         } else if let Ok(sub) = group.group(&name) {
-            collect_hdf5_datasets(&sub, &full_name, out)?;
+            // `field_times` holds the time axis of the arrays in `fields`.
+            if name != "field_times" {
+                collect_hdf5_datasets(&sub, &full_name, out)?;
+            }
         }
     }
     Ok(())

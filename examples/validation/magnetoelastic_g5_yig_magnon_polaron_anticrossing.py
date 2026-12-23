@@ -39,6 +39,11 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 
 import fullmag as fm  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G5"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -281,7 +286,7 @@ def _run_time_domain_fft_anticrossing(work_dir: Path) -> dict[str, Any]:
     basis_z = np.cos(K_STAR * zc_arr)
     m_plus_t = np.zeros(n_fr, dtype=np.complex128)
     for i in range(n_fr):
-        v = np.frombuffer((fdir / f"{i}.0").read_bytes(), dtype="<f8").reshape(nz, 3)
+        v = zarr_row(fdir, i).reshape(nz, 3)
         m_plus_t[i] = float(np.dot(basis_z, v[:, 0])) + 1j * float(np.dot(basis_z, v[:, 1]))
 
     # Zero-padded Hann-windowed high-resolution complex FFT (16x zero-padding -> bin spacing 1.56 MHz + parabolic peak fit!)
