@@ -213,8 +213,11 @@ study.stages.add_frequency_response(
 ```
 
 In a staged run through the Control Room API, P1 accepts
-`equilibrium_source="provided"` or `equilibrium_source="relax"`.
-For P2 use `equilibrium_source="provided"` with an explicit CPU request,
+`equilibrium_source="provided"` or `equilibrium_source="relax"`. A preceding
+Relax step alone does not replace the input of a P1 response authored as
+`provided`.
+For a two-stage P2 Relax and Frequency Response study, use
+`equilibrium_source="provided"` with an explicit CPU request,
 double precision, free spin-wave boundaries, open magnetostatics and
 zero wave vector (Γ). The driven stage needs the preceding vertex and
 edge coefficients in the same order. Check the relaxation stop reason

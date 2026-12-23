@@ -4925,6 +4925,23 @@ mod tests {
                 step_id: step.step_id.clone(), problem: problem.clone(), layers: Vec::new(),
             });
         }
+        for order in [1, 2] {
+            for input in &mut inputs {
+                input.problem.backend_policy.discretization_hints = Some(
+                    serde_json::from_value(serde_json::json!({"fem":{"order":order,"hmax":2e-9}}))
+                        .unwrap(),
+                );
+            }
+            assert!(inputs.iter().all(|input| input.problem.requests_p2_magnetization() == (order == 2)));
+            if order == 1 {
+                let mut provided_p1 = study.clone();
+                fullmag_application::bind_scene_study_physical_state_flow(
+                    &mut provided_p1, None, &inputs,
+                ).unwrap();
+                assert!(provided_p1.steps[1].inputs.is_empty());
+                assert!(provided_p1.steps[1].completion_dependencies.is_empty());
+            }
+        }
         let mut standalone = study.clone();
         standalone.steps.remove(0);
         fullmag_application::bind_scene_study_physical_state_flow(

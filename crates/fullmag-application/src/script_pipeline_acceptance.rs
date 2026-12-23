@@ -344,9 +344,9 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
-    // A standalone provided equilibrium belongs to its authored input. For
-    // this specific two-stage study the preceding relaxation supplies it.
-    // Leave explicit state edges and other study shapes untouched.
+    // A two-stage magnetic P2 study obtains full Bernstein coefficients
+    // from Relax through the response's Provided port. A P1 Provided input
+    // keeps its authored source, and explicit graph edges take precedence.
     let enabled: Vec<_> = study.steps.iter().enumerate()
         .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
         .map(|(i, _)| i).collect();
@@ -368,6 +368,8 @@ pub fn bind_scene_study_physical_state_flow(
             let target = by_id.get(end.step_id.as_str()).copied()
                 .context("driven response has no materialized input")?;
             if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
                 && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
                     equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
