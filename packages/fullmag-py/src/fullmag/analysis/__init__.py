@@ -48,6 +48,12 @@ from fullmag.analysis.parametric_stability import (
     lighthill_sideband_growth,
     suhl_pair_threshold,
 )
+from fullmag.analysis.skyrmion import (
+    SkyrmionFrame,
+    SkyrmionReport,
+    SkyrmionSample,
+    track_skyrmion,
+)
 from fullmag.analysis.spatial_fft import (
     CoreLocalEnergyResult,
     DEFAULT_CORE_ENERGY_APERTURE_RADIUS_M,
@@ -104,6 +110,9 @@ __all__ = [
     "MfmScanResult",
     "MfmTipSpec",
     "OrbitMetrics",
+    "SkyrmionFrame",
+    "SkyrmionReport",
+    "SkyrmionSample",
     "SpatialFftModeMapResult",
     "StructuredMagnetization",
     "VortexCoreStateResult",
@@ -138,6 +147,7 @@ __all__ = [
     "sample_fem_tet4_cartesian_centers",
     "lighthill_sideband_growth",
     "suhl_pair_threshold",
+    "track_skyrmion",
     "track_vortex_core",
     "track_vortex_core_subpixel",
     "write_stno_report",

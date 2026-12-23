@@ -551,6 +551,11 @@ jobs:
           cargo test --locked -p fullmag-ir --lib periodic_workspace
           cargo test --locked -p fullmag-engine --lib periodic_newell_kernel_cache_tests
 
+      - name: Check single-grid bulk DMI with free faces
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bulk_dmi_free_faces_require_uniform_positive_exchange_in_double -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib tests::fdm_dmi_face_energy_matches_field_directional_derivative_on_open_and_mask_boundaries -- --exact
+
       - name: Run the Gruszecki Figure 2a CPU dispersion regression
         run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture
 

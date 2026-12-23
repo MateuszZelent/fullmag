@@ -1,0 +1,1517 @@
+{
+  "schema": "fullmag.skyrmion.v1",
+  "source": "exp5_llg.zarr",
+  "layer": 15,
+  "samples": [
+    {
+      "time_s": 0.0,
+      "q": 5.268964146577527e-12,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093568065e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0026999999999994e-10,
+      "q": 1.6795099882255723e-12,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093624912e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.002699999999996e-10,
+      "q": -1.6391394173111688e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093676275e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.0026999999999926e-10,
+      "q": -3.56670759844937e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093722871e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.002699999999989e-10,
+      "q": -5.635690082006675e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093765125e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.002699999999986e-10,
+      "q": -6.227152210126648e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093803418e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.002699999999983e-10,
+      "q": -6.976941894162624e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093838185e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.002699999999979e-10,
+      "q": -6.337618576966706e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009386973e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.002699999999976e-10,
+      "q": -4.95940412615394e-12,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093898343e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.002699999999972e-10,
+      "q": 5.147603259152766e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093924336e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.000270000000004e-09,
+      "q": -1.7017004203084903e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093947931e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.100270000000014e-09,
+      "q": -2.0793136077390068e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093969357e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.200270000000024e-09,
+      "q": 7.05431507343605e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250093988806e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.300270000000034e-09,
+      "q": 2.770978822819497e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094006459e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.400270000000044e-09,
+      "q": -1.0975006262401923e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094022492e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.500270000000054e-09,
+      "q": 1.59530721179542e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094037065e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.600270000000064e-09,
+      "q": -2.437796096046342e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094050306e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.700270000000074e-09,
+      "q": 1.30712653669211e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094062346e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.800270000000084e-09,
+      "q": 8.457878040828774e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094073291e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.900270000000086e-09,
+      "q": -1.1287272846191056e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009408324e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.0002700000000754e-09,
+      "q": -1.7006434568997038e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094092279e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.1002700000000648e-09,
+      "q": 4.055926037969317e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094100499e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.200270000000054e-09,
+      "q": -6.697711010658122e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094107965e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.3002700000000434e-09,
+      "q": 8.634026104615792e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094114756e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.4002700000000327e-09,
+      "q": -1.0154831977723416e-08,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009412093e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.500270000000022e-09,
+      "q": 1.0004277097345897e-08,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094126545e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.6002700000000113e-09,
+      "q": -7.750135020517214e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094131655e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.7002700000000006e-09,
+      "q": 4.258068885267035e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094136303e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.80026999999999e-09,
+      "q": -1.043643944129775e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094140532e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 2.9002699999999793e-09,
+      "q": -7.004240259145679e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094144377e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.0002699999999686e-09,
+      "q": -4.4159447460280617e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094147878e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.100269999999958e-09,
+      "q": 4.708693746921406e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009415106e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.2002699999999472e-09,
+      "q": -9.907690476389823e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094153958e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.3002699999999365e-09,
+      "q": 1.3736740407810288e-08,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009415659e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.400269999999926e-09,
+      "q": -1.4729786231476904e-08,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094158993e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.500269999999915e-09,
+      "q": 1.2572731517494417e-08,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094161176e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.6002699999999045e-09,
+      "q": -8.505475972657175e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094163162e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.7002699999998938e-09,
+      "q": 5.096843521910554e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094164974e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.800269999999914e-09,
+      "q": -4.171955903082209e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094166623e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 3.900269999999945e-09,
+      "q": 5.45667716633992e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094168122e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.0002699999999755e-09,
+      "q": -7.334583739286994e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094169487e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.100270000000006e-09,
+      "q": 8.061677566576018e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094170733e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.200270000000037e-09,
+      "q": -6.851606933885624e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094171865e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.3002700000000675e-09,
+      "q": 4.008670876290676e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094172897e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.400270000000098e-09,
+      "q": -9.598992214613585e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094173835e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.500270000000129e-09,
+      "q": -1.0293060214997656e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094174691e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.6002700000001595e-09,
+      "q": 1.5290898215643825e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094175472e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.70027000000019e-09,
+      "q": -1.1395348010747843e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094176182e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.800270000000221e-09,
+      "q": 8.827797819236006e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094176831e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 4.9002700000002515e-09,
+      "q": -1.4886816905305207e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094177423e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5e-09,
+      "q": 2.91276818017199e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094177955e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.10027e-09,
+      "q": -4.232009928929511e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094178452e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.2002699999999995e-09,
+      "q": 4.252003313038806e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094178904e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.3002699999999995e-09,
+      "q": -2.778941433661917e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094179316e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.400269999999999e-09,
+      "q": 6.145694958459304e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094179689e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.500269999999999e-09,
+      "q": 9.909386239101257e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094180034e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.600269999999998e-09,
+      "q": -1.4188704186660529e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418034e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.700269999999998e-09,
+      "q": 9.905473111919274e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094180624e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.800269999999997e-09,
+      "q": -5.698509465222433e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094180884e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 5.9002699999999975e-09,
+      "q": 8.928169647006669e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094181117e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.000270000000004e-09,
+      "q": -1.912284710979148e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094181332e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.100270000000014e-09,
+      "q": 2.8696142961248157e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094181525e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.200270000000024e-09,
+      "q": -2.8540013706515656e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094181702e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.300270000000034e-09,
+      "q": 1.5577653014106015e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094181866e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.400270000000044e-09,
+      "q": 2.9461576871754894e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418201e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.500270000000054e-09,
+      "q": -1.5989130259287234e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182146e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.600270000000064e-09,
+      "q": 1.773501562444399e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182268e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.700270000000074e-09,
+      "q": -1.1031042398836512e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418238e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.800270000000084e-09,
+      "q": 3.66960507248119e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182481e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 6.900270000000087e-09,
+      "q": -1.682513623124548e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182574e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.000270000000076e-09,
+      "q": 4.96676608247797e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182659e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.100270000000065e-09,
+      "q": -8.278281194820637e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182736e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.200270000000055e-09,
+      "q": 6.691498076820656e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182805e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.300270000000044e-09,
+      "q": -5.252410283760951e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418287e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.400270000000033e-09,
+      "q": -5.52120982965562e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182927e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.500270000000023e-09,
+      "q": 6.724413486020918e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094182982e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.600270000000012e-09,
+      "q": -2.4771030423654014e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418303e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.700270000000001e-09,
+      "q": -3.1415523996996246e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183073e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.80026999999999e-09,
+      "q": 4.752725547764138e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183112e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 7.90026999999998e-09,
+      "q": -3.087850735176362e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183152e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.000269999999969e-09,
+      "q": -7.238508556778025e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183183e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.100269999999958e-09,
+      "q": 1.2797528810593713e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183217e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.200269999999948e-09,
+      "q": -1.3267769154164863e-09,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183245e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.300269999999937e-09,
+      "q": 9.441341554013535e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418327e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.400269999999926e-09,
+      "q": -4.5485225478308383e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183294e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.500269999999916e-09,
+      "q": 1.2657925526870482e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183312e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.600269999999905e-09,
+      "q": 1.615543286708862e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183333e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.700269999999894e-09,
+      "q": -1.3826457367251088e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183353e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.800269999999913e-09,
+      "q": 3.648470103078316e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183367e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 8.900269999999944e-09,
+      "q": -6.150455115118653e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183383e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.000269999999975e-09,
+      "q": 6.813362475914407e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183396e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.100270000000005e-09,
+      "q": -4.4494381710501693e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183408e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.200270000000036e-09,
+      "q": 1.2927663576252197e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418342e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.300270000000067e-09,
+      "q": 3.389142171369981e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418343e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.400270000000097e-09,
+      "q": -3.919402832807039e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183438e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.500270000000128e-09,
+      "q": 1.6783494745290653e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183448e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.600270000000159e-09,
+      "q": 9.74820060707199e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183456e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.70027000000019e-09,
+      "q": -1.5069170452275033e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183461e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.80027000000022e-09,
+      "q": -7.647223143008469e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183467e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 9.90027000000025e-09,
+      "q": 4.2005216157925045e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183473e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0000270000000281e-08,
+      "q": -6.25591907465801e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418348e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0100270000000312e-08,
+      "q": 5.549400589684631e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183485e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0200270000000343e-08,
+      "q": -2.7867145387036793e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418349e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0300270000000374e-08,
+      "q": -1.0326421995586482e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183493e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0400270000000404e-08,
+      "q": 1.5963690796747495e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183497e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0500270000000435e-08,
+      "q": -1.5652519817498322e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183499e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0600270000000466e-08,
+      "q": 9.846397162306832e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183505e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0700270000000496e-08,
+      "q": -8.270848625398032e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183505e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0800270000000527e-08,
+      "q": 1.2360741189363487e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418351e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.0900270000000558e-08,
+      "q": -1.6215334666682618e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418351e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1000270000000588e-08,
+      "q": 1.392928364932385e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183513e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1100270000000619e-08,
+      "q": -5.366586233435295e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183517e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.120027000000065e-08,
+      "q": -4.521356870807951e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183519e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.130027000000068e-08,
+      "q": 1.0907195202559826e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183523e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1400270000000711e-08,
+      "q": -1.3202535744800633e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183523e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1500270000000742e-08,
+      "q": 1.432412859148421e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183523e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1600270000000772e-08,
+      "q": -1.6448975035127984e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183525e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1700270000000803e-08,
+      "q": 1.8036933381193533e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183525e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1800270000000834e-08,
+      "q": -1.537439996639467e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183528e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.1900270000000864e-08,
+      "q": 6.994943692005163e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183527e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2000270000000895e-08,
+      "q": 3.856006962091823e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183528e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2100270000000926e-08,
+      "q": -1.1399244784848414e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183528e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2200270000000956e-08,
+      "q": 1.2115689371068296e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183528e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2300270000000987e-08,
+      "q": -7.655480675956775e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183532e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2400270000001018e-08,
+      "q": 3.110207450332236e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418353e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2500270000001009e-08,
+      "q": -2.3245234644850876e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418353e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2600270000000957e-08,
+      "q": 4.654740192870133e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.399325009418353e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2700270000000905e-08,
+      "q": -6.115652408262535e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183532e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.2800270000000853e-08,
+      "q": 3.644736005245246e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.29002700000008e-08,
+      "q": 1.6006563793446305e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3000270000000748e-08,
+      "q": -5.1035401296067186e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3100270000000696e-08,
+      "q": 3.2299710725231457e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183532e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3200270000000644e-08,
+      "q": 3.1836084199971195e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3300270000000592e-08,
+      "q": -9.23932289255385e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.340027000000054e-08,
+      "q": 1.0010639383451338e-10,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3500270000000488e-08,
+      "q": -4.65087817641445e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3600270000000436e-08,
+      "q": -2.977596729098868e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3700270000000384e-08,
+      "q": 7.549933549155621e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.3800270000000332e-08,
+      "q": -6.530510440245383e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.390027000000028e-08,
+      "q": 1.8519039435011507e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4000270000000228e-08,
+      "q": 2.1775691116924198e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4100270000000176e-08,
+      "q": -2.6380659240701496e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4200270000000124e-08,
+      "q": 1.0883393086058839e-12,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4300270000000072e-08,
+      "q": 2.4187610291838725e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.440027000000002e-08,
+      "q": -2.5131304099690568e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183538e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4500269999999968e-08,
+      "q": 3.965992025917916e-12,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183536e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4600269999999916e-08,
+      "q": 1.5582456596086462e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183538e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4700269999999864e-08,
+      "q": -1.2217523983945012e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183534e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.4800269999999812e-08,
+      "q": -1.2799842206137148e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183538e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.490026999999976e-08,
+      "q": 3.6791872386443135e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183538e-15,
+      "status": "topology_lost"
+    },
+    {
+      "time_s": 1.5000000000000002e-08,
+      "q": -3.5643090217189045e-11,
+      "x_m": null,
+      "y_m": null,
+      "vx_m_s": null,
+      "vy_m_s": null,
+      "energy_J": -1.3993250094183538e-15,
+      "status": "topology_lost"
+    }
+  ]
+}

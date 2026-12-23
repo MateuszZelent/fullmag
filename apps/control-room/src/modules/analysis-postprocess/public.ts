@@ -33,3 +33,5 @@ export {
   type PostprocessWorkspaceDeps,
   type PostprocessWorkspaceState,
 } from "./postprocessWorkspaceStore";
+
+export { SkyrmionReportPanel } from "./components/SkyrmionReportPanel";
