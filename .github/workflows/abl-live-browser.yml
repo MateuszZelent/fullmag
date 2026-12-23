@@ -137,9 +137,39 @@ jobs:
           fi
           install -m 755 "$runner" target/debug/fullmag-ui
           launcher_status=0
-          target/debug/fullmag ui --dev --web-port "$web_port" > "$ABL_EVIDENCE/launcher.log" 2>&1 || launcher_status=$?
+          if [[ "$ABL_BACKEND" == woodpile ]]; then
+            # Use the long-lived Python launcher in the program's normal
+            # wait-for-Compute flow. It owns this coupon throughout edits.
+            script="$GITHUB_WORKSPACE/examples/fem_woodpile_mesh_qa.py"
+            script_sha="$(sha256sum "$script" | cut -d ' ' -f 1)"
+            mkdir "$FULLMAG_STATE_ROOT/coupon-scratch"
+            target/debug/fullmag --dev --ui desktop --web-port "$web_port" \
+              --wait-for-solve --expect-script-sha256 "$script_sha" \
+              --receipt "$ABL_EVIDENCE/coupon-exit.json" \
+              --output-dir "$FULLMAG_STATE_ROOT/coupon.zarr" \
+              --temp-dir "$FULLMAG_STATE_ROOT/coupon-scratch" "$script" \
+              > "$ABL_EVIDENCE/launcher.log" 2>&1 &
+            coupon_pid=$!
+            trap 'touch "$ABL_EVIDENCE/stop-request"' EXIT
+            deadline=$((SECONDS + 1100))
+            until [[ -f "$ABL_EVIDENCE/browser.exit" ]] || ! kill -0 "$coupon_pid" 2>/dev/null; do
+              if (( SECONDS >= deadline )); then break; fi
+              sleep 2
+            done
+            touch "$ABL_EVIDENCE/stop-request"
+            wait "$coupon_pid" || launcher_status=$?
+            trap - EXIT
+            test "$launcher_status" = 130
+            fixture_sid="$(jq -er '.[0].session_id' "$FULLMAG_QA_FIXTURE")"
+            jq -e --arg sha "$script_sha" --arg sid "$fixture_sid" --argjson pid "$coupon_pid" \
+              '.schema == "fullmag.script_run_receipt.v1" and .script.sha256 == $sha and .ids.session_id == $sid
+               and .process.pid == $pid and .outcome.status == "cancelled" and .outcome.exit_code == 130' \
+              "$ABL_EVIDENCE/coupon-exit.json" >/dev/null
+          else
+            target/debug/fullmag ui --dev --web-port "$web_port" > "$ABL_EVIDENCE/launcher.log" 2>&1 || launcher_status=$?
+            test "$launcher_status" = 0
+          fi
           cat "$ABL_EVIDENCE/browser.log"
-          test "$launcher_status" = 0
           test "$(cat "$ABL_EVIDENCE/browser.exit")" = 0
       - name: Preserve screenshots and measured field evidence
         if: always()

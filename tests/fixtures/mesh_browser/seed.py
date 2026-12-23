@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -38,18 +40,10 @@ def fixture_scene(source_root, fixture):
     require(tuple(obj["id"] for obj in scene["objects"]) == object_ids,
             f"Unexpected objects in {example}")
     scene["scene"]["name"] = name
-    if name == "woodpile_mesh_qa":
-        mesh = scene["objects"][0]["object_mesh"]
-        require(not any(field["kind"] == "LocalRule" for field in mesh["size_fields"]),
-                "The coupon must start without local rules")
-        # The CI backend supplies its disposable session output directory.
-        storage = scene["study"]["output_storage"]
-        storage.pop("output_dir", None)
-        storage.pop("temp_dir", None)
     return scene
 
 
-def request(origin, resource, *, body=None, scope=None):
+def request(origin, resource, *, body=None, scope=None, timeout=180):
     headers = {"Accept": "application/json"}
     if scope is not None:
         headers["x-fullmag-session-scope"] = scope
@@ -57,7 +51,7 @@ def request(origin, resource, *, body=None, scope=None):
     if body is not None:
         headers["Content-Type"] = "application/json"
         payload = json.dumps(body).encode()
-    with urlopen(Request(origin + "/v2/" + resource, headers=headers, data=payload), timeout=180) as reply:
+    with urlopen(Request(origin + "/v2/" + resource, headers=headers, data=payload), timeout=timeout) as reply:
         return json.load(reply)
 
 
@@ -85,6 +79,45 @@ def write_fixture(origin, fixture, scene, *, current):
     return session, after
 
 
+def wait_for_script_coupon(origin, fixture):
+    name, example, object_ids = fixture
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            status = request(origin, "sessions/current/status", timeout=10)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            time.sleep(2)
+            continue
+        except URLError:
+            time.sleep(2)
+            continue
+        identity = status["session"]
+        script = identity.get("script")
+        if script is not None:
+            require(Path(script["path"]).resolve() == (ROOT / "examples" / example).resolve(),
+                    "The live runner uses a different Python source")
+        if (script is not None and status["lifecycle"]["commandability"] == "allowed"
+                and status["solver"]["state"] in ("awaiting_command", "waiting_for_compute")):
+            require(identity["name"] == name, "The active session is not the scripted QA coupon")
+            sessions = request(origin, "sessions", timeout=10)["sessions"]
+            require(len(sessions) == 1 and sessions[0]["session_id"] == identity["session_id"]
+                    and sessions[0]["current"] is True and bool(sessions[0]["session_scope"]),
+                    "Expected the dedicated script-owned session and no other slots")
+            session = sessions[0]
+            path = "sessions/" + quote(session["session_id"], safe="") + "/model/scene"
+            scene = request(origin, path, scope=session["session_scope"], timeout=10)
+            if tuple(obj["id"] for obj in scene["objects"]) == object_ids:
+                require(scene["scene"]["name"] == name, "The live scene differs from the coupon")
+                fields = scene["objects"][0]["object_mesh"]["size_fields"]
+                require(not any(field["kind"] == "LocalRule" for field in fields),
+                        "The scripted coupon must start without local rules")
+                return session, scene
+        time.sleep(2)
+    raise RuntimeError("The script-owned coupon did not reach waiting for Compute")
+
+
 def seed(origin, case):
     url = urlsplit(origin)
     require(url.scheme == "http" and url.hostname == "127.0.0.1" and url.port is not None
@@ -92,16 +125,19 @@ def seed(origin, case):
             and not url.query and not url.fragment,
             "Expected the disposable loopback CI backend")
     origin = origin.rstrip("/")
-    require(not request(origin, "sessions")["sessions"], "Browser CI requires an empty backend")
+    if case == "airbox":
+        require(not request(origin, "sessions")["sessions"], "Airbox CI requires an empty backend")
     written = []
     for index, fixture in enumerate(FIXTURES[case]):
-        authored = fixture_scene(ROOT, fixture)
-        session, saved = write_fixture(origin, fixture, authored, current=index == 0)
+        if case == "woodpile" and index == 0:
+            session, saved = wait_for_script_coupon(origin, fixture)
+        else:
+            authored = fixture_scene(ROOT, fixture)
+            session, saved = write_fixture(origin, fixture, authored, current=index == 0)
         record = {"name": session["name"], "session_id": session["session_id"],
                   "scene_revision": saved["revision"]}
         if index == 0:
-            # The desktop scratch runner attaches when it accepts the first
-            # command and keeps the current session live during browser setup.
+            # Build the baseline using each fixture's normal command consumer.
             with Client(origin, timeout=30, retry_budget_s=0) as client:
                 client.session_scope = session["session_scope"]
                 command = client.commands.submit(
