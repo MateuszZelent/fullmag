@@ -45,6 +45,8 @@ struct Catalog {
     #[serde(skip_deserializing)]
     revision: u64,
     entities: Vec<Entity>,
+    #[serde(default, skip_serializing)]
+    omitted_reference_owners: Vec<String>,
 }
 
 fn invalid_catalog(message: impl Into<String>) -> ApiError {
@@ -58,6 +60,12 @@ fn encode(
     reference_by_owner: &BTreeMap<&str, bool>,
 ) -> Result<Vec<u8>, ApiError> {
     catalog.revision = revision;
+    let mut omitted = BTreeSet::new();
+    for owner in &catalog.omitted_reference_owners {
+        if reference_by_owner.get(owner.as_str()) != Some(&true) || !omitted.insert(owner.as_str()) {
+            return Err(invalid_catalog(format!("Invalid omitted CAD reference '{owner}'")));
+        }
+    }
     let mut ids = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut offset = 0;
@@ -79,7 +87,8 @@ fn encode(
         for owner in &entity.object_ids {
             let reference = reference_by_owner.get(owner.as_str())
                 .ok_or_else(|| invalid_catalog(format!("Unknown CAD owner '{owner}'")))?;
-            if *reference != entity.unavailable_reason.is_some()
+            if omitted.contains(owner.as_str())
+                || *reference != entity.unavailable_reason.is_some()
                 || *reference != entity.id.starts_with("reference:")
                 || entity.unavailable_reason.as_ref().is_some_and(|reason| reason.trim().is_empty())
             {
@@ -93,7 +102,7 @@ fn encode(
         entity.offset = offset;
         offset += n;
     }
-    if seen.is_empty() || reference_by_owner.len() != seen.len() {
+    if seen.is_empty() || reference_by_owner.len() != seen.len() + omitted.len() {
         return Err(invalid_catalog("Not all CAD bodies have identifiable domains"));
     }
     let mut bytes = b"FMCE\0\0\0\0".to_vec();
@@ -142,24 +151,18 @@ pub(super) async fn inspect(
     crate::validate_current_live_request_context(state, context).await?;
     let revision = scene.revision;
     check_live_revision(state, revision).await?;
-    let asset_root = {
-        let current = state.current_live_state.read().await;
-        let snapshot = current.as_ref().ok_or_else(crate::missing_current_live_workspace_error)?;
-        crate::imported_geometry_sources::script_asset_root(
-            &snapshot.session.script_path, &state.current_workspace_root,
-        )
-    };
     let repo = state.repo_root.clone();
-    let workspace = state.current_workspace_root.clone();
-    let scene = scene.clone();
+    let mut scene = scene.clone();
     let result = tokio::task::spawn_blocking(move || {
         // Keep the permit until the subprocess exits, even on client disconnect.
         let _permit = permit;
-        let frozen = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
-            &repo, &workspace, Some(&asset_root), &scene,
-        )?;
+        // An imported reference has no OCC topology and can be a surface with
+        // no solver volume. Previewing CAD entities needs no STL snapshot.
+        scene.objects.retain(|object| {
+            object.role == "magnet" || object.geometry.geometry_kind != "ImportedGeometry"
+        });
         let validate_only = rules.is_some();
-        let mut payload = crate::live_geometry_mesh_build::cad_catalog_payload(&frozen, !validate_only)
+        let mut payload = crate::live_geometry_mesh_build::cad_catalog_payload(&scene, !validate_only)
             .map_err(|error| invalid_catalog(error.message))?;
         if let Some(selected) = rules {
             payload["validate_rules"] = Value::Array(selected);
@@ -176,7 +179,7 @@ pub(super) async fn inspect(
         if validate_only {
             return Ok(Vec::new());
         }
-        let references = frozen.objects.iter()
+        let references = scene.objects.iter()
             .map(|object| (object.id.as_str(), object.role != "magnet"))
             .collect::<BTreeMap<_, _>>();
         encode(catalog, revision, &references)
@@ -254,6 +257,18 @@ mod tests {
         assert!(encode_rows(json!([domain])).is_ok());
         assert!(encode_rows(json!([])).is_err());
         assert!(encode_rows(json!([domain,domain])).is_err());
+        let owners = BTreeMap::from([("a", false), ("reference-stl", true)]);
+        let encode_missing = |omitted: Value| {
+            let catalog = serde_json::from_value(json!({
+                "version":1,"entities":[domain],"omitted_reference_owners":omitted,
+            })).unwrap();
+            encode(catalog, 12, &owners)
+        };
+        assert!(encode_missing(json!(["reference-stl"])).is_ok());
+        assert!(encode_missing(json!([])).is_err());
+        assert!(encode_missing(json!(["reference-stl", "reference-stl"])).is_err());
+        assert!(encode_missing(json!(["a"])).is_err());
+        assert!(encode_missing(json!(["unknown"])).is_err());
         for (key, value) in [
             ("object_ids", json!(["missing"])), ("level", json!("element")),
             ("id", json!("")), ("points", json!([[0,0,0]])),
@@ -275,7 +290,15 @@ mod tests {
         support.role = "solid".into();
         // Deliberately cut through the magnet. Neither geometry should be fragmented.
         support.transform.translation = [2e-8, 0.0, 0.0];
-        scene.objects.push(support);
+        let mut stl = support.clone();
+        stl.id = "reference-stl".into();
+        stl.name = "Reference STL".into();
+        stl.geometry.geometry_kind = "ImportedGeometry".into();
+        // Cataloging CAD edges must not try to open this optional tessellation.
+        stl.geometry.geometry_params = json!({
+            "source": "not-downloaded-reference.stl", "scale": 1.0, "volume":"surface",
+        });
+        scene.objects.extend([support, stl]);
         assert_eq!(crate::live_geometry_mesh_build::geometry_only_mesh_payload(&scene).unwrap(), original);
         for only_references in [false, true] {
             if only_references {
@@ -289,6 +312,7 @@ mod tests {
             let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
             let end = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let header: Value = serde_json::from_slice(&bytes[8..end]).unwrap();
+            assert!(header.get("omitted_reference_owners").is_none());
             let rows = header["entities"].as_array().unwrap();
             let mut active_edges = 0;
             let mut reference_edges = 0;

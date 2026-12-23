@@ -122,6 +122,29 @@ class CadSelections(unittest.TestCase):
         points = np.column_stack((x, y, z)) * 1e-9
         self.assertTrue(_woodpile_crossing(woodpile(5e-9), points).startswith("L0:R0/L1:R0/"))
 
+    def test_crossing_keeps_its_identity_after_a_scaled_placement(self):
+        from fullmag.meshing._cad_entities import _woodpile_crossing
+
+        pile = woodpile()
+        z = np.linspace(-2.5, 2.5, 33)
+        x = 25 * np.sqrt(1 - ((z - 7.5) / 10)**2)
+        y = 25 * np.sqrt(1 - ((z + 7.5) / 10)**2)
+        local_points = np.column_stack((x, y, z)) * 1e-9
+        pivot = np.array([4., -12., 9.]) * 1e-9
+        translation = np.array([25., 35., -40.]) * 1e-9
+        offset = np.array([-12., 19., 11.]) * 1e-9
+        scale = np.array([1.75, 1.5, 2.])
+        transformed = pile.transform(pivot=tuple(pivot), translation=tuple(translation),
+                                     scale=tuple(scale), rotation_quat=(0., 0., .5**.5, .5**.5))
+        placed = transformed.translate(tuple(offset))
+        scaled = (local_points - pivot) * scale
+        world_points = np.column_stack((-scaled[:, 1], scaled[:, 0], scaled[:, 2]))
+        world_points += pivot + translation + offset
+        key = _woodpile_crossing(pile, local_points)
+        self.assertTrue(key.startswith("L0:R0/L1:R0/"))
+        self.assertEqual(_woodpile_crossing(placed, world_points), key)
+        self.assertIsNone(_woodpile_crossing(placed, world_points + [2e-9, 0., 0.]))
+
     def test_cad_conflicts_follow_volume_ownership_and_actual_field_restrictions(self):
         from types import SimpleNamespace
         from fullmag.meshing._cad_fields import _plans
@@ -359,6 +382,34 @@ class CadSelections(unittest.TestCase):
             self.assertEqual(reference["id"], "reference:edge")
             self.assertIn("not part", reference["unavailable_reason"])
             with patch("fullmag.meshing._cad_entities._MAX_POINTS", 0), self.assertRaisesRegex(ValueError, "budget"):
+                build_cad_catalog(request)
+
+    def test_stl_reference_leaves_active_and_reference_cad_edges_visible(self):
+        from unittest.mock import patch
+        from fullmag.meshing._cad_entities import build_cad_catalog
+
+        active = payload(fm.Box(20e-9, 20e-9, 20e-9, name="active"))
+        stl = payload(fm.ImportedGeometry("reference.stl", name="reference-stl"))
+        cad_reference = payload(fm.Box(20e-9, 20e-9, 20e-9, name="reference"))
+        request = dict(active, reference_catalogs=[stl, cad_reference])
+
+        def catalog(geometries, **_):
+            solid, = geometries
+            return dict(version=1, entities=[dict(id=solid.geometry_name, points=[[0., 0., 0.]])])
+
+        with patch("fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ",
+                   side_effect=catalog) as generate:
+            result = build_cad_catalog(request)
+            rows = result["entities"]
+            self.assertEqual([row["id"] for row in rows], ["active", "reference:reference"])
+            self.assertEqual(result["omitted_reference_owners"], ["reference-stl"])
+            self.assertIn("not part", rows[1]["unavailable_reason"])
+            self.assertEqual(generate.call_count, 2)
+            with self.assertRaisesRegex(ValueError, "OCC-compatible"):
+                build_cad_catalog(dict(stl, reference_catalogs=[cad_reference]))
+            generate.side_effect = [catalog([fm.Box(20e-9, 20e-9, 20e-9)]),
+                                    ValueError("invalid OCC shape")]
+            with self.assertRaisesRegex(ValueError, "invalid OCC shape"):
                 build_cad_catalog(request)
 
     def test_build_auto_and_compute_reach_occ_with_matching_material_and_object_identity(self):

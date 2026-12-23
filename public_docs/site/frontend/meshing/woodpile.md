@@ -124,8 +124,9 @@ of the two. The shared surface can affect the first cells on either side.
 
 The same editor selects **Domain**, **Boundary** or **Vertex**. Changing
 level clears the explicit lists. Domain sizing applies inside the volume.
-Imported STL triangles do not provide this CAD history. Use a spatial
-rule for an imported surface. See the {doc}`Python example </python-api/meshing/fem/local-rules>`
+Use a spatial rule for an imported STL surface. A reference STL stays
+visible through the ordinary geometry layer. The CAD catalog continues to
+show exact entities on the other objects. See the {doc}`Python example </python-api/meshing/fem/local-rules>`
 for reusable selectors.
 
 ## Check the mesh used by Compute

@@ -130,15 +130,28 @@ def _dihedral(model, surfaces, samples):
                for i, a in enumerate(normals) for b in normals[:i])
 
 
+def _owner_local_points(body, points):
+    """Undo outer placements while preserving transforms of Boolean operands."""
+    from fullmag.model.geometry import Transform, Translate, rotation_matrix_from_quaternion
+
+    while isinstance(body, (Transform, Translate)):
+        if isinstance(body, Translate):
+            points = points - body.offset
+            body = body.geometry
+        else:
+            rotation = rotation_matrix_from_quaternion(body.rotation_quat)
+            points = (points - body.translation - body.pivot) @ rotation / body.scale + body.pivot
+            body = body.child
+    return body, points
+
+
 def _woodpile_crossing(body, samples):
-    from ._local_rules import _frame
     from ._woodpile import WoodpileSpec
 
-    base, rotation, origin = _frame(body)
+    base, local = _owner_local_points(body, samples)
     spec = getattr(base, "spec", None)
     if not isinstance(spec, WoodpileSpec) or spec.layers < 2 or spec.contact_state != "overlap":
         return None
-    local = (samples - origin) @ rotation
     # A crossing lies on BOTH rod skins. In particular end-cap joins and
     # longitudinal parameter seams never qualify by proximity to a centre.
     mid = local[len(local)//2]
@@ -314,25 +327,13 @@ def _identity(level, owners, kind, witness):
 
 def _point_entity_id(level, owners, kind, witness, fingerprint, placements):
     """Match sampled curves and vertices in every incident owner's coordinates."""
-    from fullmag.model.geometry import Transform, Translate, rotation_matrix_from_quaternion
-
     identities = []
     for owner in owners:
         body = placements.get(owner)
         if body is None:
             identities.append(fingerprint)
             continue
-        # Undo only outer placements. Transforms inside a Boolean expression
-        # describe its operands and must still affect the intersection.
-        local = witness
-        while isinstance(body, (Transform, Translate)):
-            if isinstance(body, Translate):
-                local = local - body.offset
-                body = body.geometry
-            else:
-                rotation = rotation_matrix_from_quaternion(body.rotation_quat)
-                local = (local - body.translation - body.pivot) @ rotation / body.scale + body.pivot
-                body = body.child
+        _, local = _owner_local_points(body, witness)
         identities.append(_identity(level, owners, kind, local))
     # Keep the original key when all owner frames agree, including at rest.
     if len(set(identities)) == 1:
@@ -522,6 +523,10 @@ def preview_catalog(gmsh, rows, request, scale):
     return result
 
 
+class _UnsupportedCadGeometry(ValueError):
+    """The input has no exact OCC entities for the CAD catalog."""
+
+
 def build_cad_catalog(payload: Mapping[str, Any], *, validate_only=False) -> dict[str, Any]:
     """Build the same CAD topology as the common FEM route, without a 3D mesh."""
     references = payload.get("reference_catalogs")
@@ -530,13 +535,22 @@ def build_cad_catalog(payload: Mapping[str, Any], *, validate_only=False) -> dic
                   else {"version": 1, "entities": []})
         rows = result["entities"]
         count = sum(len(r["points"]) for r in rows)
+        omitted = set()
         for reference in references:
-            for row in _domain_catalog(reference, False)["entities"]:
+            try:
+                reference_rows = _domain_catalog(reference, False)["entities"]
+            except _UnsupportedCadGeometry:
+                # A tessellated reference has no CAD edges to show.
+                omitted.update(reference.get("geometry_object_ids", {}).values())
+                continue
+            for row in reference_rows:
                 count += len(row["points"])
                 if len(rows) >= _MAX_ENTITIES or count > _MAX_POINTS:
                     raise ValueError("CAD preview exceeds the catalog budget, simplify the assembly")
                 rows.append(dict(row, id="reference:" + row["id"],
                                  unavailable_reason="Reference solid is not part of the FEM domain."))
+        if omitted:
+            result["omitted_reference_owners"] = sorted(omitted)
         return result
     return _domain_catalog(payload, validate_only)
 
@@ -549,7 +563,9 @@ def _domain_catalog(payload, validate_only):
 
     geometries = [_geometry_from_ir(entry) for entry in payload.get("geometries", ())]
     if not geometries or not is_occ_compatible(geometries):
-        raise ValueError("CAD selection requires OCC-compatible geometries, use a manual spatial zone for STL")
+        raise _UnsupportedCadGeometry(
+            "CAD selection requires OCC-compatible geometries, use a manual spatial zone for STL"
+        )
     airbox = _study_universe_airbox_options(geometries, payload.get("declared_universe"))
     request = dict(validate_only=validate_only, validate_rules=payload.get("validate_rules", []))
     return generate_shared_domain_mesh_via_occ(
