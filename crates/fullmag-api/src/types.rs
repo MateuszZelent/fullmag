@@ -308,6 +308,9 @@ pub(crate) struct LiveSessionContext {
         Arc<RwLock<Option<crate::router_v2::handlers::sessions::thumbnail::StoredSessionThumbnail>>>,
     /// Link between the live scene and its unsaved-edits row in `workspace.db`.
     pub scene_draft: Arc<Mutex<crate::scene_draft::DraftTracker>>,
+    /// Last run that finished in this session, so that a later viewport capture
+    /// of the same geometry can still become the preview of its results.
+    pub finished_run_preview: Arc<RwLock<Option<crate::run_result_preview::FinishedRun>>>,
 }
 
 impl LiveSessionContext {
@@ -392,6 +395,7 @@ impl LiveSessionContext {
             session_files_revision: Arc::new(AtomicU64::new(0)),
             session_thumbnail: Arc::new(RwLock::new(None)),
             scene_draft: Arc::new(Mutex::new(Default::default())),
+            finished_run_preview: Arc::new(RwLock::new(None)),
         }
     }
 

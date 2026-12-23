@@ -56,15 +56,40 @@ bool prepare_demag_fem_bem_dirichlet_rhs(
 
     stiffness_form.SpMat().Mult(boundary_values_global, laplace_rhs);
     laplace_rhs *= -1.0;
-    const double *global_data = audited_host_read(boundary_values_global);
+    // Lifted form: solve for w = u2 - g with w = 0 on the boundary. The eliminated
+    // rows have a unit diagonal while the interior stiffness scales with the element
+    // size in metres. Boundary potentials in the RHS would therefore dominate
+    // ||b||_2 and certify an unsolved interior.
     double *laplace_data = audited_host_read_write(laplace_rhs);
     double *u2_data = audited_host_read_write(u2);
     for (int tdof : boundary_tdofs) {
         if (tdof >= 0 && tdof < boundary_values_global.Size() && tdof < laplace_rhs.Size() &&
             tdof < u2.Size()) {
-            laplace_data[tdof] = global_data[tdof];
-            u2_data[tdof] = global_data[tdof];
+            laplace_data[tdof] = 0.0;
+            u2_data[tdof] = 0.0;
         }
+    }
+    return true;
+}
+
+bool apply_demag_fem_bem_dirichlet_values(
+    const std::vector<int> &boundary_tdofs,
+    const mfem::Vector &boundary_values_global,
+    mfem::Vector &u2,
+    std::string &error)
+{
+    if (boundary_values_global.Size() != u2.Size()) {
+        error = "FEM/BEM demag Dirichlet lift and u2 have different sizes";
+        return false;
+    }
+    const double *global_data = audited_host_read(boundary_values_global);
+    double *u2_data = audited_host_read_write(u2);
+    for (int tdof : boundary_tdofs) {
+        if (tdof < 0 || tdof >= u2.Size()) {
+            error = "FEM/BEM demag Dirichlet lift has an out-of-range boundary DOF";
+            return false;
+        }
+        u2_data[tdof] = global_data[tdof];
     }
     return true;
 }

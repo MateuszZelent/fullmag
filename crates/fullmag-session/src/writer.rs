@@ -234,10 +234,9 @@ impl Writer {
                     WriterBusyConflict::InProcessOtherThread,
                 ));
             }
-            let mut record = active.record.clone();
-            record.heartbeat_at = chrono::Utc::now();
-            write_owner_record(&self.root, &record)?;
-            active.record = record;
+            // The outer acquisition already published this owner and the native
+            // lock is still held. Admission never reads `heartbeat_at`, so a
+            // nested entry must not pay another durable owner publication.
             active.depth += 1;
             return Ok(WriteTransaction {
                 writer: self.clone(),
@@ -274,8 +273,8 @@ impl Writer {
             heartbeat_at: now,
             released: false,
         };
+        // Includes the directory barrier for the store root.
         write_owner_record(&self.root, &record)?;
-        crate::durability::sync_directory(&self.root)?;
         let token = record.token.clone();
         *held = Some(Held {
             lock,
@@ -567,6 +566,27 @@ mod tests {
             std::fs::read(root.join(LOCK_DESCRIPTOR_PATH)).unwrap(),
             LOCK_DESCRIPTOR
         );
+    }
+
+    #[test]
+    fn nested_leases_publish_the_owner_only_at_the_outer_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = Writer::new(directory.path().to_owned());
+        let owner_path = directory.path().join(OWNER_RECORD_PATH);
+        let outer = writer.acquire().unwrap();
+        let published = std::fs::read(&owner_path).unwrap();
+        let record: OwnerRecord = serde_json::from_slice(&published).unwrap();
+        assert!(!record.released);
+        let mut inner = writer.acquire().unwrap();
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        assert!(!inner.finish().unwrap(), "a nested release must not end the lease");
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        drop(outer);
+        let released: OwnerRecord =
+            serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+        assert!(released.released);
+        assert_eq!(released.token, record.token);
+        assert!(released.heartbeat_at >= record.heartbeat_at);
     }
 
     #[cfg(target_os = "linux")]

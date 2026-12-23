@@ -122,3 +122,14 @@ próbkę wymagają jawnej zmiennej `FULLMAG_ARTIFACT_FIELD_STORAGE`. Kosztem jes
 bufor w pamięci: przerwanie procesu może stracić próbki z ostatnich 30 s.
 Buildy DEV mają włączone HDF5. Szczegóły liczby plików podaje
 `docs/specs/project-output-storage.md`.
+
+
+## Doprecyzowanie 23.12.2026 — wyniki poza magazynem sesji
+
+Decyzja użytkownika: na dysku zostają wyniki, a stan sesji jest roboczy. Run z UI bez podanego
+katalogu zapisuje więc wyniki w domyślnym `output_parent` użytkownika, nie w magazynie sesji.
+Ścieżka jest ustalana przed przyjęciem runu i należy do przyjętego wejścia. Zakończony katalog
+i jego miniatura są dopisywane do `workspace.db`. Zmienia to wcześniejszą konsekwencję
+„dokumenty bez polityki zachowują dotychczasowy accepted artifact contract” dla nowych runów;
+runy już przyjęte zachowują swoje ścieżki. Szczegóły:
+[run z UI bez podanego katalogu](../specs/project-output-storage.md#run-z-ui-bez-podanego-katalogu-i-historia-wyników).

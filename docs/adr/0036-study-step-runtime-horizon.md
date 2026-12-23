@@ -393,25 +393,28 @@ częściowego Submit ani zwalniania niepotwierdzonego ownera. Ta zmiana budżetu
 operacyjnego nie pomija sprawdzeń, nie zwiększa limitów bajtów/plików i nie
 zmienia kwalifikacji naukowej ani istniejących manifestów. Rzeczywisty API
 musi zostać przebudowany i osobno zweryfikowany po zmianie źródeł.
-#### Zapis środowiska Pythona w pakietach
+#### Bieg nie zapisuje środowiska Pythona
 
-Ścieżka `Solve` publikuje nowy manifest
-`fullmag.script-source-capture.v2`. Skrypt wejściowy i jego lokalne zależności
-zachowują własne obiekty. Pliki środowiska są przypisane do deterministycznych
-pakietów rozdzielonych według katalogów CPython, Fullmag i NumPy. Pakiet
-zawiera kolejne surowe bajty plików w kolejności ścieżek. Docelowy rozmiar
-to 8 MiB. Pojedynczy większy plik zachowuje limit 32 MiB i własny pakiet.
-Niezmieniona zawartość wskazuje ten sam obiekt w magazynie CAS.
+Python wraz z pakietami jest wymaganiem instalacyjnym Fullmaga i pochodzi
+ze wspólnej instalacji systemowej (decyzja właściciela z 2026-12-23). Ścieżka
+`Solve` publikuje manifest `fullmag.script-source-capture.v3`. Zapisuje on
+skrypt wejściowy i faktycznie odczytane lokalne zależności jako osobne obiekty.
+Plików CPython, NumPy ani Fullmaga nie zapisuje.
 
-Manifest nadal zawiera ścieżkę, rozmiar i skrót każdego pliku. Czytnik
-sprawdza dokładne pokrycie środowiska przez pakiety oraz weryfikuje bajty
-pakietu i wszystkich jego plików. Potwierdzenie Solve następuje po trwałym
-zapisie pakietów i intencji biegu w jednym ogrodzonym zapisie. Weryfikacja
-plików przed wykonaniem skryptu i ponownie przed publikacją używa bufora
-strumieniowego. Przygotowanie biegu współdzieli bufory wejść.
+Pole `runtime` manifestu podaje wersję Pythona i NumPy, skrót pliku
+interpretera, skrót drzewa źródeł Fullmaga i łączny rozmiar środowiska.
+`inventory_sha256` nadal obejmuje pełny inwentarz z chwili przechwycenia.
+Czytnik odrzuca manifest `v3` z rekordem środowiska. Kontrole wykonywane
+w trakcie przechwycenia (audyt odczytów, post-inwentarz, rewalidacja)
+pozostają bez zmian.
 
-Nowy czytnik nadal odczytuje manifest `v1` z osobnymi obiektami. Istniejące
-biegi zachowują własny format i pełną treść. Backend sprzed obsługi `v2`
+Konsekwencja: z samego biegu nie da się odtworzyć bajtów środowiska. Do
+powtórzenia potrzebna jest instalacja o zapisanych wersjach i skrótach.
+Kopie z wcześniejszych biegów nie były nigdy uruchamiane. Służyły tylko
+do ponownego sprawdzenia własnych skrótów.
+
+Czytnik nadal odczytuje manifesty `v1` (osobne obiekty) i `v2` (pakiety
+środowiska) wraz z pełną weryfikacją bajtów. Backend sprzed obsługi `v3`
 nie może odczytywać biegów zapisanych w nowym formacie.
 
 Limity: source 8 MiB, runtime 128 MiB, plik 32 MiB, 8192 rekordow;

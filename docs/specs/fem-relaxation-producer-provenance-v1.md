@@ -74,6 +74,18 @@ samego formatu. Digesty payloadów, planów i sygnatur fizycznych nadal mają
 prefiks `sha256:`. Są to odrębne pola; konsument nie normalizuje ani nie
 podmienia tożsamości źródeł.
 
+`source_mesh_topology_sha256` identyfikuje siatkę planu źródłowego z autorskimi
+markerami regionów. Tę samą tożsamość zapisuje certyfikat ponownego obliczenia
+(`mesh_topology_sha256`), choć backend wykonuje plan po normalizacji markerów.
+Normalizacja może scalić kilka regionów magnetycznych w jedną maskę, np. `1/2`
+w `1/1`, więc hash planu wykonanego nie odtwarza topologii źródłowej.
+Certyfikacja wymaga, aby siatka wykonana miała te same węzły, komórki, ściany,
+markery brzegowe i pary okresowe, a każdy marker autorski przechodził w dokładnie
+jeden marker wykonany. Inna różnica jest błędem
+`native_linearization_executed_mesh_mismatch`. Siatka bez markerów autorskich
+może otrzymać markery wyznaczone podczas normalizacji.
+Implementacja: `certified_source_mesh_topology_sha256` w runnerze.
+
 ## 3. Ścieżki i manifest
 
 Standalone public runner, także wywoływany przez Python `_core.run_problem_json`,
