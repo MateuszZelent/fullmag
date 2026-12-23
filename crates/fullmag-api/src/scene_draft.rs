@@ -5,6 +5,7 @@
 //! undone. One task watches scene revisions, so every edit path is covered
 //! without a hook of its own, and an idle session writes nothing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use fullmag_authoring::SceneDocument;
 use fullmag_workspace::{Workspace, WorkspaceError};
 use serde_json::json;
 
+use crate::error::ApiError;
 use crate::types::{AppState, SessionStateResponse, SyncedCanonicalScript};
 
 pub(crate) const DRAFT_KEY_PREFIX: &str = "scene.draft.v1.";
@@ -36,6 +38,24 @@ pub(crate) struct DraftTracker {
     /// touched here: only the user may discard it.
     stored: bool,
     failed: bool,
+    /// A stored draft is being loaded into this session.
+    restoring: bool,
+    /// User script text of a restored draft; kept until the scene is saved.
+    applied_source: Option<String>,
+}
+
+/// Serializes restore and discard, so one draft cannot be opened twice.
+static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The stored row, as written by [`draft_document`].
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct StoredDraft {
+    pub draft_id: String,
+    pub name: String,
+    pub script_path: String,
+    pub updated_at: String,
+    pub scene_document: SceneDocument,
+    pub applied_source: Option<String>,
 }
 
 impl DraftTracker {
@@ -97,6 +117,9 @@ pub(crate) async fn flush(state: &AppState) {
         return;
     };
     let mut tracker = state.scene_draft.lock().await;
+    if tracker.restoring {
+        return;
+    }
     let Some(captured) = capture(state, &mut tracker).await else {
         return;
     };
@@ -134,6 +157,7 @@ pub(crate) async fn flush(state: &AppState) {
             tracker.stored = matches!(outcome, Outcome::Dirty);
             if matches!(outcome, Outcome::Clean) {
                 tracker.saved_digest = digest;
+                tracker.applied_source = None;
             }
             tracker.observed = Some(observation);
             tracker.failed = false;
@@ -179,6 +203,158 @@ pub(crate) async fn mark_saved(state: &AppState, saved: &SceneDocument) {
     tracker.observed = None;
 }
 
+/// Drafts no open session is using, newest first.
+pub(crate) async fn list(state: &AppState) -> Result<Vec<StoredDraft>, ApiError> {
+    let open_ids = open_draft_ids(state).await;
+    let mut drafts = blocking(state, |database| {
+        let mut drafts = Vec::new();
+        for (key, value) in open(&database)?.kv_with_prefix(DRAFT_KEY_PREFIX)? {
+            match serde_json::from_value::<StoredDraft>(value) {
+                Ok(draft) => drafts.push(draft),
+                Err(error) => tracing::warn!(%key, %error, "stored scene draft is unreadable"),
+            }
+        }
+        Ok(drafts)
+    })
+    .await?;
+    drafts.retain(|draft| !open_ids.contains(&draft.draft_id));
+    drafts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(drafts)
+}
+
+/// Remove a draft at the user's request.
+pub(crate) async fn discard(state: &AppState, draft_id: &str) -> Result<(), ApiError> {
+    let _changes = CHANGES.lock().await;
+    find(state, draft_id).await?;
+    let key = draft_key(draft_id);
+    blocking(state, move |database| open(&database)?.remove_kv(&key)).await
+}
+
+/// Load a draft into a new session. The session takes over the stored row, so
+/// the edits stay a draft until they are saved. A failure keeps the row.
+pub(crate) async fn restore(
+    state: &Arc<AppState>,
+    draft_id: &str,
+) -> Result<(String, String), ApiError> {
+    use crate::router_v2::handlers::sessions::create;
+
+    let _changes = CHANGES.lock().await;
+    let draft = find(state, draft_id).await?;
+    let name = match draft.name.trim() {
+        "" => "Restored draft".to_string(),
+        name => name.to_string(),
+    };
+    // An empty session only holds the scene; the study keeps its own intent.
+    let backend = match draft.scene_document.study.requested_backend.as_str() {
+        "fem" => "fem",
+        _ => "fdm",
+    };
+    let request = serde_json::from_value(json!({
+        "name": name,
+        "backend": backend,
+        "device": "cpu",
+        "precision": "double",
+        "create_new_slot": true,
+    }))
+    .map_err(|error| ApiError::internal(format!("cannot prepare a session: {error}")))?;
+    let (_, axum::Json(created)) =
+        create::create(axum::extract::State(state.clone()), axum::Json(request)).await?;
+    let session_id = created.session_id;
+    let loaded = match state.get_live_session(&session_id) {
+        Some(session) => {
+            Box::pin(load(&state.with_live_session(session), &session_id, draft)).await
+        }
+        None => Err(ApiError::internal("the new session is not registered")),
+    };
+    if let Err(error) = loaded {
+        let query = crate::schemas::session_files::DeleteSessionQuery { purge_files: None };
+        if let Err(cleanup) = create::delete_session(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(session_id.clone()),
+            axum::extract::Query(query),
+        )
+        .await
+        {
+            tracing::warn!(%session_id, error = %cleanup.message, "empty session was not closed");
+        }
+        return Err(error);
+    }
+    Ok((session_id, name))
+}
+
+/// Replace the empty scene. The watcher skips the session meanwhile, so it can
+/// neither overwrite the row with the empty scene nor store a second one.
+async fn load(
+    state: &Arc<AppState>,
+    session_id: &str,
+    draft: StoredDraft,
+) -> Result<(), ApiError> {
+    *state.scene_draft.lock().await = DraftTracker {
+        restoring: true,
+        ..DraftTracker::new(session_id)
+    };
+    let context = crate::capture_current_live_request_context(state).await?;
+    crate::commit_current_live_replaced_scene_document_for_context(
+        state,
+        &context,
+        draft.scene_document,
+    )
+    .await?;
+    // No saved digest: the scene stays unsaved until a save says otherwise.
+    *state.scene_draft.lock().await = DraftTracker {
+        draft_id: draft.draft_id,
+        stored: true,
+        applied_source: draft.applied_source,
+        ..DraftTracker::new(session_id)
+    };
+    Ok(())
+}
+
+async fn find(state: &AppState, draft_id: &str) -> Result<StoredDraft, ApiError> {
+    if open_draft_ids(state).await.contains(draft_id) {
+        return Err(ApiError::conflict_with_code(
+            "draft_in_use",
+            "This draft belongs to an open simulation.",
+        ));
+    }
+    let key = draft_key(draft_id);
+    let value = blocking(state, move |database| open(&database)?.get_kv(&key))
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found_with_code("draft_not_found", "This draft no longer exists.")
+        })?;
+    serde_json::from_value(value).map_err(|error| {
+        ApiError::conflict_with_code(
+            "draft_unreadable",
+            format!("This draft cannot be read by this Fullmag version: {error}"),
+        )
+    })
+}
+
+async fn open_draft_ids(state: &AppState) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let sessions = state.all_live_sessions().into_iter().map(|(_, session)| session);
+    for session in sessions.chain([state.bound_session.clone()]) {
+        let id = session.scene_draft.lock().await.draft_id.clone();
+        if !id.is_empty() {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+async fn blocking<T: Send + 'static>(
+    state: &AppState,
+    action: impl FnOnce(PathBuf) -> Result<T, WorkspaceError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let database = database(state)
+        .ok_or_else(|| ApiError::internal("the workspace database is unavailable"))?;
+    tokio::task::spawn_blocking(move || action(database))
+        .await
+        .map_err(|error| ApiError::internal(format!("draft task failed: {error}")))?
+        .map_err(crate::router_v2::handlers::workspace_items::map_error)
+}
+
 /// `None` when nothing changed since the last pass.
 async fn capture(state: &AppState, tracker: &mut DraftTracker) -> Option<Captured> {
     let current = state.current_live_state.read().await;
@@ -202,7 +378,7 @@ async fn capture(state: &AppState, tracker: &mut DraftTracker) -> Option<Capture
                 .is_ok_and(|digest| digest == script.scene_sha256)
     });
     Some(Captured {
-        document: draft_document(&tracker.draft_id, snapshot, scene),
+        document: draft_document(tracker, snapshot, scene),
         scene: scene.clone(),
         saved_as_script,
         observation,
@@ -210,7 +386,7 @@ async fn capture(state: &AppState, tracker: &mut DraftTracker) -> Option<Capture
 }
 
 fn draft_document(
-    draft_id: &str,
+    tracker: &DraftTracker,
     snapshot: &SessionStateResponse,
     scene: &SceneDocument,
 ) -> serde_json::Value {
@@ -219,10 +395,11 @@ fn draft_document(
         .applied_script
         .as_ref()
         .filter(|script| !script.generated_canonical)
-        .map(|script| script.source.as_str());
+        .map(|script| script.source.as_str())
+        .or(tracker.applied_source.as_deref());
     json!({
         "schema": DRAFT_SCHEMA,
-        "draft_id": draft_id,
+        "draft_id": tracker.draft_id,
         "session_id": snapshot.session.session_id,
         "name": scene.scene.name,
         "script_path": snapshot.session.script_path,
@@ -382,6 +559,74 @@ mod scene_draft_tests {
         let draft = open(&database).unwrap().get_kv(&draft_key(&draft_id)).unwrap();
         assert_eq!(draft.unwrap()["name"], "unsaved");
         assert!(state.scene_draft.lock().await.draft_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_draft_is_restored_once_and_keeps_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("workspace.db");
+        let state = session(&database).await;
+        flush(&state).await;
+        edit(&state, "unsaved").await;
+        flush(&state).await;
+        let draft_id = state.scene_draft.lock().await.draft_id.clone();
+        assert!(list(&state).await.unwrap().is_empty(), "its session is open");
+        assert_eq!(
+            discard(&state, &draft_id).await.unwrap_err().code.as_deref(),
+            Some("draft_in_use")
+        );
+
+        crate::clear_current_live_session_non_gpu_resources(&state).await;
+        *state.current_live_state.write().await = None;
+        let listed = list(&state).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].draft_id, draft_id);
+
+        let (session_id, name) = restore(&state, &draft_id).await.unwrap();
+        assert_eq!(name, "unsaved");
+        assert!(list(&state).await.unwrap().is_empty());
+        assert!(restore(&state, &draft_id).await.is_err());
+
+        let restored = state.with_live_session(state.get_live_session(&session_id).unwrap());
+        let scene = restored
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene_document.clone())
+            .unwrap();
+        assert_eq!(scene.scene.name, "unsaved");
+        flush(&restored).await;
+        let rows = open(&database)
+            .unwrap()
+            .kv_with_prefix(DRAFT_KEY_PREFIX)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the same row, not a second one");
+        assert_eq!(rows[0].1["draft_id"], draft_id.as_str());
+        assert_eq!(rows[0].1["session_id"], session_id.as_str());
+
+        mark_saved(&restored, &scene).await;
+        flush(&restored).await;
+        assert!(stored(&restored, &database).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_discarded_draft_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("workspace.db");
+        let state = session(&database).await;
+        flush(&state).await;
+        edit(&state, "unsaved").await;
+        let draft_id = state.scene_draft.lock().await.draft_id.clone();
+        crate::clear_current_live_session_non_gpu_resources(&state).await;
+        *state.current_live_state.write().await = None;
+
+        discard(&state, &draft_id).await.unwrap();
+        assert!(list(&state).await.unwrap().is_empty());
+        assert_eq!(
+            discard(&state, &draft_id).await.unwrap_err().code.as_deref(),
+            Some("draft_not_found")
+        );
     }
 
     #[test]

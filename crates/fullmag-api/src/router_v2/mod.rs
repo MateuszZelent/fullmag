@@ -1504,6 +1504,18 @@ fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
             post(handlers::workspace_archived_results::restore_archived_result),
         )
         .route(
+            "/v2/workspace/drafts",
+            get(handlers::workspace_drafts::list_drafts),
+        )
+        .route(
+            "/v2/workspace/drafts/:id",
+            delete(handlers::workspace_drafts::discard_draft),
+        )
+        .route(
+            "/v2/workspace/drafts/:id/restore",
+            post(handlers::workspace_drafts::restore_draft),
+        )
+        .route(
             "/v2/workspace/items",
             get(handlers::workspace_items::list_items).post(handlers::workspace_items::post_item),
         )

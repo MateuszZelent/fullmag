@@ -2316,6 +2316,9 @@ counters are numbers, Windows paths never carry the `\\?\` prefix.
 | `GET /v2/workspace/items/{id}/playback` | read-only regular-grid saved field descriptor; explicit playback.json required; see [contract](saved-results-playback.md) |
 | `GET /v2/workspace/items/{id}/playback/frames/{frame_index}?stage_id=&revision=` | one bounded little-endian f64 xyz frame; rejects stale revision, missing or malformed chunk |
 | `GET /v2/workspace/items/{id}/frames?from=&limit=` | page of a result folder's saved-frame index (`frames.json`): `{indexed, total, from, frames[], truncated}`; limit 1 to 1000, default 200; metadata only |
+| `GET /v2/workspace/drafts` | unsaved scene edits of closed sessions, newest first: `{drafts: [{id, name, updated_at, object_count, script_path?}]}`; see [contract](session-scene-draft.md) |
+| `POST /v2/workspace/drafts/{id}/restore` | opens the draft in a new session: `{session_id, name}`; it stays a draft until saved; 404 `draft_not_found`, 409 `draft_in_use` or `draft_unreadable` |
+| `DELETE /v2/workspace/drafts/{id}` | removes the draft and returns the remaining list; same 404 and 409 `draft_in_use` |
 | `GET /v2/workspace/settings/{key}` | allow-listed per-user setting: `telemetry.enabled` (bool, default false) or `update.available` (null until an updater stores it); 404 for other keys |
 | `PUT /v2/workspace/settings/{key}` | body `{value}`; only `telemetry.enabled` (boolean) is writable, `update.available` answers 400 |
 | `GET /v2/workspace/roots`, `PUT /v2/workspace/roots` | scan roots `{roots: [{path, kinds[], recursive, enabled}], source: configured\|legacy\|none}`; `legacy` offers the project folders the desktop host last scanned until roots are saved; `PUT` needs absolute existing folders without `..` (400 otherwise), at most 64 |

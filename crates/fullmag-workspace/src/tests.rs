@@ -467,6 +467,11 @@ fn kv_round_trips_and_clear_history_keeps_items() {
         workspace.get_kv("sort").unwrap(),
         Some(json!({"by": "use_count"}))
     );
+    workspace.set_kv("sort.other", &json!(1)).unwrap();
+    workspace.set_kv("other", &json!(2)).unwrap();
+    let listed = workspace.kv_with_prefix("sort").unwrap();
+    let keys: Vec<_> = listed.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["sort", "sort.other"]);
     workspace.remove_kv("sort").unwrap();
     assert_eq!(workspace.get_kv("sort").unwrap(), None);
 
