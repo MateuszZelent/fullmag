@@ -13,10 +13,12 @@ How far does a skyrmion travel **after the current stops**? Drive a Bloch
 skyrmion along a 100 nm wide magnetic track with a uniform current for 5 ns.
 Switch the current off, follow the core for another 10 ns and compare the
 two parts of its path. A second run with zero current measures how much the
-initial state drifts on its own.
+initial state drifts on its own. You can also extend the waiting time to
+120 ns to see how much of the motion the short run misses.
 
 {download}`Fullmag study <../../../examples/skyrmion_fege.py>` ·
-{download}`Zarr analysis script <../../../examples/analyze_skyrmion_fege.py>`
+{download}`Zarr analysis script <../../../examples/analyze_skyrmion_fege.py>` ·
+{download}`Figure script <../../../examples/plot_skyrmion_fege.py>`
 
 ```{figure} ../_static/tutorials/skyrmion-fege/snapshots.png
 :alt: The core moves left from x = 500 nm to 463.7 nm during the pulse and then to 431.8 nm.
@@ -118,6 +120,9 @@ Let the box define the grid. Specifying an extra manual universe here
 can expand the analytic seed into a dense array in every stage and exceed
 the limit for script capture.
 
+For the longer recovery test at 150 mT, set `FREE = 120e-9` and
+`SAMPLE_PERIOD = 0.5e-9` in a fresh pilot copy. Keep the 5 ns pulse.
+
 The pilot saves a field every 0.1 ns. The 2 nm mesh saves one every
 0.5 ns to limit storage. Compare positions at matching times. The coarser
 sampling can miss a short velocity peak.
@@ -136,6 +141,19 @@ The script writes `examples/fege_pulse/pulse.skyrmion.json`. It processes one
 field at a time and selects the middle $xy$ plane by default. To check for
 bending through the thickness, repeat with `--layer 0` and the last layer
 (29 or 74). An explicit layer adds its index to the report filename.
+
+To regenerate the two plots and all the slider frames from the **default
+5 nm pilot**, put both analysis and figure scripts in the same folder and
+install Matplotlib in your analysis environment. Use a fresh output directory.
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 examples/plot_skyrmion_fege.py examples/fege_pulse/pulse.zarr fege_figures
+```
+
+The {download}`run manifest <../_static/tutorials/skyrmion-fege/runs.json>`
+lists run identifiers, layers and SHA-256 digests of the study copies and reports.
+The published pilot used the filename `fig3_5.py`. Renaming a study also changes
+the report's source name and hence its digest.
 
 In Control Room, select **Analyze Studio → Skyrmion report → Open report**
 and choose the JSON file. The report opens locally. The underlying Zarr
@@ -223,6 +241,10 @@ saved times. The charge axis magnifies fluctuations of a few parts per million.
 | 5 ns | 463.70 | 46.51 | +24.51 |
 | 15 ns | 431.77 | 47.12 | +16.66 |
 
+In the {download}`zero-current control <../_static/tutorials/skyrmion-fege/control5.skyrmion.json>`
+at 150 mT the centre moves by less than 0.001 nm over 15 ns. This checks
+for drift in the relaxed state on this grid.
+
 **At switch-off** the simulated shift along the track is 36.3 nm,
 about 9% below the 40 nm in Fig. 3c. The transverse excursion is
 3.49 nm compared with roughly 5 nm. The skyrmion then travels another
@@ -243,14 +265,62 @@ diameter is about 20 nm. This is a grid-dependent measure of the reversed
 core. Equating it to an 80 nm feature in a Lorentz image would require an
 imaging model and a common definition of diameter.
 
+### Extend the observation window
+
+In the {download}`125 ns run <../_static/tutorials/skyrmion-fege/recovery5.skyrmion.json>`
+at 150 mT and 57 GA/m² the displacement at switch-off remains 36.30 nm.
+After another 120 ns it reaches 200.50 nm. The transverse offset has fallen
+from 3.49 to 0.35 nm and the excess energy from 24.51 to 0.24 zJ. The last
+nanosecond adds 0.35 nm.
+
+The extra travel now amounts to **164.21 nm**, nearly twice the 85 nm
+in Fig. 3c. The short run underestimates it, while the extended clean-track
+simulation overshoots it. Pinning, spatial resolution and the initial state
+can change the recovery. These runs cannot separate their contributions.
+
 ### Test the experimental field separately
 
 Repeat at 234 mT and 86.9 GA/m². On the 5 nm mesh the skyrmion disappears
 during preparation. Even the smallest $m_z$ in the middle plane is positive
 (+0.837) at the start of the pulse. All 151 observations have $|Q|<2\times10^{-8}$.
-The appropriate result for velocity is **undefined**. On the 2 nm mesh
-the relaxed state instead has $Q=-0.9999997$ and a reversed core.
-This difference rules out a claim of mesh convergence at 234 mT.
+The {download}`5 nm report <../_static/tutorials/skyrmion-fege/exp5_llg.skyrmion.json>`
+therefore has **undefined velocity**.
+
+On the {download}`2 nm mesh <../_static/tutorials/skyrmion-fege/exp2.skyrmion.json>`
+the relaxed state has $Q=-0.9999997$. The reversed core occupies 32 cells in
+layer 37. The core survives all 31 frames. The difference between meshes
+rules out a claim of mesh convergence at 234 mT.
+
+| Elapsed time | Along electron flow (nm) | Transverse shift (nm) | $E-E(0)$ (zJ) |
+|---:|---:|---:|---:|
+| 5 ns | 47.34 | −5.53 | +16.52 |
+| 15 ns | 62.01 | −5.25 | +14.91 |
+
+The 15 ns observation gives **12.4 m/s** when divided by the 5 ns pulse
+duration. This is 75% below the experimental estimate of 50 m/s and outside
+our 20% comparison tolerance. The final nanosecond adds 1.44 nm. That passes
+the 2 nm screening check, yet the core is still 5.25 nm off centre and keeps
+moving at about 1.44 m/s. A longer observation is needed to establish a
+plateau. The simulation reproduces the direction of motion and continued
+travel after switch-off. It does not reproduce the measured speed.
+
+### Compare two currents at the same field
+
+Keep the pilot mesh, 150 mT field and 120 ns recovery. In a separate copy
+increase the current to `8.69e10`. Open the
+{download}`higher-current report <../_static/tutorials/skyrmion-fege/recovery_high5.skyrmion.json>`
+and compare the distances at the same times.
+
+| Current (GA/m²) | $d(5\,\mathrm{ns})$ (nm) | $d(125\,\mathrm{ns})$ (nm) | Last ns (nm) | Distance per pulse duration (m/s) |
+|---:|---:|---:|---:|---:|
+| 57.0 | 36.30 | 200.50 | 0.35 | 40.10 |
+| 86.9 | 55.38 | 305.74 | 0.54 | 61.15 |
+
+The two-point slope of speed against current density is
+$(61.15-40.10)/(29.9\times10^9)\simeq7.04\times10^{-10}\,\mathrm{m^3/(A\,s)}$.
+This is about 12% below the magnitude in Fig. 2c. Both trajectories still
+show a small drift. Two currents at 150 mT give a scale for the response.
+They cannot establish linearity or replace the 234 mT comparison.
 
 ### Check the mobility scale
 
@@ -273,5 +343,6 @@ magneton. This analytical estimate is about 4% above the published
 slope. It assumes zero longitudinal pinning force. A straight line
 through the origin would give 72 m/s at 86.9 GA/m². The experimental
 point is about 50 m/s. A similar slope alone cannot establish agreement
-with that point. A simulated slope would require several currents in
-the flow regime and settled positions for each.
+with that point. To measure a comparable slope, fit several current densities in
+the flow regime at the experimental field, check convergence in space and
+time and repeat over pinning configurations.

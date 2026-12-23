@@ -1,0 +1,50 @@
+{
+  "control5.skyrmion.json": {
+    "layer": 15,
+    "report_sha256": "4742e4831af97cb8b9f7b40b920aa0dfa4887193b06bdf686a3aa52190a51ff1",
+    "run_id": "run-live-7ce82f396e6af9704625c697bc13982b6abdb8755fcba964e95c589031481904",
+    "samples": 151,
+    "script": "control5.py",
+    "script_sha256": "fb29b2b7d18021ff01f9eec62cecbaf03122edec5cafd5d006c95b6ed2eb4f88"
+  },
+  "exp2.skyrmion.json": {
+    "layer": 37,
+    "report_sha256": "784e46a06c1afafa1c4c35a0aa91ba6dd59c72952e25e4ef021ee92da3248785",
+    "run_id": "run-live-7820e536ef7de68d980f1e2532abc4d7de91f7ef3070388771731d592f29aab7",
+    "samples": 31,
+    "script": "exp2.py",
+    "script_sha256": "01db0cb930dd6cbc78c1360edd465adac3b108c1b8b6b8588ce62c88f65f9220"
+  },
+  "exp5_llg.skyrmion.json": {
+    "layer": 15,
+    "report_sha256": "9cd81b3de3bf41a5e8de328243eff1bfa633e05d7019ac132a6bd09374752d64",
+    "run_id": "run-live-ea5e8b7da19b0daec9f196f40f100781f75fe4c5d25fdfed141514a20eea4391",
+    "samples": 151,
+    "script": "exp5_llg.py",
+    "script_sha256": "b3ba565f30866c597e06f013895c4de425c7a0975ede44df8b0d51d440f55869"
+  },
+  "fig3_5.skyrmion.json": {
+    "layer": 15,
+    "report_sha256": "a2da1b088402519fcd724f6381e90a1c5e57ddf84848784bf8de1c9cd20df675",
+    "run_id": "run-live-33f9d8076d8f2f77d9c6582569db8f35502f82b39e6b2b6553cb7d0561537907",
+    "samples": 151,
+    "script": "fig3_5.py",
+    "script_sha256": "d7ffd6eeca040fc161bbe5a40b03c0482f57434073c6c70ee1eebea35143417d"
+  },
+  "recovery5.skyrmion.json": {
+    "layer": 15,
+    "report_sha256": "5eda4dc3281d178ebe9ae4ae713501628590eaf068158023c27f6fe485bbe82b",
+    "run_id": "run-live-d69058feb89cc62900c73e9362b83bd6db13f839b08cf22a543b125bad413797",
+    "samples": 251,
+    "script": "recovery5.py",
+    "script_sha256": "c8b41301e9d3ccd798a471fdfca0bb80378a294ab26ca3a1b30687aad3e86e77"
+  },
+  "recovery_high5.skyrmion.json": {
+    "layer": 15,
+    "report_sha256": "78f3958546032c41dba85ca27fd6ca3def3f41335d4e801e37ac89cf00004ec8",
+    "run_id": "run-live-83703fa94d70f4d555427b4edb28b9854cfdd71c0cb5f7655e373a32dd4c90a5",
+    "samples": 251,
+    "script": "recovery_high5.py",
+    "script_sha256": "cdda5c5e82875cd4759dff44942fc02d1daccbf899fa79bceb4355114ecc43b6"
+  }
+}

@@ -55,7 +55,7 @@ Pasek modelowy 1000 × 100 × 150 nm³ z periodycznością x, siatka publikacji 
 
 ## Etap 4. Pomiar i tutorial
 
-- [ ] Uruchomić kontrolę i przebiegi z prądem. Zmierzyć Q, Δx, Δy, zmianę energii, dryf i stabilizację. Tylko dla 8,69 × 10¹⁰ A/m² policzyć błąd |v−50 m/s|/(50 m/s), opisać rozbieżności i ograniczenia. Zapisać rzeczywiste dane do wykresów wraz ze źródłem.
+- [x] Uruchomić kontrolę i przebiegi z prądem. Zmierzyć Q, Δx, Δy, zmianę energii, dryf i stabilizację. Tylko dla 8,69 × 10¹⁰ A/m² policzyć błąd |v−50 m/s|/(50 m/s), opisać rozbieżności i ograniczenia. Zapisać rzeczywiste dane do wykresów wraz ze źródłem.
 - [x] W public_docs/site/tutorials/skyrmion-fege.md i index.md opublikować instrukcję od skryptu do porównania z rys. 2 i 3. Sprawdzić python3 scripts/check_public_doc_examples.py --root public_docs/site, walidator naukowy, Sphinx -W oraz wynik HTML.
 
 ## Etap 5. Integracja
@@ -81,3 +81,16 @@ Aktualizacja `468ff58773e54b429a68b5b7bb79b777` zakończona sukcesem. Identyfika
 |---|---|---|
 | exp5_llg.py | `ea5e8b7da19b0daec9f196f40f100781f75fe4c5d25fdfed141514a20eea4391` | 234 mT, 5 nm. 151 klatek po utracie topologii. |
 | fig3_5.py | `33f9d8076d8f2f77d9c6582569db8f35502f82b39e6b2b6553cb7d0561537907` | 150 mT, 5 nm. W 5 ns 36,30 nm wzdłuż i −3,49 nm w poprzek. W 15 ns 68,23 nm. Brak stabilizacji, stąd dodatkowa próba z 120 ns swobodnej ewolucji. |
+| exp2.py | `7820e536ef7de68d980f1e2532abc4d7de91f7ef3070388771731d592f29aab7` | 234 mT, 2 nm. 31 poprawnych klatek, Q w pobliżu −1. W 5 ns 47,34 nm i −5,53 nm. Po 15 ns 62,01 nm i −5,25 nm. Iloraz 12,40 m/s jest o 75,2% niższy od około 50 m/s. W ostatniej ns dodatkowe 1,44 nm spełnia próg liczbowy, ale widać dalszy ruch. Siatki różnią się stabilnością rdzenia. Wynik nie przechodzi kryteriów reprodukcji ilościowej. |
+| control5.py | `7ce82f396e6af9704625c697bc13982b6abdb8755fcba964e95c589031481904` | 150 mT, 5 nm, 0 A/m², 15 ns. Maksymalny dryf poniżej 0,001 nm. |
+| recovery5.py | `d69058feb89cc62900c73e9362b83bd6db13f839b08cf22a543b125bad413797` | 150 mT, 5 nm. Taki sam stan w 5 ns. Po 125 ns łącznie 200,50 nm. Dodatkowe 164,21 nm wobec ok. 85 nm na rys. 3c. W ostatniej ns 0,35 nm. |
+
+### Pochodzenie danych
+
+Skrypty z przyległymi drzewami Zarr pozostają w archiwum wyników WSL w katalogu `results/skyrmion-fege-20261223` skonfigurowanego storage po zakończeniu symulacji. W repozytorium [manifest przebiegów](../../../public_docs/site/_static/tutorials/skyrmion-fege/runs.json) wiąże skrypty i raporty z identyfikatorami wykonań. Pilot ma SHA-256 `d7ffd6eeca040fc161bbe5a40b03c0482f57434073c6c70ee1eebea35143417d` i raport `a2da1b088402519fcd724f6381e90a1c5e57ddf84848784bf8de1c9cd20df675`. Powtórzenie eksportu z `fig3_5.zarr` przez `examples/plot_skyrmion_fege.py` odtworzyło wszystkie trzy pliki PNG i JSON bajt w bajt. Dwa przekroje skrajne po 5 ns dały 36,13 i 36,47 nm.
+
+- `f0b7f42a0fa080b8c42fe8c8c88c21b23d0a02be`, `af242483dc80bf4257fe4cb31292cafbb58b5a06` oraz `d93607057dccdf8c7b224a2351ca0b77428aee34` — tutorial, nawigacja i suwak z atlasem 151 klatek. W Chromium sprawdzono 390 i 1440 px, klawiaturę oraz zachowanie po błędzie ładowania atlasu. 22 testy nawigacji i przykładów oraz 14 testów dokumentacji API.
+- `a5d0f7bec585d28a13ac82abd48e7e62161a40fb` — zgodność noty 0405 z planerem i mapą. Walidator sprawdził także symbole obu korekt brzegowych oraz mapowania parametrów.
+- `recovery_high5.py`, run `run-live-83703fa94d70f4d555427b4edb28b9854cfdd71c0cb5f7655e373a32dd4c90a5` — 150 mT, 5 nm, 86,9 GA/m². W 5 ns 55,38 nm, w 125 ns 305,74 nm. Różnica w ostatniej ns 0,54 nm. Iloraz 61,15 m/s jest o 22,3% wyższy od 50 m/s przy innym polu. Dwupunktowe nachylenie obu przebiegów przy 150 mT ma moduł 7,04 × 10⁻¹⁰ m³/(A s). Wartość jest o 12% niższa od eksperymentalnej. Dwa punkty nie testują liniowości.
+- Kontrola uzupełniająca `drift2.py`, run `run-live-4f793c25080983efd4a0d62f2c0515dcc10aa2bbee20b58739b30d0ede6a1c01`, powtarza warunki `exp2.py` z J = 0 i próbkowaniem co 5 ns, ograniczając zapis do 0, 5, 10 i 15 ns. Jej wynik zostanie zachowany wraz z danymi WSL. Ruchu między klatkami nie można z niej wykluczyć.
+- Kontrola sum SHA-256 sześciu raportów, warstw, osi czasu, liczby klatek i zgodności energii z tabelą. Eksport Sphinx z `-W -n` i walidacja naukowa HTML przeszły. Chromium pobrał wszystkie dziesięć odnośników do danych i skryptów oraz odczytał schemat każdego raportu.
