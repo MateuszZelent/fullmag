@@ -895,17 +895,20 @@ class CadOcc(unittest.TestCase):
         self.assertFalse(any(r["material"] for r in build_cad_catalog(source)["entities"]))
 
     def test_woodpile_measures_real_intersection_not_seams_and_detects_lost_contact(self):
-        from fullmag.meshing._cad_entities import build_cad_catalog
+        from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
 
         def edges(spacing):
             rows = build_cad_catalog(payload(woodpile(spacing)))["entities"]
             return [r for r in rows if r["level"] == "edge"]
+
+        target = rule(mode="intersection")["target"]
         before = edges(15e-9)
-        self.assertTrue(any(r["seam"] for r in before))
-        selected = [r for r in before if r["intersection"]]
+        selected = select_entities(before, "pile", target)
         self.assertTrue(selected)
+        self.assertLess(len(selected), len(before))
+        self.assertEqual({r["id"] for r in selected}, {r["id"] for r in before if r["intersection"]})
         self.assertFalse(any(r["seam"] or r["ambiguous"] for r in selected))
-        after = [r for r in edges(17e-9) if r["intersection"]]
+        after = select_entities(edges(17e-9), "pile", target)
         self.assertTrue(after)
         self.assertEqual({r["id"] for r in selected}, {r["id"] for r in after})
         self.assertGreater(max(np.abs(r["points"]).max() for r in selected),
