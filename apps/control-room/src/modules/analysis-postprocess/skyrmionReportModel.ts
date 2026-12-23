@@ -6,6 +6,9 @@ export const SKYRMION_REPORT_SCHEMA = "fullmag.skyrmion.v1";
 export const SKYRMION_MAX_SAMPLES = 100_000;
 export const SKYRMION_MAX_FILE_BYTES = 32 * 1024 * 1024;
 
+const AXIS_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4 });
+const SAMPLE_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 8 });
+
 const STATUSES = ["ok", "topology_lost", "under_resolved", "invalid"] as const;
 export type SkyrmionStatus = (typeof STATUSES)[number];
 
@@ -190,7 +193,7 @@ function formatSkyrmionAxisNumber(value: number): string {
   if (Math.abs(value) < 0.001 || Math.abs(value) >= 1e5) {
     return value.toExponential(2).replace(/\.?0+e/, "e").replace(/e([+-])0+(\d+)/, "e$1$2");
   }
-  return new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4 }).format(value);
+  return AXIS_NUMBER_FORMAT.format(value);
 }
 
 interface AxisScale {
@@ -306,7 +309,7 @@ export function formatSkyrmionNumber(value: number | null, factor = 1): string {
   if (scaledValue !== 0 && (Math.abs(scaledValue) < 0.001 || Math.abs(scaledValue) >= 1e6)) {
     return scaledValue.toExponential(4);
   }
-  return new Intl.NumberFormat("en-US", { maximumSignificantDigits: 8 }).format(scaledValue);
+  return SAMPLE_NUMBER_FORMAT.format(scaledValue);
 }
 
 export function formatSkyrmionStatus(status: SkyrmionStatus): string {

@@ -22,6 +22,20 @@ import {
   type SkyrmionView,
 } from "../skyrmionReportModel";
 
+const SAMPLE_COLUMNS = [
+  { id: "q", label: "Q" },
+  { id: "x", label: "x (nm)" },
+  { id: "y", label: "y (nm)" },
+  { id: "dx", label: "Δx (nm)" },
+  { id: "dy", label: "Δy (nm)" },
+  { id: "vx", label: "vₓ (m/s)" },
+  { id: "vy", label: "vᵧ (m/s)" },
+  { id: "energy", label: "Energy (J)" },
+  { id: "status", label: "Status" },
+] as const;
+
+type SampleColumnId = (typeof SAMPLE_COLUMNS)[number]["id"];
+
 const VIEW_DESCRIPTIONS: Record<SkyrmionView, string> = {
   charge: "Signed topological charge over time.",
   trajectory: "Core position in the xy plane, in sample order. Axes use independent scales.",
@@ -99,13 +113,19 @@ function SkyrmionSampleTable({ report }: { readonly report: SkyrmionReport }): J
             <caption className="sr-only">Skyrmion samples in displayed units</caption>
             <thead>
               <tr>
-                {["Time (ns)", "Q", "x (nm)", "y (nm)", "Δx (nm)", "Δy (nm)", "vₓ (m/s)", "vᵧ (m/s)", "Energy (J)", "Status"].map((heading) => (
+                <th
+                  className="sticky top-0 whitespace-nowrap border-b border-fm-subtle bg-fm-panel px-fm-2 py-fm-1 font-semibold text-fm-secondary"
+                  scope="col"
+                >
+                  Time (ns)
+                </th>
+                {SAMPLE_COLUMNS.map(({ id, label }) => (
                   <th
                     className="sticky top-0 whitespace-nowrap border-b border-fm-subtle bg-fm-panel px-fm-2 py-fm-1 font-semibold text-fm-secondary"
-                    key={heading}
+                    key={id}
                     scope="col"
                   >
-                    {heading}
+                    {label}
                   </th>
                 ))}
               </tr>
@@ -114,25 +134,25 @@ function SkyrmionSampleTable({ report }: { readonly report: SkyrmionReport }): J
               {samples.map((sample) => {
                 const valid = hasSkyrmionPosition(sample);
                 const displacement = skyrmionDisplacement(sample, reference);
-                const cells = [
-                  formatSkyrmionNumber(sample.q),
-                  formatSkyrmionNumber(valid ? sample.x_m : null, 1e9),
-                  formatSkyrmionNumber(valid ? sample.y_m : null, 1e9),
-                  formatSkyrmionNumber(displacement?.[0] ?? null),
-                  formatSkyrmionNumber(displacement?.[1] ?? null),
-                  formatSkyrmionNumber(sample.status === "ok" ? sample.vx_m_s : null),
-                  formatSkyrmionNumber(sample.status === "ok" ? sample.vy_m_s : null),
-                  formatSkyrmionNumber(sample.energy_J),
-                  formatSkyrmionStatus(sample.status),
-                ];
+                const cells: Record<SampleColumnId, string> = {
+                  q: formatSkyrmionNumber(sample.q),
+                  x: formatSkyrmionNumber(valid ? sample.x_m : null, 1e9),
+                  y: formatSkyrmionNumber(valid ? sample.y_m : null, 1e9),
+                  dx: formatSkyrmionNumber(displacement?.[0] ?? null),
+                  dy: formatSkyrmionNumber(displacement?.[1] ?? null),
+                  vx: formatSkyrmionNumber(sample.status === "ok" ? sample.vx_m_s : null),
+                  vy: formatSkyrmionNumber(sample.status === "ok" ? sample.vy_m_s : null),
+                  energy: formatSkyrmionNumber(sample.energy_J),
+                  status: formatSkyrmionStatus(sample.status),
+                };
                 return (
                   <tr key={sample.time_s}>
                     <th className="whitespace-nowrap border-b border-fm-subtle px-fm-2 py-fm-1 font-medium" scope="row">
                       {formatSkyrmionNumber(sample.time_s, 1e9)}
                     </th>
-                    {cells.map((cell, index) => (
-                      <td className="whitespace-nowrap border-b border-fm-subtle px-fm-2 py-fm-1" key={index}>
-                        {cell}
+                    {SAMPLE_COLUMNS.map(({ id }) => (
+                      <td className="whitespace-nowrap border-b border-fm-subtle px-fm-2 py-fm-1" key={id}>
+                        {cells[id]}
                       </td>
                     ))}
                   </tr>
