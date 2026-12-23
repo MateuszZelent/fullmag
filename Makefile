@@ -202,7 +202,7 @@ install-cli install-cli-dev install-cli-static:
 		if [ "$${FULLMAG_FORCE_LOCAL_FEM_GPU:-0}" = "1" ]; then \
 			echo "FULLMAG_FORCE_LOCAL_FEM_GPU=1 selects the container-local MFEM/CUDA FEM GPU launcher; managed host export is disabled."; \
 			echo "[backend] Building CLI, API, workers, and Python core with one solver feature set..."; \
-			cargo_cli_api_build "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-api/cuda fullmag-api/fem-gpu" \
+			cargo_cli_api_build "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-cli/stage-autosave-hdf5 fullmag-api/cuda fullmag-api/fem-gpu fullmag-api/stage-autosave-hdf5" \
 				FULLMAG_USE_MFEM_STACK=ON FULLMAG_FEM_REQUIRE_GPU=1 FULLMAG_FEM_REQUIRE_CEED=1 \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin"; \
 			build_mode="cuda-fem-gpu"; \

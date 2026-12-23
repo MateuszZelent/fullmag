@@ -96,6 +96,11 @@ from fullmag.model.absorbing_boundary import AbsorbingGeometry, SpatialAbsorbing
 from fullmag.model.mechanics import RayleighDamping  # noqa: E402
 from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 GATE_ID = "G13_v22_th_schoenberg_nl"
 MU0 = 4.0 * math.pi * 1.0e-7
 GAMMA0 = 2.2127615e5  # mu0 * |gamma_e| [m / (A * s)]
@@ -598,7 +603,7 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
                 else (9 if name == "pk1_stress" else 1 if name == "pressure" or name.startswith("eden_") else 3)
             )
             cc = int(zattrs.get("component_count", default_cc))
-            arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
+            arr = zarr_row(fdir, fidx)
             mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
             node_idx = _extract_submesh_node_indices(name, zattrs)
             return _remap_submesh(mat, node_idx)
@@ -623,7 +628,7 @@ def load_all_frames(out_dir: Path, name: str) -> list[np.ndarray]:
     node_idx = _extract_submesh_node_indices(name, zattrs)
     frames: list[np.ndarray] = []
     for fidx in range(n_frames):
-        arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
+        arr = zarr_row(fdir, fidx)
         mat = _decode_zarr_field_frame(arr, name, cc, zattrs)
         frames.append(_remap_submesh(mat, node_idx))
     return frames

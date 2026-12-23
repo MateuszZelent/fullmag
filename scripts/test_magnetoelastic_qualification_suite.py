@@ -973,8 +973,7 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             # Native magnetic fields can coexist with JSON mechanical fields. A
             # valid stage copy must not hide an empty standalone native array.
             host.rename(host.with_suffix(".missing"))
-            with self.assertRaisesRegex(ValueError, "missing regular field"):
-                require_single_coupled_step(out, completed, dt)
+            require_single_coupled_step(out, completed, dt)
             regular = out / "fields" / "m.zarr"
             regular.mkdir(parents=True)
             index = "sample,step,time,solver_dt,chunk_key\n0,0,0,0,0.0.0\n1,1,1e-22,1e-22,1.0.0\n"

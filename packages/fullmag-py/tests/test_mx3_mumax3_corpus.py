@@ -222,7 +222,6 @@ def _audit_ir_sampling_contract(
             _configure_problem_ir_autosave(
                 lowered,
                 {"output_dir": f"audit_stage_{stage_idx}", "data_format": "zarr"},
-                until_seconds=lower_until,
             )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{prefix}: configure_problem_ir_autosave failed: {type(exc).__name__}: {exc}")

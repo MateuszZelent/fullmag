@@ -8084,10 +8084,218 @@ fn load_run_scoped_plain_field_values(
         }
     }
 
+    if let Some(field) = last_stage_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
+    if let Some(field) = last_hdf5_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
+
     Err(ApiError::not_found(format!(
         "run-scoped field '{quantity_id}' was not found in '{}'",
         artifact_dir.display()
     )))
+}
+
+/// Vectors stored as x.., y.., z.. or already as x, y, z per point.
+fn interleaved_vectors(stored: Vec<f64>, component_major: bool) -> Vec<f64> {
+    if !component_major {
+        return stored;
+    }
+    let points = stored.len() / 3;
+    (0..points * 3)
+        .map(|index| stored[(index % 3) * points + index / 3])
+        .collect()
+}
+
+/// `.h5` files that the run left in its artifact directory, in name order.
+fn hdf5_stores(artifact_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut stores: Vec<std::path::PathBuf> = std::fs::read_dir(artifact_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "h5"))
+        .collect();
+    stores.sort();
+    stores
+}
+
+#[cfg(not(feature = "stage-autosave-hdf5"))]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    _quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    if hdf5_stores(artifact_dir).is_empty() {
+        return Ok(None);
+    }
+    Err(ApiError::with_status_and_code(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "hdf5_feature_disabled",
+        "This run saved its fields in HDF5, but fullmag-api was built without the 'stage-autosave-hdf5' feature.",
+    ))
+}
+
+/// The HDF5 counterpart of `last_stage_store_vectors`.
+#[cfg(feature = "stage-autosave-hdf5")]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    for store in hdf5_stores(artifact_dir).into_iter().rev() {
+        let failed = |error: hdf5::Error| {
+            ApiError::internal(format!("failed to read '{}': {error}", store.display()))
+        };
+        let file = hdf5::File::open(&store).map_err(failed)?;
+        if !file.link_exists("stages") {
+            continue;
+        }
+        let stages = file.group("stages").map_err(failed)?;
+        let mut names = stages.member_names().map_err(failed)?;
+        // Stage groups start with their index, so the last one is the newest.
+        names.sort();
+        for name in names.into_iter().rev() {
+            let Ok(dataset) = stages.dataset(&format!("{name}/fields/{quantity}")) else {
+                continue;
+            };
+            let shape = dataset.shape();
+            let component_major = match dataset
+                .attr("storage_layout")
+                .and_then(|attribute| attribute.read_scalar::<hdf5::types::VarLenUnicode>())
+                .as_ref()
+                .map(|layout| layout.as_str())
+            {
+                Ok("soa_component_major") => true,
+                Ok("aos_interleaved") => false,
+                // Older files do not say how the components are arranged.
+                _ => continue,
+            };
+            let components = dataset
+                .attr("component_count")
+                .and_then(|attribute| attribute.read_scalar::<u64>());
+            if shape.len() != 2
+                || shape[0] == 0
+                || shape[1] == 0
+                || shape[1] % 3 != 0
+                || !matches!(components, Ok(3))
+            {
+                continue;
+            }
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::Index(shape[0] - 1),
+                hdf5::SliceOrIndex::SliceTo {
+                    start: 0,
+                    step: 1,
+                    end: shape[1],
+                    block: 1,
+                },
+            ]));
+            let stored = dataset
+                .read_slice_1d::<f64, _>(selection)
+                .map_err(failed)?
+                .to_vec();
+            let points = shape[1] / 3;
+            let grid = dataset
+                .attr("grid_cells")
+                .and_then(|attribute| attribute.read_raw::<u64>())
+                .ok()
+                .filter(|cells| cells.len() == 3)
+                .filter(|cells| cells.iter().product::<u64>() == points as u64)
+                .map(|cells| [cells[0] as u32, cells[1] as u32, cells[2] as u32])
+                .unwrap_or([points as u32, 1, 1]);
+            return Ok(Some((interleaved_vectors(stored, component_major), grid)));
+        }
+    }
+    Ok(None)
+}
+
+/// Last saved sample of a vector field in the primary store of the run
+/// (`<target>.zarr/stages/<stage>/fields/<quantity>`), as interleaved x, y, z.
+fn last_stage_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    let sorted = |dir: &std::path::Path| {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut arrays = Vec::new();
+    for store in sorted(artifact_dir) {
+        if store.extension().is_some_and(|extension| extension == "zarr") {
+            for stage in sorted(&store.join("stages")) {
+                arrays.push(stage.join("fields").join(quantity));
+            }
+        }
+    }
+    let document = |path: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    // Stage folders start with their index, so the last one is the newest.
+    for array in arrays.into_iter().rev() {
+        let (Some(meta), Some(attrs)) =
+            (document(array.join(".zarray")), document(array.join(".zattrs")))
+        else {
+            continue;
+        };
+        let extent = |pointer: &str| {
+            meta.pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let (samples, width) = (extent("/shape/0"), extent("/shape/1"));
+        let chunk_rows = extent("/chunks/0");
+        let component_major = match attrs["storage_layout"].as_str() {
+            Some("soa_component_major") => true,
+            Some("aos_interleaved") => false,
+            // Older stores do not say how the components are arranged.
+            _ => continue,
+        };
+        if samples == 0
+            || width == 0
+            || chunk_rows == 0
+            || extent("/chunks/1") != width
+            || width % 3 != 0
+            || attrs["component_count"].as_u64() != Some(3)
+            || meta["dtype"].as_str() != Some("<f8")
+            || !meta["compressor"].is_null()
+        {
+            continue;
+        }
+        let sample = samples - 1;
+        let path = array.join(format!("{}.0", sample / chunk_rows));
+        let read = || -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let row_bytes = width * std::mem::size_of::<f64>();
+            let mut file = std::fs::File::open(&path)?;
+            file.seek(SeekFrom::Start(((sample % chunk_rows) * row_bytes) as u64))?;
+            let mut bytes = vec![0_u8; row_bytes];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let stored: Vec<f64> = read()
+            .map_err(|error| {
+                ApiError::internal(format!("failed to read field '{}': {error}", path.display()))
+            })?
+            .chunks_exact(8)
+            .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .collect();
+        let points = width / 3;
+        let values = interleaved_vectors(stored, component_major);
+        let grid = attrs
+            .pointer("/provenance/layout/grid_cells")
+            .and_then(|cells| serde_json::from_value::<[u32; 3]>(cells.clone()).ok())
+            .filter(|cells| cells.iter().map(|n| *n as usize).product::<usize>() == points)
+            .unwrap_or([points as u32, 1, 1]);
+        return Ok(Some((values, grid)));
+    }
+    Ok(None)
 }
 
 /// Sessionless run/folder-scoped FMVP v5 binary vector encoder.
@@ -13766,6 +13974,45 @@ mod tests {
             Some("stage_01_flat_hysteresis"),
         )
         .expect("load hysteresis snapshot from sibling stage dir");
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn run_scoped_plain_field_values_reads_last_sample_of_primary_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let array = dir.path().join("results.zarr/stages/stage_0000_run/fields/m");
+        std::fs::create_dir_all(&array).unwrap();
+        std::fs::write(
+            array.join(".zarray"),
+            serde_json::json!({
+                "zarr_format": 2, "shape": [3, 6], "chunks": [2, 6], "dtype": "<f8",
+                "compressor": null, "order": "C", "filters": null, "fill_value": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            array.join(".zattrs"),
+            serde_json::json!({
+                "component_count": 3, "storage_layout": "soa_component_major",
+                "provenance": {"layout": {"grid_cells": [2, 1, 1]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The last chunk holds one real sample and one padding row.
+        let last = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let chunk: Vec<u8> = last
+            .iter()
+            .chain([9.0; 6].iter())
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        std::fs::write(array.join("1.0"), chunk).unwrap();
+
+        let (values, grid) =
+            super::load_run_scoped_plain_field_values(dir.path(), "m", None, None)
+                .expect("load the last stored sample");
         assert_eq!(grid, [2, 1, 1]);
         assert_eq!(values, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     }

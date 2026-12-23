@@ -64,6 +64,7 @@ import {
   type WorkerLogBatchRequest,
   type WorkerRegisterInput,
   type WorkerStageUpdateRequest,
+  resolveCampaignSweep,
 } from "@testlab/contracts";
 import {
   analyzeMx3Source,
@@ -3006,11 +3007,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
                 mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
                 mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
-                sweep_param_name:
-                  typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
-                sweep_param_unit:
-                  typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
-                sweep_points: validatedSweepPoints,
+                ...resolveCampaignSweep(targetVersion.manifest, {
+                  sweep_param_name:
+                    typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+                  sweep_param_unit:
+                    typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+                  sweep_points: validatedSweepPoints,
+                }),
               },
               store.listRunnerNodes(),
             );

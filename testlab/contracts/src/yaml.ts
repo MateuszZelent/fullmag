@@ -362,6 +362,9 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
       break;
   }
 
+  if ("discretization_limits" in assertion && assertion.discretization_limits) {
+    lines.push(`    discretization_limits: ${JSON.stringify(assertion.discretization_limits)}`);
+  }
   if (assertion.description) {
     lines.push(`    description: ${quoteYamlScalar(assertion.description)}`);
   }
@@ -418,6 +421,10 @@ export function canonicalizeScenarioYaml(manifest: ScenarioManifestV1): string {
     for (const input of manifest.inputs) {
       lines.push(...serializeInput(input));
     }
+  }
+
+  if (manifest.default_sweep) {
+    lines.push(`default_sweep: ${JSON.stringify(manifest.default_sweep)}`);
   }
 
   lines.push("steps:");

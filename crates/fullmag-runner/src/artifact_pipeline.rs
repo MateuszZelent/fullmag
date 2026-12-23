@@ -12,8 +12,8 @@ use crate::artifacts::{
     write_scalars_csv_header_with_schema, FieldArtifactContext, ScalarsCsvSchema,
 };
 use crate::autosave_storage::{
-    AutosaveTargetState, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
-    StageManifestIdentity, StageSampleCoordinate,
+    AutosaveTargetState, AutosaveTargetWriter, ContinuousIndexEntry, FieldSampleLayout,
+    StageManifest, StageManifestIdentity, StageSampleCoordinate,
 };
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::{
@@ -31,6 +31,7 @@ use fullmag_engine::{
 
 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
 use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -49,31 +50,96 @@ const ZARR_FIELD_METADATA_BATCH_SAMPLES: usize = 8;
 const ZARR_FIELD_METADATA_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const ARTIFACT_METADATA_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Storage for regular (host-materialized) field snapshots.
-///
-/// JSON remains the compatibility default.  The managed solved-current
-/// qualification explicitly selects Zarr so transport readback does not turn
-/// every sample into a multi-megabyte pretty-printed document.
+/// Encoding of the per-sample field series in `fields/` (one file per sample).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldArtifactStorage {
     Json,
     Zarr,
 }
 
-fn configured_field_artifact_storage() -> Result<FieldArtifactStorage, RunError> {
+/// Returns the per-sample encoding and whether the series was asked for by name.
+///
+/// `single` (the default) keeps each requested field only in the primary store
+/// (`results.zarr` or `results.h5`). `json` and `zarr` additionally write the
+/// per-sample series, which some qualification tools read.
+fn configured_field_artifact_storage() -> Result<(FieldArtifactStorage, bool), RunError> {
     match std::env::var("FULLMAG_ARTIFACT_FIELD_STORAGE")
         .ok()
         .as_deref()
-        .unwrap_or("json")
+        .unwrap_or("single")
     {
-        "json" => Ok(FieldArtifactStorage::Json),
-        "zarr" => Ok(FieldArtifactStorage::Zarr),
+        "single" => Ok((FieldArtifactStorage::Json, false)),
+        "json" => Ok((FieldArtifactStorage::Json, true)),
+        "zarr" => Ok((FieldArtifactStorage::Zarr, true)),
         value => Err(RunError {
             message: format!(
-                "unsupported FULLMAG_ARTIFACT_FIELD_STORAGE={value:?}; expected json or zarr"
+                "unsupported FULLMAG_ARTIFACT_FIELD_STORAGE={value:?}; expected single, json or zarr"
             ),
         }),
     }
+}
+
+/// Fields that a later step reads from their per-sample files.
+const PER_SAMPLE_TRANSPORT_FIELDS: [&str; 5] = [
+    "V_electric",
+    "J_charge",
+    "spin_potential",
+    "spin_current_tensor",
+    "torque_stt",
+];
+
+/// Requested fields that the primary store holds completely, so a second copy
+/// with one file per sample would only repeat the same values.
+fn single_store_fields(
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> BTreeSet<String> {
+    use fullmag_ir::{BackendPlanIR, FdmMechanicalModeIR, FemMechanicalModeIR, OutputIR};
+    let sampling = problem.study.sampling();
+    let Some(policy) = sampling.stage_autosave.as_ref() else {
+        return BTreeSet::new();
+    };
+    // Finite-k analysis reads the per-sample `m` and `H_drive` series.
+    let finite_k = problem
+        .problem_meta
+        .runtime_metadata
+        .get("spin_wave_response")
+        .and_then(|request| request.get("analysis"))
+        .and_then(serde_json::Value::as_str)
+        == Some("finite_k");
+    if policy.format == fullmag_ir::AutosaveFormatIR::Txt || finite_k {
+        return BTreeSet::new();
+    }
+    // The next stage loads the final quasistatic displacement from its file.
+    let quasistatic = match &plan.backend_plan {
+        BackendPlanIR::Fem(fem) => fem
+            .mechanics
+            .as_ref()
+            .is_some_and(|m| m.mode == FemMechanicalModeIR::QuasistaticElasticity),
+        BackendPlanIR::Fdm(fdm) => fdm
+            .elastodynamics
+            .as_ref()
+            .is_some_and(|m| m.mode == FdmMechanicalModeIR::Quasistatic),
+        _ => false,
+    };
+    policy
+        .fields
+        .iter()
+        .filter(|field| {
+            let same_cadence = field.every_steps.is_some()
+                || sampling.outputs.iter().all(|output| match output {
+                    OutputIR::Field { name, every_seconds }
+                    | OutputIR::FieldResolvedAuto { name, every_seconds, .. } => {
+                        name != &field.quantity || Some(*every_seconds) == field.every_seconds
+                    }
+                    _ => true,
+                });
+            same_cadence
+                && !(quasistatic && field.quantity == "u")
+                && !PER_SAMPLE_TRANSPORT_FIELDS.contains(&field.quantity.as_str())
+        })
+        .map(|field| field.quantity.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -324,6 +390,33 @@ fn stage_component_major_values(values: &[f64], components: usize) -> std::borro
     } else {
         std::borrow::Cow::Owned(FieldSnapshot::component_major_values(values, components).collect())
     }
+}
+
+/// Native snapshots store every value of one component before the next one.
+#[cfg(any(feature = "cuda", feature = "fem-native"))]
+fn native_sample_layout(component_count: usize, location: &str) -> FieldSampleLayout {
+    FieldSampleLayout {
+        component_count,
+        component_order: "xyz".into(),
+        component_major: true,
+        location: location.into(),
+        scope: "full".into(),
+    }
+}
+
+/// `target` relative to `base`, with `..` where it lies outside `base`.
+fn relative_location(base: &Path, root: &Path, location: &str) -> String {
+    let base: Vec<_> = base.components().collect();
+    let root: Vec<_> = root.components().collect();
+    let shared = base.iter().zip(&root).take_while(|(a, b)| a == b).count();
+    let mut parts = vec!["..".to_string(); base.len() - shared];
+    parts.extend(
+        root[shared..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.push(location.to_string());
+    parts.join("/")
 }
 
 enum ArtifactJob {
@@ -868,7 +961,12 @@ impl ArtifactPipeline {
             }
             _ => None,
         };
-        let field_storage = configured_field_artifact_storage()?;
+        let (field_storage, per_sample_series) = configured_field_artifact_storage()?;
+        let single_store = if per_sample_series {
+            BTreeSet::new()
+        } else {
+            single_store_fields(problem, plan)
+        };
         #[allow(unused_mut)]
         let mut pipeline = Self::start_with_full_config(
             output_dir,
@@ -881,6 +979,7 @@ impl ArtifactPipeline {
             field_storage,
             scalars_schema,
             vortex_tracker_params,
+            single_store,
         )?;
         #[cfg(feature = "fem-native")]
         {
@@ -943,7 +1042,7 @@ impl ArtifactPipeline {
         >,
         stage_id: Option<String>,
     ) -> Result<Self, RunError> {
-        let field_storage = configured_field_artifact_storage()?;
+        let (field_storage, _) = configured_field_artifact_storage()?;
         Self::start_with_stage_autosave_roots_and_identity_and_field_storage(
             output_dir,
             autosave_root,
@@ -979,6 +1078,7 @@ impl ArtifactPipeline {
             field_storage,
             ScalarsCsvSchema::default(),
             None,
+            BTreeSet::new(),
         )
     }
 
@@ -996,6 +1096,7 @@ impl ArtifactPipeline {
         field_storage: FieldArtifactStorage,
         scalars_schema: ScalarsCsvSchema,
         vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+        single_store: BTreeSet<String>,
     ) -> Result<Self, RunError> {
         fs::create_dir_all(&output_dir).map_err(|error| RunError {
             message: format!(
@@ -1049,6 +1150,7 @@ impl ArtifactPipeline {
                     field_storage,
                     stage_id,
                     scalars_schema,
+                    single_store,
                 )
             })
             .map_err(|error| RunError {
@@ -1144,6 +1246,14 @@ impl AutosaveTargetWriter for StageAutosaveWriter {
             Self::Hdf5(writer) => writer.begin_stage(manifest),
         }
     }
+    fn describe_field(&mut self, quantity: &str, layout: &FieldSampleLayout) {
+        match self {
+            Self::Txt(writer) => writer.describe_field(quantity, layout),
+            Self::Zarr(writer) => writer.describe_field(quantity, layout),
+            #[cfg(feature = "stage-autosave-hdf5")]
+            Self::Hdf5(writer) => writer.describe_field(quantity, layout),
+        }
+    }
     fn append_table_row(
         &mut self,
         entry: &ContinuousIndexEntry,
@@ -1180,15 +1290,16 @@ impl AutosaveTargetWriter for StageAutosaveWriter {
 }
 
 impl StageAutosaveWriter {
-    fn flush_due(&mut self, now: Instant) -> Result<(), String> {
+    /// Returns whether buffered field samples became visible to readers.
+    fn flush_due(&mut self, now: Instant) -> Result<bool, String> {
         match self {
             Self::Zarr(writer) => {
                 writer.flush_due(now)?;
                 writer.flush_field_metadata_due(now)
             }
-            Self::Txt(_) => Ok(()),
+            Self::Txt(_) => Ok(false),
             #[cfg(feature = "stage-autosave-hdf5")]
-            Self::Hdf5(_) => Ok(()),
+            Self::Hdf5(writer) => writer.flush_due(now),
         }
     }
 
@@ -1197,7 +1308,14 @@ impl StageAutosaveWriter {
             Self::Zarr(writer) => writer.flush_field_metadata_pending(),
             Self::Txt(_) => Ok(()),
             #[cfg(feature = "stage-autosave-hdf5")]
-            Self::Hdf5(_) => Ok(()),
+            Self::Hdf5(writer) => writer.flush_pending(),
+        }
+    }
+
+    fn flush_final_fields(&mut self) -> Result<(), String> {
+        match self {
+            Self::Zarr(writer) => writer.flush_final_fields(),
+            _ => self.flush_field_metadata_pending(),
         }
     }
 }
@@ -1213,6 +1331,8 @@ struct StageAutosaveRuntime {
     relaxation_clock: bool,
     last_stats: Option<StepStats>,
     completion_target: Option<StageAutosaveCompletionTarget>,
+    /// Folder of the active stage below the autosave root (the file for HDF5).
+    fields_location: String,
 }
 
 struct FieldCadenceState {
@@ -1220,6 +1340,7 @@ struct FieldCadenceState {
     every_steps: Option<u64>,
     next_time_s: f64,
     last_step: Option<u64>,
+    only_copy: bool,
 }
 
 impl StageAutosaveRuntime {
@@ -1282,6 +1403,7 @@ impl StageAutosaveRuntime {
                         every_steps: field.every_steps,
                         next_time_s: 0.0,
                         last_step: None,
+                        only_copy: false,
                     },
                 )
             })
@@ -1296,8 +1418,9 @@ impl StageAutosaveRuntime {
             relaxation_clock,
             last_stats: None,
             completion_target: None,
+            fields_location: String::new(),
         };
-        let completion_target = {
+        let (completion_target, fields_location) = {
             let manifest = runtime.state.begin_stage(
                 &mut runtime.writer,
                 config.stage_id,
@@ -1310,9 +1433,18 @@ impl StageAutosaveRuntime {
                     .map(|field| field.quantity.clone())
                     .collect(),
             )?;
-            runtime.writer.completion_target(output_dir, manifest)
+            let location = if policy.format == fullmag_ir::AutosaveFormatIR::Hdf5 {
+                format!("{}.h5", manifest.target)
+            } else {
+                format!(
+                    "{}.zarr/stages/stage_{:04}_{}/fields",
+                    manifest.target, manifest.stage_index, manifest.stage_id
+                )
+            };
+            (runtime.writer.completion_target(output_dir, manifest), location)
         };
         runtime.completion_target = completion_target;
+        runtime.fields_location = fields_location;
         Ok(runtime)
     }
 
@@ -1335,41 +1467,36 @@ impl StageAutosaveRuntime {
         Ok(())
     }
 
-    fn append_field(
-        &mut self,
-        snapshot: &FieldSnapshot,
-        schedule_time_s: f64,
-    ) -> Result<(), String> {
-        self.append_field_values(
-            &snapshot.name,
-            snapshot.step,
-            snapshot.time,
-            snapshot.solver_dt,
-            schedule_time_s,
-            &snapshot.values,
-        )
-    }
-
     fn append_host_field(
         &mut self, snapshot: &FieldSnapshot, schedule_time_s: f64, field_storage: FieldArtifactStorage,
-    ) -> Result<(), String> {
-        if !self.fields.contains_key(&snapshot.name) { return Ok(()); }
-        if field_storage == FieldArtifactStorage::Json {
-            return self.append_field(snapshot, schedule_time_s);
-        }
-        let values = stage_component_major_values(&snapshot.values, usize::from(snapshot.component_count));
+    ) -> Result<bool, String> {
+        if !self.fields.contains_key(&snapshot.name) { return Ok(false); }
+        let layout = FieldSampleLayout {
+            component_count: usize::from(snapshot.component_count),
+            component_order: snapshot.component_order.clone(),
+            component_major: field_storage == FieldArtifactStorage::Zarr,
+            location: snapshot.location.clone(),
+            scope: snapshot.scope.clone(),
+        };
+        let values = if layout.component_major {
+            stage_component_major_values(&snapshot.values, layout.component_count)
+        } else {
+            std::borrow::Cow::Borrowed(snapshot.values.as_slice())
+        };
+        self.writer.describe_field(&snapshot.name, &layout);
         self.append_field_values(&snapshot.name, snapshot.step, snapshot.time, snapshot.solver_dt, schedule_time_s, &values)
     }
 
     #[cfg(feature = "fem-native")]
-    fn append_native_fem_field(&mut self, snapshot: &mut NativeFemFieldSnapshot) -> Result<(), String> {
-        if !self.fields.contains_key(&snapshot.name) { return Ok(()); }
+    fn append_native_fem_field(&mut self, snapshot: &mut NativeFemFieldSnapshot) -> Result<bool, String> {
+        if !self.fields.contains_key(&snapshot.name) { return Ok(false); }
         let (name, step, time, dt) = (snapshot.name.clone(), snapshot.step, snapshot.time, snapshot.solver_dt);
         let (values, info) = snapshot.flat_values().map_err(|error| error.message)?;
+        self.writer.describe_field(&name, &native_sample_layout(info.component_count, "node"));
         self.append_field_values(&name, step, time, dt, time, &stage_component_major_values(values, info.component_count))
     }
 
-    fn flush_due(&mut self, now: Instant) -> Result<(), String> {
+    fn flush_due(&mut self, now: Instant) -> Result<bool, String> {
         self.writer.flush_due(now)
     }
 
@@ -1377,6 +1504,20 @@ impl StageAutosaveRuntime {
         self.writer.flush_field_metadata_pending()
     }
 
+    fn flush_final_fields(&mut self) -> Result<(), String> {
+        self.writer.flush_final_fields()
+    }
+
+    /// The stage holds the only copy of this field, so it keeps every sample the
+    /// solver sends. The solver already applies the requested cadence and adds
+    /// the final state, which usually lies off that cadence.
+    fn keep_every_sample(&mut self, name: &str) {
+        if let Some(cadence) = self.fields.get_mut(name) {
+            cadence.only_copy = true;
+        }
+    }
+
+    /// Returns whether the sample was due and is now part of the stage.
     fn append_field_values(
         &mut self,
         name: &str,
@@ -1385,14 +1526,14 @@ impl StageAutosaveRuntime {
         solver_dt: f64,
         schedule_time_s: f64,
         values: &[f64],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(cadence) = self.fields.get_mut(name) else {
-            return Ok(());
+            return Ok(false);
         };
         if cadence.last_step == Some(step) {
-            return Ok(());
+            return Ok(false);
         }
-        let due = if cadence.every_steps.is_some() {
+        let due = if cadence.only_copy || cadence.every_steps.is_some() {
             true
         } else if let Some(every_seconds) = cadence.every_seconds {
             self.field_clock.advance_autosave_if_due(
@@ -1404,7 +1545,7 @@ impl StageAutosaveRuntime {
             false
         };
         if !due {
-            return Ok(());
+            return Ok(false);
         }
         cadence.last_step = Some(step);
         self.state.append_field_sample(
@@ -1421,7 +1562,7 @@ impl StageAutosaveRuntime {
             name,
             values,
         )?;
-        Ok(())
+        Ok(true)
     }
 
     fn finish(mut self) -> Result<(), String> {
@@ -1965,6 +2106,33 @@ struct NativeVectorSnapshotInfo {
     scalar_type: NativeSnapshotScalarType,
 }
 
+#[cfg(any(test, feature = "cuda", feature = "fem-native"))]
+impl NativeVectorSnapshotInfo {
+    fn decode_f64(&self, bytes: &[u8]) -> Result<Vec<f64>, String> {
+        if self.scalar_bytes == 0 || bytes.len() % self.scalar_bytes != 0 {
+            return Err("native field snapshot payload has invalid byte length".into());
+        }
+        match self.scalar_type {
+            NativeSnapshotScalarType::F64 => bytes
+                .chunks_exact(8)
+                .map(|chunk| {
+                    <[u8; 8]>::try_from(chunk)
+                        .map(f64::from_le_bytes)
+                        .map_err(|_| "invalid f64 snapshot chunk".to_string())
+                })
+                .collect(),
+            NativeSnapshotScalarType::F32 => bytes
+                .chunks_exact(4)
+                .map(|chunk| {
+                    <[u8; 4]>::try_from(chunk)
+                        .map(|bytes| f32::from_le_bytes(bytes) as f64)
+                        .map_err(|_| "invalid f32 snapshot chunk".to_string())
+                })
+                .collect(),
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl From<NativeFieldSnapshotInfo> for NativeVectorSnapshotInfo {
     fn from(info: NativeFieldSnapshotInfo) -> Self {
@@ -2296,27 +2464,7 @@ impl ZarrFieldSeriesWriter {
         let bytes = fs::read(&path).map_err(|error| {
             format!("failed to read field chunk '{}': {error}", path.display())
         })?;
-        if self.info.scalar_bytes == 0 || bytes.len() % self.info.scalar_bytes != 0 {
-            return Err("native field snapshot chunk has invalid byte length".into());
-        }
-        match self.info.scalar_type {
-            NativeSnapshotScalarType::F64 => bytes
-                .chunks_exact(8)
-                .map(|chunk| {
-                    <[u8; 8]>::try_from(chunk)
-                        .map(f64::from_le_bytes)
-                        .map_err(|_| "invalid f64 snapshot chunk".to_string())
-                })
-                .collect(),
-            NativeSnapshotScalarType::F32 => bytes
-                .chunks_exact(4)
-                .map(|chunk| {
-                    <[u8; 4]>::try_from(chunk)
-                        .map(|bytes| f32::from_le_bytes(bytes) as f64)
-                        .map_err(|_| "invalid f32 snapshot chunk".to_string())
-                })
-                .collect(),
-        }
+        self.info.decode_f64(&bytes)
     }
 
     fn has_pending_metadata(&self) -> bool {
@@ -2422,6 +2570,23 @@ fn write_terminal_history_line(writer: &mut BufWriter<File>, value: &serde_json:
     writer.write_all(b"\n").map_err(|error| error.to_string())
 }
 
+/// Index one sample of the primary store. The index is published after the store.
+fn record_stored_frame(
+    frames_index: &mut crate::frames_index::FramesIndexWriter,
+    store_fields: &Option<String>,
+    name: &str,
+    step: u64,
+    time: f64,
+) -> Result<(), String> {
+    let location = store_fields.as_deref().unwrap_or_default();
+    let path = if location.ends_with(".h5") {
+        location.to_string()
+    } else {
+        format!("{location}/{name}")
+    };
+    frames_index.record_buffered(name, step, time, path, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn writer_loop(
     output_dir: &Path,
@@ -2434,6 +2599,7 @@ fn writer_loop(
     field_storage: FieldArtifactStorage,
     regular_zarr_stage_id: Option<String>,
     scalars_schema: ScalarsCsvSchema,
+    single_store: BTreeSet<String>,
 ) -> Result<ArtifactPipelineSummary, String> {
     if crate::artifacts::is_non_zero_mpi_rank() {
         // Under multi-rank MPI, only rank 0 owns the shared output directory.
@@ -2477,19 +2643,27 @@ fn writer_loop(
 
     let scalars_path = output_dir.join("scalars.csv");
     let fields_dir = output_dir.join("fields");
-    fs::write(
-        output_dir.join("field-storage.v1.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": "fullmag_field_storage.v1",
-            "storage": match field_storage {
-                FieldArtifactStorage::Json => "json_snapshot_files",
-                FieldArtifactStorage::Zarr => "zarr_v2_uncompressed",
-            },
-            "authoritative": true,
-        }))
-        .map_err(|error| format!("failed to serialize field storage metadata: {error}"))?,
-    )
-    .map_err(|error| format!("failed to write field storage metadata: {error}"))?;
+    // Describes the per-sample series, so it exists only next to one.
+    let mut storage_descriptor_written = false;
+    let mut describe_field_storage = move |storage: &str| -> Result<(), String> {
+        if !std::mem::replace(&mut storage_descriptor_written, true) {
+            let document = serde_json::json!({
+                "schema_version": "fullmag_field_storage.v1",
+                "storage": storage,
+                "authoritative": true,
+            });
+            fs::write(
+                output_dir.join("field-storage.v1.json"),
+                serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("failed to write field storage metadata: {error}"))?;
+        }
+        Ok(())
+    };
+    let descriptor_name = match field_storage {
+        FieldArtifactStorage::Json => "json_snapshot_files",
+        FieldArtifactStorage::Zarr => "zarr_v2_uncompressed",
+    };
     let mut summary = ArtifactPipelineSummary {
         autosave_root: stage_autosave_config
             .as_ref()
@@ -2512,6 +2686,9 @@ fn writer_loop(
     let mut stage_autosave = stage_autosave_config
         .map(|config| StageAutosaveRuntime::new(autosave_root, config))
         .transpose()?;
+    let store_fields = stage_autosave.as_ref().map(|runtime| {
+        relative_location(output_dir, autosave_root, &runtime.fields_location)
+    });
     summary.stage_autosave_completion_target = stage_autosave
         .as_ref()
         .and_then(|runtime| runtime.completion_target.clone());
@@ -2536,7 +2713,9 @@ fn writer_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 if let Some(runtime) = stage_autosave.as_mut() {
-                    runtime.flush_due(now)?;
+                    if runtime.flush_due(now)? {
+                        frames_index.flush()?;
+                    }
                 }
                 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
                 zarr_field_metadata.flush_if_due(
@@ -2559,7 +2738,56 @@ fn writer_loop(
             Ordering::Relaxed,
         );
         diagnostics.note_writer_activity();
+        // The output inventory names the file of every sample, so it needs the series.
+        let in_single_store =
+            |name: &str| terminal_history.is_none() && single_store.contains(name);
         match job {
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::StageAutosaveLastFemField { name, .. } if in_single_store(&name) => {
+                // The regular sample at this stamp already went to the stage.
+            }
+            ArtifactJob::FieldSnapshot { schedule_time_s, snapshot, .. }
+                if in_single_store(&snapshot.name) =>
+            {
+                let start = Instant::now();
+                let runtime = stage_autosave.as_mut().ok_or("field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
+                if runtime.append_host_field(&snapshot, schedule_time_s, field_storage)? {
+                    record_stored_frame(&mut frames_index, &store_fields, &snapshot.name, snapshot.step, snapshot.time)?;
+                    summary.field_snapshots_written += 1;
+                }
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::FieldSnapshot, start.elapsed());
+            }
+            #[cfg(feature = "cuda")]
+            ArtifactJob::NativeFieldSnapshot { schedule_time_s, mut snapshot, .. }
+                if in_single_store(&snapshot.name) =>
+            {
+                let start = Instant::now();
+                let runtime = stage_autosave.as_mut().ok_or("CUDA field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
+                let mut payload = Vec::new();
+                let info = NativeVectorSnapshotInfo::from(
+                    snapshot.write_payload(&mut payload).map_err(|error| error.message)?,
+                );
+                runtime.writer.describe_field(&snapshot.name, &native_sample_layout(info.component_count, "sample"));
+                let values = info.decode_f64(&payload)?;
+                if runtime.append_field_values(&snapshot.name, snapshot.step, snapshot.time, snapshot.solver_dt, schedule_time_s, &values)? {
+                    record_stored_frame(&mut frames_index, &store_fields, &snapshot.name, snapshot.step, snapshot.time)?;
+                    summary.field_snapshots_written += 1;
+                }
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
+            }
+            #[cfg(feature = "fem-native")]
+            ArtifactJob::NativeFemFieldSnapshot { mut snapshot, .. } if in_single_store(&snapshot.name) => {
+                let start = Instant::now();
+                let runtime = stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
+                if runtime.append_native_fem_field(&mut snapshot)? {
+                    record_stored_frame(&mut frames_index, &store_fields, &snapshot.name, snapshot.step, snapshot.time)?;
+                    summary.field_snapshots_written += 1;
+                }
+                record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::NativeFieldSnapshot, start.elapsed());
+            }
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
                 if let Some(runtime) = stage_autosave.as_mut() {
                     runtime.field_clock = clock.at_origin(origin_s);
@@ -2669,7 +2897,15 @@ fn writer_loop(
                 let start = Instant::now();
                 // The same-stage recorder has already enqueued the regular field at this stamp.
                 // FIFO delivery makes its payload available without another device transfer.
+                let runtime = stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?;
                 let values = if let Some(writer) = zarr_writers.get(&name) {
+                    runtime.writer.describe_field(&name, &FieldSampleLayout {
+                        component_count: writer.info.component_count,
+                        component_order: writer.component_order.clone(),
+                        component_major: true,
+                        location: writer.location.clone(),
+                        scope: writer.scope.clone(),
+                    });
                     writer.last_chunk_values_f64()?
                 } else {
                     #[derive(serde::Deserialize)]
@@ -2684,7 +2920,7 @@ fn writer_loop(
                         serde_json::from_reader::<_, StoredField<f64>>(reader).map_err(|e| e.to_string())?.values
                     }
                 };
-                stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?
+                runtime
                     .append_field_values(&name, step, time, solver_dt, time, &values)?;
                 record_writer_job_time(&mut summary, &diagnostics, ArtifactWriterJobKind::FieldSnapshot, start.elapsed());
             }
@@ -2702,6 +2938,7 @@ fn writer_loop(
                 provenance,
             } => {
                 let job_start = std::time::Instant::now();
+                describe_field_storage(descriptor_name)?;
                 match field_storage {
                     FieldArtifactStorage::Json => {
                         write_field_snapshot_artifact(
@@ -2806,6 +3043,7 @@ fn writer_loop(
                 provenance,
             } => {
                 let job_start = std::time::Instant::now();
+                describe_field_storage(descriptor_name)?;
                 let info = snapshot.info().map_err(|error| {
                     format!("failed to query CUDA snapshot info: {}", error.message)
                 })?;
@@ -2831,6 +3069,10 @@ fn writer_loop(
                 zarr_field_metadata.record_sample();
                 if let Some(runtime) = stage_autosave.as_mut() {
                     let values = writer.last_chunk_values_f64()?;
+                    runtime.writer.describe_field(
+                        &snapshot.name,
+                        &native_sample_layout(writer.info.component_count, "sample"),
+                    );
                     runtime.append_field_values(
                         &snapshot.name,
                         snapshot.step,
@@ -2861,9 +3103,8 @@ fn writer_loop(
                         Instant::now(),
                         true,
                     )?;
-                    if let Some(runtime) = stage_autosave.as_mut() {
-                        runtime.flush_field_metadata_pending()?;
-                    }
+                    // Stage samples are copies in RAM: they hold no native
+                    // handle, so they follow their own periodic flush.
                     Ok(())
                 })();
                 match result {
@@ -2890,6 +3131,7 @@ fn writer_loop(
                 provenance,
             } => {
                 let job_start = std::time::Instant::now();
+                describe_field_storage(descriptor_name)?;
                 let info = snapshot.info().map_err(|error| {
                     format!(
                         "failed to query native FEM snapshot info: {}",
@@ -2974,7 +3216,8 @@ fn writer_loop(
                         writer.update_provenance(&field_context, &provenance)?;
                     }
                     if let Some(runtime) = stage_autosave.as_mut() {
-                        runtime.flush_field_metadata_pending()?;
+                        // Final metadata follows the last sample.
+                        runtime.flush_final_fields()?;
                         runtime.update_provenance(&artifact_provenance)?;
                     }
                     Ok(())
@@ -2995,7 +3238,9 @@ fn writer_loop(
 
         let now = Instant::now();
         if let Some(runtime) = stage_autosave.as_mut() {
-            runtime.flush_due(now)?;
+            if runtime.flush_due(now)? {
+                frames_index.flush()?;
+            }
         }
         #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
         zarr_field_metadata.flush_if_due(
@@ -3025,7 +3270,7 @@ fn writer_loop(
     }
 
     if let Some(runtime) = stage_autosave.as_mut() {
-        runtime.flush_field_metadata_pending()?;
+        runtime.flush_final_fields()?;
     }
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
@@ -3090,7 +3335,7 @@ impl StageAutosaveWriter {
             Self::Zarr(writer) => writer.update_provenance(provenance),
             Self::Txt(_) => Ok(()),
             #[cfg(feature = "stage-autosave-hdf5")]
-            Self::Hdf5(_) => Ok(()),
+            Self::Hdf5(writer) => writer.update_provenance(provenance),
         }
     }
 }
@@ -3973,8 +4218,19 @@ mod tests {
                         panic!("expected accepted step")
                     };
                     steps.push(k);
-                    let bytes = fs::read(root.join(format!("{}.0", row.payload_ref))).unwrap();
-                    let values: Vec<_> = bytes
+                    // The reference names a row; one chunk file holds several rows.
+                    let (array, sample) = row.payload_ref.rsplit_once('/').unwrap();
+                    let sample: usize = sample.parse().unwrap();
+                    let meta: serde_json::Value = serde_json::from_slice(
+                        &fs::read(root.join(array).join(".zarray")).unwrap(),
+                    )
+                    .unwrap();
+                    let [rows, width] =
+                        serde_json::from_value::<[usize; 2]>(meta["chunks"].clone()).unwrap();
+                    let bytes =
+                        fs::read(root.join(array).join(format!("{}.0", sample / rows))).unwrap();
+                    let row_bytes = width * 8;
+                    let values: Vec<_> = bytes[sample % rows * row_bytes..][..row_bytes]
                         .chunks_exact(8)
                         .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
                         .collect();
@@ -4552,6 +4808,7 @@ mod tests {
             FieldArtifactStorage::Zarr,
             None,
             ScalarsCsvSchema::default(),
+            BTreeSet::new(),
         )
         .expect("drain field snapshots");
 
@@ -4814,6 +5071,25 @@ mod tests {
         for (actual, expected) in times.iter().zip([dt, admitted, 2.0 * period]) {
             assert!((actual - expected).abs() <= period * 1e-14);
         }
+    }
+
+    #[test]
+    fn only_copy_keeps_the_final_sample_off_the_cadence() {
+        let output = tempfile::tempdir().expect("temporary field autosave");
+        let period = 10e-12;
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+            .expect("start autosave");
+        // The producer already applied the cadence; the last state repeats step 3.
+        for (step, time) in [(0, 0.0), (1, period), (3, 1.3 * period), (3, 1.3 * period)] {
+            runtime.keep_every_sample("m");
+            runtime
+                .append_field_values("m", step, time, 1e-12, time, &[0.0, 0.0, 1.0])
+                .expect("record field snapshot");
+        }
+        runtime.finish().expect("finish field autosave");
+        let index = fs::read_to_string(output.path().join("state.zarr/continuous/index.jsonl"))
+            .expect("read frame index");
+        assert_eq!(index.lines().count(), 3);
     }
 
     #[test]

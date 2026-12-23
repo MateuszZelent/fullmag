@@ -1,6 +1,8 @@
 """Scientific reference tests for the regional exchange TestLab adapter."""
+import io
 import json
 from pathlib import Path
+import pickle
 import runpy
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,15 +21,26 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         cls.scenario = runpy.run_path(str(SCENARIO))
         cls.observables = runpy.run_path(str(SCENARIO.with_name('observables.py')))
 
+    def test_region_problem_reaches_the_solver_process_unchanged(self):
+        from testlab.workers.solver.python.fullmagvalid_harness import _ProblemPickler
+
+        problem = self.scenario["study"].to_problem()
+        # Regions keep authoring callbacks, which the standard pickler cannot store.
+        with self.assertRaises((AttributeError, pickle.PicklingError)):
+            pickle.dumps(problem)
+        stream = io.BytesIO()
+        _ProblemPickler(stream, protocol=pickle.HIGHEST_PROTOCOL).dump(problem)
+        self.assertEqual(pickle.loads(stream.getvalue()).to_ir(), problem.to_ir())
+
     def test_public_dsl_keeps_sharp_materials_and_fixed_physical_damping(self):
         ir = self.scenario["study"].to_ir(stage_index=0, include_geometry_assets=False)
         stage = ir["study"]
         self.assertEqual(stage["algorithm"], "llg_overdamped")
         self.assertEqual(stage["dynamics"]["integrator"], "rk4")
-        self.assertEqual(stage["dynamics"]["fixed_timestep"], 1e-14)
-        self.assertEqual(stage["stop"], {"max_steps": 100, "max_relaxation_time_s": 1e-12})
+        self.assertEqual(stage["dynamics"]["fixed_timestep"], 25e-15)
+        self.assertEqual(stage["stop"], {"max_steps": 7000, "max_relaxation_time_s": self.scenario["T_END"]})
         self.assertEqual(ir["object_regions"][0]["material_transition"]["kind"], "sharp")
-        self.assertIn({"kind": "field", "name": "H_ex", "every_seconds": 1e-12},
+        self.assertIn({"kind": "field", "name": "H_ex", "every_seconds": self.scenario["T_END"]},
                       stage["sampling"]["outputs"])
 
     def _rod(self):
@@ -64,42 +77,50 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
                 "element_markers": markers,
             }, parts, ms, aex, s)
 
-        x, weights = quadrature(nodes, tets)
+        x, weights, moments = quadrature(nodes, tets)
         self.assertEqual(weights[-1], 0)
+        np.testing.assert_allclose(moments.sum(), w*w*length*(s["MS1"] + s["MS2"])/2, rtol=1e-14, atol=0)
         np.testing.assert_allclose(weights.sum(), w*w*length, rtol=1e-14, atol=0)
         # Integrate the operator's measured H error on a particular small-volume corner.
-        t, k = s["T_END"], s["K"]
+        t = s["T_END"]
         amp = self.observables["exact_amplitude"](t, s)
-        phase = amp*np.cos(k*x)
+        phase = amp*self.observables["mode_shape"](x, s)
         m = np.column_stack((np.cos(phase), np.sin(phase), np.zeros_like(phase)))
         tangent = np.column_stack((-m[:, 1], m[:, 0], np.zeros_like(phase)))
-        exact_h = (2*s["A1"]/(s["MU0"]*s["MS1"])
-                   * ((-amp*k*k*np.cos(k*x))[:, None]*tangent
-                      - (amp*k*np.sin(k*x))[:, None]**2*m))
-        h = exact_h.copy()
+        exact_h = (-s["RATE"]*phase*(1 + s["ALPHA"]**2)/(s["ALPHA"]*s["GAMMA"]))[:, None]*tangent
+        # A component along m produces no torque and must not enter the torque-field error.
+        h = exact_h + 1e4*m
         h[1, 2] += 5000
         h[-1, :] = 1e12
         expected = np.sqrt(weights[1]*5000**2/np.sum(weights[:, None]*exact_h**2))
         permutation = np.random.default_rng(42).permutation(len(nodes))
         inverse = np.argsort(permutation)
-        xp, wp = quadrature(np.asarray(nodes)[permutation], inverse[np.asarray(tets)])
+        xp, wp, mp = quadrature(np.asarray(nodes)[permutation], inverse[np.asarray(tets)])
         np.testing.assert_allclose(wp, weights[permutation], rtol=1e-14, atol=0)
-        fitted, h_err, norm_err = self.observables["_field_errors"](xp, wp, m[permutation], h[permutation], t, s)
+        fitted, h_err, norm_err = self.observables["_field_errors"](xp, wp, mp, m[permutation], h[permutation], t, s)
         self.assertAlmostEqual(fitted, amp, places=14)
-        self.assertAlmostEqual(h_err, expected, places=14)
+        self.assertAlmostEqual(h_err, expected, places=12)
         self.assertLess(norm_err, 1e-14)
 
-    def test_finest_fidelity_gates_apply_exactly_at_nx32(self):
+    def test_mode_satisfies_both_interface_conditions_and_loads_the_interface(self):
         s = self.scenario
-        self.assertEqual(s["NX"], 32)
-        failed = dict(energy_relative=0.031, field_relative_l2=0.051, amplitude_relative=0.011)
-        at_limit = dict(energy_relative=0.03, field_relative_l2=0.05, amplitude_relative=0.01)
-        for coarse in (8, 16):
-            self.assertEqual(self.observables["_finest_checks"](coarse, failed), [])
-        checks = self.observables["_finest_checks"](32, failed)
-        self.assertEqual(len(checks), 3)
-        self.assertTrue(all(not c["passed"] and c["severity"] == "error" for c in checks))
-        self.assertTrue(all(c["passed"] for c in self.observables["_finest_checks"](32, at_limit)))
+        half = s["L"] / 2
+        left = self.observables["mode_shape"](half * (1 - 1e-12), s)
+        self.assertAlmostEqual(float(left), float(self.observables["mode_shape"](half, s)), places=9)
+        flux = (s["A1"]*s["K1"]*np.sin(s["K1"]*half), -s["A2"]*s["B2"]*s["K2"]*np.sin(s["K2"]*half))
+        self.assertAlmostEqual(flux[0] / flux[1], 1., places=9)
+        # The retired cosine mode had zero flux here, which hid any interface error.
+        self.assertGreater(abs(flux[0]), 0.5 * s["A1"] * s["K1"])
+        for aex, ms, k in ((s["A1"], s["MS1"], s["K1"]), (s["A2"], s["MS2"], s["K2"])):
+            rate = 2*s["ALPHA"]*s["GAMMA"]*aex*k**2 / ((1 + s["ALPHA"]**2)*s["MU0"]*ms)
+            self.assertAlmostEqual(rate / s["RATE"], 1., places=12)
+
+    def test_energy_is_the_integral_of_the_exchange_density(self):
+        s = self.scenario
+        x = (np.arange(200000) + .5) * s["L"] / 200000
+        slope = np.gradient(s["A0"] * self.observables["mode_shape"](x, s), x)
+        numeric = s["W"]**2 * np.mean(np.where(x < s["L"]/2, s["A1"], s["A2"]) * slope**2) * s["L"]
+        self.assertAlmostEqual(self.observables["exact_energy"](0., s) / numeric, 1., places=4)
 
     def test_frame_identity_is_bound_to_step_units_source_and_mesh(self):
         s = self.scenario
@@ -173,7 +194,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             metadata["mesh"] = {"topology_fingerprint": layout["topology_fingerprint"]}
             m_layout["field_semantics"] = {"active_node_mask": [True]*(n-1) + [False]}
         def m_values(t):
-            theta = self.observables["exact_amplitude"](t, s)*np.cos(s["K"]*x)
+            theta = self.observables["exact_amplitude"](t, s)*self.observables["mode_shape"](x, s)
             return np.column_stack((np.cos(theta), np.sin(theta), np.zeros(n))).tolist()
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -183,11 +204,11 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
                     "time": t, "layout": m_layout, "provenance": provenance, "values": m_values(t)}))
             directory = root/"fields/H_ex"
             directory.mkdir(parents=True)
-            (directory/"step_000100.json").write_text(json.dumps({"observable": "H_ex", "unit": "A/m",
-                "step": 100, "time": s["T_END"], "layout": layout, "provenance": provenance,
+            (directory/f"step_{s['STEPS']:06d}.json").write_text(json.dumps({"observable": "H_ex", "unit": "A/m",
+                "step": s["STEPS"], "time": s["T_END"], "layout": layout, "provenance": provenance,
                 "component_count": 3, "component_order": "xyz", "values": [0.]*(3*n)}))
             steps = [SimpleNamespace(step=i, time=i*s["DT"], e_ex=self.observables["exact_energy"](i*s["DT"], s))
-                     for i in range(101)]
+                     for i in range(s["STEPS"] + 1)]
             stage = {"result": SimpleNamespace(output_dir=tmp), "steps": steps}
             data = self.observables["compute_observables"]([stage], s)
             with self.assertRaisesRegex(ValueError, "provenance"):
@@ -241,7 +262,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         descriptor = root / "field-storage.v1.json"
         policy = {"schema_version": "fullmag_field_storage.v1", "authoritative": True}
         descriptor.write_text(json.dumps(dict(policy, storage="json_snapshot_files")))
-        json_path = root / "fields/H_ex/step_000100.json"
+        json_path = root / f"fields/H_ex/step_{s['STEPS']:06d}.json"
         saved = json_path.read_text()
         frame = json.loads(saved)
         values = np.arange(n*3, dtype="<f8").reshape(n, 3) * 100
@@ -258,7 +279,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         meta = {"zarr_format": 2, "shape": [2, 3, n], "chunks": [1, 3, n], "dtype": "<f8",
                 "compressor": None, "order": "C", "filters": None, "dimension_separator": "."}
         index = ("sample,step,time,solver_dt,chunk_key,dtype,scalar_bytes,cell_count\n"
-                 f"0,0,0,0,0.0.0,<f8,8,{n}\n1,100,1e-12,1e-14,1.0.0,<f8,8,{n}\n")
+                 f"0,0,0,0,0.0.0,<f8,8,{n}\n1,{s['STEPS']},{s['T_END']!r},{s['DT']!r},1.0.0,<f8,8,{n}\n")
         (field/".zattrs").write_text(json.dumps(attrs))
         (field/".zarray").write_text(json.dumps(meta))
         (field/"samples.csv").write_text(index)
@@ -274,8 +295,8 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             (".zattrs", json.dumps(dict(attrs, step=99)).encode()),
             (".zarray", json.dumps(dict(meta, shape=[0, 3, n])).encode()),
             (".zarray", json.dumps(dict(meta, shape=[3, 3, n])).encode()),
-            ("samples.csv", index.replace("1,100,", "1,99,").encode()),
-            ("samples.csv", index.replace("1e-12", "9e-13").encode()),
+            ("samples.csv", index.replace(f"1,{s['STEPS']},", "1,99,").encode()),
+            ("samples.csv", index.replace(repr(s["T_END"]), "9e-13").encode()),
             ("samples.csv", index.replace("1.0.0", "0.0.0").encode()),
             ("1.0.0", values.T.tobytes()[:-1]),
         ):

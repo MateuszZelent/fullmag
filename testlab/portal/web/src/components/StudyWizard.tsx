@@ -10,6 +10,7 @@ import type {
 import PRESET_CATALOG from "../../../../catalog/repo-suites.json?raw";
 import ANISENERGY_MX3 from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3?raw";
 import ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/scenario.py?raw";
+import ANISENERGY_OBSERVABLES from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/observables.py?raw";
 import REGIONAL_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
 import REGIONAL_OBSERVABLES from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py?raw";
 import { testlabApi } from "../api/client";
@@ -73,6 +74,7 @@ interface SourceDraft {
   readonly observables: string;
   readonly mx3Rows: readonly WizardCriterionDraft[];
   readonly pythonRows: readonly WizardCriterionDraft[] | null;
+  readonly fixedAssertions: typeof REGIONAL.fixedAssertions;
   readonly editedPython: boolean;
 }
 
@@ -81,6 +83,7 @@ function sourceDraft(preset: Preset): SourceDraft {
     kind: "mx3", id: "", title: "", goal: "", family: "mumax_parity",
     mx3: STARTER_CLEAN_MX3, python: null, observables: "", editedPython: false,
     mx3Rows: appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3), pythonRows: null,
+    fixedAssertions: [],
   };
   if (preset === "anisenergy") return {
     ...clean, id: "mx3-anisenergy-study", family: "anisotropy_energy", mx3: ANISENERGY_MX3, mx3Rows: [],
@@ -92,6 +95,7 @@ function sourceDraft(preset: Preset): SourceDraft {
     title: "Niejednorodna fala wymienna — zbieżność przestrzenna FDM vs FEM",
     goal: "Porównanie rzędu zbieżności przestrzennej (nx = 8/16/32) względem rozwiązania analitycznego.",
     python: REGIONAL_PY, observables: REGIONAL_OBSERVABLES, pythonRows: REGIONAL.criteria, editedPython: true,
+    fixedAssertions: REGIONAL.fixedAssertions,
   };
   return clean;
 }
@@ -190,7 +194,10 @@ export function StudyWizard(props: StudyWizardProps) {
     const pythonRows = kind === "fullmag_python" && !draft.pythonRows
       ? pythonWizardCriteria(next.preservedExistingPython ? draft.mx3Rows : ANISENERGY.criteria)
       : draft.pythonRows;
-    setDraft({ ...draft, kind, python: draft.python ?? next.studyPy, pythonRows });
+    // The default Python study is judged by quantities that its own observables.py computes.
+    const observables = kind === "fullmag_python" && !draft.pythonRows && !next.preservedExistingPython
+      ? ANISENERGY_OBSERVABLES : draft.observables;
+    setDraft({ ...draft, kind, python: draft.python ?? next.studyPy, pythonRows, observables });
     setTranslationError(null);
     submission.clearError();
   }
@@ -296,7 +303,7 @@ export function StudyWizard(props: StudyWizardProps) {
         assertions: [{
           assertion_id: "solver_ok", step_id: "run_study", kind: "solver.completed",
           description: "Wykonanie solvera zakończone zgodnie z żądaną specyfikacją bez cichego fallbacku.",
-        }, ...numeric],
+        }, ...numeric, ...(mx3 ? [] : draft.fixedAssertions.map(rule => ({ ...rule, step_id: "run_study" })))],
       };
       const saved = await testlabApi.createScenarioDraft(input, key(input));
       const count = formatPolishCount(plan.runnable_simulations, ["symulacja", "symulacje", "symulacji"]);

@@ -435,7 +435,7 @@ export function evaluateParametricEnergyConservation(
 
 function matchesModel(value: unknown) {
   const m = object(value);
-  return m.Ms === 1e6 && m.A === 1e-11 && m.Ku1 === 1e6 && vector(m.axis, [0, 0, 1])
+  return m.Ms === 1e6 && m.A === 1e-20 && m.Ku1 === 1e6 && vector(m.axis, [0, 0, 1])
     && m.Ku2 === 0 && m.Kc1 === 0 && m.Kc2 === 0 && m.Kc3 === 0
     && m.Dind === 0 && m.Dbulk === 0 && m.rotated_interfacial_dmi === 0
     && m.temperature_K === 0 && m.spin_driven === false && m.frozen_spins === false

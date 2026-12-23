@@ -18,6 +18,11 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._zarr_rows import zarr_row_bytes
+else:
+    from _zarr_rows import zarr_row_bytes
+
+if __package__:
     from ._fem_execution_attestation import (
         require_fem_execution,
         require_orbit_point_identity,
@@ -401,7 +406,6 @@ def _source_orbit_identity(
     if (
         array_meta.get("zarr_format") != 2
         or array_meta.get("shape") != [32, width]
-        or array_meta.get("chunks") != [1, width]
         or array_meta.get("dtype") != "<f8"
         or array_meta.get("order") != "C"
         or array_meta.get("compressor") is not None
@@ -411,9 +415,7 @@ def _source_orbit_identity(
     phase_digest = hashlib.sha256()
     stored = np.empty((32, node_count, 3))
     for phase in range(32):
-        chunk = (array_dir / f"{phase}.0").read_bytes()
-        if len(chunk) != width * 8:
-            raise ValueError(f"source FRC phase sample {phase} has the wrong byte length")
+        chunk = zarr_row_bytes(array_dir, phase)
         spins = np.frombuffer(chunk, dtype="<f8").reshape(-1, 3)
         if (
             not np.isfinite(spins).all()

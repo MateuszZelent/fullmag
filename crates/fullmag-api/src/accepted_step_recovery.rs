@@ -187,7 +187,9 @@ mod tests {
         let horizon = 8e-13;
         let execute =
             |dir: &Path, who: &WorkerExecutionReceiptIdentity, interrupt: bool| -> Result<_> {
-                let recovery = bind(&store, dir, who, &plan, horizon, "cpu", None)?;
+                // The child is killed after three steps, long before the default interval.
+                let recovery = bind(&store, dir, who, &plan, horizon, "cpu", None)?
+                    .with_checkpoint_interval(std::time::Duration::ZERO);
                 Ok(fullmag_runner::run_with_accepted_step_recovery(
                     &problem,
                     &plan,

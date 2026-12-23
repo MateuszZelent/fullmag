@@ -965,9 +965,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         // Strict GPU publication needs a real device step in the new attempt.
         // Leave the previous generation selected when no further step can run.
         // Admitted relaxation plans have no Rust torque/energy stop criteria.
-        if let Some(recovery) = recovery.as_ref().filter(|_| {
-            !require_gpu_step_receipt
-                || has_gpu_continuation(stats.step, stats.time, checkpoint_completion.is_some())
+        if let Some(recovery) = recovery.as_ref().filter(|recovery| {
+            recovery.due()
+                && (!require_gpu_step_receipt
+                    || has_gpu_continuation(stats.step, stats.time, checkpoint_completion.is_some()))
         }) {
             save_fem_llg_checkpoint(
                 recovery, backend, plan, engine, node_count, until_seconds, field_schedules, &stats,

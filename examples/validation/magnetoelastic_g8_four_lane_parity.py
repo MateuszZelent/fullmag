@@ -47,6 +47,11 @@ for _p in (
 import fullmag as fm  # noqa: E402
 
 if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
+if __package__:
     from ._mechanical_run_evidence import require_single_coupled_step
 else:
     from _mechanical_run_evidence import require_single_coupled_step
@@ -434,7 +439,7 @@ def _load_zarr_field_last(out_dir: Path, name: str) -> np.ndarray:
     n_fr = int(zarray["shape"][0])
     default_cc = 6 if name in ("eps", "sigma") else 3
     cc = int(zattrs.get("component_count", default_cc))
-    raw = np.frombuffer((fdir / f"{n_fr - 1}.0").read_bytes(), dtype="<f8")
+    raw = zarr_row(fdir, n_fr - 1)
     if cc == 1:
         return raw.reshape(-1)
     aos = raw.reshape(-1, cc)

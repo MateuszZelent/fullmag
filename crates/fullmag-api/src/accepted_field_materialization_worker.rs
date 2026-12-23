@@ -17,7 +17,7 @@ use fullmag_runner::{
     AcceptedMagnetizationInput, AcceptedMaterializationBatch, AcceptedMaterializationLane,
     AcceptedMaterializationRequest, materialize_accepted_observables,
 };
-use crate::accepted_field_binary::{BinaryFieldRef, BinaryFieldChunk};
+use crate::accepted_field_binary::{BinaryFieldChunk, BinaryFieldRef, MAX_VALUES_PER_CHUNK};
 use crate::accepted_observation_spool::TerminalLayout;
 
 pub(crate) const SCHEMA: &str = "accepted_quantity_bundle.v1";
@@ -491,6 +491,10 @@ pub(crate) fn prepare_and_publish(
     retry_worker_store_writer_busy(|| {
         store.append_artifact_catalog_entries_for_lease(&lease, &binary_entries)
     })?;
+    if record.batch.is_some() {
+        // The published record ends every replay above before it reads these.
+        crate::accepted_observation_spool::remove_payloads(&execution.attempt_output_dir);
+    }
     Ok(())
 }
 
@@ -549,7 +553,7 @@ fn materialize_spool(
             let value_bytes = (value_count as u64).checked_mul(8).context("binary field size overflow")?;
             if value_bytes > field_budget { bail!("materialized quantity exceeds its per-field budget"); }
             let values_sha256 = fullmag_runner::live_preview_values_sha256(&materialized.values);
-            let chunk_bytes = materialized.values.chunks(65_536).map(|values| {
+            let chunk_bytes = materialized.values.chunks(MAX_VALUES_PER_CHUNK).map(|values| {
                 let mut bytes = Vec::with_capacity(values.len() * 8);
                 for value in values { bytes.extend_from_slice(&value.to_le_bytes()); }
                 bytes
@@ -557,9 +561,9 @@ fn materialize_spool(
             let chunk_slices = chunk_bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
             let hashes = publish_observation_objects(store, step, bundle_id, &chunk_slices,
                 storage_budget, &mut stored_bytes, entries)?;
-            let chunks = hashes.into_iter().zip(materialized.values.chunks(65_536)).enumerate()
+            let chunks = hashes.into_iter().zip(materialized.values.chunks(MAX_VALUES_PER_CHUNK)).enumerate()
                 .map(|(ordinal, (hash, values))| BinaryFieldChunk { object_ref: hash,
-                    value_offset: ordinal * 65_536, value_count: values.len() })
+                    value_offset: ordinal * MAX_VALUES_PER_CHUNK, value_count: values.len() })
                 .collect::<Vec<_>>();
             // Preserve the original Airbox JSON digest proof without keeping
             // its large JSON tree inside the metadata record or live snapshot.

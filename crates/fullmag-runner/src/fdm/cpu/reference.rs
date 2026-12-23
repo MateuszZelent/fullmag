@@ -3501,7 +3501,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 relaxation_time_s: Some(state.time_seconds),
                 numerical_stagnation: false,
             };
-            if let Some(recovery) = step_recovery.as_ref() {
+            if let Some(recovery) = step_recovery.as_ref().filter(|recovery| recovery.due()) {
                 step_recovery::save_accepted_step(
                     recovery,
                     step_recovery_identity

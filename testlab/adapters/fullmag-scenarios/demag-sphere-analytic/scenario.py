@@ -2,7 +2,7 @@
 
 Evaluates the static demagnetizing field and magnetostatic self-energy of a uniformly magnetized
 ferromagnetic sphere (R = 50 nm, Ms = 800 kA/m, m = (0, 0, 1)) across Fullmag FDM/FEM CPU/GPU lanes
-with prescribed frozen magnetization (zero spin rotation) and coupled outer-Airbox mesh refinement:
+with a uniform magnetization and coupled outer-Airbox mesh refinement:
 - Exact internal field: H_demag = -(1/3) M = (0, 0, -800e3 / 3) A/m
 - Exact self-energy:    E_demag = (1/6) mu0 Ms^2 V,  V = (4/3) pi R^3
 - Observed spatial convergence order p >= 1.8 under coupled Airbox scaling R_air(s_k) = R_air,0 * s_k^beta.
@@ -37,12 +37,13 @@ study.cell(BASE_CELL, BASE_CELL, BASE_CELL)
 
 sphere = study.geometry(fm.Sphere(radius=RADIUS, name="sphere"), name="sphere", object_id="sphere")
 sphere.Ms = MS
+# Exchange plays no part in the uniform state, but the FEM GPU integrator requires it to be enabled.
+sphere.Aex = 1.0e-20
 sphere.alpha = 1.0
 sphere.m = fm.texture.uniform(0.0, 0.0, 1.0)
 
-# Prescribed uniform magnetization state (no LLG spin rotation): single static demag evaluation.
-study.add(fm.FrozenSpins(id="prescribed_uniform_sphere", selector=fm.select.in_object("sphere")))
-study.disable_exchange()
+# One 1 fs step rotates the spins by about 1e-5 rad, so the field stays that of the uniform state.
+# Frozen spins would limit the study to the FDM CPU lane.
 study.demag(realization="poisson_robin")
 study.solver(integrator="rk4", fix_dt=DT)
 

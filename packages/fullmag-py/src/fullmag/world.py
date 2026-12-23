@@ -8341,12 +8341,10 @@ class StudyStagesBuilder:
         Solver settings configured via ``study.solver(...)`` before this stage
         are inherited for damped LLG / dynamics settle steps.
         """
-        from fullmag.model.study import Hysteresis, SaveField, SaveScalar
+        from fullmag.model.study import Hysteresis
         s = _state
-        outputs = s._outputs if s._outputs else [
-            SaveField(field="m", every=1e-12),
-            SaveScalar(scalar="E_total", every=1e-12),
-        ]
+        # The loop itself is the stage result; fields need an explicit request.
+        outputs = list(s._outputs)
         resolved_circuit_id = circuit_id
         if resolved_circuit_id is None and (record_electrical or dc_bias_current != 0.0):
             if len(s._external_circuits) == 1:
@@ -14661,24 +14659,9 @@ def _build_problem(
     if s._thermal_noise is not None:
         energy.append(s._thermal_noise)
 
-    # Study pipelines start with autosave disabled. Flat scripts retain the
-    # historical default unless they explicitly configure or clear outputs.
-    default_outputs = (
-        [
-            SaveField(field="u", every=1e-12),
-            SaveScalar(scalar="E_el", every=1e-12),
-        ]
-        if elastic_only
-        else [
-            SaveField(field="m", every=1e-12),
-            SaveScalar(scalar="E_total", every=1e-12),
-        ]
-    )
-    outputs = (
-        list(s._outputs)
-        if s._outputs_explicit
-        else ([] if s._api_surface == "study" else default_outputs)
-    )
+    # A run writes only what the script requests with save()/autosave()/
+    # tableautosave(). No surface adds a default field, table or cadence.
+    outputs = list(s._outputs)
 
     # Dynamics
     if field_only or study_kind == "antenna_field_solve":

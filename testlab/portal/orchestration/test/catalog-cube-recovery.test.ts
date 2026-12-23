@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +10,10 @@ import { loadAndVerifyRepoSuitesCatalog, TestLabStore } from "../dist/index.js";
 const original = "mx3-demagcube";
 const replacement = "mx3-demagcube-flower-state";
 const flower = loadAndVerifyRepoSuitesCatalog().scenarios.find(s => s.scenario_id === replacement)!;
-const previousGate = JSON.parse(JSON.stringify(flower).replaceAll(replacement, original));
+// The accidental assignment is history: it keeps the 100 nm package published at the time.
+const previousGate = JSON.parse(
+  readFileSync(new URL("./fixtures/legacy-demagcube-gate.json", import.meta.url), "utf8"),
+);
 const mesh = "N:=2\nc:=1e-9\nSetGridSize(N,N,N)\nSetCellSize(c,c,c)\nMsat=1/mu0\ntol:=5e-4\n";
 const axes = ["x", "y", "z"];
 const cube = mesh + axes.map((dir, i) => [
@@ -68,7 +71,9 @@ test("renaming the flower gate releases only the accidental catalog assignment a
     assert.equal(gate.active_version_id, replacement + "@v1");
     assert.equal(gate.catalog_tier, "release_gate");
     assert.equal(gate.latest_version.qualification_status, "qualified");
-    assert.deepEqual(gate.latest_version.default_variants, before.latest_version.default_variants);
+    const ids = (version: typeof gate.latest_version) =>
+      version.default_variants?.map((variant) => variant.variant_id);
+    assert.deepEqual(ids(gate.latest_version), ids(before.latest_version));
     store.syncDeclarativeCatalog([flower]);
     assert.deepEqual(store.getScenario(original), released);
     const audit = store.listSecurityAuditLog().filter(e => e.action === "scenario.catalog_import_restored");

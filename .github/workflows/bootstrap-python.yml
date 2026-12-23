@@ -141,6 +141,7 @@ jobs:
           python -B -m unittest discover -s scripts -p test_fullmagvalid_anisenergy.py -v
           python -B -m unittest discover -s scripts -p test_fullmagvalid_study_variants.py -v
           python -B -m unittest discover -s scripts -p test_fullmagvalid_regional_exchange.py -v
+          python -B -m unittest discover -s scripts -p test_fullmagvalid_mutations.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_fdm_regional_drive_density_abi_checks.py -v
 

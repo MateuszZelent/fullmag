@@ -42,6 +42,11 @@ sys.path.insert(0, str(REPO_ROOT / "packages" / "fullmag-py" / "src"))
 import fullmag as fm  # noqa: E402
 from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint  # noqa: E402
 
+if __package__:
+    from ._zarr_rows import zarr_row
+else:
+    from _zarr_rows import zarr_row
+
 CLI_BIN = os.environ.get("FULLMAG_CLI_BIN", "/opt/fullmag/package/bin/fullmag-bin")
 GATE_ID = "G6"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -184,7 +189,7 @@ def _load_zarr_frames(out_dir: Path, name: str) -> list[np.ndarray]:
     cc = int(zattrs.get("component_count", default_cc))
     out: list[np.ndarray] = []
     for i in range(n_fr):
-        raw = np.frombuffer((fdir / f"{i}.0").read_bytes(), dtype="<f8")
+        raw = zarr_row(fdir, i)
         out.append(raw.reshape(-1) if cc == 1 else raw.reshape(-1, cc))
     return out
 

@@ -139,8 +139,7 @@ def _check_output_declarations(output_root, outputs, target):
     return declarations
 
 
-def _array(path, *, samples, width=None, quantities=None, dimension_order=None,
-           allow_single_chunk=False):
+def _array(path, *, samples, width=None, quantities=None, dimension_order=None):
     path = _directory(path)
     metadata = _read_document(path / ".zarray", "Zarr array metadata")
     shape = metadata.get("shape")
@@ -157,9 +156,9 @@ def _array(path, *, samples, width=None, quantities=None, dimension_order=None,
             or metadata.get("order") != "C" or metadata.get("filters") is not None
             or metadata.get("dimension_separator") != "."):
         raise HistoryError("Preserved Zarr array metadata differs from the autosave contract")
-    row_chunks = chunks == [1, shape[1]]
-    single_chunk = allow_single_chunk and samples > 0 and chunks == [samples, shape[1]]
-    if not row_chunks and not single_chunk:
+    # A chunk groups whole rows; Zarr v2 stores the last one at full size.
+    chunk_rows = chunks[0]
+    if chunk_rows < 1 or chunks[1] != shape[1]:
         raise HistoryError("Preserved Zarr chunk layout differs from the autosave contract")
     attrs = _read_document(path / ".zattrs", "Zarr array attributes")
     if quantities is not None:
@@ -168,14 +167,14 @@ def _array(path, *, samples, width=None, quantities=None, dimension_order=None,
     elif dimension_order is not None:
         _require(attrs.get("dimension_order") == dimension_order,
                  "Preserved field array dimension order differs")
-    expected_chunks = {"0.0"} if single_chunk else {str(index) + ".0" for index in range(samples)}
+    expected_chunks = {f"{index}.0" for index in range(-(-samples // chunk_rows))}
     names = {entry.name for entry in path.iterdir()}
     _require(names == expected_chunks | {".zarray", ".zattrs"},
              "Preserved Zarr array has missing or unexpected chunks")
     for name in expected_chunks:
         chunk = path / name
         info = _regular_file(chunk)
-        expected_size = shape[0] * shape[1] * 8 if single_chunk else shape[1] * 8
+        expected_size = chunk_rows * shape[1] * 8
         if info.st_size != expected_size:
             raise HistoryError("Preserved Zarr chunk size differs from its array shape")
     return {"samples": shape[0], "width": shape[1]}
@@ -246,8 +245,7 @@ def _stage_metadata(main_zarr, autosave, target):
         field_counts[stage_name] = {quantity: 0 for quantity in field_quantities}
         if table_quantities:
             _array(stage_dir / "table", samples=table_count, width=len(table_quantities),
-                   quantities=table_quantities, dimension_order=["sample", "quantity"],
-                   allow_single_chunk=True)
+                   quantities=table_quantities, dimension_order=["sample", "quantity"])
         elif (stage_dir / "table").exists() or (stage_dir / "table").is_symlink():
             raise HistoryError("Undeclared table array is present")
         fields_root = stage_dir / "fields"
@@ -371,37 +369,16 @@ def _continuous_index(main_zarr, stage_info):
                     or not isinstance(chunks, list) or len(chunks) != 2
                     or any(type(value) is not int for value in chunks)):
                 raise HistoryError("Referenced Zarr array width is malformed")
-            if chunks == [1, shape[1]]:
-                layout = {"samples": shape[0], "width": shape[1], "kind": "row_chunks"}
-            elif sample_kind == "table" and shape[0] > 0 and chunks == [shape[0], shape[1]]:
-                chunk = array_path / "0.0"
-                expected_size = shape[0] * shape[1] * 8
-                if _regular_file(chunk).st_size != expected_size:
-                    raise HistoryError("Continuous Zarr payload chunk size differs from its array")
-                layout = {
-                    "samples": shape[0], "width": shape[1], "kind": "single_chunk",
-                    "chunk_size": expected_size,
-                }
-            else:
+            if chunks[0] < 1 or chunks[1] != shape[1]:
                 raise HistoryError("Referenced Zarr array uses an unsupported chunk layout")
+            layout = {"samples": shape[0], "width": shape[1], "chunk_rows": chunks[0]}
             array_layouts[cache_key] = layout
 
         if payload_row >= layout["samples"]:
             raise HistoryError("Continuous Zarr sample reference is outside its array shape")
-        if layout["kind"] == "single_chunk":
-            if sample_kind != "table":
-                raise HistoryError("Only a table reference may use one stage-wide chunk")
-            row_start = payload_row * layout["width"] * 8
-            row_end = row_start + layout["width"] * 8
-            if row_end > layout["chunk_size"]:
-                raise HistoryError("Continuous Zarr row reference exceeds its single chunk")
-        elif layout["kind"] == "row_chunks":
-            chunk = array_path.joinpath(parts[-1] + ".0")
-            expected_size = layout["width"] * 8
-            if _regular_file(chunk).st_size != expected_size:
-                raise HistoryError("Continuous Zarr payload chunk size differs from its array")
-        else:
-            raise HistoryError("Referenced Zarr array uses an unsupported chunk layout")
+        chunk = array_path / f"{payload_row // layout['chunk_rows']}.0"
+        if _regular_file(chunk).st_size != layout["chunk_rows"] * layout["width"] * 8:
+            raise HistoryError("Continuous Zarr payload chunk size differs from its array")
     if target_index != stage_info["sample_count"]:
         raise HistoryError("Continuous Zarr index does not cover all declared samples")
     for index, stage in stage_info["stages"].items():

@@ -89,6 +89,10 @@ class NativeStudyTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def _rules(self, scenario):
+        catalog = json.loads((ROOT / "catalog/repo-suites.json").read_text())
+        return next(s for s in catalog["scenarios"] if s["scenario_id"] == scenario)["assertions"]
+
     def _cpu(self, jobs, backend, count):
         selected = [j for j in jobs if j["spec"]["device"] == "cpu"
                     and j["spec"]["discretization"] == backend]
@@ -189,15 +193,19 @@ class NativeStudyTests(unittest.TestCase):
             with self.subTest(variant=job["label"]):
                 _, values, series = self._solve(ROD, job)
                 self.assertEqual(values["nx"], job["spec"]["sweep_param_numeric"])
-                self.assertAlmostEqual(series["x"][-1], 1e-12, delta=1e-24)
+                self.assertAlmostEqual(series["x"][-1], 175e-12, delta=1e-22)
                 results[values["nx"]] = values
                 print("FDM CPU regional", values["nx"],
                       {k: values[k] for k in ("amplitude_relative", "energy_relative", "field_relative_l2")},
                       flush=True)
-        # Note 0104 sets separate refinement factors in addition to the NX=32 limits.
+        limits = {a["actual"]["field"]: a["atol"] for a in self._rules(ROD) if a["kind"] == "numeric.close"}
+        for key in ("energy_relative", "field_relative_l2", "amplitude_relative", "norm_error_over_limit"):
+            with self.subTest(limit=key):
+                self.assertLessEqual(results[32][key], limits[key])
+        # Note 0104 requires second-order convergence in addition to the NX=32 limits.
         self.assertEqual(sorted(results), [8, 16, 32])
         for coarse, fine in ((8, 16), (16, 32)):
-            for key, factor in (("energy_relative", 2), ("field_relative_l2", 1.5), ("amplitude_relative", 2)):
+            for key, factor in (("energy_relative", 3), ("field_relative_l2", 3), ("amplitude_relative", 3)):
                 with self.subTest(metric=key, coarse=coarse, fine=fine):
                     self.assertLessEqual(results[fine][key] * factor, results[coarse][key])
 
@@ -220,3 +228,9 @@ class NativeStudyTests(unittest.TestCase):
                 print(f"FDM CPU anisenergy at {dt_fs} fs, R = {ratio}", flush=True)
                 self.assertGreaterEqual(ratio, 0)
                 self.assertLessEqual(ratio, 1e-6)
+                for rule in self._rules(FILM):
+                    if rule["kind"] == "numeric.close":
+                        field, expected = rule["actual"]["field"], rule["expected_value"]
+                        print(f"FDM CPU anisenergy at {dt_fs} fs, {field} = {values[field]}", flush=True)
+                        self.assertLessEqual(abs(values[field] - expected),
+                                             rule["atol"] + rule["rtol"] * abs(expected), field)
