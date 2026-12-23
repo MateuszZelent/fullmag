@@ -4407,14 +4407,50 @@ fn apply_scene_discretization_patch(
     Ok(())
 }
 
+#[derive(Default)]
+struct SharedDomainRemeshEvidence<'a> {
+    region_markers: &'a [fullmag_ir::FemDomainRegionMarkerIR],
+    object_region_markers: &'a [fullmag_ir::FemDomainRegionMarkerIR],
+    build_report: Option<&'a fullmag_ir::FemSharedDomainBuildReportIR>,
+}
+
+impl<'a> From<&'a crate::python_bridge::RemeshCliResponse> for SharedDomainRemeshEvidence<'a> {
+    fn from(result: &'a crate::python_bridge::RemeshCliResponse) -> Self {
+        Self {
+            region_markers: &result.region_markers,
+            object_region_markers: &result.object_region_markers,
+            build_report: result.shared_domain_build_report.as_ref(),
+        }
+    }
+}
+
+impl SharedDomainRemeshEvidence<'_> {
+    fn apply(&self, problem: &mut ProblemIR) -> Result<()> {
+        let region_markers = if self.region_markers.is_empty() {
+            default_domain_region_markers(&problem.geometry.entries)
+        } else {
+            self.region_markers.to_vec()
+        };
+        let object_region_markers =
+            resolved_shared_domain_object_region_markers(problem, self.object_region_markers)?;
+        let domain_asset = problem
+            .geometry_assets
+            .as_mut()
+            .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
+            .ok_or_else(|| anyhow!("shared-domain remesh produced no fem_domain_mesh_asset"))?;
+        domain_asset.region_markers = region_markers;
+        domain_asset.object_region_markers = object_region_markers;
+        domain_asset.build_report = self.build_report.cloned();
+        Ok(())
+    }
+}
+
 fn apply_remeshed_problem_snapshot_to_stages(
     stages: &mut [ResolvedScriptStage],
     scene_problem_patch: Option<&SceneProblemPatch>,
     mesh: &fullmag_ir::MeshIR,
     hmax: f64,
-    shared_domain_remesh: bool,
-    region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
-    object_region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
+    shared_domain: Option<&SharedDomainRemeshEvidence<'_>>,
     adaptive_runtime_state: Option<&serde_json::Value>,
 ) -> Result<()> {
     for stage in stages {
@@ -4427,26 +4463,8 @@ fn apply_remeshed_problem_snapshot_to_stages(
             Some(hmax),
             adaptive_runtime_state,
         );
-        if shared_domain_remesh {
-            let resolved_region_markers = if region_markers.is_empty() {
-                default_domain_region_markers(&stage.ir.geometry.entries)
-            } else {
-                region_markers.to_vec()
-            };
-            let resolved_object_region_markers =
-                resolved_shared_domain_object_region_markers(&stage.ir, object_region_markers)?;
-            let domain_asset = stage
-                .ir
-                .geometry_assets
-                .as_mut()
-                .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "shared-domain remesh produced no fem_domain_mesh_asset for updated stage"
-                    )
-                })?;
-            domain_asset.region_markers = resolved_region_markers;
-            domain_asset.object_region_markers = resolved_object_region_markers;
+        if let Some(evidence) = shared_domain {
+            evidence.apply(&mut stage.ir)?;
         }
     }
     Ok(())
@@ -5594,9 +5612,7 @@ fn prepare_remesh_stage_transaction(
     scene_problem_patch: Option<&SceneProblemPatch>,
     mesh: &fullmag_ir::MeshIR,
     hmax: f64,
-    shared_domain_remesh: bool,
-    region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
-    object_region_markers: &[fullmag_ir::FemDomainRegionMarkerIR],
+    shared_domain: Option<&SharedDomainRemeshEvidence<'_>>,
     adaptive_runtime_state: Option<&serde_json::Value>,
     first_stage_plan: Option<ExecutionPlanIR>,
     source_scene_revision: Option<u64>,
@@ -5615,9 +5631,7 @@ fn prepare_remesh_stage_transaction(
         scene_problem_patch,
         mesh,
         hmax,
-        shared_domain_remesh,
-        region_markers,
-        object_region_markers,
+        shared_domain,
         adaptive_runtime_state,
     )?;
 
@@ -11741,6 +11755,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                     new_ram as f64 / 1e9
                                 );
 
+                                let shared_domain =
+                                    shared_domain_remesh.then(|| SharedDomainRemeshEvidence::from(&remesh_result));
                                 let (remeshed_mesh_asset, remeshed_magnetization, remeshed_plan) = {
                                     let mut remeshed_problem = stages[0].ir.clone();
                                     apply_current_fem_overrides(
@@ -11749,44 +11765,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                         Some(current_hmax),
                                         current_adaptive_runtime_state.as_ref(),
                                     );
-                                    if shared_domain_remesh {
-                                        let region_markers =
-                                            if remesh_result.region_markers.is_empty() {
-                                                default_domain_region_markers(
-                                                    &remeshed_problem.geometry.entries,
-                                                )
-                                            } else {
-                                                remesh_result.region_markers.clone()
-                                            };
-                                        remeshed_problem
-                                            .geometry_assets
-                                            .as_mut()
-                                            .and_then(|assets| {
-                                                assets.fem_domain_mesh_asset.as_mut()
-                                            })
-                                            .ok_or_else(|| {
-                                                anyhow!(
-                                                    "shared-domain auto-coarsen produced no attached fem_domain_mesh_asset"
-                                                )
-                                            })?
-                                            .region_markers = region_markers;
-                                        let object_region_markers =
-                                            resolved_shared_domain_object_region_markers(
-                                                &remeshed_problem,
-                                                &remesh_result.object_region_markers,
-                                            )?;
-                                        let domain_asset = remeshed_problem
-                                            .geometry_assets
-                                            .as_mut()
-                                            .and_then(|assets| {
-                                                assets.fem_domain_mesh_asset.as_mut()
-                                            })
-                                            .ok_or_else(|| {
-                                                anyhow!(
-                                                    "shared-domain auto-coarsen produced no attached fem_domain_mesh_asset"
-                                                )
-                                            })?;
-                                        domain_asset.object_region_markers = object_region_markers;
+                                    if let Some(evidence) = &shared_domain {
+                                        evidence.apply(&mut remeshed_problem)?;
                                     }
                                     let remeshed_plan = fullmag_plan::plan(&remeshed_problem)
                                         .map_err(|error| anyhow!(error.to_string()))?;
@@ -11813,9 +11793,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                     None,
                                     &new_mesh,
                                     current_hmax,
-                                    shared_domain_remesh,
-                                    &remesh_result.region_markers,
-                                    &remesh_result.object_region_markers,
+                                    shared_domain.as_ref(),
                                     current_adaptive_runtime_state.as_ref(),
                                     Some(remeshed_plan.clone()),
                                     None,
@@ -17427,9 +17405,7 @@ mod tests {
             None,
             &candidate,
             1.0,
-            true,
-            &[],
-            &[],
+            Some(&super::SharedDomainRemeshEvidence::default()),
             None,
             None,
             Some(42),
@@ -17450,9 +17426,7 @@ mod tests {
             None,
             &candidate,
             1.0,
-            false,
-            &[],
-            &[],
+            None,
             None,
             None,
             Some(42),
@@ -22979,11 +22953,27 @@ mod tests {
 
     #[test]
     fn remeshed_problem_snapshot_applies_scene_patch_to_solver_stage() {
-        let mut stages = vec![ResolvedScriptStage::solver(
-            tiny_problem_with_shared_domain_asset(),
-            1.0,
-            "relax",
-        )];
+        let report = |mode: &str| {
+            serde_json::from_value::<fullmag_ir::FemSharedDomainBuildReportIR>(
+                serde_json::json!({"build_mode": mode}),
+            )
+            .unwrap()
+        };
+        let mut problem = tiny_problem_with_shared_domain_asset();
+        problem
+            .geometry_assets
+            .as_mut()
+            .unwrap()
+            .fem_domain_mesh_asset
+            .as_mut()
+            .unwrap()
+            .build_report = Some(report("previous_build"));
+        let mut stages = vec![ResolvedScriptStage::solver(problem, 1.0, "relax")];
+        let new_report = report("current_build");
+        let shared_domain = super::SharedDomainRemeshEvidence {
+            build_report: Some(&new_report),
+            ..Default::default()
+        };
         let scene_patch = SceneProblemPatch {
             geometry_entries: vec![
                 GeometryEntryIR::Box {
@@ -23059,9 +23049,7 @@ mod tests {
             Some(&scene_patch),
             &new_mesh,
             3.5,
-            true,
-            &[],
-            &[],
+            Some(&shared_domain),
             None,
         )
         .expect("scene remesh snapshot should update solver stage");
@@ -23087,6 +23075,7 @@ mod tests {
             .and_then(|assets| assets.fem_domain_mesh_asset.as_ref())
             .expect("shared-domain solver stage should retain a domain mesh asset");
         assert_eq!(domain_asset.mesh.as_ref(), Some(&new_mesh));
+        assert_eq!(domain_asset.build_report.as_ref(), Some(&new_report));
         assert_eq!(domain_asset.region_markers.len(), 2);
         assert_eq!(domain_asset.region_markers[0].geometry_name, "left");
         assert_eq!(domain_asset.region_markers[1].geometry_name, "right");

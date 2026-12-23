@@ -99,15 +99,17 @@ def seed(origin, case):
         session, saved = write_fixture(origin, fixture, authored, current=index == 0)
         record = {"name": session["name"], "session_id": session["session_id"],
                   "scene_revision": saved["revision"]}
-        if case == "airbox":
+        if index == 0:
+            # The desktop scratch runner attaches when it accepts the first
+            # command and keeps the current session live during browser setup.
             with Client(origin, timeout=30, retry_budget_s=0) as client:
                 client.session_scope = session["session_scope"]
                 command = client.commands.submit(
                     "mesh_build", mesh_reason="shared-domain", mesh_target={"kind": "study_domain"},
-                    reason="airbox_mesh_browser", precondition={"scene_revision": saved["revision"]},
+                    reason=f"{case}_mesh_browser", precondition={"scene_revision": saved["revision"]},
                 )
                 command.wait(480)
-                require(command.status == "completed", f"Airbox Build finished with {command.status}")
+                require(command.status == "completed", f"{session['name']} Build finished with {command.status}")
                 record["mesh_build_id"] = command.command_id
         written.append(record)
     return written

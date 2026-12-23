@@ -75,6 +75,9 @@ jobs:
         id: mesh_bridge
         if: matrix.backend == 'woodpile' || matrix.backend == 'airbox'
         run: cargo build --locked -p fullmag-py-core
+      - name: Verify that the shared-domain report follows the remesh
+        if: matrix.backend == 'airbox'
+        run: cargo test --locked -p fullmag-cli --bin fullmag remeshed_problem_snapshot_applies_scene_patch_to_solver_stage
       - name: Verify prepared FDM material publication
         if: matrix.backend == 'fdm'
         run: |
@@ -129,8 +132,10 @@ jobs:
             export PYTHONPATH="$bridge${PYTHONPATH:+:$PYTHONPATH}"
           fi
           install -m 755 "$runner" target/debug/fullmag-ui
-          target/debug/fullmag ui --dev --web-port "$web_port" > "$ABL_EVIDENCE/launcher.log" 2>&1
+          launcher_status=0
+          target/debug/fullmag ui --dev --web-port "$web_port" > "$ABL_EVIDENCE/launcher.log" 2>&1 || launcher_status=$?
           cat "$ABL_EVIDENCE/browser.log"
+          test "$launcher_status" = 0
           test "$(cat "$ABL_EVIDENCE/browser.exit")" = 0
       - name: Preserve screenshots and measured field evidence
         if: always()
