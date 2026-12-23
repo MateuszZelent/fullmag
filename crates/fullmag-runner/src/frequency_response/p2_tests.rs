@@ -110,7 +110,11 @@ fn p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode() {
         let run = super::try_execute_fem_frequency_response_native_production_cpu(
             &p, None, Some(false), root.path(), None, &mut None, &None,
         ).expect("native production solve must succeed");
-        assert!(run.is_some(), "no dense fallback for this test");
+        assert_eq!(run.result.status, crate::types::RunStatus::Completed);
+        assert_eq!(
+            run.provenance.execution_engine,
+            "native_fem.frequency_domain.production_cpu",
+        );
         for (index, frequency) in p.frequencies_hz.values_hz.iter().enumerate() {
             let path = root.path().join(format!(
                 "response/frequency_points/frequency_{index:04}.json"
