@@ -313,6 +313,138 @@ class WoodpileApiTests(unittest.TestCase):
         self.assertEqual(restored["object_mesh"]["size_fields"], fields)
         self.assertEqual(restored["mesh_override"]["size_fields"], fields)
 
+    def test_woodpile_examples_keep_custom_mesh_policy_in_scene_materialization_and_export(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import fullmag as fm
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+        def object_from_scene(loaded):
+            return build_scene_document_from_builder(export_builder_draft(loaded))["objects"][0]
+
+        examples = Path(__file__).resolve().parents[3] / "examples"
+        for filename in ("fem_woodpile_mesh_qa.py", "fem_woodpile_ni_28.py"):
+            loaded = fm.load_problem_from_script(examples / filename, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            expected = scene["objects"][0]
+            with self.subTest(example=filename, path="materialize"):
+                materialized = materialize_loaded_problem(scene, lightweight_assets=True)
+                self.assertEqual(object_from_scene(materialized)["object_mesh"], expected["object_mesh"])
+            with self.subTest(example=filename, path="export"), TemporaryDirectory() as directory:
+                script = Path(directory) / "canonical.py"
+                script.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+                restored = fm.load_problem_from_script(script, lightweight_assets=True)
+                actual = object_from_scene(restored)
+                self.assertEqual(actual["id"], expected["id"])
+                self.assertEqual(actual["geometry"], expected["geometry"])
+                self.assertEqual(actual["object_mesh"], expected["object_mesh"])
+
+    def test_editing_one_of_two_identical_woodpiles_keeps_each_objects_mesh_policy(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import fullmag as fm
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+
+        source = """
+import fullmag as fm
+fm.reset()
+study = fm.study("two-woodpiles")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.universe(mode="manual", size=(780e-9, 600e-9, 200e-9))
+study.objects.mesh.defaults(
+    algorithm_3d=10, compute_quality=False, per_element_quality=False,
+    size_factor=1.5, size_from_curvature=6, narrow_regions=2,
+    smoothing_steps=3, optimize_iterations=4,
+)
+for object_id, x, hmax, algorithm_3d, quality in (
+    ("left", -180e-9, 5e-9, 1, True),
+    ("right", 180e-9, 7e-9, 4, False),
+):
+    body = study.geometry(fm.Woodpile().translate((x, 0, 0)), name=object_id, object_id=object_id)
+    body.Ms = 800e3
+    body.Aex = 13e-12
+    body.m = fm.texture.uniform(1, 0, 0)
+    body.mesh(maximum_element_size=hmax, algorithm_3d=algorithm_3d,
+              compute_quality=quality, per_element_quality=quality)
+    if object_id == "left":
+        body.mesh(size_factor=1.0, size_from_curvature=0, narrow_regions=0,
+                  smoothing_steps=1, optimize_iterations=1)
+    body.mesh.local_rule(
+        id=object_id + "-crossing", name=object_id + " crossing", hmax=2e-9,
+        target=dict(kind="layers", layer=0, state="overlap", radius=20e-9),
+    )
+study.exchange()
+study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+"""
+
+        def read_scene(path):
+            return build_scene_document_from_builder(export_builder_draft(
+                fm.load_problem_from_script(path, lightweight_assets=True)
+            ))
+
+        with TemporaryDirectory() as directory:
+            authored = Path(directory) / "authored.py"
+            authored.write_text(source, encoding="utf-8")
+            scene = read_scene(authored)
+            left, right = scene["objects"]
+            self.assertEqual(left["geometry"]["geometry_kind"], right["geometry"]["geometry_kind"])
+            self.assertEqual(left["geometry"]["geometry_params"], right["geometry"]["geometry_params"])
+            self.assertNotEqual(left["transform"], right["transform"])
+            explicit_defaults = {
+                "size_factor": 1.0, "size_from_curvature": 0, "narrow_regions": 0,
+                "smoothing_steps": 1, "optimize_iterations": 1,
+            }
+            self.assertEqual(
+                {key: left["object_mesh"][key] for key in explicit_defaults},
+                explicit_defaults,
+            )
+            self.assertTrue(all(right["object_mesh"][key] in (None, "") for key in explicit_defaults))
+            left["geometry"]["geometry_params"]["pitch"] = 95e-9
+            canonical = Path(directory) / "canonical.py"
+            canonical.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+            restored = read_scene(canonical)
+
+        self.assertEqual(restored["objects"], [left, right])
+        defaults = scene["study"]["mesh_defaults"]
+        self.assertEqual(defaults["algorithm_3d"], 10)
+        self.assertFalse(defaults["per_element_quality"])
+        self.assertEqual(restored["study"]["mesh_defaults"], defaults)
+
+    def test_canonical_mesh_export_matches_runtime_for_inherited_and_legacy_modes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        import fullmag as fm
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import export_builder_draft, render_scene_document_as_script
+        from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+        def as_scene(model):
+            return build_scene_document_from_builder(export_builder_draft(model))
+
+        example = Path(__file__).resolve().parents[3] / "examples/fem_woodpile_mesh_qa.py"
+        authored = fm.load_problem_from_script(example, lightweight_assets=True)
+        for mesh in (
+            {"mode": "inherit", "build_requested": True, "hmax": "8e-09", "algorithm_3d": 4},
+            {"hmax": "8e-09", "algorithm_3d": 4},
+        ):
+            scene = as_scene(authored)
+            scene["study"]["mesh_defaults"]["maximum_element_size"] = 5e-9
+            scene["objects"][0]["object_mesh"] = mesh
+            scene["objects"][0]["mesh_override"] = mesh
+            expected = as_scene(materialize_loaded_problem(scene, lightweight_assets=True))
+            with self.subTest(mesh=mesh), TemporaryDirectory() as directory:
+                script = Path(directory) / "canonical.py"
+                script.write_text(render_scene_document_as_script(scene), encoding="utf-8")
+                restored = as_scene(fm.load_problem_from_script(script, lightweight_assets=True))
+                self.assertEqual(restored["objects"][0]["object_mesh"], expected["objects"][0]["object_mesh"])
+
     def test_editable_script_roundtrip_for_translated_shell(self):
         import fullmag as fm
         from pathlib import Path

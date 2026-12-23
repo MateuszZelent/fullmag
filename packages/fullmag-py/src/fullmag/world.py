@@ -54,6 +54,7 @@ from fullmag.runtime.static_field_probe import (
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
+from fullmag.meshing._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS, _is_default_mesh_control
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
@@ -2632,14 +2633,14 @@ class _MeshSpecState:
     algorithm_3d: int | None = None
     # Optimization
     optimize_method: str | None = None
-    optimize_iterations: int = 1
-    smoothing_steps: int = 1
+    optimize_iterations: int | None = None
+    smoothing_steps: int | None = None
     # Size control
-    size_factor: float = 1.0
-    size_from_curvature: int = 0
+    size_factor: float | None = None
+    size_from_curvature: int | None = None
     curvature_factor: float | None = None
     growth_rate: float | None = None
-    narrow_regions: int = 0
+    narrow_regions: int | None = None
     narrow_region_resolution: float | None = None
     interface_hmax: float | None = None
     interface_thickness: float | None = None
@@ -2678,7 +2679,7 @@ class _MeshSpecState:
     exact_layer_count: bool | None = None
     periodic_pair_ids: list[str] = field(default_factory=list)
 
-    def is_configured(self) -> bool:
+    def is_configured(self, *, preserve_neutral: bool = False) -> bool:
         return (
             self.hmax is not None
             or self.hmin is not None
@@ -2689,13 +2690,17 @@ class _MeshSpecState:
             or self.algorithm_2d is not None
             or self.algorithm_3d is not None
             or self.optimize_method is not None
-            or self.optimize_iterations != 1
-            or self.smoothing_steps != 1
-            or not math.isclose(self.size_factor, 1.0)
-            or self.size_from_curvature != 0
+            or self.optimize_iterations not in (None, 1)
+            or self.smoothing_steps not in (None, 1)
+            or (self.size_factor is not None and not math.isclose(self.size_factor, 1.0))
+            or self.size_from_curvature not in (None, 0)
             or self.curvature_factor is not None
             or self.growth_rate is not None
-            or self.narrow_regions != 0
+            or self.narrow_regions not in (None, 0)
+            or (preserve_neutral and any(value is not None for value in (
+                self.optimize_iterations, self.smoothing_steps, self.size_factor,
+                self.size_from_curvature, self.narrow_regions,
+            )))
             or self.narrow_region_resolution is not None
             or self.interface_hmax is not None
             or self.interface_thickness is not None
@@ -12419,10 +12424,14 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
 
 def _mesh_spec_declares_override(spec: _MeshSpecState) -> bool:
-    return spec.is_configured()
+    # In the flat DSL, neutral values have never selected the shared FEM mesh.
+    # The study DSL preserves them as explicit per-object policy overrides.
+    return spec.is_configured(preserve_neutral=_state._api_surface == "study")
 
 
-def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
+def _mesh_spec_to_metadata(
+    spec: _MeshSpecState, *, preserve_neutral: bool = False,
+) -> dict[str, object]:
     _validate_layered_mesh_spec(
         spec,
         context="mesh",
@@ -12451,20 +12460,20 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
         payload["algorithm_3d"] = spec.algorithm_3d
     if spec.optimize_method is not None:
         payload["optimize"] = spec.optimize_method
-    if spec.optimize_iterations != 1:
+    if spec.optimize_iterations is not None and spec.optimize_iterations != 1:
         payload["optimize_iterations"] = spec.optimize_iterations
-    if spec.smoothing_steps != 1:
+    if spec.smoothing_steps is not None and spec.smoothing_steps != 1:
         payload["smoothing_steps"] = spec.smoothing_steps
-    if not math.isclose(spec.size_factor, 1.0):
+    if spec.size_factor is not None and not math.isclose(spec.size_factor, 1.0):
         payload["size_factor"] = spec.size_factor
-    if spec.size_from_curvature != 0:
+    if spec.size_from_curvature is not None and spec.size_from_curvature != 0:
         payload["size_from_curvature"] = spec.size_from_curvature
     if spec.curvature_factor is not None:
         payload["curvature_factor"] = spec.curvature_factor
     if spec.growth_rate is not None:
         payload["growth_rate"] = spec.growth_rate
         payload["maximum_element_growth_rate"] = spec.growth_rate
-    if spec.narrow_regions != 0:
+    if spec.narrow_regions is not None and spec.narrow_regions != 0:
         payload["narrow_regions"] = spec.narrow_regions
     if spec.narrow_region_resolution is not None:
         payload["narrow_region_resolution"] = spec.narrow_region_resolution
@@ -12545,11 +12554,20 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
             {"kind": operation.kind, "params": dict(operation.params)}
             for operation in spec.operations
         ]
+    if preserve_neutral:
+        for name, default in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+            value = getattr(spec, name)
+            if _is_default_mesh_control(value, default):
+                payload[name] = default
+            elif value is not None:
+                payload[name] = value
     return payload
 
 
 def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
-    configured_handles = [handle for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()] if handle._mesh_spec.is_configured()]
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    configured_handles = [handle for handle in owners if _mesh_spec_declares_override(handle._mesh_spec)]
+    study_surface = _state._api_surface == "study"
     explicit_domain_mesh = _state._domain_mesh_source is not None
     frozen_magnetic_submesh = _state._frozen_magnetic_submesh_source is not None
     operations = []
@@ -12597,7 +12615,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     fem_hint = _resolve_flat_fem_hint()
 
     # Collect MeshOptions from specs
-    if _state._api_surface == "study":
+    if study_surface:
         primary_spec = _state._default_mesh_spec
     else:
         all_specs = configured_handles + [_state._default_mesh_spec] if not configured_handles else configured_handles
@@ -12620,20 +12638,20 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         mesh_options["size_preset"] = primary_spec.size_preset
     if primary_spec.optimize_method is not None:
         mesh_options["optimize"] = primary_spec.optimize_method
-    if primary_spec.optimize_iterations != 1:
+    if primary_spec.optimize_iterations is not None and primary_spec.optimize_iterations != 1:
         mesh_options["optimize_iterations"] = primary_spec.optimize_iterations
-    if primary_spec.smoothing_steps != 1:
+    if primary_spec.smoothing_steps is not None and primary_spec.smoothing_steps != 1:
         mesh_options["smoothing_steps"] = primary_spec.smoothing_steps
-    if primary_spec.size_factor != 1.0:
+    if primary_spec.size_factor is not None and primary_spec.size_factor != 1.0:
         mesh_options["size_factor"] = primary_spec.size_factor
-    if primary_spec.size_from_curvature > 0:
+    if primary_spec.size_from_curvature is not None and primary_spec.size_from_curvature > 0:
         mesh_options["size_from_curvature"] = primary_spec.size_from_curvature
     if primary_spec.curvature_factor is not None:
         mesh_options["curvature_factor"] = primary_spec.curvature_factor
     if primary_spec.growth_rate is not None:
         mesh_options["growth_rate"] = primary_spec.growth_rate
         mesh_options["maximum_element_growth_rate"] = primary_spec.growth_rate
-    if primary_spec.narrow_regions > 0:
+    if primary_spec.narrow_regions is not None and primary_spec.narrow_regions > 0:
         mesh_options["narrow_regions"] = primary_spec.narrow_regions
     if primary_spec.narrow_region_resolution is not None:
         mesh_options["narrow_region_resolution"] = primary_spec.narrow_region_resolution
@@ -12702,7 +12720,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
                          else handle._name),
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
-        entry.update(_mesh_spec_to_metadata(handle._mesh_spec))
+        entry.update(_mesh_spec_to_metadata(handle._mesh_spec, preserve_neutral=study_surface))
         if has_local_rules:
             entry["object_id"] = (getattr(handle, "_object_id", None)
                                   or _state._auxiliary_geometry_object_ids.get(handle._name)
@@ -12754,6 +12772,24 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     return mesh_workflow
 
 
+def _archive_object_mesh_metadata(
+    spec: _MeshSpecState, competing_controls: set[str],
+) -> dict[str, object]:
+    modern = _state._api_surface == "study"
+    payload = _mesh_spec_to_metadata(spec, preserve_neutral=modern)
+    if not modern:
+        return payload
+    if not spec.is_configured() or _state._automatic_airbox is not None or _state._automatic_mesh_objects:
+        # Even neutral settings may select a custom policy or suppress automatic sizing.
+        return payload
+    for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+        if name not in competing_controls and _is_default_mesh_control(payload.get(name), neutral):
+            # Archives written before explicit neutral controls omitted this key.
+            # With no competing value, Gmsh uses the same fallback.
+            del payload[name]
+    return payload
+
+
 def _current_mesh_authoring_document() -> dict[str, object]:
     geometries = _collect_flat_geometries()
     geometry_payloads: list[dict[str, object]] = []
@@ -12789,6 +12825,15 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         fem_payload.pop("mesh", None)
         # The relaxation direction changes neither mesh authoring nor topology.
         fem_payload.pop("gpu_bb_preconditioner", None)
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    mesh_specs = [_state._default_mesh_spec, *(owner._mesh_spec for owner in owners)]
+    competing_controls = {
+        name for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items()
+        if any(
+            (value := getattr(spec, name)) is not None and not _is_default_mesh_control(value, neutral)
+            for spec in mesh_specs
+        )
+    }
     return {
         "geometries": geometry_payloads,
         "fem": fem_payload,
@@ -12799,9 +12844,9 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         "per_geometry_mesh": [
             {
                 "geometry": handle._name,
-                "mesh": _mesh_spec_to_metadata(handle._mesh_spec),
+                "mesh": _archive_object_mesh_metadata(handle._mesh_spec, competing_controls),
             }
-            for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+            for handle in owners
         ],
         "periodic_boundary_conditions": (
             _state._pbc.to_ir() if _state._pbc is not None else None

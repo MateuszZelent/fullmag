@@ -34,6 +34,20 @@ Render controls can affect what is displayed in viewport only; they are not allo
 
 Manual outer-domain policy must contain finite positive size; optional center retains the existing origin convention. Accepted `study.universe_mesh` takes precedence over a retained `scene.universe` projection. An authored body outside manual bounds blocks mesh build and solver run until bounds or placement are corrected; authoring edits remain allowed. Automatic policy may remain geometry-dependent before the first object. It does not require an executing engine. See [ADR 0053](../adr/0053-authoring-method-and-first-run-domain.md) for model method versus run resolution and readiness ownership.
 
+#### Explicit object policy
+
+The scene, canonical Python and ProblemIR retain controls explicitly set in a
+custom object policy, including values equal to the generator defaults. An
+inherited policy may still contain object-owned size rules or a build request.
+The background settings in that policy are resolved from the study defaults.
+
+Mesh reuse requires matching geometry and mesh-producing settings. The
+compatibility check can disregard a redundant numeric control when the
+object already had a custom policy,
+automatic sizing is inactive and no mesh policy supplies a different value.
+Qualified swept-prism builds accept redundant object defaults. Controls that
+would alter the qualified recipe are rejected before mesh generation.
+
 #### Object-owned size rules
 
 The canonical Python writer emits `study.objects.mesh.by_id(object_id).local_rule(...)`

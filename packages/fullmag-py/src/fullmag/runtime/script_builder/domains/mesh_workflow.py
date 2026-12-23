@@ -122,12 +122,10 @@ def _py_literal(value: object) -> str:
 
 
 def _omit_scene_mesh_editor_defaults(overrides: dict[str, object]) -> None:
-    """Keep typed SceneDocument defaults from becoming explicit DSL settings.
+    """Keep inherited or legacy editor placeholders from becoming explicit DSL settings.
 
-    A normal script-builder export must retain an authored ``True`` or default
-    algorithm value. This filter applies only to the SceneDocument bootstrap,
-    where those values come from editor state and were never authored by the
-    source DSL.
+    A custom object policy can deliberately use a default-valued setting to
+    override a different study default. Its populated values remain explicit.
     """
     defaults: dict[str, object] = {
         "algorithm_2d": 6,
@@ -165,8 +163,11 @@ def _omit_scene_mesh_editor_defaults(overrides: dict[str, object]) -> None:
     if isinstance(geometries, list):
         for geometry in geometries:
             if isinstance(geometry, dict):
+                mesh = geometry.get("mesh")
+                if isinstance(mesh, dict) and mesh.get("mode") == "custom":
+                    continue
                 omit(
-                    geometry.get("mesh"),
+                    mesh,
                     preserve_algorithm_3d=preserve_pinned_object_algorithm,
                 )
 
@@ -815,7 +816,16 @@ def _study_geometry_mesh_configs(
             name = geometry.get("name")
             if not isinstance(name, str) or not name.strip():
                 continue
-            items.append((name, _normalize_mapping(geometry.get("mesh"))))
+            mesh = _normalize_mapping(geometry.get("mesh"))
+            if mesh.get("mode") is None:
+                # Legacy scenes can contain authored controls without a mode.
+                for mesh_name in (name, geometry.get("geometry_name")):
+                    if isinstance(mesh_name, str) and _normalize_mapping(
+                        _export_geometry_mesh_entry(mesh_name, problem)
+                    ).get("mode") == "custom":
+                        mesh = {**mesh, "mode": "custom"}
+                        break
+            items.append((name, mesh))
         return items
     return [
         (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet.name, problem)))
@@ -838,7 +848,7 @@ def _mesh_entry_requires_explicit_render(mesh_config: Mapping[str, object]) -> b
 def _explicit_object_settings(config: dict[str, object]) -> dict[str, object]:
     # Match direct_problem: an inherited background can still own local size
     # fields. Never turn its stale editor sizes or operations into DSL calls.
-    if config.get("mode") == "inherit" and config.get("size_fields"):
+    if config.get("mode") == "inherit":
         return {key: config[key] for key in ("size_fields", "build_requested") if key in config}
     return config
 

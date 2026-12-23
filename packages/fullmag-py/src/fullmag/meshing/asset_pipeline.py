@@ -32,6 +32,7 @@ from fullmag.model.geometry import (
 from ._gmsh_stl_shells import StlTopologyError
 from ._stl_shells import stl_summary
 from .gmsh_bridge import (
+    ALGO_2D_FRONTAL_DELAUNAY,
     ALGO_3D_DELAUNAY,
     ALGO_3D_FRONTAL,
     ALGO_3D_HXT,
@@ -64,7 +65,12 @@ from ._gmsh_swept import (
     _supports_scoped_layer_partitioned_box,
 )
 from ._gmsh_extraction import recertify_tet4_quality_reports
-from ._gmsh_types import MeshQualityReport, _MIXED_CELL_LOCAL_FACETS
+from ._gmsh_types import (
+    MeshQualityReport,
+    _MIXED_CELL_LOCAL_FACETS,
+    _NEUTRAL_OBJECT_MESH_CONTROLS,
+    _is_default_mesh_control,
+)
 from .surface_assets import (
     _geometry_to_trimesh, _import_trimesh, _imported_source, build_surface_preview_payload,
 )
@@ -2761,6 +2767,28 @@ def _qualified_mixed_per_geometry_body_hmax(
         "transition_policy",
         "exact_layer_count",
     }
+    # Study authoring retains explicit defaults. They leave the qualified
+    # recipe intact only when neither global block supplies a different value.
+    global_controls = [
+        block for section in ("mesh_options", "default_mesh")
+        if isinstance(block := mesh_workflow.get(section), Mapping)
+    ]
+    neutral_controls = {
+        **_NEUTRAL_OBJECT_MESH_CONTROLS,
+        "algorithm_2d": ALGO_2D_FRONTAL_DELAUNAY,
+        "algorithm_3d": ALGO_3D_DELAUNAY,
+        "compute_quality": True,
+        "per_element_quality": True,
+    }
+    for key, default in neutral_controls.items():
+        aliases = (key, "optimize_iters") if key == "optimize_iterations" else (key,)
+        if _is_default_mesh_control(recipe.get(key), default) and all(
+            _is_default_mesh_control(block[alias], default)
+            for block in global_controls for alias in aliases
+            if block.get(alias) is not None
+        ):
+            allowed_keys.add(key)
+
     unsupported = sorted(str(key) for key in recipe if key not in allowed_keys)
     body_hmax = _coerce_positive_float(recipe.get("maximum_element_size"))
     alias_hmax = _coerce_positive_float(recipe.get("hmax"))
