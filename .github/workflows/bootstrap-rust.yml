@@ -68,6 +68,14 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::coordinator_journal_is_contiguous_idempotent_and_terminal_fenced -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib tests::accepted_task_stop_is_durable_idempotent_and_terminal_after_stopped_event -- --exact
 
+      - name: Verify writer lease publication and bounded API logging
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::nested_leases_publish_the_owner_only_at_the_outer_boundary -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::explicit_writer_finish_reports_failed_durable_publication -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api log_filter_tests::rust_log_sets_the_level_and_unusable_values_keep_info -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api log_filter_tests::verbose_switch_enables_only_the_live_sync_target -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::warning_throttle_admits_each_key_once_per_interval_and_counts_repeats -- --exact
+
       - name: Verify live spatial fields are captured on demand
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_live_demand::tests::worker_demand_defaults_to_m_and_can_clear_requested_fields -- --exact
