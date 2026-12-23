@@ -110,6 +110,47 @@ describe("skyrmion report", () => {
     }
   });
 
+  it("separates nearby charge and energy ticks and leaves room for their labels", () => {
+    const report = parseSamples([
+      { ...SAMPLE, q: -1.0000299862030126, energy_J: -9.295390173898509e-16 },
+      { ...SAMPLE, time_s: 1e-9, q: -1.0000283, energy_J: -9.29525e-16 },
+      { ...SAMPLE, time_s: 2e-9, q: -1.0000267592523044, energy_J: -9.295145083659026e-16 },
+    ]);
+    const palette = {
+      accent: "blue", series: ["blue"], textSecondary: "black", borderControl: "gray",
+      borderSubtle: "gray", tooltipBackground: "white", textPrimary: "black", monoFontFamily: "monospace",
+    } as unknown as ResolvedChartThemePalette;
+    for (const view of ["charge", "energy"] as const) {
+      const option = buildSkyrmionChartOption(buildSkyrmionPlotData(report, view), palette);
+      const chart = echarts.init(null, undefined, { renderer: "svg", ssr: true, width: 640, height: 290 });
+      try {
+        chart.setOption(option);
+        const svg = chart.renderToSVGString();
+        const labels = [...svg.matchAll(/<text[^>]*text-anchor="end"[^>]*>([^<]*)<\/text>/g)].map((match) => match[1]!);
+        expect(labels.length).toBeGreaterThan(3);
+        expect(new Set(labels).size).toBe(labels.length);
+        const yAxis = option.yAxis as { nameGap: number };
+        const grid = option.grid as { left: number };
+        expect(yAxis.nameGap).toBeGreaterThanOrEqual(Math.max(...labels.map((label) => label.length)) * 7 + 12);
+        expect(grid.left).toBeGreaterThanOrEqual(yAxis.nameGap + 20);
+      } finally {
+        chart.dispose();
+      }
+    }
+  });
+
+  it("retains nearby charge and energy values in the sample table", () => {
+    const charge = [-1.0000299862030126, -1.0000267592523044];
+    const energy = [-9.295390173898509e-16, -9.295145083659026e-16];
+    for (const values of [charge, energy]) {
+      const labels = values.map((value) => formatSkyrmionNumber(value));
+      expect(new Set(labels).size).toBe(values.length);
+      labels.forEach((label, index) => {
+        expect(Math.abs(Number(label) / values[index]! - 1)).toBeLessThan(1e-11);
+      });
+    }
+  });
+
   it("keeps charge and energy independent of tracking status and does not invent missing values", () => {
     const report = parseSamples([
       { ...SAMPLE, status: "under_resolved", x_m: null, y_m: null, energy_J: null },
@@ -128,6 +169,6 @@ describe("skyrmion report", () => {
     expect(yAxis.scale).toBe(true);
     expect(yAxis.axisLabel.formatter(2e-20)).toBe("2e-20");
     expect(formatSkyrmionNumber(null)).toBe("—");
-    expect(formatSkyrmionNumber(2e-20)).toBe("2.0000e-20");
+    expect(formatSkyrmionNumber(2e-20)).toBe("2e-20");
   });
 });

@@ -6,8 +6,7 @@ export const SKYRMION_REPORT_SCHEMA = "fullmag.skyrmion.v1";
 export const SKYRMION_MAX_SAMPLES = 100_000;
 export const SKYRMION_MAX_FILE_BYTES = 32 * 1024 * 1024;
 
-const AXIS_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 4 });
-const SAMPLE_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 8 });
+const SAMPLE_NUMBER_FORMAT = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 12 });
 
 const STATUSES = ["ok", "topology_lost", "under_resolved", "invalid"] as const;
 export type SkyrmionStatus = (typeof STATUSES)[number];
@@ -188,18 +187,28 @@ export function buildSkyrmionPlotData(report: SkyrmionReport, view: SkyrmionView
   return { xLabel, yLabel, series, gapCount };
 }
 
-function formatSkyrmionAxisNumber(value: number): string {
+function formatExponential(value: number, fractionDigits: number): string {
+  return value.toExponential(fractionDigits)
+    .replace(/(\.\d*?[1-9])0+e/, "$1e")
+    .replace(/\.0+e/, "e")
+    .replace(/e([+-])0+(\d+)/, "e$1$2");
+}
+
+function formatSkyrmionAxisNumber(value: number, significantDigits: number): string {
+  if (!Number.isFinite(value)) return "";
   if (value === 0) return "0";
   if (Math.abs(value) < 0.001 || Math.abs(value) >= 1e5) {
-    return value.toExponential(2).replace(/\.?0+e/, "e").replace(/e([+-])0+(\d+)/, "e$1$2");
+    return formatExponential(value, significantDigits - 1);
   }
-  return AXIS_NUMBER_FORMAT.format(value);
+  return Number(value.toPrecision(significantDigits)).toString();
 }
 
 interface AxisScale {
   readonly divisor: number;
   readonly label: string;
   readonly includeZero: boolean;
+  readonly significantDigits: number;
+  readonly tickLabelCharacters: number;
 }
 
 // ECharts rounds tick intervals in decimal space. Normalize very small
@@ -225,8 +234,20 @@ function skyrmionAxisScale(plot: SkyrmionPlotData, dimension: 0 | 1, label: stri
     const unit = /^(.*) \(([^()]*)\)$/.exec(label);
     scaledLabel = unit ? `${unit[1]} (10^${exponent} ${unit[2]})` : `${label} (×10^${exponent})`;
   }
-  const includeZero = Number.isFinite(magnitude) && magnitude > 0 && (max - min) / magnitude < 1e-12;
-  return { divisor, label: scaledLabel, includeZero };
+  const relativeSpan = magnitude > 0 ? (max - min) / magnitude : 0;
+  const includeZero = Number.isFinite(magnitude) && magnitude > 0 && relativeSpan < 1e-12;
+  // Resolve adjacent ticks for narrow ranges around a nonzero baseline.
+  const significantDigits = magnitude === 0 || includeZero || !Number.isFinite(relativeSpan) || relativeSpan >= 1
+    ? 4
+    : Math.max(4, Math.min(15, Math.ceil(-Math.log10(relativeSpan)) + 2));
+  const tickLabelCharacters = Number.isFinite(magnitude)
+    ? Math.max(
+      significantDigits + 3,
+      formatSkyrmionAxisNumber(min / divisor, significantDigits).length + 1,
+      formatSkyrmionAxisNumber(max / divisor, significantDigits).length + 1,
+    )
+    : 7;
+  return { divisor, label: scaledLabel, includeZero, significantDigits, tickLabelCharacters };
 }
 
 export function buildSkyrmionChartOption(
@@ -247,7 +268,8 @@ export function buildSkyrmionChartOption(
       color: palette.textSecondary,
       fontFamily: palette.monoFontFamily,
       fontSize: 10,
-      formatter: formatSkyrmionAxisNumber,
+      formatter: (value: number) => formatSkyrmionAxisNumber(value, scale.significantDigits),
+      hideOverlap: true,
     },
     nameTextStyle: { color: palette.textSecondary, fontSize: 11 },
   });
@@ -283,6 +305,7 @@ export function buildSkyrmionChartOption(
       chartSeries.push({ name: series.name, type: "scatter", symbolSize: 5, itemStyle: { color }, data: isolated });
     }
   });
+  const yNameGap = Math.max(54, yScale.tickLabelCharacters * 7 + 12);
   return {
     animation: false,
     backgroundColor: "transparent",
@@ -296,9 +319,14 @@ export function buildSkyrmionChartOption(
       borderColor: palette.borderControl,
       textStyle: { color: palette.textPrimary, fontFamily: palette.monoFontFamily, fontSize: 11 },
     },
-    grid: { left: 88, right: 24, top: plot.series.length > 1 ? 32 : 20, bottom: 44 },
+    grid: {
+      left: Math.max(88, yNameGap + 20),
+      right: Math.max(24, Math.ceil(xScale.tickLabelCharacters * 7 / 2) + 8),
+      top: plot.series.length > 1 ? 32 : 20,
+      bottom: 44,
+    },
     xAxis: axis(xScale, 28),
-    yAxis: axis(yScale, 54),
+    yAxis: axis(yScale, yNameGap),
     series: chartSeries,
   };
 }
@@ -307,7 +335,7 @@ export function formatSkyrmionNumber(value: number | null, factor = 1): string {
   if (value === null || !Number.isFinite(value * factor)) return "—";
   const scaledValue = value * factor;
   if (scaledValue !== 0 && (Math.abs(scaledValue) < 0.001 || Math.abs(scaledValue) >= 1e6)) {
-    return scaledValue.toExponential(4);
+    return formatExponential(scaledValue, 11);
   }
   return SAMPLE_NUMBER_FORMAT.format(scaledValue);
 }
