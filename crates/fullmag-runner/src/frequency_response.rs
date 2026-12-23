@@ -8295,10 +8295,13 @@ mod tests {
         for (ku, air_ms) in [(2.5e4, 1.), (-2.5e4, 0.)] {
             plan.material.ms_field.as_mut().unwrap()[2] = air_ms;
             plan.material.uniaxial_anisotropy = Some(ku);
-            assert!(super::production_gpu_frequency_response_rejection_reason(&plan).is_none());
+            let mut gpu_plan = plan.clone();
+            gpu_plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
             let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+            let gpu = super::build_native_production_gpu_payload(&gpu_plan).unwrap();
             let expected = 2. * ku / (4e-7 * std::f64::consts::PI * 4e5);
             assert!((payload.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
+            assert!((gpu.uniaxial_anisotropy_field_a_per_m - expected).abs() < 1e-8);
             let field = payload.internal_longitudinal_field(None).unwrap();
             assert_eq!(field.len(), 4);
             assert!(field.iter().all(|v| (v - expected).abs() < 1e-8));
@@ -8307,8 +8310,10 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         for exchange in [false, true] {
             plan.enable_exchange = exchange;
+            let mut gpu_plan = plan.clone();
+            gpu_plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
             assert!(super::build_native_production_cpu_payload(&plan).is_none());
-            assert!(super::build_native_production_gpu_payload(&plan).is_none());
+            assert!(super::build_native_production_gpu_payload(&gpu_plan).is_none());
             let err = super::execute_fem_frequency_response_validation(&plan, output.path(), None, None)
                 .expect_err("variable magnetic Ms with scalar Ku1 must fail before dispatch");
             assert!(err.message.contains("uniform magnetic Ms"), "{}", err.message);
