@@ -100,7 +100,8 @@ magnetyzacji i nie zawiera historii integratora.
 ### Skrypt bez żądania zapisu
 
 Zwykły Run/Relax bez `save`, `tableautosave`, `autosave`, zapisu stanu ani
-analizy niczego nie zostawia na dysku. Uruchomienie `--headless` bez
+analizy niczego nie zostawia na dysku, także gdy skrypt ustawia katalog przez
+`study.storage(output_dir=...)`. Uruchomienie `--headless` bez flag
 `--output-dir` i `--temp-dir` dostaje prywatny katalog roboczy: w `/dev/shm`
 albo w systemowym katalogu tymczasowym, gdy jest tam co najmniej 8 GiB wolnego
 miejsca, w innym razie obok skryptu. Fullmag usuwa go po zakończeniu, także po

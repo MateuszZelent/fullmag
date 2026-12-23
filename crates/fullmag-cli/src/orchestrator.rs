@@ -234,12 +234,14 @@ fn prepare_script_output_storage(
     if let Some(existing_output) = args.existing_output {
         settings.existing_output = existing_output.into();
     }
+    // `study.storage(...)` only says where and how to save, so on its own it
+    // keeps nothing. A folder on the command line asks for the result files.
     // A Control Room session may ask for output later and an attached run
     // belongs to another process, so both keep their result folder.
     let unsaved = if args.headless
         && !args.checkpoint_only
-        && settings.output_dir.is_none()
-        && settings.temp_dir.is_none()
+        && args.output_dir.is_none()
+        && args.temp_dir.is_none()
         && std::env::var_os("FULLMAG_ATTACHED_SESSION_ID").is_none()
         && !script_requests_output(config)
     {
