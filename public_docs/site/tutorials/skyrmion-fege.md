@@ -38,7 +38,7 @@ and open it in **Analyze Studio → Skyrmion report → Open report**.
 [Song et al., Nature Communications 15, 5614 (2024)](https://doi.org/10.1038/s41467-024-49976-6)
 used Lorentz transmission electron microscopy to locate individual skyrmions
 between pulses. Figure 2a shows one sequence at $8.47\times10^{10}$ A/m².
-The high-current point in **Fig. 2b** is at a slightly different current.
+The text describing **Fig. 2b** gives an approximate high-current value.
 At about $8.69\times10^{10}$ A/m² the measured speed reaches about 50 m/s.
 Over a 5 ns pulse that corresponds to about **250 nm**. The authors fitted
 positions over 15–30 pulses at 95 K and used 234 mT for most measurements.
@@ -309,8 +309,7 @@ duration. This is 75% below the experimental estimate of 50 m/s and outside
 our 20% comparison tolerance. The final nanosecond adds 1.44 nm. That passes
 the 2 nm screening check, yet the core is still 5.25 nm off centre and keeps
 moving at about 1.44 m/s. A longer observation is needed to establish a
-plateau. The simulation reproduces the direction of motion and continued
-travel after switch-off. It does not reproduce the measured speed.
+plateau. Section 5 tests the longer window and compares a full current series with the experiment.
 
 ### Compare two currents at the same field
 
@@ -354,3 +353,217 @@ point is about 50 m/s. A similar slope alone cannot establish agreement
 with that point. To measure a comparable slope, fit several current densities in
 the flow regime at the experimental field, check convergence in space and
 time and repeat over pinning configurations.
+
+## 5. Compare Fullmag with the simulations and the experiment
+
+Song et al. used [MicroMagnetic.jl](https://arxiv.org/abs/2406.16064) for
+Fig. 3 and Supplementary Fig. 8. We ran the cases below in **Fullmag FDM
+on a GPU in double precision**. The MuMax3 name in the input selects a
+Zhang–Li torque convention. No MuMax3 run is part of this comparison.
+
+### Follow the core across a periodic boundary
+
+At 234 mT we extended the observation to 125 ns. To reduce the cost, the
+period along the track is 200 nm. The displacements on this track and the
+1 µm reference differ by less than 0.001 nm at 5, 10 and 15 ns.
+The core now crosses the end of the grid. The analysis places the cut
+opposite the core and includes the plaquettes across the original seam.
+Use `--unwrap-x` only for a single down core moving less than half the
+period between frames. Coarser sampling can hide a crossing.
+
+Run the following from the repository root with the same Docker setup as
+in section 2. Change the port to match your workspace. The generator needs
+`skyrmion_fege.py` beside it and creates a fresh directory for each case.
+
+```bash
+python3 examples/prepare_fege_validation.py long2
+just docker-dev-script examples/fege_validation/long2/long2.py "$PWD" 3497
+python3 examples/analyze_skyrmion_fege.py examples/fege_validation/long2/long2.zarr --unwrap-x
+python3 examples/verify_fege_fields.py examples/fege_validation/long2/long2.zarr
+```
+
+Open the {download}`long track report <../_static/tutorials/skyrmion-fege/long2.skyrmion.json>`
+in Analyze Studio. The core travels **181.34 nm** in 125 ns. It moves
+21.54 nm during the final 25 ns and remains 3.06 nm off centre.
+The ratio of 181.34 nm to the pulse duration gives 36.27 m/s. This value
+still depends on the observation window.
+
+To estimate the missing distance, use the clean-track model from
+[Supplementary Note II](https://pmc-oa-opendata.s3.amazonaws.com/PMC11224351.1/41467_2024_49976_MOESM1_ESM.pdf).
+Let $z=|y(t)-y(0)|$ denote the transverse offset. In a harmonic edge
+potential the rigid core returns exponentially. With no longitudinal
+pinning force the distance still to travel is proportional to $z$.
+
+$$
+z(t)=z(5)\exp[-(t-5)/\tau],\qquad
+d(t)+s z(t)=d_\infty,\qquad s=\frac{|G|}{\alpha D_{xx}}.
+$$
+
+Times here are in ns. A fit of $d$ against $z$ and $\log z$ against time
+using only the 5–15 ns samples of the 1 µm run predicted 182.39 nm at
+125 ns. The error is 1.05 nm. A fit over 5–125 ns gives $\tau=204$ ns
+and an extrapolated 348.54 nm, or 69.71 m/s. The fitted return time at
+234 mT is much longer than the 24.5 ns quoted at **100 mT** in the
+supplement. The extrapolation assumes a return to the original centreline.
+
+### Compare with the authors' micromagnetic trajectory
+
+Keep the 1 µm pilot at 150 mT and 57 GA/m². Place 1,000 single-cell
+defects at least 15 nm apart in three dimensions, including across the
+periodic boundary. The generator uses seed 2024. The paper does not give
+the positions, density or size of the defects. Its Fig. 3 caption and
+Methods differ by a factor of ten in anisotropy strength. We interpret
+both as energy densities and test the same map at each strength.
+To add $+Km_z^2$ set `Ku1 = -K` on those cells.
+
+```{figure} ../_static/tutorials/skyrmion-fege/pinning.png
+:alt: The weak-disorder trajectory peaks and reverses as in Song et al. Fig. 3c. The clean track keeps moving forward.
+:width: 690px
+
+One 5 ns pulse at 150 mT. Circles are readings of the published simulation.
+Lines are Fullmag results with 5 nm cells. The paper used 2 nm cells.
+```
+
+| Longitudinal motion | Paper, Fig. 3c | Fullmag, clean | Fullmag, 20 kJ/m³ |
+|---|---:|---:|---:|
+| At switch-off | ≈40 nm | 36.30 nm | 35.11 nm |
+| Maximum in the window | ≈150 nm | 200.50 nm | 153.49 nm |
+| At 125 ns | ≈129 nm | 200.50 nm | 133.71 nm |
+| Mean absolute error over 25 times | — | 31.41 nm | 10.24 nm |
+
+Open the {download}`20 kJ/m³ report <../_static/tutorials/skyrmion-fege/pin20.skyrmion.json>`
+and look for the reversal near 65 ns. The peak comes about 10 ns early.
+The 3.42 nm transverse shift at switch-off falls short of the roughly
+5 nm in the paper. This is a partial reproduction of the simulated path.
+A single defect map cannot establish the disorder statistics of the device.
+
+
+The stronger 200 kJ/m³ case needed longer relaxation. Its
+{download}`converged run <../_static/tutorials/skyrmion-fege/pin200relaxed.skyrmion.json>`
+ends 20.72 nm behind the starting position. Both runs preserve the core.
+The anisotropy choice changes the direction of the net shift in this example.
+
+### Check the same disorder against two more currents
+
+Keep the weaker map, change the current to 9.5 and 38 GA/m², and record
+150 ns. These are the two cases in Supplementary Fig. 8. We use 150 mT
+as in the main simulation. Both trajectories disagree with the published
+ones despite the agreement at 57 GA/m².
+
+```{figure} ../_static/tutorials/skyrmion-fege/supplement.png
+:alt: At low current Fullmag ends about 37 nm behind the starting point. At higher current it overshoots the published trajectory.
+:width: 690px
+
+Circles show the authors’ simulations at 5 ns intervals after switch-off.
+The same defect map is used in both Fullmag runs.
+```
+
+| Current (GA/m²) | Fig. S8 at 150 ns (nm) | Fullmag at 150 ns (nm) | Mean absolute error, 10–150 ns (nm) |
+|---:|---:|---:|---:|
+| {download}`9.5 <../_static/tutorials/skyrmion-fege/s8a.skyrmion.json>` | ≈0 | −36.87 | 32.46 |
+| {download}`38 <../_static/tutorials/skyrmion-fege/s8b.skyrmion.json>` | ≈36 | 78.85 | 45.60 |
+
+The {download}`zero-current control <../_static/tutorials/skyrmion-fege/s8zero.skyrmion.json>`
+drifts by at most 0.46 nm. Matching one trajectory does not identify a
+unique arrangement of defects. The original map and a resolution study
+at fixed physical defect volume would help distinguish these effects.
+
+### Compare speeds at the experimental field
+
+The drift velocity in Supplementary Note I, Eq. 2, uses $g=2$ here.
+For that convention we pass `degree = 0.7 * (1 + 0.1336**2)` to the
+MuMax-compatible operator. The physical polarization stays 0.7.
+The conversion increases the 5 ns shift at 86.9 GA/m² from 47.34 to
+48.18 nm. A separate two-step test compares the GPU change in each
+cell against an independent Gilbert calculation. Its relative L₂ errors
+are $3.29\times10^{-8}$ with current and $2.65\times10^{-7}$ without.
+
+For each current we measured the centre of the reversed core through
+the thickness with weight $\max(-m_z,0)$. We integrated
+$\mathbf m\cdot(\partial_x\mathbf m\times\partial_y\mathbf m)$ and
+$|\partial_x\mathbf m|^2$ on the initial grid for the ratio $|G|/D_{xx}$.
+Adding $s z(5)$ to the measured shift then estimates the full clean-track
+travel. This projection assumes rigid translation. The middle-plane
+displacements below come directly from the topological tracking reports.
+
+| Current (GA/m²) | 5 ns (nm) | 15 ns (nm) | Projected clean speed (m/s) |
+|---:|---:|---:|---:|
+| {download}`57.0 <../_static/tutorials/skyrmion-fege/song57.skyrmion.json>` | 31.57 | 41.13 | 46.42 |
+| {download}`70.0 <../_static/tutorials/skyrmion-fege/song70.skyrmion.json>` | 38.79 | 50.64 | 56.67 |
+| {download}`86.9 <../_static/tutorials/skyrmion-fege/song2.skyrmion.json>` | 48.18 | 63.15 | 70.62 |
+
+```{figure} ../_static/tutorials/skyrmion-fege/validation.png
+:alt: The disordered track passes 250 nm while the core is still moving. A negative speed offset brings the projected clean slope close to the high-current measurements.
+:width: 690px
+
+Panel A compares the original clean runs with a separate disordered run at
+86.9 GA/m² using the converted torque convention. Panel B uses the
+converted convention. Open circles set the offset, diamonds test it,
+and the star comes from a fit to the 17 positions in Fig. 2a.
+```
+
+A line through the origin for the three projections gives
+$8.12\times10^{-10}$ m³/(A·s), about 1.5% above the slope in Fig. 2c.
+At 86.9 GA/m² the clean projection is **too fast**. To quantify that
+difference we kept the slope fixed and fitted one constant offset
+using 31 visible markers from 55 to below 78 GA/m² in Fig. 2b.
+
+$$
+v\;(\mathrm{m/s})=0.81204\,J\;(\mathrm{GA/m^2})-22.16.
+$$
+
+This calibrated flow model predicts **48.41 m/s** at 86.9 GA/m².
+Across the seven visible points at or above 80 GA/m² the mean absolute
+error is **3.30 m/s** and the largest relative error is 11.9%.
+At 84.7 GA/m² the prediction is 46.62 m/s compared with 53.22 m/s from
+the 16-pulse sequence in Fig. 2a. The split is retrospective. The offset absorbs
+unmodelled effects and cannot identify the pinning force. Do not use
+this line to predict the depinning threshold.
+
+### Does the simulated core stop at 250 nm?
+
+The {download}`direct 234 mT run <../_static/tutorials/skyrmion-fege/prepared2.skyrmion.json>`
+uses 200 single-cell defects on a 200 nm period, 2 nm cells and
+200 kJ/m³. The seed starts near a local minimum of the static defect
+energy. We translated the periodic map by six cells to put that minimum
+under the seed. The relaxed state met the 10 µT torque criterion. A
+15 ns zero-current interval then gave 0.25 nm of drift. The maximum
+torque rose to 45 µT just before the pulse. The initial state still
+evolved slightly.
+
+The core travels 48.90 nm during the pulse, 198.08 nm by 125 ns and
+273.18 nm by 245 ns. Dividing the last distance by 5 ns gives 54.64 m/s.
+The last 60 ns add 32.50 nm, about 12% of the final reading. This fails
+our 5% settling check. Passing through 250 nm does **not** establish a
+steady displacement per pulse. The measured multi-pulse speed remains
+unverified by direct simulation.
+
+To repeat this run, substitute `prepared2` for `long2` in the commands
+above. The report starts at current switch-on. The field checks include
+the preceding drift interval. The manifest also retains two diagnostic
+runs, `pin200` and `pinned2`, which missed the relaxation tolerance.
+
+### Reproduce the comparison
+
+{download}`Input generator <../../../examples/prepare_fege_validation.py>` ·
+{download}`Field checks <../../../examples/verify_fege_fields.py>` ·
+{download}`Digitizer <../../../examples/digitize_fege.py>` ·
+{download}`Comparison <../../../examples/compare_skyrmion_fege.py>` ·
+{download}`Plot script <../../../examples/plot_fege_validation.py>`
+
+The {download}`figure readings <../_static/tutorials/skyrmion-fege/song-figures.json>`
+come from [Song et al. (2024)](https://doi.org/10.1038/s41467-024-49976-6)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Overlapping markers can hide observations. The plots use digitized
+coordinates, with no reconstructed experimental error bars.
+The {download}`run manifest <../_static/tutorials/skyrmion-fege/validation.json>`
+records the inputs, run IDs, execution modes, checksums and field checks.
+To export your own generated runs, pass `--export my_reports` to
+`verify_fege_fields.py`. Use one folder for the series. The commands
+below use the published reports in the checkout. They need NumPy for
+the comparison and Matplotlib for the figures.
+
+```bash
+python3 examples/compare_skyrmion_fege.py
+python3 examples/plot_fege_validation.py
+```

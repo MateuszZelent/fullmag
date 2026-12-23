@@ -47,3 +47,37 @@ def test_projected_distance_wraps_the_crossing_in_the_drive():
     start = dict(core_x_mod_nm=20, core_y_nm=50, G_over_alpha_Dxx=50)
     switch = dict(core_x_mod_nm=175, core_y_nm=45)
     assert MODEL["projected_distance"]([start, switch]) == pytest.approx(295)
+
+
+def test_public_reports_match_inputs_and_manifest():
+    import hashlib
+
+    cases = runpy.run_path(str(ROOT / "examples" / "prepare_fege_validation.py"))
+    manifest = MODEL["read"](DATA, "validation.json")
+    assert set(manifest) == set(cases["CASES"])
+    assert {k for k, v in manifest.items() if not v["relaxation_pass"]} == {"pin200", "pinned2"}
+    assert manifest["prepared2"]["drift"]["max_drift_nm"] < 2
+    for name, run in manifest.items():
+        spec = cases["CASES"][name]
+        assert spec == run["inputs"]
+        script = cases["render"](name, **spec).encode()
+        assert hashlib.sha256(script).hexdigest() == run["script_sha256"]
+        assert run["resolved"]["device"] == run["requested"]["device"] == "gpu"
+        assert run["resolved"]["precision"] == "double"
+        for frame in run["fields"]:
+            assert abs(frame["energy_error_J"]) < 1e-27
+            if "rhs_relative_L2" in frame:
+                assert frame["rhs_relative_L2"] < 1e-5
+        if not spec.get("probe"):
+            report = (DATA / f"{name}.skyrmion.json").read_bytes()
+            assert hashlib.sha256(report).hexdigest() == run["report_sha256"]
+            clock, _, _ = MODEL["trace"](DATA, name)
+            assert clock[-1] == pytest.approx(spec["end_ns"], abs=0.001)
+    result = MODEL["comparison"](DATA)
+    assert result["flow"]["test_max_relative"] < 0.2
+    assert abs(result["flow"]["text_86_9_m_s"] / 50 - 1) < 0.2
+    assert abs(result["flow"]["fig2a_predicted_m_s"] / result["flow"]["fig2a_measured_m_s"] - 1) < 0.2
+    assert result["fig3c"]["pin20"]["mae_nm"] < result["fig3c"]["recovery5"]["mae_nm"]
+    # The published direct observation is still transient.
+    t, d, _ = MODEL["trace"](DATA, "prepared2")
+    assert (d[-1] - np.interp(t[-1] - 60, t, d)) / d[-1] > 0.05

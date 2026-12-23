@@ -18,7 +18,8 @@ def test_frozen_inputs_and_reproducible_controls(key, tmp_path):
     with pytest.raises(FileExistsError):
         GEN["prepare"](key, tmp_path)
     loaded = fm.load_problem_from_script(script, lightweight_assets=True)
-    relax, drive, free = [s for s in loaded.stages if s.action is None]
+    stages = [s for s in loaded.stages if s.action is None]
+    relax, drive, free = stages[0], stages[-2], stages[-1]
     ir = drive.problem.to_ir(include_geometry_assets=False)
     assert ir["pbc"]["axes"] == ["periodic", "open", "open"]
     stt = ir["spin_torque_modules"][0]
@@ -33,8 +34,13 @@ def test_frozen_inputs_and_reproducible_controls(key, tmp_path):
     else:
         assert drive.default_until_seconds == 5e-9
         assert free.default_until_seconds * 1e9 == pytest.approx(spec["end_ns"] - 5)
-    if spec.get("bb"):
-        assert relax.problem.to_ir(include_geometry_assets=False)["study"]["algorithm"] == "projected_gradient_bb"
+    if spec.get("pin_shift"):
+        assert [s.stage_id for s in stages] == ["relax", "drift", "pulse", "free"]
+        drift = stages[1]
+        assert drift.default_until_seconds == 15e-9
+        modules = drift.problem.to_ir(include_geometry_assets=False)["physics_graph"]["modules"]
+        assert modules[-1]["activation"] == "inactive"
+        assert ir["physics_graph"]["modules"][-1]["activation"] == "active"
         assert drive.autosave.to_ir()["fields"][0]["every_seconds"] == 5e-9
         free_every = free.autosave.to_ir()["fields"][0]["every_seconds"]
         assert free_every * 1e9 == pytest.approx(spec.get("free_stride_ns", 5))

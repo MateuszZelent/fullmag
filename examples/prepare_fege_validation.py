@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-def defect_indices(cell_nm=5) -> list[int]:
+def defect_indices(cell_nm=5, shift=0) -> list[int]:
     """Hard-core rejection sampling with minimum spacing 15 nm."""
     nx, ny, nz, count = {5: (200, 20, 30, 1000), 2: (100, 50, 75, 200)}[cell_nm]
     rng = random.Random(2024)
@@ -20,18 +20,18 @@ def defect_indices(cell_nm=5) -> list[int]:
                for a, b, c in sites):
             sites.append((x, y, z))
             if len(sites) == count:
-                return sorted((c * ny + b) * nx + a for a, b, c in sites)
+                return sorted((c * ny + b) * nx + (a + shift) % nx for a, b, c in sites)
     raise RuntimeError("Could not place all defects")
 
 
-def disorder(strength: float, cell_nm: float) -> str:
+def disorder(strength: float, cell_nm: float, shift: int) -> str:
     # Freeze the exact sample in the input, independent of the runtime RNG.
     return f"""
 # The paper adds +K*mz**2. Fullmag uses -Ku1*mz**2.
 track.Ku1 = 0.0
 track.anisU = (0.0, 0.0, 1.0)
 pinning = [0.0] * {120000 if cell_nm == 5 else 375000}
-for site in {defect_indices(cell_nm)}:
+for site in {defect_indices(cell_nm, shift)}:
     pinning[site] = {-strength!r}
 track.set_material_field("Ku1", fm.fields.sampled(
     asset_id="fege_pins", component_count=1, location="cell",
@@ -42,7 +42,7 @@ track.set_material_field("Ku1", fm.fields.sampled(
 
 def render(name: str, *, length_nm: int, cell_nm: float, current: float,
            field: float, end_ns: int, song: bool, pinning: float = 0.0,
-           probe: bool = False, relax_steps: int = 100000, bb: bool = False,
+           probe: bool = False, relax_steps: int = 100000, pin_shift: int = 0,
            free_stride_ns: int = 5) -> str:
     """Keep the original stages and physics; freeze all switches for provenance."""
     template = (HERE / "skyrmion_fege.py").read_text(encoding="utf-8")
@@ -55,9 +55,15 @@ def render(name: str, *, length_nm: int, cell_nm: float, current: float,
         body = body.replace("t_sampl=SAMPLE_PERIOD", "t_sampl=period")
         body = body.replace("every=SAMPLE_PERIOD", "every=period")
         body = body.replace('stage_id="free"))', f'stage_id="free"), period={free_stride_ns}e-9)')
-    if bb:
-        body = body.replace('algorithm="llg_overdamped", dt=0.5 * DT_MAX,',
-                            'algorithm="projected_gradient_bb",')
+    if pin_shift:
+        # Keep the torque off for a recorded 15 ns drift check before the pulse.
+        begin = body.index("# Each physical stage")
+        end = body.index("sample_dynamics(study.stages.add_run(PULSE")
+        sampling = body[begin:end]
+        body = body[:begin] + body[end:]
+        enable = body.index("study.stages.set_spin_torque_enabled(\n    module_id=\"fege_zhang_li\", enabled=True")
+        body = (body[:enable] + sampling +
+                'sample_dynamics(study.stages.add_run(15e-9, stage_id="drift"))\n' + body[enable:])
     if relax_steps != 100000:
         if body.count("max_steps=100000") != 1:
             raise ValueError("Check the relaxation stage in the template")
@@ -73,7 +79,7 @@ def render(name: str, *, length_nm: int, cell_nm: float, current: float,
             raise ValueError("Check the geometry block in the template")
         if (length_nm, cell_nm) not in ((1000, 5), (200, 2)):
             raise ValueError("Unknown lattice for the fixed map")
-        body = body.replace("# Positive bulk", disorder(pinning, cell_nm) + "\n# Positive bulk")
+        body = body.replace("# Positive bulk", disorder(pinning, cell_nm, pin_shift) + "\n# Positive bulk")
     # Match Supplementary Note I, Eq. 2 with g=2 when requested.
     degree = 0.7 * (1 + 0.1336**2) if song else 0.7
     if body.count("degree=0.7,") != 1:
@@ -100,12 +106,14 @@ SONG = dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=15, s
 CASES = {
     "song57": dict(SONG, current=5.7e10),
     "song70": dict(SONG, current=7e10),
-    "pinnedZero": dict(SONG, current=0.0, pinning=2e5, bb=True),
-    "pinnedBB": dict(SONG, pinning=2e5, end_ns=245, bb=True, free_stride_ns=15),
+    # Move the nearest minimum of the static defect potential to the seed.
+    "prepared2": dict(SONG, pinning=2e5, end_ns=245, pin_shift=6,
+                      relax_steps=2000000, free_stride_ns=15),
     "pinned2": dict(SONG, pinning=2e5, end_ns=245, relax_steps=500000),
     # Two 10 fs steps for an independent pointwise LLG check, torque on then off.
     "rhs2": dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=0, song=True, probe=True),
     "pin20": dict(**PILOT, pinning=2e4),
+    "s8zero": dict(PILOT, pinning=2e4, current=0.0, end_ns=150),
     "s8a": dict(PILOT, pinning=2e4, current=9.5e9, end_ns=150),
     "s8b": dict(PILOT, pinning=2e4, current=3.8e10, end_ns=150),
     "pin200": dict(**PILOT, pinning=2e5),

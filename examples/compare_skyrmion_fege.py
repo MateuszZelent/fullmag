@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 
 
+DEFAULT_REPORTS = Path(__file__).resolve().parents[1] / "public_docs/site/_static/tutorials/skyrmion-fege"
+
+
 def read(folder, name):
     return json.loads((folder / name).read_text(encoding="utf-8"))
 
@@ -115,6 +118,6 @@ def comparison(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="directory with reports, validation.json and song-fig2.json")
+    parser.add_argument("folder", type=Path, nargs="?", default=DEFAULT_REPORTS, help="directory with reports, validation.json and song-fig2.json")
     args = parser.parse_args()
     print(json.dumps(comparison(args.folder), indent=2, allow_nan=False))

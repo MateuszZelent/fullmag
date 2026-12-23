@@ -21,7 +21,7 @@ MS, A, D = 384e3, 3.25e-12, 0.583e-3
 ALPHA, BETA = 0.0167, 0.1336
 
 
-def bonds(m, h, field, pinning=0.0):
+def bonds(m, h, field, pinning=0.0, pin_shift=0):
     """Sum each bond once and differentiate with respect to both spins."""
     exchange, dmi = 0.0, 0.0
     effective = np.zeros_like(m)
@@ -53,7 +53,7 @@ def bonds(m, h, field, pinning=0.0):
     if pinning:
         if m.shape not in ((3, 30, 20, 200), (3, 75, 50, 100)):
             raise ValueError("Wrong grid for pinning")
-        indices = defect_indices(round(h * 1e9))
+        indices = defect_indices(round(h * 1e9), pin_shift)
         mz = m[2].ravel()[indices]
         anisotropy = pinning * h**3 * (mz @ mz)
         effective[2].flat[indices] -= 2 * pinning / MS * mz
@@ -90,7 +90,7 @@ def shape(m, h):
     }
 
 
-def audit(root: Path, field: float, *, pinning=0.0, probe=False):
+def audit(root: Path, field: float, *, pinning=0.0, probe=False, pin_shift=0):
     stages = _stages(root)
     results = []
     for name in ("pulse", "free"):
@@ -114,7 +114,7 @@ def audit(root: Path, field: float, *, pinning=0.0, probe=False):
         energies = _energies(stage, times)
         for i in ([0, -1] if name == "pulse" or probe else [-1]):
             m = array[i].reshape(3, nz, ny, nx)
-            energy, effective = bonds(m, h, field, pinning)
+            energy, effective = bonds(m, h, field, pinning, pin_shift)
             torque = np.linalg.norm(np.cross(m, effective, axis=0), axis=0)
             row = dict(stage=name, sample=i, energy_error_J=energy - energies[i],
                        max_torque_T=torque.max(), **shape(m, h))
@@ -133,6 +133,29 @@ def audit(root: Path, field: float, *, pinning=0.0, probe=False):
     return results
 
 
+def drift_check(root, spec):
+    """Check the pre-pulse trajectory on exactly the state used for the drive."""
+    pulse = _stages(root)["pulse"]
+    drift, = pulse.parents[3].glob("*/main.zarr/stages/*_drift")
+    if json.loads((drift / "manifest.json").read_text())["complete"] is not True:
+        raise ValueError("Incomplete zero-current control")
+    a = zarr.open_array(str(drift / "fields/m"), mode="r")
+    first = zarr.open_array(str(pulse / "fields/m"), mode="r")[0]
+    if not np.allclose(a[-1], first, atol=1e-6, rtol=0):
+        raise ValueError("Discontinuous handoff from drift to pulse")
+    position = []
+    for i in range(len(a)):
+        m = a[i].reshape(3, 75, 50, 100)
+        if i == 0:
+            _, b = bonds(m, 2e-9, spec["field"], spec["pinning"], spec["pin_shift"])
+            torque = np.linalg.norm(np.cross(m, b, axis=0), axis=0).max()
+        centre = shape(m, 2e-9)
+        position.append([centre["core_x_mod_nm"], centre["core_y_nm"]])
+    return {"initial_torque_T": torque, "time_s": list(a.attrs["time_s"]),
+            "core_xy_nm": position,
+            "max_drift_nm": np.linalg.norm(np.asarray(position) - position[0], axis=1).max()}
+
+
 def export_run(root, folder, results):
     """Rebuild the per-run evidence and Analysis JSON in a new comparison folder."""
     key = root.stem
@@ -146,6 +169,9 @@ def export_run(root, folder, results):
     entry = dict(run_id=owner.parent.name, script_sha256=hashlib.sha256(source).hexdigest(),
                  requested=data["requested"], resolved=data["resolved"], inputs=spec, fields=results,
                  relaxation_pass=bool(results[0]["max_torque_T"] <= 1e-5))
+    if spec.get("pin_shift"):
+        entry["drift"] = drift_check(root, spec)
+        entry["relaxation_pass"] = bool(entry["drift"]["initial_torque_T"] <= 1e-5)
     folder.mkdir(parents=True, exist_ok=True)
     index = folder / "validation.json"
     runs = json.loads(index.read_text()) if index.exists() else {}
@@ -154,11 +180,17 @@ def export_run(root, folder, results):
     if not spec.get("probe"):
         report = analyze(root, unwrap_x=spec["length_nm"] == 200)
         encoded = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
-        with (folder / f"{key}.skyrmion.json").open("xb") as stream:
-            stream.write(encoded)
         entry["report_sha256"] = hashlib.sha256(encoded).hexdigest()
     runs[key] = entry
-    index.write_text(json.dumps(runs, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    payload = json.dumps(runs, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if not spec.get("probe"):
+        report_path = folder / f"{key}.skyrmion.json"
+        if not report_path.exists():
+            with report_path.open("xb") as stream:
+                stream.write(encoded)
+        elif report_path.read_bytes() != encoded:
+            raise FileExistsError(f"Different report already exists at {report_path}")
+    index.write_text(payload, encoding="utf-8")
 
 
 if __name__ == "__main__":
@@ -170,7 +202,7 @@ if __name__ == "__main__":
     specs = {**CASES, "exp2": {"field": 0.234}, "recovery5": {"field": 0.150}}
     spec = specs[key]
     rows = audit(args.result, spec["field"], pinning=spec.get("pinning", 0.0),
-                 probe=spec.get("probe", False))
+                 probe=spec.get("probe", False), pin_shift=spec.get("pin_shift", 0))
     if args.export:
         if key not in CASES:
             parser.error("--export requires an input from prepare_fege_validation.py")
