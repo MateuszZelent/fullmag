@@ -57,7 +57,7 @@ study.storage(fm.OutputStorage(
 ))
 ```
 
-Zwykłe `fullmag skrypt.py` bez ustawień zapisuje pierwsze wykonanie do `skrypt.zarr`
+Skrypt, który żąda zapisu, umieszcza pierwsze wykonanie w `skrypt.zarr`
 w katalogu skryptu. Ponowne wykonanie nie kasuje poprzednich danych: wybiera świeżą nazwę
 z identyfikatorem wykonania albo zatrzymuje się przy `existing_output="error"`.
 Dla HDF5 bez jawnej ścieżki używa katalogu `skrypt.results`; faktyczne pliki etapów mają
@@ -97,6 +97,19 @@ flagą `--output-dir`. Zapisany stan można wczytać przy użyciu
 `fm.init.load_magnetization(path, dataset="values")`. Plik zawiera wektory
 magnetyzacji i nie zawiera historii integratora.
 
+### Skrypt bez żądania zapisu
+
+Zwykły Run/Relax bez `save`, `tableautosave`, `autosave`, zapisu stanu ani
+analizy niczego nie zostawia na dysku. Uruchomienie `--headless` bez
+`--output-dir` i `--temp-dir` dostaje prywatny katalog roboczy: w `/dev/shm`
+albo w systemowym katalogu tymczasowym, gdy jest tam co najmniej 8 GiB wolnego
+miejsca, w innym razie obok skryptu. Fullmag usuwa go po zakończeniu, także po
+błędzie, i wypisuje, że wyniki nie zostały zapisane. Zabicie procesu (`SIGKILL`) może
+zostawić katalog `fullmag-unsaved-*`. Uruchomienie z Control Room zachowuje
+katalog wyników, bo użytkownik może zażądać zapisu w trakcie sesji. Badania
+modalne, odpowiedź częstotliwościowa, histereza i analizy anten same są
+żądaniem wyniku i zapisują go jak dotąd.
+
 ## Format i próbkowanie
 
 Wybrany format steruje istniejącymi writerami `StageAutosaveIR`: Zarr zapisuje tablice
@@ -105,14 +118,30 @@ Zarr v2, HDF5 zapisuje rzeczywiste datasety HDF5. HDF5 wymaga skompilowanej moż
 Nie interpretuje się rozszerzenia katalogu jako dowodu formatu danych.
 
 Jawna polityka autosave zachowuje schemat, cadence i target. Konflikt jej formatu
-z formatem projektu jest błędem. Dla nowych polityk etapów time evolution/relaxation
-powstaje primary writer przed planowaniem. Istniejące cadence pól i tabel są zachowane;
-bez cadence time evolution zapisuje pole magnetyzacji na początku i na końcu, a relaksacja
-stosuje przyjęte stany co 100 kroków oraz istniejący zapis stanu końcowego. Nie zmienia to
+z formatem projektu jest błędem. Etap time evolution/relaxation dostaje primary writer
+tylko wtedy, gdy skrypt żąda pola albo tabeli; zachowuje on ich cadence. Fullmag nie
+dodaje własnych pól, tabel ani cadence. Nie zmienia to
 kroku integratora, warunku stop ani jednostek obserwabli. Domyślny format danych nie
 ustanawia nowego zegara próbkowania dla eigensolve, frequency response ani hysteresis;
 pozostają ich odrębne kontrakty. Metadane, logi i zgodnościowe JSON/CSV nadal mogą
 współistnieć z tablicami naukowymi.
+
+### Liczba plików
+
+Liczba plików nie rośnie z liczbą zapisanych próbek:
+
+- Pole trafia do jednej tablicy etapu. Zarr grupuje próbki w chunkach do 16 MiB
+  (najwyżej 4096 próbek), HDF5 trzyma cały etap w jednym pliku `.h5`. Osobny plik
+  na próbkę powstaje tylko po jawnym `FULLMAG_ARTIFACT_FIELD_STORAGE=json|zarr`
+  oraz dla formatów i pól, których tablica etapu nie obsługuje: tekst, finite-k,
+  quasistatyczne `u`, pola transportu i pola o różnych cadence.
+- Bufory trafiają na dysk co 30 s, po zapełnieniu chunka i na końcu etapu.
+  Nagłe zabicie procesu traci najwyżej ostatni nieopróżniony bufor.
+- Checkpoint odzyskiwania solvera powstaje najwyżej co 60 s i zastępuje poprzedni.
+  Heartbeat workera trafia do dziennika najwyżej co 60 s.
+- Pola zaakceptowanych badań UI mają obiekty CAS po 8 MiB, a historia skalarów
+  strony po 4096 wierszy. Czytniki przyjmują też mniejsze, starsze porcje.
+- Pliki `accepted-observable-*.f64le` znikają po opublikowaniu pól w CAS.
 
 ## Worker, publikacja i sprzątanie
 

@@ -49,11 +49,95 @@ const DEFERRED_MESH_COMPLETION_DETAIL: &str =
 
 struct ScriptOutputStorageLease {
     lease: Option<fullmag_runner::project_storage::ProjectStorageLease>,
+    /// Private folder of a run that requested no output. It disappears with
+    /// the lease, also when the run fails.
+    unsaved: Option<UnsavedRunDirectory>,
+}
+
+/// Working files of a run whose script saves nothing.
+struct UnsavedRunDirectory(PathBuf);
+
+impl UnsavedRunDirectory {
+    /// Free space that makes a shared temporary folder safe for the working files.
+    const MIN_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+    fn create(run_id: &str, script_dir: &Path) -> Result<Self> {
+        let path = Self::parent(script_dir).join(format!(
+            "fullmag-unsaved-{run_id}-{}",
+            &fullmag_session::hex_sha256(
+                format!("{run_id}:{}:{}", std::process::id(), unix_time_millis()?).as_bytes()
+            )[..16]
+        ));
+        // `create_dir` refuses an existing folder, so only our own files are removed.
+        fs::create_dir(&path)
+            .with_context(|| format!("failed to create working folder {}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    /// RAM first, then the system temporary folder. Without room in either,
+    /// the working files go next to the script, where results would be saved.
+    fn parent(script_dir: &Path) -> PathBuf {
+        let mut candidates = vec![std::env::temp_dir()];
+        if cfg!(target_os = "linux") {
+            candidates.insert(0, PathBuf::from("/dev/shm"));
+        }
+        candidates
+            .into_iter()
+            .find(|path| {
+                fullmag_runtime_control::local_resources::available_storage_bytes(path)
+                    .is_ok_and(|free| free >= Self::MIN_FREE_BYTES)
+            })
+            .unwrap_or_else(|| script_dir.to_path_buf())
+    }
+}
+
+impl Drop for UnsavedRunDirectory {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("- warning: working folder {} was not removed: {error}", self.0.display());
+        }
+    }
+}
+
+/// Whether the script asks for any result. Plain runs and relaxations without
+/// an output, table, saved state or analysis have nothing to keep. Every other
+/// study or stage action is itself a request for its result.
+fn script_requests_output(config: &ScriptExecutionConfig) -> bool {
+    let problem_requests_output = |problem: &ProblemIR| {
+        let sampling = problem.study.sampling();
+        !matches!(
+            problem.study,
+            StudyIR::TimeEvolution { .. } | StudyIR::Relaxation { .. }
+        ) || !sampling.outputs.is_empty()
+            || sampling.table_autosave.is_some()
+            || sampling.stage_autosave.is_some()
+            || !problem.antenna_field_solve_stages.is_empty()
+            || !problem.antenna_spectrum_requests.is_empty()
+            || [
+                "spin_wave_response",
+                "static_field_probe",
+                "vortex_diagnostics",
+            ]
+            .iter()
+            .any(|key| problem.problem_meta.runtime_metadata.contains_key(*key))
+    };
+    // With exported stages the pipeline document only describes them.
+    (config.stages.is_empty() && config.study_pipeline.is_some())
+        || config.antenna_inventory
+            != fullmag_application::script_stage_contract::ScriptAntennaAuthoringInventory::default()
+        || problem_requests_output(&config.ir)
+        || config
+            .stages
+            .iter()
+            .any(|stage| stage.action.is_some() || problem_requests_output(&stage.ir))
 }
 
 impl ScriptOutputStorageLease {
     fn new(lease: fullmag_runner::project_storage::ProjectStorageLease) -> Self {
-        Self { lease: Some(lease) }
+        Self {
+            lease: Some(lease),
+            unsaved: None,
+        }
     }
 
     fn resolved(&self) -> &fullmag_runner::project_storage::ResolvedOutputStorage {
@@ -69,7 +153,9 @@ impl ScriptOutputStorageLease {
         };
         lease
             .finish(success)
-            .map_err(|error| anyhow!("failed to finalize project output storage: {error}"))
+            .map_err(|error| anyhow!("failed to finalize project output storage: {error}"))?;
+        self.unsaved.take();
+        Ok(())
     }
 }
 
@@ -147,6 +233,27 @@ fn prepare_script_output_storage(
     if let Some(existing_output) = args.existing_output {
         settings.existing_output = existing_output.into();
     }
+    // A Control Room session may ask for output later and an attached run
+    // belongs to another process, so both keep their result folder.
+    let unsaved = if args.headless
+        && !args.checkpoint_only
+        && settings.output_dir.is_none()
+        && settings.temp_dir.is_none()
+        && std::env::var_os("FULLMAG_ATTACHED_SESSION_ID").is_none()
+        && !script_requests_output(config)
+    {
+        let script_dir = script_path.parent().unwrap_or_else(|| Path::new("."));
+        let directory = UnsavedRunDirectory::create(run_id, script_dir)?;
+        settings.output_dir = Some(directory.0.join("run.zarr").to_string_lossy().into_owned());
+        settings.temp_dir = Some(directory.0.join("tmp").to_string_lossy().into_owned());
+        eprintln!(
+            "- results: not saved, because the script requests no output \
+             (add study.save(...), study.tablesave(...) or --output-dir)"
+        );
+        Some(directory)
+    } else {
+        None
+    };
     settings
         .validate()
         .map_err(|errors| anyhow!(errors.join("; ")))?;
@@ -164,7 +271,8 @@ fn prepare_script_output_storage(
         run_id,
     )
     .map_err(|error| anyhow!("failed to prepare project output storage: {error}"))?;
-    let storage_lease = ScriptOutputStorageLease::new(lease);
+    let mut storage_lease = ScriptOutputStorageLease::new(lease);
+    storage_lease.unsaved = unsaved;
     let resolved = serde_json::to_value(storage_lease.resolved())?;
     let settings_value = serde_json::to_value(&settings)?;
     let source_dir = script_dir.canonicalize()?.to_string_lossy().into_owned();
@@ -10558,7 +10666,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             prepare_script_output_storage(&mut script_config, &args, &script_path, &run_id)?
         };
     workspace_dir = storage_lease.resolved().output_dir.clone();
-    crate::script_launch::note_results_dir(&workspace_dir);
+    if storage_lease.unsaved.is_none() {
+        // The run manifest is written after the lease ends; it would bring the
+        // removed working folder back.
+        crate::script_launch::note_results_dir(&workspace_dir);
+    }
     crate::script_launch::note_source_hash(script_config.ir.problem_meta.source_hash.as_deref());
     artifact_dir = workspace_dir.join("artifacts");
     output_paths = ScriptOutputPaths {
@@ -10587,7 +10699,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &workspace_dir.join("stages"),
             serde_json::json!({"fullmag_role": "stage_artifacts"}),
         )?;
-        eprintln!("- result_bundle: {}", workspace_dir.display());
+        if storage_lease.unsaved.is_none() {
+            eprintln!("- result_bundle: {}", workspace_dir.display());
+        }
     }
     live_workspace.update(|state| {
         state.session.artifact_dir = artifact_dir.display().to_string();
