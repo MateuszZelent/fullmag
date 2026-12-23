@@ -8042,11 +8042,126 @@ fn load_run_scoped_plain_field_values(
     if let Some(field) = last_stage_store_vectors(artifact_dir, canonical.as_ref())? {
         return Ok(field);
     }
+    if let Some(field) = last_hdf5_store_vectors(artifact_dir, canonical.as_ref())? {
+        return Ok(field);
+    }
 
     Err(ApiError::not_found(format!(
         "run-scoped field '{quantity_id}' was not found in '{}'",
         artifact_dir.display()
     )))
+}
+
+/// Vectors stored as x.., y.., z.. or already as x, y, z per point.
+fn interleaved_vectors(stored: Vec<f64>, component_major: bool) -> Vec<f64> {
+    if !component_major {
+        return stored;
+    }
+    let points = stored.len() / 3;
+    (0..points * 3)
+        .map(|index| stored[(index % 3) * points + index / 3])
+        .collect()
+}
+
+/// `.h5` files that the run left in its artifact directory, in name order.
+fn hdf5_stores(artifact_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut stores: Vec<std::path::PathBuf> = std::fs::read_dir(artifact_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "h5"))
+        .collect();
+    stores.sort();
+    stores
+}
+
+#[cfg(not(feature = "stage-autosave-hdf5"))]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    _quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    if hdf5_stores(artifact_dir).is_empty() {
+        return Ok(None);
+    }
+    Err(ApiError::with_status_and_code(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "hdf5_feature_disabled",
+        "This run saved its fields in HDF5, but fullmag-api was built without the 'stage-autosave-hdf5' feature.",
+    ))
+}
+
+/// The HDF5 counterpart of `last_stage_store_vectors`.
+#[cfg(feature = "stage-autosave-hdf5")]
+fn last_hdf5_store_vectors(
+    artifact_dir: &std::path::Path,
+    quantity: &str,
+) -> Result<Option<(Vec<f64>, [u32; 3])>, ApiError> {
+    for store in hdf5_stores(artifact_dir).into_iter().rev() {
+        let failed = |error: hdf5::Error| {
+            ApiError::internal(format!("failed to read '{}': {error}", store.display()))
+        };
+        let file = hdf5::File::open(&store).map_err(failed)?;
+        if !file.link_exists("stages") {
+            continue;
+        }
+        let stages = file.group("stages").map_err(failed)?;
+        let mut names = stages.member_names().map_err(failed)?;
+        // Stage groups start with their index, so the last one is the newest.
+        names.sort();
+        for name in names.into_iter().rev() {
+            let Ok(dataset) = stages.dataset(&format!("{name}/fields/{quantity}")) else {
+                continue;
+            };
+            let shape = dataset.shape();
+            let component_major = match dataset
+                .attr("storage_layout")
+                .and_then(|attribute| attribute.read_scalar::<hdf5::types::VarLenUnicode>())
+                .as_ref()
+                .map(|layout| layout.as_str())
+            {
+                Ok("soa_component_major") => true,
+                Ok("aos_interleaved") => false,
+                // Older files do not say how the components are arranged.
+                _ => continue,
+            };
+            let components = dataset
+                .attr("component_count")
+                .and_then(|attribute| attribute.read_scalar::<u64>());
+            if shape.len() != 2
+                || shape[0] == 0
+                || shape[1] == 0
+                || shape[1] % 3 != 0
+                || !matches!(components, Ok(3))
+            {
+                continue;
+            }
+            let selection = hdf5::Selection::Hyperslab(hdf5::Hyperslab::from(vec![
+                hdf5::SliceOrIndex::Index(shape[0] - 1),
+                hdf5::SliceOrIndex::SliceTo {
+                    start: 0,
+                    step: 1,
+                    end: shape[1],
+                    block: 1,
+                },
+            ]));
+            let stored = dataset
+                .read_slice_1d::<f64, _>(selection)
+                .map_err(failed)?
+                .to_vec();
+            let points = shape[1] / 3;
+            let grid = dataset
+                .attr("grid_cells")
+                .and_then(|attribute| attribute.read_raw::<u64>())
+                .ok()
+                .filter(|cells| cells.len() == 3)
+                .filter(|cells| cells.iter().product::<u64>() == points as u64)
+                .map(|cells| [cells[0] as u32, cells[1] as u32, cells[2] as u32])
+                .unwrap_or([points as u32, 1, 1]);
+            return Ok(Some((interleaved_vectors(stored, component_major), grid)));
+        }
+    }
+    Ok(None)
 }
 
 /// Last saved sample of a vector field in the primary store of the run
@@ -8127,13 +8242,7 @@ fn last_stage_store_vectors(
             .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight bytes")))
             .collect();
         let points = width / 3;
-        let values = if component_major {
-            (0..width)
-                .map(|index| stored[(index % 3) * points + index / 3])
-                .collect()
-        } else {
-            stored
-        };
+        let values = interleaved_vectors(stored, component_major);
         let grid = attrs
             .pointer("/provenance/layout/grid_cells")
             .and_then(|cells| serde_json::from_value::<[u32; 3]>(cells.clone()).ok())

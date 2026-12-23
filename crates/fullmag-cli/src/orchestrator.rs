@@ -114,6 +114,7 @@ fn script_requests_output(config: &ScriptExecutionConfig) -> bool {
             || !problem.antenna_field_solve_stages.is_empty()
             || !problem.antenna_spectrum_requests.is_empty()
             || [
+                "airbox_observation",
                 "spin_wave_response",
                 "static_field_probe",
                 "vortex_diagnostics",

@@ -20,7 +20,9 @@ Choose outputs for the questions you want to answer. A scalar trace is enough to
 | Inspect a plane | Use a {doc}`snapshot or monitor <snapshots>` to record a slice, slab average or projection. |
 
 Use `study.storage(...)` to choose the output directory and how to handle
-existing data. See {doc}`../runtime/artifacts` for the files on disk.
+existing data. On its own it saves nothing: request a field with `study.save(...)`,
+a table with `study.tableautosave(...)`, or set an {doc}`autosave` policy.
+See {doc}`../runtime/artifacts` for the files on disk.
 
 ## Analyse or export a result
 

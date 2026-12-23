@@ -120,7 +120,9 @@ Nie interpretuje się rozszerzenia katalogu jako dowodu formatu danych.
 Jawna polityka autosave zachowuje schemat, cadence i target. Konflikt jej formatu
 z formatem projektu jest błędem. Etap time evolution/relaxation dostaje primary writer
 tylko wtedy, gdy skrypt żąda pola albo tabeli; zachowuje on ich cadence. Fullmag nie
-dodaje własnych pól, tabel ani cadence. Nie zmienia to
+dodaje własnych pól, tabel ani cadence. Samo `study.storage(...)` wybiera format
+i katalog, lecz niczego nie zapisuje. Relaksacja nie ma zegara fizycznego, więc pola
+żądane przez `save` zapisuje co 100 przyjętych kroków. Nie zmienia to
 kroku integratora, warunku stop ani jednostek obserwabli. Domyślny format danych nie
 ustanawia nowego zegara próbkowania dla eigensolve, frequency response ani hysteresis;
 pozostają ich odrębne kontrakty. Metadane, logi i zgodnościowe JSON/CSV nadal mogą
@@ -135,6 +137,8 @@ Liczba plików nie rośnie z liczbą zapisanych próbek:
   na próbkę powstaje tylko po jawnym `FULLMAG_ARTIFACT_FIELD_STORAGE=json|zarr`
   oraz dla formatów i pól, których tablica etapu nie obsługuje: tekst, finite-k,
   quasistatyczne `u`, pola transportu i pola o różnych cadence.
+- Końcowy stan etapu trafia do tablicy żądanego pola także wtedy, gdy czas końca nie
+  leży na siatce cadence. Dotyczy to jawnego `save`, a nie etapów bez żądań zapisu.
 - Bufory trafiają na dysk co 30 s, po zapełnieniu chunka i na końcu etapu.
   Nagłe zabicie procesu traci najwyżej ostatni nieopróżniony bufor.
 - Checkpoint odzyskiwania solvera powstaje najwyżej co 60 s i zastępuje poprzedni.

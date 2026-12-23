@@ -1340,6 +1340,7 @@ struct FieldCadenceState {
     every_steps: Option<u64>,
     next_time_s: f64,
     last_step: Option<u64>,
+    only_copy: bool,
 }
 
 impl StageAutosaveRuntime {
@@ -1402,6 +1403,7 @@ impl StageAutosaveRuntime {
                         every_steps: field.every_steps,
                         next_time_s: 0.0,
                         last_step: None,
+                        only_copy: false,
                     },
                 )
             })
@@ -1506,6 +1508,15 @@ impl StageAutosaveRuntime {
         self.writer.flush_final_fields()
     }
 
+    /// The stage holds the only copy of this field, so it keeps every sample the
+    /// solver sends. The solver already applies the requested cadence and adds
+    /// the final state, which usually lies off that cadence.
+    fn keep_every_sample(&mut self, name: &str) {
+        if let Some(cadence) = self.fields.get_mut(name) {
+            cadence.only_copy = true;
+        }
+    }
+
     /// Returns whether the sample was due and is now part of the stage.
     fn append_field_values(
         &mut self,
@@ -1522,7 +1533,7 @@ impl StageAutosaveRuntime {
         if cadence.last_step == Some(step) {
             return Ok(false);
         }
-        let due = if cadence.every_steps.is_some() {
+        let due = if cadence.only_copy || cadence.every_steps.is_some() {
             true
         } else if let Some(every_seconds) = cadence.every_seconds {
             self.field_clock.advance_autosave_if_due(
@@ -2740,6 +2751,7 @@ fn writer_loop(
             {
                 let start = Instant::now();
                 let runtime = stage_autosave.as_mut().ok_or("field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
                 if runtime.append_host_field(&snapshot, schedule_time_s, field_storage)? {
                     record_stored_frame(&mut frames_index, &store_fields, &snapshot.name, snapshot.step, snapshot.time)?;
                     summary.field_snapshots_written += 1;
@@ -2752,6 +2764,7 @@ fn writer_loop(
             {
                 let start = Instant::now();
                 let runtime = stage_autosave.as_mut().ok_or("CUDA field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
                 let mut payload = Vec::new();
                 let info = NativeVectorSnapshotInfo::from(
                     snapshot.write_payload(&mut payload).map_err(|error| error.message)?,
@@ -2768,6 +2781,7 @@ fn writer_loop(
             ArtifactJob::NativeFemFieldSnapshot { mut snapshot, .. } if in_single_store(&snapshot.name) => {
                 let start = Instant::now();
                 let runtime = stage_autosave.as_mut().ok_or("FEM field autosave received without an active stage")?;
+                runtime.keep_every_sample(&snapshot.name);
                 if runtime.append_native_fem_field(&mut snapshot)? {
                     record_stored_frame(&mut frames_index, &store_fields, &snapshot.name, snapshot.step, snapshot.time)?;
                     summary.field_snapshots_written += 1;
@@ -5046,6 +5060,25 @@ mod tests {
         for (actual, expected) in times.iter().zip([dt, admitted, 2.0 * period]) {
             assert!((actual - expected).abs() <= period * 1e-14);
         }
+    }
+
+    #[test]
+    fn only_copy_keeps_the_final_sample_off_the_cadence() {
+        let output = tempfile::tempdir().expect("temporary field autosave");
+        let period = 10e-12;
+        let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
+            .expect("start autosave");
+        // The producer already applied the cadence; the last state repeats step 3.
+        for (step, time) in [(0, 0.0), (1, period), (3, 1.3 * period), (3, 1.3 * period)] {
+            runtime.keep_every_sample("m");
+            runtime
+                .append_field_values("m", step, time, 1e-12, time, &[0.0, 0.0, 1.0])
+                .expect("record field snapshot");
+        }
+        runtime.finish().expect("finish field autosave");
+        let index = fs::read_to_string(output.path().join("state.zarr/continuous/index.jsonl"))
+            .expect("read frame index");
+        assert_eq!(index.lines().count(), 3);
     }
 
     #[test]

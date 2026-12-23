@@ -56,6 +56,9 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+
+# These checks read the per-sample field files.
+os.environ.setdefault("FULLMAG_ARTIFACT_FIELD_STORAGE", "json")
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
 else:
