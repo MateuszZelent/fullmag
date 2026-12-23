@@ -564,7 +564,7 @@
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
-      "timeout_s": 3600,
+      "timeout_s": 1800,
       "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],
@@ -587,7 +587,8 @@
             "device": "cpu",
             "precision": "double",
             "execution_mode": "strict",
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -642,7 +643,8 @@
               "growth_rate": 1.35,
               "optimize": "Gmsh"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -667,7 +669,8 @@
               "growth_rate": 1.35,
               "optimize": "Gmsh"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -684,7 +687,8 @@
             "execution_mode": "strict",
             "fem_demag": "fredkin_koehler",
             "fem_airbox": null,
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         }
       ],

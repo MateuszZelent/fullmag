@@ -217,6 +217,12 @@ Granice, seria zagęszczeń i dopuszczalne różnice między metodami są częś
 - Dla energii w dżulach używaj `norm: linf`. Norma `rel` porównuje błąd z większą z wartości:
   energii odniesienia i skali $\mu_0M_s^2V$. Dla małych energii 2% oznaczało przez to kilkanaście procent.
 
+- Sześcian porównuje tylko stan równowagi. Warianty FEM i FDM CPU minimalizują w nim energię metodą
+  `projected_gradient_bb`, a warianty FDM GPU używają tłumionego LLG. Minimalizacja w FP32 zatrzymuje się na zaokrągleniach energii.
+- W wariancie FEM z ręcznym airboxem `hmin_nm` ogranicza element w magnesie, a `hmax_nm` w powietrzu.
+  Element magnesu powinien być krótszy od długości wymiany. Tryb `auto` nie używa `padding_factor`.
+  Automatyczne powietrze było w sześcianie za małe i zaniżało energię rozmagnesowania o 12%.
+
 [Testy mutacyjne](../scripts/test_fullmagvalid_mutations.py) rozwiązują każdy przypadek niezależnym
 kodem NumPy: raz poprawnie i kilka razy z celowym błędem fizycznym. Granice z katalogu muszą przyjąć
 rozwiązanie poprawne i odrzucić każde błędne. Przy zmianie granicy uruchom:
