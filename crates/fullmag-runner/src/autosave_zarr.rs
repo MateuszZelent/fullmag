@@ -268,6 +268,14 @@ impl ZarrAutosaveWriter {
         };
         flush_field_metadata_at(current, Instant::now())
     }
+
+    /// Publish the last samples of the stage. No field sample may follow.
+    pub(crate) fn flush_final_fields(&mut self) -> Result<(), String> {
+        if let Some(current) = self.current.as_mut() {
+            shrink_single_field_chunks(current);
+        }
+        self.flush_field_metadata_pending()
+    }
 }
 
 fn update_json_property(

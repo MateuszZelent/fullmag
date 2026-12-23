@@ -1311,6 +1311,13 @@ impl StageAutosaveWriter {
             Self::Hdf5(writer) => writer.flush_pending(),
         }
     }
+
+    fn flush_final_fields(&mut self) -> Result<(), String> {
+        match self {
+            Self::Zarr(writer) => writer.flush_final_fields(),
+            _ => self.flush_field_metadata_pending(),
+        }
+    }
 }
 
 struct StageAutosaveRuntime {
@@ -1493,6 +1500,10 @@ impl StageAutosaveRuntime {
 
     fn flush_field_metadata_pending(&mut self) -> Result<(), String> {
         self.writer.flush_field_metadata_pending()
+    }
+
+    fn flush_final_fields(&mut self) -> Result<(), String> {
+        self.writer.flush_final_fields()
     }
 
     /// Returns whether the sample was due and is now part of the stage.
@@ -3244,7 +3255,7 @@ fn writer_loop(
     }
 
     if let Some(runtime) = stage_autosave.as_mut() {
-        runtime.flush_field_metadata_pending()?;
+        runtime.flush_final_fields()?;
     }
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
