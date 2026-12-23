@@ -15,7 +15,8 @@ jeden wpis, nie katalog plików.
 - Wiersz istnieje tylko, gdy scena różni się od ostatnio zapisanej. Jest nadpisywany w miejscu.
 - API sprawdza rewizję sceny co 2 s. Bez zmiany nie ma zapisu. Ostatnia zmiana jest też
   zapisywana przy zamknięciu, zastąpieniu i imporcie sesji oraz przy zwykłym zatrzymaniu API.
-- Zmianą nie są: numer rewizji sceny i znacznik `mesh:dirty`.
+- Zmianą nie są: numer rewizji sceny, znacznik `mesh:dirty` i wczytanie projektu do nowej, pustej
+  sesji (`replace_scene` od rewizji 0).
 - Szkic znika po cofnięciu zmian, po zapisie projektu na serwerze
   (`POST /v2/persistence/projects/save`) i po zapisaniu tej sceny w skrypcie użytkownika.
   Skrypt w katalogu roboczym Fullmaga nie liczy się jako zapis.

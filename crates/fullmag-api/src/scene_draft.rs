@@ -38,6 +38,16 @@ pub(crate) struct DraftTracker {
     failed: bool,
 }
 
+impl DraftTracker {
+    fn new(session_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            draft_id: crate::uuid_v4_hex(),
+            ..Self::default()
+        }
+    }
+}
+
 struct Captured {
     observation: Observation,
     scene: SceneDocument,
@@ -141,26 +151,32 @@ pub(crate) async fn flush(state: &AppState) {
     }
 }
 
-/// A project file with `saved` was written. It counts only while the live scene
-/// is still that scene; later edits stay a draft.
+/// `saved` is stored outside the session: a project was written or loaded. It
+/// counts only while the live scene is still that scene; later edits stay a
+/// draft.
 pub(crate) async fn mark_saved(state: &AppState, saved: &SceneDocument) {
     let mut tracker = state.scene_draft.lock().await;
-    let live = {
+    let (session_id, live) = {
         let current = state.current_live_state.read().await;
-        current
-            .as_ref()
-            .filter(|snapshot| snapshot.session.session_id == tracker.session_id)
-            .and_then(|snapshot| snapshot.scene_document.clone())
+        let Some(snapshot) = current.as_ref() else {
+            return;
+        };
+        let Some(scene) = snapshot.scene_document.clone() else {
+            return;
+        };
+        (snapshot.session.session_id.clone(), scene)
     };
-    let Some(live) = live else {
+    let (Ok(saved), Ok(live)) = (scene_digest(saved), scene_digest(&live)) else {
         return;
     };
-    if let (Ok(saved), Ok(live)) = (scene_digest(saved), scene_digest(&live)) {
-        if saved == live {
-            tracker.saved_digest = saved;
-            tracker.observed = None;
-        }
+    if saved != live {
+        return;
     }
+    if tracker.session_id != session_id {
+        *tracker = DraftTracker::new(&session_id);
+    }
+    tracker.saved_digest = saved;
+    tracker.observed = None;
 }
 
 /// `None` when nothing changed since the last pass.
@@ -171,12 +187,9 @@ async fn capture(state: &AppState, tracker: &mut DraftTracker) -> Option<Capture
     if tracker.session_id != snapshot.session.session_id {
         // Edits made before the first pass are in the history.
         let first = snapshot.scene_history.front().unwrap_or(scene);
-        *tracker = DraftTracker {
-            session_id: snapshot.session.session_id.clone(),
-            draft_id: crate::uuid_v4_hex(),
-            saved_digest: scene_digest(first).ok()?,
-            ..DraftTracker::default()
-        };
+        let saved_digest = scene_digest(first).ok()?;
+        *tracker = DraftTracker::new(&snapshot.session.session_id);
+        tracker.saved_digest = saved_digest;
     }
     let synced = state.last_synced_canonical_script.read().await.clone();
     let observation = (scene.revision, snapshot.script_revision, synced);
@@ -331,6 +344,30 @@ mod scene_draft_tests {
         mark_saved(&state, &saved).await;
         flush(&state).await;
         assert!(stored(&state, &database).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_project_loaded_into_an_empty_session_is_not_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("workspace.db");
+        // Before and after the watcher first saw the empty scene.
+        for seen_empty in [false, true] {
+            let state = session(&database).await;
+            if seen_empty {
+                flush(&state).await;
+            }
+            edit(&state, "loaded project").await;
+            let loaded = state
+                .current_live_state
+                .read()
+                .await
+                .as_ref()
+                .and_then(|snapshot| snapshot.scene_document.clone())
+                .unwrap();
+            mark_saved(&state, &loaded).await;
+            flush(&state).await;
+            assert!(!database.exists(), "opening a project writes no draft");
+        }
     }
 
     #[tokio::test]
