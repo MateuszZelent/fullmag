@@ -344,6 +344,11 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 probe.return_value = types.SimpleNamespace(returncode=0, stdout="")
                 self.assertIsNone(module.cpu_cuda_compatibility_path("a" * 64))
                 self.assertIn("test -f /usr/local/cuda/compat/libcuda.so.1", probe.call_args.args[0][-1])
+                probe.return_value = types.SimpleNamespace(
+                    returncode=0, stdout="/system/lib::/system/lib:/usr/local/cuda/compat",
+                )
+                self.assertEqual(module.cpu_cuda_compatibility_path("a" * 64),
+                                 "/system/lib:/usr/local/cuda/compat")
                 probe.return_value = types.SimpleNamespace(returncode=1, stdout="")
                 with self.assertRaisesRegex(module.DiscoveryError, "CPU CUDA compatibility library"):
                     module.cpu_cuda_compatibility_path("a" * 64)

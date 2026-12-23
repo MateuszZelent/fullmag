@@ -226,7 +226,8 @@ def cpu_cuda_compatibility_path(backend_container_id: str) -> str | None:
     )
     if probe.returncode:
         raise DiscoveryError("Unable to validate the backend device access and CPU CUDA compatibility library")
-    return probe.stdout or None
+    directories = dict.fromkeys(path for path in probe.stdout.split(":") if path)
+    return ":".join(directories) or None
 
 
 def build_docker_exec_mpi_args(
