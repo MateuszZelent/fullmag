@@ -371,6 +371,7 @@ fn max_scalar_amplitude(values: &[f64]) -> f64 {
 }
 
 fn certify_native_linearization_recompute(
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     accepted: &NativeEquilibriumEvaluation,
     recomputed: &NativeEquilibriumEvaluation,
@@ -530,8 +531,10 @@ fn certify_native_linearization_recompute(
         });
     }
 
-    let mesh = crate::types::FemMeshPayload::from(plan);
-    let mesh_topology_sha256 = crate::types::fem_mesh_topology_fingerprint(&mesh);
+    let mesh_topology_sha256 =
+        crate::fem::eigen_equilibrium_contract::certified_source_mesh_topology_sha256(
+            source_plan, plan,
+        )?;
     let identity =
         crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(plan)?;
     let (schema_version, recompute_provider) = if has_mtj_surface {
@@ -580,6 +583,7 @@ fn certify_native_linearization_recompute(
 pub(crate) fn finalize_native_fem_relaxation(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -593,6 +597,7 @@ pub(crate) fn finalize_native_fem_relaxation(
     finalize_native_fem_relaxation_with_vortex(
         backend,
         engine,
+        source_plan,
         plan,
         fem_mesh_generation_id,
         node_count,
@@ -611,6 +616,7 @@ pub(crate) fn finalize_native_fem_relaxation(
 pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -626,6 +632,7 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     finalize_native_fem_relaxation_with_vortex_and_options(
         backend,
         engine,
+        source_plan,
         plan,
         fem_mesh_generation_id,
         node_count,
@@ -645,6 +652,7 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
 pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -1237,7 +1245,9 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
         let (final_magnetization, final_representation) =
             if let Some(accepted) = accepted_native_equilibrium {
                 let recomputed = copy_native_equilibrium_evaluation(backend, node_count, plan)?;
-                let certificate = certify_native_linearization_recompute(plan, &accepted, &recomputed)?;
+                let certificate = certify_native_linearization_recompute(
+                    source_plan, plan, &accepted, &recomputed,
+                )?;
                 let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                     &plan.material,
                     plan.mtj_interfaces.as_ref(),

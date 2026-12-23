@@ -3342,6 +3342,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             let cpu_plan = fem_plan_for_cpu_native(&normalized_plan);
             execute_native_fem(
                 FemEngine::CpuNative,
+                plan,
                 &cpu_plan,
                 stage_context,
                 until_seconds,
@@ -3356,6 +3357,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             let gpu_plan = fem_plan_for_native_gpu(&normalized_plan);
             execute_native_fem(
                 FemEngine::NativeGpu,
+                plan,
                 &gpu_plan,
                 stage_context,
                 until_seconds,
@@ -4280,6 +4282,7 @@ fn record_native_fem_initial_field_snapshots(
 #[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     stage_context: &FemStageExecutionContext,
     until_seconds: f64,
@@ -4800,6 +4803,7 @@ fn execute_native_fem(
     let mut executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
+        source_plan,
         plan,
         &fem_mesh_generation_id,
         node_count,
@@ -4934,6 +4938,7 @@ pub(crate) fn fem_poisson_demag_provenance(
 #[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     _engine: FemEngine,
+    _source_plan: &FemPlanIR,
     _plan: &FemPlanIR,
     _stage_context: &FemStageExecutionContext,
     _until_seconds: f64,
