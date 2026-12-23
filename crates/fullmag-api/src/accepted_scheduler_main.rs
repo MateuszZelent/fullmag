@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 const ACTIVE_WORKER_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_ACTIVE_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SATURATED_ADMISSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -45,8 +46,22 @@ fn scheduler_startup_event(phase: &str, started_at: Instant) {
     );
 }
 
-fn bounded_active_admission_interval(idle_poll_interval: Duration) -> Duration {
-    idle_poll_interval.min(MAX_ACTIVE_ADMISSION_POLL_INTERVAL)
+fn active_admission_interval(idle_poll_interval: Duration, saturated: bool) -> Duration {
+    if saturated {
+        SATURATED_ADMISSION_POLL_INTERVAL
+    } else {
+        idle_poll_interval.min(MAX_ACTIVE_ADMISSION_POLL_INTERVAL)
+    }
+}
+
+fn admission_pass_due(
+    now: Instant,
+    next_pass: Instant,
+    has_active_workers: bool,
+    worker_finished: bool,
+    drain_pending: bool,
+) -> bool {
+    !has_active_workers || worker_finished || drain_pending || now >= next_pass
 }
 
 struct SchedulerArgs {
@@ -465,7 +480,6 @@ fn run_scheduler(
     let mut first_loop_reported = false;
     let mut reconciliation_deferred_detail = None::<String>;
     let mut reconciliation_stages_reported = false;
-    let active_admission_interval = bounded_active_admission_interval(args.idle_poll_interval);
     let mut next_admission_pass_at = Instant::now();
     let mut drain_reconciliation_pending = false;
     let mut drain_observed = false;
@@ -495,11 +509,13 @@ fn run_scheduler(
             break;
         }
         let mut reconciliation_deferred = false;
-        let should_run_admission_pass = active_workers.is_empty()
-            || finished_resource_id.is_some()
-            || drain_reconciliation_pending
-            || Instant::now() >= next_admission_pass_at;
-        if !should_run_admission_pass {
+        if !admission_pass_due(
+            Instant::now(),
+            next_admission_pass_at,
+            !active_workers.is_empty(),
+            finished_resource_id.is_some(),
+            drain_reconciliation_pending,
+        ) {
             std::thread::sleep(ACTIVE_WORKER_EXIT_POLL_INTERVAL);
             continue;
         }
@@ -928,7 +944,14 @@ fn run_scheduler(
             drain_reconciliation_pending = false;
         }
         if !active_workers.is_empty() {
-            next_admission_pass_at = Instant::now() + active_admission_interval;
+            // A full pool cannot admit any more workers. Keep bounded periodic
+            // reconciliation, with immediate passes for worker exits and drain.
+            let saturated = active_workers.len() >= args.max_concurrency
+                && pending_task_outcomes.is_empty()
+                && !reconciliation_deferred
+                && !scheduling_deferred;
+            next_admission_pass_at =
+                Instant::now() + active_admission_interval(args.idle_poll_interval, saturated);
         }
         if active_workers.is_empty() {
             if reconciliation_deferred || scheduling_deferred {
@@ -1002,7 +1025,8 @@ fn run_scheduler(
                 if active_workers.is_empty() {
                     std::thread::sleep(args.idle_poll_interval);
                 } else {
-                    next_admission_pass_at = Instant::now() + active_admission_interval;
+                    next_admission_pass_at =
+                        Instant::now() + active_admission_interval(args.idle_poll_interval, false);
                     std::thread::sleep(ACTIVE_WORKER_EXIT_POLL_INTERVAL);
                 }
                 continue;
@@ -2109,6 +2133,30 @@ mod scheduler_writer_busy_tests {
         defer_scheduler_writer_busy,
     };
     use anyhow::Context;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn saturated_worker_slots_reduce_store_scans_but_exit_and_drain_bypass_the_delay() {
+        let start = Instant::now();
+        let normal = super::active_admission_interval(Duration::from_millis(100), false);
+        let saturated = super::active_admission_interval(Duration::from_millis(100), true);
+        let scans_per_30_seconds =
+            |interval: Duration| Duration::from_secs(30).as_millis() / interval.as_millis();
+        assert_eq!(scans_per_30_seconds(normal), 300);
+        assert_eq!(scans_per_30_seconds(saturated), 30);
+        assert_eq!(
+            super::active_admission_interval(Duration::from_millis(20), false),
+            Duration::from_millis(20)
+        );
+
+        let next = start + saturated;
+        let early = start + normal;
+        assert!(!super::admission_pass_due(early, next, true, false, false));
+        assert!(super::admission_pass_due(early, next, true, true, false));
+        assert!(super::admission_pass_due(early, next, true, false, true));
+        assert!(super::admission_pass_due(early, next, false, false, false));
+        assert!(super::admission_pass_due(next, next, true, false, false));
+    }
 
     #[test]
     fn scheduler_defers_final_typed_busy_without_replaying_the_scheduler_pass() {

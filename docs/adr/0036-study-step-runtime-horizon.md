@@ -56,6 +56,17 @@ zakończenia solvera.
   Zmiana samej wartości nie zmienia wybranego backendu, urządzenia ani
   fizyki `ProblemIR`.
 
+### Częstotliwość przeglądania kolejki przy zajętych slotach
+
+Harmonogram obliczeń przegląda rejestr i kolejkę raz na sekundę, gdy własne
+workery zajmują wszystkie skonfigurowane sloty, a poprzednie uzgodnienie
+stanu się powiodło. Zakończenie workera i rozpoczęcie wygaszania uruchamiają
+przegląd od razu. Przy wolnym slocie, odroczonym uzgodnieniu lub oczekiwaniu
+na rozliczenie workera harmonogram sprawdza kolejkę częściej. W pełnej puli
+cykliczny przegląd obejmuje też uzgodnienie anulowań i zwolnionych rezerwacji.
+Nadzorcy obsługują polecenia Stop i sygnały heartbeat działających workerów
+we własnym cyklu.
+
 ## Weryfikacja
 
 - Adapter migracyjny zachowuje legacy payload i wyprowadza dodatni horyzont.
