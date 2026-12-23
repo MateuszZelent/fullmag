@@ -110,7 +110,7 @@ def wait_for_script_coupon(origin, fixture):
             scene = request(origin, path, scope=session["session_scope"], timeout=10)
             if tuple(obj["id"] for obj in scene["objects"]) == object_ids:
                 require(scene["scene"]["name"] == name, "The live scene differs from the coupon")
-                fields = scene["objects"][0]["object_mesh"]["size_fields"]
+                fields = scene["objects"][0]["object_mesh"].get("size_fields", [])
                 require(not any(field["kind"] == "LocalRule" for field in fields),
                         "The scripted coupon must start without local rules")
                 return session, scene
@@ -136,8 +136,8 @@ def seed(origin, case):
             session, saved = write_fixture(origin, fixture, authored, current=index == 0)
         record = {"name": session["name"], "session_id": session["session_id"],
                   "scene_revision": saved["revision"]}
-        if index == 0:
-            # Build the baseline using each fixture's normal command consumer.
+        if case == "airbox":
+            # The scratch Airbox has no mesh from Python materialization.
             with Client(origin, timeout=30, retry_budget_s=0) as client:
                 client.session_scope = session["session_scope"]
                 command = client.commands.submit(
