@@ -166,10 +166,13 @@ WOODPILE_CASES = (
     *(f"F{p}-{case}" for p in ("0.5", "1", "4") for case in ("A", "B", "C1", "C0.5")),
     "R1", "R2-base", "R2-joints", "R2-caps", "R2-both", "R2-global",
 )
+WOODPILE_DENSE_SCOPE = "woodpile-qualify-dense"
+WOODPILE_DENSE_MEMORY_MIB = 8192
 WOODPILE_TRIALS = {f"woodpile-qualify-{name}": (name,) for name in WOODPILE_CASES}
 WOODPILE_TRIALS.update({
     "woodpile-qualify-AB": ("A", "B"),
     "woodpile-qualify-resolution": ("C1", "C0.5", "E"),
+    WOODPILE_DENSE_SCOPE: ("C0.5", "F0.5-C0.5", "F1-C0.5"),
     "woodpile-qualify-compact": ("Compact-B", "Compact-C1", "Compact-C0.5"),
     "woodpile-qualify-selection": ("D9", "D8"),
     "woodpile-qualify-scale": ("D256", "D289"),
@@ -349,7 +352,9 @@ def _woodpile_commands():
              'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
              'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
         ),
-        **{scope: ((*python, 'tests/fem_woodpile_validation/qualify.py', '--output', '-', '--case', *cases),)
+        **{scope: ((*python, 'tests/fem_woodpile_validation/qualify.py', '--output', '-',
+                    *(('--memory-mib', str(WOODPILE_DENSE_MEMORY_MIB)) if scope == WOODPILE_DENSE_SCOPE else ()),
+                    '--case', *cases),)
            for scope, cases in WOODPILE_TRIALS.items()},
         **{scope: ((*native, 'tests/fem_woodpile_validation/convergence.py', '--device', device),)
            for scope, device in WOODPILE_CONVERGENCE.items()},
@@ -372,6 +377,21 @@ def _woodpile_report(scope, stdout):
             or report.get('solver_status') != 'NOT VERIFIED'
             or set(report.get('trials', {})) != set(WOODPILE_TRIALS[scope])):
         raise BuildControlError('Woodpile mesh report does not match the requested trials')
+    if scope == WOODPILE_DENSE_SCOPE:
+        if report.get('memory_mib') != WOODPILE_DENSE_MEMORY_MIB or report.get('seconds') != 600:
+            raise BuildControlError('Dense woodpile report has a different requested budget')
+        for trial in report['trials'].values():
+            effective = trial.get('memory_limit_mib')
+            if type(effective) is not int or not 0 <= effective <= WOODPILE_DENSE_MEMORY_MIB:
+                raise BuildControlError('Dense woodpile report has no valid effective memory budget')
+            if trial.get('status') == 'measured':
+                peak = trial.get('peak_rss_bytes')
+                elapsed = trial.get('elapsed_s')
+                code = trial.get('exit_code')
+                if (effective < 256 or type(peak) is not int or not 0 < peak <= effective << 20
+                        or type(elapsed) not in (int, float) or not 0 < elapsed <= report['seconds']
+                        or type(code) is not int or code != 0 or trial.get('violations') != []):
+                    raise BuildControlError('Dense woodpile measurement failed its budget or geometry checks')
     return report
 
 

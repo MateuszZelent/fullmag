@@ -753,7 +753,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
 
         for scope in ("woodpile-meshing-contracts", "woodpile-ledger-contracts", "woodpile-rust-contracts", "woodpile-relaxation-contracts",
                       "frontend-woodpile", "woodpile-qualify-AB", "woodpile-qualify-R2-both",
-                      "woodpile-qualify-F0.5-C0.5", "woodpile-convergence-cpu", "woodpile-convergence-gpu",
+                      "woodpile-qualify-F0.5-C0.5", "woodpile-qualify-dense",
+                      "woodpile-convergence-cpu", "woodpile-convergence-gpu",
                       "woodpile-r3-R1-static", "woodpile-r3-R2-rf", "woodpile-r3-R2-800mT-45deg"):
             recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
                       f"--source-root '/selected' --scope '{scope}'")
@@ -989,6 +990,35 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         report["reproduction"] = "verified"
         with self.assertRaises(authoring.BuildControlError):
             authoring._r3_report(scope, output())
+
+    def test_denser_woodpile_check_requests_larger_budget_without_changing_other_cases(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = "woodpile-qualify-dense"
+        new, = authoring.WOODPILE_COMMANDS[scope]
+        regular, = authoring.WOODPILE_COMMANDS["woodpile-qualify-AB"]
+        self.assertIn("--memory-mib", new)
+        self.assertEqual(new[new.index("--memory-mib") + 1], "8192")
+        self.assertEqual(new[new.index("--case") + 1:], ("C0.5", "F0.5-C0.5", "F1-C0.5"))
+        self.assertNotIn("--memory-mib", regular)
+        sample = {"status": "measured", "memory_limit_mib": 6656, "peak_rss_bytes": 5300 << 20,
+                  "elapsed_s": 400.0, "exit_code": 0, "violations": []}
+        report = {"schema": "woodpile.mesh-qualification.v1", "solver_status": "NOT VERIFIED",
+                  "memory_mib": 8192, "seconds": 600,
+                  "trials": {key: dict(sample) for key in new[new.index("--case") + 1:]}}
+
+        def output():
+            return ("WOODPILE_REPORT " + json.dumps(report) + "\n").encode()
+
+        self.assertEqual(authoring._woodpile_report(scope, output()), report)
+        for invalid in (
+            {"peak_rss_bytes": 7000 << 20}, {"elapsed_s": 601}, {"exit_code": 137},
+            {"violations": ["invalid_tetrahedra"]},
+        ):
+            with self.subTest(invalid=invalid):
+                report["trials"]["C0.5"] = {**sample, **invalid}
+                with self.assertRaises(authoring.BuildControlError):
+                    authoring._woodpile_report(scope, output())
 
     def test_woodpile_report_requires_complete_trials_from_this_scope(self):
         import docker_authoring_contract_checks as authoring

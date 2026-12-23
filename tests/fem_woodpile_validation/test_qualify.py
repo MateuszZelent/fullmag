@@ -49,6 +49,65 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaises((ValueError, AssertionError)):
                 loops((np.array(xyz), np.array(edges)), perimeters, penetration_nm=760.)
 
+    def test_trial_memory_accounts_for_the_managed_backend(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from qualify import trial_memory_mib
+
+        with TemporaryDirectory() as directory:
+            control = Path(directory)
+            maximum = control / "memory.max"
+            current = control / "memory.current"
+            membership = control / "self.cgroup"
+            membership.write_text("0::/\n")
+            maximum.write_text(str(11 << 30))
+            current.write_text(str(2 << 30))
+
+            def effective(requested=8192):
+                return trial_memory_mib(requested, cgroup=control, membership=membership)
+
+            self.assertEqual(effective(), 8192)
+            self.assertEqual(effective(4096), 4096)
+            current.write_text(str(4 << 30))
+            self.assertEqual(effective(), 6656)
+            nested = control / "worker"
+            nested.mkdir()
+            (nested / "memory.max").write_text(str(6 << 30))
+            (nested / "memory.current").write_text(str(2 << 30))
+            membership.write_text("0::/worker\n")
+            self.assertEqual(effective(), 3584)
+            (nested / "memory.max").write_text("max")
+            self.assertEqual(effective(), 6656)
+            membership.write_text("0::/\n")
+            current.write_text(str(11 << 30))
+            self.assertEqual(effective(), 0)
+            current.write_text("invalid")
+            self.assertEqual(effective(), 0)
+            maximum.write_text("max")
+            self.assertEqual(effective(), 0)
+            self.assertEqual(effective(4096), 4096)
+            maximum.unlink()
+            self.assertEqual(effective(), 0)
+
+    def test_dense_trials_report_the_effective_budget_and_skip_without_headroom(self):
+        from qualify import main
+
+        argv = ["qualify.py", "--output", "-", "--memory-mib", "8192",
+                "--case", "C0.5", "F0.5-C0.5"]
+        with patch("sys.argv", argv), patch("qualify.trial_memory_mib", side_effect=[6656, 128]), \
+                patch("qualify.bounded_trial", return_value={"status": "measured"}) as worker:
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(main(), 1)
+        worker.assert_called_once_with("C0.5", 600, 6656 << 20)
+        payload, = [line.removeprefix("WOODPILE_REPORT ") for line in stdout.getvalue().splitlines()
+                    if line.startswith("WOODPILE_REPORT ")]
+        report = json.loads(payload)
+        self.assertEqual(report["memory_mib"], 8192)
+        self.assertEqual(report["trials"]["C0.5"]["memory_limit_mib"], 6656)
+        self.assertEqual(report["trials"]["F0.5-C0.5"]["status"], "budget_unavailable")
+        self.assertEqual(report["trials"]["F0.5-C0.5"]["memory_limit_mib"], 128)
+
     def test_worker_teardown_within_budget_keeps_original_diagnostic(self):
         from qualify import bounded_trial
 

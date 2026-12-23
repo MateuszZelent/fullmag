@@ -622,6 +622,34 @@ def bounded_trial(name, seconds, memory_bytes, *, measurement=run_case, **kwargs
                 expected_active=sorted(case.active()), excluded=list(case.exclude))
 
 
+def trial_memory_mib(requested_mib, *, cgroup=Path("/sys/fs/cgroup"),
+                     membership=Path("/proc/self/cgroup")):
+    """Budget one child from the visible memory limits of its backend service."""
+    fallback = requested_mib if requested_mib <= 4096 else 0
+    try:
+        entries = membership.read_text().splitlines()
+        if len(entries) != 1 or not entries[0].startswith("0::/"):
+            return fallback
+        member = Path(entries[0][3:])
+        if ".." in member.parts:
+            return 0
+        limits = []
+        for ancestor in (member, *member.parents):
+            directory = cgroup / ancestor.relative_to("/")
+            limit = directory / "memory.max"
+            if not limit.is_file():
+                continue
+            maximum = limit.read_text().strip()
+            if maximum != "max":
+                current = (directory / "memory.current").read_text().strip()
+                if not maximum.isdecimal() or not current.isdecimal():
+                    return 0
+                limits.append((int(maximum) - int(current) - (512 << 20)) >> 20)
+        return max(0, min(requested_mib, *limits)) if limits else fallback
+    except (OSError, ValueError):
+        return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", nargs="+", choices=list(CASES), default=["A", "B"])
@@ -631,8 +659,8 @@ def main():
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not Path("/proc/self/status").exists():
         parser.error("Linux backend with procfs required for memory accounting")
-    if not (0 < args.seconds <= 600 and 0 < args.memory_mib <= 4096):
-        parser.error("per-case budget must not exceed 600 seconds or 4096 MiB")
+    if not (0 < args.seconds <= 600 and 0 < args.memory_mib <= 8192):
+        parser.error("per-case budget must not exceed 600 seconds or 8192 MiB")
     to_stdout = args.output == Path('-')
     if not to_stdout and args.output.exists():
         parser.error("choose a new report name to preserve existing evidence")
@@ -640,7 +668,13 @@ def main():
     report = dict(schema="woodpile.mesh-qualification.v1", solver_status="NOT VERIFIED",
                   seconds=args.seconds, memory_mib=args.memory_mib, trials=trials)
     for name in dict.fromkeys(args.case):
-        trials[name] = bounded_trial(name, args.seconds, args.memory_mib * 1024**2)
+        limit_mib = trial_memory_mib(args.memory_mib)
+        if limit_mib < 256:
+            trials[name] = dict(status="budget_unavailable", memory_limit_mib=limit_mib,
+                                reason="less than 256 MiB available under the backend memory limit")
+        else:
+            trials[name] = bounded_trial(name, args.seconds, limit_mib << 20)
+            trials[name]["memory_limit_mib"] = limit_mib
         print(f"{name} {trials[name]['status']}", flush=True)
         report["comparisons"] = compare_pairs(trials)
         if "B/A" in report["comparisons"]:

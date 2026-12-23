@@ -56,6 +56,22 @@ do interpretacji w raporcie zadania.
 | `R1` | Dwa prostopadłe pręty z powłoką Ni 30 nm. Tło 30 nm i cel 10 nm w węźle. |
 | `R2-base`, `R2-joints`, `R2-caps`, `R2-both`, `R2-global` | Osiem podwarstw. W R2 żądamy HXT. W R3 zaczynamy od algorytmu 1, który zakończył wszystkie próby R2 po odrzuceniu HXT. Tło 60 nm, lokalnie 30 nm dla 63 skrzyżowań lub 48 końców, następnie oba zestawy i wariant globalny 30 nm. |
 
+## Ponowienie najgęstszych prób
+
+Po wyczerpaniu budżetu pamięci uruchom osobny pomiar C0.5, F0.5-C0.5 i
+F1-C0.5 na gotowym backendzie z wystarczającym limitem grupy.
+
+~~~bash
+just docker-dev-control-checks "$PWD" woodpile-qualify-dense
+~~~
+
+Każda próba zleca maksymalnie 8192 MiB i zachowuje limit 600 s. Kontroler
+przed każdym uruchomieniem szacuje dostępny budżet z widocznych limitów
+grupy, z marginesem 512 MiB. Rozszerzony profil wymaga skończonego limitu.
+Kontroler zapisuje limit próbkowanego RSS procesu w polu
+`memory_limit_mib`. Przy mniej niż 256 MiB nie uruchamia procesu.
+Zachowaj wynik wcześniejszej próby z limitem 4096 MiB i porównaj raporty.
+
 ## Powtórzenie pomiarów lokalności
 
 Na tej samej wersji źródeł i Gmsh uruchom poniższe kontrole kolejno.
